@@ -8,8 +8,10 @@ import { realpathSync } from "node:fs";
 // roster, and storage layers imports from here, so a new kind is added in
 // exactly one place instead of the several call sites that used to carry
 // their own copy of the same literal list.
+export const MEMBER_JOINED_KIND = "member_joined";
+
 export const ROSTER_KINDS = Object.freeze([
-  "member_joined", "member_left", "member_renamed", "key_rotated",
+  MEMBER_JOINED_KIND, "member_left", "member_renamed", "key_rotated",
 ]);
 
 // key_rotated is always routed through the roster driver and key activation
