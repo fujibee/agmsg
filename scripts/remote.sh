@@ -915,7 +915,9 @@ _remote_escrow_device_recipient() {
     # without replacing anything: two calls at once end with ONE key on disk, the
     # winner's, and the loser reads it back. The key registered with the server
     # is always the key that is on disk.
-    scratch="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-devkey.XXXXXX")" || return 1
+    # Under the credential directory itself, so the link below stays on one
+    # filesystem however /tmp is mounted.
+    scratch="$(mktemp -d "$CRED_ROOT/.devkey.XXXXXX")" || return 1
     chmod 700 "$scratch" 2>/dev/null || true
     made=0
     ( umask 077; age-keygen -o "$scratch/key" >/dev/null 2>&1 ) && made=1
@@ -1012,7 +1014,7 @@ _remote_escrow_publish_epoch() {
 # is installed unless every check passes.
 _remote_escrow_install_bundle() {
   local team="$1" origin="${2%/}" address="${3%/}" remote_team_id="$4" \
-    identity_file resp code opened rc=0
+    identity_file resp code opened_dir rc=0
   _remote_escrow_register_device "$origin" "$team" "$address" "$remote_team_id" || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
@@ -1025,13 +1027,16 @@ _remote_escrow_install_bundle() {
     fi
     rm -f "$resp"; return 1
   fi
-  opened="$(mktemp -u "${TMPDIR:-/tmp}/agmsg-escrow-bundle.XXXXXX")"
+  # The opened bundle is written into a private directory this call made, at a
+  # fixed name, and only that directory is removed afterwards.
+  opened_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-escrow-bundle.XXXXXX")" || { rm -f "$resp"; return 1; }
+  chmod 700 "$opened_dir" 2>/dev/null || true
   ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-open-bundle \
-      --response "$resp" --identity "$identity_file" --out "$opened" ) || rc=$?
+      --response "$resp" --identity "$identity_file" --out "$opened_dir/bundle" ) || rc=$?
   rm -f "$resp"
-  if [ "$rc" -ne 0 ]; then rm -f "$opened"; return 1; fi
-  bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened" || rc=$?
-  rm -f "$opened"
+  if [ "$rc" -ne 0 ]; then rm -rf "$opened_dir"; return 1; fi
+  bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
+  rm -rf "$opened_dir"
   return "$rc"
 }
 
