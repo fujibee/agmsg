@@ -72,6 +72,9 @@ export async function fencedKeyIds(
 // Plaintext (no key id) is never fenced. One indexed lookup, skipped when no
 // envelope names a key.
 //
+// The error carries the server and team binding like every other refusal made
+// after the team is resolved: a client treats a 409 without it as malformed.
+//
 // Call it inside the write's own transaction, after the team row is locked:
 // removal takes the same lock before it records a fence, so the check and the
 // store are ordered against it and a write cannot slip in past a fence that was
@@ -80,6 +83,7 @@ export async function assertNotFenced(
   db: Pick<Pool, "query">,
   teamId: string,
   keyIds: ReadonlyArray<string | null>,
+  binding: { serverInstanceId?: string; teamId?: string } = {},
 ): Promise<void> {
   const named = [...new Set(keyIds.filter((id): id is string => id !== null))];
   const first = (await fencedKeyIds(db, teamId, named))[0];
@@ -89,5 +93,6 @@ export async function assertNotFenced(
     "epoch-fenced",
     "writes under this key epoch are paused while the key is rotated after a device was removed; try again shortly",
     { team_id: teamId, key_id: first },
+    binding,
   );
 }

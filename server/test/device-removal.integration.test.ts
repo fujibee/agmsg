@@ -174,6 +174,10 @@ describeDatabase("owner removal of a device", () => {
       expect(fenced.json().error.code).toBe("epoch-fenced");
       expect(fenced.json().error.details).toEqual({ team_id: teamA, key_id: "epoch-1" });
       expect(fenced.json().error.message).toMatch(/paused/u);
+      // a client refuses a 409 that does not name the server and team it came from
+      const serverId = (await pool.query(`SELECT server_instance_id FROM server_metadata`)).rows[0].server_instance_id;
+      expect(fenced.json().server_instance_id).toBe(serverId);
+      expect(fenced.json().team_id).toBe(teamA);
 
       // not fenced: plaintext, and a different (next) epoch
       const plain = await post(staying.secret, message(null));

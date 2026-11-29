@@ -146,8 +146,8 @@ export async function postMessages(
     // With the team row locked, so a removal that is fencing an epoch (which
     // takes this same lock) is either fully before this check or fully after
     // the store.
-    await assertNotFenced(client, teamId, messages.map((m) => m.envelope.key_id));
     const binding = { serverInstanceId: serverId, teamId };
+    await assertNotFenced(client, teamId, messages.map((m) => m.envelope.key_id), binding);
 
     const firstById = new Map<string, MessageInput>();
     for (const message of messages) {
