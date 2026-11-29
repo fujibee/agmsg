@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ESCROW_SYNC_INSTALLED, KEY_IMPORT_REQUIRED, loadConfigFetchingNewerKey, runEscrowSync, runLoop } from "../scripts/internal/remote-sync.mjs";
+
+const config = { local_team: "demo" };
+
+function importRequired() {
+  const error = new Error("key rotation selected epoch 2; import that key out of band before sync can continue");
+  error.code = KEY_IMPORT_REQUIRED;
+  return error;
+}
+
+function stopError() { const stop = new Error("stop"); stop.retryable = false; return stop; }
+
+test("runLoop: a key this machine does not hold fetches it, then asks again without long waits", async () => {
+  const syncs = [];
+  const sleeps = [];
+  let cycles = 0;
+  await assert.rejects(() => runLoop(config, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => { cycles += 1; if (cycles <= 2) throw importRequired(); throw stopError(); },
+    escrowSyncCall: async (team, fetchNewer) => { syncs.push([team, fetchNewer]); return 0; },
+    sleepCall: async (ms) => { sleeps.push(ms); },
+    isRetryableCall: () => false,
+    isRefusalCall: () => false,
+    eventCall: async () => {},
+  }), /stop/);
+  assert.deepEqual(syncs, [["demo", true], ["demo", true]]);
+  assert.ok(sleeps.every((ms) => ms <= 5000), `waits stayed short: ${sleeps}`);
+  assert.equal(cycles, 3);
+});
+
+test("runLoop: when the new key was installed the engine reloads its configuration and goes on without waiting", async () => {
+  const cfg = { local_team: "demo", marker: "old" };
+  const sleeps = [];
+  const seen = [];
+  let cycles = 0;
+  await assert.rejects(() => runLoop(cfg, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async (c) => { cycles += 1; seen.push(c.marker); if (cycles === 1) throw importRequired(); throw stopError(); },
+    escrowSyncCall: async () => ESCROW_SYNC_INSTALLED,
+    loadConfigCall: async () => ({ local_team: "demo", marker: "new" }),
+    sleepCall: async (ms) => { sleeps.push(ms); },
+    isRetryableCall: () => false,
+    isRefusalCall: () => false,
+    eventCall: async () => {},
+  }), /stop/);
+  assert.deepEqual(seen, ["old", "new"]);
+  assert.deepEqual(sleeps, []);
+});
+
+test("runLoop: after a bounded number of tries it says what to run and stops asking", async () => {
+  let syncs = 0;
+  let cycles = 0;
+  const written = [];
+  const original = process.stderr.write;
+  process.stderr.write = (chunk) => { written.push(String(chunk)); return true; };
+  try {
+    await assert.rejects(() => runLoop(config, {}, {
+      collectInstallBaselineCall: async () => null,
+      cycleCall: async () => { cycles += 1; if (cycles <= 41) throw importRequired(); throw stopError(); },
+      escrowSyncCall: async () => { syncs += 1; return 0; },
+      sleepCall: async () => {},
+      isRetryableCall: () => false,
+      isRefusalCall: (error) => error.code === KEY_IMPORT_REQUIRED,
+      recordRefusalCall: async () => {},
+      eventCall: async () => {},
+    }), /stop/);
+  } finally { process.stderr.write = original; }
+  assert.equal(syncs, 40);
+  const line = written.find((text) => text.includes("could not get the new key"));
+  assert.ok(line, "a stated line names what happened");
+  assert.match(line, /escrow-install/u);
+  assert.match(line, /sync start/u);
+});
+
+test("runLoop: after a key rotation becomes effective the newest epoch is sent once", async () => {
+  const syncs = [];
+  const cfg = { ...config, age_v1_runtime_history: [] };
+  let cycles = 0;
+  await assert.rejects(() => runLoop(cfg, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async (c) => {
+      cycles += 1;
+      if (cycles === 2) c.age_v1_runtime_history = [{}];
+      if (cycles >= 4) throw stopError();
+      return {};
+    },
+    escrowSyncCall: async (team, fetchNewer) => { syncs.push([team, fetchNewer]); return 0; },
+    sleepCall: async () => {},
+    isRetryableCall: () => false,
+    eventCall: async () => {},
+  }), /stop/);
+  assert.deepEqual(syncs, [["demo", false]]);
+});
+
+test("runEscrowSync passes only the team and --fetch on the command line, and no secret", async () => {
+  const calls = [];
+  const spawnCall = (cmd, args, options) => {
+    calls.push({ cmd, args, options });
+    return { on(event, fn) { if (event === "close") setImmediate(() => fn(10)); }, kill() {} };
+  };
+  process.env.AGMSG_SYNC_TOKEN = "must-not-leak";
+  try {
+    assert.equal(await runEscrowSync("demo", "/skill/scripts", true, spawnCall), ESCROW_SYNC_INSTALLED);
+  } finally { delete process.env.AGMSG_SYNC_TOKEN; }
+  assert.deepEqual(calls[0].args, ["/skill/scripts/remote.sh", "escrow-sync", "demo", "--fetch"]);
+  assert.equal(calls[0].options.env.AGMSG_SYNC_TOKEN, undefined);
+  await runEscrowSync("demo", "/skill/scripts", false, spawnCall);
+  assert.deepEqual(calls[1].args, ["/skill/scripts/remote.sh", "escrow-sync", "demo"]);
+});
+
+test("engine start: a team another machine rotated fetches the newer key and loads, bounded", async () => {
+  let loads = 0;
+  const loaded = await loadConfigFetchingNewerKey("demo", "/skill/scripts", {
+    loadConfigCall: async () => { loads += 1; if (loads === 1) throw importRequired(); return { local_team: "demo" }; },
+    escrowSyncCall: async () => ESCROW_SYNC_INSTALLED,
+    sleepCall: async () => { throw new Error("no wait after an install"); },
+  });
+  assert.deepEqual(loaded, { local_team: "demo" });
+  let tries = 0;
+  await assert.rejects(() => loadConfigFetchingNewerKey("demo", "/skill/scripts", {
+    loadConfigCall: async () => { throw importRequired(); },
+    escrowSyncCall: async () => { tries += 1; return 0; },
+    sleepCall: async () => {},
+  }), /escrow-install .*sync start/su);
+  assert.equal(tries, 10);
+  await assert.rejects(() => loadConfigFetchingNewerKey("demo", "/skill/scripts", {
+    loadConfigCall: async () => { throw new Error("some other fault"); },
+    escrowSyncCall: async () => { throw new Error("must not run"); },
+  }), /some other fault/);
+});

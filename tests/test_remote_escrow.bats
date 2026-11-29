@@ -388,3 +388,62 @@ path_without_age() {
   # And the key bundle's output file is a fixed child of a private directory.
   grep -q -- '--out "\$opened_dir/bundle"' "$SCRIPTS/remote.sh"
 }
+
+@test "escrow sync: sending the newest epoch again is a repeat, not a second epoch" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 1 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')" = 2 ]
+}
+
+@test "escrow sync: a team with its own key sends nothing, because the server never held a copy" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')" = 0 ]
+}
+
+@test "escrow sync --fetch: with no newer epoch on the server it installs nothing and exits 0 so the engine asks again" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  before="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam --fetch
+  [ "$status" -eq 0 ]
+  lacks "$output" "installing the new key"
+  [ "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "$before" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" -ge 1 ]
+}
+
+@test "escrow sync: a team that was not joined by device approval is left alone, and an unknown option is refused" {
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam --nonsense
+  [ "$status" -eq 1 ]
+  has "$output" "unknown escrow-sync option"
+}
+
+@test "key rotate: on a device-approved team it says the key reaches the server, and still shows the manual way" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  has "$output" "the new key is sent to it once this rotation is confirmed"
+  has "$output" "carry the new key by hand"
+  lacks "$output" "AGE-SECRET-KEY"
+}
