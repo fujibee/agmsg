@@ -109,19 +109,23 @@ _remote_sync_config_file() {
   printf '%s/remote-sync/%s.json' "$(agmsg_storage_dir)" "$encoded"
 }
 
-# <escaped> is spliced as a genuine SQL string literal below, NOT bound via
-# `.param set`: the sqlite3 shell's dot-command tokenizer does not honour SQL
-# '' escaping (unlike a real SQL statement's string literals), so
-# `.param set :json '...'` silently mis-parses as soon as the config
-# contains any single quote (#87 cluster; see resolve-project.sh's
-# `resolve_team` for the same caveat, and PR #482 for the sibling-script fix
-# this mirrors — e.g. a remote_team_name containing an apostrophe, which
-# _remote_commit below stores as ordinary, unremarkable JSON text).
 # _remote_sql <statement>: one in-memory sqlite statement, given on standard
 # input so that nothing it contains (a document that names a secret) is ever an
 # argument of the sqlite3 process.
 _remote_sql() { agmsg_sqlite_mem_stdin <<< "$1"; }
 
+# A document is spliced into the statement as a genuine SQL string literal,
+# NOT bound via `.param set`: the sqlite3 shell's dot-command tokenizer does not
+# honour SQL '' escaping (unlike a real SQL statement's string literals), so
+# `.param set :json '...'` silently mis-parses as soon as the config
+# contains any single quote (#87 cluster; see resolve-project.sh's
+# `resolve_team` for the same caveat, and PR #482 for the sibling-script fix
+# this mirrors -- e.g. a remote_team_name containing an apostrophe, which
+# _remote_commit below stores as ordinary, unremarkable JSON text). The
+# statement then goes to sqlite on standard input, never as an argument, and the
+# helpers that pick one field out of a document hand sqlite the document as a
+# private file (a document that names a secret is written to disk for the
+# length of one call, 0600, then removed) rather than as text in the statement.
 _remote_read_config_field() {
   local cfg="$1" path="$2"
   [ -f "$cfg" ] || { echo "null"; return; }
