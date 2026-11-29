@@ -91,10 +91,10 @@ agmsg_seat_destination_publish() {
   # a caller (or a test) that already has these functions keeps its own.
   if ! declare -F agmsg_daemon_read_state >/dev/null 2>&1; then
     # shellcheck disable=SC1091
-    . "$SKILL_DIR/scripts/lib/daemon-state.sh"
+    . "${SKILL_DIR:-}/scripts/lib/daemon-state.sh"
   fi
   # shellcheck disable=SC1091
-  command -v _agmsg_detect_platform >/dev/null 2>&1 || . "$SKILL_DIR/scripts/lib/compat.sh"
+  command -v _agmsg_detect_platform >/dev/null 2>&1 || . "${SKILL_DIR:-}/scripts/lib/compat.sh"
   _agmsg_detect_platform
   agmsg_daemon_read_state
   # A project that chose something other than agmsgd keeps the Monitor path.

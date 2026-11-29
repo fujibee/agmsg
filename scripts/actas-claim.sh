@@ -202,10 +202,10 @@ if [ "$TYPE" = claude-code ] && [ -n "${SKILL_DIR:-}" ] \
   # shellcheck source=scripts/lib/seat-destination.sh
   . "$SKILL_DIR/scripts/lib/seat-destination.sh"
   agmsg_seat_destination_publish "$TEAMS" "$NAME" "$BARE_SID" "$PROJECT_PHYS"
-  NATIVE_DELIVERY="$SEAT_DEST_NATIVE"
-  NATIVE_MONITOR_REASON="$SEAT_DEST_MONITOR_REASON"
-  NATIVE_AGMSGD_STATE="$SEAT_DEST_AGMSGD_STATE"
-  NATIVE_AGMSGD_REASON="$SEAT_DEST_AGMSGD_REASON"
+  NATIVE_DELIVERY="${SEAT_DEST_NATIVE:-}"
+  NATIVE_MONITOR_REASON="${SEAT_DEST_MONITOR_REASON:-}"
+  NATIVE_AGMSGD_STATE="${SEAT_DEST_AGMSGD_STATE:-}"
+  NATIVE_AGMSGD_REASON="${SEAT_DEST_AGMSGD_REASON:-}"
 fi
 
 # A monitored Codex seat's dispatcher reads its role pair from the seat request
