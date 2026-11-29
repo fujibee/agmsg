@@ -76,3 +76,38 @@ teardown() { teardown_test_env; }
   [ "$status" -eq 14 ]
   [ ! -s "$POKE_LOG" ]
 }
+
+# #2092: current agy draws the same placeholder in 24-bit gray,
+# ESC[38;2;154;160;166m, and its marker in 24-bit blue (captured live through
+# `herdr pane read --format ansi`, agy 1.5.18). The rule lines stay plain, as in
+# the screens above: what is under test is the box contents. These read the
+# style from the type's own manifest, so they test what poke.sh actually passes.
+# (agy_screen, not screen: agmsg_safe_poke has a local of that name, and bash's
+# dynamic scope would hand the fake peek its empty one.)
+_agy_manifest_style() {
+  # shellcheck disable=SC1091
+  source "$SKILL_DIR/scripts/lib/type-registry.sh"
+  agmsg_type_get antigravity input_placeholder_style
+}
+
+@test "antigravity idle placeholder in 24-bit gray (#2092): the manifest's styles read it as empty, and it pokes" {
+  local agy_screen
+  agy_screen="$(printf '%s\n%s[0m%s[38;2;138;180;248m>%s[0m %s[0m%s[38;2;154;160;166mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)%s[0m\n%s\n' \
+    "$RULE" "$ESC" "$ESC" "$ESC" "$ESC" "$ESC" "$ESC" "$RULE")"
+  terminal_peek_styled() { printf '%s\n' "$agy_screen"; return 0; }
+  sleep() { :; }
+  run agmsg_safe_poke pane-1 "agmsg: you have new messages." '>' yes testteam agy1 --placeholder-style "$(_agy_manifest_style)"
+  [ "$status" -eq 0 ]
+  grep -q '^pane-1 agmsg: you have new messages\.$' "$POKE_LOG"
+}
+
+@test "a draft typed in the default color in a 24-bit agy box is still a real draft with the manifest's styles (#2092)" {
+  local agy_screen
+  agy_screen="$(printf '%s\n%s[0m%s[38;2;138;180;248m>%s[0m hello, this is really being typed\n%s\n' \
+    "$RULE" "$ESC" "$ESC" "$ESC" "$RULE")"
+  terminal_peek_styled() { printf '%s\n' "$agy_screen"; return 0; }
+  sleep() { :; }
+  run agmsg_safe_poke pane-1 "agmsg: you have new messages." '>' yes testteam agy1 --placeholder-style "$(_agy_manifest_style)"
+  [ "$status" -eq 14 ]
+  [ ! -s "$POKE_LOG" ]
+}
