@@ -43,6 +43,20 @@ if [ -z "$SESSION_ID" ] && [ -n "$INPUT" ]; then
 fi
 
 SEAT="$(agmsg_grok_resolve_seat_for_session "$PROJECT" "$SESSION_ID" 2>/dev/null || true)"
+# The seat self-repair (scripts/lib/seat-self-repair.sh): a Grok seat pulled back
+# with no registration is found from its own pane, registers itself and installs
+# its project hook, and is then resolved as any registered seat (#2095 follow-up).
+if [ -z "$SEAT" ] && [ -r "$SCRIPT_DIR/lib/seat-self-repair.sh" ]; then
+  # shellcheck disable=SC1091
+  if SKILL_DIR="$SKILL_DIR" . "$SCRIPT_DIR/lib/seat-self-repair.sh" 2>/dev/null; then
+    _sr_seat="$(SKILL_DIR="$SKILL_DIR" agmsg_seat_from_own_pane grok-build "$PROJECT" 2>/dev/null || true)"
+    if [ -n "$_sr_seat" ]; then
+      SKILL_DIR="$SKILL_DIR" agmsg_seat_self_repair "${_sr_seat%%	*}" "${_sr_seat#*	}" grok-build "$PROJECT" ""
+      SEAT="$(agmsg_grok_resolve_seat_for_session "$PROJECT" "$SESSION_ID" 2>/dev/null || true)"
+    fi
+    unset _sr_seat
+  fi
+fi
 if [ -n "$SEAT" ] && [ -n "$SESSION_ID" ]; then
   TEAM="${SEAT%%	*}"
   AGENT="${SEAT#*	}"

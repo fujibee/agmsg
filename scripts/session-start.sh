@@ -76,12 +76,15 @@ source "$SCRIPT_DIR/lib/terminal-context-line.sh"
 
 # Identity sanity check — no point launching a watcher with an empty pair set.
 PAIRS=$("$SCRIPT_DIR/identities.sh" "$PROJECT" "$TYPE" 2>/dev/null || true)
-[ -n "$PAIRS" ] || exit 0
+# No registration resolves here. Before giving up, the seat self-repair below
+# (once the session id is read) may find this session's seat from its own pane:
+# a member pulled back with no registration still has its seat record here.
 
 # One-time introduction to agmsgd, for an install that has not turned it on.
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/agmsgd-intro.sh"
-agmsg_agmsgd_intro_notice "$TYPE"
+# Printed only for a session that has a seat here, as before.
+[ -z "$PAIRS" ] || agmsg_agmsgd_intro_notice "$TYPE"
 
 # Read hook input JSON from stdin BEFORE the type plug below runs (#1468):
 # stdin can only be read once, and a plug that needs a hook input field (e.g.
@@ -104,6 +107,27 @@ fi
 [ -z "$SESSION_ID" ] && SESSION_ID="${GROK_SESSION_ID:-}"
 # Fallback so the instruction is still actionable even outside a hook flow.
 [ -z "$SESSION_ID" ] && SESSION_ID="unknown-$$"
+
+# The seat self-repair (scripts/lib/seat-self-repair.sh) for a session that
+# started with no registration: the one seat record of this type and project
+# that names this session's own pane, and whose pane carries that seat's label,
+# is this session. It registers itself through join.sh's existing-member path
+# and installs its type's project hook if missing; the pairs are then read
+# again and this start goes on as for any registered seat.
+if [ -z "$PAIRS" ]; then
+  # shellcheck disable=SC1091
+  if . "$SCRIPT_DIR/lib/seat-self-repair.sh" 2>/dev/null; then
+    _sr_seat="$(agmsg_seat_from_own_pane "$TYPE" "$PROJECT" 2>/dev/null || true)"
+    if [ -n "$_sr_seat" ]; then
+      _sr_sid="$SESSION_ID"
+      case "$_sr_sid" in unknown-*) _sr_sid="" ;; esac
+      agmsg_seat_self_repair "${_sr_seat%%	*}" "${_sr_seat#*	}" "$TYPE" "$PROJECT" "$_sr_sid"
+      PAIRS=$("$SCRIPT_DIR/identities.sh" "$PROJECT" "$TYPE" 2>/dev/null || true)
+    fi
+    unset _sr_seat _sr_sid
+  fi
+fi
+[ -n "$PAIRS" ] || exit 0
 
 # A seat-pending marker from an earlier start of this session (a /clear or
 # --resume re-fire) is stale the moment this run decides again. The stand-down
