@@ -131,9 +131,7 @@ describeDatabase("owner removal of a device", () => {
     expect((await del(target.deviceId, { ...ownerHeaders(), "content-type": "application/json" }, {})).statusCode).toBe(204);
   });
 
-  it("fences the team's highest stored epoch when the owner removes a device over HTTP", async () => {
-    // Production wiring: no key-id accessor is injected, so removal reads the
-    // escrow store. Its own team keeps the fence away from the other cases.
+  it("revokes the device and leaves the team key alone: no fence, same epoch, other devices keep writing", async () => {
     const teamC = "018f3f7e-0000-7000-8000-0000000000c3";
     await pool.query(`INSERT INTO teams (team_id, team_name) VALUES ($1, 'team-c')`, [teamC]);
     await pool.query(
@@ -142,7 +140,7 @@ describeDatabase("owner removal of a device", () => {
        VALUES ($1, 0, 1, ARRAY[1], ARRAY['none', 'age-v1']::TEXT[])`,
       [teamC],
     );
-    for (const [epoch, keyId] of [[1, "key-old"], [2, "key-mid"], [3, "key-top"]] as const) {
+    for (const [epoch, keyId] of [[1, "key-old"], [2, "key-top"]] as const) {
       await pool.query(
         `INSERT INTO team_key_epochs (team_id, epoch, wrap_kind, key_ref, wrapped_key, recipient, key_id, snapshot)
          VALUES ($1, $2, 'keyfile', 'ref', '\\x01', 'age1recipient', $3, $4::jsonb)`,
@@ -155,19 +153,28 @@ describeDatabase("owner removal of a device", () => {
 
     expect((await del(gone.deviceId, ownerHeaders())).statusCode).toBe(204);
 
-    const fenced = await post(kept.secret, message("key-top"));
-    expect(fenced.statusCode).toBe(409);
-    expect(fenced.json().error.code).toBe("epoch-fenced");
-    // only the highest epoch is fenced; an older key still writes
-    expect((await post(kept.secret, message("key-mid"))).statusCode).toBe(200);
+    // The removed device's secret now answers exactly like an unknown one.
+    const removed = await app.inject({ method: "GET", url: `/t/${gone.secret}/v1/capabilities`, headers: wire });
+    const unknown = await app.inject({ method: "GET", url: `/t/agsy_00000000_${"A".repeat(43)}/v1/capabilities`, headers: wire });
+    expect(removed.statusCode).toBe(401);
+    expect(removed.body).toBe(unknown.body);
+    // Its key bundle access is refused the same way, and so is a write.
+    const bundle = await app.inject({ method: "GET", url: `/t/${gone.secret}/v1/keys/bundle`, headers: wire });
+    expect(bundle.statusCode).toBe(401);
+    expect((await post(gone.secret, message("key-top"))).statusCode).toBe(401);
+    // The team key is untouched: no fence, no new epoch, and the others keep writing under it.
+    expect((await pool.query(`SELECT 1 FROM team_epoch_fences WHERE team_id = $1`, [teamC])).rowCount).toBe(0);
+    expect((await pool.query(`SELECT 1 FROM team_key_epochs WHERE team_id = $1`, [teamC])).rowCount).toBe(2);
+    expect((await post(kept.secret, message("key-top"))).statusCode).toBe(200);
+    expect((await post(kept.secret, message("key-old"))).statusCode).toBe(200);
   });
 
   describe("the epoch fence", () => {
     it("pauses writes sealed under the removed device's epoch, with a stated error, until rotation lifts it", async () => {
       const gone = await device("fenced-gone");
       const staying = await device("fenced-staying");
-      const removed = await removeDevice(pool, gone.deviceId, async () => "epoch-1");
-      expect(removed).toEqual({ ok: true, teamId: teamA });
+      expect(await removeDevice(pool, gone.deviceId)).toEqual({ ok: true, teamId: teamA });
+      await inTransaction(pool, (client) => fenceEpoch(client, teamA, "epoch-1"));
 
       const fenced = await post(staying.secret, message("epoch-1"));
       expect(fenced.statusCode).toBe(409);
@@ -209,13 +216,6 @@ describeDatabase("owner removal of a device", () => {
       } finally {
         remover.release();
       }
-    });
-
-    it("fences nothing for a team with no epoch key, and the removal still succeeds", async () => {
-      const target = await device("no-epoch");
-      expect((await del(target.deviceId, ownerHeaders())).statusCode).toBe(204);
-      const rows = await pool.query(`SELECT 1 FROM team_epoch_fences WHERE key_id = 'none'`);
-      expect(rows.rowCount).toBe(0);
     });
 
     it("holds in the open profile too, where it is part of the data plane", async () => {

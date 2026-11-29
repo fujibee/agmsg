@@ -72,13 +72,6 @@ export async function fencedKeyIds(
 // Plaintext (no key id) is never fenced. One indexed lookup, skipped when no
 // envelope names a key.
 //
-// The one exception is a fenced key whose epoch has no message yet (the team's
-// next sequence is still the epoch's first). Nothing sealed under that key can
-// have been stored for the removed device to read, and the next epoch cannot
-// start until a message exists, so the write goes out under the old key and
-// rotation follows it. Returns true when a write was let through that way, so
-// the caller can start the rotation once the write has committed.
-//
 // The error carries the server and team binding like every other refusal made
 // after the team is resolved: a client treats a 409 without it as malformed.
 //
@@ -90,27 +83,16 @@ export async function assertNotFenced(
   db: Pick<Pool, "query">,
   teamId: string,
   keyIds: ReadonlyArray<string | null>,
-  currentSeq: bigint,
   binding: { serverInstanceId?: string; teamId?: string } = {},
-): Promise<boolean> {
+): Promise<void> {
   const named = [...new Set(keyIds.filter((id): id is string => id !== null))];
-  const fenced = await fencedKeyIds(db, teamId, named);
-  if (fenced.length === 0) return false;
-  const { rows } = await db.query<{ key_id: string }>(
-    `SELECT key_id FROM team_key_epochs
-      WHERE team_id = $1 AND key_id = ANY($2::text[])
-        AND (snapshot->'history'->-1->>'effective_from_seq') ~ '^[0-9]+$'
-        AND (snapshot->'history'->-1->>'effective_from_seq')::numeric = $3::numeric + 1`,
-    [teamId, fenced, currentSeq.toString()],
-  );
-  const empty = new Set(rows.map((row) => row.key_id));
-  const blocked = fenced.find((id) => !empty.has(id));
-  if (blocked === undefined) return true;
+  const first = (await fencedKeyIds(db, teamId, named))[0];
+  if (first === undefined) return;
   throw new ProtocolError(
     409,
     "epoch-fenced",
     "writes under this key epoch are paused while the key is rotated after a device was removed; try again shortly",
-    { team_id: teamId, key_id: blocked },
+    { team_id: teamId, key_id: first },
     binding,
   );
 }
