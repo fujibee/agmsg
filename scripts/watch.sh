@@ -98,6 +98,8 @@ source "$SCRIPT_DIR/lib/resolve-project.sh"
 # always-renew-or-stop-on-silence behavior.
 # shellcheck disable=SC1091
 [ -r "$SCRIPT_DIR/lib/role-session.sh" ] && . "$SCRIPT_DIR/lib/role-session.sh"
+# shellcheck disable=SC1091
+[ -r "$SCRIPT_DIR/lib/seat-destination.sh" ] && . "$SCRIPT_DIR/lib/seat-destination.sh"
 
 # Resolve a session id when the launcher could not bake one in (empty first arg).
 # Grok Build's `monitor` tool runs the watcher with $GROK_SESSION_ID unset, so
@@ -1454,7 +1456,9 @@ _agmsg_watch_native_delivery_active() {
     [ "$(agmsg_role_session_get "$_team" "$_agent" team 2>/dev/null)" = "$_team" ] || return 1
     [ "$(agmsg_role_session_get "$_team" "$_agent" agent 2>/dev/null)" = "$_agent" ] || return 1
     [ "$(agmsg_role_session_get "$_team" "$_agent" type 2>/dev/null)" = claude-code ] || return 1
-    [ -n "$(agmsg_role_session_get "$_team" "$_agent" messaging_socket 2>/dev/null)" ] || return 1
+    # The seat-destination reader (#2095): the same answer delivery status,
+    # team.sh and doctor give for this record.
+    [ "$(agmsg_seat_destination_state "$_team" "$_agent")" = ok ] || return 1
     [ -n "$(agmsg_role_session_get "$_team" "$_agent" claude_config_dir 2>/dev/null)" ] || return 1
     [ "$(agmsg_role_session_get "$_team" "$_agent" project 2>/dev/null)" = "$_canon_project" ] || return 1
   done <<< "$PAIRS"

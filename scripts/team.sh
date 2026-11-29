@@ -306,6 +306,19 @@ _member_status() {
     fi
   fi
   delivery="$(_member_delivery "$type" "$project")"
+  # On agmsgd, a Claude Code member's own record decides whether agmsgd can reach
+  # it (#2095), not the project's mode: the project-level note is replaced by
+  # what that record says.
+  if [ "$type" = claude-code ]; then
+    case "$delivery" in
+      agmsgd\ \(*|agmsgd)
+        # shellcheck disable=SC1091
+        if . "$SCRIPT_DIR/lib/seat-destination.sh" 2>/dev/null; then
+          delivery="agmsgd ($(agmsg_seat_destination_describe "$(agmsg_seat_destination_state "$team" "$agent")" "$agent"))"
+        fi
+        ;;
+    esac
+  fi
   if [ "$_agmsg_pl_rc" -ne 0 ] || ! declare -F agmsg_spawn_path >/dev/null 2>&1; then
     reason=terminal_support_not_loaded
     _emit_unknown_row "$agent" "$type" "$project" unknown "unknown:$reason" \

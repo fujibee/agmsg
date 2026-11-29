@@ -942,9 +942,29 @@ _status_project_on_agmsgd() {   # <type> <project>
   elif [ "${AGMSGD_HEALTH:-}" != ready ]; then
     STATUS_AGMSGD_NOTE="agmsgd is not confirmed running (${AGMSGD_REASON:-unknown}); start it with: agmsg daemon start"
   else
-    STATUS_AGMSGD_NOTE="agmsgd delivers to this project directly; no Monitor is started"
+    STATUS_AGMSGD_NOTE="agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started"
   fi
   return 0
+}
+
+# What agmsgd can actually do for each Claude Code seat of this project (#2095),
+# read from the seat's own record (lib/seat-destination.sh), never from the
+# project's mode alone. Also says when the SessionStart hook that records a
+# session's destination at start, resume and compact is missing.
+_status_claude_code_destinations() {   # <project> <hooks status output>
+  local project="$1" hooks_out="$2" team agent state
+  case "$(printf '%s\n' "$hooks_out" | head -1)" in
+    "mode: off"*)
+      echo "note: this project has no SessionStart hook, so a session that starts, resumes or compacts here does not record where agmsgd can reach it; install it with: agmsg delivery agmsgd"
+      ;;
+  esac
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/lib/seat-destination.sh" 2>/dev/null || return 0
+  while IFS=$'\t' read -r team agent; do
+    [ -n "$team" ] && [ -n "$agent" ] || continue
+    state="$(agmsg_seat_destination_state "$team" "$agent")"
+    printf 'seat %s@%s: %s\n' "$agent" "$team" "$(agmsg_seat_destination_describe "$state" "$agent")"
+  done < <(bash "$SCRIPT_DIR/identities.sh" "$project" claude-code 2>/dev/null || true)
 }
 
 do_status() {
@@ -967,6 +987,9 @@ do_status() {
       hooks_out="$(agmsg_delivery_status "$TYPE" "$PROJECT")"
       printf 'mode: agmsgd (%s)\n' "$STATUS_AGMSGD_NOTE"
       printf '%s\n' "$hooks_out" | sed '1{/^mode: /d;}'
+      if [ "$TYPE" = claude-code ]; then
+        _status_claude_code_destinations "$PROJECT" "$hooks_out"
+      fi
     else
       agmsg_delivery_status "$TYPE" "$PROJECT"
       [ -z "${STATUS_AGMSGD_NOTE:-}" ] || echo "note: $STATUS_AGMSGD_NOTE"

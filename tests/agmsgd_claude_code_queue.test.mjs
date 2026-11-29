@@ -340,6 +340,32 @@ test('Windows pipe: the preflight makes no connection, and an authenticated nudg
   assert.deepEqual(JSON.parse(lines[0]), { type: 'auth', token: 'tok-w' });
 });
 
+// #2095: a seat that was joined and named but never given a destination was
+// only logged (messaging_destination_missing), for days. It gets the same down
+// record as a seat whose socket went away, after the same 10 minutes, and the
+// record goes once a destination is recorded and answers.
+test('a seat with no recorded destination gets a down record after 10 minutes, cleared once it has one', async (t) => {
+  const f = missingSocketFixture(t, () => ({ state: 'unknown', reason: 'unused' }), () => ({ state: 'ok' }));
+  f.state.record = { messaging_socket: '' };
+  await f.channel.pollOnce();
+  assert.equal(`${seatBrief(f.channel).state}/${seatBrief(f.channel).reason}`, 'unaddressable/messaging_destination_missing');
+  assert.equal(f.calls.sets.length, 0);
+  f.state.minutes = 9; await f.channel.pollOnce();
+  assert.equal(f.calls.sets.length, 0);
+  f.state.minutes = 10; await f.channel.pollOnce();
+  assert.equal(f.calls.sets.length, 1);
+  assert.equal(f.calls.sets[0].st, 'down');
+  assert.match(f.calls.sets[0].key, /^agmsgd\.seat\.test-alice-[0-9a-f]{8}$/);
+  assert.match(f.calls.sets[0].reason, /messaging_destination_missing\); messages are stored but not delivered$/);
+  assert.equal(f.calls.sets[0].recovery, 'run /agmsg actas alice in that session');
+  assert.equal(f.calls.sends.length, 0);
+  // actas (or the self-repair) records a destination that answers.
+  f.state.record = {};
+  f.state.minutes = 12; await f.channel.pollOnce();
+  assert.equal(seatBrief(f.channel).state, 'addressable');
+  assert.ok(f.calls.clears.length >= 1);
+});
+
 test('a seat whose hook could not publish a destination is reported with that reason, and the record is read from disk', async (t) => {
   const { root, db, state } = (() => { const f = channelFixture(t); return { root: f.state.options.installRoot, db: f.db, state: f.state }; })();
   const record = (extra) => `team=test\nagent=alice\ntype=claude-code\nproject=${root}\nsession=sess-1\n${extra}`;

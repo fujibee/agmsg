@@ -237,6 +237,11 @@ export function createClaudeCodeQueueChannel({
     }
     if (!record.messaging_socket) {
       saveSeat(book, { seat, state: "unaddressable", reason: "messaging_destination_missing" });
+      // The seat was joined or named, but no session ever recorded where to
+      // reach it. Logged only, this stayed silent for days (#2095): after
+      // downAfterMs it gets the same down record as a seat whose socket went
+      // away, so doctor, session start and senders see it with the recovery.
+      seatUnreachable(team, agent, "down", "messaging_destination_missing");
       return;
     }
     const registeredProjects = registrationProjects(teamConfig, agent);
