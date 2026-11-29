@@ -53,6 +53,7 @@ test("runLoop: after a bounded number of tries it says what to run, waits a minu
   let syncs = 0;
   let cycles = 0;
   const sleeps = [];
+  const records = [];
   const written = [];
   const original = process.stderr.write;
   process.stderr.write = (chunk) => { written.push(String(chunk)); return true; };
@@ -66,9 +67,11 @@ test("runLoop: after a bounded number of tries it says what to run, waits a minu
       },
       escrowSyncCall: async () => { syncs += 1; return 0; },
       sleepCall: async (ms) => { sleeps.push(ms); },
+      recordRefusalCall: async (team, record) => { records.push([team, record.code]); },
       eventCall: async () => {},
     }), /stop/);
   } finally { process.stderr.write = original; }
+  assert.deepEqual(records, [["demo", KEY_IMPORT_REQUIRED]], "status can show it");
   // 40 quick tries, then the wait is a minute and one more try each time: the
   // engine survives well past the bound instead of ending on this error.
   assert.equal(syncs, 45);

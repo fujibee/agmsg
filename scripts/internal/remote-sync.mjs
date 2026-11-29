@@ -4427,6 +4427,13 @@ export async function runLoop(config, options, dependencies = {}) {
           continue;
         }
         if (keyFetchAttempts === KEY_FETCH_LIMIT) {
+          // `remote.sh status` shows a refusal record, so the waiting is visible
+          // there too; the next good cycle clears it.
+          try {
+            await recordRefusalCall(config.local_team, {
+              status: null, code: KEY_IMPORT_REQUIRED, at: nowCall(), endpoint_host: hostOf(config.endpoint),
+            });
+          } catch { /* best-effort */ }
           process.stderr.write(
             `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(config.local_team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
         }
