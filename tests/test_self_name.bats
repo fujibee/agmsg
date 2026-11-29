@@ -1031,10 +1031,15 @@ _heal_joined_count() { grep -c '"member_joined"' "$SKILL_DIR/teams/$1/roster.jso
 JSON
   env -u TMUX -u TMUX_PANE bash "$SKILL_DIR/scripts/join.sh" team gagent grok-build "$proj" >/dev/null
   [ -z "$(ls "$RUN_DIR"/grok-seat.*.json 2>/dev/null)" ]
-  run bash -c 'cd "$1" && env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-g bash "$2/scripts/inbox.sh" team gagent' _ "$proj" "$SKILL_DIR"
+  # RUN_DIR unset, as in a Grok tool shell: the witness path is this install's
+  # own run directory all the same.
+  run bash -c 'cd "$1" && env -u RUN_DIR AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-g bash "$2/scripts/inbox.sh" team gagent' _ "$proj" "$SKILL_DIR"
   [ "$status" -eq 0 ]
   grep -qF 'agmsg: gagent@team had no session witness for this Grok session; wrote it' <<<"$output"
   grep -q '"session_id": "sess-g"' "$RUN_DIR"/grok-seat.*.json
+  # Written from a tool call, inside a turn: past the welcome screen. A Stop hook
+  # installed during this session would not mark it.
+  grep -q '"first_turn_done": true' "$RUN_DIR"/grok-seat.*.json
 }
 
 @test "self-repair: SessionStart of a seat with no registration finds it from its own pane and records it" {
@@ -1070,8 +1075,10 @@ JSON
   (cd "$proj" && env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-old bash "$SKILL_DIR/scripts/inbox.sh" team gagent) >/dev/null 2>&1
   _heal_empty_registrations team gagent
   rm -f "$RUN_DIR"/grok-seat.*.json "$RUN_DIR"/seat-ok.*
-  run bash -c 'cd "$1" && env GROK_SESSION_ID=sess-g2 bash "$2/scripts/internal/grok-session-start.sh" "$1"' _ "$proj" "$SKILL_DIR" <<<'{}'
+  run bash -c 'cd "$1" && env GROK_HOOK_EVENT=SessionStart GROK_SESSION_ID=sess-g2 bash "$2/scripts/internal/grok-session-start.sh" "$1"' _ "$proj" "$SKILL_DIR" <<<'{}'
   [ "$status" -eq 0 ]
   [ "$(_heal_regs team gagent)" = "grok-build|$proj" ]
   grep -q '"session_id": "sess-g2"' "$RUN_DIR"/grok-seat.*.json
+  # From the SessionStart hook the session is still on its welcome screen.
+  grep -q '"first_turn_done": false' "$RUN_DIR"/grok-seat.*.json
 }

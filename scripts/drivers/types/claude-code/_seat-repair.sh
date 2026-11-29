@@ -19,7 +19,7 @@ agmsg_type_seat_repair() {
   local state out rc=0 status_line delivery_line
   [ -n "$sid" ] || return 0
   # shellcheck disable=SC1091
-  . "${SKILL_DIR:-}/scripts/lib/seat-destination.sh" 2>/dev/null || return 0
+  . "${SKILL_DIR:-}/scripts/lib/seat-destination.sh" 2>/dev/null || return 1
   state="$(agmsg_seat_destination_state "$team" "$agent")"
   case "$state" in missing:*) ;; *) return 0 ;; esac
   # shellcheck disable=SC1091
