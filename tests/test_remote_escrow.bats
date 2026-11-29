@@ -349,3 +349,13 @@ path_without_age() {
   [ "$(cat "$BATS_TEST_TMPDIR/r1")" = "$(age-keygen -y "$(_remote_device_identity_file http://origin.example t)")" ]
   [ "$(ls "$CRED_ROOT" | wc -l | tr -d ' ')" = 1 ]
 }
+
+@test "escrow scratch: no name is chosen first and written later, and the device key's scratch sits under the credential directory" {
+  # The opened bundle and the device key are written into directories this code
+  # made itself. A name picked with `mktemp -u` could be taken by someone else
+  # before the write, and a failed write would then delete their file.
+  ! grep -n 'mktemp -u' "$SCRIPTS/remote.sh"
+  grep -q 'mktemp -d "\$CRED_ROOT/.devkey' "$SCRIPTS/remote.sh"
+  # And the key bundle's output file is a fixed child of a private directory.
+  grep -q -- '--out "\$opened_dir/bundle"' "$SCRIPTS/remote.sh"
+}
