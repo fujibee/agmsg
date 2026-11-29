@@ -132,9 +132,18 @@ recorded_endpoint() {
 }
 
 
+# These tests drive the real age tool (the fixture seals the key bundle with it,
+# and the client makes keys with it). A machine without it skips them; the CI job
+# that installs age runs them (it picks up every file that calls skip_if_no_age).
+skip_if_no_age() {
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
+    skip "age/age-keygen not installed"
+}
+
 ESCROW_FEATURES="device-approval,key-escrow"
 
 @test "escrow connect: a new team becomes age-v1, the device key is registered and epoch 1 is sent" {
+  skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
@@ -153,6 +162,7 @@ ESCROW_FEATURES="device-approval,key-escrow"
 }
 
 @test "escrow connect: the same key is accepted again, so the retry command is safe to repeat" {
+  skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
@@ -173,6 +183,7 @@ ESCROW_FEATURES="device-approval,key-escrow"
 }
 
 @test "escrow connect: a team with its own key stays on the manual key and the command says so" {
+  skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   run bash "$SCRIPTS/key.sh" generate testteam
   [ "$status" -eq 0 ]
@@ -184,6 +195,7 @@ ESCROW_FEATURES="device-approval,key-escrow"
 }
 
 @test "escrow connect: --e2ee is the manual path, even on an escrow server" {
+  skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.registrations')" = 0 ]
@@ -192,6 +204,7 @@ ESCROW_FEATURES="device-approval,key-escrow"
 }
 
 @test "escrow connect: a different key already held for epoch 1 stops it, saying so, and starts no engine" {
+  skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_ESCROW_PRELOAD_KEY_ID=someone-elses-key
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 1 ]
@@ -215,6 +228,7 @@ second_machine_pull() {
 }
 
 @test "escrow pull: the key bundle is fetched, opened and imported, and the team unlocks" {
+  skip_if_no_age
   second_machine_pull
   [ "$status" -eq 0 ]
   has "$output" "The team key came from the server's escrow."
@@ -227,6 +241,7 @@ second_machine_pull() {
 }
 
 @test "escrow pull: a digest the server reports that is not the bundle's installs nothing" {
+  skip_if_no_age
   second_machine_pull MOCK_ESCROW_BUNDLE_DIGEST=wrong
   has "$output" "the key bundle's snapshot digest differs from the one the server reported; nothing was installed"
   has "$output" "escrow-install 'cloned'"
@@ -236,6 +251,7 @@ second_machine_pull() {
 }
 
 @test "escrow pull: a bundle whose private key is not the epoch's installs nothing" {
+  skip_if_no_age
   second_machine_pull MOCK_ESCROW_TAMPER=identity
   has "$output" "its key could not be installed from the server"
   [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" ]
@@ -243,6 +259,7 @@ second_machine_pull() {
 }
 
 @test "escrow pull: a server that holds no key for the team says so and installs nothing" {
+  skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_CIPHER_PROFILE=age-v1
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
   has "$output" "the server holds no key for this team yet; nothing was installed."
@@ -257,6 +274,7 @@ second_machine_pull() {
 }
 
 @test "escrow connect: the server is asked once, so a later failing probe cannot turn a listed escrow into a plain team" {
+  skip_if_no_age
   # Every health answer after the first is a 503. Two probes would find escrow
   # on the first and "not offered" on the second.
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_HEALTH_FAIL_AFTER=1
@@ -268,6 +286,7 @@ second_machine_pull() {
 }
 
 @test "escrow connect: a repeat of epoch 1 with the same key id but another public key is not the same key" {
+  skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_ESCROW_EXISTS=samekey_otherrecipient
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 1 ]
@@ -276,6 +295,7 @@ second_machine_pull() {
 }
 
 @test "escrow connect: an answer to the team key that is not the expected one is a failure" {
+  skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_ESCROW_EXISTS=empty
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 1 ]
@@ -300,26 +320,34 @@ path_without_age() {
   printf '%s' "$dir"
 }
 
-@test "escrow connect: without age the command stops first, names what is missing, how to install it and the exact rerun" {
+@test "escrow connect: without age the command stops first, names what is missing and how to install it" {
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   local nopath; nopath="$(path_without_age)"
   PATH="$nopath" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 1 ]
-  has "$output" "agmsg: missing: age age-keygen"
+  has "$output" "agmsg: missing: age"
   has "$output" "agmsg: nothing was sent to the server and nothing was created here."
   has "$output" "agmsg: install (macOS): brew install age"
   has "$output" "agmsg: install (Debian/Ubuntu): sudo apt install age"
   has "$output" "agmsg: install (Fedora): sudo dnf install age"
   has "$output" "agmsg: install (Windows): winget install FiloSottile.age"
+  has "$output" "agmsg: then run again: bash "
+  has "$output" "connect --endpoint '$ENDPOINT' 'testteam'"
   # Nothing asked of the server, nothing made here.
   [ "$(device_state | jq -r '.codes')" = 0 ]
   [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
   [ -z "$(saved_approvals)" ]
-  # The rerun line parses and, with age present, is the command that works.
+}
+
+@test "escrow connect: the rerun line the stop prints is the command that works once age is there" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  local nopath; nopath="$(path_without_age)"
+  PATH="$nopath" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 1 ]
   local rerun
   rerun="$(printf '%s\n' "$output" | sed -n 's/^agmsg: then run again: //p')"
   [ -n "$rerun" ]
-  has "$rerun" "connect --endpoint '$ENDPOINT' 'testteam'"
   run bash -c "$rerun"
   [ "$status" -eq 0 ]
   [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
@@ -335,6 +363,7 @@ path_without_age() {
 }
 
 @test "escrow device key: concurrent first creations end with one key on disk and the same public key for all" {
+  skip_if_no_age
   # shellcheck disable=SC1091
   . "$SCRIPTS/lib/hash.sh"
   CRED_ROOT="$BATS_TEST_TMPDIR/cred"
