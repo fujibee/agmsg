@@ -1121,3 +1121,25 @@ JSON
   grep -qF 'agmsg: this project had no claude-code session hook for agmsgd; installed it' <<<"$output"
   grep -qF "$SKILL_DIR/scripts/session-start.sh" "$proj/.claude/settings.local.json"
 }
+
+@test "self-repair: a Grok type check that fails on the stamped fast path never fails inbox, and drops the stamp" {
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  export GROK_HOME="$BATS_TEST_TMPDIR/grokhome"; mkdir -p "$GROK_HOME"
+  cat > "$GROK_HOME/active_sessions.json" <<JSON
+[ {"session_id": "sess-old", "pid": $$, "pid_start": 1, "cwd": "$proj", "opened_at": "2026-11-29T00:00:00Z"},
+  {"session_id": "sess-new", "pid": 17031, "pid_start": 2, "cwd": "$proj", "opened_at": "2026-11-29T00:01:00Z"} ]
+JSON
+  env -u TMUX -u TMUX_PANE bash "$SKILL_DIR/scripts/join.sh" team gagent grok-build "$proj" >/dev/null
+  # The first session's own inbox writes its witness and stamps the seat.
+  run bash -c 'cd "$1" && env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-old bash "$2/scripts/inbox.sh" team gagent' _ "$proj" "$SKILL_DIR"
+  [ "$status" -eq 0 ]
+  [ -f "$RUN_DIR/seat-ok.team__gagent" ]
+  # A second session acts while the first is alive: the type check fails on the
+  # fast path, the command still succeeds, the witness stays, the stamp goes.
+  run bash -c 'cd "$1" && env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-new bash "$2/scripts/inbox.sh" team gagent' _ "$proj" "$SKILL_DIR"
+  [ "$status" -eq 0 ]
+  grep -qF 'No new messages.' <<<"$output"
+  grep -q '"session_id": "sess-old"' "$RUN_DIR"/grok-seat.*.json
+  [ ! -e "$RUN_DIR/seat-ok.team__gagent" ]
+}

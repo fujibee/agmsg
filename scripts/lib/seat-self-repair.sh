@@ -100,8 +100,11 @@ agmsg_seat_self_repair() {
      && { [ -z "$hookfile" ] || { [ -f "$hookfile" ] && [ ! "$hookfile" -nt "$stamp" ]; }; }; then
     if [ -f "$plug" ]; then
       # shellcheck disable=SC1090
-      . "$plug" 2>/dev/null && declare -F agmsg_type_seat_repair >/dev/null 2>&1 \
-        && agmsg_type_seat_repair "$team" "$agent" "$project" "$sid"
+      if . "$plug" 2>/dev/null && declare -F agmsg_type_seat_repair >/dev/null 2>&1; then
+        # A type state that could not be put right drops the stamp, so the next
+        # action looks at everything again. Never a failure of the caller.
+        agmsg_type_seat_repair "$team" "$agent" "$project" "$sid" || rm -f "$stamp" 2>/dev/null || true
+      fi
     fi
     return 0
   fi
