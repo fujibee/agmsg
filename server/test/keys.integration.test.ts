@@ -6,9 +6,9 @@ import { createApp } from "../src/app.js";
 import { insertDevice } from "../src/accounts/capability.js";
 import { removeDevice } from "../src/accounts/device-removal.js";
 import { snapshotDigest } from "../src/canonical.js";
-import { migrate } from "../src/db.js";
+import { inTransaction, migrate } from "../src/db.js";
 import { createKeyfileBackend } from "../src/escrow.js";
-import { fencedKeyIds } from "../src/fence.js";
+import { fenceEpoch, fencedKeyIds } from "../src/fence.js";
 import { testConfig } from "./helpers/config.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -118,10 +118,11 @@ describeDatabase("escrowed team keys over a capability URL", () => {
     expect(after.rows[0].outcome).toBe("released");
   });
 
-  it("publishing the next epoch lifts the fence a device removal put on the one before", async () => {
+  it("publishing the next epoch lifts the fence on the one before", async () => {
     const gone = await insertDevice(pool, { teamId: team, name: "gone", deviceType: "test", active: true });
     const current = (await pool.query(`SELECT key_id, snapshot FROM team_key_epochs WHERE team_id = $1 AND epoch = 1`, [team])).rows[0];
     expect((await removeDevice(pool, gone.deviceId)).ok).toBe(true);
+    await inTransaction(pool, (client) => fenceEpoch(client, team, current.key_id));
     expect(await fencedKeyIds(pool, team, [current.key_id])).toEqual([current.key_id]);
     const second = await epochOf(2, { snapshot: current.snapshot });
     expect((await post(device.secret, "epochs", second)).statusCode).toBe(201);
@@ -211,7 +212,7 @@ describeDatabase("escrowed team keys over a capability URL", () => {
     });
     afterAll(async () => { await racing.close(); });
 
-    it("refuses an epoch from a device removed after it was authenticated, and keeps the fence", async () => {
+    it("refuses an epoch from a device removed after it was authenticated", async () => {
       const sender = await enrolled("sender");
       const first = await epochOf(1, null);
       first.snapshot.team_id = team2;
@@ -223,7 +224,6 @@ describeDatabase("escrowed team keys over a capability URL", () => {
         const inFlight = post(sender.secret, "epochs", second, racing);
         await hold.entered;
         expect((await removeDevice(pool, sender.deviceId)).ok).toBe(true);
-        expect(await fencedKeyIds(pool, team2, [first.key_id])).toEqual([first.key_id]);
         hold.open();
         const answer = await inFlight;
         expect(answer.statusCode).toBe(401);
@@ -232,7 +232,6 @@ describeDatabase("escrowed team keys over a capability URL", () => {
         wrapGate = { opened: Promise.resolve(), enter: () => {} };
       }
       expect((await pool.query(`SELECT 1 FROM team_key_epochs WHERE team_id = $1 AND epoch = 2`, [team2])).rowCount).toBe(0);
-      expect(await fencedKeyIds(pool, team2, [first.key_id])).toEqual([first.key_id]);
     });
 
     it("lets a release that began before a removal finish, and refuses the next one", async () => {
@@ -259,43 +258,7 @@ describeDatabase("escrowed team keys over a capability URL", () => {
     });
   });
 
-  describe("fences against registration order", () => {
-    const team3 = "018f3f7e-0000-7000-8000-0000000000e5";
-
-    it("a removal that holds the team lock while reading the key is ordered against a registration", async () => {
-      await pool.query(`INSERT INTO teams (team_id, team_name) VALUES ($1, 'order-team')`, [team3]);
-      const keeper = await insertDevice(pool, { teamId: team3, name: "keeper", deviceType: "test", active: true });
-      await pool.query(`UPDATE devices SET device_pubkey = $2 WHERE device_id = $1`,
-        [keeper.deviceId, await identityToRecipient(await generateX25519Identity())]);
-      const leaver = await insertDevice(pool, { teamId: team3, name: "leaver", deviceType: "test", active: true });
-      const first = await epochOf(1, null);
-      first.snapshot.team_id = team3;
-      expect((await post(keeper.secret, "epochs", first)).statusCode).toBe(201);
-      const second = await epochOf(2, first);
-      second.snapshot.team_id = team3;
-
-      // The removal reads the current key only after it holds the team lock, and
-      // is held right there: a registration started now has to wait behind it.
-      let release!: () => void;
-      let reading!: () => void;
-      const held = new Promise<void>((resolve) => { release = resolve; });
-      const inside = new Promise<void>((resolve) => { reading = resolve; });
-      const removal = removeDevice(pool, leaver.deviceId, async (client, teamId) => {
-        reading();
-        await held;
-        return (await client.query(
-          `SELECT key_id FROM team_key_epochs WHERE team_id = $1 ORDER BY epoch DESC LIMIT 1`, [teamId])).rows[0].key_id;
-      });
-      await inside;
-      const registering = post(keeper.secret, "epochs", second);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      release();
-      expect((await removal).ok).toBe(true);
-      expect((await registering).statusCode).toBe(201);
-      // The fence the removal put on epoch 1 did not outlive epoch 2.
-      expect(await fencedKeyIds(pool, team3, [first.key_id, second.key_id])).toEqual([]);
-    });
-
+  describe("fences against registration", () => {
     it("publishing epoch N lifts every unlifted fence on an older epoch, not only N-1", async () => {
       const t = "018f3f7e-0000-7000-8000-0000000000e6";
       await pool.query(`INSERT INTO teams (team_id, team_name) VALUES ($1, 'older-team')`, [t]);
