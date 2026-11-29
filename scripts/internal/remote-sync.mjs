@@ -618,7 +618,9 @@ export async function activateKeyRotations(config) {
 // points it. A literal has no such gap: what is written is where the
 // connection goes. So names stay https-only (`localhost` excepted) and a LAN
 // address over http is allowed, because two machines on a network you control
-// talking over http is ordinary and should not require a tunnel.
+// talking over http is ordinary and should not require a tunnel. A Tailscale
+// tailnet is the same case: its 100.64/10 addresses and its MagicDNS names
+// (*.ts.net, resolvable only inside the tailnet) are accepted over http too.
 //
 // It takes the RAW endpoint, not a parsed hostname, and that is the whole
 // difficulty. `new URL("http://2130706433/").hostname` is "127.0.0.1" — the
@@ -633,11 +635,19 @@ export async function activateKeyRotations(config) {
 const GENERAL_HTTP_REFUSAL =
   "--endpoint must be https://, or http:// to a private IP address " +
   "(10/8, 172.16/12, 192.168/16, 169.254/16, 127/8, ::1, fc00::/7, " +
-  "fe80::/10). Over plaintext http the message bodies of a team synced " +
-  "without encryption cross the network in the clear. Either use https://, " +
-  "or give the LAN IP of the server instead of a name " +
-  "(http://192.168.1.10:8787), or connect with --e2ee so the contents are " +
-  "sealed before they leave this machine.";
+  "fe80::/10), a Tailscale address (100.64/10) or a Tailscale MagicDNS " +
+  "name (<machine>.<tailnet>.ts.net). Over plaintext http the message " +
+  "bodies of a team synced without encryption cross the network in the " +
+  "clear. Either use https://, or give the LAN IP of the server (or its " +
+  "tailnet IP) instead of a name (http://192.168.1.10:8787), or connect with --e2ee so " +
+  "the contents are sealed before they leave this machine.";
+
+// A Tailscale MagicDNS name: one or more DNS labels, then ".ts.net". It
+// resolves only inside the tailnet, so the connection stays on the tailnet's
+// own encrypted tunnel (a Funnel name on the public internet is https anyway).
+// Strict label syntax, so a name merely containing ".ts.net" (a.ts.net.evil.com),
+// the bare domain, or a trailing dot is not one.
+const TS_NET_NAME = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$/;
 
 function rejected(message) {
   return { ok: false, message };
@@ -736,6 +746,7 @@ export function validateEndpoint(rawEndpoint) {
     // written — `01` is not.
     const v4 = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(host);
     if (host === "localhost") return { ok: true };
+    if (!v4 && TS_NET_NAME.test(host)) return { ok: true };  // Tailscale MagicDNS
     if (!v4) return rejected(GENERAL_HTTP_REFUSAL); // a name, or a form needing decoding
     const octets = v4.slice(1).map(Number);
     if (octets.some((o) => o > 255)) return rejected(GENERAL_HTTP_REFUSAL);
@@ -745,6 +756,7 @@ export function validateEndpoint(rawEndpoint) {
     if (a === 172 && b >= 16 && b <= 31) return { ok: true };  // 172.16/12
     if (a === 192 && b === 168) return { ok: true };           // 192.168/16
     if (a === 169 && b === 254) return { ok: true };           // 169.254/16 link-local
+    if (a === 100 && b >= 64 && b <= 127) return { ok: true }; // 100.64/10 Tailscale (CGNAT)
     return rejected(GENERAL_HTTP_REFUSAL);
   }
 

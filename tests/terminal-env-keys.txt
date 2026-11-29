@@ -1,0 +1,35 @@
+# Environment variables that tell agmsg which terminal or agent session it runs
+# in. A fixture that inherits any of them can name, key or record the
+# developer's own pane, or resolve the developer's own session, instead of the
+# fixture's. tests/test_helper.bash (Bats) and tests/fixture-env.mjs (Node) both
+# clear every key listed here, one per line; a test that models a terminal or a
+# session sets the ones it needs itself, against a fake.
+
+# terminals: tmux, herdr
+TMUX
+TMUX_PANE
+TMUX_TMPDIR
+HERDR_ENV
+HERDR_PANE_ID
+HERDR_SOCKET_PATH
+HERDR_WORKSPACE_ID
+HERDR_TAB_ID
+HERDR_SESSION
+HERDR_BIN_PATH
+HERDR_STARTUP_CWD
+# terminals: Orca, the Claude desktop app, Codex Desktop
+TERM_PROGRAM
+ORCA_TERMINAL_HANDLE
+CLAUDE_CODE_ENTRYPOINT
+CODEX_INTERNAL_ORIGINATOR_OVERRIDE
+# an explicit terminal-driver override
+AGMSG_TERMINAL_DRIVER
+# agent sessions
+CLAUDE_CONFIG_DIR
+AGMSG_SESSION_ID
+CLAUDE_CODE_SESSION_ID
+CLAUDE_CODE_HOST_SESSION_ID
+CODEX_THREAD_ID
+CODEX_SESSION_ID
+GROK_SESSION_ID
+GROK_HOOK_EVENT

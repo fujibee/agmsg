@@ -540,6 +540,121 @@ _listen_unix() {   # <path>: a real unix socket node at <path> (no listener need
   [ -z "$(ls "$TEST_SKILL_DIR"/run/ | grep grok-seat-pending || true)" ]
 }
 
+# #2074: lsof 4.95+ prints a unix socket's name as "n<path> type=STREAM", and
+# with kernel.kptr_restrict=1 (the Ubuntu default) every socket address reads
+# 0x0000000000000000, so addresses cannot say which session is connected. Then
+# this session's own socket inodes (fake /proc/<pid>/fd) are matched against the
+# peers of the leader's accepted connections in `ss -xn` (a stub on PATH).
+_hidden_lsof() {   # this session's socket and the leader's, all addresses hidden
+  printf '%s\n' "f17" "n->0x0000000000000000 type=STREAM" > "$TEST_SKILL_DIR/psbin/lsof.17031"
+  printf '%s\n' "f9" "d0x0000000000000000" "n$GROK_HOME/leader.sock type=STREAM" "f10" "d0x0000000000000000" "n->0x0000000000000000 type=STREAM" > "$TEST_SKILL_DIR/psbin/lsof.all"
+}
+_fake_fd_socket() {   # <pid> <fd> <inode>
+  mkdir -p "$TEST_SKILL_DIR/fakeproc/$1/fd"
+  ln -s "socket:[$3]" "$TEST_SKILL_DIR/fakeproc/$1/fd/$2"
+}
+_stub_ss() {   # <lines...>
+  printf '%s\n' "$@" > "$TEST_SKILL_DIR/psbin/ss.out"
+  printf '#!/bin/sh\ncat "$(dirname "$0")/ss.out"\n' > "$TEST_SKILL_DIR/psbin/ss"
+  chmod +x "$TEST_SKILL_DIR/psbin/ss"
+}
+
+@test "grok leader lookup (#2074): hidden socket addresses, this session holds the peer of the leader's connection by inode -> that socket is recorded" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  printf '[cli]\nuse_leader = true\n' > "$GROK_HOME/config.toml"
+  _listen_unix "$GROK_HOME/leader.sock"
+  _stub_ps "17032 17031 /usr/local/bin/grok"
+  _stub_args 17032 "/usr/local/bin/grok agent stdio"
+  _hidden_lsof
+  _fake_fd_socket 17031 4 1656649991
+  _stub_ss "u_str LISTEN 0 5 $GROK_HOME/leader.sock 1656640000 * 0" \
+           "u_str ESTAB 0 0 $GROK_HOME/leader.sock 1656650813 * 1656649991" \
+           "u_str ESTAB 0 0 * 1656649991 * 1656650813"
+  _run_hook grok-session-start.sh "$TEST_SKILL_DIR/fakeproc"
+  [ "$status" -eq 0 ]
+  grep -qF "\"leader_socket\": \"$GROK_HOME/leader.sock\"" "$(_witness)"
+}
+
+@test "grok leader lookup (#2074): hidden socket addresses, no inode of this session is a peer of the leader -> none, never adopted" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  printf '[cli]\nuse_leader = true\n' > "$GROK_HOME/config.toml"
+  _listen_unix "$GROK_HOME/leader.sock"
+  _stub_ps "17032 17031 /usr/local/bin/grok"
+  _stub_args 17032 "/usr/local/bin/grok agent stdio"
+  _hidden_lsof
+  _fake_fd_socket 17031 4 1700000001
+  _stub_ss "u_str ESTAB 0 0 $GROK_HOME/leader.sock 1656650813 * 1656649991"
+  _run_hook grok-session-start.sh "$TEST_SKILL_DIR/fakeproc"
+  [ "$status" -eq 0 ]
+  grep -qF '"leader_socket": ""' "$(_witness)"
+}
+
+@test "grok leader lookup (#2074): hidden socket addresses and no /proc fds to match by inode -> unknown with the reason, never found" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  printf '[cli]\nuse_leader = true\n' > "$GROK_HOME/config.toml"
+  _listen_unix "$GROK_HOME/leader.sock"
+  _stub_ps "17032 17031 /usr/local/bin/grok"
+  _stub_args 17032 "/usr/local/bin/grok agent stdio"
+  _hidden_lsof
+  _fake_fd_socket 17031 4 1656649991
+  # No /proc fd directory for the session at all: nothing to match by inode.
+  _run_hook grok-session-start.sh "$TEST_SKILL_DIR/noproc"
+  [ "$status" -eq 0 ]
+  grep -qF '"leader_socket": ""' "$(_witness)"
+  grep -q "socket addresses are hidden on this host (kernel.kptr_restrict)" "$TEST_SKILL_DIR"/run/grok-seat-pending.*
+}
+
+@test "grok leader lookup (#2074): ss names another socket whose path only contains the leader's -> none, never adopted" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  printf '[cli]\nuse_leader = true\n' > "$GROK_HOME/config.toml"
+  _listen_unix "$GROK_HOME/leader.sock"
+  _stub_ps "17032 17031 /usr/local/bin/grok"
+  _stub_args 17032 "/usr/local/bin/grok agent stdio"
+  _hidden_lsof
+  _fake_fd_socket 17031 4 1656649991
+  # The peer inode is this session's, but the local pathname is not the leader's
+  # path: one has a prefix, the other a suffix.
+  _stub_ss "u_str ESTAB 0 0 /other $GROK_HOME/leader.sock 1656650813 * 1656649991" \
+           "u_str ESTAB 0 0 $GROK_HOME/leader.sock.old 1656650814 * 1656649991"
+  _run_hook grok-session-start.sh "$TEST_SKILL_DIR/fakeproc"
+  [ "$status" -eq 0 ]
+  grep -qF '"leader_socket": ""' "$(_witness)"
+}
+
+@test "grok leader lookup (#2074): a leader path with spaces, padded as ss pads its columns, is matched whole" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  export GROK_HOME="$TEST_SKILL_DIR/grok home"; mkdir -p "$GROK_HOME"
+  write_active_sessions sess1 17031
+  printf '[cli]\nuse_leader = true\n' > "$GROK_HOME/config.toml"
+  _listen_unix "$GROK_HOME/leader.sock"
+  _stub_ps "17032 17031 /usr/local/bin/grok"
+  _stub_args 17032 "/usr/local/bin/grok agent stdio"
+  _hidden_lsof
+  _fake_fd_socket 17031 4 1656649991
+  _stub_ss "u_str ESTAB 0      0                $GROK_HOME/leader.sock 1656650813            * 1656649991   "
+  _run_hook grok-session-start.sh "$TEST_SKILL_DIR/fakeproc"
+  [ "$status" -eq 0 ]
+  grep -qF "\"leader_socket\": \"$GROK_HOME/leader.sock\"" "$(_witness)"
+}
+
+@test "grok leader lookup (#2074): visible addresses with lsof's ' type=STREAM' suffix still match" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  printf '[cli]\nuse_leader = true\n' > "$GROK_HOME/config.toml"
+  _listen_unix "$GROK_HOME/leader.sock"
+  _stub_ps "17032 17031 /usr/local/bin/grok"
+  _stub_args 17032 "/usr/local/bin/grok agent stdio"
+  printf '%s\n' "f17" "n->0xAAA type=STREAM" > "$TEST_SKILL_DIR/psbin/lsof.17031"
+  printf '%s\n' "f9" "d0xAAA" "n$GROK_HOME/leader.sock type=STREAM" "f10" "d0xBBB" "n->0xAAA type=STREAM" > "$TEST_SKILL_DIR/psbin/lsof.all"
+  _run_hook grok-session-start.sh "$TEST_SKILL_DIR/noproc"
+  [ "$status" -eq 0 ]
+  grep -qF "\"leader_socket\": \"$GROK_HOME/leader.sock\"" "$(_witness)"
+}
+
 @test "grok leader lookup: use_leader on, a leader.sock, but lsof lists nothing -> unknown, never none" {
   bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
   write_active_sessions sess1 17031
