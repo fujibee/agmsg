@@ -607,6 +607,40 @@ _stub_ss() {   # <lines...>
   grep -q "socket addresses are hidden on this host (kernel.kptr_restrict)" "$TEST_SKILL_DIR"/run/grok-seat-pending.*
 }
 
+@test "grok leader lookup (#2074): ss names another socket whose path only contains the leader's -> none, never adopted" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  printf '[cli]\nuse_leader = true\n' > "$GROK_HOME/config.toml"
+  _listen_unix "$GROK_HOME/leader.sock"
+  _stub_ps "17032 17031 /usr/local/bin/grok"
+  _stub_args 17032 "/usr/local/bin/grok agent stdio"
+  _hidden_lsof
+  _fake_fd_socket 17031 4 1656649991
+  # The peer inode is this session's, but the local pathname is not the leader's
+  # path: one has a prefix, the other a suffix.
+  _stub_ss "u_str ESTAB 0 0 /other $GROK_HOME/leader.sock 1656650813 * 1656649991" \
+           "u_str ESTAB 0 0 $GROK_HOME/leader.sock.old 1656650814 * 1656649991"
+  _run_hook grok-session-start.sh "$TEST_SKILL_DIR/fakeproc"
+  [ "$status" -eq 0 ]
+  grep -qF '"leader_socket": ""' "$(_witness)"
+}
+
+@test "grok leader lookup (#2074): a leader path with spaces, padded as ss pads its columns, is matched whole" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  export GROK_HOME="$TEST_SKILL_DIR/grok home"; mkdir -p "$GROK_HOME"
+  write_active_sessions sess1 17031
+  printf '[cli]\nuse_leader = true\n' > "$GROK_HOME/config.toml"
+  _listen_unix "$GROK_HOME/leader.sock"
+  _stub_ps "17032 17031 /usr/local/bin/grok"
+  _stub_args 17032 "/usr/local/bin/grok agent stdio"
+  _hidden_lsof
+  _fake_fd_socket 17031 4 1656649991
+  _stub_ss "u_str ESTAB 0      0                $GROK_HOME/leader.sock 1656650813            * 1656649991   "
+  _run_hook grok-session-start.sh "$TEST_SKILL_DIR/fakeproc"
+  [ "$status" -eq 0 ]
+  grep -qF "\"leader_socket\": \"$GROK_HOME/leader.sock\"" "$(_witness)"
+}
+
 @test "grok leader lookup (#2074): visible addresses with lsof's ' type=STREAM' suffix still match" {
   bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
   write_active_sessions sess1 17031

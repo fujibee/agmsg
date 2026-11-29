@@ -219,7 +219,7 @@ _agmsg_grok_addresses_hidden() {
 # "<sock> <inode> * <peer inode>". The path is matched as a whole, so one with
 # spaces is still found. 0 connected, 1 not connected, 2 could not tell.
 _agmsg_grok_leader_peer_by_inode() {   # <session_pid> <sock>
-  local pid="$1" sock="$2" procdir="${AGMSG_GROK_PROC_DIR:-/proc}" fds ss_out line rest inode star peer mine=" "
+  local pid="$1" sock="$2" procdir="${AGMSG_GROK_PROC_DIR:-/proc}" fds ss_out line rest inode peer mine=" "
   [ -d "$procdir/$pid/fd" ] || return 2
   command -v ss >/dev/null 2>&1 || return 2
   fds="$(ls -l "$procdir/$pid/fd" 2>/dev/null)" || return 2
@@ -229,13 +229,23 @@ _agmsg_grok_leader_peer_by_inode() {   # <session_pid> <sock>
 $fds
 FDS_END
   ss_out="$(ss -xn 2>/dev/null)" || return 2
+  local local_addr _netid _state _rq _sq re='^(.*[^ ]) +([0-9]+) +\* +([0-9]+) *$'
   while IFS= read -r line; do
-    case "$line" in *" $sock "*) ;; *) continue ;; esac
-    rest="${line#* "$sock" }"
-    read -r inode star peer _ <<EOF_SS
-$rest
+    # Netid, State, Recv-Q and Send-Q are fixed single tokens; what follows is
+    # "<local address> <local inode> <peer address> <peer inode>". A connection
+    # the leader accepted has "*" as its peer address, so the last three tokens
+    # are "<inode> * <peer inode>" and everything before them is the local
+    # pathname, compared whole (a name that merely ends or starts with the
+    # leader's path is another socket).
+    read -r _netid _state _rq _sq rest <<EOF_SS
+$line
 EOF_SS
-    [ -n "$peer" ] || continue
+    [[ $rest =~ $re ]] || continue
+    local_addr="${BASH_REMATCH[1]}"
+    inode="${BASH_REMATCH[2]}"
+    peer="${BASH_REMATCH[3]}"
+    [ "$local_addr" = "$sock" ] || continue
+    [ -n "$inode" ] || continue
     case "$mine" in *" $peer "*) return 0 ;; esac
   done <<SS_END
 $ss_out
