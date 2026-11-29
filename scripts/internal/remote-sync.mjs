@@ -1222,22 +1222,27 @@ async function provisionLocalAgeSnapshot(config, rotation) {
   return true;
 }
 
-export async function exportAgeSnapshot(args) {
-  const team = requireName(args.team, "team");
+// Every epoch's snapshot this machine holds, oldest first (the first epoch is
+// the whole chain before any sync configuration exists).
+async function localSnapshotChain(team) {
   const bytes = await readBoundedAuthorityFile(
     teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
   const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  let snapshot;
   try {
     const config = await readStoredSyncConfig(team);
     if (config.cipher_profile !== "age-v1") throw new Error("team is not configured for age-v1");
     validateAgeConfiguration(config);
     await validateRetainedAgeCheckpoint(config);
-    snapshot = ageSnapshotChain(config.age_v1).at(-1);
+    return ageSnapshotChain(config.age_v1);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    snapshot = initialAgeSnapshot(teamConfig, team);
+    return [initialAgeSnapshot(teamConfig, team)];
   }
+}
+
+export async function exportAgeSnapshot(args) {
+  const team = requireName(args.team, "team");
+  const snapshot = (await localSnapshotChain(team)).at(-1);
   const canonical = canonicalJson(snapshot);
   const outputPath = args.out ? resolve(args.out) : null;
   if (outputPath) {
@@ -4402,9 +4407,10 @@ export async function runLoop(config, options, dependencies = {}) {
       // Another machine rotated the team key and this one does not hold the new
       // one yet. The server keeps a copy for a team that uses its key escrow:
       // fetch it (this engine then reloads its configuration and goes on), or
-      // ask again shortly. After a bounded number of tries it says what to run
-      // and falls back to the long wait below. Nothing queued is dropped.
-      if (error?.code === KEY_IMPORT_REQUIRED && keyFetchAttempts < KEY_FETCH_LIMIT) {
+      // ask again. The first KEY_FETCH_LIMIT tries are KEY_FETCH_WAIT_MS apart;
+      // after that it says once what to run and asks once a minute, because the
+      // key may still arrive and the engine must not end while messages wait.
+      if (error?.code === KEY_IMPORT_REQUIRED) {
         keyFetchAttempts += 1;
         const status = await escrowSyncCall(config.local_team, true);
         try { await eventCall("escrow.fetch", { attempt: keyFetchAttempts, status }); } catch { /* best-effort */ }
@@ -4420,12 +4426,12 @@ export async function runLoop(config, options, dependencies = {}) {
           }
           continue;
         }
-        await sleepCall(KEY_FETCH_WAIT_MS);
+        if (keyFetchAttempts === KEY_FETCH_LIMIT) {
+          process.stderr.write(
+            `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(config.local_team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
+        }
+        await sleepCall(keyFetchAttempts >= KEY_FETCH_LIMIT ? MAX_BACKOFF_MS : KEY_FETCH_WAIT_MS);
         continue;
-      }
-      if (error?.code === KEY_IMPORT_REQUIRED) {
-        process.stderr.write(
-          `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(config.local_team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
       }
       if (isRefusalCall(error)) {
         try {
@@ -5442,16 +5448,31 @@ const AGE_SECRET_KEY_LINE = /^AGE-SECRET-KEY-[0-9A-Z]+$/u;
 export async function escrowEpochBody(args) {
   const epoch = Number(args.epoch);
   if (!Number.isInteger(epoch) || epoch < 1) throw new Error("escrow-epoch-body requires --epoch >= 1");
-  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(args["key-id"] ?? "")) throw new Error("escrow-epoch-body requires a valid --key-id");
-  if (!/^age1[0-9a-z]{58}$/u.test(args.recipient ?? "")) throw new Error("escrow-epoch-body requires a valid --recipient");
-  if (!args.identity || !args.snapshot) throw new Error("escrow-epoch-body requires --identity and --snapshot");
-  const identityLines = (await readFile(resolve(args.identity), "utf8")).split("\n")
+  let keyId = args["key-id"];
+  let recipient = args.recipient;
+  let identityPath = args.identity;
+  let snapshot;
+  if (args.team !== undefined) {
+    // The epoch's own snapshot, key and recipient from this machine's chain, so
+    // a run that stopped part way can send the epochs that are missing in order.
+    const team = requireName(args.team, "team");
+    snapshot = (await localSnapshotChain(team))[epoch - 1];
+    if (!snapshot) throw new Error(`this machine holds no epoch ${epoch} for the team`);
+    const entry = snapshot.history.at(-1);
+    keyId = entry.key_id;
+    recipient = entry.recipients?.[0];
+    identityPath = replacementIdentityPath(team, keyId);
+  } else {
+    if (!args.identity || !args.snapshot) throw new Error("escrow-epoch-body requires --identity and --snapshot");
+  }
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(keyId ?? "")) throw new Error("escrow-epoch-body requires a valid --key-id");
+  if (!/^age1[0-9a-z]{58}$/u.test(recipient ?? "")) throw new Error("escrow-epoch-body requires a valid --recipient");
+  const identityLines = (await readFile(resolve(identityPath), "utf8")).split("\n")
     .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
   if (identityLines.length !== 1) throw new Error("the key file does not hold exactly one age identity");
-  const snapshotText = await readFile(resolve(args.snapshot), "utf8");
-  const snapshot = parseStrictJson(snapshotText);
+  if (snapshot === undefined) snapshot = parseStrictJson(await readFile(resolve(args.snapshot), "utf8"));
   process.stdout.write(`${canonicalJson({
-    epoch, key_id: args["key-id"], recipient: args.recipient, identity: identityLines[0], snapshot,
+    epoch, key_id: keyId, recipient, identity: identityLines[0], snapshot,
   })}\n`);
 }
 

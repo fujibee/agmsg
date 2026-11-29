@@ -49,29 +49,36 @@ test("runLoop: when the new key was installed the engine reloads its configurati
   assert.deepEqual(sleeps, []);
 });
 
-test("runLoop: after a bounded number of tries it says what to run and stops asking", async () => {
+test("runLoop: after a bounded number of tries it says what to run, waits a minute, and does not end (default classifiers)", async () => {
   let syncs = 0;
   let cycles = 0;
+  const sleeps = [];
   const written = [];
   const original = process.stderr.write;
   process.stderr.write = (chunk) => { written.push(String(chunk)); return true; };
   try {
     await assert.rejects(() => runLoop(config, {}, {
       collectInstallBaselineCall: async () => null,
-      cycleCall: async () => { cycles += 1; if (cycles <= 41) throw importRequired(); throw stopError(); },
+      cycleCall: async () => {
+        cycles += 1;
+        if (cycles <= 45) throw importRequired();
+        throw stopError();
+      },
       escrowSyncCall: async () => { syncs += 1; return 0; },
-      sleepCall: async () => {},
-      isRetryableCall: () => false,
-      isRefusalCall: (error) => error.code === KEY_IMPORT_REQUIRED,
-      recordRefusalCall: async () => {},
+      sleepCall: async (ms) => { sleeps.push(ms); },
       eventCall: async () => {},
     }), /stop/);
   } finally { process.stderr.write = original; }
-  assert.equal(syncs, 40);
-  const line = written.find((text) => text.includes("could not get the new key"));
-  assert.ok(line, "a stated line names what happened");
-  assert.match(line, /escrow-install/u);
-  assert.match(line, /sync start/u);
+  // 40 quick tries, then the wait is a minute and one more try each time: the
+  // engine survives well past the bound instead of ending on this error.
+  assert.equal(syncs, 45);
+  assert.equal(sleeps.filter((ms) => ms === 60000).length, 6);
+  assert.equal(sleeps.filter((ms) => ms === 3000).length, 39);
+  const lines = written.filter((text) => text.includes("could not get the new key"));
+  assert.equal(lines.length, 1, "said once");
+  assert.ok(lines.length >= 1, "a stated line names what happened");
+  assert.match(lines[0], /escrow-install/u);
+  assert.match(lines[0], /sync start/u);
 });
 
 test("runLoop: after a key rotation becomes effective the newest epoch is sent once", async () => {
