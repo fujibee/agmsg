@@ -32,8 +32,10 @@ export async function teamsNeedingRotation(pool: Pool): Promise<string[]> {
  *   rotated  the next epoch is stored and the fence is lifted;
  *   idle     nothing to do (no epoch, no live fence, or a client got there first);
  *   blocked  a new epoch cannot start yet: its first sequence would not come
- *            after the previous epoch's, which a client refuses. The fence stays
- *            and the next epoch has to come from a client (POST /v1/keys/epochs).
+ *            after the previous epoch's, which a client refuses. Nothing is
+ *            refused meanwhile: the first write of that epoch goes out under the
+ *            current key (see assertNotFenced) and kicks the rotator, which then
+ *            rotates.
  */
 export async function rotateTeam(
   pool: Pool,
@@ -144,8 +146,8 @@ export function createRotator(options: {
               retry = true;
               once(`blocked:${teamId}`, {
                 event: "key-rotation.blocked", team_id: teamId,
-                reason: "no message since the current epoch began; the next epoch must come from a client",
-              }, "warn");
+                reason: "waiting for the first message of the current epoch; rotation follows it",
+              }, "info");
             }
           } catch (error) {
             retry = true;

@@ -137,8 +137,10 @@ export async function postMessages(
   messages: MessageInput[],
   retentionMaxLiveMessages: bigint | null = null,
   retentionObserver?: (notice: RetentionNotice) => void,
+  onFencedEpochWrite?: () => void,
 ): Promise<Record<string, unknown>> {
   let retentionNotice: RetentionNotice | undefined;
+  let fencedEpochWrite = false;
   const response = await inTransaction(pool, async (client) => {
     const serverId = await serverInstanceId(client);
     const team = await teamRow(client, teamId, true);
@@ -147,7 +149,8 @@ export async function postMessages(
     // takes this same lock) is either fully before this check or fully after
     // the store.
     const binding = { serverInstanceId: serverId, teamId };
-    await assertNotFenced(client, teamId, messages.map((m) => m.envelope.key_id), binding);
+    fencedEpochWrite = await assertNotFenced(
+      client, teamId, messages.map((m) => m.envelope.key_id), BigInt(team.current_seq), binding);
 
     const firstById = new Map<string, MessageInput>();
     for (const message of messages) {
@@ -401,6 +404,7 @@ export async function postMessages(
     };
   });
   if (retentionNotice) retentionObserver?.(retentionNotice);
+  if (fencedEpochWrite) onFencedEpochWrite?.();
   return response;
 }
 

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { Decrypter, generateX25519Identity, identityToRecipient } from "age-encryption";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -148,20 +148,61 @@ describeDatabase("step 2 of device removal: the next epoch", () => {
     expect(await teamsNeedingRotation(pool)).not.toContain(t.teamId);
   });
 
-  it("keeps the fence and says so once when no message has followed the current epoch", async () => {
+  const post = (secret: string, keyId: string) => app.inject({
+    method: "POST", url: `/t/${secret}/v1/messages`, headers: json,
+    payload: { messages: [{
+      id: randomUUID(),
+      envelope: { v: 1, cipher: "age-v1", key_id: keyId, blob: Buffer.from("x").toString("base64") },
+    }] },
+  });
+
+  it("lets the first message of an empty epoch go out under the old key, then rotates right after it", async () => {
     const t = await team(0);
     await removeDevice(pool, t.leaver.deviceId);
+    // Nothing can rotate yet: the next epoch must begin after a message.
     expect(await rotateTeam(pool, backend, t.teamId)).toBe("blocked");
     expect((await epochs(t.teamId)).length).toBe(1);
     expect(await fencedKeyIds(pool, t.teamId, [t.keyId])).toEqual([t.keyId]);
 
+    const first = await post(t.keeper.secret, t.keyId);
+    expect(first.statusCode).toBe(200);
+    await until(async () => (await epochs(t.teamId)).length === 2);
+    const rows = await epochs(t.teamId);
+    expect(rows[1].snapshot.history.at(-1).effective_from_seq).toBe("2");
+    expect(await fencedKeyIds(pool, t.teamId, [t.keyId])).toEqual([]);
+    expect(await teamsNeedingRotation(pool)).not.toContain(t.teamId);
+    // The chain the server wrote still passes the client's own validator.
+    const snapshots = rows.map((row) => row.snapshot);
+    expect(() => validateAgeConfiguration({
+      server_instance_id: serverId, remote_team_id: t.teamId,
+      age_v1: {
+        epoch_snapshots: snapshots, age_version: "test",
+        identity_files: Object.fromEntries(snapshots.at(-1).history.map((h: { key_id: string }) => [h.key_id, "x"])),
+        checkpoint: {
+          epoch_revision: snapshots.at(-1).epoch_revision, writer_generation: snapshots.at(-1).writer_generation,
+          snapshot_sha256: ageSnapshotDigest(snapshots.at(-1)), confirmed_at: new Date().toISOString(),
+        },
+      },
+    })).not.toThrow();
+  });
+
+  it("still pauses a write under the old key once the epoch holds a message and rotation has not run", async () => {
+    const t = await team(1);
+    await removeDevice(pool, t.leaver.deviceId);
+    const refused = await post(t.keeper.secret, t.keyId);
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().error.code).toBe("epoch-fenced");
+  });
+
+  it("says once, without refusing anything, that it is waiting for the first message of the epoch", async () => {
+    const t = await team(0);
+    await removeDevice(pool, t.leaver.deviceId);
     lines.length = 0;
     const rotator = createRotator({ pool, backend, log, retryMs: 20 });
     await rotator.start();
     await new Promise((resolve) => setTimeout(resolve, 120));
     rotator.stop();
     expect(lines.filter((line) => (line as { event: string }).event === "key-rotation.blocked")).toHaveLength(1);
-    // A client publishing the next epoch is still how this team recovers.
     expect((await epochs(t.teamId)).length).toBe(1);
   });
 

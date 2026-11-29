@@ -153,7 +153,10 @@ export function createApp(
       app.addHook("onClose", async () => { rotator.stop(); });
     }
     void app.register(registerDeviceRoutes, { pool, config, onRemoved: () => { void rotator?.kick(); } });
-    void app.register(registerCapabilityScope, { pool, config, dataPlane, escrow: options.escrow ?? null });
+    void app.register(registerCapabilityScope, {
+      pool, config, dataPlane, escrow: options.escrow ?? null,
+      onFencedEpochWrite: () => { void rotator?.kick(); },
+    });
   } else {
     void app.register(dataPlane, { pool, config });
   }
@@ -177,9 +180,9 @@ export function createApp(
 // asynchronously).
 async function dataPlaneRoutes(
   app: FastifyInstance,
-  opts: { pool: Pool; config: Config },
+  opts: { pool: Pool; config: Config; onFencedEpochWrite?: () => void },
 ): Promise<void> {
-  const { pool, config } = opts;
+  const { pool, config, onFencedEpochWrite } = opts;
   const limits = limitsFor(config);
   app.removeContentTypeParser("application/json");
   app.addContentTypeParser(
@@ -243,7 +246,7 @@ async function dataPlaneRoutes(
       config.retentionMaxLiveMessages, (notice) => {
         app.log.info({ event: "retention.applied", ...notice },
           "automatic live-message retention applied");
-      });
+      }, onFencedEpochWrite);
   });
 
   app.post("/v1/read-state/sync", { bodyLimit: MAX_REQUEST_BYTES }, async (request, reply) => {
