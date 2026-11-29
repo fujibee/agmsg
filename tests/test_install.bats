@@ -493,6 +493,91 @@ _pid_gone_harness() {   # <kill message>
   [ ! -e "$shim" ]
 }
 
+# Every path under FAKE_HOME with its content checksum (directories and
+# symlinks by name), sorted: two equal snapshots mean nothing was changed.
+_uninstall_tree_snapshot() {
+  (cd "$FAKE_HOME" && find . -print | LC_ALL=C sort | while IFS= read -r p; do
+    if [ -f "$p" ] && [ ! -L "$p" ]; then printf '%s %s\n' "$(cksum <"$p")" "$p"
+    else printf 'node %s\n' "$p"; fi
+  done)
+}
+
+# One install with something in every place uninstall removes from: the
+# global command, a joined project's hooks, the Codex writable_roots, the
+# OpenCode/Hermes/Grok Build skill files and the shim.
+_uninstall_prompt_fixture() {
+  mkdir -p "$FAKE_HOME/.claude" "$FAKE_HOME/.codex" \
+    "$FAKE_HOME/.config/opencode" "$FAKE_HOME/.hermes" "$FAKE_HOME/.grok"
+  printf 'model = "gpt-test"\n' > "$FAKE_HOME/.codex/config.toml"
+  HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$REPO_ROOT/install.sh" >/dev/null
+  PROJECT="$FAKE_HOME/project"
+  mkdir -p "$PROJECT"
+  bash "$SK/scripts/join.sh" myteam alice claude-code "$PROJECT" >/dev/null
+  HOME="$FAKE_HOME" bash "$SK/scripts/delivery.sh" set turn claude-code "$PROJECT" >/dev/null
+  _plant_own_shim
+  [ -f "$FAKE_HOME/.claude/commands/agmsg.md" ]
+  grep -qF "$SK/" "$PROJECT/.claude/settings.local.json"
+  grep -qF "/.agmsg/agmsg/" "$FAKE_HOME/.codex/config.toml"
+  [ -f "$FAKE_HOME/.config/opencode/skills/agmsg/SKILL.md" ]
+}
+
+@test "uninstall: with no answer to the question (stdin /dev/null), nothing is changed (#2044)" {
+  # The question used to come after the commands, hooks, skill copies and
+  # shim were removed, and the Codex writable_roots and the other skill files
+  # went after it whatever the answer.
+  _uninstall_prompt_fixture
+  local before after
+  before="$(_uninstall_tree_snapshot)"
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" </dev/null
+  [ "$status" -eq 0 ]
+  grep -qF "Aborted. Nothing was changed." <<<"$output"
+  after="$(_uninstall_tree_snapshot)"
+  [ "$before" = "$after" ]
+}
+
+@test "uninstall: answering n to the install question changes nothing, --keep-data included (#2044)" {
+  _uninstall_prompt_fixture
+  local before after
+  before="$(_uninstall_tree_snapshot)"
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" <<<"n"
+  [ "$status" -eq 0 ]
+  grep -qF "Aborted. Nothing was changed." <<<"$output"
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" --keep-data <<<"n"
+  [ "$status" -eq 0 ]
+  grep -qF "Aborted. Nothing was changed." <<<"$output"
+  # --keep-data has no data question to ask.
+  refute grep -qF "Also remove its DB" <<<"$output"
+  after="$(_uninstall_tree_snapshot)"
+  [ "$before" = "$after" ]
+}
+
+@test "uninstall: y then n removes the install everywhere and keeps its DB and teams (#2044)" {
+  _uninstall_prompt_fixture
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" <<<$'y\nn'
+  [ "$status" -eq 0 ]
+  grep -qF "Also remove its DB (message history) and teams?" <<<"$output"
+  [ ! -e "$SK/scripts" ]
+  [ ! -f "$FAKE_HOME/.claude/commands/agmsg.md" ]
+  refute grep -qF "$SK/" "$PROJECT/.claude/settings.local.json"
+  refute grep -qF "/.agmsg/agmsg/" "$FAKE_HOME/.codex/config.toml"
+  [ ! -f "$FAKE_HOME/.config/opencode/skills/agmsg/SKILL.md" ]
+  [ -d "$SK/teams" ] || [ -d "$FAKE_HOME/.agmsg/agmsg/teams" ]
+  [ -d "$SK/db" ] || [ -d "$FAKE_HOME/.agmsg/agmsg/db" ]
+}
+
+@test "uninstall: y then y removes the install and its DB and teams, asked once each (#2044)" {
+  _uninstall_prompt_fixture
+  run env HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" bash "$SK/uninstall.sh" <<<$'y\ny'
+  [ "$status" -eq 0 ]
+  [ "$(grep -o "(y/n)" <<<"$output" | wc -l | tr -d " ")" -eq 2 ]
+  refute grep -qF "including DB and teams" <<<"$output"
+  [ ! -e "$SK/scripts" ]
+  [ ! -e "$SK/teams" ]
+  [ ! -e "$FAKE_HOME/.agmsg/agmsg/teams" ]
+  [ ! -f "$FAKE_HOME/.claude/commands/agmsg.md" ]
+}
+
+
 @test "uninstall: removes only the targeted install, leaving a second install's command, project hooks/commands, and writable_roots in place (#1400)" {
   # Ran uninstall.sh removed EVERY ~/.agents/skills/*/ install on the machine,
   # not just its own -- a throwaway --cmd install's uninstall wiped every
@@ -3637,6 +3722,51 @@ CYG
   # destinations under the real HOME.
   [ ! -e "$real/.agents" ]
   [ ! -e "$real/.claude/commands/agmsg.md" ]
+}
+
+@test "install.sh / uninstall.sh: AGMSG_INSTALL_HOME without CODEX_HOME edits the relocated Codex config, never the real one (#2059)" {
+  local real="$FAKE_HOME/real-home" dest="$FAKE_HOME/install-home"
+  mkdir -p "$real/.codex" "$dest/.codex"
+  printf 'model = "real"\n' > "$real/.codex/config.toml"
+  printf 'model = "dest"\n' > "$dest/.codex/config.toml"
+  local before; before="$(cksum < "$real/.codex/config.toml")"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$(cksum < "$real/.codex/config.toml")" = "$before" ]
+  [ ! -e "$real/.codex/config.toml.bak" ]
+  grep -qF "$dest/.agents/skills/agmsg/.install-op" "$dest/.codex/config.toml"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$dest/.agents/skills/agmsg/uninstall.sh" --yes
+  [ "$(cksum < "$real/.codex/config.toml")" = "$before" ]
+  refute grep -qF "$dest/.agents/skills/agmsg" "$dest/.codex/config.toml"
+}
+
+@test "install.sh: AGMSG_INSTALL_HOME with no relocated Codex config leaves the real one alone (#2059)" {
+  local real="$FAKE_HOME/real-home" dest="$FAKE_HOME/install-home"
+  mkdir -p "$real/.codex" "$dest"
+  printf 'model = "real"\n' > "$real/.codex/config.toml"
+  local before; before="$(cksum < "$real/.codex/config.toml")"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$(cksum < "$real/.codex/config.toml")" = "$before" ]
+  [ ! -e "$real/.codex/config.toml.bak" ]
+  [ ! -e "$dest/.codex" ]
+}
+
+@test "install.sh: an explicit CODEX_HOME still wins over AGMSG_INSTALL_HOME (#2059)" {
+  local real="$FAKE_HOME/real-home" dest="$FAKE_HOME/install-home" profile="$FAKE_HOME/profile"
+  mkdir -p "$real/.codex" "$dest/.codex" "$profile"
+  printf 'model = "real"\n' > "$real/.codex/config.toml"
+  printf 'model = "dest"\n' > "$dest/.codex/config.toml"
+  printf 'model = "profile"\n' > "$profile/config.toml"
+  local real_before dest_before
+  real_before="$(cksum < "$real/.codex/config.toml")"
+  dest_before="$(cksum < "$dest/.codex/config.toml")"
+
+  HOME="$real" AGMSG_INSTALL_HOME="$dest" CODEX_HOME="$profile" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  grep -qF "$dest/.agents/skills/agmsg/.install-op" "$profile/config.toml"
+  [ "$(cksum < "$real/.codex/config.toml")" = "$real_before" ]
+  [ "$(cksum < "$dest/.codex/config.toml")" = "$dest_before" ]
 }
 
 @test "install.sh / uninstall.sh: AGMSG_INSTALL_HOME unset behaves exactly like before (writes to HOME)" {
