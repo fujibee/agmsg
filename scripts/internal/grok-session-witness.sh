@@ -202,8 +202,49 @@ EOF_GROK_PAIRS
 # unknown), every Stop re-runs this, so "once per session" holds only when it resolves.
 # A leader socket existing is not the evidence: another TUI's leader can
 # listen there while this session never attached to it.
+# True when every given lsof device address is all zeros (hidden by the kernel).
+_agmsg_grok_addresses_hidden() {
+  local a
+  [ "$#" -gt 0 ] || return 1
+  for a in "$@"; do
+    case "$a" in 0x*) a="${a#0x}" ;; esac
+    case "$a" in ''|*[!0]*) return 1 ;; esac
+  done
+  return 0
+}
+
+# Whether <pid> holds the other end of a connection the leader accepted on
+# <sock>, by socket inode: this session's sockets come from <proc>/<pid>/fd
+# (socket:[N]), the leader side's peers from `ss -xn`, whose accepted lines read
+# "<sock> <inode> * <peer inode>". The path is matched as a whole, so one with
+# spaces is still found. 0 connected, 1 not connected, 2 could not tell.
+_agmsg_grok_leader_peer_by_inode() {   # <session_pid> <sock>
+  local pid="$1" sock="$2" procdir="${AGMSG_GROK_PROC_DIR:-/proc}" fds ss_out line rest inode star peer mine=" "
+  [ -d "$procdir/$pid/fd" ] || return 2
+  command -v ss >/dev/null 2>&1 || return 2
+  fds="$(ls -l "$procdir/$pid/fd" 2>/dev/null)" || return 2
+  while IFS= read -r line; do
+    case "$line" in *"socket:["*"]"*) rest="${line##*socket:[}"; mine="$mine${rest%%]*} " ;; esac
+  done <<FDS_END
+$fds
+FDS_END
+  ss_out="$(ss -xn 2>/dev/null)" || return 2
+  while IFS= read -r line; do
+    case "$line" in *" $sock "*) ;; *) continue ;; esac
+    rest="${line#* "$sock" }"
+    read -r inode star peer _ <<EOF_SS
+$rest
+EOF_SS
+    [ -n "$peer" ] || continue
+    case "$mine" in *" $peer "*) return 0 ;; esac
+  done <<SS_END
+$ss_out
+SS_END
+  return 1
+}
+
 _agmsg_grok_shared_leader_socket() {   # <session_pid> <grok_home>
-  local pid="$1" grok_home="$2" cfg scan rc=0 sock own own_rc=0 peers all dev line leader_devs="" p
+  local pid="$1" grok_home="$2" cfg scan rc=0 sock own own_rc=0 peers all dev line leader_devs="" p name
   declare -F agmsg_grok_use_leader_scan >/dev/null 2>&1 || source "${SCRIPT_DIR:?SCRIPT_DIR is not set}/lib/grok-config.sh"
   cfg="$grok_home/config.toml"
   sock="$grok_home/leader.sock"
@@ -229,15 +270,19 @@ _agmsg_grok_shared_leader_socket() {   # <session_pid> <grok_home>
   # NOTHING printed (no stderr either) is the clean "no sockets" case, so no
   # peer; any other exit, or exit 1 with text (a warning or a denial), is
   # "could not tell" -- never folded into "not connected".
-  own="$(lsof -a -p "$pid" -U -Fn 2>&1)" || own_rc=$?
+  # -w: lsof's own warnings about unrelated file systems (fuse, overlay, nsfs on
+  # a Linux desktop) would otherwise read as "could not tell" here.
+  own="$(lsof -w -a -p "$pid" -U -Fn 2>&1)" || own_rc=$?
   if [ "$own_rc" -gt 1 ] || { [ "$own_rc" -eq 1 ] && [ -n "$own" ]; }; then
     printf 'unknown\ncould not read this grok session'"'"'s own sockets (lsof exit %s) to tell whether it is connected to the leader at %s\n' "$own_rc" "$sock"
     return 0
   fi
-  peers="$(printf '%s\n' "$own" | sed -n 's/^n->\(.*\)$/\1/p')"
+  # lsof 4.95 and later print a unix socket's name with a " type=STREAM" suffix
+  # (#2074), so only the address before any space is the peer.
+  peers="$(printf '%s\n' "$own" | sed -n 's/^n->\([^ ]*\).*$/\1/p')"
   # Every unix socket: the ones NAMED the leader's socket path, by their own
   # address (the leader's accepted connections; one is each client's peer).
-  all="$(lsof -U -Fdn 2>/dev/null)" || all=""
+  all="$(lsof -w -U -Fdn 2>/dev/null)" || all=""
   if [ -z "$all" ]; then
     printf 'unknown\ncould not list unix sockets (lsof) to tell whether this grok session is connected to the leader at %s\n' "$sock"
     return 0
@@ -247,12 +292,27 @@ _agmsg_grok_shared_leader_socket() {   # <session_pid> <grok_home>
     case "$line" in
       f*) dev="" ;;
       d*) dev="${line#d}" ;;
-      n*) if [ "${line#n}" = "$sock" ] && [ -n "$dev" ]; then leader_devs="$leader_devs $dev "; fi ;;
+      n*) name="${line#n}"; name="${name% type=*}"
+          if [ "$name" = "$sock" ] && [ -n "$dev" ]; then leader_devs="$leader_devs $dev "; fi ;;
     esac
   done <<LSOF_END
 $all
 LSOF_END
   [ -n "$leader_devs" ] || { printf 'unknown\nno process was found holding %s, so this grok session cannot be shown connected to a leader\n' "$sock"; return 0; }
+  # Kernel socket addresses hidden (kernel.kptr_restrict, the Ubuntu default):
+  # every address reads 0x0, so matching them would call any session connected
+  # whenever any leader runs (#2074). The connection is then told by socket
+  # inode instead, from this session's own fds and the leader side's peers.
+  if _agmsg_grok_addresses_hidden $leader_devs; then
+    local by_inode=0
+    _agmsg_grok_leader_peer_by_inode "$pid" "$sock" || by_inode=$?
+    case "$by_inode" in
+      0) printf 'found\n%s\n' "$sock" ;;
+      1) printf 'none\n\n' ;;
+      *) printf 'unknown\nsocket addresses are hidden on this host (kernel.kptr_restrict), and this grok session'"'"'s sockets could not be matched to the leader at %s by inode (/proc or ss unavailable)\n' "$sock" ;;
+    esac
+    return 0
+  fi
   for p in $peers; do
     case "$leader_devs" in *" $p "*) printf 'found\n%s\n' "$sock"; return 0 ;; esac
   done
