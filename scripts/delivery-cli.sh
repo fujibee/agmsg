@@ -88,7 +88,7 @@ _mode_label() { case "$1" in monitor) printf 'monitor (legacy)' ;; *) printf '%s
 case "$ACTION" in
   status)
     case "$offer" in
-      agmsgd=on) echo "delivery: agmsgd (on) — notices are delivered directly" ;;
+      agmsgd=on) echo "delivery: agmsgd (on) — notices go directly to each session that has recorded a destination" ;;
       agmsgd=not-running*) echo "delivery: agmsgd (on, but not running: ${offer#*reason=}) — start it with: agmsg delivery agmsgd" ;;
       agmsgd=available) echo "delivery: agmsgd (off) — available; turn it on with: agmsg delivery agmsgd" ;;
       agmsgd=unavailable*) echo "delivery: agmsgd (unavailable) — ${offer#*reason=}" ;;

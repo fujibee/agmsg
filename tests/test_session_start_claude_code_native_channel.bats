@@ -412,6 +412,44 @@ _session_start_with_pid() {   # <sid>
   [ "$(cat "$BATS_TEST_TMPDIR/published")" = '\\.\pipe\LOCAL\cc-msg-ab12|C:\Users\me/.claude|tok-1' ]
 }
 
+# #2095: the shared writer reads the daemon state again. When agmsgd stopped in
+# between, the session is told what the writer found, not what the plug read at
+# its top.
+@test "session-start plug: agmsgd that stopped before the writer ran is reported as not running yet" {
+  run bash -c '
+    set -uo pipefail
+    SKILL_DIR="'"$TEST_SKILL_DIR"'"
+    PROJECT="/tmp/p1"
+    TYPE="claude-code"
+    SESSION_ID="sid-1"
+    PAIRS="T	alice"
+    CLAUDE_CODE_MESSAGING_SOCKET="uds:/tmp/cc-socks/sid-1.sock"
+    CLAUDE_CONFIG_DIR="/tmp/claude-config"
+    . "$SKILL_DIR/scripts/lib/role-session.sh"
+    agmsg_role_session_publish_messaging() { return 0; }
+    agmsg_role_session_get() { echo present; }
+    agmsg_role_session_uuid() { echo "sid-1"; }
+    actas_lock_claim() { echo "ok"; }
+    agmsg_instance_bare_sid() { printf "%s" "$1"; }
+    agmsg_normalize_instance_id() { echo "sid-1.4242"; }
+    agmsg_instance_is_composite() { case "$1" in *.*) return 0 ;; *) return 1 ;; esac; }
+    calls="'"$BATS_TEST_TMPDIR"'/reads"; : > "$calls"
+    agmsg_daemon_read_state() {
+      echo x >> "$calls"
+      AGMSGD_DESIRED=on
+      if [ "$(wc -l < "$calls")" -le 1 ]; then AGMSGD_HEALTH=ready; else AGMSGD_HEALTH=stopped; AGMSGD_REASON=owner_gone; fi
+    }
+    agmsg_daemon_apply_project_choice() { :; }
+    agmsg_claude_code_native_storage_ready() { return 0; }
+    _agmsg_detect_platform() { :; }
+    SKILL_DIR="$SKILL_DIR" . "'"$TEST_SKILL_DIR"'/scripts/drivers/types/claude-code/_session-start.sh"
+    agmsg_session_start
+  '
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd will deliver to it directly once it is running" <<<"$output"
+  refute grep -qF "agmsgd is running and will deliver" <<<"$output"
+}
+
 # 1.6.0 migration: an install that has not turned agmsgd on is told about it
 # once, on a session's screen, and never again; one that has turned it on is
 # never told.

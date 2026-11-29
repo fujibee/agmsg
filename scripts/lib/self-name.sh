@@ -100,6 +100,80 @@ _agmsg_self_name_env_corroborated() {   # <terminal> <id> <team> <agent>
   [ "$seen" = "$want" ]
 }
 
+# The self-repair of #2095: a Claude Code seat whose record has no delivery
+# destination records this session as it, through actas-claim.sh, the same
+# claim and the same writer actas uses.
+#
+# Runs only where the action hook has just PROVED this session is the seat: its
+# pane carries <team>:<agent> and the placement record points at that pane. A
+# session that only names a seat in `from` proves nothing, and join.sh (which
+# may register someone else) never comes here. Further conditions, each cheap:
+#   - this is a Claude Code session (CLAUDE_CODE_SESSION_ID is set) and the seat
+#     is registered as claude-code;
+#   - the seat's record says missing (agmsg_seat_destination_state): a recorded
+#     destination, or a recorded reason it cannot be reached, is left alone;
+#   - the project is on agmsgd and agmsgd is on: a Monitor project's seats and
+#     their actas locks are not touched.
+# A seat held by another live session is never taken over (--no-takeover): it
+# is reported, with the session that can fix it.
+#
+# Never fails the caller. One line on stderr says what happened when it acted.
+_agmsg_self_name_repair_destination() {   # <team> <agent> <type> <project>
+  local team="$1" agent="$2" type="$3" project="$4" state out rc=0 status_line delivery_line
+  [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || return 0
+  [ -z "${_AGMSG_SEAT_DEST_REPAIRING:-}" ] || return 0
+  # shellcheck disable=SC1091
+  . "$SKILL_DIR/scripts/lib/seat-destination.sh" 2>/dev/null || return 0
+  state="$(agmsg_seat_destination_state "$team" "$agent")"
+  case "$state" in missing:*) ;; *) return 0 ;; esac
+  if [ -z "$type" ]; then
+    # shellcheck disable=SC1091
+    . "$SKILL_DIR/scripts/lib/resolve-project.sh" 2>/dev/null \
+      && type="$(agmsg_registered_type "$team" "$agent" 2>/dev/null || true)"
+  fi
+  [ "$type" = claude-code ] || return 0
+  # The project as actas would see it: actas-claim.sh resolves this same
+  # working directory against the registrations itself.
+  if [ -z "$project" ]; then
+    # shellcheck disable=SC1091
+    . "$SKILL_DIR/scripts/lib/resolve-project.sh" 2>/dev/null || return 0
+    project="$(agmsg_resolve_project "$(pwd)" claude-code "$team" 2>/dev/null || pwd)"
+  fi
+  # shellcheck disable=SC1091
+  . "$SKILL_DIR/scripts/lib/daemon-state.sh" 2>/dev/null || return 0
+  # shellcheck disable=SC1091
+  command -v _agmsg_detect_platform >/dev/null 2>&1 || . "$SKILL_DIR/scripts/lib/compat.sh" 2>/dev/null || return 0
+  _agmsg_detect_platform
+  agmsg_daemon_read_state
+  agmsg_daemon_apply_project_choice claude-code "$project"
+  [ "${AGMSGD_DESIRED:-}" = on ] || return 0
+  out="$(_AGMSG_SEAT_DEST_REPAIRING=1 bash "$SKILL_DIR/scripts/actas-claim.sh" \
+    "$project" claude-code "$agent" "$CLAUDE_CODE_SESSION_ID" --no-takeover 2>/dev/null)" || rc=$?
+  status_line="$(printf '%s\n' "$out" | grep -m1 '^status=' || true)"
+  delivery_line="$(printf '%s\n' "$out" | grep -m1 '^delivery=' || true)"
+  case "$status_line" in
+    status=ok*)
+      if [ "$delivery_line" = delivery=native ]; then
+        echo "agmsg: $agent@$team had no delivery destination; this session is now recorded as it, and agmsgd delivers here" >&2
+      else
+        echo "agmsg: $agent@$team had no delivery destination; this session's answer is recorded (${delivery_line:-no delivery line}). Check it with: agmsg delivery status" >&2
+      fi
+      ;;
+    status=not_registered*)
+      # The seat is not registered in this session's project, so this session
+      # is not that seat here (a send from another project names the pane but
+      # proves nothing about the destination). Nothing to say.
+      ;;
+    status=held*)
+      echo "agmsg: $agent@$team has no delivery destination, and another live session holds this name (${status_line#status=held }), so this session was not recorded. Run /agmsg actas $agent in the session that is $agent" >&2
+      ;;
+    *)
+      echo "agmsg: $agent@$team has no delivery destination, and recording this session failed (${status_line:-actas-claim exited $rc}). Run /agmsg actas $agent" >&2
+      ;;
+  esac
+  return 0
+}
+
 agmsg_self_name_on_action() {
   local team="${1:-}" agent="${2:-}" project="${3:-}" type="${4:-}"
   [ -n "$team" ] && [ -n "$agent" ] || return 0
@@ -148,6 +222,7 @@ agmsg_self_name_on_action() {
   if [ -n "$have" ] && [ "${have%%	*}" = "$ref" ] && [ "${have#*	}" = "$epoch" ] \
      && [ "$recorded" = "$ref" ] \
      && _agmsg_self_name_env_corroborated "$terminal" "$id" "$team" "$agent"; then
+    _agmsg_self_name_repair_destination "$team" "$agent" "$type" "$project"
     return 0                                 # named AND recorded at where I am
   fi
 
@@ -231,6 +306,18 @@ agmsg_self_name_on_action() {
     agmsg_terminal_name_self_safe "" "$team" "$agent" "$project" "$type" record || true
   else
     agmsg_terminal_name_self_safe "" "$team" "$agent" "$project" "" || true
+  fi
+  # Proved only as the fast half proves it, read back rather than assumed from
+  # the naming call above (whose result is not checked): the placement record
+  # now points at this pane AND the pane carries this seat's label.
+  if declare -F agmsg_spawn_path >/dev/null 2>&1; then
+    recorded=""
+    rec="$(agmsg_spawn_path "$team" "$agent" 2>/dev/null || true)"
+    [ -n "$rec" ] && [ -f "$rec" ] && IFS=$'\t' read -r recorded _ < "$rec" 2>/dev/null || true
+    if [ "$recorded" = "$ref" ] \
+       && _agmsg_self_name_env_corroborated "$terminal" "$id" "$team" "$agent"; then
+      _agmsg_self_name_repair_destination "$team" "$agent" "$type" "$project"
+    fi
   fi
   return 0
 }

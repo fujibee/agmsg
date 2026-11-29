@@ -1121,6 +1121,29 @@ while IFS=$'\t' read -r _dn_component _dn_state _dn_since _dn_reason _dn_recover
   [ -n "$_dn_component" ] || continue
   _warn "$_dn_component is $_dn_state since $_dn_since: $_dn_reason${_dn_recovery:+ (recover with: $_dn_recovery)}"
 done < <(down_notice_list)
+# Claude Code seats of projects on agmsgd that agmsgd cannot reach, read from
+# each seat's own record (#2095): the same reader delivery status and team.sh
+# use. A seat with no record at all has not started a session and is not listed.
+if declare -F agmsg_type_mode_is_agmsgd >/dev/null 2>&1 \
+   && . "$SCRIPT_DIR/lib/role-session.sh" 2>/dev/null \
+   && . "$SCRIPT_DIR/lib/seat-destination.sh" 2>/dev/null; then
+  for _sd_rec in "$RUN_DIR"/role-session.*; do
+    [ -f "$_sd_rec" ] || continue
+    [ "$(_agmsg_role_session_field "$_sd_rec" type)" = claude-code ] || continue
+    _sd_team="$(_agmsg_role_session_field "$_sd_rec" team)"
+    _sd_agent="$(_agmsg_role_session_field "$_sd_rec" agent)"
+    _sd_project="$(_agmsg_role_session_field "$_sd_rec" project)"
+    [ -n "$_sd_team" ] && [ -n "$_sd_agent" ] || continue
+    agmsg_type_mode_is_agmsgd claude-code "$_sd_project" || continue
+    _sd_state="$(agmsg_seat_destination_state "$_sd_team" "$_sd_agent")"
+    case "$_sd_state" in
+      missing:*|blocked:*)
+        _warn "$_sd_agent@$_sd_team: $(agmsg_seat_destination_describe "$_sd_state" "$_sd_agent")"
+        ;;
+    esac
+  done
+  unset _sd_rec _sd_team _sd_agent _sd_project _sd_state
+fi
 WARN_COUNT="$(printf '%s\n' "$WARNINGS" | grep -c . || true)"
 
 echo "$TEAM_COUNT team(s), $TOTAL_PAIR_COUNT registration(s), $WARN_COUNT warning(s)"

@@ -457,7 +457,7 @@ eperm_pid() {
   # agmsgd on, no choice recorded, no destination for alice either: the
   # no-choice fallback alone is enough.
   run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
-  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers to this project directly; no Monitor is started)" ]
+  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started)" ]
 
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='off';"
   run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
@@ -491,7 +491,7 @@ eperm_pid() {
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';
     UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
   run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
-  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers to this project directly; no Monitor is started)" ]
+  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started)" ]
 }
 
 # review, 2026-11-20 -- a terminal-poke-only type (e.g. antigravity) is
@@ -513,7 +513,7 @@ eperm_pid() {
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';
     UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
   run bash "$SCRIPTS/delivery.sh" status antigravity "$TEST_PROJECT"
-  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers to this project directly; no Monitor is started)" ]
+  [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started)" ]
 }
 
 @test "delivery status: a type that explicitly chose something other than agmsgd never reads agmsgd, even with agmsgd on and ready" {
@@ -529,7 +529,7 @@ eperm_pid() {
     UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
   printf 'gemini\t%s\toff\n' "$(cd "$TEST_PROJECT" && pwd -P)" > "$TEST_SKILL_DIR/run/delivery-choice"
   run bash "$SCRIPTS/delivery.sh" status gemini "$TEST_PROJECT"
-  [ "${output%%$'\n'*}" != "mode: agmsgd (agmsgd delivers to this project directly; no Monitor is started)" ]
+  [ "${output%%$'\n'*}" != "mode: agmsgd (agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started)" ]
 }
 
 @test "daemon state: on Linux the boot id is the kernel boot_id, and a record holding btime is unverifiable rather than stopped" {

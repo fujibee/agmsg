@@ -43,7 +43,7 @@ teardown() { rm -rf "$TEST_SKILL_DIR"; }
   bash "$SCRIPTS/delivery.sh" set monitor claude-code "$PROJECT" >/dev/null
   run bash "$SCRIPTS/agmsg" delivery status --type claude-code --project "$PROJECT"
   [ "$status" -eq 0 ]
-  grep -Fq "delivery: agmsgd (on) — notices are delivered directly" <<<"$output"
+  grep -Fq "delivery: agmsgd (on) — notices go directly to each session that has recorded a destination" <<<"$output"
   grep -Fq "this project: agmsgd — no Monitor is armed here" <<<"$output"
   refute grep -Fq "fallback" <<<"$output"
 }
