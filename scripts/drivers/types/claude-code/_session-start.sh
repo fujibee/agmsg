@@ -206,8 +206,10 @@ EOF
   fi
   agmsg_seat_destination_publish "$pair_team" "$pair_agent" "$bare_sid" \
     "$(agmsg_canonical_path "${PROJECT:-}" 2>/dev/null || printf '%s' "${PROJECT:-}")"
+  # The writer re-read the daemon state, so its answer, not the one read at the
+  # top of this function, decides what this session is told.
   if [ "${SEAT_DEST_NATIVE:-0}" = 1 ] || [ "${SEAT_DEST_AGMSGD_STATE:-}" = stopped ]; then
-    if [ "$stopped" = 1 ]; then
+    if [ "${SEAT_DEST_AGMSGD_STATE:-}" = stopped ]; then
       echo "AGMSG delivery: this session's destination is recorded for $pair_agent@$pair_team; agmsgd will deliver to it directly once it is running."
     else
       cat <<EOF

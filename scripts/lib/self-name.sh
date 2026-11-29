@@ -307,10 +307,17 @@ agmsg_self_name_on_action() {
   else
     agmsg_terminal_name_self_safe "" "$team" "$agent" "$project" "" || true
   fi
-  # Proved only if the pane now carries this seat's label (read back, not
-  # assumed from the naming call above).
-  if _agmsg_self_name_env_corroborated "$terminal" "$id" "$team" "$agent"; then
-    _agmsg_self_name_repair_destination "$team" "$agent" "$type" "$project"
+  # Proved only as the fast half proves it, read back rather than assumed from
+  # the naming call above (whose result is not checked): the placement record
+  # now points at this pane AND the pane carries this seat's label.
+  if declare -F agmsg_spawn_path >/dev/null 2>&1; then
+    recorded=""
+    rec="$(agmsg_spawn_path "$team" "$agent" 2>/dev/null || true)"
+    [ -n "$rec" ] && [ -f "$rec" ] && IFS=$'\t' read -r recorded _ < "$rec" 2>/dev/null || true
+    if [ "$recorded" = "$ref" ] \
+       && _agmsg_self_name_env_corroborated "$terminal" "$id" "$team" "$agent"; then
+      _agmsg_self_name_repair_destination "$team" "$agent" "$type" "$project"
+    fi
   fi
   return 0
 }

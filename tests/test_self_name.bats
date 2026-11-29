@@ -67,7 +67,10 @@ EOF
   # shellcheck disable=SC1090
   source "$SKILL_DIR/scripts/lib/self-name.sh"
 }
-teardown() { teardown_test_env; }
+teardown() {
+  _dest_reap_holder
+  teardown_test_env
+}
 
 # The fakes below REMEMBER the label they are told to set, because #1130 makes
 # the fast half read it back: a fake that accepts a name and then answers
@@ -803,6 +806,25 @@ _dest_daemon_ready() {
     UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
 }
 
+# A live process standing in for another session that holds a seat. It carries a
+# nonce in its argv, and it is signalled only after its argv is seen to carry
+# that nonce: a pid this shell started can be reused once the process is reaped.
+_DEST_HOLDER_PID=""
+_DEST_HOLDER_NONCE=""
+_dest_start_holder() {
+  _DEST_HOLDER_NONCE="agmsg-2095-holder-$$-$RANDOM"
+  bash -c 'sleep 60; : "$1"' holder "$_DEST_HOLDER_NONCE" &
+  _DEST_HOLDER_PID=$!
+}
+_dest_reap_holder() {
+  [ -n "${_DEST_HOLDER_PID:-}" ] || return 0
+  if ps -o command= -p "$_DEST_HOLDER_PID" 2>/dev/null | grep -qF -- "$_DEST_HOLDER_NONCE"; then
+    kill "$_DEST_HOLDER_PID" 2>/dev/null || true
+  fi
+  wait "$_DEST_HOLDER_PID" 2>/dev/null || true
+  _DEST_HOLDER_PID=""
+}
+
 _dest_project() {   # -> creates and prints a project directory
   local p="$BATS_TEST_TMPDIR/proj"
   mkdir -p "$p"
@@ -857,8 +879,8 @@ _dest_as_session() {   # <sid> <project> <command...>
   _dest_join team alice "$proj"
   # Another live session (its own live process, a different session id) holds
   # alice's actas lock, and no destination is recorded.
-  sleep 60 &
-  local other=$!
+  _dest_start_holder
+  local other="$_DEST_HOLDER_PID"
   # shellcheck disable=SC1090
   source "$SKILL_DIR/scripts/lib/actas-lock.sh"
   [ "$(actas_lock_claim team alice "sid-other.$other")" = ok ]
@@ -871,7 +893,6 @@ _dest_as_session() {   # <sid> <project> <command...>
   # Nothing was written for the intruding session, and the lock is unchanged.
   case "$(_dest_state team alice)" in missing:*) ;; *) false ;; esac
   [ "$(actas_lock_read team alice | cut -f2)" = "sid-other.$other" ]
-  kill "$other" 2>/dev/null || true
 }
 
 @test "#2095: join on another member's behalf publishes nothing for that member" {
@@ -913,4 +934,21 @@ _dest_as_session() {   # <sid> <project> <command...>
   [ "$status" -eq 0 ]
   refute grep -qF 'delivery destination' <<<"$output"
   case "$(_dest_state team bob)" in missing:*) ;; *) false ;; esac
+}
+
+@test "#2095: the slow half repairs only once the placement record points at this pane" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  # The placement record cannot be written: its path is a directory. The pane is
+  # still labelled, so only the label would agree.
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  mkdir -p "$(agmsg_spawn_path team alice)"
+  run _dest_as_session sid-noplace "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  [ -z "$(_placement team alice)" ]
+  refute grep -qF 'delivery destination' <<<"$output"
+  case "$(_dest_state team alice)" in missing:*) ;; *) false ;; esac
 }
