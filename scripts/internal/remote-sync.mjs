@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { ageExecutableVersion, CipherStateError, decryptConcurrency, openEnvelope,
   openRosterSnapshot, readNativeAgeIdentity, sealRosterSnapshot } from "./sync-cipher.mjs";
 import { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
-import { STORAGE_ROSTER_KINDS } from "./wire-kinds.mjs";
+import { MEMBER_JOINED_KIND, STORAGE_ROSTER_KINDS } from "./wire-kinds.mjs";
 export { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
 
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -4839,7 +4839,7 @@ async function applySeededRoster(config, opened, rosterDriverCall) {
     return {
       type: "sync_pull_message", id: mutationId, server_seq: seedSequence,
       server_received_at: occurredAt, status: "importable",
-      projection: { kind: "member_joined", mutation_id: mutationId,
+      projection: { kind: MEMBER_JOINED_KIND, mutation_id: mutationId,
         member_id: member.member_id, name: member.name, occurred_at: occurredAt },
     };
   });

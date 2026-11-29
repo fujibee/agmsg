@@ -433,7 +433,8 @@ test("a fresh age-v1 connect (current_seq 0) still writes a roster snapshot", as
         cipher_profile: "age-v1", connected_at: "2026-07-29T00:00:00Z", disconnected_at: null },
     })}\n`, authorityFileOptions);
     await writeFile(join(teamDir, "roster.jsonl"), "");
-    await writeFile(join(root, "store", "remote-sync", "demo.json"), JSON.stringify(freshConfig));
+    await writeFile(join(root, "store", "remote-sync", "demo.json"), JSON.stringify(freshConfig),
+      authorityFileOptions);
     await writeFile(join(root, "trust",
       `age-v1-${config.server_instance_id}-${config.remote_team_id}-v1.json`),
       `${JSON.stringify({ format_version: 1, profile: "age-v1",
