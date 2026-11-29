@@ -563,9 +563,11 @@ export async function activateKeyRotations(config) {
     }
     const confirmedAgeSnapshot = ageSnapshots[Number(expectedRevision)];
     if (!confirmedAgeSnapshot) {
-      throw new Error(
+      const missingSnapshot = new Error(
         `key rotation at server sequence ${rotation.server_seq} selected epoch ` +
         `${rotation.epoch}; import its authority-confirmed epoch snapshot before sync can continue`);
+      missingSnapshot.code = KEY_IMPORT_REQUIRED;
+      throw missingSnapshot;
     }
     if (BigInt(rotation.server_seq) === MAX_SEQUENCE) {
       throw new Error("key rotation cannot be activated at the final server sequence");
@@ -587,10 +589,12 @@ export async function activateKeyRotations(config) {
       await lstat(identityPath);
     } catch (error) {
       if (error?.code === "ENOENT") {
-        throw new Error(
+        const missing = new Error(
           `key rotation at server sequence ${rotation.server_seq} selected epoch ` +
           `${rotation.epoch} with key_id=${rotation.key_id}; import that key out of band ` +
           "before sync can continue");
+        missing.code = KEY_IMPORT_REQUIRED;
+        throw missing;
       }
       throw error;
     }
@@ -1218,22 +1222,27 @@ async function provisionLocalAgeSnapshot(config, rotation) {
   return true;
 }
 
-export async function exportAgeSnapshot(args) {
-  const team = requireName(args.team, "team");
+// Every epoch's snapshot this machine holds, oldest first (the first epoch is
+// the whole chain before any sync configuration exists).
+async function localSnapshotChain(team) {
   const bytes = await readBoundedAuthorityFile(
     teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
   const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  let snapshot;
   try {
     const config = await readStoredSyncConfig(team);
     if (config.cipher_profile !== "age-v1") throw new Error("team is not configured for age-v1");
     validateAgeConfiguration(config);
     await validateRetainedAgeCheckpoint(config);
-    snapshot = ageSnapshotChain(config.age_v1).at(-1);
+    return ageSnapshotChain(config.age_v1);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    snapshot = initialAgeSnapshot(teamConfig, team);
+    return [initialAgeSnapshot(teamConfig, team)];
   }
+}
+
+export async function exportAgeSnapshot(args) {
+  const team = requireName(args.team, "team");
+  const snapshot = (await localSnapshotChain(team)).at(-1);
   const canonical = canonicalJson(snapshot);
   const outputPath = args.out ? resolve(args.out) : null;
   if (outputPath) {
@@ -4109,6 +4118,53 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
   return child;
 }
 
+// Keeps the server's copy of the team key in step (remote.sh escrow-sync). A
+// team not joined by device approval has nothing to keep, and the command
+// exits 0 quietly there. Stderr is inherited so its one stated line reaches the
+// log; the key id is passed on the command line (it is not a secret), nothing
+// else is. Resolves to the exit status (ESCROW_SYNC_INSTALLED when a newer key
+// was installed, so this engine must reload its configuration), 1 when it
+// could not be started.
+export const ESCROW_SYNC_INSTALLED = 10;
+export const KEY_IMPORT_REQUIRED = "key-import-required";
+
+export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn) {
+  return new Promise((resolveStatus) => {
+    const childEnvironment = { ...process.env };
+    for (const key of Object.keys(childEnvironment)) {
+      if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY|AGMSG_SYNC_TOKEN)/u.test(key)) delete childEnvironment[key];
+    }
+    const args = [join(scriptsRoot, "remote.sh"), "escrow-sync", team,
+      ...(fetchNewer ? ["--fetch"] : [])];
+    let child;
+    try {
+      child = spawnCall("bash", args, { stdio: ["ignore", "ignore", "inherit"], env: childEnvironment, windowsHide: true });
+    } catch { resolveStatus(1); return; }
+    const timer = setTimeout(() => { try { child.kill?.(); } catch { /* gone */ } }, 120000);
+    child.on?.("error", () => { clearTimeout(timer); resolveStatus(1); });
+    child.on?.("close", (code) => { clearTimeout(timer); resolveStatus(code ?? 1); });
+  });
+}
+
+export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies = {}) {
+  const load = dependencies.loadConfigCall ?? loadConfig;
+  const sync = dependencies.escrowSyncCall ?? ((name) => runEscrowSync(name, scriptsRoot, true));
+  const sleep = dependencies.sleepCall ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await load(team);
+    } catch (error) {
+      if (error?.code !== KEY_IMPORT_REQUIRED) throw error;
+      if (attempt > 10) {
+        error.message = `${error.message}. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(team)}`;
+        throw error;
+      }
+      const status = await sync(team);
+      if (status !== ESCROW_SYNC_INSTALLED) await sleep(3000);
+    }
+  }
+}
+
 export async function runLoop(config, options, dependencies = {}) {
   const cycleCall = dependencies.cycleCall ?? cycle;
   const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -4128,6 +4184,13 @@ export async function runLoop(config, options, dependencies = {}) {
   const scriptsRoot = dependencies.scriptsRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const restartCall = dependencies.restartCall ?? restartAfterStandDown;
   const localStoreFingerprintCall = dependencies.localStoreFingerprintCall ?? localStoreFingerprint;
+  const escrowSyncCall = dependencies.escrowSyncCall ??
+    ((team, fetchNewer) => runEscrowSync(team, scriptsRoot, fetchNewer));
+  const loadConfigCall = dependencies.loadConfigCall ?? loadConfig;
+  const KEY_FETCH_LIMIT = 40;
+  const KEY_FETCH_WAIT_MS = 3000;
+  let keyFetchAttempts = 0;
+  let escrowEpochsSeen = null;
 
   // An explicit --limit is a ceiling for BOTH push and pull (request size /
   // memory / slow-link timeout); only the default lets the loop go large.
@@ -4215,6 +4278,18 @@ export async function runLoop(config, options, dependencies = {}) {
       const result = await cycleCall(config,
         { pushLimit, pullLimit, idleCheckpoint, pendingCheckpoint: effectivePending, skips }, dependencies);
       consecutiveFailures = 0;
+      keyFetchAttempts = 0;
+      {
+        // A key rotation became effective (pulled and activated), or the engine
+        // just started on a team that has rotated: send the newest epoch to the
+        // server so a second machine and the console can read it.
+        const seen = config.age_v1_runtime_history?.length ?? 0;
+        if (escrowEpochsSeen === null ? seen > 0 : seen !== escrowEpochsSeen) {
+          const status = await escrowSyncCall(config.local_team, false);
+          try { await eventCall("escrow.sync", { status }); } catch { /* best-effort */ }
+        }
+        escrowEpochsSeen = seen;
+      }
       idleCheckpoint = result?.checkpoint ?? null;
       pendingCheckpoint = result?.pendingCheckpoint ?? null;
       // hadActivity defaults to "yes" (keeping the streak at 0, the
@@ -4329,6 +4404,42 @@ export async function runLoop(config, options, dependencies = {}) {
       // with nobody typing anything. So this backs off to the longest interval
       // and keeps asking quietly, and the failure count is not advanced —
       // a refusal is not evidence that the transport is degrading.
+      // Another machine rotated the team key and this one does not hold the new
+      // one yet. The server keeps a copy for a team that uses its key escrow:
+      // fetch it (this engine then reloads its configuration and goes on), or
+      // ask again. The first KEY_FETCH_LIMIT tries are KEY_FETCH_WAIT_MS apart;
+      // after that it says once what to run and asks once a minute, because the
+      // key may still arrive and the engine must not end while messages wait.
+      if (error?.code === KEY_IMPORT_REQUIRED) {
+        keyFetchAttempts += 1;
+        const status = await escrowSyncCall(config.local_team, true);
+        try { await eventCall("escrow.fetch", { attempt: keyFetchAttempts, status }); } catch { /* best-effort */ }
+        if (status === ESCROW_SYNC_INSTALLED) {
+          try {
+            const fresh = await loadConfigCall(config.local_team);
+            for (const key of Object.keys(config)) delete config[key];
+            Object.assign(config, fresh);
+            escrowEpochsSeen = config.age_v1_runtime_history?.length ?? 0;
+            keyFetchAttempts = 0;
+          } catch (reloadError) {
+            process.stderr.write(`agmsg: the new team key was installed but could not be loaded (${reloadError.message}); queued messages are kept. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
+          }
+          continue;
+        }
+        if (keyFetchAttempts === KEY_FETCH_LIMIT) {
+          // `remote.sh status` shows a refusal record, so the waiting is visible
+          // there too; the next good cycle clears it.
+          try {
+            await recordRefusalCall(config.local_team, {
+              status: null, code: KEY_IMPORT_REQUIRED, at: nowCall(), endpoint_host: hostOf(config.endpoint),
+            });
+          } catch { /* best-effort */ }
+          process.stderr.write(
+            `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(config.local_team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
+        }
+        await sleepCall(keyFetchAttempts >= KEY_FETCH_LIMIT ? MAX_BACKOFF_MS : KEY_FETCH_WAIT_MS);
+        continue;
+      }
       if (isRefusalCall(error)) {
         try {
           await recordRefusalCall(config.local_team, {
@@ -5344,16 +5455,38 @@ const AGE_SECRET_KEY_LINE = /^AGE-SECRET-KEY-[0-9A-Z]+$/u;
 export async function escrowEpochBody(args) {
   const epoch = Number(args.epoch);
   if (!Number.isInteger(epoch) || epoch < 1) throw new Error("escrow-epoch-body requires --epoch >= 1");
-  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(args["key-id"] ?? "")) throw new Error("escrow-epoch-body requires a valid --key-id");
-  if (!/^age1[0-9a-z]{58}$/u.test(args.recipient ?? "")) throw new Error("escrow-epoch-body requires a valid --recipient");
-  if (!args.identity || !args.snapshot) throw new Error("escrow-epoch-body requires --identity and --snapshot");
-  const identityLines = (await readFile(resolve(args.identity), "utf8")).split("\n")
+  let keyId = args["key-id"];
+  let recipient = args.recipient;
+  let identityPath = args.identity;
+  let snapshot;
+  if (args.team !== undefined) {
+    // The epoch's own snapshot, key and recipient from this machine's chain, so
+    // a run that stopped part way can send the epochs that are missing in order.
+    const team = requireName(args.team, "team");
+    snapshot = (await localSnapshotChain(team))[epoch - 1];
+    if (!snapshot) throw new Error(`this machine holds no epoch ${epoch} for the team`);
+    const entry = snapshot.history.at(-1);
+    keyId = entry.key_id;
+    recipient = entry.recipients?.[0];
+    identityPath = replacementIdentityPath(team, keyId);
+  } else {
+    if (!args.identity || !args.snapshot) throw new Error("escrow-epoch-body requires --identity and --snapshot");
+  }
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(keyId ?? "")) throw new Error("escrow-epoch-body requires a valid --key-id");
+  if (!/^age1[0-9a-z]{58}$/u.test(recipient ?? "")) throw new Error("escrow-epoch-body requires a valid --recipient");
+  if (args.meta !== undefined) {
+    // Only what the server is told in the clear about this epoch (no key
+    // material), so a caller can compare it with the server's answer without
+    // ever reading the body that holds the private key.
+    process.stdout.write(`${canonicalJson({ key_id: keyId, recipient })}\n`);
+    return;
+  }
+  const identityLines = (await readFile(resolve(identityPath), "utf8")).split("\n")
     .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
   if (identityLines.length !== 1) throw new Error("the key file does not hold exactly one age identity");
-  const snapshotText = await readFile(resolve(args.snapshot), "utf8");
-  const snapshot = parseStrictJson(snapshotText);
+  if (snapshot === undefined) snapshot = parseStrictJson(await readFile(resolve(args.snapshot), "utf8"));
   process.stdout.write(`${canonicalJson({
-    epoch, key_id: args["key-id"], recipient: args.recipient, identity: identityLines[0], snapshot,
+    epoch, key_id: keyId, recipient, identity: identityLines[0], snapshot,
   })}\n`);
 }
 
@@ -5425,7 +5558,13 @@ async function main() {
   const team = requireName(args.team, "team");
   const limit = Number(args.limit ?? 100);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
-  const config = await loadConfig(team);
+  // The long-running engine (every command but the one-off ones below) may start
+  // on a team another machine has since rotated: it fetches the newer key from the
+  // server's escrow and tries again, a bounded number of times, instead of ending.
+  const scriptsRootForStart = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const config = ["once", "unblock-read", "resync", "reprocess"].includes(command)
+    ? await loadConfig(team)
+    : await loadConfigFetchingNewerKey(team, scriptsRootForStart);
   if (command === "unblock-read") {
     if (!UUID_V7.test(args["member-id"] ?? "")) throw new Error("member-id must be a canonical UUIDv7");
     const result = await driver("read-unblock", config, [{

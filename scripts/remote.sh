@@ -958,34 +958,63 @@ _remote_escrow_register_device() {
   esac
 }
 
+# _remote_escrow_local_epoch <team> -> prints the newest epoch number this machine holds
+_remote_escrow_local_epoch() {
+  local snapshot_file snap epoch
+  snapshot_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")"
+  rm -f "$snapshot_file"
+  bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$1" --out "$snapshot_file" >/dev/null 2>&1 || {
+    rm -f "$snapshot_file"; echo "agmsg: could not export the team's key snapshot; nothing was sent to the server." >&2; return 1; }
+  snap="$(cat "$snapshot_file" 2>/dev/null || true)"; rm -f "$snapshot_file"
+  epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
+  case "$epoch" in ''|*[!0-9]*) echo "agmsg: the team's key snapshot has no usable epoch; nothing was sent." >&2; return 1 ;; esac
+  echo $((epoch + 1))
+}
+
 # _remote_escrow_publish_epoch <team> <cfg> <origin> <address> <remote-team-id>
-# Registers the device key and sends the team's epoch-1 key and snapshot. The
-# same key already held there is fine (a repeat); another key is a stop.
+# Registers the device key and sends the team's epochs the server does not hold
+# yet, oldest first, each with its own key and snapshot from this machine's key
+# chain. A run that stopped part way is finished by running it again, and with
+# nothing missing it sends the newest epoch once more as a repeat check: the
+# same key already held there is fine; another key is a stop.
 _remote_escrow_publish_epoch() {
   local team="$1" cfg="$2" origin="${3%/}" address="${4%/}" remote_team_id="$5" \
-    key_id recipient identity_file snapshot_file body out code doc got_key got_recipient
-  key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
-  recipient="$(_remote_read_config_field "$cfg" '$.remote_key.current.recipient')"
-  identity_file="$CONNECTION_ROOT/run/remote-credentials/$team/keys/$key_id.key"
-  [ -f "$identity_file" ] || { echo "agmsg: the team key file is missing; nothing was sent to the server." >&2; return 1; }
+    local_epoch server_epoch next
+  local_epoch="$(_remote_escrow_local_epoch "$team")" || return 1
   _remote_escrow_register_device "$origin" "$team" "$address" "$remote_team_id" || return 1
-  snapshot_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")"
+  server_epoch="$(_remote_escrow_server_epoch "$address" "$remote_team_id")" || {
+    echo "agmsg: could not ask the server which team key epochs it holds; nothing was sent." >&2; return 1; }
+  next=$((server_epoch + 1))
+  if [ "$next" -gt "$local_epoch" ]; then next="$local_epoch"; fi
+  while [ "$next" -le "$local_epoch" ]; do
+    _remote_escrow_send_epoch "$team" "$address" "$remote_team_id" "$next" || return 1
+    next=$((next + 1))
+  done
+}
+
+# _remote_escrow_send_epoch <team> <address> <remote-team-id> <epoch>
+# Sends one epoch from this machine's chain; 0 when the server took it or already
+# held the same key.
+_remote_escrow_send_epoch() {
+  local team="$1" address="${2%/}" remote_team_id="$3" epoch="$4" body out code doc got_key got_recipient key_id recipient meta
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
   chmod 600 "$body"
-  rm -f "$snapshot_file"
-  bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$team" --out "$snapshot_file" >/dev/null 2>&1 || {
-    rm -f "$body" "$out"; echo "agmsg: could not export the team's key snapshot; nothing was sent to the server." >&2; return 1; }
-  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --epoch 1 --key-id "$key_id" \
-      --recipient "$recipient" --identity "$identity_file" --snapshot "$snapshot_file" > "$body" ) || {
-    rm -f "$snapshot_file" "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
-  rm -f "$snapshot_file"
+  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" > "$body" ) || {
+    rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
+  # The body holds the private key, so it is only ever read by the file the
+  # request sends; what is compared with the server's answer comes from a
+  # separate call that returns the public half alone.
+  meta="$(bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --meta 1)" || {
+    rm -f "$body" "$out"; echo "agmsg: could not read the team key's public half; nothing was sent." >&2; return 1; }
+  key_id="$(_remote_device_field "$meta" '$.key_id')"
+  recipient="$(_remote_device_field "$meta" '$.recipient')"
   code="$(_remote_http_json_call POST "$address/v1/keys/epochs" "$body" "$out" "" "$remote_team_id")" || code="000"
   rm -f "$body"
   case "$code" in
     201)
       doc="$(cat "$out" 2>/dev/null || true)"; rm -f "$out"
-      if [ "$(_remote_device_field "$doc" '$.status')" = "registered" ] && [ "$(_remote_device_field "$doc" '$.epoch')" = "1" ]; then
+      if [ "$(_remote_device_field "$doc" '$.status')" = "registered" ] && [ "$(_remote_device_field "$doc" '$.epoch')" = "$epoch" ]; then
         return 0
       fi
       echo "agmsg: the server's answer to the team key was not the expected one; no sync engine was started." >&2
@@ -994,18 +1023,38 @@ _remote_escrow_publish_epoch() {
       doc="$(cat "$out" 2>/dev/null || true)"; rm -f "$out"
       got_key="$(_remote_device_field "$doc" '$.key_id')"
       got_recipient="$(_remote_device_field "$doc" '$.recipient')"
-      if [ "$(_remote_device_field "$doc" '$.status')" != "exists" ] || [ "$(_remote_device_field "$doc" '$.epoch')" != "1" ] \
+      if [ "$(_remote_device_field "$doc" '$.status')" != "exists" ] || [ "$(_remote_device_field "$doc" '$.epoch')" != "$epoch" ] \
          || [ -z "$got_key" ] || [ -z "$got_recipient" ]; then
         echo "agmsg: the server's answer to the team key was not the expected one; no sync engine was started." >&2
         return 1
       fi
       # The same key is the same key id AND the same public half.
       if [ "$got_key" = "$key_id" ] && [ "$got_recipient" = "$recipient" ]; then return 0; fi
-      echo "agmsg: the server already holds a different key for this team's first epoch; nothing was changed there." >&2
-      echo "agmsg: pull that team from the server instead of connecting a second copy of it." >&2
+      if [ "$epoch" -eq 1 ]; then
+        echo "agmsg: the server already holds a different key for this team's first epoch; nothing was changed there." >&2
+        echo "agmsg: pull that team from the server instead of connecting a second copy of it." >&2
+      else
+        echo "agmsg: the server already holds a different key for epoch $epoch of this team; nothing was changed there." >&2
+        echo "agmsg: fetch it with: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+      fi
       return 1 ;;
     *) _remote_escrow_error "$code" "$out" "the server did not accept the team key"; rm -f "$out"; return 1 ;;
   esac
+}
+
+# _remote_escrow_server_epoch <address> <remote-team-id>
+# Prints how many epochs the server holds for the team (0 when none).
+# Returns 1 when the server could not be asked.
+_remote_escrow_server_epoch() {
+  local resp code last
+  resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
+  code="$(_remote_http_get_json "${1%/}/v1/keys/bundle" "$2" "$resp")" || code="000"
+  if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then rm -f "$resp"; echo 0; return 0; fi
+  if [ "$code" != "200" ]; then rm -f "$resp"; return 1; fi
+  last="$(_remote_device_field "$(cat "$resp")" '$.epochs[#-1]')"
+  rm -f "$resp"
+  case "$last" in ''|*[!0-9]*) return 1 ;; esac
+  echo "$last"
 }
 
 # _remote_escrow_install_bundle <team> <origin> <address> <remote-team-id>
@@ -2333,6 +2382,65 @@ cmd_escrow_publish() {
   echo "The team key is on the server."
   _remote_sync_engine_start "$team" || { echo "agmsg: the sync engine did not start; see remote.sh status $team" >&2; exit 1; }
   echo "Sync engine start requested (remote.sh status $team confirms)."
+}
+
+# remote.sh escrow-sync <team> [--fetch]: keeps this machine and the server's
+# copy of the team key in step. Without --fetch it sends this machine's newest
+# epoch (safe to repeat; a rotation made here with key.sh rotate reaches the
+# server this way, and nothing else ever writes an epoch). With --fetch (another
+# machine rotated the team key and this one does not hold the new key) it asks
+# the server for its key bundle: when the server holds a newer epoch it is
+# installed and the command exits 10 so the sync engine reloads; when it does
+# not yet it exits 0 and the engine asks again shortly. Nothing queued is
+# dropped at any step.
+cmd_escrow_sync() {
+  local team="" fetch=0 cfg endpoint remote_team_id snap_file snap local_epoch server_epoch
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --fetch) fetch=1; shift ;;
+      --*) echo "agmsg: unknown escrow-sync option: $1" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "Usage: remote.sh escrow-sync <team> [--fetch]" >&2; exit 1; }
+         team="$1"; shift ;;
+    esac
+  done
+  [ -n "$team" ] || { echo "Usage: remote.sh escrow-sync <team> [--fetch]" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  case "$endpoint" in
+    */t/*) ;;
+    *) exit 0 ;;   # not a device-approved team: nothing to keep in step
+  esac
+  [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ] || exit 0
+  remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  if [ "$fetch" -eq 1 ]; then
+    snap_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")"; rm -f "$snap_file"
+    bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$team" --out "$snap_file" >/dev/null 2>&1 || {
+      rm -f "$snap_file"; echo "agmsg: could not read this machine's key state; the paused messages are kept." >&2; exit 1; }
+    snap="$(cat "$snap_file")"; rm -f "$snap_file"
+    local_epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
+    case "$local_epoch" in ''|*[!0-9]*) echo "agmsg: this machine's key state is not readable; the paused messages are kept." >&2; exit 1 ;; esac
+    local_epoch=$((local_epoch + 1))
+    server_epoch="$(_remote_escrow_server_epoch "$endpoint" "$remote_team_id")" || {
+      echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; exit 1; }
+    if [ "$server_epoch" -gt "$local_epoch" ]; then
+      echo "agmsg: another machine rotated the team key; installing the new key. Queued messages are kept and will be sent under it." >&2
+      _remote_escrow_install_bundle "$team" "${endpoint%%/t/*}" "$endpoint" "$remote_team_id" >/dev/null || {
+        echo "agmsg: could not install the new team key; the paused messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2; exit 1; }
+      exit 10
+    fi
+    # The server has no newer key yet (the other machine publishes it right after
+    # its rotation is confirmed), so ask again soon.
+    exit 0
+  fi
+  # A team that holds its own key (the server was never given epoch 1) has no
+  # copy to keep in step, and nothing is sent for it.
+  server_epoch="$(_remote_escrow_server_epoch "$endpoint" "$remote_team_id")" || {
+    echo "agmsg: could not ask the server about the team key; nothing was sent and this will be tried again." >&2; exit 1; }
+  [ "$server_epoch" -gt 0 ] || exit 0
+  _remote_escrow_publish_epoch "$team" "$cfg" "${endpoint%%/t/*}" "$endpoint" "$remote_team_id" || {
+    echo "agmsg: the server's copy of the team key could not be updated; queued messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-sync $(agmsg_shq "$team")" >&2; exit 1; }
 }
 
 # remote.sh escrow-install <team>: fetches the team's key from the server again
@@ -5032,6 +5140,7 @@ case "${1:-}" in
   pull) shift; agmsg_require_python3 "remote pull" || exit 1; cmd_pull "$@" ;;
   unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; cmd_unlock "$@" ;;
   escrow-publish) shift; cmd_escrow_publish "$@" ;;
+  escrow-sync) shift; cmd_escrow_sync "$@" ;;
   escrow-install) shift; agmsg_require_python3 "remote escrow-install" || exit 1; cmd_escrow_install "$@" ;;
   status) shift; agmsg_require_python3 "remote status" || exit 1; cmd_status "$@" ;;
   sync) shift; cmd_sync "$@" ;;

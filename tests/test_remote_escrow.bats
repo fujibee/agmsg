@@ -236,7 +236,9 @@ second_machine_pull() {
   [ "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json")" = \
     "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
   [ -f "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json").key" ]
-  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = 1 ]
+  # one read by the first machine's connect (which asks what epochs the server
+  # holds before sending) and one by this pull
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = 2 ]
   stop_engine cloned
 }
 
@@ -387,4 +389,110 @@ path_without_age() {
   grep -q 'mktemp -d "\$CRED_ROOT/.devkey' "$SCRIPTS/remote.sh"
   # And the key bundle's output file is a fixed child of a private directory.
   grep -q -- '--out "\$opened_dir/bundle"' "$SCRIPTS/remote.sh"
+}
+
+@test "escrow sync: sending the newest epoch again is a repeat, not a second epoch" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 1 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')" = 2 ]
+}
+
+@test "escrow sync: a team with its own key sends nothing, because the server never held a copy" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')" = 0 ]
+}
+
+@test "escrow sync --fetch: with no newer epoch on the server it installs nothing and exits 0 so the engine asks again" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  before="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam --fetch
+  [ "$status" -eq 0 ]
+  lacks "$output" "installing the new key"
+  [ "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "$before" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" -ge 1 ]
+}
+
+@test "escrow sync: a team that was not joined by device approval is left alone, and an unknown option is refused" {
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam --nonsense
+  [ "$status" -eq 1 ]
+  has "$output" "unknown escrow-sync option"
+}
+
+@test "key rotate: on a device-approved team it says the key reaches the server, and still shows the manual way" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  has "$output" "the new key is sent to it once this rotation is confirmed"
+  has "$output" "carry the new key by hand"
+  lacks "$output" "AGE-SECRET-KEY"
+}
+
+@test "escrow: no external command is ever started with the team's private key in its arguments" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  spy="$BATS_TEST_TMPDIR/spy"
+  mkdir -p "$spy"
+  for tool in sqlite3 node curl age age-keygen python3 sed grep cat; do
+    real="$(command -v "$tool")" || continue
+    printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> %s/argv.log\nexec %s "$@"\n' "$BATS_TEST_TMPDIR" "$real" > "$spy/$tool"
+    chmod +x "$spy/$tool"
+  done
+  run env PATH="$spy:$PATH" bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run env PATH="$spy:$PATH" bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ -s "$BATS_TEST_TMPDIR/argv.log" ]
+  if grep -q 'AGE-SECRET-KEY-' "$BATS_TEST_TMPDIR/argv.log"; then return 1; fi
+}
+
+# Sends the epochs a server lacks, oldest first, and a run that stopped part way
+# is finished by running it again. remote.sh is sourced and the calls that touch
+# the network or the key chain are replaced by recorders.
+@test "escrow publish: epochs go to the server in order from its next one, and a rerun after a failure sends only what is missing" {
+  run bash -c '
+    . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    SENT="'"$BATS_TEST_TMPDIR"'/sent"; : > "$SENT"
+    _remote_escrow_local_epoch() { echo 3; }
+    _remote_escrow_register_device() { return 0; }
+    _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
+    _remote_escrow_send_epoch() {
+      # the server needs epoch N-1 before N, and the first send of epoch 3 fails
+      local have; have="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"
+      [ "$4" -eq $((have + 1)) ] || { echo "out of order: $4 after $have" >&2; return 1; }
+      if [ "$4" -eq 3 ] && [ ! -f "'"$BATS_TEST_TMPDIR"'/failed" ]; then : > "'"$BATS_TEST_TMPDIR"'/failed"; return 1; fi
+      echo "$4" >> "$SENT"; echo "$4" > "'"$BATS_TEST_TMPDIR"'/server_epoch"
+    }
+    echo 1 > "'"$BATS_TEST_TMPDIR"'/server_epoch"
+    _remote_escrow_publish_epoch team cfg http://o http://o/t/s team-id && echo "first run ok" || echo "first run stopped"
+    _remote_escrow_publish_epoch team cfg http://o http://o/t/s team-id && echo "second run ok"
+    tr "\n" " " < "$SENT"; echo
+  '
+  [ "$status" -eq 0 ]
+  has "$output" "first run stopped"
+  has "$output" "second run ok"
+  has "$output" "2 3 "
 }
