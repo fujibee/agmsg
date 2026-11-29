@@ -21,6 +21,12 @@ set -euo pipefail
 #   preferred HERDR_PANE_ID path and tmux's $TMUX_PANE need none. Omit it if
 #   the caller does not have one.
 #
+#   Two or more arguments are refused (exit 2) with a line naming team.sh.
+#   Every neighbouring verb takes <team> <name>, and `where.sh <team> <member>`
+#   used to drop the member and answer with this session's own placement as a
+#   success, which the caller read as the teammate's pane (#2051). This
+#   script never answers about anyone but the session that runs it.
+#
 # Output (stdout, one line, key=value):
 #   resolved=true placement=<terminal>:<id> terminal=<terminal> container=<container> capabilities=<list>
 #     A real, addressable pane was identified. `terminal` names the resolved
@@ -50,7 +56,8 @@ set -euo pipefail
 # listed verbs need more than the ceiling promises (e.g. plain's peek/poke
 # need an emulator-qualified placement, not just the capability being listed).
 #
-# Exit code mirrors `resolved`: 0 when true, 1 when false.
+# Exit code mirrors `resolved`: 0 when true, 1 when false. 2 is a usage
+# error: nothing was resolved and nothing is printed on stdout.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
@@ -58,6 +65,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib/team-status.sh"
 
+if [ "$#" -gt 1 ]; then
+  {
+    echo "where.sh reports this session only; for a teammate's pane use team.sh $(printf '%q' "$1")"
+    echo "Usage: where.sh [session_id]"
+  } >&2
+  exit 2
+fi
 SID="${1:-}"
 
 errf="$(mktemp "${TMPDIR:-/tmp}/agmsg-where.XXXXXX")" || errf=/dev/null
