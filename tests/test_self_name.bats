@@ -783,3 +783,120 @@ _placement() {   # <team> <agent> -> "<terminal>:<id>" or empty
   grep -q '^herdr \[pane\] \[get\] \[w1:pB\]' "$ARGV_LOG"
   refute grep -q '\[pane\] \[list\]' "$ARGV_LOG"
 }
+
+# --- #2095: the destination self-repair -------------------------------------------------
+#
+# A Claude Code seat on agmsgd whose record has no destination records this
+# session at its first proved action, through actas-claim.sh (the same writer
+# actas uses). Each case sets up: agmsgd ready, a project of its own, the seat
+# joined with no terminal in the environment (join itself never names or keys).
+
+_dest_daemon_ready() {
+  sqlite3 "$RUN_DIR/install.db" < "$SKILL_DIR/scripts/daemon/schema.sql"
+  local boot
+  case "$(uname -s)" in
+    Darwin) boot="$(sysctl -n kern.bootsessionuuid)" ;;
+    Linux) boot="$(tr -d "[:space:]" < /proc/sys/kernel/random/boot_id 2>/dev/null || sed -n "s/^btime //p" /proc/stat)" ;;
+    *) skip 'POSIX beta executor evidence' ;;
+  esac
+  sqlite3 "$RUN_DIR/install.db" "UPDATE meta SET node_path='$(command -v node)'; UPDATE daemon_intent SET desired='on';
+    UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+}
+
+_dest_project() {   # -> creates and prints a project directory
+  local p="$BATS_TEST_TMPDIR/proj"
+  mkdir -p "$p"
+  printf '%s' "$p"
+}
+
+_dest_join() {   # <team> <agent> <project>
+  env -u TMUX -u TMUX_PANE -u HERDR_ENV -u HERDR_PANE_ID -u HERDR_SOCKET_PATH \
+    bash "$SKILL_DIR/scripts/join.sh" "$1" "$2" claude-code "$3" >/dev/null
+}
+
+_dest_state() {   # <team> <agent>
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/seat-destination.sh"
+  agmsg_seat_destination_state "$1" "$2"
+}
+
+# Run an agmsg command as a Claude Code session <sid> in <project>.
+_dest_as_session() {   # <sid> <project> <command...>
+  local sid="$1" project="$2"; shift 2
+  (cd "$project" && env AGMSG_RESOLVE_PROJECT=0 AGMSG_AGENT_PID=$$ \
+    CLAUDE_CODE_SESSION_ID="$sid" CLAUDE_CODE_MESSAGING_SOCKET="uds:/tmp/cc-socks/$sid.sock" \
+    CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/claude" "$@")
+}
+
+@test "#2095: a seat joined mid-session records this session as its destination at its first inbox" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  [ "$(_dest_state team alice)" = missing:no_record ]
+
+  run _dest_as_session sid-repair "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: alice@team had no delivery destination; this session is now recorded as it, and agmsgd delivers here' <<<"$output"
+  [ "$(_dest_state team alice)" = ok ]
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/role-session.sh"
+  [ "$(agmsg_role_session_get team alice messaging_socket)" = /tmp/cc-socks/sid-repair.sock ]
+  [ "$(agmsg_role_session_get team alice session)" = sid-repair ]
+
+  # Recorded once: the next action is the one-file-read fast path, silently.
+  run _dest_as_session sid-repair "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  refute grep -qF 'delivery destination' <<<"$output"
+}
+
+@test "#2095: the self-repair never takes over a seat another live session holds" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  # Another live session (its own live process, a different session id) holds
+  # alice's actas lock, and no destination is recorded.
+  sleep 60 &
+  local other=$!
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  [ "$(actas_lock_claim team alice "sid-other.$other")" = ok ]
+  [ "$(_dest_state team alice)" = missing:no_record ]
+
+  run _dest_as_session sid-intruder "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: alice@team has no delivery destination, and another live session holds this name' <<<"$output"
+  grep -qF 'Run /agmsg actas alice in the session that is alice' <<<"$output"
+  # Nothing was written for the intruding session, and the lock is unchanged.
+  case "$(_dest_state team alice)" in missing:*) ;; *) false ;; esac
+  [ "$(actas_lock_read team alice | cut -f2)" = "sid-other.$other" ]
+  kill "$other" 2>/dev/null || true
+}
+
+@test "#2095: join on another member's behalf publishes nothing for that member" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  # pm's session registers bob: a Claude Code session with a terminal, a session
+  # id and a messaging socket in its environment.
+  run _dest_as_session sid-pm "$proj" bash "$SKILL_DIR/scripts/join.sh" team bob claude-code "$proj"
+  [ "$status" -eq 0 ]
+  [ "$(_dest_state team bob)" = missing:no_record ]
+  refute grep -qF 'delivery destination' <<<"$output"
+}
+
+@test "#2095: the self-repair leaves a Monitor project's seats and locks alone" {
+  # agmsgd is not on: the project keeps the Monitor path.
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  run _dest_as_session sid-monitor "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  refute grep -qF 'delivery destination' <<<"$output"
+  # Named by the action, but no destination and no claim.
+  [ "$(_dest_state team alice)" = missing:no_destination ]
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  [ "$(actas_lock_read team alice | cut -f1)" != ok ]
+}

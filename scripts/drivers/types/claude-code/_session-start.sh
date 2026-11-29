@@ -197,7 +197,16 @@ EOF
     agmsg_role_session_record "$pair_team" "$pair_agent" "$bare_sid" \
       "$(agmsg_canonical_path "${PROJECT:-}" 2>/dev/null || printf '%s' "${PROJECT:-}")" "${TYPE:-}" "$my_instance"
   fi
-  if agmsg_role_session_publish_messaging "$pair_team" "$pair_agent" "$socket" "$config_dir" "$bare_sid" "${CLAUDE_CODE_MESSAGING_TOKEN:-}"; then
+  # The one writer of the seat's destination (#2095), the same call actas makes.
+  # It re-reads the daemon state and this project's choice, and records either
+  # the destination or why this session cannot be reached.
+  if ! declare -F agmsg_seat_destination_publish >/dev/null 2>&1; then
+    # shellcheck disable=SC1091
+    . "${SKILL_DIR:-}/scripts/lib/seat-destination.sh"
+  fi
+  agmsg_seat_destination_publish "$pair_team" "$pair_agent" "$bare_sid" \
+    "$(agmsg_canonical_path "${PROJECT:-}" 2>/dev/null || printf '%s' "${PROJECT:-}")"
+  if [ "${SEAT_DEST_NATIVE:-0}" = 1 ] || [ "${SEAT_DEST_AGMSGD_STATE:-}" = stopped ]; then
     if [ "$stopped" = 1 ]; then
       echo "AGMSG delivery: this session's destination is recorded for $pair_agent@$pair_team; agmsgd will deliver to it directly once it is running."
     else
@@ -208,7 +217,7 @@ EOF
     AGMSG_SESSION_START_SKIP_DIRECTIVE=1
     return 0
   fi
-  echo "AGMSG delivery: the delivery record for $pair_agent@$pair_team did not take, so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
+  echo "AGMSG delivery: the delivery record for $pair_agent@$pair_team did not take (${SEAT_DEST_AGMSGD_REASON:-${SEAT_DEST_MONITOR_REASON:-delivery_record_did_not_take}}), so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
   AGMSG_SESSION_START_SKIP_DIRECTIVE=1
   return 0
 }
