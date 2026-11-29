@@ -2,9 +2,10 @@ import { execSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
 
-const serverDir = new URL("..", import.meta.url).pathname;
+const serverDir = fileURLToPath(new URL("..", import.meta.url));
 
 // The build's step after `tsc`: what puts migrations/ into dist/.
 function copyStep(): string {
@@ -15,15 +16,11 @@ function copyStep(): string {
   return parts[1] as string;
 }
 
-let work = "";
-afterEach(() => {
-  if (work !== "") rmSync(work, { recursive: true, force: true });
-  work = "";
-});
-
 // A server directory of its own: migrations/ plus the build's own helper scripts.
+// It is left in the system temp directory afterwards, like other scratch
+// fixtures, rather than removed by a computed path.
 function fixture(): string {
-  work = mkdtempSync(join(tmpdir(), "agmsg-build-migrations-"));
+  const work = mkdtempSync(join(tmpdir(), "agmsg-build-migrations-"));
   mkdirSync(join(work, "migrations"));
   // tsc has already made dist/ when this step runs.
   mkdirSync(join(work, "dist"));
