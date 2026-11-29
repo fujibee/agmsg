@@ -376,7 +376,21 @@ test("connect writes the first roster snapshot only when the server lists the fe
   }
 });
 
-test("a fresh age-v1 connect (current_seq 0) still writes a roster snapshot", async () => {
+// This is the one test in this file that seals through the REAL age binary
+// (sealRosterSnapshot -> sealEnvelope -> age-v1 -> an actual recipient
+// encryption, not a stubbed --version probe like the AGMSG_AGE_BIN fixtures
+// elsewhere here), so unlike the rest of the age-v1 coverage it is not
+// runnable on a shard that has no age on PATH and sets no AGMSG_AGE_BIN.
+function realAgeAvailable() {
+  const age = process.env.AGMSG_AGE_BIN || "age";
+  return spawnSync(age, ["--version"], { stdio: "ignore" }).error?.code !== "ENOENT";
+}
+
+test("a fresh age-v1 connect (current_seq 0) still writes a roster snapshot", async (t) => {
+  if (!realAgeAvailable()) {
+    t.skip("age is not on PATH and AGMSG_AGE_BIN is not set");
+    return;
+  }
   // current_seq "0" (no message has ever been sent) is exactly the case that
   // broke: the initial epoch's effective_from_seq is "1", so looking up the
   // epoch effective AT sequence "0" (currentAgeEpoch's own target) finds no
