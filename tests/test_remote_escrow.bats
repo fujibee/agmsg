@@ -236,7 +236,9 @@ second_machine_pull() {
   [ "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json")" = \
     "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
   [ -f "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json").key" ]
-  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = 1 ]
+  # one read by the first machine's connect (which asks what epochs the server
+  # holds before sending) and one by this pull
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = 2 ]
   stop_engine cloned
 }
 
