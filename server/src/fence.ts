@@ -91,7 +91,7 @@ export async function assertNotFenced(
   throw new ProtocolError(
     409,
     "epoch-fenced",
-    "writes under this key epoch are paused while the key is rotated after a device was removed; try again shortly",
+    "writes under this key epoch are paused while the team key is rotated; try again shortly",
     { team_id: teamId, key_id: first },
     binding,
   );
