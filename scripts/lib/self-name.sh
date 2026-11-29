@@ -159,6 +159,11 @@ _agmsg_self_name_repair_destination() {   # <team> <agent> <type> <project>
         echo "agmsg: $agent@$team had no delivery destination; this session's answer is recorded (${delivery_line:-no delivery line}). Check it with: agmsg delivery status" >&2
       fi
       ;;
+    status=not_registered*)
+      # The seat is not registered in this session's project, so this session
+      # is not that seat here (a send from another project names the pane but
+      # proves nothing about the destination). Nothing to say.
+      ;;
     status=held*)
       echo "agmsg: $agent@$team has no delivery destination, and another live session holds this name (${status_line#status=held }), so this session was not recorded. Run /agmsg actas $agent in the session that is $agent" >&2
       ;;

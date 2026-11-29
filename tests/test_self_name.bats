@@ -900,3 +900,17 @@ _dest_as_session() {   # <sid> <project> <command...>
   source "$SKILL_DIR/scripts/lib/actas-lock.sh"
   [ "$(actas_lock_read team alice | cut -f1)" != ok ]
 }
+
+@test "#2095: acting as a seat registered in another project records nothing and says nothing" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj other="$BATS_TEST_TMPDIR/elsewhere"
+  proj="$(_dest_project)"; mkdir -p "$other"
+  _dest_join team bob "$other"
+  _dest_join team alice "$proj"
+  # This session works in alice's project and sends as bob.
+  run _dest_as_session sid-here "$proj" bash "$SKILL_DIR/scripts/send.sh" team bob alice 'hi'
+  [ "$status" -eq 0 ]
+  refute grep -qF 'delivery destination' <<<"$output"
+  case "$(_dest_state team bob)" in missing:*) ;; *) false ;; esac
+}
