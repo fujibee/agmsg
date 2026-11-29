@@ -467,6 +467,7 @@ path_without_age() {
   [ "$status" -eq 0 ]
   [ -s "$BATS_TEST_TMPDIR/argv.log" ]
   if grep -q 'AGE-SECRET-KEY-' "$BATS_TEST_TMPDIR/argv.log"; then return 1; fi
+  if grep -q 'mocksecret' "$BATS_TEST_TMPDIR/argv.log"; then return 1; fi
 }
 
 # Sends the epochs a server lacks, oldest first, and a run that stopped part way
