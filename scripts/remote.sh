@@ -760,17 +760,36 @@ _remote_http_json_call() {
 }
 
 # _remote_server_lists_feature <origin> <feature> -> 0 when GET <origin>/v1/health lists it
+#
+# The server is asked ONCE per origin in a process, and every later question is
+# answered from that one response. Two probes could disagree (the second one
+# failing would read as "not offered" for something the first one saw), which
+# would turn a listed feature into a silent plain fallback. A probe that failed
+# stays failed for the rest of the run, for the same reason.
+_REMOTE_HEALTH_ORIGIN=""
+_REMOTE_HEALTH_FEATURES=""
+_REMOTE_HEALTH_OK=0
 _remote_server_lists_feature() {
-  local origin="$1" feature="$2" out code doc found
-  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-health.XXXXXX")"
-  code="$(_remote_http_json_call GET "${origin%/}/v1/health" - "$out" 2>/dev/null)" || code="000"
-  if [ "$code" != "200" ]; then rm -f "$out"; return 1; fi
-  doc="$(LC_ALL=C sed "s/'/''/g" "$out")"
-  rm -f "$out"
-  found="$(agmsg_sqlite_mem "SELECT CASE WHEN json_valid('$doc') AND json_type('$doc','\$.features')='array'
-      THEN (SELECT count(*) FROM json_each('$doc','\$.features') WHERE value='$(_agmsg_sqlesc "$feature")')
-      ELSE 0 END;" 2>/dev/null)" || return 1
-  [ "$found" = "1" ]
+  local origin="${1%/}" feature="$2" out code doc names
+  if [ "$_REMOTE_HEALTH_ORIGIN" != "$origin" ]; then
+    _REMOTE_HEALTH_ORIGIN="$origin"
+    _REMOTE_HEALTH_FEATURES=""
+    _REMOTE_HEALTH_OK=0
+    out="$(mktemp "${TMPDIR:-/tmp}/agmsg-health.XXXXXX")"
+    code="$(_remote_http_json_call GET "$origin/v1/health" - "$out" 2>/dev/null)" || code="000"
+    if [ "$code" = "200" ]; then
+      doc="$(LC_ALL=C sed "s/'/''/g" "$out")"
+      names="$(agmsg_sqlite_mem "SELECT CASE WHEN json_valid('$doc') AND json_type('$doc','\$.features')='array'
+          THEN (SELECT coalesce(group_concat(value, ' '), '') FROM json_each('$doc','\$.features')
+                 WHERE typeof(value)='text' AND value NOT GLOB '*[^a-z0-9-]*' AND value <> '')
+          ELSE '' END;" 2>/dev/null)" && _REMOTE_HEALTH_OK=1
+      _REMOTE_HEALTH_FEATURES=" $names "
+    fi
+    rm -f "$out"
+  fi
+  [ "$_REMOTE_HEALTH_OK" -eq 1 ] || return 1
+  case "$_REMOTE_HEALTH_FEATURES" in *" $feature "*) return 0 ;; esac
+  return 1
 }
 
 # _remote_binding_lists_feature <cfg> <feature> -> 0 when the team's STORED
@@ -846,6 +865,30 @@ _remote_device_identity_file() {
   printf '%s' "$CRED_ROOT/device-identity.$2.${key:0:16}"
 }
 
+# _remote_escrow_need_age <endpoint> <team> <with-history> <- 0 when age and
+# age-keygen are here. Otherwise it stops BEFORE anything is asked of the server
+# or created here, on fixed-prefix lines: what is missing, the install command
+# for each OS, and the exact command to run again (every argument quoted).
+_remote_escrow_need_age() {
+  local missing="" rerun
+  command -v age >/dev/null 2>&1 || missing="age"
+  command -v age-keygen >/dev/null 2>&1 || missing="${missing:+$missing }age-keygen"
+  [ -n "$missing" ] || return 0
+  rerun="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$1")"
+  [ "$3" != "1" ] || rerun="$rerun --with-history"
+  [ -z "$REMOTE_DEVICE_MACHINE_NAME" ] || rerun="$rerun --machine-name $(agmsg_shq "$REMOTE_DEVICE_MACHINE_NAME")"
+  rerun="$rerun $(agmsg_shq "$2")"
+  echo "agmsg: this server keeps a wrapped copy of the team key, which needs age and age-keygen on PATH here." >&2
+  echo "agmsg: missing: $missing" >&2
+  echo "agmsg: nothing was sent to the server and nothing was created here." >&2
+  echo "agmsg: install (macOS): brew install age" >&2
+  echo "agmsg: install (Debian/Ubuntu): sudo apt install age" >&2
+  echo "agmsg: install (Fedora): sudo dnf install age" >&2
+  echo "agmsg: install (Windows): winget install FiloSottile.age   (or: scoop install age)" >&2
+  echo "agmsg: then run again: $rerun" >&2
+  return 1
+}
+
 # _remote_escrow_error <status> <body-file> <what> prints one stated line. Only
 # a code shaped like the protocol's own is echoed; the server's text never is.
 _remote_escrow_error() {
@@ -862,16 +905,26 @@ _remote_escrow_error() {
 # _remote_escrow_device_recipient <origin> <team> prints the device recipient,
 # making the device key first when this machine has none for that server.
 _remote_escrow_device_recipient() {
-  local file tmp
+  local file scratch made
   file="$(_remote_device_identity_file "$1" "$2")"
   command -v age-keygen >/dev/null 2>&1 || {
     echo "agmsg: key escrow needs age-keygen on PATH (install age)." >&2; return 1; }
   if [ ! -s "$file" ]; then
     mkdir -p "$CRED_ROOT" || return 1
-    tmp="$file.tmp.$$"
-    ( umask 077; age-keygen -o "$tmp" >/dev/null 2>&1 ) || { rm -f "$tmp"; echo "agmsg: could not make this machine's device key" >&2; return 1; }
-    chmod 600 "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$file" || return 1
+    # Made inside a private directory this call owns, then linked into place
+    # without replacing anything: two calls at once end with ONE key on disk, the
+    # winner's, and the loser reads it back. The key registered with the server
+    # is always the key that is on disk.
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-devkey.XXXXXX")" || return 1
+    chmod 700 "$scratch" 2>/dev/null || true
+    made=0
+    ( umask 077; age-keygen -o "$scratch/key" >/dev/null 2>&1 ) && made=1
+    if [ "$made" -eq 1 ]; then
+      chmod 600 "$scratch/key" 2>/dev/null || true
+      ln "$scratch/key" "$file" 2>/dev/null || true
+    fi
+    rm -rf "$scratch"
+    [ -s "$file" ] || { echo "agmsg: could not make this machine's device key" >&2; return 1; }
   fi
   age-keygen -y "$file" 2>/dev/null
 }
@@ -908,7 +961,7 @@ _remote_escrow_register_device() {
 # same key already held there is fine (a repeat); another key is a stop.
 _remote_escrow_publish_epoch() {
   local team="$1" cfg="$2" origin="${3%/}" address="${4%/}" remote_team_id="$5" \
-    key_id recipient identity_file snapshot_file body out code doc got_key
+    key_id recipient identity_file snapshot_file body out code doc got_key got_recipient
   key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
   recipient="$(_remote_read_config_field "$cfg" '$.remote_key.current.recipient')"
   identity_file="$CONNECTION_ROOT/run/remote-credentials/$team/keys/$key_id.key"
@@ -928,11 +981,24 @@ _remote_escrow_publish_epoch() {
   code="$(_remote_http_json_call POST "$address/v1/keys/epochs" "$body" "$out" "" "$remote_team_id")" || code="000"
   rm -f "$body"
   case "$code" in
-    201) rm -f "$out"; return 0 ;;
+    201)
+      doc="$(cat "$out" 2>/dev/null || true)"; rm -f "$out"
+      if [ "$(_remote_device_field "$doc" '$.status')" = "registered" ] && [ "$(_remote_device_field "$doc" '$.epoch')" = "1" ]; then
+        return 0
+      fi
+      echo "agmsg: the server's answer to the team key was not the expected one; no sync engine was started." >&2
+      return 1 ;;
     200)
       doc="$(cat "$out" 2>/dev/null || true)"; rm -f "$out"
       got_key="$(_remote_device_field "$doc" '$.key_id')"
-      if [ "$got_key" = "$key_id" ]; then return 0; fi
+      got_recipient="$(_remote_device_field "$doc" '$.recipient')"
+      if [ "$(_remote_device_field "$doc" '$.status')" != "exists" ] || [ "$(_remote_device_field "$doc" '$.epoch')" != "1" ] \
+         || [ -z "$got_key" ] || [ -z "$got_recipient" ]; then
+        echo "agmsg: the server's answer to the team key was not the expected one; no sync engine was started." >&2
+        return 1
+      fi
+      # The same key is the same key id AND the same public half.
+      if [ "$got_key" = "$key_id" ] && [ "$got_recipient" = "$recipient" ]; then return 0; fi
       echo "agmsg: the server already holds a different key for this team's first epoch; nothing was changed there." >&2
       echo "agmsg: pull that team from the server instead of connecting a second copy of it." >&2
       return 1 ;;
@@ -3290,11 +3356,7 @@ cmd_connect() {
     key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
     if { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && _remote_server_lists_feature "$endpoint" key-escrow; then
       escrow=1
-      if ! command -v age >/dev/null 2>&1 || ! command -v age-keygen >/dev/null 2>&1; then
-        echo "agmsg: this server keeps a wrapped copy of the team key, which needs age and age-keygen on PATH here." >&2
-        echo "agmsg: nothing was sent and nothing was changed. Install age and run the command again." >&2
-        exit 1
-      fi
+      _remote_escrow_need_age "$endpoint" "$team" "$with_history" || exit 1
     elif [ -n "$key_id" ] && [ "$key_id" != "null" ] && _remote_server_lists_feature "$endpoint" key-escrow; then
       echo "Note: team '$team' has its own key, so this server's key escrow is not used for it; it stays on the manual key." >&2
     fi

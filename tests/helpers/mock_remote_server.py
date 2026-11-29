@@ -64,7 +64,11 @@ DEVICE_ERROR = os.environ.get("MOCK_DEVICE_ERROR", "")
 # Key escrow, as the reference server does it: a device registers an age
 # recipient, a team's epoch keys are stored, and a bundle of every retained epoch
 # is sealed to the asking device's recipient with the real age tool.
-ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 0, "bundle_gets": 0}
+ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 0, "bundle_gets": 0, "health_gets": 0}
+# MOCK_HEALTH_FAIL_AFTER=<n>: every curl health probe after the n-th is a 503.
+HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
+# MOCK_ESCROW_EXISTS=samekey_otherrecipient | empty: how a repeat of epoch 1 is answered.
+ESCROW_EXISTS = os.environ.get("MOCK_ESCROW_EXISTS", "")
 # MOCK_ESCROW_BUNDLE_DIGEST=wrong makes the answer's digest disagree with the bundle.
 ESCROW_BUNDLE_DIGEST = os.environ.get("MOCK_ESCROW_BUNDLE_DIGEST", "")
 # MOCK_ESCROW_TAMPER=identity swaps a private key in the bundle for another one.
@@ -355,6 +359,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         if self.path == "/v1/health":
+            ESCROW["health_gets"] += 1
+            # Only the shell's own probes (curl) are counted and failed; the sync
+            # engine asks for health too, on its own account.
+            if self.headers.get("User-Agent", "").startswith("curl"):
+                ESCROW["curl_health_gets"] = ESCROW.get("curl_health_gets", 0) + 1
+                if HEALTH_FAIL_AFTER and ESCROW["curl_health_gets"] > HEALTH_FAIL_AFTER:
+                    self._send_json(503, {"error": "unavailable"})
+                    return
             # Echo the team the caller asked about, the way a real per-team edge
             # answers. MOCK_HEALTH_TEAM_ID overrides it so a test can make the
             # server disagree with the local binding.
@@ -837,8 +849,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "bad_request"}})
                 return
             ESCROW["last_epoch_body_keys"] = sorted(body)
+            if ESCROW_EXISTS and not ESCROW["epochs"]:
+                ESCROW["epochs"].append(body)
             for existing in ESCROW["epochs"]:
                 if existing["epoch"] == body.get("epoch"):
+                    if ESCROW_EXISTS == "samekey_otherrecipient":
+                        self._send_json(200, {"status": "exists", "epoch": 1, "key_id": body.get("key_id"),
+                                              "recipient": "age1" + "q" * 58})
+                        return
+                    if ESCROW_EXISTS == "empty":
+                        self._send_json(200, {})
+                        return
                     self._send_json(200, {"status": "exists", "epoch": existing["epoch"],
                                           "key_id": existing["key_id"], "recipient": existing["recipient"]})
                     return

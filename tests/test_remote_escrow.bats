@@ -255,3 +255,97 @@ second_machine_pull() {
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = 0 ]
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.registrations')" = 0 ]
 }
+
+@test "escrow connect: the server is asked once, so a later failing probe cannot turn a listed escrow into a plain team" {
+  # Every health answer after the first is a 503. Two probes would find escrow
+  # on the first and "not offered" on the second.
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_HEALTH_FAIL_AFTER=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.curl_health_gets')" = 1 ]
+  stop_engine testteam
+}
+
+@test "escrow connect: a repeat of epoch 1 with the same key id but another public key is not the same key" {
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_ESCROW_EXISTS=samekey_otherrecipient
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 1 ]
+  has "$output" "the server already holds a different key for this team's first epoch"
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "escrow connect: an answer to the team key that is not the expected one is a failure" {
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_ESCROW_EXISTS=empty
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 1 ]
+  has "$output" "the server's answer to the team key was not the expected one"
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+# A PATH with everything the machine has except age and age-keygen.
+path_without_age() {
+  local dir="$BATS_TEST_TMPDIR/noage" d f name
+  mkdir -p "$dir"
+  local old_ifs="$IFS"; IFS=:
+  for d in $PATH; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      name="${f##*/}"
+      case "$name" in age|age-keygen) continue ;; esac
+      [ -e "$dir/$name" ] || ln -s "$f" "$dir/$name" 2>/dev/null || true
+    done
+  done
+  IFS="$old_ifs"
+  printf '%s' "$dir"
+}
+
+@test "escrow connect: without age the command stops first, names what is missing, how to install it and the exact rerun" {
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  local nopath; nopath="$(path_without_age)"
+  PATH="$nopath" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 1 ]
+  has "$output" "agmsg: missing: age age-keygen"
+  has "$output" "agmsg: nothing was sent to the server and nothing was created here."
+  has "$output" "agmsg: install (macOS): brew install age"
+  has "$output" "agmsg: install (Debian/Ubuntu): sudo apt install age"
+  has "$output" "agmsg: install (Fedora): sudo dnf install age"
+  has "$output" "agmsg: install (Windows): winget install FiloSottile.age"
+  # Nothing asked of the server, nothing made here.
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  [ -z "$(saved_approvals)" ]
+  # The rerun line parses and, with age present, is the command that works.
+  local rerun
+  rerun="$(printf '%s\n' "$output" | sed -n 's/^agmsg: then run again: //p')"
+  [ -n "$rerun" ]
+  has "$rerun" "connect --endpoint '$ENDPOINT' 'testteam'"
+  run bash -c "$rerun"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+  stop_engine testteam
+}
+
+@test "escrow connect: the rerun line keeps --with-history and --machine-name as given" {
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  local nopath; nopath="$(path_without_age)"
+  PATH="$nopath" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --with-history --machine-name "my laptop" testteam
+  [ "$status" -eq 1 ]
+  has "$output" "connect --endpoint '$ENDPOINT' --with-history --machine-name 'my laptop' 'testteam'"
+}
+
+@test "escrow device key: concurrent first creations end with one key on disk and the same public key for all" {
+  # shellcheck disable=SC1091
+  . "$SCRIPTS/lib/hash.sh"
+  CRED_ROOT="$BATS_TEST_TMPDIR/cred"
+  eval "$(awk '/^_remote_device_identity_file\(\)/,/^}/' "$SCRIPTS/remote.sh")"
+  eval "$(awk '/^_remote_escrow_device_recipient\(\)/,/^}/' "$SCRIPTS/remote.sh")"
+  local i
+  for i in 1 2 3 4 5 6 7 8; do
+    ( _remote_escrow_device_recipient "http://origin.example" t > "$BATS_TEST_TMPDIR/r$i" 2>/dev/null ) 3>&- &
+  done
+  wait
+  [ "$(cat "$BATS_TEST_TMPDIR"/r? | sort -u | wc -l | tr -d ' ')" = 1 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/r1")" = "$(age-keygen -y "$(_remote_device_identity_file http://origin.example t)")" ]
+  [ "$(ls "$CRED_ROOT" | wc -l | tr -d ' ')" = 1 ]
+}
