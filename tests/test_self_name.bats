@@ -813,7 +813,9 @@ _DEST_HOLDER_PID=""
 _DEST_HOLDER_NONCE=""
 _dest_start_holder() {
   _DEST_HOLDER_NONCE="agmsg-2095-holder-$$-$RANDOM"
-  bash -c 'sleep 60; : "$1"' holder "$_DEST_HOLDER_NONCE" &
+  # exec -a: the sleep itself is the holder, named after the nonce, so the pid
+  # that is checked and signalled is the only process (no child left behind).
+  bash -c 'exec -a "$1" sleep 60' holder "$_DEST_HOLDER_NONCE" &
   _DEST_HOLDER_PID=$!
 }
 _dest_reap_holder() {
