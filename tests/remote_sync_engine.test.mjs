@@ -10,7 +10,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, un
   writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test, { before, after } from "node:test";
+import test, { before, after, beforeEach } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readNativeAgeIdentity, sealRosterSnapshot } from "../scripts/internal/sync-cipher.mjs";
 import {
@@ -77,6 +77,22 @@ import {
   verifyAgeSnapshot,
   verifyAgeHandoff,
 } from "../scripts/internal/remote-sync.mjs";
+
+// #2093: on the Windows driver-input leg this file has twice ended in the middle
+// of "a staged input leaves nothing behind" with exit code 1 and no failure text,
+// so the leg said it broke and not what broke. These two hooks only report; they
+// change nothing about how the process fails. An uncaught exception or unhandled
+// rejection prints its stack here (the monitor does not handle it), and a
+// non-zero exit prints its code and the test that was running. A process ended
+// from outside (killed, not exiting) prints neither, which is itself the answer.
+let runningTest = "";
+process.on("uncaughtExceptionMonitor", (error, origin) => {
+  process.stderr.write(`remote_sync_engine.test.mjs: ${origin} during "${runningTest}": ${error?.stack ?? String(error)}\n`);
+});
+process.on("exit", (code) => {
+  if (code !== 0) process.stderr.write(`remote_sync_engine.test.mjs: exiting with code ${code} during "${runningTest}"\n`);
+});
+beforeEach((t) => { runningTest = t.name; });
 
 // Preserve the existing response fixtures while exercising the raw request
 // adapter. No request in this file may connect to an unstubbed remote host.
