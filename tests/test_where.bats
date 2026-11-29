@@ -28,6 +28,21 @@ teardown() { teardown_test_env; }
   grep -q 'capabilities=spawn despawn peek poke' <<<"$output"
 }
 
+@test "where: <team> <member> is refused, not answered with this session's own placement (#2051)" {
+  # Under tmux the session id is never consulted, so before this the second
+  # argument was dropped and the CALLER's pane came back as a success, which a
+  # caller asking about a teammate read as the teammate's pane.
+  export TMUX=/tmp/fake-tmux-sock,1,0 TMUX_PANE=%3
+  run bash "$SCRIPTS/where.sh" myteam bob
+  [ "$status" -eq 2 ]
+  refute grep -q 'resolved=' <<<"$output"
+  grep -qF 'where.sh reports this session only' <<<"$output"
+  grep -qF 'team.sh myteam' <<<"$output"
+  # one optional session id is still accepted as before
+  run bash "$SCRIPTS/where.sh" some-session-id
+  [ "$status" -ne 2 ]
+}
+
 @test "where: herdr with a live HERDR_PANE_ID resolves to that pane, terminal name is diagnostic only" {
   export HERDR_ENV=1 HERDR_PANE_ID=w1:p4 HERDR_SOCKET_PATH="$TEST_SKILL_DIR/herdr.sock"
   run bash "$SCRIPTS/where.sh"
