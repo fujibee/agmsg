@@ -958,6 +958,19 @@ _remote_escrow_register_device() {
   esac
 }
 
+# _remote_escrow_local_epoch <team> -> prints the newest epoch number this machine holds
+_remote_escrow_local_epoch() {
+  local snapshot_file snap epoch
+  snapshot_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")"
+  rm -f "$snapshot_file"
+  bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$1" --out "$snapshot_file" >/dev/null 2>&1 || {
+    rm -f "$snapshot_file"; echo "agmsg: could not export the team's key snapshot; nothing was sent to the server." >&2; return 1; }
+  snap="$(cat "$snapshot_file" 2>/dev/null || true)"; rm -f "$snapshot_file"
+  epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
+  case "$epoch" in ''|*[!0-9]*) echo "agmsg: the team's key snapshot has no usable epoch; nothing was sent." >&2; return 1 ;; esac
+  echo $((epoch + 1))
+}
+
 # _remote_escrow_publish_epoch <team> <cfg> <origin> <address> <remote-team-id>
 # Registers the device key and sends the team's epochs the server does not hold
 # yet, oldest first, each with its own key and snapshot from this machine's key
@@ -966,15 +979,8 @@ _remote_escrow_register_device() {
 # same key already held there is fine; another key is a stop.
 _remote_escrow_publish_epoch() {
   local team="$1" cfg="$2" origin="${3%/}" address="${4%/}" remote_team_id="$5" \
-    snapshot_file snap local_epoch server_epoch next
-  snapshot_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")"
-  rm -f "$snapshot_file"
-  bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$team" --out "$snapshot_file" >/dev/null 2>&1 || {
-    rm -f "$snapshot_file"; echo "agmsg: could not export the team's key snapshot; nothing was sent to the server." >&2; return 1; }
-  snap="$(cat "$snapshot_file" 2>/dev/null || true)"; rm -f "$snapshot_file"
-  local_epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
-  case "$local_epoch" in ''|*[!0-9]*) echo "agmsg: the team's key snapshot has no usable epoch; nothing was sent." >&2; return 1 ;; esac
-  local_epoch=$((local_epoch + 1))
+    local_epoch server_epoch next
+  local_epoch="$(_remote_escrow_local_epoch "$team")" || return 1
   _remote_escrow_register_device "$origin" "$team" "$address" "$remote_team_id" || return 1
   server_epoch="$(_remote_escrow_server_epoch "$address" "$remote_team_id")" || {
     echo "agmsg: could not ask the server which team key epochs it holds; nothing was sent." >&2; return 1; }
@@ -990,14 +996,19 @@ _remote_escrow_publish_epoch() {
 # Sends one epoch from this machine's chain; 0 when the server took it or already
 # held the same key.
 _remote_escrow_send_epoch() {
-  local team="$1" address="${2%/}" remote_team_id="$3" epoch="$4" body out code doc got_key got_recipient key_id recipient
+  local team="$1" address="${2%/}" remote_team_id="$3" epoch="$4" body out code doc got_key got_recipient key_id recipient meta
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
   chmod 600 "$body"
   ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" > "$body" ) || {
     rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
-  key_id="$(_remote_device_field "$(cat "$body")" '$.key_id')"
-  recipient="$(_remote_device_field "$(cat "$body")" '$.recipient')"
+  # The body holds the private key, so it is only ever read by the file the
+  # request sends; what is compared with the server's answer comes from a
+  # separate call that returns the public half alone.
+  meta="$(bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --meta 1)" || {
+    rm -f "$body" "$out"; echo "agmsg: could not read the team key's public half; nothing was sent." >&2; return 1; }
+  key_id="$(_remote_device_field "$meta" '$.key_id')"
+  recipient="$(_remote_device_field "$meta" '$.recipient')"
   code="$(_remote_http_json_call POST "$address/v1/keys/epochs" "$body" "$out" "" "$remote_team_id")" || code="000"
   rm -f "$body"
   case "$code" in

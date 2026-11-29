@@ -449,3 +449,50 @@ path_without_age() {
   has "$output" "carry the new key by hand"
   lacks "$output" "AGE-SECRET-KEY"
 }
+
+@test "escrow: no external command is ever started with the team's private key in its arguments" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  spy="$BATS_TEST_TMPDIR/spy"
+  mkdir -p "$spy"
+  for tool in sqlite3 node curl age age-keygen python3 sed grep cat; do
+    real="$(command -v "$tool")" || continue
+    printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> %s/argv.log\nexec %s "$@"\n' "$BATS_TEST_TMPDIR" "$real" > "$spy/$tool"
+    chmod +x "$spy/$tool"
+  done
+  run env PATH="$spy:$PATH" bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run env PATH="$spy:$PATH" bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ -s "$BATS_TEST_TMPDIR/argv.log" ]
+  if grep -q 'AGE-SECRET-KEY-' "$BATS_TEST_TMPDIR/argv.log"; then return 1; fi
+}
+
+# Sends the epochs a server lacks, oldest first, and a run that stopped part way
+# is finished by running it again. remote.sh is sourced and the calls that touch
+# the network or the key chain are replaced by recorders.
+@test "escrow publish: epochs go to the server in order from its next one, and a rerun after a failure sends only what is missing" {
+  run bash -c '
+    . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    SENT="'"$BATS_TEST_TMPDIR"'/sent"; : > "$SENT"
+    _remote_escrow_local_epoch() { echo 3; }
+    _remote_escrow_register_device() { return 0; }
+    _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
+    _remote_escrow_send_epoch() {
+      # the server needs epoch N-1 before N, and the first send of epoch 3 fails
+      local have; have="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"
+      [ "$4" -eq $((have + 1)) ] || { echo "out of order: $4 after $have" >&2; return 1; }
+      if [ "$4" -eq 3 ] && [ ! -f "'"$BATS_TEST_TMPDIR"'/failed" ]; then : > "'"$BATS_TEST_TMPDIR"'/failed"; return 1; fi
+      echo "$4" >> "$SENT"; echo "$4" > "'"$BATS_TEST_TMPDIR"'/server_epoch"
+    }
+    echo 1 > "'"$BATS_TEST_TMPDIR"'/server_epoch"
+    _remote_escrow_publish_epoch team cfg http://o http://o/t/s team-id && echo "first run ok" || echo "first run stopped"
+    _remote_escrow_publish_epoch team cfg http://o http://o/t/s team-id && echo "second run ok"
+    tr "\n" " " < "$SENT"; echo
+  '
+  [ "$status" -eq 0 ]
+  has "$output" "first run stopped"
+  has "$output" "second run ok"
+  has "$output" "2 3 "
+}

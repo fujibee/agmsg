@@ -5474,6 +5474,13 @@ export async function escrowEpochBody(args) {
   }
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(keyId ?? "")) throw new Error("escrow-epoch-body requires a valid --key-id");
   if (!/^age1[0-9a-z]{58}$/u.test(recipient ?? "")) throw new Error("escrow-epoch-body requires a valid --recipient");
+  if (args.meta !== undefined) {
+    // Only what the server is told in the clear about this epoch (no key
+    // material), so a caller can compare it with the server's answer without
+    // ever reading the body that holds the private key.
+    process.stdout.write(`${canonicalJson({ key_id: keyId, recipient })}\n`);
+    return;
+  }
   const identityLines = (await readFile(resolve(identityPath), "utf8")).split("\n")
     .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
   if (identityLines.length !== 1) throw new Error("the key file does not hold exactly one age identity");
