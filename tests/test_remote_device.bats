@@ -450,6 +450,41 @@ marker_dir() {
   stop_engine cloned
 }
 
+# Every external program the device flow starts, not only node: the approval's
+# device code and the approved address are secrets, and an argument is readable
+# by every process on the machine. The shell helpers that pick fields out of a
+# server's answer used to put the whole answer in an sqlite3 argument.
+spy_path() {
+  local spy="$BATS_TEST_TMPDIR/spy" tool real
+  mkdir -p "$spy"
+  for tool in sqlite3 node curl python3 sed grep cat tr cut head tail mktemp rm chmod age age-keygen; do
+    real="$(command -v "$tool")" || continue
+    printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> %s/argv.log\nexec %s "$@"\n' "$BATS_TEST_TMPDIR" "$real" > "$spy/$tool"
+    chmod +x "$spy/$tool"
+  done
+  printf '%s' "$spy"
+}
+
+@test "device connect: neither the device code nor the approved address is in any program's arguments" {
+  start_mock MOCK_FEATURES=device-approval
+  run env PATH="$(spy_path):$PATH" bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ -s "$BATS_TEST_TMPDIR/argv.log" ]
+  if grep -q 'mocksecret' "$BATS_TEST_TMPDIR/argv.log"; then return 1; fi
+  if grep -q 'mockdevicecode' "$BATS_TEST_TMPDIR/argv.log"; then return 1; fi
+  stop_engine
+}
+
+@test "device pull: neither the device code nor the approved address is in any program's arguments" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  run env PATH="$(spy_path):$PATH" bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
+  [ "$status" -eq 0 ]
+  [ -s "$BATS_TEST_TMPDIR/argv.log" ]
+  if grep -q 'mocksecret' "$BATS_TEST_TMPDIR/argv.log"; then return 1; fi
+  if grep -q 'mockdevicecode' "$BATS_TEST_TMPDIR/argv.log"; then return 1; fi
+  stop_engine cloned
+}
+
 @test "remote.sh hands no endpoint to another program on its command line" {
   # The shell side of the same rule, which a node wrapper cannot see: a
   # remote-sync.sh call that names the endpoint in its arguments. The endpoint

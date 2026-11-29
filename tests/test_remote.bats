@@ -2797,6 +2797,7 @@ PY_BIND
     echo 'set -euo pipefail'
     echo 'SCRIPT_DIR="$1"; CONNECTION_ROOT="$2"; cfg="$3"'
     echo '. "$SCRIPT_DIR/lib/storage.sh"'
+    sed -n '/^_remote_sql() {/p' "$SCRIPTS/remote.sh"
     sed -n '/^_remote_read_config_field() {/,/^}/p' "$SCRIPTS/remote.sh"
     sed -n '/^_remote_holds_current_key() {/,/^}/p' "$SCRIPTS/remote.sh"
     echo '_remote_holds_current_key keyed "$cfg"'
