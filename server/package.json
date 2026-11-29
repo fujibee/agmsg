@@ -7,7 +7,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && cp -R migrations dist/migrations",
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-migrations.mjs",
     "dev": "tsx watch src/index.ts",
     "migrate": "tsx src/migrate.ts",
     "provision": "tsx src/provision.ts",
