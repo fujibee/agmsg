@@ -111,7 +111,8 @@ describeDatabase("step 2 of device removal: the next epoch", () => {
     });
     expect(removed.statusCode).toBe(204);
     await until(async () => (await epochs(t.teamId)).length === 2);
-    expect(await fencedKeyIds(pool, t.teamId, [t.keyId])).toEqual([]);
+    // the removed epoch stays fenced after the next one is stored
+    expect(await fencedKeyIds(pool, t.teamId, [t.keyId])).toEqual([t.keyId]);
 
     const rows = await epochs(t.teamId);
     const snapshots = rows.map((row) => row.snapshot);
@@ -169,7 +170,8 @@ describeDatabase("step 2 of device removal: the next epoch", () => {
     await until(async () => (await epochs(t.teamId)).length === 2);
     const rows = await epochs(t.teamId);
     expect(rows[1].snapshot.history.at(-1).effective_from_seq).toBe("2");
-    expect(await fencedKeyIds(pool, t.teamId, [t.keyId])).toEqual([]);
+    // the removed epoch stays fenced after the next one is stored
+    expect(await fencedKeyIds(pool, t.teamId, [t.keyId])).toEqual([t.keyId]);
     expect(await teamsNeedingRotation(pool)).not.toContain(t.teamId);
     // The chain the server wrote still passes the client's own validator.
     const snapshots = rows.map((row) => row.snapshot);
@@ -232,7 +234,8 @@ describeDatabase("step 2 of device removal: the next epoch", () => {
     await until(async () => (await epochs(t.teamId)).length === 2);
     rotator.stop();
     expect(lines.filter((line) => (line as { event: string }).event === "key-rotation.failed")).toHaveLength(1);
-    expect(await fencedKeyIds(pool, t.teamId, [t.keyId])).toEqual([]);
+    // the removed epoch stays fenced after the next one is stored
+    expect(await fencedKeyIds(pool, t.teamId, [t.keyId])).toEqual([t.keyId]);
   });
 
   it("never undoes step 1 when step 2 fails: the device stays revoked and the fence stays", async () => {

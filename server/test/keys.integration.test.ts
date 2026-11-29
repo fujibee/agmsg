@@ -118,14 +118,15 @@ describeDatabase("escrowed team keys over a capability URL", () => {
     expect(after.rows[0].outcome).toBe("released");
   });
 
-  it("publishing the next epoch lifts the fence a device removal put on the one before", async () => {
+  it("publishing the next epoch leaves the fence a device removal put on the one before", async () => {
     const gone = await insertDevice(pool, { teamId: team, name: "gone", deviceType: "test", active: true });
     const current = (await pool.query(`SELECT key_id, snapshot FROM team_key_epochs WHERE team_id = $1 AND epoch = 1`, [team])).rows[0];
     expect((await removeDevice(pool, gone.deviceId)).ok).toBe(true);
     expect(await fencedKeyIds(pool, team, [current.key_id])).toEqual([current.key_id]);
     const second = await epochOf(2, { snapshot: current.snapshot });
     expect((await post(device.secret, "epochs", second)).statusCode).toBe(201);
-    expect(await fencedKeyIds(pool, team, [current.key_id])).toEqual([]);
+    // The removed device could read that key: it stays refused for writes.
+    expect(await fencedKeyIds(pool, team, [current.key_id, second.key_id])).toEqual([current.key_id]);
   });
 
   it("refuses a snapshot that does not extend the previous epoch's digest", async () => {
@@ -292,11 +293,11 @@ describeDatabase("escrowed team keys over a capability URL", () => {
       release();
       expect((await removal).ok).toBe(true);
       expect((await registering).statusCode).toBe(201);
-      // The fence the removal put on epoch 1 did not outlive epoch 2.
-      expect(await fencedKeyIds(pool, team3, [first.key_id, second.key_id])).toEqual([]);
+      // The fence the removal put on epoch 1 is still there after epoch 2.
+      expect(await fencedKeyIds(pool, team3, [first.key_id, second.key_id])).toEqual([first.key_id]);
     });
 
-    it("publishing epoch N lifts every unlifted fence on an older epoch, not only N-1", async () => {
+    it("publishing epoch N leaves every fence on an older epoch in place", async () => {
       const t = "018f3f7e-0000-7000-8000-0000000000e6";
       await pool.query(`INSERT INTO teams (team_id, team_name) VALUES ($1, 'older-team')`, [t]);
       const keeper = await insertDevice(pool, { teamId: t, name: "keeper", deviceType: "test", active: true });
@@ -311,7 +312,8 @@ describeDatabase("escrowed team keys over a capability URL", () => {
       await pool.query(`INSERT INTO team_epoch_fences (team_id, key_id) VALUES ($1, $2), ($1, $3)`,
         [t, a.key_id, b.key_id]);
       expect((await post(keeper.secret, "epochs", c)).statusCode).toBe(201);
-      expect(await fencedKeyIds(pool, t, [a.key_id, b.key_id, c.key_id])).toEqual([]);
+      expect(await fencedKeyIds(pool, t, [a.key_id, b.key_id, c.key_id]).then((ids) => ids.sort()))
+        .toEqual([a.key_id, b.key_id].sort());
     });
   });
 });

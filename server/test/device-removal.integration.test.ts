@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { insertDevice } from "../src/accounts/capability.js";
 import { removeDevice } from "../src/accounts/device-removal.js";
-import { fenceEpoch, liftEpochFence } from "../src/fence.js";
+import { fenceEpoch } from "../src/fence.js";
 import type { Config } from "../src/config.js";
 import { inTransaction, migrate } from "../src/db.js";
 import { testConfig } from "./helpers/config.js";
@@ -163,7 +163,7 @@ describeDatabase("owner removal of a device", () => {
   });
 
   describe("the epoch fence", () => {
-    it("pauses writes sealed under the removed device's epoch, with a stated error, until rotation lifts it", async () => {
+    it("pauses writes sealed under the removed device's epoch, with a stated error, and publishing the next epoch does not lift it", async () => {
       const gone = await device("fenced-gone");
       const staying = await device("fenced-staying");
       const removed = await removeDevice(pool, gone.deviceId, async () => "epoch-1");
@@ -185,9 +185,10 @@ describeDatabase("owner removal of a device", () => {
       const next = await post(staying.secret, message("epoch-2"));
       expect(next.json().error?.code).not.toBe("epoch-fenced");
 
-      await inTransaction(pool, (client) => liftEpochFence(client, teamA, "epoch-1"));
-      const lifted = await post(staying.secret, message("epoch-1"));
-      expect(lifted.json().error?.code).not.toBe("epoch-fenced");
+      // Nothing lifts it: the removed epoch stays fenced until a writer seals under another key.
+      const still = await post(staying.secret, message("epoch-1"));
+      expect(still.statusCode).toBe(409);
+      expect(still.json().error.code).toBe("epoch-fenced");
     });
 
     it("orders a write against a fence that is committing: a write that waits on the team lock is refused", async () => {

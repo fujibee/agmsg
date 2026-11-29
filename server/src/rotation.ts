@@ -5,10 +5,10 @@ import { snapshotDigest } from "./canonical.js";
 import { inTransaction } from "./db.js";
 import { listEpochs } from "./escrow-store.js";
 import type { EscrowBackend } from "./escrow.js";
-import { fencedKeyIds, liftFencesBefore } from "./fence.js";
+import { fencedKeyIds } from "./fence.js";
 
-// Step 2 of removing a device: publish the team's next key epoch and lift the
-// fence step 1 put on the current one. The state is the fence itself. A team
+// Step 2 of removing a device: publish the team's next key epoch. The fence
+// step 1 put on the old key stays: nothing more is accepted under it. The state is the fence itself. A team
 // needs rotation exactly when its CURRENT epoch's key has an unlifted fence, so
 // there is no job table to lose: a restart, a retry and a second server all
 // start from the same question and answer it the same way.
@@ -29,7 +29,7 @@ export async function teamsNeedingRotation(pool: Pool): Promise<string[]> {
 
 /**
  * Rotates one team in one transaction, or does nothing:
- *   rotated  the next epoch is stored and the fence is lifted;
+ *   rotated  the next epoch is stored (the old key stays fenced);
  *   idle     nothing to do (no epoch, no live fence, or a client got there first);
  *   blocked  a new epoch cannot start yet: its first sequence would not come
  *            after the previous epoch's, which a client refuses. Nothing is
@@ -87,7 +87,6 @@ export async function rotateTeam(
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
       [teamId, epoch.toString(), backend.kind, backend.keyRef, wrapped, recipient, keyId, JSON.stringify(snapshot)],
     );
-    await liftFencesBefore(client, teamId, epoch);
     return "rotated" as const;
   });
 }

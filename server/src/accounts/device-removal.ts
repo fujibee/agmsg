@@ -7,7 +7,7 @@ import { fenceEpoch } from "../fence.js";
 // it revoked, so its capability secret stops at once, and fence its team's
 // current key epoch, so nothing more is written under a key the removed device
 // can still read. Step 2 (a new epoch, wrapped and published) belongs to key
-// rotation and lifts the fence in the transaction that publishes it. A failure
+// rotation; the fence on the old key stays. A failure
 // in step 2 never undoes this step.
 
 export type RemovalResult = { ok: true; teamId: string } | { ok: false };

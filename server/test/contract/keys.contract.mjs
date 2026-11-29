@@ -326,21 +326,24 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
       assert.equal((await write(await encryptedMessage(retained[0]))).status, 200, "a different retained key must remain unfenced");
     });
 
-    it("publishing the next epoch lifts the fence and accepts its previously refused write", async () => {
+    it("publishing the next epoch leaves the removed epoch fenced and accepts a message sealed under the new key", async () => {
       assert.ok(retained.length === 2 && fencedMessage, "the controlled fence must be established first");
       const previous = retained.at(-1);
       const next = await material(3, previous);
       validateChain([...retained.map(row => row.snapshot), next.snapshot]);
       epochResponse(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: next }), 201, 3, next);
-      const accepted = await write(fencedMessage);
-      assert.equal(accepted.status, 200, "publishing the next epoch must lift the old epoch fence");
-      assert.ok(Array.isArray(accepted.body.acks) && accepted.body.acks.length === 1, "lifted write must acknowledge its message");
+      const refused = await write(fencedMessage);
+      error(refused, 409, "epoch-fenced", fixture.primary.teamId, { requireNoStore: false });
+      assert.ok(refused.body.error.details.key_id === previous.key_id, "the removed epoch must stay fenced after the next epoch is published");
+      const resealed = await encryptedMessage(next);
+      const accepted = await write(resealed);
+      assert.equal(accepted.status, 200, "the new epoch must accept writes");
+      assert.ok(Array.isArray(accepted.body.acks) && accepted.body.acks.length === 1, "the write must acknowledge its message");
       const ack = accepted.body.acks[0];
-      assert.ok(ack.id === fencedMessage.messages[0].id && ack.disposition === "stored" && typeof ack.server_seq === "string" && /^[1-9][0-9]*$/.test(ack.server_seq), "the previously refused message must be newly stored after lift");
-      const replayed = await write(fencedMessage);
+      assert.ok(ack.id === resealed.messages[0].id && ack.disposition === "stored" && typeof ack.server_seq === "string" && /^[1-9][0-9]*$/.test(ack.server_seq), "the message sealed under the new key must be stored");
+      const replayed = await write(resealed);
       assert.equal(replayed.status, 200);
-      assert.ok(Array.isArray(replayed.body.acks) && replayed.body.acks.length === 1 && replayed.body.acks[0].id === ack.id && replayed.body.acks[0].disposition === "duplicate" && replayed.body.acks[0].server_seq === ack.server_seq, "replaying the lifted write must keep its stored sequence");
-      assert.equal((await write(await encryptedMessage(next))).status, 200, "the new epoch must accept writes");
+      assert.ok(Array.isArray(replayed.body.acks) && replayed.body.acks.length === 1 && replayed.body.acks[0].id === ack.id && replayed.body.acks[0].disposition === "duplicate" && replayed.body.acks[0].server_seq === ack.server_seq, "replaying the stored write must keep its stored sequence");
       await bundle([...retained, next]);
     });
   });
