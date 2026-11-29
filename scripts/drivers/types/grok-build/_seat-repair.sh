@@ -36,9 +36,19 @@ _agmsg_grok_seat_repair() {
   . "$SCRIPT_DIR/internal/grok-session-witness.sh" 2>/dev/null || return 1
   wpath="$(agmsg_grok_witness_path "$team" "$agent" 2>/dev/null)" || return 1
   case "$wpath" in "$RUN_DIR"/*) ;; *) return 1 ;; esac
-  local wrote=0
+  local wrote=0 wpid=""
   if [ -f "$wpath" ]; then
     wsid="$(sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$wpath" 2>/dev/null | head -1)"
+    if [ -n "$wsid" ] && [ "$wsid" != "$sid" ]; then
+      # Another session's witness. It is replaced only when that session's
+      # process is confirmed gone, the same rule grok-stop.sh applies: a live
+      # or unknown owner keeps its witness, and this session says so.
+      wpid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*"\([0-9]*\)".*/\1/p' "$wpath" 2>/dev/null | head -1)"
+      if ! agmsg_grok_pid_definitely_dead "$wpid"; then
+        echo "agmsg: $agent@$team's session witness belongs to another Grok session (pid ${wpid:-unknown}) that is not confirmed gone, so it was kept; agmsgd reaches that session, not this one" >&2
+        return 1
+      fi
+    fi
   fi
   if [ "$wsid" != "$sid" ]; then
     printf '{"sessionId":"%s"}' "$sid" \

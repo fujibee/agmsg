@@ -91,9 +91,13 @@ agmsg_seat_self_repair() {
   # destination's two field reads, or one file test for a Grok witness); the
   # roster and the project hook are looked at again only after they could have
   # changed.
-  local plug
+  local plug hookfile=""
   plug="${SKILL_DIR:-}/scripts/drivers/types/$type/_seat-repair.sh"
-  if [ -f "$stamp" ] && [ ! "$cfg" -nt "$stamp" ] && { [ -z "$rec" ] || [ ! "$rec" -nt "$stamp" ]; }; then
+  # The stamp holds the project hook file it found in place, if any; that file
+  # going away or changing sends this call back to the full check too.
+  [ -f "$stamp" ] && IFS= read -r hookfile < "$stamp" 2>/dev/null || true
+  if [ -f "$stamp" ] && [ ! "$cfg" -nt "$stamp" ] && { [ -z "$rec" ] || [ ! "$rec" -nt "$stamp" ]; } \
+     && { [ -z "$hookfile" ] || { [ -f "$hookfile" ] && [ ! "$hookfile" -nt "$stamp" ]; }; }; then
     if [ -f "$plug" ]; then
       # shellcheck disable=SC1090
       . "$plug" 2>/dev/null && declare -F agmsg_type_seat_repair >/dev/null 2>&1 \
@@ -160,9 +164,32 @@ agmsg_seat_self_repair() {
   fi
 
   if [ "$consistent" = 1 ]; then
-    : > "$stamp" 2>/dev/null || true
+    # The hook file to watch, for a project on agmsgd whose hook was found or
+    # installed above (none for other projects or for types without one).
+    local watch=""
+    if agmsg_type_mode_is_agmsgd "$type" "$project" 2>/dev/null; then
+      watch="$(_agmsg_seat_repair_hook_file "$type" "$project")"
+    fi
+    printf '%s\n' "$watch" > "$stamp" 2>/dev/null || true
   fi
   return 0
+}
+
+# The project file that carries <type>'s agmsgd session hook, when it is one
+# file in the project; empty otherwise.
+_agmsg_seat_repair_hook_file() {   # <type> <project>
+  local rel=""
+  case "$1" in
+    # agmsgd mode's own hooks file, not the rule file the manifest names.
+    grok-build) printf '%s' "$2/.grok/hooks/agmsg.json"; return 0 ;;
+    claude-code|codex)
+      # shellcheck disable=SC1091
+      declare -F agmsg_type_get >/dev/null 2>&1 || . "${SKILL_DIR:-}/scripts/lib/type-registry.sh" 2>/dev/null || return 0
+      rel="$(agmsg_type_get "$1" hooks_file 2>/dev/null || true)"
+      case "$rel" in ''|/*|*..*) return 0 ;; esac
+      printf '%s' "$2/$rel"
+      ;;
+  esac
 }
 
 # Is the type's own agmsgd session hook installed for <project>? Read from the

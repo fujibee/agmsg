@@ -1082,3 +1082,42 @@ JSON
   # From the SessionStart hook the session is still on its welcome screen.
   grep -q '"first_turn_done": false' "$RUN_DIR"/grok-seat.*.json
 }
+
+@test "self-repair: a Grok witness of another session that is still alive is kept, and this session says so" {
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  export GROK_HOME="$BATS_TEST_TMPDIR/grokhome"; mkdir -p "$GROK_HOME"
+  # The other session's process: this test's own shell, which is alive.
+  cat > "$GROK_HOME/active_sessions.json" <<JSON
+[ {"session_id": "sess-old", "pid": $$, "pid_start": 1, "cwd": "$proj", "opened_at": "2026-11-29T00:00:00Z"},
+  {"session_id": "sess-new", "pid": 17031, "pid_start": 2, "cwd": "$proj", "opened_at": "2026-11-29T00:01:00Z"} ]
+JSON
+  env -u TMUX -u TMUX_PANE bash "$SKILL_DIR/scripts/join.sh" team gagent grok-build "$proj" >/dev/null
+  (cd "$proj" && env GROK_SESSION_ID=sess-old bash "$SKILL_DIR/scripts/internal/grok-session-start.sh" "$proj" <<<'{}')
+  grep -q '"session_id": "sess-old"' "$RUN_DIR"/grok-seat.*.json
+  run bash -c 'cd "$1" && env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-new bash "$2/scripts/inbox.sh" team gagent' _ "$proj" "$SKILL_DIR"
+  [ "$status" -eq 0 ]
+  grep -qF "agmsg: gagent@team's session witness belongs to another Grok session (pid $$) that is not confirmed gone, so it was kept" <<<"$output"
+  grep -q '"session_id": "sess-old"' "$RUN_DIR"/grok-seat.*.json
+  # Not consistent, so no stamp: the next action looks again.
+  [ ! -e "$RUN_DIR/seat-ok.team__gagent" ]
+}
+
+@test "self-repair: a project hook removed after the seat was found consistent is installed again at the next action" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  _dest_as_session sid-hook "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice >/dev/null 2>&1
+  [ -f "$RUN_DIR/seat-ok.team__alice" ]
+  grep -qF "$SKILL_DIR/scripts/session-start.sh" "$proj/.claude/settings.local.json"
+  # Time passes with the roster and the seat record untouched (the stamp is the
+  # newest of them), and then only the hook goes.
+  sleep 1
+  touch "$RUN_DIR/seat-ok.team__alice"
+  rm "$proj/.claude/settings.local.json"
+  run _dest_as_session sid-hook "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: this project had no claude-code session hook for agmsgd; installed it' <<<"$output"
+  grep -qF "$SKILL_DIR/scripts/session-start.sh" "$proj/.claude/settings.local.json"
+}
