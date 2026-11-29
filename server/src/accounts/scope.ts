@@ -42,12 +42,13 @@ type Options = {
   pool: Pool;
   config: Config;
   escrow: EscrowBackend | null;
+  onFencedEpochWrite?: () => void;
   // The data-plane plugin, passed in so this module does not import app.ts.
-  dataPlane: FastifyPluginAsync<{ pool: Pool; config: Config }>;
+  dataPlane: FastifyPluginAsync<{ pool: Pool; config: Config; onFencedEpochWrite?: () => void }>;
 };
 
 export const registerCapabilityScope: FastifyPluginAsync<Options> = async (app, options) => {
-  const { pool, config, dataPlane, escrow } = options;
+  const { pool, config, dataPlane, escrow, onFencedEpochWrite } = options;
   void app.register(async (scope: FastifyInstance) => {
     scope.addHook("onRequest", async (request: FastifyRequest, reply) => {
       const params = request.params as { secret?: string } | undefined;
@@ -111,7 +112,7 @@ export const registerCapabilityScope: FastifyPluginAsync<Options> = async (app, 
         request.log.warn({ event: "last-fetch-write-failed", error_name: error instanceof Error ? error.name : typeof error });
       }
     });
-    void scope.register(dataPlane, { pool, config });
+    void scope.register(dataPlane, { pool, config, ...(onFencedEpochWrite ? { onFencedEpochWrite } : {}) });
     // Its own context: the no-store header it sets applies to key routes only.
     void scope.register(async (keys) => { registerKeyRoutes(keys, { pool, escrow }); });
   }, { prefix: "/t/:secret" });
