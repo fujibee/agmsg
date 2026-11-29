@@ -2487,6 +2487,34 @@ PY_BIND
   [ "$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.remote_binding.cipher_profile');")" = "age-v1" ]
 }
 
+@test "sync start: an age-v1 binding recorded on an internet http address is refused with the reason and the way out (#2067)" {
+  skip_if_no_age
+  # A binding the old age-v1 exemption (#1019) let connect record. Upgrading
+  # must not leave it syncing over plaintext, nor fail without saying why.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  sqlite_mem "SELECT json_set(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.remote_binding.endpoint', 'http://0.0.0.0:$MOCK_PORT');" > "$cfg.tmp"
+  mv "$cfg.tmp" "$cfg"
+  [ "$(_binding_field testteam endpoint)" = "http://0.0.0.0:$MOCK_PORT" ]
+
+  run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -ne 0 ]
+  # The engine stops before any request and records why; status shows it.
+  # (`sync start` itself reports only that the engine did not become ready,
+  # as it does for every fatal start.)
+  run bash "$SCRIPTS/remote.sh" status testteam
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+  grep -qF 'encrypted or not' <<<"$output"
+  grep -qF 'set-endpoint --endpoint' <<<"$output"
+
+  # The way out it names works: moving to an accepted address starts the engine.
+  run bash "$SCRIPTS/remote.sh" set-endpoint --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(_binding_field testteam endpoint)" = "$ENDPOINT" ]
+}
+
 @test "remote pull: an age-v1 team is refused an address outside the allowlist before any request (#2067)" {
   MOCK_TEAM_CIPHER_PROFILE=age-v1
   restart_mock_server
