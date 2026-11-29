@@ -74,3 +74,15 @@
 {"endpoint": "https://example.com/a\nb", "verdict": "deny", "why": "raw LF in the path: same class — one stored value becomes two lines for any line-framed reader (#849)"}
 {"endpoint": "https://exam\rple.com/x", "verdict": "deny", "why": "raw CR: deleted by the parser before parsing, present in the stored raw string (#849)"}
 {"endpoint": "\thttps://example.com", "verdict": "deny", "why": "leading TAB: trimmed by the parser, kept in the raw string (#849)"}
+{"endpoint": "http://100.64.0.1:8787", "verdict": "allow", "why": "100.64/10, low edge: a Tailscale address; the tailnet carries it encrypted"}
+{"endpoint": "http://100.127.255.254:8787", "verdict": "allow", "why": "100.64/10, high edge"}
+{"endpoint": "http://100.63.255.255:8787", "verdict": "deny", "why": "just below 100.64/10"}
+{"endpoint": "http://100.128.0.1:8787", "verdict": "deny", "why": "just above 100.64/10"}
+{"endpoint": "http://myhost.tail1234.ts.net:8787", "verdict": "allow", "why": "a Tailscale MagicDNS name: it resolves only inside the tailnet"}
+{"endpoint": "http://MyHost.Tail1234.TS.NET:8787", "verdict": "allow", "why": "host comparison is case-insensitive"}
+{"endpoint": "http://ts.net:8787", "verdict": "deny", "why": "the bare domain is not a machine in a tailnet"}
+{"endpoint": "http://a.ts.net.evil.com:8787", "verdict": "deny", "why": "a NAME that merely contains .ts.net; it resolves wherever evil.com points it"}
+{"endpoint": "http://evilts.net:8787", "verdict": "deny", "why": "ends in ts.net without being under it"}
+{"endpoint": "http://myhost.tail1234.ts.net.:8787", "verdict": "deny", "why": "trailing dot; not the name as written"}
+{"endpoint": "http://my_host.ts.net:8787", "verdict": "deny", "why": "an underscore is not a DNS label character"}
+{"endpoint": "http://-bad.ts.net:8787", "verdict": "deny", "why": "a label cannot start with a hyphen"}
