@@ -1,3 +1,8 @@
+// A fixture never inherits the developer's terminal or agent session (#2046):
+// every child of this file starts outside any pane, with self-naming off.
+import { isolateTerminalEnv } from "./fixture-env.mjs";
+isolateTerminalEnv();
+
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";

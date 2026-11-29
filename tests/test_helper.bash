@@ -17,15 +17,25 @@
 # before any suite-level setup or test body can unset AGMSG_SELF_NAME. Tests that
 # deliberately model a real terminal restore these variables explicitly, using
 # a fake driver or a documented fixture socket.
-unset TMUX TMUX_PANE TMUX_TMPDIR
-unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_SESSION HERDR_BIN_PATH HERDR_STARTUP_CWD
+#
+# The keys are listed once, in tests/terminal-env-keys.txt, which the Node side
+# (tests/fixture-env.mjs) reads too (#2046). The notes below say why some of
+# them are on that list.
+_AGMSG_TEST_TERMINAL_ENV_KEYS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/terminal-env-keys.txt"
+_agmsg_clear_terminal_env() {
+  local key
+  while IFS=$' \t\r' read -r key || [ -n "$key" ]; do
+    case "$key" in ''|\#*) continue ;; esac
+    unset "$key"
+  done < "$_AGMSG_TEST_TERMINAL_ENV_KEYS"
+}
+_agmsg_clear_terminal_env
 # #1229: the claude-code transcript-path resolver (agmsg_transcript_path)
 # prefers CLAUDE_CONFIG_DIR over $HOME/.claude when set -- a developer or
 # agent running under a multi-account profile carries this in their real
 # shell, and every fixture in this suite that creates a transcript under the
 # sandboxed HOME assumes that IS the resolved root. Left ambient, those tests
 # would silently resolve against the real profile dir instead of the fixture.
-unset CLAUDE_CONFIG_DIR
 # #1229: poke.sh's plain-no-pane fallback resolves ITS OWN caller identity
 # from AGMSG_SESSION_ID/CLAUDE_CODE_SESSION_ID/CODEX_THREAD_ID (the same
 # chain fix.sh uses). Left ambient, a suite run from inside a real
@@ -33,10 +43,8 @@ unset CLAUDE_CONFIG_DIR
 # make that resolution succeed using the DEVELOPER's real session id instead
 # of whatever the fixture set up, silently changing which branch a test
 # exercises. Tests that deliberately model a caller set these explicitly.
-unset AGMSG_SESSION_ID CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID
 # Codex Desktop exports this; the codex-app driver (priority 1, exclusive)
 # keys off it and would win over every fake terminal a test sets up.
-unset CODEX_INTERNAL_ORIGINATOR_OVERRIDE
 export AGMSG_SELF_NAME=off
 
 # The state root of an install is $AGMSG_HOME/<name>, or $HOME/.agmsg/<name> when
@@ -106,11 +114,7 @@ setup_test_env() {
   # pane would otherwise write the fixture's team:agent onto the developer's
   # own pane. Tests that want a terminal set these AFTER this call, against a
   # fake on PATH. CI runners carry none of these, so nothing changes there.
-  unset TMUX TMUX_PANE TMUX_TMPDIR
-  unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_SESSION HERDR_BIN_PATH HERDR_STARTUP_CWD
-  unset CLAUDE_CONFIG_DIR
-  unset AGMSG_SESSION_ID CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID
-  unset CODEX_INTERNAL_ORIGINATOR_OVERRIDE
+  _agmsg_clear_terminal_env
   unset AGMSG_HOME AGMSG_INSTALL_HOME
   agmsg_guard_real_state_begin
   # Saved ONCE (first call wins, via :=): a test that calls teardown_test_env

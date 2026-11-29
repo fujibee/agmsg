@@ -1,3 +1,8 @@
+// A fixture never inherits the developer's terminal or agent session (#2046):
+// every child of this file starts outside any pane, with self-naming off.
+import { isolateTerminalEnv } from "./fixture-env.mjs";
+isolateTerminalEnv();
+
 // scripts/daemon/down-notice.mjs: the Node side of scripts/lib/down-notice.sh's
 // shared "down or degraded" record. The shell helper is the reference; this
 // file checks the Node writer matches it (same key, same escaping) and that a
