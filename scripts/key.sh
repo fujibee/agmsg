@@ -819,9 +819,19 @@ EOF
   fp_short="$(_key_fingerprint "$recipient")"
   echo "Generated replacement key for team '$team' (epoch=$next_epoch, key_id=$key_id)."
   echo "Recipient fingerprint: $fp_short"
-  echo "The private key was not written to the journal; distribute it out of band."
-  echo "On an interactive terminal, run:"
-  echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") show $(agmsg_shq "$team") --key-id $(agmsg_shq "$key_id") --reveal-secret"
+  case "$(_key_read_config_field "$cfg" '$.remote_binding.endpoint')" in
+    */t/*)
+      # Joined by device approval: the sync engine sends the new key to the
+      # server once the rotation is confirmed, and another machine fetches it
+      # from there. Nothing to carry by hand.
+      echo "If this team's key is kept on the server, the new key is sent to it once this rotation is confirmed, and your other machines fetch it from there."
+      echo "If it is not (you connected with your own key), carry the new key by hand; on an interactive terminal, run:"
+      echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") show $(agmsg_shq "$team") --key-id $(agmsg_shq "$key_id") --reveal-secret" ;;
+    *)
+      echo "The private key was not written to the journal; distribute it out of band."
+      echo "On an interactive terminal, run:"
+      echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") show $(agmsg_shq "$team") --key-id $(agmsg_shq "$key_id") --reveal-secret" ;;
+  esac
   echo "Messages before the acknowledged rotation boundary remain readable with the old key."
 }
 

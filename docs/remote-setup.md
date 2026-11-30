@@ -209,6 +209,50 @@ The history should contain:
 <from> → <to>: hello from machine A
 ```
 
+## Extra: connecting by device approval
+
+Some servers let a machine join by approval instead of by a hand-carried
+address. A server says so in the `features` array of its unauthenticated
+`GET /v1/health`; the client reads that and nothing else (never the host name).
+When `device-approval` is listed, `connect` and `pull` do this and the rest of
+the command is unchanged:
+
+1. The client asks the server to open an approval and prints one URL and a
+   short code. Open the URL, check the code, approve.
+2. The server answers with the address this machine uses from then on. It is a
+   capability: whoever holds it can act as this machine. It is saved in a file
+   only you can read, recorded in the team's binding, and never printed.
+3. `connect` registers the team as usual, with its whole roster.
+4. `pull` needs no `--team-id`: when the approval is bound to one team, the
+   server names it (id and name together) in its answer and `pull` uses that id.
+   A server that does not name a team gets the usual look-up by name, and
+   `--team-id` given on the command line always wins.
+
+### When the server keeps a copy of the team key
+
+A server that lists `key-escrow` in its `features` keeps a wrapped copy of a team's key, so a second machine can join without a hand-carried key. The operator of such a server can read the team's messages: say so to whoever uses it.
+
+- `connect` of a team that has no key of its own makes the team end-to-end encrypted (`age-v1`): it makes the first key, registers this machine's own device key with the server, and sends the first epoch's key and snapshot. It says so on one line. The team's existing messages are still not sent unless `--with-history` is given. `age` and `age-keygen` must be on `PATH`; without them the command stops before anything is sent. A team that already has its own key stays on that key, and `--e2ee` is always the manual path.
+- `pull` of an encrypted team asks the server for the key bundle, which comes sealed to this machine's device key. The machine opens it and imports it through the same check as `unlock --authenticated-bundle-stdin`: the snapshot chain, each identity against its key id, and the digest recomputed from the snapshots (the server's own digest is only compared). Nothing is installed unless every check passes. If it fails, `remote.sh escrow-install <team>` tries again.
+- If the key could not be sent after `connect`, `remote.sh escrow-publish <team>` sends it and starts syncing. Both commands are safe to repeat.
+- Rotating the key is always your own command: `key.sh rotate <team>`. Nothing in agmsg rotates a key on its own, and removing a device does not rotate it. Once the rotation is confirmed, the sync engine sends the new epoch's key and snapshot to the server (`remote.sh escrow-sync <team>` does the same by hand and is safe to repeat). A machine whose engine finds that another machine rotated the key, and that does not hold the new key yet, fetches it from the server the same way `pull` does, loads it, and goes on; messages waiting to be sent are kept meanwhile. If it cannot get the key after a few tries it says so and names `remote.sh escrow-install <team>` and `remote.sh sync start <team>`. A team connected with its own key sends nothing to the server, and `key.sh rotate` then still prints the command that shows the new key to carry by hand.
+
+
+If anything fails after you approved and before the binding is recorded, the
+local team is untouched and still works, the approved address is kept, and
+running the same command again does not ask you to approve again. A denied or
+expired approval changes nothing.
+
+`connect` through approval does not upload the messages the team already holds;
+only messages written from the moment you run the command are sent. That
+includes one you write while you are still approving. Pass `--with-history` to
+upload the existing history as the manual connect does. If the storage driver in
+use cannot start from now (only the SQLite driver can today), `connect` stops
+before anything is sent and says so; pass `--with-history` or use the manual
+connect. A server that does not list `device-approval` gets the manual connect,
+exactly as before, including the upload of the existing history. A team that is
+already connected stays as it is.
+
 ## Extra: end-to-end encryption
 
 The remote team's encryption choice is fixed by its first connect and cannot

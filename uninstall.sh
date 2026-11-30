@@ -593,6 +593,7 @@ _uninstall_one() {
   for _dedicated_dir_label in \
     "$INSTALL_HOME/.config/opencode/skills/$SKILL_NAME|OpenCode" \
     "$INSTALL_HOME/.hermes/skills/$SKILL_NAME|Hermes" \
+    "${AGMSG_MUSE_SKILLS_DIR:-$INSTALL_HOME/workspace/custom-skills}/$SKILL_NAME|Muse" \
     "$INSTALL_HOME/.grok/skills/$SKILL_NAME|Grok Build"
   do
     _dedicated_dir="${_dedicated_dir_label%%|*}"

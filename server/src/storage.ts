@@ -7,8 +7,15 @@ import {
   type Envelope,
   type MessageInput,
   type ReadStateSyncInput,
+  type RosterSnapshotInput,
 } from "./protocol.js";
 import { inTransaction } from "./db.js";
+import { limitReached, limitsCapability, NO_LIMITS, type Limits } from "./limits.js";
+
+// The advisory lock a connect takes while a team limit is set (an arbitrary,
+// fixed key; nothing else in this server takes advisory locks).
+const TEAMS_LIMIT_LOCK = 4120300147;
+import { assertNotFenced } from "./fence.js";
 
 type TeamRow = {
   team_id: string;
@@ -136,7 +143,11 @@ export async function postMessages(
     const serverId = await serverInstanceId(client);
     const team = await teamRow(client, teamId, true);
     if (!team) throw notFound(serverId, teamId);
+    // With the team row locked, so a removal that is fencing an epoch (which
+    // takes this same lock) is either fully before this check or fully after
+    // the store.
     const binding = { serverInstanceId: serverId, teamId };
+    await assertNotFenced(client, teamId, messages.map((m) => m.envelope.key_id), binding);
 
     const firstById = new Map<string, MessageInput>();
     for (const message of messages) {
@@ -406,24 +417,10 @@ export async function syncReadState(
     const floor = BigInt(team.min_available_seq);
     const current = BigInt(team.current_seq);
 
-    const memberIds = input.updates.map((update) => update.member_id);
-    if (memberIds.length > 0) {
-      const members = await client.query<{ member_id: string }>(
-        `SELECT member_id::text FROM members
-          WHERE team_id = $1 AND member_id = ANY($2::uuid[])`,
-        [teamId, memberIds],
-      );
-      if (members.rows.length !== memberIds.length) {
-        throw new ProtocolError(
-          400,
-          "invalid-request",
-          "read-state update contains an inactive member",
-          {},
-          binding,
-        );
-      }
-    }
-
+    // member_id is opaque read-state identity here, the same as wire_id
+    // below: a late joiner may sync read state before its own member row
+    // has propagated, so this no longer requires membership to exist first
+    // (migration 003 drops the matching foreign keys for the same reason).
     for (const update of input.updates) {
       if (BigInt(update.server_seq) > current) {
         throw new ProtocolError(
@@ -812,6 +809,8 @@ export async function capabilitySnapshot(
   client: PoolClient,
   teamId: string,
   lockTeam = false,
+  features: readonly string[] = [],
+  limits: Limits = NO_LIMITS,
 ): Promise<Record<string, unknown>> {
   const serverId = await serverInstanceId(client);
   const team = await teamRow(client, teamId, lockTeam);
@@ -841,6 +840,10 @@ export async function capabilitySnapshot(
   const current = BigInt(team.current_seq);
   return {
     ...common(serverId, team),
+    // Post-connect features this server offers this team (see featuresFor).
+    // A client uses a listed feature and otherwise keeps the manual path;
+    // it ignores names it does not know.
+    features: [...features],
     current_seq: team.current_seq,
     next_sequence_boundary:
       current === MAX_SEQUENCE ? null : (current + 1n).toString(),
@@ -850,14 +853,18 @@ export async function capabilitySnapshot(
     effective_from_seq: historyResult.rows.at(-1)?.effective_from_seq,
     max_blob_bytes: String(team.max_blob_bytes),
     policy_history: historyResult.rows,
+    // The finite limits the operator set; nothing here while none is.
+    ...limitsCapability(limits),
   };
 }
 
 export async function getCapabilities(
   pool: Pool,
   teamId: string,
+  features: readonly string[] = [],
+  limits: Limits = NO_LIMITS,
 ): Promise<Record<string, unknown>> {
-  return inTransaction(pool, (client) => capabilitySnapshot(client, teamId), {
+  return inTransaction(pool, (client) => capabilitySnapshot(client, teamId, false, features, limits), {
     readOnly: true,
     repeatableRead: true,
   });
@@ -870,9 +877,18 @@ export async function getCapabilities(
 export async function connectTeam(
   pool: Pool,
   input: ConnectInput,
+  features: readonly string[] = [],
+  limits: Limits = NO_LIMITS,
 ): Promise<Record<string, unknown>> {
   return inTransaction(pool, async (client) => {
       const serverId = await serverInstanceId(client);
+      // Two connects for different teams must not both pass a count that only one
+      // fits under, so with a limit the check and the insert are serialized on one
+      // lock that the commit releases.
+      const teamsLimit = limits.teams;
+      if (teamsLimit !== null) {
+        await client.query("SELECT pg_advisory_xact_lock($1)", [TEAMS_LIMIT_LOCK]);
+      }
       // The team and its opening policy row.
       // team_policy_history is required: capabilitySnapshot (and so
       // GET /v1/capabilities) reads it, and a team without it is out of bounds.
@@ -914,6 +930,17 @@ export async function connectTeam(
           { serverInstanceId: serverId, teamId: input.team_id },
         );
       }
+      // The new team is already inserted, so it counts: more than the limit
+      // means this one was the team past it, and the rollback removes it. After
+      // the conflict check, so a repeat connect is still told it already exists.
+      if (teamsLimit !== null) {
+        const counted = await client.query<{ n: string }>(
+          "SELECT count(*)::text AS n FROM teams");
+        if (BigInt(counted.rows[0]?.n ?? "0") > teamsLimit) {
+          throw limitReached("teams", teamsLimit,
+            { serverInstanceId: serverId, teamId: input.team_id });
+        }
+      }
       await client.query(
         `INSERT INTO team_policy_history
          (team_id, policy_revision, effective_from_seq,
@@ -935,7 +962,7 @@ export async function connectTeam(
           [input.team_id, member.member_id, member.name],
         );
       }
-    return capabilitySnapshot(client, input.team_id);
+    return capabilitySnapshot(client, input.team_id, false, features, limits);
   });
 }
 
@@ -1033,11 +1060,92 @@ export async function resolveTeamsByName(
 export async function getTeamSnapshot(
   pool: Pool,
   teamId: string,
+  features: readonly string[] = [],
+  limits: Limits = NO_LIMITS,
 ): Promise<Record<string, unknown>> {
-  return inTransaction(pool, (client) => capabilitySnapshot(client, teamId), {
+  return inTransaction(pool, (client) => capabilitySnapshot(client, teamId, false, features, limits), {
     readOnly: true,
     repeatableRead: true,
   });
+}
+
+// A client that already has the roster writes it here after any roster
+// change, so a new machine can bootstrap from it instead of replaying the
+// whole stream. Only the latest snapshot is kept per team -- this is a
+// pointer, not a history -- and a write older than what is already stored is
+// refused: that would move a reader backwards, past roster or key-epoch
+// changes it may already have applied from a newer snapshot or from the
+// stream itself. The same sequence may be resent (an at-least-once retry of
+// an unacknowledged write) and overwrites in place; the content for a given
+// sequence is the writer's responsibility, not something the server can
+// check since the blob is sealed.
+export async function writeRosterSnapshot(
+  pool: Pool,
+  teamId: string,
+  input: RosterSnapshotInput,
+): Promise<Record<string, unknown>> {
+  return inTransaction(pool, async (client) => {
+    const serverId = await serverInstanceId(client);
+    const team = await teamRow(client, teamId, true);
+    if (!team) throw notFound(serverId, teamId);
+    const binding = { serverInstanceId: serverId, teamId };
+    const existing = await client.query<{ sequence: string }>(
+      "SELECT sequence::text FROM roster_snapshots WHERE team_id = $1",
+      [teamId],
+    );
+    const incoming = BigInt(input.sequence);
+    const current = existing.rows[0] ? BigInt(existing.rows[0].sequence) : null;
+    if (current !== null && incoming < current) {
+      throw new ProtocolError(
+        409,
+        "roster-snapshot-stale",
+        "a newer roster snapshot is already stored for this team",
+        { stored_sequence: current.toString(), rejected_sequence: input.sequence },
+        binding,
+      );
+    }
+    await client.query(
+      `INSERT INTO roster_snapshots (team_id, sequence, epoch, blob)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (team_id) DO UPDATE
+         SET sequence = EXCLUDED.sequence, epoch = EXCLUDED.epoch, blob = EXCLUDED.blob`,
+      [teamId, input.sequence, input.epoch, input.blob],
+    );
+    return { ...common(serverId, team), sequence: input.sequence, epoch: input.epoch };
+  });
+}
+
+export async function getRosterSnapshot(
+  pool: Pool,
+  teamId: string,
+): Promise<Record<string, unknown>> {
+  return inTransaction(
+    pool,
+    async (client) => {
+      const serverId = await serverInstanceId(client);
+      const team = await teamRow(client, teamId);
+      if (!team) throw notFound(serverId, teamId);
+      const stored = await client.query<{
+        sequence: string;
+        epoch: string;
+        blob: string;
+      }>(
+        // epoch is BIGINT: node-pg returns int8 columns as strings to avoid
+        // precision loss, regardless of an explicit ::text cast, so the
+        // response type above already matches what comes back at runtime.
+        "SELECT sequence::text, epoch::text, blob FROM roster_snapshots WHERE team_id = $1",
+        [teamId],
+      );
+      const row = stored.rows[0];
+      return {
+        ...common(serverId, team),
+        ...(row
+          ? { sequence: row.sequence, epoch: Number(row.epoch), blob: row.blob }
+          : { sequence: null, epoch: null, blob: null }),
+      };
+    },
+    { readOnly: true, repeatableRead: true },
+  );
 }
 
 export async function getMembers(
@@ -1076,7 +1184,9 @@ export async function getMembers(
 export async function health(
   pool: Pool,
   teamId?: string,
+  features: readonly string[] = [],
 ): Promise<{
+  features: string[];
   status: "ok";
   server_instance_id: string;
   protocol: { supported_versions: number[] };
@@ -1095,6 +1205,9 @@ export async function health(
   try {
     const serverId = await serverInstanceId(client);
     const base = {
+      // Origin-level features, readable before any team exists (the only
+      // unauthenticated place a client can ask). Empty means none.
+      features: [...features],
       status: "ok" as const,
       server_instance_id: serverId,
       protocol: { supported_versions: [1] },

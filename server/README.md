@@ -41,6 +41,17 @@ stream. Restrict network access, and use HTTPS whenever traffic leaves
 localhost. Encryption with `age-v1` protects envelope contents from the server,
 but does not replace the network boundary.
 
+## Profiles
+
+`AGMSG_PROFILE=open` (default) is the no-auth profile above. `AGMSG_PROFILE=accounts`
+serves the data routes only under a per-device capability URL
+(`/t/<secret>/v1/...`); see the profiles section of `spec/v1.md`. A device is
+bound to one team, and an unknown or revoked secret is refused without saying
+which. In that profile set `AGMSG_OWNER_SECRET` (make one with
+`openssl rand -hex 32`; the server refuses a weak one) and `AGMSG_PUBLIC_URL`
+(the origin devices reach the server at, for example `https://agmsg.example.com`;
+serve it over TLS). The owner approves new devices at `<AGMSG_PUBLIC_URL>/approve`. `AGMSG_DEVICE_CLIENT_IDS` (comma separated, default `agmsg-cli`) lists the client ids that may ask for a device code; any other id gets `invalid_client`.
+
 ## Compose configuration
 
 `compose.yaml` contains local-development database defaults. Replace those
@@ -54,6 +65,25 @@ stack, export a canonical positive signed-BIGINT value before starting it:
 export AGMSG_RETENTION_MAX_LIVE_MESSAGES=100000
 docker compose up -d --build
 ```
+
+## Limits
+
+Unset means unlimited, which is the default. A configured limit is refused with
+`403 limit-reached` whose body names the limit and its value; nothing is capped
+silently.
+
+| Variable | Limit | Where it applies |
+| --- | --- | --- |
+| `AGMSG_LIMIT_TEAMS` | teams on the server | `POST /v1/connect` refuses the team that would pass it |
+| `AGMSG_LIMIT_DEVICES` | devices (not revoked, and not a provisional one past its activation deadline) | `POST /v1/device/token` refuses to mint the device that would pass it; the approved grant stays, so a later poll succeeds once a device is removed |
+| `AGMSG_RETENTION_MAX_LIVE_MESSAGES` | live messages per team | retains the oldest instead of refusing (see Retention) |
+
+A limit that is set is enforced in every profile (`AGMSG_PROFILE=open` as well
+as `accounts`); a configured value is never silently ignored.
+
+Each value is a canonical positive integer that fits a signed BIGINT. The
+limits that are set appear under `limits` in `GET /v1/capabilities`; see
+`spec/v1.md`.
 
 ## Run from source
 
@@ -71,6 +101,44 @@ npm start
 
 Replace every value in angle brackets before running the command. Startup
 applies the same idempotent migrations used by the Compose image.
+
+## Key escrow
+
+`AGMSG_ESCROW_BACKEND` chooses whether the server keeps a wrapped copy of a
+team's key so it can hand that key to the next approved device. It applies only
+to the accounts profile.
+
+- `none` (default): the server holds nothing it could open. This is the only
+  setting where the operator cannot read the key.
+- `keyfile`: the wrapped keys are sealed under a master key in the file named by
+  `AGMSG_ESCROW_KEYFILE` (at least 32 bytes, for example
+  `openssl rand -out escrow.key 32`). The server refuses to start if the file is
+  missing, unreadable or too short.
+
+A key file on the same host as the database protects only against a leaked
+database dump. Anyone who can read both the file and the database can open every
+wrapped key, and so can the operator.
+
+With a backend set, a device reaches its team's key through three routes (the
+exact bodies and refusals are pinned by `test/contract/KEYS.md`):
+
+- `POST /v1/devices` registers the device's public age recipient. The same key
+  again is accepted; a different key for a device that already has one is
+  refused with `device_key_mismatch`.
+- `POST <capability URL>/v1/keys/epochs` registers the epoch a device generated:
+  its private identity, public recipient, key id and the age snapshot that
+  starts it. The server wraps the identity with the backend and keeps the
+  snapshot. Two devices racing for one epoch get one winner; the other receives
+  the winner's public half. Publishing epoch N also lifts the write pause that
+  removing a device put on epoch N-1.
+- `GET <capability URL>/v1/keys/bundle` returns every retained epoch, in one age
+  file sealed to the calling device's own recipient. Each release is recorded in
+  `key_releases` before it is returned. The private identities are never sent in
+  the clear.
+
+Both key routes need a registered recipient (403 `forbidden` otherwise) and
+answer 503 `escrow_unavailable` when the backend is `none`, which is also why
+`key-escrow` is absent from `/v1/capabilities` then.
 
 ## Retention
 

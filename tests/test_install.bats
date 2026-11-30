@@ -2664,7 +2664,7 @@ EOF
 # later run either.
 @test "install: bare --update preserves every renderable type's SKILL.md flavor (#846, #1449)" {
   local t dedicated expect
-  dedicated=" claude-code copilot opencode hermes grok-build antigravity "
+  dedicated=" claude-code copilot opencode hermes muse grok-build antigravity "
   while IFS= read -r t; do
     local cmd="agmsg-$t"
     expect="$t"
@@ -3840,4 +3840,40 @@ CYG
   grep -Fxq "  ~/.agents/skills/<cmd>/scripts/join.sh <team> <name> <type> <project>" "$out"
   HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --help > "$out" 2>&1
   grep -Fxq "  --cmd <name>    Select one installation under ~/.agents/skills" "$out"
+}
+
+# --- Muse skill (~/workspace/custom-skills/<name>/SKILL.md on a Muse VM) ---
+
+@test "install: no Muse skill on a machine without Muse's home markers, or when AGMSG_MUSE_SKILLS_DIR is missing" {
+  _restore_install
+  mkdir -p "$FAKE_HOME/workspace/custom-skills"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ ! -e "$FAKE_HOME/workspace/custom-skills/agmsg" ]
+  AGMSG_MUSE_SKILLS_DIR="$FAKE_HOME/missing" HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ ! -e "$FAKE_HOME/missing" ]
+  [ ! -e "$FAKE_HOME/workspace/custom-skills/agmsg" ]
+}
+
+@test "install: on a Muse VM the skill goes to ~/workspace/custom-skills, is refreshed, and uninstall removes it" {
+  _restore_install
+  local skill="$FAKE_HOME/workspace/custom-skills/agmsg/SKILL.md"
+  mkdir -p "$FAKE_HOME/side-chats"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ -f "$skill" ]
+  grep -q "whoami.sh \"\$(pwd)\" muse" "$skill"
+  grep -q "^name: agmsg" "$skill"
+  echo "tampered" > "$skill"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  refute grep -q "^tampered$" "$skill"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --yes
+  [ ! -e "$skill" ]
+  [ -d "$FAKE_HOME/workspace/custom-skills" ]
+}
+
+@test "install: AGMSG_MUSE_SKILLS_DIR names the Muse skill directory when it exists" {
+  _restore_install
+  local dir="$FAKE_HOME/elsewhere"
+  mkdir -p "$dir"
+  AGMSG_MUSE_SKILLS_DIR="$dir" HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ -f "$dir/agmsg/SKILL.md" ]
 }

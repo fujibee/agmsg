@@ -104,6 +104,7 @@ agmsg_load_renderable_skill_types
 #   copilot      -> ~/.copilot/skills/<cmd>/SKILL.md
 #   opencode     -> $OPENCODE_SKILL_DIR/SKILL.md
 #   hermes       -> $HERMES_SKILL_DIR/SKILL.md
+#   muse         -> $MUSE_SKILL_DIR/SKILL.md (~/workspace/custom-skills/<cmd>/ on a Muse VM, or AGMSG_MUSE_SKILLS_DIR)
 #   grok-build   -> $GROK_SKILL_DIR/SKILL.md
 #   antigravity  -> ~/.gemini/config/skills/<cmd>/SKILL.md (install_antigravity_skill)
 #
@@ -121,7 +122,19 @@ agmsg_load_renderable_skill_types
 # Adding a new type's OWN dedicated file at a new site below means adding
 # that type here too, or it will keep silently retyping the shared file the
 # way #1449 describes.
-AGMSG_TYPES_WITH_OWN_SKILL_FILE="claude-code copilot opencode hermes grok-build antigravity"
+# agmsg_muse_skills_root -> sets MUSE_SKILLS_ROOT to the directory Muse loads user
+# skills from, or "" when this is not a Muse VM and nothing names one.
+agmsg_muse_skills_root() {
+  MUSE_SKILLS_ROOT=""
+  if [ -n "${AGMSG_MUSE_SKILLS_DIR:-}" ]; then
+    [ -d "${AGMSG_MUSE_SKILLS_DIR%/}" ] && MUSE_SKILLS_ROOT="${AGMSG_MUSE_SKILLS_DIR%/}"
+  elif [ -d "$INSTALL_HOME/side-chats" ] || [ -d "$INSTALL_HOME/dreams" ]; then
+    MUSE_SKILLS_ROOT="$INSTALL_HOME/workspace/custom-skills"
+  fi
+  return 0
+}
+
+AGMSG_TYPES_WITH_OWN_SKILL_FILE="claude-code copilot opencode hermes muse grok-build antigravity"
 
 # Resolve a provenance version for the source being installed, so an installed
 # copy is uniquely identifiable even between tagged releases (the canonical
@@ -1309,7 +1322,7 @@ while [[ $# -gt 0 ]]; do
       echo "Options:"
       echo "  --cmd <name>      Command & skill folder name (default: agmsg)"
       echo "                    Claude Code: /<cmd>, Codex/Gemini/Antigravity: \$<cmd>"
-      echo "  --agent-type <t>  Agent type: claude-code, codex, gemini, antigravity, opencode, hermes, cursor, grok-build, devin"
+      echo "  --agent-type <t>  Agent type: claude-code, codex, gemini, antigravity, opencode, hermes, muse, cursor, grok-build, devin"
       echo "                    codex, gemini, cursor, devin: selects the template the"
       echo "                    shared SKILL.md is rendered from. Other types leave the"
       echo "                    shared SKILL.md's type unchanged (codex on a fresh install);"
@@ -1574,6 +1587,13 @@ $_agmsg_running_team"
   if [ -d "$INSTALL_HOME/.hermes" ]; then
     mkdir -p "$HERMES_SKILL_DIR" || exit 1
     agmsg_render_skill hermes "$SKILL_NAME" "$HERMES_SKILL_DIR/SKILL.md" || exit 1
+  fi
+  # Refresh the Muse skill when it was installed (same reasoning as Copilot above).
+  agmsg_muse_skills_root
+  if [ -n "$MUSE_SKILLS_ROOT" ]; then
+    MUSE_SKILL_DIR="$MUSE_SKILLS_ROOT/$SKILL_NAME"
+    mkdir -p "$MUSE_SKILL_DIR" || exit 1
+    agmsg_render_skill muse "$SKILL_NAME" "$MUSE_SKILL_DIR/SKILL.md" || exit 1
   fi
   # Refresh / install the Grok Build skill (same reasoning as Copilot above).
   GROK_SKILL_DIR="$INSTALL_HOME/.grok/skills/$SKILL_NAME"
@@ -1932,6 +1952,20 @@ if [ -d "$INSTALL_HOME/.hermes" ]; then
   echo "  + installed /$CMD_NAME skill to $INSTALL_HOME_SHOWN/.hermes/skills/"
 fi
 
+# --- Install Muse skill ---
+# Muse (Meta's personal agent) loads user skills from ~/workspace/custom-skills/<name>/SKILL.md
+# (its /opt/muse/skills/ is system-owned and read-only). It is installed there when this
+# is a Muse VM (~/side-chats or ~/dreams exists, markers only Muse's home has), or into
+# AGMSG_MUSE_SKILLS_DIR when that names an existing directory. Anywhere else nothing is
+# written. Runtime scripts and the shared SQLite store stay in ~/.agents/skills/<name>/.
+agmsg_muse_skills_root
+if [ -n "$MUSE_SKILLS_ROOT" ]; then
+  MUSE_SKILL_DIR="$MUSE_SKILLS_ROOT/$CMD_NAME"
+  mkdir -p "$MUSE_SKILL_DIR" || exit 1
+  agmsg_render_skill muse "$CMD_NAME" "$MUSE_SKILL_DIR/SKILL.md" || exit 1
+  echo "  + installed /$CMD_NAME skill to $MUSE_SKILLS_ROOT/"
+fi
+
 # --- Install Grok Build skill ---
 # Grok Build reads skills from ~/.grok/skills/<name>/SKILL.md (it also accepts
 # the cross-vendor ~/.agents/skills/ fallback, but the shared SKILL.md is
@@ -1958,6 +1992,11 @@ agmsg_install_op_phase_end || exit 1
 # the "Done" step below — the single source of truth for db/, teams/, and run/.
 # (A legacy inline copy used to run here too, which double-mutated the array and
 # produced invalid TOML on a fresh install; it has been removed.)
+
+# --- Record the terminal this install runs under (best effort) ---
+# Detected once, here, and kept in run/install-terminal; delivery reads it and
+# never re-detects behind it. Nothing is recorded when no terminal marker is found.
+bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1

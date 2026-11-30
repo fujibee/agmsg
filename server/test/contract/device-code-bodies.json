@@ -1,0 +1,68 @@
+{
+  "comment": "Every shape of POST /v1/device/code body the agmsg client (scripts/remote.sh) sends. tests/test_remote_device.bats runs the real client and fails if what it sends differs from this file; accounts.contract.mjs sends each of these to the server. $MACHINE and $TEAM stand for the machine name and a team id the server knows; env_markers is only sent to a server that lists env-markers. The two empty-env_markers shapes are what the rc.2 client sends from a plain terminal (it always sends the field to a server that lists env-markers).",
+  "bodies": [
+    {
+      "name": "connect or pull, no team named",
+      "body": {
+        "client_id": "agmsg-cli",
+        "scope": "login",
+        "machine_name": "$MACHINE"
+      }
+    },
+    {
+      "name": "connect (its own team id) or pull --team-id",
+      "body": {
+        "client_id": "agmsg-cli",
+        "scope": "login",
+        "machine_name": "$MACHINE",
+        "team_id": "$TEAM"
+      }
+    },
+    {
+      "name": "a matched environment marker, no team named",
+      "needs": "env-markers",
+      "body": {
+        "client_id": "agmsg-cli",
+        "scope": "login",
+        "machine_name": "$MACHINE",
+        "env_markers": [
+          "hosted"
+        ]
+      }
+    },
+    {
+      "name": "a matched environment marker and a team",
+      "needs": "env-markers",
+      "body": {
+        "client_id": "agmsg-cli",
+        "scope": "login",
+        "machine_name": "$MACHINE",
+        "team_id": "$TEAM",
+        "env_markers": [
+          "hosted"
+        ]
+      }
+    },
+    {
+      "name": "no marker matched (rc.2 client, plain terminal), no team named",
+      "needs": "env-markers",
+      "body": {
+        "client_id": "agmsg-cli",
+        "scope": "login",
+        "machine_name": "$MACHINE",
+        "env_markers": []
+      }
+    },
+    {
+      "name": "no marker matched (rc.2 client, plain terminal) and a team",
+      "needs": "env-markers",
+      "body": {
+        "client_id": "agmsg-cli",
+        "scope": "login",
+        "machine_name": "$MACHINE",
+        "team_id": "$TEAM",
+        "env_markers": []
+      }
+    }
+  ]
+}

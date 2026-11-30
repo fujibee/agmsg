@@ -10,6 +10,7 @@ server is the permission, the same as the real one (docs/design/remote-sync.md).
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer
@@ -35,6 +36,83 @@ CONNECT_STATUS = os.environ.get("MOCK_CONNECT_STATUS", "")
 # it" and is sent as JSON null — the state a team connected by an older client
 # is in, and the one `pull` must not read as "unencrypted".
 TEAM_CIPHER_PROFILE = os.environ.get("MOCK_TEAM_CIPHER_PROFILE", "age-v1")
+
+# Origin-level features the unauthenticated /v1/health lists. Empty means the
+# field is absent altogether, the answer a server without any gives.
+FEATURES = [f for f in os.environ.get("MOCK_FEATURES", "").split(",") if f]
+# Team-level features the capability snapshot (/v1/connect's own response,
+# and /v1/capabilities) lists. Separate from FEATURES above: a real server's
+# team features are not the same list as its origin features (roster-snapshot
+# has no origin-level counterpart at all), so one test setting one must never
+# move the other.
+TEAM_FEATURES = [f for f in os.environ.get("MOCK_TEAM_FEATURES", "").split(",") if f]
+# Answer POST /v1/roster-snapshot with this HTTP status instead of storing the
+# snapshot -- a connect that wrote one must report it rather than fail, and
+# this is how a test makes that write fail without a real storage backend.
+ROSTER_SNAPSHOT_WRITE_STATUS = os.environ.get("MOCK_ROSTER_SNAPSHOT_WRITE_STATUS", "")
+# The one roster snapshot this mock holds, team_id -> {"sequence", "epoch", "blob"}.
+ROSTER_SNAPSHOTS: dict = {}
+# Device approval: how many token polls answer "authorization_pending" before
+# the approval arrives, and an optional terminal error to answer with instead.
+DEVICE_PENDING = int(os.environ.get("MOCK_DEVICE_PENDING", "0") or 0)
+DEVICE_INTERVAL = int(os.environ.get("MOCK_DEVICE_INTERVAL", "0") or 0)
+DEVICE_ERROR = os.environ.get("MOCK_DEVICE_ERROR", "")
+# The team the token answer names, as the reference server does for an approval
+# bound to one team. Either may be left empty to send one without the other.
+# A server that keeps one live device per name: a second token for a name it has
+# already issued one for is refused, as the reference server does.
+# Key escrow, as the reference server does it: a device registers an age
+# recipient, a team's epoch keys are stored, and a bundle of every retained epoch
+# is sealed to the asking device's recipient with the real age tool.
+ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 0, "bundle_gets": 0, "health_gets": 0}
+# MOCK_HEALTH_FAIL_AFTER=<n>: every curl health probe after the n-th is a 503.
+HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
+# MOCK_ESCROW_EXISTS=samekey_otherrecipient | empty: how a repeat of epoch 1 is answered.
+ESCROW_EXISTS = os.environ.get("MOCK_ESCROW_EXISTS", "")
+# MOCK_ESCROW_BUNDLE_DIGEST=wrong makes the answer's digest disagree with the bundle.
+ESCROW_BUNDLE_DIGEST = os.environ.get("MOCK_ESCROW_BUNDLE_DIGEST", "")
+# MOCK_ESCROW_TAMPER=identity swaps a private key in the bundle for another one.
+ESCROW_TAMPER = os.environ.get("MOCK_ESCROW_TAMPER", "")
+# MOCK_ESCROW_DEVICE_REPLACE=1: every approval is a different device, so a new device key is accepted.
+ESCROW_DEVICE_REPLACE = os.environ.get("MOCK_ESCROW_DEVICE_REPLACE") == "1"
+# MOCK_ESCROW_PRELOAD_KEY_ID=<id> makes the server already hold another key for epoch 1.
+if os.environ.get("MOCK_ESCROW_PRELOAD_KEY_ID"):
+    ESCROW["epochs"].append({"epoch": 1, "key_id": os.environ["MOCK_ESCROW_PRELOAD_KEY_ID"],
+                             "recipient": "age1" + "q" * 58, "identity": "", "snapshot": {}})
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def snapshot_digest(snapshot):
+    return hashlib.sha256(canonical(snapshot).encode("utf-8")).hexdigest()
+
+
+DEVICE_UNIQUE_NAMES = os.environ.get("MOCK_DEVICE_UNIQUE_NAMES") == "1"
+DEVICE_MINTED = set()
+DEVICE_TOKEN_TEAM_ID = os.environ.get("MOCK_DEVICE_TOKEN_TEAM_ID", "")
+DEVICE_TOKEN_TEAM_NAME = os.environ.get("MOCK_DEVICE_TOKEN_TEAM_NAME", "")
+# A status every request under a capability prefix (/t/<secret>/...) answers with:
+# the data side refusing an address, while the routes on the origin keep working.
+DATA_STATUS = os.environ.get("MOCK_DATA_STATUS", "")
+# "text": the data-side refusal is plain text, not JSON (a gateway or proxy page).
+DATA_BODY = os.environ.get("MOCK_DATA_BODY", "")
+# A status /v1/device/activate answers with instead of activating (empty: activate).
+DEVICE_ACTIVATE_STATUS = os.environ.get("MOCK_DEVICE_ACTIVATE_STATUS", "")
+# A limit refusal on one route: MOCK_LIMIT_ROUTE names it (device-code, device-token,
+# device-activate, devices, key-epochs, key-bundle), MOCK_LIMIT_MESSAGE is the text the
+# server states, MOCK_LIMIT_SHAPE "flat" sends it as {"error": code, "message": text} (the cloud's shape)
+# instead of {"error": {"code", "message"}}. Always HTTP 403, code over_machines_cap.
+LIMIT_ROUTE = os.environ.get("MOCK_LIMIT_ROUTE", "")
+LIMIT_MESSAGE = os.environ.get("MOCK_LIMIT_MESSAGE", "")
+LIMIT_SHAPE = os.environ.get("MOCK_LIMIT_SHAPE", "")
+LIMIT_ROUTES = {"/v1/device/code": "device-code", "/v1/device/token": "device-token",
+                "/v1/device/activate": "device-activate", "/v1/devices": "devices",
+                "/v1/keys/epochs": "key-epochs", "/v1/keys/bundle": "key-bundle"}
+DEVICE_SECRET = "mocksecret0123456789abcdef0123456789abcdef"
+DEVICE_STATE = {"codes": 0, "polls": 0, "activations": 0, "bad_activations": 0, "failed_activations": 0,
+                "last_code_body": None}
 
 
 # POST /v1/connect registers a client-owned team once. No credential is issued
@@ -76,6 +154,10 @@ PULL_TEAM_ID = (
     os.environ.get("MOCK_PULL_TEAM_ID")
     or "018f3f7e-2222-7000-8000-000000000002"
 )
+# Lets a test simulate retention having already cut the early roster-mutation
+# history, which a plain replay from here could never reconstruct -- the
+# case the roster-snapshot feature's stop-before-write path exists for.
+PULL_MIN_AVAILABLE_SEQ = os.environ.get("MOCK_PULL_MIN_AVAILABLE_SEQ") or "0"
 PULL_MEMBERS = [
     {"member_id": "018f3f7e-4444-7000-8000-000000000001",
      "name": "member-1", "registrations": []},
@@ -260,17 +342,36 @@ class Handler(BaseHTTPRequestHandler):
         reaches the terminal. The token is not checked: this server issues and
         verifies no credential, exactly like the real one.
         """
+        self.via_capability = self.path.startswith("/t/")
         if self.path.startswith("/t/"):
             rest = self.path[len("/t/"):]
             cut = rest.find("/")
             self.path = rest[cut:] if cut != -1 else "/"
 
+    def _limit_refusal(self):
+        if LIMIT_ROUTE and LIMIT_ROUTES.get(self.path) == LIMIT_ROUTE:
+            if LIMIT_SHAPE == "flat":
+                self._send_json(403, {"error": "over_machines_cap", "plan": "free", "kind": "terminal", "limit": 0, "in_use": 0, "message": LIMIT_MESSAGE})
+            else:
+                self._send_json(403, {"error": {"code": "over_machines_cap", "message": LIMIT_MESSAGE}})
+            return True
+        return False
+
     def do_GET(self):
         self._strip_capability_prefix()
+        if self._limit_refusal():
+            return
         # Declared for the whole method: /_test/health-team assigns it, and
         # Python requires the declaration to precede the first mention anywhere
         # in the function — including the read in the /v1/health branch below.
         global HEALTH_TEAM_ID, CONNECT_SERVER_ID, DROP_NEXT_CONNECT, FAIL_NEXT, LAST_CLIENT_VERSION
+        global DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY
+        if DATA_STATUS and self.via_capability:
+            if DATA_BODY == "text":
+                self._send_raw(int(DATA_STATUS), "denied")
+            else:
+                self._send_json(int(DATA_STATUS), {"error": {"code": "unauthorized"}})
+            return
         # Read before write, and only for a route under test: the inspection
         # route itself is a request too, and capturing unconditionally would
         # have it overwrite the very value it was asked to report.
@@ -279,16 +380,85 @@ class Handler(BaseHTTPRequestHandler):
             return
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         if self.path == "/v1/health":
+            ESCROW["health_gets"] += 1
+            # Only the shell's own probes (curl) are counted and failed; the sync
+            # engine asks for health too, on its own account.
+            if self.headers.get("User-Agent", "").startswith("curl"):
+                ESCROW["curl_health_gets"] = ESCROW.get("curl_health_gets", 0) + 1
+                if HEALTH_FAIL_AFTER and ESCROW["curl_health_gets"] > HEALTH_FAIL_AFTER:
+                    self._send_json(503, {"error": "unavailable"})
+                    return
             # Echo the team the caller asked about, the way a real per-team edge
             # answers. MOCK_HEALTH_TEAM_ID overrides it so a test can make the
             # server disagree with the local binding.
             team_id = HEALTH_TEAM_ID or self.headers.get("Agmsg-Team-ID", "")
-            self._send_json(200, {
+            health = {
                 "status": "ok",
                 "database": "ok",
                 "server_instance_id": CONNECT_SERVER_ID,
                 "team_id": team_id,
-            })
+            }
+            if FEATURES:
+                health["features"] = FEATURES
+            self._send_json(200, health)
+            return
+        if self.path == "/_test/device-state":
+            self._send_json(200, DEVICE_STATE)
+            return
+        if self.path == "/_test/escrow-state":
+            self._send_json(200, {k: v for k, v in ESCROW.items() if k != "epochs"} | {
+                "epoch_count": len(ESCROW["epochs"]),
+                "first_epoch": ESCROW["epochs"][0] if ESCROW["epochs"] else None})
+            return
+        if self.path == "/v1/keys/bundle":
+            ESCROW["bundle_gets"] += 1
+            if not ESCROW["device_pubkey"]:
+                self._send_json(403, {"error": {"code": "forbidden"}})
+                return
+            if not ESCROW["epochs"]:
+                self._send_json(409, {"error": {"code": "no_team_key", "message": "this team has no escrowed key"}})
+                return
+            ordered = sorted(ESCROW["epochs"], key=lambda e: e["epoch"])
+            identities = [{"key_id": e["key_id"], "identity": e["identity"]} for e in ordered]
+            if ESCROW_TAMPER == "identity" and identities:
+                identities[0]["identity"] = "AGE-SECRET-KEY-1" + "Q" * 58
+            snapshots = [e["snapshot"] for e in ordered]
+            if ESCROW_TAMPER == "chain" and len(snapshots) > 1:
+                snapshots[1] = dict(snapshots[1], previous_snapshot_sha256="0" * 64)
+            plaintext = canonical({
+                "format_version": 1, "type": "agmsg_age_v1_handoff",
+                "snapshots": snapshots, "identities": identities})
+            sealed = subprocess.run(["age", "-r", ESCROW["device_pubkey"]], input=plaintext.encode("utf-8"),
+                                    capture_output=True, check=True).stdout
+            import base64
+            digest = snapshot_digest(ordered[-1]["snapshot"])
+            if ESCROW_BUNDLE_DIGEST == "wrong":
+                digest = "0" * 64
+            self._send_json(200, {"format": "agmsg_age_v1_handoff", "epochs": [e["epoch"] for e in ordered],
+                                  "snapshot_sha256": digest, "bundle": base64.b64encode(sealed).decode()})
+            return
+        # Knobs a test turns while the server runs: a restart moves the port,
+        # and the client has already recorded the old one.
+        if self.path == "/_test/device-approve":
+            DEVICE_PENDING = 0
+            self._send_json(200, {"approved": True})
+            return
+        if self.path.startswith("/_test/features"):
+            FEATURES = [f for f in self.path.partition("?value=")[2].split(",") if f]
+            self._send_json(200, {"features": FEATURES})
+            return
+        if self.path.startswith("/_test/data-status"):
+            value, _, body_kind = self.path.partition("?value=")[2].partition("&body=")
+            DATA_STATUS, DATA_BODY = value, body_kind
+            self._send_json(200, {"status": DATA_STATUS})
+            return
+        if self.path.startswith("/_test/activate-status"):
+            DEVICE_ACTIVATE_STATUS = self.path.partition("?value=")[2]
+            self._send_json(200, {"status": DEVICE_ACTIVATE_STATUS})
+            return
+        if self.path.startswith("/_test/connect-status"):
+            CONNECT_STATUS = self.path.partition("?value=")[2]
+            self._send_json(200, {"status": CONNECT_STATUS})
             return
         if self.path == "/_test/drop-next-connect":
             DROP_NEXT_CONNECT = True
@@ -334,6 +504,21 @@ class Handler(BaseHTTPRequestHandler):
                     "accepted_envelope_versions": [1],
                     "write_allowed_ciphers": CONNECT_CIPHERS,
                 }],
+                **({"features": TEAM_FEATURES} if TEAM_FEATURES else {}),
+            })
+            return
+        if self.path == "/v1/roster-snapshot":
+            if "roster-snapshot" in FAIL_NEXT:
+                self._send_json(503, {"error": {"code": "server-error"}})
+                return
+            team_id = self.headers.get("Agmsg-Team-ID", "")
+            stored = ROSTER_SNAPSHOTS.get(team_id) or \
+                {"sequence": None, "epoch": None, "blob": None}
+            self._send_json(200, {
+                "protocol_version": 1,
+                "server_instance_id": CONNECT_SERVER_ID,
+                "team_id": team_id,
+                **stored,
             })
             return
         if self.path == "/_test/pushed":
@@ -563,7 +748,7 @@ class Handler(BaseHTTPRequestHandler):
                 "server_instance_id": PULL_SERVER_ID,
                 "team_id": PULL_TEAM_ID,
                 "team_name": "pulled-team",
-                "min_available_seq": "0",
+                "min_available_seq": PULL_MIN_AVAILABLE_SEQ,
                 "cipher_profile": TEAM_CIPHER_PROFILE or None,
                 "current_seq": str(len(_log_for(PULL_TEAM_ID))),
                 "policy_revision": "0",
@@ -576,6 +761,7 @@ class Handler(BaseHTTPRequestHandler):
                 }],
                 "members_revision": 0,
                 "members": PULL_MEMBERS,
+                **({"features": TEAM_FEATURES} if TEAM_FEATURES else {}),
             })
             return
         if route == "/v1/teams/%s/messages" % PULL_TEAM_ID:
@@ -601,6 +787,8 @@ class Handler(BaseHTTPRequestHandler):
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        if self._limit_refusal():
+            return
 
         # Before routing, on purpose. A capability endpoint is
         # `https://host/t/<token>`, so every request path arrives with that
@@ -608,6 +796,113 @@ class Handler(BaseHTTPRequestHandler):
         # branch. Only a test that needs the client's non-200 branch sets this.
         if CONNECT_STATUS and self.path.endswith("/v1/connect"):
             self._send_json(int(CONNECT_STATUS), {"error": {"code": "forced-by-fixture"}})
+            return
+
+        if self.path == "/v1/device/code":
+            DEVICE_STATE["codes"] += 1
+            try:
+                DEVICE_STATE["last_code_body"] = json.loads(raw)
+            except Exception:
+                self._send_json(400, {"error": "bad_request"})
+                return
+            # An older server refuses a field it does not know.
+            if "env_markers" in DEVICE_STATE["last_code_body"] and "env-markers" not in FEATURES:
+                self._send_json(400, {"error": "bad_request"})
+                return
+            self._send_json(200, {
+                "device_code": "mockdevicecode",
+                "user_code": "ABCD-2345",
+                "verification_uri": "http://approve.example/device",
+                "verification_uri_complete": "http://approve.example/device?user_code=ABCD-2345",
+                "expires_in": 60,
+                "interval": DEVICE_INTERVAL,
+            })
+            return
+        if self.path == "/v1/device/token":
+            DEVICE_STATE["polls"] += 1
+            if DEVICE_ERROR:
+                self._send_json(400, {"error": DEVICE_ERROR})
+                return
+            if DEVICE_STATE["polls"] <= DEVICE_PENDING:
+                self._send_json(400, {"error": "authorization_pending"})
+                return
+            if DEVICE_UNIQUE_NAMES:
+                name = str(DEVICE_STATE.get("last_code_body", {}).get("machine_name", ""))
+                if name in DEVICE_MINTED:
+                    self._send_json(400, {"error": "machine_exists"})
+                    return
+                DEVICE_MINTED.add(name)
+            host = self.headers.get("Host", "127.0.0.1")
+            answer = {
+                "capability_url": "http://%s/t/%s" % (host, DEVICE_SECRET),
+                "machine_name": "mock",
+                "scope": "login",
+            }
+            if DEVICE_TOKEN_TEAM_ID:
+                answer["team_id"] = DEVICE_TOKEN_TEAM_ID
+            if DEVICE_TOKEN_TEAM_NAME:
+                answer["team_name"] = DEVICE_TOKEN_TEAM_NAME
+            self._send_json(200, answer)
+            return
+        if self.path == "/v1/devices":
+            if self.headers.get("Authorization", "") != "Bearer " + DEVICE_SECRET:
+                self._send_json(401, {"error": "unauthenticated"})
+                return
+            try:
+                body = json.loads(raw)
+            except Exception:
+                self._send_json(400, {"error": "bad_request"})
+                return
+            if sorted(body) != ["device_pubkey", "label", "team_id"]:
+                self._send_json(400, {"error": "bad_request"})
+                return
+            ESCROW["registrations"] += 1
+            ESCROW["last_registration"] = body
+            if ESCROW["device_pubkey"] and ESCROW["device_pubkey"] != body["device_pubkey"] and not ESCROW_DEVICE_REPLACE:
+                self._send_json(409, {"error": "device_key_mismatch"})
+                return
+            ESCROW["device_pubkey"] = body["device_pubkey"]
+            self._send_json(201, {"device_id": "mock-device"})
+            return
+        if self.path == "/v1/keys/epochs":
+            ESCROW["epoch_posts"] += 1
+            if not ESCROW["device_pubkey"]:
+                self._send_json(403, {"error": {"code": "forbidden"}})
+                return
+            try:
+                body = json.loads(raw)
+            except Exception:
+                self._send_json(400, {"error": {"code": "bad_request"}})
+                return
+            ESCROW["last_epoch_body_keys"] = sorted(body)
+            if ESCROW_EXISTS and not ESCROW["epochs"]:
+                ESCROW["epochs"].append(body)
+            for existing in ESCROW["epochs"]:
+                if existing["epoch"] == body.get("epoch"):
+                    if ESCROW_EXISTS == "samekey_otherrecipient":
+                        self._send_json(200, {"status": "exists", "epoch": 1, "key_id": body.get("key_id"),
+                                              "recipient": "age1" + "q" * 58})
+                        return
+                    if ESCROW_EXISTS == "empty":
+                        self._send_json(200, {})
+                        return
+                    self._send_json(200, {"status": "exists", "epoch": existing["epoch"],
+                                          "key_id": existing["key_id"], "recipient": existing["recipient"]})
+                    return
+            ESCROW["epochs"].append(body)
+            self._send_json(201, {"status": "registered", "epoch": body["epoch"]})
+            return
+        if self.path == "/v1/device/activate":
+            if self.headers.get("Authorization", "") != "Bearer " + DEVICE_SECRET:
+                DEVICE_STATE["bad_activations"] += 1
+                self._send_json(401, {"error": "unauthenticated"})
+                return
+            if DEVICE_ACTIVATE_STATUS:
+                DEVICE_STATE["failed_activations"] += 1
+                self._send_json(int(DEVICE_ACTIVATE_STATUS), {"error": "unavailable"})
+                return
+            DEVICE_STATE["activations"] += 1
+            self._send_json(200, {"status": "active"})
             return
 
         if self.path == "/v1/messages":
@@ -751,6 +1046,32 @@ class Handler(BaseHTTPRequestHandler):
                                     "effective_from_seq": "1",
                                     "accepted_envelope_versions": [1],
                                     "write_allowed_ciphers": CONNECT_CIPHERS}],
+                **({"features": TEAM_FEATURES} if TEAM_FEATURES else {}),
+            })
+            return
+
+        if self.path == "/v1/roster-snapshot":
+            if ROSTER_SNAPSHOT_WRITE_STATUS:
+                self._send_json(int(ROSTER_SNAPSHOT_WRITE_STATUS),
+                                 {"error": {"code": "server-error"}})
+                return
+            try:
+                data = json.loads(raw) if raw else {}
+            except Exception:
+                self._send_json(400, {"error": {"code": "invalid-request"}})
+                return
+            team_id = self.headers.get("Agmsg-Team-ID", "")
+            ROSTER_SNAPSHOTS[team_id] = {
+                "sequence": data.get("sequence", ""),
+                "epoch": data.get("epoch", 0),
+                "blob": data.get("blob", ""),
+            }
+            self._send_json(200, {
+                "protocol_version": 1,
+                "server_instance_id": CONNECT_SERVER_ID,
+                "team_id": team_id,
+                "sequence": ROSTER_SNAPSHOTS[team_id]["sequence"],
+                "epoch": ROSTER_SNAPSHOTS[team_id]["epoch"],
             })
             return
 
