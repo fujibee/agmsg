@@ -1447,6 +1447,40 @@ $_agmsg_running_team"
     done < <("$SKILL_DIR/scripts/remote.sh" status --json 2>/dev/null || true)
   fi
   unset _agmsg_status_line _agmsg_running_team
+  # 1.9.3 refused every age-v1 team on an internet http:// address, so its sync
+  # engine stopped on the first cycle and stayed down. This version accepts
+  # those addresses again (#1019), and nobody who was syncing should have to
+  # type anything to get it back: a connected age-v1 team whose engine is not
+  # running AND whose last fatal is exactly that refusal is started after the
+  # update. Any other stopped engine is left as its owner left it.
+  AGMSG_RESUME_TEAMS=""
+  if [ -x "$SKILL_DIR/scripts/remote.sh" ]; then
+    while IFS= read -r _agmsg_resume_team; do
+      [ -n "$_agmsg_resume_team" ] || continue
+      [ "$(python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        print((json.load(f).get("remote_binding") or {}).get("cipher_profile") or "")
+except Exception:
+    pass
+' "$SKILL_DIR/teams/$_agmsg_resume_team/config.json" 2>/dev/null)" = age-v1 ] || continue
+      "$SKILL_DIR/scripts/remote.sh" status "$_agmsg_resume_team" 2>/dev/null \
+        | grep -q 'last fatal: connected team endpoint is refused' || continue
+      AGMSG_RESUME_TEAMS="$AGMSG_RESUME_TEAMS
+$_agmsg_resume_team"
+    done < <("$SKILL_DIR/scripts/remote.sh" status --json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        row = json.loads(line)
+    except Exception:
+        continue
+    if row.get("state") == "active" and row.get("engine_state") != "running":
+        print(row.get("local_team", ""))
+' 2>/dev/null || true)
+  fi
+  unset _agmsg_resume_team
   # The lock is taken first and held through the move: the lock database moves
   # with run/ by rename, so it is the same file at both paths and a second
   # install, update or uninstall waits (or refuses on the unfinished record)
@@ -1755,6 +1789,17 @@ $_agmsg_running_team"
     unset _agmsg_team
   else
     echo "  ~ no sync engine was running before this update; nothing to restart"
+  fi
+  if [ -n "$AGMSG_RESUME_TEAMS" ]; then
+    while IFS= read -r _agmsg_team; do
+      [ -n "$_agmsg_team" ] || continue
+      echo "  ~ resuming the sync engine for '$_agmsg_team': the previous version stopped it for its http:// address, which an encrypted team may use"
+      if ! bash "$SKILL_DIR/scripts/remote.sh" sync start "$_agmsg_team"; then
+        echo "  ! could not start the sync engine for '$_agmsg_team'; run:" >&2
+        echo "      bash $SKILL_DIR/scripts/remote.sh sync start $_agmsg_team" >&2
+      fi
+    done <<< "$AGMSG_RESUME_TEAMS"
+    unset _agmsg_team
   fi
   agmsg_install_restart_daemon "$SKILL_DIR"
   echo "  ✓ Update complete"

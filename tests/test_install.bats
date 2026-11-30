@@ -1388,6 +1388,78 @@ _hold_exclusive_sqlite() {
   [[ "$output" == *"connected (engine running, pid $new_pid)"* ]]
 }
 
+# 1.9.3 refused every age-v1 team on an internet http:// address and its engine
+# stopped for good. An update to a version that accepts that address again
+# starts such an engine by itself; nobody who was syncing has to type anything.
+# Same fake node and ps as the #963 test above; entirely within FAKE_HOME.
+_resume_fixture() {  # $1 = last fatal message
+  _restore_install
+  bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-resume-proj
+  local cfg="$SK/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "
+    SELECT json_set('$escaped', '\$.remote_binding', json_object(
+      'endpoint', 'http://agmsg.example:8787',
+      'cipher_profile', 'age-v1',
+      'server_instance_id', '018f0000-0000-7000-8000-000000000001',
+      'remote_team_id', '018f0000-0000-7000-8000-000000000002',
+      'protocol_version', 1,
+      'capabilities', json_object('write_allowed_ciphers', json_array('age-v1')),
+      'connected_at', '2026-07-30T00:00:00Z',
+      'disconnected_at', null
+    ));")"
+  printf '%s\n' "$updated" > "$cfg"
+  mkdir -p "$SK/run"
+  printf '%s\n' '{"at":"2026-11-30T08:00:00.000Z","event":"engine.start"}' \
+    "{\"at\":\"2026-11-30T08:00:01.000Z\",\"event\":\"fatal\",\"message\":\"$1\"}" \
+    > "$SK/run/remote-sync.testteam.log"
+
+  RESUME_NODE="$SK/fake-node"; RESUME_BIN="$SK/fake-node-bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
+    'trap "exit 0" TERM INT' \
+    'while :; do sleep 1; done' > "$RESUME_NODE"
+  chmod +x "$RESUME_NODE"
+  mkdir -p "$RESUME_BIN"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'args=0' \
+    'case " $* " in *" -o args= "*) args=1 ;; esac' \
+    '[ "$args" = 1 ] || exec /bin/ps "$@"' \
+    "printf '%s\\n' 'bash $SK/scripts/internal/remote-sync.mjs run --team testteam'" > "$RESUME_BIN/ps"
+  chmod +x "$RESUME_BIN/ps"
+}
+
+@test "install --update: an age-v1 team that the previous version stopped for its http:// address is started again" {
+  _resume_fixture 'connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`.'
+  run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
+  [[ "$output" == *"last fatal: connected team endpoint is refused"* ]]
+
+  run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"resuming the sync engine for 'testteam'"* ]]
+  [ -n "$pid" ]
+  kill -0 "$pid"
+  run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
+  [[ "$output" == *"connected (engine running, pid $pid)"* ]]
+}
+
+@test "install --update: an engine stopped for any other reason is left stopped" {
+  _resume_fixture 'sync configuration does not match the connected team binding'
+  run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"resuming the sync engine"* ]]
+  [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null
+}
+
 # #1387: reproduces the exact shape that leaked a real fake-node engine for
 # days on a shared machine -- a pid reparented to init (nohup'd from a
 # subshell that has already exited), so `wait "$pid"` cannot block on it and
