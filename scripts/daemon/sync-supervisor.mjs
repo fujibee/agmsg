@@ -23,7 +23,7 @@
 //                            UNLOCK_RETRY_MS
 //   fenced_awaiting_bundle   another machine rotated the key and this one waits for it
 //   removed                  the server removed this device (401/410). The engine
-//                            is ended and NOT started again (koit's decision: a
+//                            is ended and NOT started again (decision 2026-11-30: a
 //                            device the server removed stops for good); status says
 //                            so, with the command that connects it again
 //   over_limit               the server answered with a limit (402/413/429)
@@ -44,7 +44,9 @@
 // capability URL: only team names, states, pids and timestamps are written.
 
 import { spawn as nodeSpawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { logLine } from "./log.mjs";
@@ -138,18 +140,27 @@ function engineFacts(runDir, team) {
   return { lastSuccess, refusal: current };
 }
 
-// A refusal the engine is waiting on, named. The server's words stay the server's:
-// only the status and code are used, never a body.
+// What of a refusal record may be shown. The record holds what the server said, and
+// a server's words are not trusted to be harmless: the status must be an HTTP
+// status number and the code a short token of the plain alphabet. Anything else
+// (a URL, a secret-shaped value, free text) is shown as nothing, never copied.
+export function safeStatus(value) { return Number.isInteger(value) && value >= 100 && value <= 599 ? value : null; }
+export function safeCode(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,48}$/u.test(value) && !/agsy|secret|token/iu.test(value) ? value : "";
+}
+
+// A refusal the engine is waiting on, named.
 export function classifyRefusal(refusal) {
   if (!refusal) return null;
-  const status = refusal.status ?? null;
-  const code = typeof refusal.code === "string" ? refusal.code : "";
+  const status = safeStatus(refusal.status);
+  const code = safeCode(refusal.code);
+  const said = `${status ?? ""}${code ? ` ${code}` : ""}`.trim();
   if (code === "key-import-required") return { state: "fenced_awaiting_bundle", reason: "another machine rotated the team key and this one waits for it" };
-  if (status === 401 || status === 410) return { state: "removed", reason: `the server answered ${status}${code ? ` ${code}` : ""}: this device is no longer accepted` };
+  if (status === 401 || status === 410) return { state: "removed", reason: `the server answered ${said}: this device is no longer accepted` };
   if (status === 402 || status === 413 || status === 429 || /limit|quota/iu.test(code)) {
-    return { state: "over_limit", reason: `the server answered ${status ?? ""}${code ? ` ${code}` : ""}`.trim() };
+    return { state: "over_limit", reason: `the server answered ${said}` };
   }
-  return { state: "refused", reason: `the server answered ${status ?? "?"}${code ? ` ${code}` : ""}` };
+  return { state: "refused", reason: `the server answered ${said || "an answer this client does not name"}` };
 }
 
 export function createSyncSupervisor({
@@ -236,17 +247,64 @@ export function createSyncSupervisor({
     return command.includes("remote-sync.mjs") && command.endsWith(` run --team ${team}`) ? pid : null;
   }
 
-  function start(entry) {
+  // The same lock `remote.sh sync start` takes (teams/<team>/.config.lock, its
+  // .owner marker and holder record), so that checking for a running engine,
+  // starting one and publishing the pidfile cannot interleave with a command
+  // starting an engine at the same moment.
+  async function withTeamLock(team, fn) {
+    const lockDir = join(root, "teams", team, ".config.lock");
+    const holderPath = `${lockDir}.holder`;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        mkdirSync(lockDir);
+        try { closeSync(openSync(join(lockDir, ".owner"), "wx", 0o600)); }
+        catch (error) { try { rmdirSync(lockDir); } catch { /* ignore */ } throw error; }
+        break;
+      } catch (error) {
+        if (error?.code !== "EEXIST") return { locked: false, why: error.code ?? error.message };
+        if (attempt >= 100) return { locked: false, why: "held by another command" };
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    const token = randomBytes(16).toString("hex");
+    try { writeFileSync(holderPath, `token ${token}\npid ${process.pid}\ncommand agmsgd\nhost ${hostname()}\n`); } catch { /* the lock is held by the mkdir regardless */ }
+    try {
+      return { locked: true, value: await fn() };
+    } finally {
+      let seen;
+      try { seen = /^token (.+)$/mu.exec(readFileSync(holderPath, "utf8"))?.[1]; } catch { seen = undefined; }
+      if (seen === token) {
+        try { unlinkSync(holderPath); } catch { /* gone */ }
+        try { unlinkSync(join(lockDir, ".owner")); } catch { /* gone */ }
+        try { rmdirSync(lockDir); } catch { /* gone */ }
+      }
+    }
+  }
+
+  function failStart(entry, reason) {
+    entry.failures += 1;
+    entry.nextRetryAt = now() + backoff(entry.failures);
+    setState(entry, "backoff", reason);
+  }
+
+  // Everything from "is an engine already running" to "its pidfile is published"
+  // happens under the team lock, in this one function.
+  function startLocked(entry) {
     const { team } = entry;
+    const holder = heldElsewhere(team, entry);
+    if (holder !== null) {
+      entry.nextRetryAt = now() + L.HELD_RETRY_MS;
+      setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd`);
+      return;
+    }
     let fd;
     try {
       mkdirSync(runDir, { recursive: true, mode: 0o700 });
       fd = openSync(logfileOf(team), "a", 0o600);
       writeFileSync(logfileOf(team), `${JSON.stringify({ at: iso(now()), event: "engine.start", startup_nonce: "", supervisor: "agmsgd" })}\n`, { flag: "a" });
     } catch (error) {
-      entry.failures += 1;
-      entry.nextRetryAt = now() + backoff(entry.failures);
-      setState(entry, "backoff", `could not prepare its log (${error.code ?? error.message})`);
+      if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+      failStart(entry, `could not prepare its log (${error.code ?? error.message})`);
       return;
     }
     let child;
@@ -256,18 +314,31 @@ export function createSyncSupervisor({
       });
     } catch (error) {
       try { closeSync(fd); } catch { /* ignore */ }
-      entry.failures += 1;
-      entry.nextRetryAt = now() + backoff(entry.failures);
-      setState(entry, "backoff", `could not start (${error.code ?? error.message})`);
+      failStart(entry, `could not start (${error.code ?? error.message})`);
       return;
     }
     try { closeSync(fd); } catch { /* the child holds its own copy */ }
-    entry.child = child; entry.pid = child.pid ?? null; entry.startedAt = now(); entry.killAt = null;
+    // The pidfile is what makes this engine this team's one engine. If it cannot be
+    // published the child is ended at once: an engine nothing can find is the
+    // second writer this exists to prevent.
+    try {
+      if (!Number.isInteger(child.pid)) throw new Error("no pid");
+      writeFileSync(pidfileOf(team), `${child.pid}\n`);
+    } catch (error) {
+      try { child.kill("SIGKILL"); } catch { /* gone */ }
+      failStart(entry, `could not record its pidfile (${error.code ?? error.message}); the engine was ended`);
+      return;
+    }
+    entry.child = child; entry.pid = child.pid; entry.startedAt = now(); entry.killAt = null;
     entry.restarts += 1; entry.stopRequested = false;
-    if (entry.pid) { try { writeFileSync(pidfileOf(team), `${entry.pid}\n`); } catch { /* the child still runs; status reads the state file */ } }
     setState(entry, "running", "");
     child.on?.("exit", (code, signal) => onExit(entry, child, code, signal));
     child.on?.("error", error => onExit(entry, child, null, `error:${error.code ?? "spawn"}`));
+  }
+
+  async function start(entry) {
+    const result = await withTeamLock(entry.team, () => startLocked(entry));
+    if (!result.locked) failStart(entry, `could not take the team lock (${result.why})`);
   }
 
   function backoff(failures) {
@@ -296,25 +367,42 @@ export function createSyncSupervisor({
     setState(entry, "backoff", `the engine ended (${signal ? `signal ${signal}` : `exit ${code}`}); again in ${Math.round(delay / 1000)}s`);
   }
 
+  // Asks the engine to end, once: the deadline for a kill is set by the first request
+  // and never moved by a later one, so an engine that ignores SIGTERM is killed.
   function terminate(entry) {
     if (!entry.child) return;
+    if (entry.stopRequested) return;
     entry.stopRequested = true;
     try { entry.child.kill("SIGTERM"); } catch { /* already gone */ }
     entry.killAt = now() + L.KILL_GRACE_MS;
   }
 
-  function tick(team) {
+  // Runs whatever mode or team list says: an engine that was asked to end and has
+  // not is killed when its deadline passes.
+  function escalate() {
+    const t = now();
+    for (const entry of teams.values()) {
+      if (entry.child && entry.killAt !== null && t >= entry.killAt) {
+        try { entry.child.kill("SIGKILL"); } catch { /* gone */ }
+        entry.killAt = null;
+      }
+    }
+  }
+
+  async function tick(team) {
     const entry = record(team);
     const t = now();
     const facts = engineFacts(runDir, team);
     if (facts.lastSuccess !== null) entry.lastProgressAt = facts.lastSuccess;
     if (entry.child) {
-      if (entry.killAt !== null && t >= entry.killAt) { try { entry.child.kill("SIGKILL"); } catch { /* gone */ } entry.killAt = null; }
       if (entry.stopRequested) return;
-      const named = classifyRefusal(facts.refusal);
+      // Only an answer given to THIS engine counts: a record left by an earlier run
+      // (a 401 from before a reconnect) is not about this connection.
+      const mine = facts.refusal && Date.parse(facts.refusal.at) >= (entry.startedAt ?? 0) ? facts.refusal : null;
+      const named = classifyRefusal(mine);
       if (named?.state === "removed") {
-        // Decided by koit: a device the server removed stops for good. The engine is
-        // ended and no timer starts it again; reconnecting the team clears this.
+        // Decision (2026-11-30): a device the server removed stops for good. The
+        // engine is ended and no timer starts it again; reconnecting clears this.
         entry.removed = { configMtime: mtimeOf(join(root, "teams", team, "config.json")) };
         setState(entry, "removed", `removed by the server: ${named.reason}. Run remote.sh connect or pull to connect this machine again`);
         terminate(entry);
@@ -344,17 +432,12 @@ export function createSyncSupervisor({
         if (m === entry.configMtime) { persist(entry); return; }
       } else { persist(entry); return; }
     }
-    const holder = heldElsewhere(team, entry);
-    if (holder !== null) {
-      entry.nextRetryAt = t + L.HELD_RETRY_MS;
-      setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd`);
-      return;
-    }
-    start(entry);
+    await start(entry);
   }
 
   async function pollOnce() {
     if (stopping) return;
+    escalate();
     const mode = readMode();
     if (mode !== "agmsgd") {
       for (const entry of teams.values()) {
@@ -368,7 +451,7 @@ export function createSyncSupervisor({
       if (!wanted.has(team) && entry.child) terminate(entry);
     }
     for (const team of wanted) {
-      try { tick(team); }
+      try { await tick(team); }
       catch (error) { log(`sync: ${team}: supervisor error: ${error.message}`); }
     }
   }

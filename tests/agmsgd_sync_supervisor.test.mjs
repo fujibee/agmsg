@@ -310,3 +310,95 @@ test('with a real child process: it starts with the team on its command line, it
   await supervisor.stop();
   assert.equal(supervisor.states()[0].state, 'stopped');
 });
+
+test('an engine that ignores SIGTERM is killed after the grace even while the mode says standalone, and the deadline is set once', async (t) => {
+  const h = harness(t, { supervisor: { limits: { KILL_GRACE_MS: 5000 } } });
+  await h.supervisor.pollOnce();
+  const { child } = h.spawned[0];
+  child.ignoreTerm = true;
+  child.kill = (signal) => { child.kills.push(signal); if (signal === 'SIGKILL') setImmediate(() => child.die(null, signal)); return true; };
+  writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(child.kills, ['SIGTERM']);
+  for (let n = 0; n < 4; n += 1) { h.advance(1000); await h.supervisor.pollOnce(); }
+  assert.deepEqual(child.kills, ['SIGTERM'], 'each poll must not ask again and push the deadline back');
+  h.advance(1500);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(child.kills, ['SIGTERM', 'SIGKILL']);
+});
+
+test('a team that is no longer connected has its engine killed after the grace too', async (t) => {
+  const h = harness(t, { supervisor: { limits: { KILL_GRACE_MS: 2000 } } });
+  await h.supervisor.pollOnce();
+  const { child } = h.spawned[0];
+  child.kill = (signal) => { child.kills.push(signal); if (signal === 'SIGKILL') setImmediate(() => child.die(null, signal)); return true; };
+  addTeam(h.root, 'alpha', { connected: false });
+  await h.supervisor.pollOnce();
+  h.advance(2500);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(child.kills, ['SIGTERM', 'SIGKILL']);
+});
+
+test('a refusal left by an earlier run is not about the engine started after a reconnect', async (t) => {
+  const h = harness(t);
+  // The day before: a 401 that nobody cleared (only a successful cycle clears it).
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'unauthenticated', at: new Date(h.clock.t - 24 * 3600_000).toISOString() })}\n`);
+  await h.supervisor.pollOnce();
+  h.advance(5000);
+  await h.supervisor.pollOnce();
+  h.advance(5000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'running');
+  assert.deepEqual(h.spawned[0].child.kills, []);
+  // The same answer given to THIS engine does count.
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'unauthenticated', at: new Date(h.clock.t + 1000).toISOString() })}\n`);
+  h.advance(2000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'removed');
+});
+
+test('what the server said is shown only when it is a plain status and a short plain code: a URL or secret-shaped code is never copied to a state file or a log', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  const hostile = 'https://cloud.example/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
+  for (const code of [hostile, 'agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC', 'a b', 'x'.repeat(200)]) {
+    writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 403, code, at: new Date(h.clock.t + 1000).toISOString() })}\n`);
+    h.advance(2000);
+    await h.supervisor.pollOnce();
+    assert.equal(h.state().state, 'refused');
+    const everything = `${h.lines.join('\n')}\n${readFileSync(supervisorStatePath(h.root, 'alpha'), 'utf8')}`;
+    assert.ok(!everything.includes('agsy_') && !everything.includes('cloud.example') && !everything.includes('SECRET'), 'a server-supplied value reached the state file or a log');
+    h.advance(61_000);
+    await h.supervisor.pollOnce();
+  }
+  assert.equal(classifyRefusal({ status: 'ninety', code: 'x' }).reason, 'the server answered x');
+  assert.equal(classifyRefusal({ status: 99999, code: null }).reason, 'the server answered an answer this client does not name');
+});
+
+test('starting takes the team lock the CLI takes: a held lock means no spawn and no second writer, and it is released afterwards', async (t) => {
+  const h = harness(t);
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'a command holds the lock: nothing is started');
+  assert.equal(h.state().state, 'backoff');
+  assert.match(h.state().reason, /team lock/);
+  rmSync(lockDir, { recursive: true, force: true });
+  h.advance(BACKOFF_BASE_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  assert.equal(existsSync(lockDir), false, 'its own lock is released after the start');
+  assert.equal(existsSync(`${lockDir}.holder`), false);
+});
+
+test('if the pidfile cannot be published the engine is ended at once, never left running unrecorded', async (t) => {
+  const h = harness(t);
+  // A directory where the pidfile has to go.
+  mkdirSync(path.join(h.root, 'run', 'remote-sync.alpha.pid'));
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  assert.deepEqual(h.spawned[0].child.kills, ['SIGKILL']);
+  assert.equal(h.state().state, 'backoff');
+  assert.match(h.state().reason, /pidfile/);
+});
