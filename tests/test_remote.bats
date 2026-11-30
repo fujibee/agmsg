@@ -849,6 +849,17 @@ _capability_endpoint() {
 # The server's member list stays at the roster the team registered with; later
 # joins and leaves travel in the roster journal. A team whose roster changed
 # after connecting must still be able to adopt its own registration (#2030).
+# These tests write the roster journal by hand and then connect again. The
+# first connect starts a sync engine, and its cycles append roster_synced
+# records to that same journal, so a cycle that lands between the edit and
+# the second connect rewrites the evidence under test (a slow macOS runner
+# saw an emptied journal vouch for the registration). Stop it first.
+_connect_then_stop_engine() {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null
+}
+
 _journal_for_registration() {
   local team_id="$1" server_instance="$2" journal="$TEST_SKILL_DIR/teams/testteam/roster.jsonl" mid
   : > "$journal"
@@ -859,8 +870,7 @@ _journal_for_registration() {
 }
 
 @test "connect: adopts its own registration after the roster changed, when the journal shows it synced there (#2030)" {
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
+  _connect_then_stop_engine
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" team_id instance updated
   team_id="$(jq -r '.team_id' "$cfg")"
   instance="$(curl -sS -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $team_id" "$ENDPOINT/v1/capabilities" | jq -r '.server_instance_id')"
@@ -876,8 +886,7 @@ _journal_for_registration() {
 }
 
 @test "connect: a journal that synced to another server instance is not taken as proof; the drift is reported (#2030, #2035)" {
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
+  _connect_then_stop_engine
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" team_id updated
   team_id="$(jq -r '.team_id' "$cfg")"
   _journal_for_registration "$team_id" "00000000-0000-7000-8000-000000000000"
@@ -891,8 +900,7 @@ _journal_for_registration() {
 }
 
 @test "connect: a journal with no join for a server member is not taken as proof; the drift is reported (#2030, #2035)" {
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
+  _connect_then_stop_engine
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" team_id instance journal
   team_id="$(jq -r '.team_id' "$cfg")"
   instance="$(curl -sS -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $team_id" "$ENDPOINT/v1/capabilities" | jq -r '.server_instance_id')"
@@ -910,8 +918,7 @@ _journal_for_registration() {
 }
 
 @test "connect: a join entry with no member id is not taken as proof; the drift is reported (#2030, #2035)" {
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
+  _connect_then_stop_engine
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" team_id instance journal updated
   team_id="$(jq -r '.team_id' "$cfg")"
   instance="$(curl -sS -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $team_id" "$ENDPOINT/v1/capabilities" | jq -r '.server_instance_id')"
@@ -936,8 +943,7 @@ _drop_local_member() {
 }
 
 @test "connect: a server member this team's journal records as left is reported as left (#2035)" {
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
+  _connect_then_stop_engine
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" mid
   mid="$(jq -r '.agents.alice.member_id' "$cfg")"
   [ -n "$mid" ] && [ "$mid" != null ]
@@ -951,8 +957,7 @@ _drop_local_member() {
 }
 
 @test "connect: a plain team that shares no member with the registration is reported with the command to stop (#2035)" {
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
+  _connect_then_stop_engine
   bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b
   _drop_local_member alice
   # No journal to vouch for the registration (lost, or a different team).
@@ -966,8 +971,7 @@ _drop_local_member() {
 }
 
 @test "connect: an unreadable roster journal is named, and the drift and the stop command are still printed (#2035)" {
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
+  _connect_then_stop_engine
   bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b
   _drop_local_member alice
   printf '{not json\n' > "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
