@@ -266,6 +266,37 @@ second_machine_pull() {
   has "$output" "this machine holds the key for its current epoch"
   [ "$(ls "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" | wc -l | tr -d ' ')" = 2 ]
   stop_engine cloned
+  # A key id already held for a different key is never overwritten.
+  later="$(ls -t "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" | head -1)"
+  cfgkey="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json")"
+  [ "$later.x" != "$cfgkey.key.x" ] || later="$(ls "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" | grep -v "^$cfgkey.key$" | head -1)"
+  cp "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$cfgkey.key" "$BATS_TEST_TMPDIR/other.key"
+  other="$(ls "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" | grep -v "^$cfgkey.key$" | head -1)"
+  cp "$BATS_TEST_TMPDIR/other.key" "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$other"
+  run bash "$SCRIPTS/remote.sh" escrow-install cloned
+  has "$output" "already held for a different key"
+}
+
+@test "escrow pull: a bundle whose chain link is not the previous epoch's digest installs nothing after the first epoch" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_ESCROW_TAMPER=chain
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  local waited=0
+  while [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" != 2 ] && [ "$waited" -lt 60 ]; do
+    waited=$((waited + 1))
+    bash "$SCRIPTS/remote.sh" escrow-sync testteam >/dev/null 2>&1 || true
+    read -r -t 1 < /dev/zero 2>/dev/null || true
+  done
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  has "$output" "its key could not be installed from the server"
+  lacks "$output" "holds the key for its current epoch"
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.cloned.pid" ]
+  [ "$(ls "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" 2>/dev/null | wc -l | tr -d ' ')" = 0 ]
 }
 
 @test "escrow pull: a digest the server reports that is not the bundle's installs nothing" {

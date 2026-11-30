@@ -495,15 +495,10 @@ cmd_handoff() {
 }
 
 cmd_import() {
-  local identity_stdin=0 requested_key_id="" chain_member=0 positional=()
+  local identity_stdin=0 requested_key_id="" positional=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --identity-stdin) identity_stdin=1; shift ;;
-      # Set only by unlock, for each identity of a key bundle whose whole
-      # snapshot chain it has just verified: the identity belongs to an epoch
-      # of that chain, so it needs no announced rotation in this team's journal
-      # (a machine that joins after a rotation has not replayed one yet).
-      --chain-member) chain_member=1; shift ;;
       --key-id) requested_key_id="${2:?--key-id requires a value}"; shift 2 ;;
       --key-id=*) requested_key_id="${1#--key-id=}"; shift ;;
       *) positional+=("$1"); shift ;;
@@ -511,10 +506,6 @@ cmd_import() {
   done
   local team="${positional[0]:?Usage: key.sh import <team> [<identity>] [--identity-stdin]}"
   agmsg_validate_team_name "$team" || exit 1
-  if [ "$chain_member" -eq 1 ] && [ -z "$requested_key_id" ]; then
-    echo "agmsg: --chain-member requires --key-id." >&2
-    exit 1
-  fi
   if [ -n "$requested_key_id" ]; then
     printf '%s\n' "$requested_key_id" |
       grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$' || {
@@ -596,26 +587,6 @@ cmd_import() {
            WHERE json_extract(value, '\$.type')='key_rotated'
              AND json_extract(value, '\$.fingerprint')='$(_agmsg_sqlesc "$fingerprint")'
            ORDER BY CAST(key AS INTEGER) DESC LIMIT 1;")"
-      fi
-      if [ -z "$staged_key_id" ] && [ "$chain_member" -eq 1 ]; then
-        # Never over the current epoch's id, and never over a file that holds a
-        # different identity: that would leave the current key's record and its
-        # file disagreeing.
-        if [ "$requested_key_id" = "$cur_key_id" ] ||
-           { [ -f "$cred_dir/$requested_key_id.key" ] &&
-             [ "$(age-keygen -y "$cred_dir/$requested_key_id.key" 2>/dev/null)" != "$recipient" ]; }; then
-          agmsg_lock_release
-          echo "agmsg: key id $requested_key_id is already held for a different key — refusing to import." >&2
-          exit 1
-        fi
-        # An epoch of the verified chain other than the one recorded first:
-        # keep this device's copy of its identity under its key id and leave
-        # which epoch is current to the rotation the engine replays.
-        _key_write_identity_atomic "$cred_dir/$requested_key_id.key" "$identity"
-        agmsg_lock_release
-        unset identity
-        echo "Imported key for team '$team' (key_id=$requested_key_id, another epoch of its verified chain)."
-        return
       fi
       if [ -z "$staged_key_id" ]; then
         agmsg_lock_release

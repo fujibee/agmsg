@@ -5111,7 +5111,7 @@ test("pull bootstrap rejects unsupported projection kinds before either cursor a
   assert.equal(rosterApplied, false);
 });
 
-test("cycle pushes a key rotation alone and waits for ordered pull before activation", async () => {
+test("cycle pushes a key rotation alone and activates it once the server has acknowledged it", async () => {
   const rotationWire = "550e8400-e29b-41d4-a716-446655440003";
   const messageWire = "550e8400-e29b-41d4-a716-446655440004";
   const projection = {
@@ -5165,7 +5165,9 @@ test("cycle pushes a key rotation alone and waits for ordered pull before activa
     eventCall: async () => {},
     readStateCycleCall: async () => {},
   });
-  assert.equal(activated, 0);
+  // Its own announcement comes back in the pull as a row this machine already
+  // holds, which activates nothing, so the acknowledgement is what does it.
+  assert.equal(activated, 1);
 });
 
 test("cycle records a pulled key rotation before halting for a missing replacement key", async () => {

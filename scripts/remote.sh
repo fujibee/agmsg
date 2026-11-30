@@ -2649,16 +2649,23 @@ EOF
 
   local identity_tmp="" derived_recipient identity_dest mapping mapping_key mapping_path
   if [ -n "$bundle" ]; then
-    local configured_identity_args=()
+    local configured_identity_args=() first_key_id
+    first_key_id="$(_remote_json_field "$handoff_metadata" '$.first_key_id')"
     for mapping in "${identity_args[@]}"; do
       mapping_key="${mapping%%=*}"
       mapping_path="${mapping#*=}"
-      grep '^AGE-SECRET-KEY-' "$mapping_path" |
-        bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$mapping_key" \
-          --chain-member --identity-stdin || exit 1
+      # The chain's first epoch starts the team's key record, as before. The
+      # later ones are kept by one operation that verifies the bundle again.
+      if [ "$mapping_key" = "$first_key_id" ]; then
+        grep '^AGE-SECRET-KEY-' "$mapping_path" |
+          bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$mapping_key" \
+            --identity-stdin || exit 1
+      fi
       identity_dest="$CONNECTION_ROOT/run/remote-credentials/$team/keys/$mapping_key.key"
       configured_identity_args+=(--age-identity "$mapping_key=$identity_dest")
     done
+    bash "$SCRIPT_DIR/remote-sync.sh" install-age-handoff-identities \
+      --team "$team" --bundle "$bundle" || exit 1
   else
     identity_tmp="$(mktemp "${TMPDIR:-/tmp}/agmsg-unlock-identity.XXXXXX")"
     chmod 600 "$identity_tmp"

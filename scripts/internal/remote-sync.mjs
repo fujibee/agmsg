@@ -2,7 +2,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import process from "node:process";
 import http from "node:http";
@@ -71,6 +71,7 @@ function usage() {
   remote-sync.sh verify-age-snapshot --team NAME --age-snapshot FILE
   remote-sync.sh export-age-handoff --team NAME --out FILE
   remote-sync.sh verify-age-handoff --team NAME --bundle FILE --out-dir DIRECTORY
+  remote-sync.sh install-age-handoff-identities --team NAME --bundle FILE
   remote-sync.sh escrow-epoch-body --epoch N --key-id ID --recipient AGE1 --identity FILE --snapshot FILE
   remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
   remote-sync.sh once --team NAME [--limit N]
@@ -1367,11 +1368,59 @@ export async function verifyAgeHandoff(args) {
     type: "age_handoff_verified",
     snapshot_sha256: digest,
     epoch_revision: latest.epoch_revision,
+    first_key_id: bundle.snapshots[0].history[0].key_id,
     snapshot_paths: snapshotPaths,
     identities: identityMappings,
   };
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  if (!args.quiet) process.stdout.write(`${JSON.stringify(result)}\n`);
   return result;
+}
+
+// Keeps this machine's copy of every epoch identity of a handed key bundle
+// other than the first, in one operation that first verifies the bundle itself:
+// the whole snapshot chain (each epoch linked to the one before it), each
+// identity against its epoch's recipient manifest, and the chain's first epoch
+// against the first epoch this team was set up with. Nothing is written unless
+// all of that holds, and a file already held under a key id is never replaced by
+// a different key. The first epoch's identity is imported by `key.sh import`,
+// which is what starts the team's key record; this adds the later ones.
+export async function installAgeHandoffIdentities(args) {
+  const team = requireName(args.team, "team");
+  if (!args.bundle) throw new Error("install-age-handoff-identities requires --bundle");
+  const scratch = await mkdtemp(join(tmpdir(), "agmsg-handoff-install-"));
+  try {
+    await chmod(scratch, 0o700);
+    const verified = await verifyAgeHandoff({ team, bundle: args.bundle, "out-dir": scratch, quiet: true });
+    const bundle = parseStrictJson(await readFile(resolve(args.bundle), "utf8"));
+    const bytes = await readBoundedAuthorityFile(
+      teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
+    const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    const current = teamConfig?.remote_key?.current;
+    const first = bundle.snapshots[0]?.history?.[0];
+    if (!current || !first || current.key_id !== first.key_id ||
+        !Array.isArray(first.recipients) || !first.recipients.includes(current.recipient)) {
+      throw new Error("the bundle's first epoch is not the first epoch of this team");
+    }
+    for (const mapping of verified.identities) {
+      if (mapping.key_id === current.key_id) continue;
+      const incoming = readNativeAgeIdentity(mapping.path);
+      const destination = replacementIdentityPath(team, mapping.key_id);
+      const present = await lstat(destination).then(() => true, () => false);
+      const held = present ? readNativeAgeIdentity(destination) : null;
+      if (held) {
+        if (held.recipient !== incoming.recipient) {
+          throw new Error(`key id ${mapping.key_id} is already held for a different key`);
+        }
+        continue;
+      }
+      await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+      const temporary = `${destination}.${process.pid}.tmp`;
+      await writeFile(temporary, `${(await readFile(mapping.path, "utf8")).trim()}\n`, { mode: 0o600, flag: "wx" });
+      await rename(temporary, destination);
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 export async function verifyAgeSnapshot(args) {
@@ -3903,6 +3952,15 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // failing path above reports through note().
     await note(eventCall, "push.posted", { count: posted.acks.length });
     await reportAcks(eventCall, await recordAcks(posted.acks));
+    // This machine's own rotation announcement is now confirmed at a server
+    // sequence. It comes back in the pull below as a row this machine already
+    // holds (reconciled), which never activates anything, so without this the
+    // new epoch would stay unused until the engine restarted: the next message
+    // is sealed to the old key at a position where the new one is in force, and
+    // every machine quarantines it, this one included.
+    if (candidates.some((candidate) => candidate.projection?.kind === "key_rotated")) {
+      await activateKeyRotationsCall(config);
+    }
   }
   // A full push page (and eligible) means at least a full page was available,
   // so the loop treats it as "more remains" and stays in catch-up. An exactly-
@@ -5544,7 +5602,7 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
-        "verify-age-handoff", "once", "run", "reprocess", "resync",
+        "verify-age-handoff", "install-age-handoff-identities", "once", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint",
         "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
     throw new Error(usage());
@@ -5560,6 +5618,7 @@ async function main() {
     return;
   }
   if (command === "verify-age-handoff") { await verifyAgeHandoff(args); return; }
+  if (command === "install-age-handoff-identities") { await installAgeHandoffIdentities(args); return; }
   // Before any local team exists, so neither can go through loadConfig.
   if (command === "resolve-team") { await resolveTeam(args); return; }
   if (command === "pull-bootstrap") { await pullBootstrap(args); return; }
