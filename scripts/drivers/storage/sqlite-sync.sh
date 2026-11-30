@@ -2001,10 +2001,13 @@ EOF
     -- in the per-member walk this replaces, which read as a hole at seq+1).
     CREATE TEMP TABLE read_seq(seq INTEGER PRIMARY KEY,viol INTEGER NOT NULL,dup INTEGER NOT NULL);
     INSERT INTO read_seq SELECT seq,MAX(viol),COUNT(*)>1 FROM read_held GROUP BY seq;
-    -- The first missing sequence after each held run.
+    -- The first missing sequence after each held run. The largest sequence
+    -- (9223372036854775807, the bound current_seq is held to) has no next
+    -- one: seq+1 would overflow, and nothing above it can be within top.
     CREATE TEMP TABLE read_gap(seq INTEGER PRIMARY KEY);
     INSERT INTO read_gap SELECT s.seq+1 FROM read_seq s
-     WHERE NOT EXISTS(SELECT 1 FROM read_seq n WHERE n.seq=s.seq+1);
+     WHERE s.seq<9223372036854775807
+       AND NOT EXISTS(SELECT 1 FROM read_seq n WHERE n.seq=s.seq+1);
     INSERT INTO sync_read_prepared
       (local_team,server_instance_id,remote_team_id,protocol_version,
        driver_generation,member_id,server_seq)
