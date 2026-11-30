@@ -107,7 +107,9 @@ agmsg_seat_destination_publish() {
     agmsg_daemon_apply_project_choice claude-code "$project_phys"
   fi
   health="${AGMSGD_HEALTH:-unknown}"
-  case "$health" in *[!a-z_]*|'') health=unknown ;; esac
+  # An explicit character list, not a [!a-z_] range: ranges are
+  # locale-dependent (#2117).
+  case "$health" in *[!abcdefghijklmnopqrstuvwxyz_]*|'') health=unknown ;; esac
   if [ "${AGMSGD_DESIRED:-}" != on ]; then
     # agmsgd turned off (even while the owner is still shutting down), or this
     # project chose another mode: the project's own mode decides, whatever the

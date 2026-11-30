@@ -20,8 +20,12 @@ agmsg_env_markers() {
   while IFS=' ' read -r id check arg extra || [ -n "$id" ]; do
     case "$id" in ''|'#'*) continue ;; esac
     [ -z "$extra" ] || continue
-    case "$id" in [a-z]*) ;; *) continue ;; esac
-    case "$id" in *[!a-z0-9-]*) continue ;; esac
+    # Explicit character lists, not [a-z]/[!a-z0-9-] ranges: those are
+    # locale-dependent (LC_COLLATE in some locales folds [a-z] to also match
+    # uppercase), so a line this check should skip could instead pass,
+    # depending on the runner's locale rather than the id's own bytes (#2117).
+    case "$id" in [abcdefghijklmnopqrstuvwxyz]*) ;; *) continue ;; esac
+    case "$id" in *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) continue ;; esac
     [ "${#id}" -le 32 ] || continue
     case "$seen" in *" $id "*) continue ;; esac
     case "$check" in
