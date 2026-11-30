@@ -262,6 +262,7 @@ export function createSyncSupervisor({
         break;
       } catch (error) {
         if (error?.code !== "EEXIST") return { locked: false, why: error.code ?? error.message };
+        if (stopping) return { locked: false, why: "agmsgd is stopping" };
         if (attempt >= 100) return { locked: false, why: "held by another command" };
         await new Promise(resolve => setTimeout(resolve, 10));
       }
@@ -291,6 +292,10 @@ export function createSyncSupervisor({
   // happens under the team lock, in this one function.
   function startLocked(entry) {
     const { team } = entry;
+    // The wait for the lock can be long: whatever was true when this start began
+    // (running, agmsgd mode, the team connected) is asked again now, and once the
+    // daemon is stopping nothing is ever started.
+    if (stopping || readMode() !== "agmsgd" || !listTeams().includes(team)) return;
     const holder = heldElsewhere(team, entry);
     if (holder !== null) {
       entry.nextRetryAt = now() + L.HELD_RETRY_MS;
@@ -318,22 +323,28 @@ export function createSyncSupervisor({
       return;
     }
     try { closeSync(fd); } catch { /* the child holds its own copy */ }
+    // Handlers first, before anything else can fail: spawn reports a program it
+    // cannot run as an `error` event on the next tick, not as an exception, and an
+    // `error` event nobody listens to ends the whole daemon.
+    entry.child = child; entry.pid = Number.isInteger(child.pid) ? child.pid : null; entry.startedAt = now(); entry.killAt = null;
+    entry.restarts += 1; entry.stopRequested = false;
+    child.on?.("exit", (code, signal) => onExit(entry, child, code, signal));
+    child.on?.("error", error => onExit(entry, child, null, `error:${error.code ?? "spawn"}`));
     // The pidfile is what makes this engine this team's one engine. If it cannot be
     // published the child is ended at once: an engine nothing can find is the
     // second writer this exists to prevent.
     try {
-      if (!Number.isInteger(child.pid)) throw new Error("no pid");
-      writeFileSync(pidfileOf(team), `${child.pid}\n`);
+      if (entry.pid === null) throw new Error("no pid");
+      writeFileSync(pidfileOf(team), `${entry.pid}\n`);
     } catch (error) {
+      // Released first: this start is over, so the exit or error that follows is
+      // not a second failure to report.
+      entry.child = null; entry.pid = null;
       try { child.kill("SIGKILL"); } catch { /* gone */ }
       failStart(entry, `could not record its pidfile (${error.code ?? error.message}); the engine was ended`);
       return;
     }
-    entry.child = child; entry.pid = child.pid; entry.startedAt = now(); entry.killAt = null;
-    entry.restarts += 1; entry.stopRequested = false;
     setState(entry, "running", "");
-    child.on?.("exit", (code, signal) => onExit(entry, child, code, signal));
-    child.on?.("error", error => onExit(entry, child, null, `error:${error.code ?? "spawn"}`));
   }
 
   async function start(entry) {

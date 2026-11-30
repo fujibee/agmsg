@@ -402,3 +402,50 @@ test('if the pidfile cannot be published the engine is ended at once, never left
   assert.equal(h.state().state, 'backoff');
   assert.match(h.state().reason, /pidfile/);
 });
+
+test('a program that cannot be run is reported as a failed start, not as an unhandled error that ends the daemon', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const h = harness(t, { supervisor: { spawnProcess: () => spawn('/no-such-binary-for-agmsgd-sync-test', []) } });
+  await h.supervisor.pollOnce();
+  // The error arrives on the next tick; an unhandled one would end this process.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(h.state().state, 'backoff');
+  assert.equal(h.state().failures, 1, 'one failed start is one failure, not two');
+  assert.equal(h.supervisor.states()[0].pid, null);
+});
+
+test('a child that cannot be run and then reports its error is one failure even when the pidfile was published first', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  const { child } = h.spawned[0];
+  child.emit('error', Object.assign(new Error('boom'), { code: 'EACCES' }));
+  assert.equal(h.state().state, 'backoff');
+  assert.equal(h.state().failures, 1);
+});
+
+test('a stop that arrives while a start waits for the team lock means nothing is started afterwards', async (t) => {
+  const h = harness(t);
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  const polling = h.supervisor.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await h.supervisor.stop();
+  rmSync(lockDir, { recursive: true, force: true });
+  await polling;
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'after stop() nothing is ever spawned');
+});
+
+test('a mode switch or a disconnect that happens while a start waits for the lock also means nothing is started', async (t) => {
+  const h = harness(t);
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  const polling = h.supervisor.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+  rmSync(lockDir, { recursive: true, force: true });
+  await polling;
+  assert.equal(h.spawned.length, 0);
+});
