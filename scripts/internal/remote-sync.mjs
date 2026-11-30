@@ -633,12 +633,12 @@ const GENERAL_HTTP_REFUSAL =
   "--endpoint must be https://, or http:// to a private IP address " +
   "(10/8, 172.16/12, 192.168/16, 169.254/16, 127/8, ::1, fc00::/7, " +
   "fe80::/10), a Tailscale address (100.64/10) or a Tailscale MagicDNS " +
-  "name (<machine>.<tailnet>.ts.net). This applies to every team, " +
-  "encrypted or not: over plaintext http to an internet address every " +
-  "request crosses the network in the clear, where anyone on the path can " +
-  "read or change it, and for a team synced without encryption that " +
-  "includes the message bodies. Use https://, or give the LAN IP of the " +
-  "server (or its tailnet IP) instead of a name (http://192.168.1.10:8787).";
+  "name (<machine>.<tailnet>.ts.net). Over plaintext http the message " +
+  "bodies of a team synced without encryption cross the network in the " +
+  "clear. Either use https://, or give the LAN IP of the server (or its " +
+  "tailnet IP) instead of a name (http://192.168.1.10:8787), or use an " +
+  "encrypted team (connect or pull with --e2ee), whose contents are sealed " +
+  "before they leave this machine.";
 
 // A Tailscale MagicDNS name: one or more DNS labels, then ".ts.net". It
 // resolves only inside the tailnet, so the connection stays on the tailnet's
@@ -649,6 +649,19 @@ const TS_NET_NAME = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$/;
 
 function rejected(message) {
   return { ok: false, message };
+}
+
+// The address rule for a team whose message bodies are sealed (age-v1): any
+// http:// address is accepted, because what the rule protects -- the bodies
+// of a team synced without encryption -- never crosses in the clear. Only the
+// plaintext-address refusal is lifted; a malformed endpoint, userinfo, control
+// characters or a scheme other than http/https are refused the same as for any
+// team. `sealed` comes from what this machine already knows before any
+// request: the --e2ee flag, or the age-v1 binding the team was connected with.
+export function validateEndpointFor(rawEndpoint, { sealed = false } = {}) {
+  const verdict = validateEndpoint(rawEndpoint);
+  if (!verdict.ok && sealed && verdict.message === GENERAL_HTTP_REFUSAL) return { ok: true };
+  return verdict;
 }
 
 function rawAuthority(rawEndpoint) {
@@ -815,13 +828,12 @@ export function connectedBinding(value, team) {
       binding.capabilities.write_allowed_ciphers.some((cipher) => typeof cipher !== "string")) {
     throw new Error("connected team binding is invalid or disconnected");
   }
-  // The address rule is decided by the address alone, for every team: an
-  // age-v1 team seals message bodies, but its requests still carry the team id,
-  // the endpoint's path and the sync metadata, readable and changeable on an
-  // internet path over plaintext http. A binding recorded before this rule
-  // (an age-v1 team was exempt, #1019) is refused here with the reason, every
-  // cycle, until it is moved with set-endpoint.
-  const endpointVerdict = validateEndpoint(binding.endpoint);
+  // Plaintext teams must stay on https:// or a local, LAN or tailnet http://
+  // address. An age-v1 team seals the message body before it reaches the
+  // endpoint, so it may use any http:// address (#1019); the address rule
+  // applies to it only for what is malformed.
+  const endpointVerdict = validateEndpointFor(binding.endpoint,
+    { sealed: binding.cipher_profile === "age-v1" });
   if (!endpointVerdict.ok) {
     throw new Error(
       "connected team endpoint is refused: " +
@@ -4698,6 +4710,21 @@ export async function pullBootstrap(args, dependencies = {}) {
     `pulling ${team} from ${hostOf(serverUrl) ?? "an unreadable endpoint"}` +
     " -- this can take several minutes");
   const teamSnapshot = await publicSnapshotCall(serverUrl, teamId);
+  // pull --e2ee: the caller said the team is encrypted, and the address rule
+  // was lifted on that word. The snapshot is the first answer that can confirm
+  // it; a team the server declares anything else is refused here, before a
+  // single message is fetched over an address chosen for sealed bodies.
+  const requiredCipher = args["require-cipher"];
+  if (requiredCipher !== undefined) {
+    if (requiredCipher !== "age-v1") throw new Error("require-cipher must be age-v1");
+    if (teamSnapshot.cipher_profile !== "age-v1") {
+      throw new Error("pull --e2ee: the server declares team " +
+        `'${team}' as not encrypted ` +
+        `(cipher profile ${JSON.stringify(teamSnapshot.cipher_profile ?? null)}); ` +
+        "nothing was fetched. Pull it without --e2ee from an https:// or " +
+        "local, LAN or tailnet address.");
+    }
+  }
   const config = {
     format_version: 1,
     local_team: team,

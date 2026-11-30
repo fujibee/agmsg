@@ -51,9 +51,9 @@ setup() {
   # find a tunnel on their own, which is what happened.
   grep -qF 'https://' <<<"$output"
   grep -qF 'LAN IP' <<<"$output"
-  # --e2ee is no longer a way past the rule (#2067): the address decides for
-  # every team, so the refusal must not offer it.
-  refute grep -qF -- '--e2ee' <<<"$output"
+  # An encrypted team may use any http:// address, so the refusal names the
+  # way to one (#1019).
+  grep -qF -- '--e2ee' <<<"$output"
 }
 
 @test "endpoint: the refusal names the zone, and the list names what is allowed (#717)" {
