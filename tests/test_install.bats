@@ -1457,8 +1457,10 @@ _resume_fixture() {  # $1 = last fatal message
   _resume_fixture 'connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`.'
   mv "$SK/scripts/remote.sh" "$SK/scripts/remote-real.sh"
   printf '%s\n' '#!/usr/bin/env bash' \
+    'set -e  # as remote.sh: a failed write ends it, whether by SIGPIPE or EPIPE' \
     'real="$(dirname "$0")/remote-real.sh"' \
     'if [ "${1:-}" = status ] && [ "${2:-}" = testteam ]; then' \
+    '  echo called >> "$(dirname "$0")/../stub-called"' \
     '  bash "$real" "$@" || exit $?' \
     '  i=0; while [ "$i" -lt 2048 ]; do printf "%064d\n" "$i"; i=$((i + 1)); done' \
     '  exit 0' \
@@ -1475,6 +1477,9 @@ _resume_fixture() {  # $1 = last fatal message
   [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
   _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
   [ "$status" -eq 0 ]
+  # The long status was the one the installer read (once by this test above,
+  # at least once by the installer).
+  [ "$(grep -c called "$SK/stub-called")" -ge 2 ]
   grep -qF "resuming the sync engine for 'testteam'" <<<"$output"
   [ -n "$pid" ]
   kill -0 "$pid"
