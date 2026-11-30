@@ -191,38 +191,47 @@ _sent_shape() {   # <machine-name> <team-id>: the last body, values normalized
     '.last_code_body | .machine_name = (if .machine_name == $m then "$MACHINE" else .machine_name end)
      | if has("team_id") then .team_id = (if .team_id == $t then "$TEAM" else .team_id end) else . end'
 }
-_fixture_has() {   # <normalized body>
-  jq -e --argjson b "$1" 'any(.bodies[].body; . == $b)' \
+# The body the client sent must be EXACTLY the expected shape (so a field that is
+# dropped fails as much as one that is added), and that shape must be one the
+# server's contract sends.
+_expect_shape() {   # <machine-name> <team-id> <expected normalized body>
+  local sent
+  sent="$(_sent_shape "$1" "$2")"
+  [ "$sent" = "$(printf '%s' "$3" | jq -cS .)" ]
+  jq -e --argjson b "$sent" 'any(.bodies[].body; . == $b)' \
     "$BATS_TEST_DIRNAME/../server/test/contract/device-code-bodies.json" >/dev/null
 }
 
-@test "device-code body: every shape the client sends is one the server contract sends" {
+@test "device-code body: connect and pull send exactly the shapes the server contract sends" {
   local team_id
   # connect: its own team id.
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
   [ "$status" -eq 0 ]
   team_id="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
-  _fixture_has "$(_sent_shape contract-machine "$team_id")"
-  [ "$(_sent_shape contract-machine "$team_id" | jq -r 'has("team_id")')" = true ]
+  _expect_shape contract-machine "$team_id" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE","team_id":"$TEAM"}'
   # pull with no team named.
   stop_engine
   start_mock MOCK_FEATURES=device-approval MOCK_PULL_TEAM_ID="$PULL_TEAM_ID"
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --machine-name contract-machine cloned
-  _fixture_has "$(_sent_shape contract-machine "$PULL_TEAM_ID")"
-  [ "$(_sent_shape contract-machine "$PULL_TEAM_ID" | jq -r 'has("team_id")')" = false ]
+  _expect_shape contract-machine "$PULL_TEAM_ID" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE"}'
   # pull --team-id.
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --machine-name contract-machine cloned2
-  _fixture_has "$(_sent_shape contract-machine "$PULL_TEAM_ID")"
-  [ "$(_sent_shape contract-machine "$PULL_TEAM_ID" | jq -r 'has("team_id")')" = true ]
+  _expect_shape contract-machine "$PULL_TEAM_ID" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE","team_id":"$TEAM"}'
 }
 
-@test "device-code body: with a matched marker on a server that lists env-markers the body is still a contract shape" {
+@test "device-code body: with a matched marker on a server that lists env-markers connect and pull send exactly the marker shapes" {
+  local team_id
   marker_dir
   start_mock MOCK_FEATURES=device-approval,env-markers
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
   [ "$status" -eq 0 ]
-  _fixture_has "$(_sent_shape contract-machine "$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")")"
+  team_id="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  _expect_shape contract-machine "$team_id" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE","team_id":"$TEAM","env_markers":["hosted"]}'
+  stop_engine
+  start_mock MOCK_FEATURES=device-approval,env-markers MOCK_PULL_TEAM_ID="$PULL_TEAM_ID"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --machine-name contract-machine cloned
+  _expect_shape contract-machine "$PULL_TEAM_ID" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE","env_markers":["hosted"]}'
 }
 
 @test "device connect: --machine-name labels this machine, and a name already taken says how to choose another" {
