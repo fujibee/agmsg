@@ -165,7 +165,9 @@ agmsg_terminal_candidates() {
     for dir in "$base"/terminals/*; do
       [ -d "$dir" ] && [ -f "$dir/terminal.conf" ] || continue
       name="${dir##*/}"
-      case "$name" in ''|*[!a-zA-Z0-9_-]*) continue ;; esac
+      # An explicit character list, not a [!a-zA-Z0-9_-] range: ranges are
+      # locale-dependent (#2117).
+      case "$name" in ''|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]*) continue ;; esac
       if [ "$kind" != builtin ] && ! agmsg_driver_is_trusted terminals "$name" "$dir"; then
         continue
       fi
@@ -642,7 +644,9 @@ agmsg_terminal_self_env_candidates() {
     for dir in "$base"/terminals/*; do
       [ -d "$dir" ] && [ -f "$dir/terminal.conf" ] || continue
       name="${dir##*/}"
-      case "$name" in ''|*[!a-zA-Z0-9_-]*) continue ;; esac
+      # An explicit character list, not a [!a-zA-Z0-9_-] range: ranges are
+      # locale-dependent (#2117).
+      case "$name" in ''|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]*) continue ;; esac
       if [ "$kind" != builtin ] && ! agmsg_driver_is_trusted terminals "$name" "$dir"; then
         continue
       fi

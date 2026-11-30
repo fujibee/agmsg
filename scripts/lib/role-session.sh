@@ -296,7 +296,9 @@ agmsg_role_session_mark_messaging_blocked() {   # <team> <agent> <reason> <expec
 
 _agmsg_role_session_mark_messaging_blocked_unlocked() {
   local team="$1" agent="$2" reason="$3" expect="${4:-}" path dir tmp line current=""
-  case "$reason" in ''|*[!a-z_]*) return 1 ;; esac
+  # An explicit character list, not a [!a-z_] range: ranges are
+  # locale-dependent (#2117).
+  case "$reason" in ''|*[!abcdefghijklmnopqrstuvwxyz_]*) return 1 ;; esac
   [ -n "$team" ] && [ -n "$agent" ] && [ -n "$expect" ] || return 1
   _agmsg_role_session_path_into "$team" "$agent"
   path="$_AGMSG_ROLE_SESSION_PATH"
