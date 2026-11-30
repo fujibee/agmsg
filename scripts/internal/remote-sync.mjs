@@ -3860,11 +3860,16 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       .map((record) => ({ ...record, sync_axis: "roster" }));
     const rotationIndex = rosterCandidates.findIndex((record) =>
       record.projection?.kind === "key_rotated");
-    candidates = (rotationIndex === -1 ? [
-      ...rosterCandidates,
-      ...prepared.filter((record) => record.type === "sync_push_candidate")
-        .map((record) => ({ ...record, sync_axis: "messages" })),
-    ] : rosterCandidates.slice(0, rotationIndex + 1)).slice(0, pushLimit);
+    const messageCandidates = prepared.filter((record) => record.type === "sync_push_candidate")
+      .map((record) => ({ ...record, sync_axis: "messages" }));
+    // Rows already sealed to the old key go out BEFORE the announcement: they
+    // then sit ahead of the position where the new key takes over and stay
+    // valid. Only when none is left does the announcement go, alone; nothing new
+    // was sealed in the meantime (the storage driver was told not to), and what
+    // is written afterwards is sealed to the new key once it is in force.
+    candidates = (rotationIndex === -1 ? [...rosterCandidates, ...messageCandidates] :
+      messageCandidates.length > 0 ? [...rosterCandidates.slice(0, rotationIndex), ...messageCandidates] :
+        rosterCandidates.slice(0, rotationIndex + 1)).slice(0, pushLimit);
     if (!state) throw new Error("driver omitted sync_state");
     sequence(state.transport_cursor, "transport_cursor");
     await eventCall("push.prepared", { count: candidates.length, local_positions: candidates.map((item) => item.local_position),

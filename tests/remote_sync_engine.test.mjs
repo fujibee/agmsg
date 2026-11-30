@@ -5141,9 +5141,6 @@ test("cycle pushes a key rotation alone and activates it once the server has ack
         type: "sync_state",
         driver_generation: "018f3f7e-0000-7000-8000-000000000099",
         transport_cursor: "0",
-      }, {
-        type: "sync_push_candidate", local_position: "1", local_id: "message",
-        id: messageWire, envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" },
       }];
       if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0" }];
       throw new Error(`unexpected storage operation ${operation}`);
@@ -5266,6 +5263,47 @@ test("cycle: while a key rotation is announced but not in force, the storage dri
   } finally {
     if (saved === undefined) delete process.env.SKILL_DIR; else process.env.SKILL_DIR = saved;
   }
+});
+
+test("cycle: rows already sealed to the old key go out before a key rotation announcement, which then goes alone", async () => {
+  const messageWire = "550e8400-e29b-41d4-a716-446655440004";
+  const rotationWire = "550e8400-e29b-41d4-a716-446655440003";
+  const projection = { kind: "key_rotated", mutation_id: "018f3f7e-0000-7000-8000-000000000023", epoch: "1",
+    key_id: "epoch-20260729010000-abcd", fingerprint: "c".repeat(64), occurred_at: "2026-07-29T01:00:00.000000Z" };
+  const runOnce = async (sealedRows) => {
+    const sent = [];
+    await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+      healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+      requestCall: async (_config, path, init) => {
+        if (path === "/v1/capabilities") return capsFor(["none"]);
+        if (path === "/v1/messages" && init?.method === "POST") {
+          const ids = JSON.parse(init.body).messages.map((item) => item.id);
+          sent.push(ids);
+          return { acks: ids.map((id, index) => ({ id, server_seq: String(index + 1), disposition: "stored" })) };
+        }
+        if (path.startsWith("/v1/messages?after=")) return { messages: [], next_after: "0", has_more: false };
+        throw new Error(`unexpected request ${path}`);
+      },
+      driverCall: async (operation) => {
+        if (operation === "prepare") return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099",
+          transport_cursor: "0" }, ...(sealedRows ? [{ type: "sync_push_candidate", local_position: "1", local_id: "message",
+          id: messageWire, envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" } }] : [])];
+        if (operation === "reconcile") return [{ type: "sync_reconcile_result", push_cursor: "1" }];
+        if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0" }];
+        throw new Error(`unexpected storage operation ${operation}`);
+      },
+      rosterDriverCall: async (operation) => {
+        if (operation === "prepare") return [{ type: "roster_sync_push_candidate", local_position: projection.mutation_id,
+          local_id: projection.mutation_id, id: rotationWire, envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" }, projection }];
+        if (operation === "reconcile") return [{ type: "roster_sync_reconcile_result", count: 1 }];
+        throw new Error(`unexpected roster operation ${operation}`);
+      },
+      activateKeyRotationsCall: async () => {}, logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    });
+    return sent;
+  };
+  assert.deepEqual(await runOnce(true), [[messageWire]]);
+  assert.deepEqual(await runOnce(false), [[rotationWire]]);
 });
 
 function capsFor(writeCiphers) {
