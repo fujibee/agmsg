@@ -27,17 +27,28 @@ export SKILL_DIR
 . "$SCRIPT_DIR/lib/role-session.sh"
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib/daemon-state.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib/terminal-registry.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib/delivery-terminal.sh"
+# Set by agmsg_delivery_terminal (lib/delivery-terminal.sh).
+DELIVERY_TERMINAL=""
+DELIVERY_TERMINAL_SOURCE=none
+DELIVERY_TERMINAL_WHY=""
+INSTALL_TERMINAL_STATE=absent
+INSTALL_TERMINAL=""
+INSTALL_TERMINAL_WHY=""
 
 _usage() {
   cat >&2 <<'USAGE'
-usage: agmsg delivery [status] [--type <type>] [--project <path>]
+usage: agmsg delivery [status|modes] [--type <type>] [--project <path>]
        agmsg delivery agmsgd|monitor|turn|both|off [--type <type>] [--project <path>]
 USAGE
 }
 
 ACTION="status" TYPE="" PROJECT=""
 case "${1:-}" in
-  status|agmsgd|monitor|turn|both|off) ACTION="$1"; shift ;;
+  status|modes|agmsgd|monitor|turn|both|off) ACTION="$1"; shift ;;
   ''|--*) ;;
   *) _usage; exit 2 ;;
 esac
@@ -85,7 +96,38 @@ _codex_shim_sync() {
 
 _mode_label() { case "$1" in monitor) printf 'monitor (legacy)' ;; *) printf '%s' "$1" ;; esac; }
 
+# A mode the terminal cannot carry is refused here, before agmsgd is turned on or
+# a hook is touched; delivery.sh checks again for the mode it is handed.
 case "$ACTION" in
+  agmsgd) agmsg_delivery_check_terminal_only agmsgd "$TYPE" "$PROJECT" || exit 1 ;;
+  monitor|turn|both) agmsg_delivery_check_terminal_mode "$ACTION" "$TYPE" "$PROJECT" || exit 1 ;;
+esac
+
+case "$ACTION" in
+  modes)
+    # What may be chosen here, one line, for the mode prompt: the type's modes
+    # narrowed by the terminal's (agmsgd added where the terminal carries it and
+    # agmsgd is available).
+    agmsg_delivery_terminal "$TYPE" "$PROJECT"
+    eff="$(agmsg_delivery_effective_modes "$TYPE" "$DELIVERY_TERMINAL")"
+    # agmsgd is the CLI's own choice, carried out through a type-specific mode, so
+    # it is not in a type's list: offered where the terminal carries it and agmsgd
+    # is available here.
+    case "$offer" in agmsgd=unavailable*|'') ;; *)
+      case " $eff " in *" agmsgd "*) ;; *)
+        if [ -z "$DELIVERY_TERMINAL" ] || agmsg_delivery_check_terminal_only agmsgd "$TYPE" "$PROJECT" 2>/dev/null; then
+          eff="agmsgd $eff"
+        fi ;;
+      esac ;;
+    esac
+    if [ "$DELIVERY_TERMINAL_SOURCE" = invalid ]; then
+      echo "modes: $eff ($DELIVERY_TERMINAL_WHY; the type's own modes, no terminal narrowing)"
+    elif [ -n "$DELIVERY_TERMINAL" ]; then
+      echo "modes: $eff (terminal $DELIVERY_TERMINAL, $DELIVERY_TERMINAL_SOURCE)"
+    else
+      echo "modes: $eff (terminal not identified)"
+    fi
+    ;;
   status)
     case "$offer" in
       agmsgd=on) echo "delivery: agmsgd (on) — notices go directly to each session that has recorded a destination" ;;

@@ -275,4 +275,9 @@ agmsg_lock_release
 # being registered, so join must not name or key its pane. The member's actas
 # flow and action hook perform self-naming after adopting the identity.
 
+# The terminal belongs to the install, not to the member being registered, so
+# this is safe on another member's behalf: record it now only if install found
+# nothing (run/install-terminal absent). Best effort.
+[ -f "$SKILL_DIR/run/install-terminal" ] || bash "$SCRIPT_DIR/terminal-record.sh" once >/dev/null 2>&1 || true
+
 echo "Joined team $TEAM as $AGENT_ID"
