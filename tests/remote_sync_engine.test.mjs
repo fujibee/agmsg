@@ -5231,6 +5231,43 @@ test("cycle records a pulled key rotation before halting for a missing replaceme
 // pushLimit`; the runLoop tests above hand-write pushSaturated, so without
 // these a broken signal in cycle would leave every adaptive test green.
 
+test("cycle: while a key rotation is announced but not in force, the storage driver is told not to seal new rows", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-rotation-hold-"));
+  const saved = process.env.SKILL_DIR;
+  process.env.SKILL_DIR = root;
+  try {
+    await mkdir(join(root, "teams", "demo"), { recursive: true });
+    await writeFile(join(root, "teams", "demo", "roster.jsonl"),
+      '{"type":"key_rotated","id":"x","epoch":"1","key_id":"k","fingerprint":"f"}\n');
+    const seen = [];
+    const sealed = { ...config, cipher_profile: "age-v1",
+      age_v1: { epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        key_id: "k0", recipients: ["age1" + "q".repeat(58)] }] }] } };
+    await cycle(sealed, { pushLimit: 100, pullLimit: 1000 }, {
+      healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+      requestCall: async (_config, path) => {
+        if (path === "/v1/capabilities") return capsFor(["age-v1"]);
+        if (path.startsWith("/v1/messages?after=")) return { messages: [], next_after: "0", has_more: false };
+        throw new Error(`unexpected request ${path}`);
+      },
+      driverCall: async (operation, _config, input) => {
+        if (operation === "prepare") {
+          seen.push(input[0].allow_new);
+          return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" }];
+        }
+        if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0" }];
+        throw new Error(`unexpected storage operation ${operation}`);
+      },
+      rosterDriverCall: async (operation) => operation === "prepare" ?
+        [{ type: "roster_sync_state", transport_cursor: "0" }] : [],
+      logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    });
+    assert.deepEqual(seen, [false]);
+  } finally {
+    if (saved === undefined) delete process.env.SKILL_DIR; else process.env.SKILL_DIR = saved;
+  }
+});
+
 function capsFor(writeCiphers) {
   return {
     protocol_version: 1, server_instance_id: config.server_instance_id,

@@ -167,3 +167,28 @@ test("publishIdentityExclusive: two different keys for one key id, only the firs
   await publishIdentityExclusive(destination, winner);
   assert.equal(existsSync(destination), true);
 });
+
+test("keyRotationPending: a rotation announced but not yet in force holds new sealing, and clears once it is", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { keyRotationPending } = await import("../scripts/internal/remote-sync.mjs");
+  const root = mkdtempSync(join(tmpdir(), "agmsg-pending-"));
+  mkdirSync(join(root, "teams", "t"), { recursive: true });
+  const previous = { teams: process.env.AGMSG_TEAMS_DIR, skill: process.env.SKILL_DIR, home: process.env.AGMSG_HOME };
+  process.env.AGMSG_TEAMS_DIR = join(root, "teams");
+  process.env.SKILL_DIR = root;
+  try {
+    const config = { local_team: "t", cipher_profile: "age-v1", age_v1: { epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1" }] }] } };
+    assert.equal(await keyRotationPending(config), false);
+    writeFileSync(join(root, "teams", "t", "roster.jsonl"),
+      '{"type":"key_rotated","id":"x","epoch":"1","key_id":"k","fingerprint":"f"}\n');
+    assert.equal(await keyRotationPending(config), true);
+    config.age_v1_runtime_history = [{ epoch_revision: "1", effective_from_seq: "7" }];
+    assert.equal(await keyRotationPending(config), false);
+  } finally {
+    for (const [key, value] of [["AGMSG_TEAMS_DIR", previous.teams], ["SKILL_DIR", previous.skill]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});

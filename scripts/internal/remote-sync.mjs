@@ -525,6 +525,30 @@ async function journalKeyRotations(config) {
       BigInt(left.server_seq) > BigInt(right.server_seq) ? 1 : 0);
 }
 
+// Whether this machine has announced (or been told of) a key rotation that is
+// not yet in force here. While one is pending, new messages are not sealed: the
+// storage driver seals a row the first time it prepares it and keeps that seal,
+// so a row sealed now would carry the old key into positions where the new key
+// is required, and every machine (this one included) would quarantine it. They
+// are sealed on a later cycle, once the rotation is active.
+export async function keyRotationPending(config) {
+  if (config.cipher_profile !== "age-v1" || !config.age_v1) return false;
+  let text;
+  try {
+    text = await readFile(rosterJournalPath(config.local_team), "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+  if (!text.includes('"key_rotated"')) return false;
+  const history = ageHistory(config);
+  const revision = BigInt(history.at(-1)?.epoch_revision ?? "0");
+  return parseStrictJsonl(text).some((record) => {
+    if (record.type !== "key_rotated") return false;
+    try { return BigInt(record.epoch) > revision; } catch { return false; }
+  });
+}
+
 export async function activateKeyRotations(config) {
   const rotations = await journalKeyRotations(config);
   if (rotations.length === 0) {
@@ -3804,8 +3828,10 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // Only the storage driver is told what to leave out, and only when there is
     // something: its input is otherwise byte-for-byte what it always was.
     const plan = skipPlan(skips);
-    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? prepareInput :
-      [{ ...prepareInput[0],
+    const rotationPending = writeProfile.eligible && await keyRotationPending(config);
+    const storageBase = rotationPending ? [{ ...prepareInput[0], allow_new: false }] : prepareInput;
+    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? storageBase :
+      [{ ...storageBase[0],
         ...(plan.positions.length > 0 ? { skip_positions: plan.positions } : {}),
         ...(plan.recheck.length > 0 ? { recheck_positions: plan.recheck } : {}) }];
     const [prepared, rosterPrepared] = await Promise.all([
