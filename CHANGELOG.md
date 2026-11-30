@@ -4,6 +4,16 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.4] - 2026-12-01
+
+### Fixed
+- remote: an encrypted (age-v1) team on an `http://` endpoint syncs again, whatever the address. Its message bodies are sealed before they leave the machine, so `connect --e2ee`, the sync engine and `set-endpoint` accept any `http://` address for it; plaintext teams keep the address rule, including the Tailscale addresses. `install --update` starts again the sync engine of an encrypted team that stopped for its `http://` address, so nothing has to be typed (#2133)
+
+### Added
+- remote: `pull --e2ee` pulls an encrypted team from an internet `http://` address. The pull stops after the team snapshot, before any message is fetched, if the server declares the team unencrypted (#2133)
+
+[1.9.4]: https://github.com/fujibee/agmsg/compare/v1.9.3...v1.9.4
+
 ## [1.9.3] - 2026-11-30
 
 ### Changed
