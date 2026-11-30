@@ -1013,6 +1013,10 @@ _drop_local_member() {
 @test "connect: a plain team that shares no member with the registration is reported with the command to stop (#2035)" {
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
+  # The first connect started an engine, which writes this team's roster journal
+  # as it syncs. Stopped before the journal is replaced below, or its next write
+  # can land after the truncation and make the journal vouch for the registration.
+  bash "$SCRIPTS/remote.sh" sync stop testteam
   bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b
   _drop_local_member alice
   # No journal to vouch for the registration (lost, or a different team).
