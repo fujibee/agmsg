@@ -1045,8 +1045,10 @@ export async function loadConfig(team) {
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
     if (selectedCipher !== "none") {
-      throw new Error(
+      const missing = new Error(
         `connected team selected ${selectedCipher} but its authenticated sync configuration is missing`);
+      missing.code = SYNC_CONFIG_MISSING;
+      throw missing;
     }
     if (!binding.capabilities.write_allowed_ciphers.includes("none")) {
       throw new Error("connected team requires an authenticated age-v1 sync configuration");
@@ -4230,6 +4232,10 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
 // was installed, so this engine must reload its configuration), 1 when it
 // could not be started.
 export const ESCROW_SYNC_INSTALLED = 10;
+// The engine ends with this status when the team has no sync configuration yet, so
+// a supervisor can tell "waiting for unlock" from a crash by the exit status alone.
+export const EXIT_SYNC_CONFIG_MISSING = 12;
+const SYNC_CONFIG_MISSING = "sync-config-missing";
 export const KEY_IMPORT_REQUIRED = "key-import-required";
 
 export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn) {
@@ -5727,6 +5733,6 @@ if (process.argv[1] &&
     if (failureFile && [401, 410].includes(refused)) {
       try { writeFileSync(failureFile, `${refused}\n`); } catch { /* best effort */ }
     }
-    process.exitCode = 1;
+    process.exitCode = error.code === SYNC_CONFIG_MISSING ? EXIT_SYNC_CONFIG_MISSING : 1;
   });
 }

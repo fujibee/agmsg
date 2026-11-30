@@ -81,6 +81,7 @@ import {
   validateResyncStatus,
   verifyAgeSnapshot,
   verifyAgeHandoff,
+  EXIT_SYNC_CONFIG_MISSING,
 } from "../scripts/internal/remote-sync.mjs";
 
 // #2093: on the Windows driver-input leg this file has twice ended in the middle
@@ -1079,6 +1080,10 @@ test("an age-selected binding never synthesizes a plaintext config", async () =>
     try {
       await assert.rejects(loadConfig("demo"),
         /selected age-v1.*authenticated sync configuration is missing/u);
+      // The engine says "waiting for unlock" to a supervisor by its exit status, which
+      // is chosen from this error's code.
+      await assert.rejects(loadConfig("demo"), (error) => error.code === "sync-config-missing");
+      assert.equal(EXIT_SYNC_CONFIG_MISSING, 12);
       await mkdir(join(root, "db", "remote-sync"), { recursive: true });
       await writeFile(join(root, "db", "remote-sync", "demo.json"),
         `${JSON.stringify({
