@@ -2026,6 +2026,8 @@ EOF
     ), runs AS (
       -- hole is the first sequence after base that is not held, so
       -- base+1..hole-1 is the unbroken run a member's frontier can cover.
+      -- It is NULL when the run reaches the largest sequence, which has no
+      -- next one in read_gap: the run then ends at top, never nowhere.
       SELECT members.*,
              CASE WHEN NOT EXISTS(SELECT 1 FROM read_seq s WHERE s.seq=members.base+1)
                   THEN members.base+1
@@ -2049,14 +2051,14 @@ EOF
                          WHERE s.seq>runs.hole AND s.seq<=runs.top)
           UNION ALL
           SELECT MIN(s.seq) FROM read_seq s
-           WHERE s.seq>runs.base AND s.seq<=MIN(runs.top,runs.hole-1) AND s.viol=1
+           WHERE s.seq>runs.base AND s.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top)) AND s.viol=1
           UNION ALL
           SELECT MIN(s.seq)+1 FROM read_seq s
-           WHERE s.seq>runs.base AND s.seq<=MIN(runs.top,runs.hole-1) AND s.dup=1
+           WHERE s.seq>runs.base AND s.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top)) AND s.dup=1
           UNION ALL
           SELECT MIN(h.seq) FROM read_held h
            WHERE h.to_agent=runs.agent
-             AND h.seq>runs.base AND h.seq<=MIN(runs.top,runs.hole-1)
+             AND h.seq>runs.base AND h.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top))
              AND h.local_position>COALESCE((SELECT local_position FROM read_cursors c
                    WHERE c.team='$tl' AND c.agent=runs.agent),0)
              AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
