@@ -335,19 +335,18 @@ skip_if_no_age() {
   [[ "$output" == *"must be https://"* ]]
 }
 
-@test "connect --e2ee: an address the plaintext check would refuse is accepted, since e2ee seals the body before it leaves" {
+@test "connect --e2ee: an address outside the allowlist is refused too, before any request (#2067)" {
   skip_if_no_age
-  # Same address as the control above. Without --e2ee this fails validation
-  # before ever reaching the network. The promise in the refusal text itself
-  # ("connect with --e2ee so the contents are sealed before they leave this
-  # machine") is that --e2ee is an independent way to satisfy this, not
-  # something layered on top of an address that already passed -- so under
-  # --e2ee this must get past the check and fail at the network instead, for
-  # an unrelated reason (nothing listens on 0.0.0.0:1), never for the address.
+  # The rule is decided by the address alone, encrypted or not: sealed bodies
+  # do not cover the team id, the endpoint path or the sync metadata. The
+  # refusal comes before the network -- the stated reason, not "connect
+  # failed" from trying 0.0.0.0:1 -- and no binding is written.
   run bash "$SCRIPTS/remote.sh" connect --endpoint "http://0.0.0.0:1" --e2ee testteam
   [ "$status" -ne 0 ]
-  refute grep -qF 'must be https://' <<<"$output"
-  grep -qF 'agmsg: connect failed' <<<"$output"
+  grep -qF 'must be https://' <<<"$output"
+  grep -qF 'encrypted or not' <<<"$output"
+  refute grep -qF 'agmsg: connect failed' <<<"$output"
+  [ ! -f "$TEST_SKILL_DIR/db/remote-sync/testteam.json" ]
 }
 
 # --- #143: a connect that already registered must not dead-end -------------
@@ -1401,20 +1400,14 @@ _drop_local_member() {
   [[ "$output" == *"encryption: age-v1, key present"* ]]
 }
 
-@test "connect --e2ee: one engine cycle accepts an endpoint outside the plaintext allowlist" {
+@test "set-endpoint: an age-v1 team is refused a move to an address outside the allowlist (#2067)" {
   skip_if_no_age
-  local public_endpoint="http://0.0.0.0:$MOCK_PORT"
-
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$public_endpoint" --e2ee testteam
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
   [ "$status" -eq 0 ]
-  grep -qF "Connected: team 'testteam' (age-v1 encrypted)." <<<"$output"
-
-  # connect waits only for the engine's capabilities marker. The cycle stamp
-  # is stronger evidence: it is written only after a complete health,
-  # capability, pull, and push cycle has returned successfully.
-  wait_for_file "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
-  grep -qF '"type":"sync_cycle_stamp"' \
-    "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+  run bash "$SCRIPTS/remote.sh" set-endpoint --endpoint "http://0.0.0.0:$MOCK_PORT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'must be https://' <<<"$output"
+  [ "$(_binding_field testteam endpoint)" = "$ENDPOINT" ]
 }
 
 @test "connect defaults to plain even when the team already has a key" {
@@ -2645,6 +2638,45 @@ PY_BIND
   local cfg
   cfg="$TEST_SKILL_DIR/teams/encrypted/config.json"
   [ "$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.remote_binding.cipher_profile');")" = "age-v1" ]
+}
+
+@test "sync start: an age-v1 binding recorded on an internet http address is refused with the reason and the way out (#2067)" {
+  skip_if_no_age
+  # A binding the old age-v1 exemption (#1019) let connect record. Upgrading
+  # must not leave it syncing over plaintext, nor fail without saying why.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  sqlite_mem "SELECT json_set(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.remote_binding.endpoint', 'http://0.0.0.0:$MOCK_PORT');" > "$cfg.tmp"
+  mv "$cfg.tmp" "$cfg"
+  [ "$(_binding_field testteam endpoint)" = "http://0.0.0.0:$MOCK_PORT" ]
+
+  run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -ne 0 ]
+  # The engine stops before any request and records why; status shows it.
+  # (`sync start` itself reports only that the engine did not become ready,
+  # as it does for every fatal start.)
+  run bash "$SCRIPTS/remote.sh" status testteam
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+  grep -qF 'encrypted or not' <<<"$output"
+  grep -qF 'set-endpoint --endpoint' <<<"$output"
+
+  # The way out it names works: moving to an accepted address starts the engine.
+  run bash "$SCRIPTS/remote.sh" set-endpoint --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(_binding_field testteam endpoint)" = "$ENDPOINT" ]
+}
+
+@test "remote pull: an age-v1 team is refused an address outside the allowlist before any request (#2067)" {
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "http://0.0.0.0:$MOCK_PORT" --team-id "$PULL_TEAM_ID" encrypted
+  [ "$status" -ne 0 ]
+  grep -qF 'must be https://' <<<"$output"
+  # Refused by the address, before the team snapshot: pull's own progress lines
+  # never start.
+  refute grep -qF 'fetching messages' <<<"$output"
 }
 
 @test "remote pull: a declared-sealed EMPTY team without the key does not start its engine" {

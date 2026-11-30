@@ -640,11 +640,12 @@ const GENERAL_HTTP_REFUSAL =
   "--endpoint must be https://, or http:// to a private IP address " +
   "(10/8, 172.16/12, 192.168/16, 169.254/16, 127/8, ::1, fc00::/7, " +
   "fe80::/10), a Tailscale address (100.64/10) or a Tailscale MagicDNS " +
-  "name (<machine>.<tailnet>.ts.net). Over plaintext http the message " +
-  "bodies of a team synced without encryption cross the network in the " +
-  "clear. Either use https://, or give the LAN IP of the server (or its " +
-  "tailnet IP) instead of a name (http://192.168.1.10:8787), or connect with --e2ee so " +
-  "the contents are sealed before they leave this machine.";
+  "name (<machine>.<tailnet>.ts.net). This applies to every team, " +
+  "encrypted or not: over plaintext http to an internet address every " +
+  "request crosses the network in the clear, where anyone on the path can " +
+  "read or change it, and for a team synced without encryption that " +
+  "includes the message bodies. Use https://, or give the LAN IP of the " +
+  "server (or its tailnet IP) instead of a name (http://192.168.1.10:8787).";
 
 // A Tailscale MagicDNS name: one or more DNS labels, then ".ts.net". It
 // resolves only inside the tailnet, so the connection stays on the tailnet's
@@ -821,14 +822,18 @@ export function connectedBinding(value, team) {
       binding.capabilities.write_allowed_ciphers.some((cipher) => typeof cipher !== "string")) {
     throw new Error("connected team binding is invalid or disconnected");
   }
-  // Plaintext teams must stay on HTTPS or a private HTTP address. An age-v1
-  // team seals the message body before it reaches the endpoint, so applying
-  // the plaintext address rule again here would let `connect --e2ee` record a
-  // binding and then fail while building its initial snapshot.
-  if (binding.cipher_profile !== "age-v1" && !validateEndpoint(binding.endpoint).ok) {
+  // The address rule is decided by the address alone, for every team: an
+  // age-v1 team seals message bodies, but its requests still carry the team id,
+  // the endpoint's path and the sync metadata, readable and changeable on an
+  // internet path over plaintext http. A binding recorded before this rule
+  // (an age-v1 team was exempt, #1019) is refused here with the reason, every
+  // cycle, until it is moved with set-endpoint.
+  const endpointVerdict = validateEndpoint(binding.endpoint);
+  if (!endpointVerdict.ok) {
     throw new Error(
-      "connected team endpoint must use HTTPS, or HTTP to a private IP address " +
-      "(10/8, 172.16/12, 192.168/16, 169.254/16, 127/8, ::1, fc00::/7)");
+      "connected team endpoint is refused: " +
+      endpointVerdict.message.replace(/^--endpoint /, "it ") +
+      " Move the team with `remote.sh set-endpoint --endpoint <url> <team>`.");
   }
   endpoint(binding.endpoint, "/v1/health");
   return binding;
