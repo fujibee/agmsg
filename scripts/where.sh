@@ -48,7 +48,7 @@ set -euo pipefail
 #     "no pane" — that claim requires resolved=true. There is no terminal to
 #     report capabilities for here, so none are printed.
 #
-# When a seat of this type and project has a placement record, the line ends with
+# When this install recorded its terminal (run/install-terminal), the line ends with
 #   record=<terminal>                                          (it agrees with the live one)
 #   record=<terminal> mismatch=recorded:<terminal>,live:<terminal>
 # It is a report: nothing switches to the live answer.
@@ -69,10 +69,6 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib/terminal-registry.sh"
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib/team-status.sh"
-# shellcheck disable=SC1091
-. "$SCRIPT_DIR/lib/type-registry.sh"
-# shellcheck disable=SC1091
-. "$SCRIPT_DIR/lib/detect-cli-type.sh"
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib/delivery-terminal.sh"
 SKILL_DIR="${SKILL_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
@@ -111,9 +107,9 @@ id="${resolved#*$'\t'}"
 # reason to withhold it.
 capabilities="$(agmsg_terminal_get "$terminal" capabilities 2>/dev/null || true)"
 
-# The terminal this project's seat recorded, against the live one. Only said when
-# a record exists, so a session that never recorded one prints what it always did.
-record_report="$(agmsg_delivery_record_report "$(agmsg_detect_cli_type 2>/dev/null || true)" "$(pwd)" 2>/dev/null || true)"
+# The terminal this install recorded, against the live one. Only said when a record
+# exists, so an install that never recorded one prints what it always did.
+record_report="$(agmsg_delivery_record_report 2>/dev/null || true)"
 record_suffix="${record_report:+ $record_report}"
 
 if [ "$id" = '-' ]; then

@@ -8,12 +8,15 @@
 # declare the key supports every mode, so every terminal that exists today keeps
 # behaving as it did.
 #
-# Which terminal applies is read from the placement record of a seat of this
-# (type, project), which is written once, by the seat itself, when it names or
-# locates itself. Only when no record exists (a first join, before the seat has
-# run) is the live environment asked, once, and the answer is reported as
-# detected, never as recorded. Nothing here records or re-detects behind a
-# record that exists; a disagreement is reported by where.sh and team.sh.
+# Which terminal applies is read from an INSTALL-level record, run/install-terminal
+# (0600), written once: at install, and at the first join only if install found
+# nothing. It is not the member placement record, which fix and actas rewrite and
+# which an always-on host's scheduled run does not have at all. When no record
+# exists the live environment is asked, once, and the answer is reported as
+# detected, never as recorded. Nothing here re-detects behind a record that
+# exists; a disagreement is reported by where.sh and delivery status. The
+# fallback terminal (plain: no marker found) is never recorded, so an install
+# done from a bare shell does not freeze "plain" for a machine used elsewhere.
 #
 # Requires: SKILL_DIR, lib/type-registry.sh, lib/terminal-registry.sh.
 
@@ -43,30 +46,43 @@ agmsg_delivery_effective_modes() {   # <type> <terminal>
   printf '%s\n' "$out"
 }
 
-# The terminal recorded for a seat of (type, project): the record's terminal when
-# every matching record names the same one. Prints it and returns 0; returns 1
-# when there is no record or the records disagree.
-agmsg_delivery_recorded_terminal() {   # <type> <project>
-  local type="$1" project="$2" dir f ref rproj rtype found="" t
-  dir="${SKILL_DIR:?}/run"
-  for f in "$dir"/spawn.*; do
-    [ -f "$f" ] || continue
-    IFS=$'\t' read -r ref rproj rtype < "$f" || true
-    [ -n "$ref" ] || continue
-    [ "$rtype" = "$type" ] && [ "$rproj" = "$project" ] || continue
-    t="$(agmsg_terminal_ref_terminal "$ref" 2>/dev/null)" || continue
-    [ -n "$t" ] || continue
-    if [ -z "$found" ]; then found="$t"; elif [ "$found" != "$t" ]; then return 1; fi
-  done
-  [ -n "$found" ] || return 1
-  printf '%s\n' "$found"
+# The install-level record: one line, "<terminal>".
+agmsg_install_terminal_file() { printf '%s/run/install-terminal\n' "${SKILL_DIR:?}"; }
+
+# The recorded terminal, when there is one that still names a terminal driver.
+agmsg_install_terminal_read() {
+  local f t
+  f="$(agmsg_install_terminal_file)"
+  [ -f "$f" ] || return 1
+  IFS= read -r t < "$f" || true
+  [ -n "$t" ] || return 1
+  agmsg_terminal_dir "$t" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$t"
+}
+
+# Detect once and record, unless a record exists. Only a terminal that was
+# identified by a marker is recorded (see the header). Prints the recorded name,
+# or nothing; always 0, because a record that could not be written costs only the
+# next call a detection.
+agmsg_install_terminal_record_once() {
+  local f t tmp
+  f="$(agmsg_install_terminal_file)"
+  [ ! -f "$f" ] || return 0
+  t="$(agmsg_terminal_resolve_placement "" 2>/dev/null)" || return 0
+  case "$t" in ''|plain) return 0 ;; esac
+  mkdir -p "$(dirname "$f")" 2>/dev/null || return 0
+  tmp="$(mktemp "$f.XXXXXX" 2>/dev/null)" || return 0
+  { chmod 600 "$tmp" && printf '%s\n' "$t" > "$tmp" && mv -n "$tmp" "$f"; } 2>/dev/null || true
+  rm -f "$tmp" 2>/dev/null || true
+  [ -f "$f" ] && printf '%s\n' "$t"
+  return 0
 }
 
 # Sets DELIVERY_TERMINAL and DELIVERY_TERMINAL_SOURCE (recorded | detected | none).
 agmsg_delivery_terminal() {   # <type> <project>
   local t
   DELIVERY_TERMINAL=""; DELIVERY_TERMINAL_SOURCE=none
-  if t="$(agmsg_delivery_recorded_terminal "$1" "$2")"; then
+  if t="$(agmsg_install_terminal_read)"; then
     DELIVERY_TERMINAL="$t"; DELIVERY_TERMINAL_SOURCE=recorded; return 0
   fi
   if t="$(agmsg_terminal_resolve_placement "" 2>/dev/null)" && [ -n "$t" ]; then
@@ -103,15 +119,15 @@ agmsg_delivery_check_terminal_only() {   # <mode> <type> <project>
   return 1
 }
 
-# What the live environment says against what this (type, project) recorded.
+# What the live environment says against what this install recorded.
 # Prints nothing when no seat of it has a record; otherwise one of
 #   record=<terminal>
 #   record=<terminal> mismatch=recorded:<terminal>,live:<terminal|unidentified>
 # It only REPORTS: the record stays what it was and nothing switches to the live
 # answer.
-agmsg_delivery_record_report() {   # <type> <project>
+agmsg_delivery_record_report() {
   local rec live
-  rec="$(agmsg_delivery_recorded_terminal "$1" "$2")" || return 0
+  rec="$(agmsg_install_terminal_read)" || return 0
   live="$(agmsg_terminal_resolve_placement "" 2>/dev/null)" || live=""
   if [ "$live" = "$rec" ]; then
     printf 'record=%s\n' "$rec"

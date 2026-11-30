@@ -1959,6 +1959,11 @@ agmsg_install_op_phase_end || exit 1
 # (A legacy inline copy used to run here too, which double-mutated the array and
 # produced invalid TOML on a fresh install; it has been removed.)
 
+# --- Record the terminal this install runs under (best effort) ---
+# Detected once, here, and kept in run/install-terminal; delivery reads it and
+# never re-detects behind it. Nothing is recorded when no terminal marker is found.
+bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
+
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
 configure_codex_sandbox || exit 1

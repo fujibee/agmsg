@@ -1,8 +1,9 @@
 #!/usr/bin/env bats
 # A terminal lists the delivery modes it can carry (terminal.conf delivery_modes=);
 # what can be chosen is the intersection with the type's own list. The terminal
-# comes from the placement record of a seat of that (type, project), and is only
-# detected (once, and said so) when no record exists. A disagreement between the
+# comes from the install-level record (run/install-terminal), written once at
+# install or at the first join, and is only detected (and said so) when there is
+# none. A disagreement between the
 # record and the live environment is reported, never switched.
 
 load test_helper
@@ -23,8 +24,8 @@ _narrow() {   # make claude-desktop carry only <modes>
   printf 'delivery_modes=%s\n' "$1" >> "$SCRIPTS/drivers/terminals/claude-desktop/terminal.conf"
 }
 _under_desktop() { export CLAUDE_CODE_ENTRYPOINT=claude-desktop CLAUDE_CODE_SESSION_ID="$SID"; }
-_record() {       # a seat of claude-code in $PROJECT recorded under <terminal>:<id>
-  printf '%s\t%s\t%s' "$1" "$PROJECT" claude-code > "$TEST_SKILL_DIR/run/spawn.seat1"
+_record() {       # this install recorded <terminal> (run/install-terminal)
+  printf '%s\n' "$1" > "$TEST_SKILL_DIR/run/install-terminal"
 }
 
 @test "modes: a terminal that declares nothing carries every mode the type supports" {
@@ -69,7 +70,7 @@ _record() {       # a seat of claude-code in $PROJECT recorded under <terminal>:
 
 @test "record: the recorded terminal decides, with no live detection behind it" {
   _narrow "turn"
-  _record "claude-desktop:$SID"
+  _record claude-desktop
   # The live environment names no terminal at all: the answer still comes from the record.
   run bash "$SCRIPTS/agmsg" delivery modes --type claude-code --project "$PROJECT"
   [ "$status" -eq 0 ]
@@ -81,7 +82,7 @@ _record() {       # a seat of claude-code in $PROJECT recorded under <terminal>:
 
 @test "record: where.sh and status report a mismatch with the live environment and switch nothing" {
   _narrow "turn"
-  _record "claude-desktop:$SID"
+  _record claude-desktop
   # Live: plain (no marker). Recorded: claude-desktop.
   cd "$PROJECT"
   run bash "$SCRIPTS/where.sh"
@@ -101,8 +102,40 @@ _record() {       # a seat of claude-code in $PROJECT recorded under <terminal>:
   [ "$status" -eq 0 ]
   if grep -Fq "record=" <<<"$output"; then return 1; fi
   _under_desktop
-  _record "claude-desktop:$SID"
+  _record claude-desktop
   run bash "$SCRIPTS/where.sh"
   grep -Fq "record=claude-desktop" <<<"$output"
   if grep -Fq "mismatch=" <<<"$output"; then return 1; fi
+}
+
+@test "record once: a terminal found by a marker is recorded 0600; nothing is recorded for the bare-shell fallback" {
+  run bash "$SCRIPTS/terminal-record.sh" once
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/install-terminal" ]
+  _under_desktop
+  run bash "$SCRIPTS/terminal-record.sh" once
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/install-terminal")" = claude-desktop ]
+  [ "$(stat -c %a "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || stat -f %Lp "$TEST_SKILL_DIR/run/install-terminal")" = 600 ]
+}
+
+@test "record once: an existing record is never overwritten, whatever the live environment says" {
+  _record tmux
+  _under_desktop
+  run bash "$SCRIPTS/terminal-record.sh" once
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/install-terminal")" = tmux ]
+  run bash "$SCRIPTS/terminal-record.sh" show
+  [ "$output" = tmux ]
+}
+
+@test "join: records the install's terminal when install found nothing, and leaves an existing record alone" {
+  _under_desktop
+  run bash "$SCRIPTS/join.sh" myteam alice claude-code "$PROJECT"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/install-terminal")" = claude-desktop ]
+  printf 'tmux\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run bash "$SCRIPTS/join.sh" myteam bob claude-code "$PROJECT"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/install-terminal")" = tmux ]
 }

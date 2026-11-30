@@ -1035,8 +1035,10 @@ print_modes_here() {   # <type> <project>
   if [ -n "$DELIVERY_TERMINAL" ]; then
     echo "modes here: $eff (terminal $DELIVERY_TERMINAL, $DELIVERY_TERMINAL_SOURCE)"
     if [ "$DELIVERY_TERMINAL_SOURCE" = recorded ]; then
-      case "$(agmsg_delivery_record_report "$type" "$project")" in
-        *mismatch=*) echo "note: this session is not under the recorded terminal ($(agmsg_delivery_record_report "$type" "$project" | sed 's/^record=[^ ]* //')); nothing was switched" ;;
+      local report
+      report="$(agmsg_delivery_record_report)"
+      case "$report" in
+        *mismatch=*) echo "note: this session is not under the recorded terminal (${report#record=* }); nothing was switched" ;;
       esac
     fi
   else
