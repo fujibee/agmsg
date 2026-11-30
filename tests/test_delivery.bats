@@ -4984,3 +4984,17 @@ SH
   [ -f "$GATE_LOG" ]
   refute grep -q 'agmsgd delivers notices' <<<"$GATE_OUT"
 }
+
+# --- muse (no agmsg-side hook: delivery_modes=off) ---
+
+@test "delivery muse: status is off and automatic modes are rejected" {
+  run bash "$SCRIPTS/delivery.sh" status muse "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  [ "${output#*mode: off}" != "$output" ]
+  local mode
+  for mode in turn monitor both; do
+    run bash "$SCRIPTS/delivery.sh" set "$mode" muse "$TEST_PROJECT"
+    [ "$status" -ne 0 ]
+    [ "${output#*not supported for muse}" != "$output" ]
+  done
+}
