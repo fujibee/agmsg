@@ -1433,7 +1433,7 @@ _resume_fixture() {  # $1 = last fatal message
 @test "install --update: an age-v1 team that the previous version stopped for its http:// address is started again" {
   _resume_fixture 'connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`.'
   run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
-  [[ "$output" == *"last fatal: connected team endpoint is refused"* ]]
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
 
   run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
     bash "$REPO_ROOT/install.sh" --cmd agmsg --update
@@ -1441,11 +1441,11 @@ _resume_fixture() {  # $1 = last fatal message
   [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
   _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"resuming the sync engine for 'testteam'"* ]]
+  grep -qF "resuming the sync engine for 'testteam'" <<<"$output"
   [ -n "$pid" ]
   kill -0 "$pid"
   run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
-  [[ "$output" == *"connected (engine running, pid $pid)"* ]]
+  grep -qF "connected (engine running, pid $pid)" <<<"$output"
 }
 
 @test "install --update: an engine stopped for any other reason is left stopped" {
@@ -1456,8 +1456,11 @@ _resume_fixture() {  # $1 = last fatal message
   [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
   _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
   [ "$status" -eq 0 ]
-  [[ "$output" != *"resuming the sync engine"* ]]
-  [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null
+  refute grep -qF 'resuming the sync engine' <<<"$output"
+  if [ -n "$pid" ]; then
+    run kill -0 "$pid"
+    [ "$status" -ne 0 ]
+  fi
 }
 
 # #1387: reproduces the exact shape that leaked a real fake-node engine for
