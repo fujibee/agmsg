@@ -592,6 +592,21 @@ EOS
   # The flag does not stand in for a key id.
   run bash -c "printf '%s' '$second' | bash '$SCRIPTS/key.sh' import testteam --chain-member --identity-stdin"
   [ "$status" -ne 0 ]
+  # Nor may it replace the current epoch's identity with another key.
+  third=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  run bash -c "printf '%s' '$third' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-one --chain-member --identity-stdin"
+  [ "$status" -ne 0 ]
+  [ "$(age-keygen -y "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-one.key")" = "$(printf '%s' "$first" | age-keygen -y)" ]
+  run bash -c "printf '%s' '$third' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-two --chain-member --identity-stdin"
+  [ "$status" -ne 0 ]
+}
+
+@test "key import --chain-member: without a key id it is refused on a team with no key too" {
+  skip_if_no_age
+  first=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  run bash -c "printf '%s' '$first' | bash '$SCRIPTS/key.sh' import testteam --chain-member --identity-stdin"
+  [ "$status" -ne 0 ]
+  [ ! -e "$SCRIPTS/../run/remote-credentials/testteam/keys" ] || [ -z "$(ls "$SCRIPTS/../run/remote-credentials/testteam/keys")" ]
 }
 
 @test "key import: rejects an authority key id absent from announced rotations" {

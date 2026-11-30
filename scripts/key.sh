@@ -511,6 +511,10 @@ cmd_import() {
   done
   local team="${positional[0]:?Usage: key.sh import <team> [<identity>] [--identity-stdin]}"
   agmsg_validate_team_name "$team" || exit 1
+  if [ "$chain_member" -eq 1 ] && [ -z "$requested_key_id" ]; then
+    echo "agmsg: --chain-member requires --key-id." >&2
+    exit 1
+  fi
   if [ -n "$requested_key_id" ]; then
     printf '%s\n' "$requested_key_id" |
       grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$' || {
@@ -593,7 +597,17 @@ cmd_import() {
              AND json_extract(value, '\$.fingerprint')='$(_agmsg_sqlesc "$fingerprint")'
            ORDER BY CAST(key AS INTEGER) DESC LIMIT 1;")"
       fi
-      if [ -z "$staged_key_id" ] && [ "$chain_member" -eq 1 ] && [ -n "$requested_key_id" ]; then
+      if [ -z "$staged_key_id" ] && [ "$chain_member" -eq 1 ]; then
+        # Never over the current epoch's id, and never over a file that holds a
+        # different identity: that would leave the current key's record and its
+        # file disagreeing.
+        if [ "$requested_key_id" = "$cur_key_id" ] ||
+           { [ -f "$cred_dir/$requested_key_id.key" ] &&
+             [ "$(age-keygen -y "$cred_dir/$requested_key_id.key" 2>/dev/null)" != "$recipient" ]; }; then
+          agmsg_lock_release
+          echo "agmsg: key id $requested_key_id is already held for a different key — refusing to import." >&2
+          exit 1
+        fi
         # An epoch of the verified chain other than the one recorded first:
         # keep this device's copy of its identity under its key id and leave
         # which epoch is current to the rotation the engine replays.
