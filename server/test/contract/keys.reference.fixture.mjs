@@ -43,7 +43,9 @@ export async function createFixture({ baseUrl }) {
     const foreign = await device(teams[1], "keys-foreign", true);
     const revoked = await device(teams[0], "keys-revoked", false);
     await pool.query("UPDATE devices SET revoked_at = clock_timestamp() WHERE device_id = $1", [revoked.deviceId]);
-    const unregistered = await device(teams[0], "keys-unregistered", false);
+    // A second approved device of the primary team: live capability, a key of its
+    // own, and no registered recipient until the contract registers it.
+    const unregistered = await device(teams[0], "keys-unregistered", true);
     return {
       primary, foreign, revoked, unregistered,
       async newEpoch({ epoch, teamId, previous }) {

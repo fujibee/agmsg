@@ -1,9 +1,13 @@
 // HTTP-only key contract. Fixtures own key generation and real age decryption.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { canonicalJson, ageSnapshotDigest, validateAgeConfiguration } from "../../../scripts/internal/remote-sync.mjs";
 
+// The body of POST /v1/devices the client sends (scripts/remote.sh, checked against
+// the real client by tests/test_remote_escrow.bats).
+const DEVICE_REGISTRATION_BODY = JSON.parse(readFileSync(new URL("./device-registration-body.json", import.meta.url), "utf8")).body;
 const SECRET = /^agsy_[a-f0-9]{8}_[A-Za-z0-9_-]{43}$/;
 const KEY_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const RECIPIENT = /^age1[0-9a-z]{58}$/;
@@ -157,8 +161,8 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
     if (status === 200) assert.ok(response.body.key_id === winner.key_id && response.body.recipient === winner.recipient, "existing epoch must return the winner's public half");
     metadata(response, fixture.primary.teamId); noStore(response);
   }
-  async function bundle(expected) {
-    const response = await data(primary, "/keys/bundle", fixture.primary.teamId);
+  async function bundle(expected, caller = primary, callerIdentity = fixture.primary.deviceIdentity) {
+    const response = await data(caller, "/keys/bundle", fixture.primary.teamId);
     noSecretEcho(response);
     assert.equal(response.status, 200);
     object(response.body, ["format", "epochs", "snapshot_sha256", "bundle"], "sealed bundle", METADATA);
@@ -170,7 +174,7 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
     forbiddenText.add(sealed);
     let plaintext, opened;
     try {
-      plaintext = await fixture.openSealed(sealed, fixture.primary.deviceIdentity);
+      plaintext = await fixture.openSealed(sealed, callerIdentity);
       opened = JSON.parse(plaintext);
       assert.ok(plaintext === canonicalJson(opened));
     } catch { throw new Error("bundle must decrypt to canonical JSON for the calling device"); }
@@ -342,6 +346,30 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
       assert.ok(Array.isArray(replayed.body.acks) && replayed.body.acks.length === 1 && replayed.body.acks[0].id === ack.id && replayed.body.acks[0].disposition === "duplicate" && replayed.body.acks[0].server_seq === ack.server_seq, "replaying the lifted write must keep its stored sequence");
       assert.equal((await write(await encryptedMessage(next))).status, 200, "the new epoch must accept writes");
       await bundle([...retained, next]);
+      retained = [...retained, next];
+    });
+
+    it("a second approved device registers its own recipient with the body the client sends and then receives the complete bundle", async () => {
+      // The device that claimed the team registered above. This is another device
+      // of the same team, approved later: it has a live capability and, until it
+      // registers, no recipient (the 403 case above). The core registers it
+      // from the client's own request, and it then reads the same retained chain
+      // sealed to ITS recipient. A server that only knows the claimant refuses
+      // the second device here.
+      const second = fixture.unregistered;
+      assert.ok(second && RECIPIENT.test(second.devicePubkey ?? "") && typeof second.deviceIdentity === "string" && second.deviceIdentity.length > 0,
+        "fixture.unregistered must carry devicePubkey and deviceIdentity (a second approved device of the primary team)");
+      forbiddenText.add(second.deviceIdentity);
+      const body = JSON.parse(JSON.stringify(DEVICE_REGISTRATION_BODY).replaceAll("$TEAM", fixture.primary.teamId)
+        .replaceAll("$RECIPIENT", second.devicePubkey).replaceAll("$MACHINE", second.label));
+      for (let index = 0; index < 2; index++) {
+        const response = await device(unregistered, { method: "POST", body });
+        assert.equal(response.status, 201, "a second approved device of the team must be able to register its recipient");
+        object(response.body, ["device_id"], "registered device");
+        assert.ok(response.body.device_id === second.deviceId, "registration must name the second device, not the claimant");
+        noStore(response); noSecretEcho(response);
+      }
+      await bundle(retained, unregistered, second.deviceIdentity);
     });
   });
 }

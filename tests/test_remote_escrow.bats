@@ -227,6 +227,30 @@ second_machine_pull() {
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
 }
 
+# The body the client sends to POST /v1/devices is the one in
+# server/test/contract/device-registration-body.json, which the server's key
+# contract sends for a second approved device. Exact match, so a field that is
+# dropped fails as well as one that is added.
+@test "escrow pull: the device registration body is exactly the one the server key contract sends" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" --machine-name contract-machine cloned
+  [ "$status" -eq 0 ]
+  local sent expected
+  sent="$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -cS --arg t "$tid" --arg m contract-machine '.last_registration
+    | .team_id = (if .team_id == $t then "$TEAM" else .team_id end)
+    | .label = (if .label == $m then "$MACHINE" else .label end)
+    | .device_pubkey = (if (.device_pubkey | test("^age1[0-9a-z]{58}$")) then "$RECIPIENT" else .device_pubkey end)')"
+  expected="$(jq -cS '.body' "$BATS_TEST_DIRNAME/../server/test/contract/device-registration-body.json")"
+  [ "$sent" = "$expected" ]
+  stop_engine cloned
+}
+
 @test "escrow pull: the key bundle is fetched, opened and imported, and the team unlocks" {
   skip_if_no_age
   second_machine_pull
