@@ -2393,6 +2393,7 @@ cmd_escrow_publish() {
     */t/*) ;;
     *) echo "agmsg: team '$team' was not connected by device approval; there is no key to send." >&2; exit 1 ;;
   esac
+  _remote_validate_endpoint "$endpoint" || exit 1
   _remote_escrow_publish_epoch "$team" "$cfg" "${endpoint%%/t/*}" "$endpoint" "$remote_team_id" || exit 1
   echo "The team key is on the server."
   _remote_sync_engine_start "$team" || { echo "agmsg: the sync engine did not start; see remote.sh status $team" >&2; exit 1; }
@@ -2427,6 +2428,7 @@ cmd_escrow_sync() {
     */t/*) ;;
     *) exit 0 ;;   # not a device-approved team: nothing to keep in step
   esac
+  _remote_validate_endpoint "$endpoint" || exit 1
   [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ] || exit 0
   remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
   if [ "$fetch" -eq 1 ]; then
@@ -2473,6 +2475,7 @@ cmd_escrow_install() {
     */t/*) ;;
     *) echo "agmsg: team '$team' was not pulled by device approval; there is no server key to fetch." >&2; exit 1 ;;
   esac
+  _remote_validate_endpoint "$endpoint" || exit 1
   if [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" != "age-v1" ]; then
     echo "agmsg: team '$team' is not an encrypted team; there is no key to fetch." >&2; exit 1
   fi
