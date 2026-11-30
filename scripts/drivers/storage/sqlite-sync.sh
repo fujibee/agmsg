@@ -1970,9 +1970,15 @@ EOF
     DELETE FROM sync_read_prepared WHERE local_team='$tl'
       AND server_instance_id='$server' AND remote_team_id='$remote'
       AND protocol_version=$protocol AND driver_generation='$generation';
-    INSERT INTO sync_read_prepared
-      (local_team,server_instance_id,remote_team_id,protocol_version,
-       driver_generation,member_id,server_seq)
+    -- Every held sequence once, with what the frontier walk needs from it.
+    -- The walk used to run over this set once per member, so its cost was
+    -- members x messages, all inside this write transaction: 64 members over
+    -- 48,766 pulled messages held the store for ~8 s, past every other
+    -- writer's 5 s busy timeout. Now the set is built once and each member
+    -- reads it through indexed lookups and its own messages only.
+    CREATE TEMP TABLE read_held(seq INTEGER NOT NULL,viol INTEGER NOT NULL,
+      to_agent TEXT,local_position INTEGER,msg_id TEXT);
+    INSERT INTO read_held(seq,viol,to_agent,local_position,msg_id)
     WITH held AS (
       -- The sequence space this client is expected to hold (#968): every
       -- message in quarantine, plus every sequence the roster driver applied
@@ -2014,55 +2020,95 @@ EOF
                            AND q.remote_team_id='$remote' AND q.protocol_version=$protocol
                            AND q.driver_generation='$generation'
                            AND CAST(q.server_seq AS INTEGER)=CAST(m.server_seq AS INTEGER))
-    ), ordered AS (
-      SELECT rm.member_id,rm.agent,CAST(rm.remote_server_seq AS INTEGER) AS base,
-             CAST(b.transport_cursor AS INTEGER) AS tip,
-             h.seq,h.status,h.roster,m.local_position,e.to_agent,
-             ROW_NUMBER() OVER(PARTITION BY rm.member_id ORDER BY h.seq) AS rn
-        FROM sync_read_members rm JOIN sync_bindings b
-          ON b.local_team=rm.local_team AND b.server_instance_id=rm.server_instance_id
-         AND b.remote_team_id=rm.remote_team_id AND b.protocol_version=rm.protocol_version
-         AND b.driver_generation=rm.driver_generation
-        LEFT JOIN held h ON h.local_team=rm.local_team
-         AND h.server_instance_id=rm.server_instance_id AND h.remote_team_id=rm.remote_team_id
-         AND h.protocol_version=rm.protocol_version AND h.driver_generation=rm.driver_generation
-         AND h.seq>CAST(rm.remote_server_seq AS INTEGER)
-         AND h.seq<=MIN(CAST(b.transport_cursor AS INTEGER),$current)
-        LEFT JOIN sync_messages m ON m.server_instance_id=rm.server_instance_id
-         AND m.remote_team_id=rm.remote_team_id AND m.protocol_version=rm.protocol_version
-         AND m.wire_id=h.wire_id
-        LEFT JOIN events e ON e.seq=m.local_position
-       WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
-         AND rm.remote_team_id='$remote' AND rm.protocol_version=$protocol
-         AND rm.driver_generation='$generation' AND rm.active=1
-         AND rm.name_mismatch=0
-    ), bad AS (
+    ), joined AS (
       -- A roster sequence is accounted for by being a roster sequence: it has
       -- no message mapping and never will. Everything else keeps the strict
       -- reading -- a message sequence with no mapping, or missing from the
       -- space entirely, is still a hole, so a lost message still pins.
-      SELECT member_id,MIN(base+rn) AS seq FROM ordered
-       WHERE seq IS NULL OR seq<>base+rn OR status NOT IN ('imported','reconciled')
-          OR (local_position IS NULL AND roster=0)
-          OR (to_agent=agent AND local_position>COALESCE((SELECT local_position
-                FROM read_cursors c WHERE c.team='$tl' AND c.agent=ordered.agent),0)
-              AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
-                AND r.team='$tl' AND r.agent=ordered.agent
-                AND r.msg_id=(SELECT id FROM events se WHERE se.seq=ordered.local_position)))
-       GROUP BY member_id
+      SELECT h.seq,
+             CASE WHEN h.status NOT IN ('imported','reconciled')
+                    OR (m.local_position IS NULL AND h.roster=0) THEN 1 ELSE 0 END AS viol,
+             e.to_agent,m.local_position,e.id AS msg_id
+        FROM held h
+        LEFT JOIN sync_messages m ON m.server_instance_id=h.server_instance_id
+         AND m.remote_team_id=h.remote_team_id AND m.protocol_version=h.protocol_version
+         AND m.wire_id=h.wire_id
+        LEFT JOIN events e ON e.seq=m.local_position
     )
-    SELECT '$tl','$server','$remote',$protocol,'$generation',rm.member_id,
-      CAST(MAX(CAST(rm.remote_server_seq AS INTEGER),
-      MIN(CAST(b.transport_cursor AS INTEGER),$current,COALESCE(bad.seq-1,$current))) AS TEXT)
-      FROM sync_read_members rm JOIN sync_bindings b
-        ON b.local_team=rm.local_team AND b.server_instance_id=rm.server_instance_id
-       AND b.remote_team_id=rm.remote_team_id AND b.protocol_version=rm.protocol_version
-       AND b.driver_generation=rm.driver_generation
-      LEFT JOIN bad ON bad.member_id=rm.member_id
-     WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
-       AND rm.remote_team_id='$remote' AND rm.protocol_version=$protocol
-       AND rm.driver_generation='$generation' AND rm.active=1
-       AND rm.name_mismatch=0;
+    SELECT seq,viol,to_agent,local_position,msg_id FROM joined;
+    CREATE INDEX temp.read_held_agent ON read_held(to_agent,seq);
+    -- One row per distinct sequence: whether any row at it fails on its own,
+    -- and whether it is held twice (a duplicate shifts every later row number
+    -- in the per-member walk this replaces, which read as a hole at seq+1).
+    CREATE TEMP TABLE read_seq(seq INTEGER PRIMARY KEY,viol INTEGER NOT NULL,dup INTEGER NOT NULL);
+    INSERT INTO read_seq SELECT seq,MAX(viol),COUNT(*)>1 FROM read_held GROUP BY seq;
+    -- The first missing sequence after each held run. The largest sequence
+    -- (9223372036854775807, the bound current_seq is held to) has no next
+    -- one: seq+1 would overflow, and nothing above it can be within top.
+    CREATE TEMP TABLE read_gap(seq INTEGER PRIMARY KEY);
+    INSERT INTO read_gap SELECT s.seq+1 FROM read_seq s
+     WHERE s.seq<9223372036854775807
+       AND NOT EXISTS(SELECT 1 FROM read_seq n WHERE n.seq=s.seq+1);
+    INSERT INTO sync_read_prepared
+      (local_team,server_instance_id,remote_team_id,protocol_version,
+       driver_generation,member_id,server_seq)
+    WITH members AS (
+      SELECT rm.member_id,rm.agent,CAST(rm.remote_server_seq AS INTEGER) AS base,
+             CAST(b.transport_cursor AS INTEGER) AS tip,
+             MIN(CAST(b.transport_cursor AS INTEGER),$current) AS top
+        FROM sync_read_members rm JOIN sync_bindings b
+          ON b.local_team=rm.local_team AND b.server_instance_id=rm.server_instance_id
+         AND b.remote_team_id=rm.remote_team_id AND b.protocol_version=rm.protocol_version
+         AND b.driver_generation=rm.driver_generation
+       WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
+         AND rm.remote_team_id='$remote' AND rm.protocol_version=$protocol
+         AND rm.driver_generation='$generation' AND rm.active=1
+         AND rm.name_mismatch=0
+    ), runs AS (
+      -- hole is the first sequence after base that is not held, so
+      -- base+1..hole-1 is the unbroken run a member's frontier can cover.
+      -- It is NULL when the run reaches the largest sequence, which has no
+      -- next one in read_gap: the run then ends at top, never nowhere.
+      SELECT members.*,
+             CASE WHEN NOT EXISTS(SELECT 1 FROM read_seq s WHERE s.seq=members.base+1)
+                  THEN members.base+1
+                  ELSE (SELECT MIN(g.seq) FROM read_gap g WHERE g.seq>members.base+1) END AS hole
+        FROM members
+    ), bad AS (
+      -- The first sequence this member's frontier must stop before, or NULL.
+      -- Same reading as the per-member row walk it replaces:
+      --   - nothing held in (base, top] at all: base+1;
+      --   - a hole with something held above it, up to top: the hole;
+      --   - inside the run: a sequence that fails on its own, a duplicate
+      --     (as seq+1), or one of the member's own messages that is past its
+      --     read cursor and not marked read.
+      SELECT runs.member_id,(SELECT MIN(v) FROM (
+          SELECT runs.base+1 AS v
+           WHERE NOT EXISTS(SELECT 1 FROM read_seq s
+                             WHERE s.seq>runs.base AND s.seq<=runs.top)
+          UNION ALL
+          SELECT runs.hole
+           WHERE EXISTS(SELECT 1 FROM read_seq s
+                         WHERE s.seq>runs.hole AND s.seq<=runs.top)
+          UNION ALL
+          SELECT MIN(s.seq) FROM read_seq s
+           WHERE s.seq>runs.base AND s.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top)) AND s.viol=1
+          UNION ALL
+          SELECT MIN(s.seq)+1 FROM read_seq s
+           WHERE s.seq>runs.base AND s.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top)) AND s.dup=1
+          UNION ALL
+          SELECT MIN(h.seq) FROM read_held h
+           WHERE h.to_agent=runs.agent
+             AND h.seq>runs.base AND h.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top))
+             AND h.local_position>COALESCE((SELECT local_position FROM read_cursors c
+                   WHERE c.team='$tl' AND c.agent=runs.agent),0)
+             AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+                   AND r.team='$tl' AND r.agent=runs.agent AND r.msg_id=h.msg_id))) AS seq
+        FROM runs
+    )
+    SELECT '$tl','$server','$remote',$protocol,'$generation',runs.member_id,
+      CAST(MAX(runs.base,MIN(runs.tip,$current,COALESCE(bad.seq-1,$current))) AS TEXT)
+      FROM runs JOIN bad ON bad.member_id=runs.member_id;
     COMMIT;" >/dev/null || { _sqlite_sync_why; return 13; }
 
   _sqlite_data "$team" "SELECT json_object('type','sync_read_frontier','member_id',f.member_id,

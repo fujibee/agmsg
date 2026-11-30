@@ -690,6 +690,83 @@ prepare_push() {
   [ "$(agmsg_sqlite "$db" "SELECT transport_cursor FROM sync_bindings;" | tr -d '\r')" = 2 ]
 }
 
+@test "Stage-2 read frontier: each member stops at a hole with mail above it, at its own unread mail, and nowhere else" {
+  # The frontier is computed for every member in one statement. It pins the
+  # frontier rules member by member, so a rewrite of how that statement walks
+  # the held sequences (it held the store for 8 s at 64 members over 48,766
+  # messages) cannot move any of them.
+  local page prepared bob_ids
+  page=$(jq -nc '
+    def msg($s; $to): {type:"sync_pull_message",server_seq:($s|tostring),
+      id:("550e8400-e29b-41d4-a716-44665544010" + ($s|tostring)),
+      server_received_at:"2026-07-21T06:00:00.000000Z",
+      envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:"importable",
+      policy_revision:"0",local_security_revision:"0",
+      projection:{body:("m" + ($s|tostring)),created_at:"2026-07-21T06:00:00.000000Z",
+                  from_agent:"alice",to_agent:$to}};
+    msg(1;"bob"), msg(2;"bob"), msg(3;"bob"), msg(5;"carol"), msg(6;"carol"),
+    {type:"sync_pull_cursor",next_after:"6"}')
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  bob_ids=$(storage_history demo | jq -r 'select(.to=="bob")|.id' | sed -n '1,2p')
+  # shellcheck disable=SC2086
+  storage_read_cursor_consume demo bob "$(storage_watch_tip demo:bob)" $bob_ids >/dev/null
+  prepared=$(jq -nc '
+    {type:"sync_read_context",min_available_seq:"0",current_seq:"6",
+     local_agents:["alice","bob","carol"],
+     members:[{member_id:"018f3f7e-0000-7000-8000-000000000020",name:"alice"},
+              {member_id:"018f3f7e-0000-7000-8000-000000000021",name:"bob"},
+              {member_id:"018f3f7e-0000-7000-8000-000000000022",name:"carol"}]}' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1)
+  frontier() {
+    printf '%s\n' "$prepared" | jq -r --arg m "$1" \
+      'select(.type=="sync_read_frontier" and .member_id==$m)|.server_seq'
+  }
+  # alice has no mail: 1..3 are held and 4 is a hole with 5 held above it.
+  [ "$(frontier 018f3f7e-0000-7000-8000-000000000020)" = 3 ]
+  # bob read 1 and 2; 3 is his and unread.
+  [ "$(frontier 018f3f7e-0000-7000-8000-000000000021)" = 2 ]
+  # carol's unread mail is past the hole, so the hole is what stops her.
+  [ "$(frontier 018f3f7e-0000-7000-8000-000000000022)" = 3 ]
+}
+
+_max_pull() {
+  # $1 = status, $2 = to_agent: one message at the largest sequence.
+  local message
+  message=$(jq -nc --arg st "$1" --arg to "$2" '
+    {type:"sync_pull_message",server_seq:"9223372036854775807",
+     id:"550e8400-e29b-41d4-a716-446655440200",
+     server_received_at:"2026-07-21T06:00:00.000000Z",
+     envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:$st,
+     policy_revision:"0",local_security_revision:"0"}
+    + (if $st=="importable" then {projection:{body:"last",created_at:"2026-07-21T06:00:00.000000Z",
+         from_agent:"alice",to_agent:$to}} else {reason:"fixture"} end)')
+  printf '%s\n%s\n' "$message" '{"type":"sync_pull_cursor","next_after":"9223372036854775807"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+}
+
+_max_prepare() {
+  jq -nc '{type:"sync_read_context",min_available_seq:"9223372036854775806",
+    current_seq:"9223372036854775807",local_agents:["bob"],
+    members:[{member_id:"018f3f7e-0000-7000-8000-000000000010",name:"bob"}]}' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 |
+    jq -r 'select(.type=="sync_read_frontier")|.server_seq'
+}
+
+@test "read frontier at the largest sequence: a message that fails on its own still stops it" {
+  # A held run that reaches 9223372036854775807 has no next sequence, so there
+  # is no hole to bound it; the checks inside the run must still apply up to top.
+  _max_pull malformed bob
+  [ "$(_max_prepare)" = 9223372036854775806 ]
+}
+
+@test "read frontier at the largest sequence: the member's own unread mail stops it, and reading it lets it through" {
+  _max_pull importable bob
+  [ "$(_max_prepare)" = 9223372036854775806 ]
+  storage_read_cursor_consume demo bob "$(storage_watch_tip demo:bob)" \
+    "$(storage_history demo | jq -r 'select(.to=="bob")|.id')" >/dev/null
+  [ "$(_max_prepare)" = 9223372036854775807 ]
+}
+
 @test "Stage-2 rename mismatch blocks remote frontier in either ordering" {
   local old_context new_context local_first_context prepared db member
   member=018f3f7e-0000-7000-8000-000000000010
