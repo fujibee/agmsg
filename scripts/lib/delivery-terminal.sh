@@ -49,15 +49,35 @@ agmsg_delivery_effective_modes() {   # <type> <terminal>
 # The install-level record: one line, "<terminal>".
 agmsg_install_terminal_file() { printf '%s/run/install-terminal\n' "${SKILL_DIR:?}"; }
 
-# The recorded terminal, when there is one that still names a terminal driver.
-agmsg_install_terminal_read() {
-  local f t
+# The state of the install-level record, in three globals:
+#   INSTALL_TERMINAL_STATE  absent | ok | invalid
+#   INSTALL_TERMINAL        the name written in the record (ok or invalid)
+#   INSTALL_TERMINAL_WHY    why an invalid record cannot be used
+# `invalid` is its own state: a record that exists but is empty, or names a
+# terminal driver that is not installed or not trusted. It is reported where the
+# terminal is shown and is never replaced by the live environment.
+agmsg_install_terminal_state() {
+  local f t=""
+  INSTALL_TERMINAL_STATE=absent; INSTALL_TERMINAL=""; INSTALL_TERMINAL_WHY=""
   f="$(agmsg_install_terminal_file)"
-  [ -f "$f" ] || return 1
+  [ -f "$f" ] || return 0
   IFS= read -r t < "$f" || true
-  [ -n "$t" ] || return 1
-  agmsg_terminal_dir "$t" >/dev/null 2>&1 || return 1
-  printf '%s\n' "$t"
+  INSTALL_TERMINAL="$t"
+  if [ -z "$t" ]; then
+    INSTALL_TERMINAL_STATE=invalid; INSTALL_TERMINAL_WHY="the record in run/install-terminal is empty"
+  elif ! agmsg_terminal_dir "$t" >/dev/null 2>&1; then
+    INSTALL_TERMINAL_STATE=invalid; INSTALL_TERMINAL_WHY="no terminal driver named '$t' is installed and trusted"
+  else
+    INSTALL_TERMINAL_STATE=ok
+  fi
+  return 0
+}
+
+# The recorded terminal when the record is usable (state ok); 1 otherwise.
+agmsg_install_terminal_read() {
+  agmsg_install_terminal_state
+  [ "$INSTALL_TERMINAL_STATE" = ok ] || return 1
+  printf '%s\n' "$INSTALL_TERMINAL"
 }
 
 # Detect once and record, unless a record exists. Only a terminal that declares
@@ -79,13 +99,23 @@ agmsg_install_terminal_record_once() {
   return 0
 }
 
-# Sets DELIVERY_TERMINAL and DELIVERY_TERMINAL_SOURCE (recorded | detected | none).
+# Sets DELIVERY_TERMINAL and DELIVERY_TERMINAL_SOURCE:
+#   recorded   the install-level record, usable
+#   invalid    a record exists but cannot be used (DELIVERY_TERMINAL_WHY says why);
+#              DELIVERY_TERMINAL is empty and the live environment is NOT consulted
+#   detected   no record: the live environment, asked now
+#   none       no record and nothing identified
 agmsg_delivery_terminal() {   # <type> <project>
   local t
-  DELIVERY_TERMINAL=""; DELIVERY_TERMINAL_SOURCE=none
-  if t="$(agmsg_install_terminal_read)"; then
-    DELIVERY_TERMINAL="$t"; DELIVERY_TERMINAL_SOURCE=recorded; return 0
-  fi
+  DELIVERY_TERMINAL=""; DELIVERY_TERMINAL_SOURCE=none; DELIVERY_TERMINAL_WHY=""
+  agmsg_install_terminal_state
+  case "$INSTALL_TERMINAL_STATE" in
+    ok) DELIVERY_TERMINAL="$INSTALL_TERMINAL"; DELIVERY_TERMINAL_SOURCE=recorded; return 0 ;;
+    invalid)
+      DELIVERY_TERMINAL_SOURCE=invalid
+      DELIVERY_TERMINAL_WHY="recorded terminal ${INSTALL_TERMINAL:-(none named)} is not available: $INSTALL_TERMINAL_WHY"
+      return 0 ;;
+  esac
   if t="$(agmsg_terminal_resolve_placement "" 2>/dev/null)" && [ -n "$t" ]; then
     DELIVERY_TERMINAL="$t"; DELIVERY_TERMINAL_SOURCE=detected
   fi
@@ -96,6 +126,12 @@ agmsg_delivery_terminal() {   # <type> <project>
 agmsg_delivery_check_terminal_mode() {   # <mode> <type> <project>
   local mode="$1" type="$2" project="$3" eff
   agmsg_delivery_terminal "$type" "$project"
+  if [ "$DELIVERY_TERMINAL_SOURCE" = invalid ]; then
+    # Not a refusal: the type's own list stands (the caller's type gate), and the
+    # record's problem is said every time, never papered over with the live terminal.
+    echo "agmsg: $DELIVERY_TERMINAL_WHY; only the modes $type itself supports are checked until it is fixed." >&2
+    return 0
+  fi
   [ -n "$DELIVERY_TERMINAL" ] || return 0
   eff="$(agmsg_delivery_effective_modes "$type" "$DELIVERY_TERMINAL")"
   case " $eff " in *" $mode "*) return 0 ;; esac
@@ -111,6 +147,10 @@ agmsg_delivery_check_terminal_mode() {   # <mode> <type> <project>
 agmsg_delivery_check_terminal_only() {   # <mode> <type> <project>
   local mode="$1" type="$2" project="$3" tmodes
   agmsg_delivery_terminal "$type" "$project"
+  if [ "$DELIVERY_TERMINAL_SOURCE" = invalid ]; then
+    echo "agmsg: $DELIVERY_TERMINAL_WHY; only the modes $type itself supports are checked until it is fixed." >&2
+    return 0
+  fi
   [ -n "$DELIVERY_TERMINAL" ] || return 0
   [ "$mode" != off ] || return 0
   tmodes="$(agmsg_terminal_delivery_modes "$DELIVERY_TERMINAL")"
@@ -121,18 +161,23 @@ agmsg_delivery_check_terminal_only() {   # <mode> <type> <project>
 }
 
 # What the live environment says against what this install recorded.
-# Prints nothing when no seat of it has a record; otherwise one of
+# Prints nothing when there is no record; otherwise one of
 #   record=<terminal>
 #   record=<terminal> mismatch=recorded:<terminal>,live:<terminal|unidentified>
+#   record=<terminal|none> invalid=<why it cannot be used>
 # It only REPORTS: the record stays what it was and nothing switches to the live
 # answer.
 agmsg_delivery_record_report() {
-  local rec live
-  rec="$(agmsg_install_terminal_read)" || return 0
+  local live
+  agmsg_install_terminal_state
+  case "$INSTALL_TERMINAL_STATE" in
+    absent) return 0 ;;
+    invalid) printf 'record=%s invalid=%s\n' "${INSTALL_TERMINAL:-none}" "$INSTALL_TERMINAL_WHY"; return 0 ;;
+  esac
   live="$(agmsg_terminal_resolve_placement "" 2>/dev/null)" || live=""
-  if [ "$live" = "$rec" ]; then
-    printf 'record=%s\n' "$rec"
+  if [ "$live" = "$INSTALL_TERMINAL" ]; then
+    printf 'record=%s\n' "$INSTALL_TERMINAL"
   else
-    printf 'record=%s mismatch=recorded:%s,live:%s\n' "$rec" "$rec" "${live:-unidentified}"
+    printf 'record=%s mismatch=recorded:%s,live:%s\n' "$INSTALL_TERMINAL" "$INSTALL_TERMINAL" "${live:-unidentified}"
   fi
 }

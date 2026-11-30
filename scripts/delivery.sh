@@ -83,6 +83,10 @@ RUN_DIR="$SKILL_DIR/run"
 # Set by agmsg_delivery_terminal (lib/delivery-terminal.sh).
 DELIVERY_TERMINAL=""
 DELIVERY_TERMINAL_SOURCE=none
+DELIVERY_TERMINAL_WHY=""
+INSTALL_TERMINAL_STATE=absent
+INSTALL_TERMINAL=""
+INSTALL_TERMINAL_WHY=""
 _agmsg_shq() { agmsg_shq "$1"; }
 
 # Prints the "run this from a normal shell instead" recovery line for a
@@ -1032,7 +1036,9 @@ print_modes_here() {   # <type> <project>
   local type="$1" project="$2" eff
   agmsg_delivery_terminal "$type" "$project"
   eff="$(agmsg_delivery_effective_modes "$type" "$DELIVERY_TERMINAL")"
-  if [ -n "$DELIVERY_TERMINAL" ]; then
+  if [ "$DELIVERY_TERMINAL_SOURCE" = invalid ]; then
+    echo "modes here: $eff ($DELIVERY_TERMINAL_WHY; the type's own modes, no terminal narrowing)"
+  elif [ -n "$DELIVERY_TERMINAL" ]; then
     echo "modes here: $eff (terminal $DELIVERY_TERMINAL, $DELIVERY_TERMINAL_SOURCE)"
     if [ "$DELIVERY_TERMINAL_SOURCE" = recorded ]; then
       local report

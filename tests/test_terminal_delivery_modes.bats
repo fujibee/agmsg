@@ -158,3 +158,33 @@ _record() {       # this install recorded <terminal> (run/install-terminal)
   run bash "$SCRIPTS/agmsg" delivery modes --type claude-code --project "$PROJECT"
   grep -Fq "terminal claude-desktop, detected" <<<"$output"
 }
+
+@test "invalid record: a record naming a missing driver is reported everywhere, the type's own modes are offered, and the live terminal is never substituted" {
+  _narrow "turn"
+  _under_desktop
+  printf 'missing-driver\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run bash "$SCRIPTS/agmsg" delivery modes --type claude-code --project "$PROJECT"
+  [ "$status" -eq 0 ]
+  grep -Fq "modes: agmsgd monitor turn both off (recorded terminal missing-driver is not available: no terminal driver named 'missing-driver' is installed and trusted; the type's own modes, no terminal narrowing)" <<<"$output"
+  if grep -Fq "detected" <<<"$output"; then return 1; fi
+  run bash "$SCRIPTS/delivery.sh" status claude-code "$PROJECT"
+  grep -Fq "modes here: monitor turn both off (recorded terminal missing-driver is not available" <<<"$output"
+  cd "$PROJECT"
+  run bash "$SCRIPTS/where.sh"
+  [ "$status" -eq 0 ]
+  grep -Fq "record=missing-driver invalid=no terminal driver named 'missing-driver' is installed and trusted" <<<"$output"
+  # set: the problem is said, and only the type's own list is checked.
+  run bash "$SCRIPTS/delivery.sh" set monitor claude-code "$PROJECT"
+  [ "$status" -eq 0 ]
+  grep -Fq "recorded terminal missing-driver is not available" <<<"$output"
+}
+
+@test "invalid record: an empty record is invalid too, not 'no record'" {
+  _under_desktop
+  : > "$TEST_SKILL_DIR/run/install-terminal"
+  run bash "$SCRIPTS/agmsg" delivery modes --type claude-code --project "$PROJECT"
+  grep -Fq "recorded terminal (none named) is not available: the record in run/install-terminal is empty" <<<"$output"
+  cd "$PROJECT"
+  run bash "$SCRIPTS/where.sh"
+  grep -Fq "record=none invalid=the record in run/install-terminal is empty" <<<"$output"
+}

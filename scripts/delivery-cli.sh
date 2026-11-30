@@ -34,6 +34,10 @@ export SKILL_DIR
 # Set by agmsg_delivery_terminal (lib/delivery-terminal.sh).
 DELIVERY_TERMINAL=""
 DELIVERY_TERMINAL_SOURCE=none
+DELIVERY_TERMINAL_WHY=""
+INSTALL_TERMINAL_STATE=absent
+INSTALL_TERMINAL=""
+INSTALL_TERMINAL_WHY=""
 
 _usage() {
   cat >&2 <<'USAGE'
@@ -116,7 +120,9 @@ case "$ACTION" in
         fi ;;
       esac ;;
     esac
-    if [ -n "$DELIVERY_TERMINAL" ]; then
+    if [ "$DELIVERY_TERMINAL_SOURCE" = invalid ]; then
+      echo "modes: $eff ($DELIVERY_TERMINAL_WHY; the type's own modes, no terminal narrowing)"
+    elif [ -n "$DELIVERY_TERMINAL" ]; then
       echo "modes: $eff (terminal $DELIVERY_TERMINAL, $DELIVERY_TERMINAL_SOURCE)"
     else
       echo "modes: $eff (terminal not identified)"
