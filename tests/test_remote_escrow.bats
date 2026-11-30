@@ -653,3 +653,35 @@ plaintext_binding_endpoint() {
   has "$output" "second run ok"
   has "$output" "2 3 "
 }
+
+LIMIT_TEXT='This org is at its terminal limit: 0 of 0 terminals on the free plan. No terminal was added. Open Billing in your agmsg cloud console (localhost:15180) to move to a plan that allows more.'
+
+# limit_refusal_on <route> <connect|pull>: the server answers that one route with a 403 that states a limit.
+limit_refusal_on() {
+  skip_if_no_age
+  if [ "$2" = pull ]; then
+    tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+    start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+      MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_LIMIT_ROUTE="$1" MOCK_LIMIT_SHAPE=flat MOCK_LIMIT_MESSAGE="$LIMIT_TEXT"
+    run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  else
+    start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_LIMIT_ROUTE="$1" MOCK_LIMIT_SHAPE=flat MOCK_LIMIT_MESSAGE="$LIMIT_TEXT"
+    run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  fi
+  stop_engine testteam
+  stop_engine cloned
+  has "$output" "agmsg: $LIMIT_TEXT"
+  has "$output" "HTTP 403"
+}
+
+@test "escrow: a limit refusal on /v1/devices prints the server's message exactly" {
+  limit_refusal_on devices connect
+}
+
+@test "escrow: a limit refusal on /v1/keys/epochs prints the server's message exactly" {
+  limit_refusal_on key-epochs connect
+}
+
+@test "escrow: a limit refusal on /v1/keys/bundle prints the server's message exactly" {
+  limit_refusal_on key-bundle pull
+}

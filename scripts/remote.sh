@@ -850,6 +850,7 @@ _remote_device_activate() {
   secret="${address##*/t/}"; secret="${secret%%/*}"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
   code="$(_remote_http_json_call POST "$origin/v1/device/activate" - "$out" "$secret")" || code="000"
+  case "$code" in 200|204) ;; *) _remote_say_server_message "$(cat "$out" 2>/dev/null || true)" ;; esac
   rm -f "$out"
   case "$code" in
     200|204) return 0 ;;
@@ -900,11 +901,29 @@ _remote_escrow_need_age() {
   return 1
 }
 
-# _remote_escrow_error <status> <body-file> <what> prints one stated line. Only
-# a code shaped like the protocol's own is echoed; the server's text never is.
+# _remote_say_server_message <body-json>
+# A limit the server states (the limit, the count, the step to take) is shown
+# exactly as it came, on its own line before the code line, never paraphrased.
+# Only what makes it safe to print is changed: control characters are dropped,
+# any /t/<secret> path segment is redacted, and it is cut at 1000 characters.
+_remote_say_server_message() {
+  local doc="${1:-}" msg
+  [ -n "$doc" ] || return 0
+  msg="$(_remote_device_field "$doc" '$.error.message')"
+  [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.error_description')"
+  [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.message')"
+  msg="$(printf '%s' "$msg" | LC_ALL=C tr -d '\000-\037\177' | sed -E 's#/t/[^/[:space:]"]+#/t/<redacted>#g' | cut -c1-1000)"
+  [ -n "$msg" ] || return 0
+  echo "agmsg: $msg" >&2
+}
+
+# _remote_escrow_error <status> <body-file> <what> prints the server's stated
+# message (if it sent one) and then one stated line. Only a code shaped like the
+# protocol's own is echoed on the stated line.
 _remote_escrow_error() {
   local status="$1" body="$2" what="$3" doc code
   doc="$(cat "$body" 2>/dev/null || true)"
+  _remote_say_server_message "$doc"
   code="$(_remote_device_field "$doc" '$.error.code')"
   [ -n "$code" ] || code="$(_remote_device_field "$doc" '$.error')"
   case "$code" in
@@ -1235,6 +1254,7 @@ _remote_device_approve() {
   code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
   if [ "$code" != "200" ]; then
     err="$(_remote_device_field "$(cat "$out")" '$.error')"
+    _remote_say_server_message "$(cat "$out" 2>/dev/null || true)"
     rm -f "$body" "$out"
     echo "agmsg: the server did not open an approval (HTTP $code${err:+, $err}); nothing was changed" >&2
     return 1
@@ -1285,6 +1305,7 @@ _remote_device_approve() {
         if [ "$code" = "000" ]; then
           : # a transient network failure: keep waiting until the deadline
         else
+          _remote_say_server_message "$doc"
           rm -f "$body" "$out"
           echo "agmsg: the server refused the approval (HTTP $code${err:+, $err}); nothing was changed" >&2
           return 1

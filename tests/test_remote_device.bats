@@ -816,3 +816,31 @@ STUB
   [ "$(device_state | jq -r '.codes')" = 0 ]
   stop_engine_of cloned
 }
+
+# A limit the server states is shown as it came: the limit, the count and the step to take.
+LIMIT_TEXT='This org is at its terminal limit: 0 of 0 terminals on the free plan. No terminal was added. Open Billing in your agmsg cloud console (localhost:15180) to move to a plan that allows more.'
+
+@test "device connect: a limit refusal on every device route prints the server's message exactly, then the code line" {
+  local route shape
+  for shape in flat nested; do
+    for route in device-code device-token device-activate; do
+      [ -z "$MOCK_PID" ] || ours_mock "$MOCK_PID"
+      MOCK_PID=""
+      start_mock MOCK_FEATURES=device-approval MOCK_LIMIT_ROUTE="$route" MOCK_LIMIT_SHAPE="$shape" MOCK_LIMIT_MESSAGE="$LIMIT_TEXT"
+      run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+      [ "$status" -ne 0 ]
+      has "$output" "agmsg: $LIMIT_TEXT"
+      has "$output" "HTTP 403"
+      lacks "$output" "mocksecret"
+    done
+  done
+}
+
+@test "device connect: the server's message has a capability path redacted" {
+  start_mock MOCK_FEATURES=device-approval MOCK_LIMIT_ROUTE=device-code MOCK_LIMIT_SHAPE=flat \
+    MOCK_LIMIT_MESSAGE="over the cap at /t/mocksecret0123/v1/devices today"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "over the cap at /t/<redacted>/v1/devices today"
+  lacks "$output" "mocksecret"
+}

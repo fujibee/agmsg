@@ -100,6 +100,16 @@ DATA_STATUS = os.environ.get("MOCK_DATA_STATUS", "")
 DATA_BODY = os.environ.get("MOCK_DATA_BODY", "")
 # A status /v1/device/activate answers with instead of activating (empty: activate).
 DEVICE_ACTIVATE_STATUS = os.environ.get("MOCK_DEVICE_ACTIVATE_STATUS", "")
+# A limit refusal on one route: MOCK_LIMIT_ROUTE names it (device-code, device-token,
+# device-activate, devices, key-epochs, key-bundle), MOCK_LIMIT_MESSAGE is the text the
+# server states, MOCK_LIMIT_SHAPE "flat" sends it as {"error": code, "message": text} (the cloud's shape)
+# instead of {"error": {"code", "message"}}. Always HTTP 403, code over_machines_cap.
+LIMIT_ROUTE = os.environ.get("MOCK_LIMIT_ROUTE", "")
+LIMIT_MESSAGE = os.environ.get("MOCK_LIMIT_MESSAGE", "")
+LIMIT_SHAPE = os.environ.get("MOCK_LIMIT_SHAPE", "")
+LIMIT_ROUTES = {"/v1/device/code": "device-code", "/v1/device/token": "device-token",
+                "/v1/device/activate": "device-activate", "/v1/devices": "devices",
+                "/v1/keys/epochs": "key-epochs", "/v1/keys/bundle": "key-bundle"}
 DEVICE_SECRET = "mocksecret0123456789abcdef0123456789abcdef"
 DEVICE_STATE = {"codes": 0, "polls": 0, "activations": 0, "bad_activations": 0, "failed_activations": 0,
                 "last_code_body": None}
@@ -338,8 +348,19 @@ class Handler(BaseHTTPRequestHandler):
             cut = rest.find("/")
             self.path = rest[cut:] if cut != -1 else "/"
 
+    def _limit_refusal(self):
+        if LIMIT_ROUTE and LIMIT_ROUTES.get(self.path) == LIMIT_ROUTE:
+            if LIMIT_SHAPE == "flat":
+                self._send_json(403, {"error": "over_machines_cap", "plan": "free", "kind": "terminal", "limit": 0, "in_use": 0, "message": LIMIT_MESSAGE})
+            else:
+                self._send_json(403, {"error": {"code": "over_machines_cap", "message": LIMIT_MESSAGE}})
+            return True
+        return False
+
     def do_GET(self):
         self._strip_capability_prefix()
+        if self._limit_refusal():
+            return
         # Declared for the whole method: /_test/health-team assigns it, and
         # Python requires the declaration to precede the first mention anywhere
         # in the function — including the read in the /v1/health branch below.
@@ -766,6 +787,8 @@ class Handler(BaseHTTPRequestHandler):
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        if self._limit_refusal():
+            return
 
         # Before routing, on purpose. A capability endpoint is
         # `https://host/t/<token>`, so every request path arrives with that
