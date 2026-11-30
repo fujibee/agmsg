@@ -2,7 +2,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFile, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import process from "node:process";
 import http from "node:http";
@@ -1369,6 +1369,8 @@ export async function verifyAgeHandoff(args) {
     snapshot_sha256: digest,
     epoch_revision: latest.epoch_revision,
     first_key_id: bundle.snapshots[0].history[0].key_id,
+    first_epoch: { key_id: bundle.snapshots[0].history[0].key_id,
+      recipients: bundle.snapshots[0].history[0].recipients },
     snapshot_paths: snapshotPaths,
     identities: identityMappings,
   };
@@ -1376,47 +1378,55 @@ export async function verifyAgeHandoff(args) {
   return result;
 }
 
-// Keeps this machine's copy of every epoch identity of a handed key bundle
-// other than the first, in one operation that first verifies the bundle itself:
+// Puts `sourcePath`'s identity at `destination` only if nothing is there: the
+// file is linked into place, which fails when the name exists, so two writers
+// cannot both succeed with different keys. A name already held for the same key
+// is left alone; held for a different key is an error and is never replaced.
+export async function publishIdentityExclusive(destination, sourcePath) {
+  const incoming = readNativeAgeIdentity(sourcePath);
+  await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+  const temporary = `${destination}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(temporary, `${(await readFile(sourcePath, "utf8")).trim()}\n`, { mode: 0o600, flag: "wx" });
+  try {
+    await link(temporary, destination);
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    if (readNativeAgeIdentity(destination).recipient !== incoming.recipient) {
+      throw new Error(`key id ${basename(destination, ".key")} is already held for a different key`);
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+// Keeps this machine's copy of every epoch identity of a handed key bundle, in one operation that first verifies the bundle itself:
 // the whole snapshot chain (each epoch linked to the one before it), each
 // identity against its epoch's recipient manifest, and the chain's first epoch
 // against the first epoch this team was set up with. Nothing is written unless
 // all of that holds, and a file already held under a key id is never replaced by
-// a different key. The first epoch's identity is imported by `key.sh import`,
-// which is what starts the team's key record; this adds the later ones.
+// a different key. Starting the team's key record (the first epoch, on a team
+// that has none) is `key.sh import`'s job and happens before this.
 export async function installAgeHandoffIdentities(args) {
   const team = requireName(args.team, "team");
   if (!args.bundle) throw new Error("install-age-handoff-identities requires --bundle");
   const scratch = await mkdtemp(join(tmpdir(), "agmsg-handoff-install-"));
   try {
     await chmod(scratch, 0o700);
+    // Everything below is decided from what this one verification read.
     const verified = await verifyAgeHandoff({ team, bundle: args.bundle, "out-dir": scratch, quiet: true });
-    const bundle = parseStrictJson(await readFile(resolve(args.bundle), "utf8"));
     const bytes = await readBoundedAuthorityFile(
       teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
     const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    const current = teamConfig?.remote_key?.current;
-    const first = bundle.snapshots[0]?.history?.[0];
-    if (!current || !first || current.key_id !== first.key_id ||
-        !Array.isArray(first.recipients) || !first.recipients.includes(current.recipient)) {
+    // The first epoch this team was set up with, which stays put when the
+    // current epoch moves on.
+    const anchor = teamConfig?.remote_key?.epochs?.[0];
+    const first = verified.first_epoch;
+    if (!anchor || anchor.key_id !== first.key_id ||
+        !Array.isArray(first.recipients) || !first.recipients.includes(anchor.recipient)) {
       throw new Error("the bundle's first epoch is not the first epoch of this team");
     }
     for (const mapping of verified.identities) {
-      if (mapping.key_id === current.key_id) continue;
-      const incoming = readNativeAgeIdentity(mapping.path);
-      const destination = replacementIdentityPath(team, mapping.key_id);
-      const present = await lstat(destination).then(() => true, () => false);
-      const held = present ? readNativeAgeIdentity(destination) : null;
-      if (held) {
-        if (held.recipient !== incoming.recipient) {
-          throw new Error(`key id ${mapping.key_id} is already held for a different key`);
-        }
-        continue;
-      }
-      await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
-      const temporary = `${destination}.${process.pid}.tmp`;
-      await writeFile(temporary, `${(await readFile(mapping.path, "utf8")).trim()}\n`, { mode: 0o600, flag: "wx" });
-      await rename(temporary, destination);
+      await publishIdentityExclusive(replacementIdentityPath(team, mapping.key_id), mapping.path);
     }
   } finally {
     await rm(scratch, { recursive: true, force: true });

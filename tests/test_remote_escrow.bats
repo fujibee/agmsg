@@ -266,6 +266,15 @@ second_machine_pull() {
   has "$output" "this machine holds the key for its current epoch"
   [ "$(ls "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" | wc -l | tr -d ' ')" = 2 ]
   stop_engine cloned
+  # Installing the same bundle again, with a later epoch current, is a no-op.
+  cfgfile="$TEST_SKILL_DIR/teams/cloned/config.json"
+  second="$(ls "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" | grep -v "^$(jq -r '.remote_key.current.key_id' "$cfgfile").key$" | head -1)"
+  second_recipient="$(age-keygen -y "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$second")"
+  jq --arg k "${second%.key}" --arg r "$second_recipient" '.remote_key.current.key_id=$k | .remote_key.current.recipient=$r' "$cfgfile" > "$cfgfile.new"
+  mv "$cfgfile.new" "$cfgfile"
+  run bash "$SCRIPTS/remote.sh" escrow-install cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
   # A key id already held for a different key is never overwritten.
   later="$(ls -t "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" | head -1)"
   cfgkey="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json")"

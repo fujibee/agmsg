@@ -2651,12 +2651,17 @@ EOF
   if [ -n "$bundle" ]; then
     local configured_identity_args=() first_key_id
     first_key_id="$(_remote_json_field "$handoff_metadata" '$.first_key_id')"
+    # A team that already has a key record (a repeat install, or one whose
+    # current epoch has moved on) is not started again from the first epoch.
+    local have_current
+    have_current="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
+    [ "$have_current" != "null" ] || have_current=""
     for mapping in "${identity_args[@]}"; do
       mapping_key="${mapping%%=*}"
       mapping_path="${mapping#*=}"
       # The chain's first epoch starts the team's key record, as before. The
       # later ones are kept by one operation that verifies the bundle again.
-      if [ "$mapping_key" = "$first_key_id" ]; then
+      if [ "$mapping_key" = "$first_key_id" ] && [ -z "$have_current" ]; then
         grep '^AGE-SECRET-KEY-' "$mapping_path" |
           bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$mapping_key" \
             --identity-stdin || exit 1

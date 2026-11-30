@@ -140,3 +140,30 @@ test("engine start: a team another machine rotated fetches the newer key and loa
     escrowSyncCall: async () => { throw new Error("must not run"); },
   }), /some other fault/);
 });
+
+test("publishIdentityExclusive: two different keys for one key id, only the first is kept", async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const { publishIdentityExclusive } = await import("../scripts/internal/remote-sync.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-excl-"));
+  const make = (name) => {
+    const path = join(dir, name);
+    const out = execFileSync("age-keygen", [], { encoding: "utf8" });
+    writeFileSync(path, out.split("\n").filter((l) => l.startsWith("AGE-SECRET-KEY-")).join("\n") + "\n", { mode: 0o600 });
+    return path;
+  };
+  const a = make("a.key");
+  const b = make("b.key");
+  const destination = join(dir, "keys", "epoch-x.key");
+  const results = await Promise.allSettled([
+    publishIdentityExclusive(destination, a), publishIdentityExclusive(destination, b)]);
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(results.filter((r) => r.status === "rejected").length, 1);
+  const winner = results[0].status === "fulfilled" ? a : b;
+  assert.equal(readFileSync(destination, "utf8"), readFileSync(winner, "utf8"));
+  // The same key again is accepted and changes nothing.
+  await publishIdentityExclusive(destination, winner);
+  assert.equal(existsSync(destination), true);
+});
