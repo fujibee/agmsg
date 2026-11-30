@@ -580,7 +580,7 @@ EOS
   # Without the flag a second, unannounced key is refused, as before.
   run bash -c "printf '%s' '$second' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-two --identity-stdin"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"does not match the current key or an announced rotation"* ]]
+  printf '%s' "$output" | grep -q "does not match the current key or an announced rotation"
   [ ! -f "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-two.key" ]
   # With it the identity is kept under its key id, and the current epoch stays
   # the first one.
