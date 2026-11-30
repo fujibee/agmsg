@@ -78,6 +78,11 @@ RUN_DIR="$SKILL_DIR/run"
 . "$SCRIPT_DIR/lib/shquote.sh"
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib/terminal-registry.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib/delivery-terminal.sh"
+# Set by agmsg_delivery_terminal (lib/delivery-terminal.sh).
+DELIVERY_TERMINAL=""
+DELIVERY_TERMINAL_SOURCE=none
 _agmsg_shq() { agmsg_shq "$1"; }
 
 # Prints the "run this from a normal shell instead" recovery line for a
@@ -827,6 +832,12 @@ do_set() {
       exit 1 ;;
   esac
 
+  # Third: does the TERMINAL this seat runs under carry the mode? A terminal
+  # with no pane and no resident watcher cannot run a Monitor whatever the type
+  # supports. A stated error on a mode the terminal cannot do, before any file is
+  # touched; a terminal that declares no list carries every mode.
+  agmsg_delivery_check_terminal_mode "$MODE" "$TYPE" "$PROJECT" || exit 1
+
   apply_settings "$TYPE" "$PROJECT" "$MODE"
 
   echo "Delivery mode set to '$MODE' for $PROJECT ($TYPE)"
@@ -1011,6 +1022,26 @@ EOF
   agmsg_delivery_runtime_status "$TYPE" "$PROJECT"
 
   print_terminal_status "$SESSION_ID"
+  print_modes_here "$TYPE" "$PROJECT"
+}
+
+# The delivery modes that can be chosen here: the type's list narrowed by the
+# terminal's. Says where the terminal came from, so "detected" (no seat of this
+# project has recorded one yet) is never read as "recorded".
+print_modes_here() {   # <type> <project>
+  local type="$1" project="$2" eff
+  agmsg_delivery_terminal "$type" "$project"
+  eff="$(agmsg_delivery_effective_modes "$type" "$DELIVERY_TERMINAL")"
+  if [ -n "$DELIVERY_TERMINAL" ]; then
+    echo "modes here: $eff (terminal $DELIVERY_TERMINAL, $DELIVERY_TERMINAL_SOURCE)"
+    if [ "$DELIVERY_TERMINAL_SOURCE" = recorded ]; then
+      case "$(agmsg_delivery_record_report "$type" "$project")" in
+        *mismatch=*) echo "note: this session is not under the recorded terminal ($(agmsg_delivery_record_report "$type" "$project" | sed 's/^record=[^ ]* //')); nothing was switched" ;;
+      esac
+    fi
+  else
+    echo "modes here: $eff (terminal not identified)"
+  fi
 }
 
 kill_all_watchers() {

@@ -48,6 +48,11 @@ set -euo pipefail
 #     "no pane" — that claim requires resolved=true. There is no terminal to
 #     report capabilities for here, so none are printed.
 #
+# When a seat of this type and project has a placement record, the line ends with
+#   record=<terminal>                                          (it agrees with the live one)
+#   record=<terminal> mismatch=recorded:<terminal>,live:<terminal>
+# It is a report: nothing switches to the live answer.
+#
 # `capabilities` (#1082) is the resolved driver's own manifest ceiling
 # (terminal.conf's `capabilities=`), space-separated, verbatim — not a
 # restatement written by hand in some doc that can drift from it. A verb
@@ -64,6 +69,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib/terminal-registry.sh"
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib/team-status.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib/type-registry.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib/detect-cli-type.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib/delivery-terminal.sh"
+SKILL_DIR="${SKILL_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 
 if [ "$#" -gt 1 ]; then
   {
@@ -99,8 +111,13 @@ id="${resolved#*$'\t'}"
 # reason to withhold it.
 capabilities="$(agmsg_terminal_get "$terminal" capabilities 2>/dev/null || true)"
 
+# The terminal this project's seat recorded, against the live one. Only said when
+# a record exists, so a session that never recorded one prints what it always did.
+record_report="$(agmsg_delivery_record_report "$(agmsg_detect_cli_type 2>/dev/null || true)" "$(pwd)" 2>/dev/null || true)"
+record_suffix="${record_report:+ $record_report}"
+
 if [ "$id" = '-' ]; then
-  printf 'resolved=true placement=none reason=no_addressable_pane terminal=%s capabilities=%s\n' "$terminal" "$capabilities"
+  printf 'resolved=true placement=none reason=no_addressable_pane terminal=%s capabilities=%s%s\n' "$terminal" "$capabilities" "$record_suffix"
   exit 0
 fi
 
@@ -109,5 +126,5 @@ fi
 # whether this session has a pane, which the branch above already settled.
 location="$(agmsg_team_location "$terminal" "$id")"
 container="${location##*$'\t'}"
-printf 'resolved=true placement=%s:%s terminal=%s container=%s capabilities=%s\n' "$terminal" "$id" "$terminal" "$container" "$capabilities"
+printf 'resolved=true placement=%s:%s terminal=%s container=%s capabilities=%s%s\n' "$terminal" "$id" "$terminal" "$container" "$capabilities" "$record_suffix"
 exit 0
