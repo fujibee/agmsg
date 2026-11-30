@@ -1465,8 +1465,15 @@ try:
 except Exception:
     pass
 ' "$SKILL_DIR/teams/$_agmsg_resume_team/config.json" 2>/dev/null)" = age-v1 ] || continue
-      "$SKILL_DIR/scripts/remote.sh" status "$_agmsg_resume_team" 2>/dev/null \
-        | grep -q 'last fatal: connected team endpoint is refused' || continue
+      # Read to the end, then match: `status | grep -q` would close the pipe at
+      # the first match, the status still writing after it would die of
+      # SIGPIPE, and under pipefail the pipeline would fail -- dropping the
+      # very team this is looking for (review).
+      _agmsg_resume_status="$("$SKILL_DIR/scripts/remote.sh" status "$_agmsg_resume_team" 2>/dev/null || true)"
+      case "$_agmsg_resume_status" in
+        *'last fatal: connected team endpoint is refused'*) ;;
+        *) continue ;;
+      esac
       AGMSG_RESUME_TEAMS="$AGMSG_RESUME_TEAMS
 $_agmsg_resume_team"
     done < <("$SKILL_DIR/scripts/remote.sh" status --json 2>/dev/null | python3 -c '
@@ -1480,7 +1487,7 @@ for line in sys.stdin:
         print(row.get("local_team", ""))
 ' 2>/dev/null || true)
   fi
-  unset _agmsg_resume_team
+  unset _agmsg_resume_team _agmsg_resume_status
   # The lock is taken first and held through the move: the lock database moves
   # with run/ by rename, so it is the same file at both paths and a second
   # install, update or uninstall waits (or refuses on the unfinished record)

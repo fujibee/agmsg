@@ -1448,6 +1448,38 @@ _resume_fixture() {  # $1 = last fatal message
   grep -qF "connected (engine running, pid $pid)" <<<"$output"
 }
 
+@test "install --update: the resume finds the team even when status keeps writing after the refusal line" {
+  # The match must not depend on the reader closing early: `status | grep -q`
+  # under pipefail let the writer die of SIGPIPE after the match and dropped
+  # the team (review). The status of the install being updated is made to
+  # write 128 KiB after the refusal line -- more than a pipe holds -- so a
+  # reader that stops at the match would always lose it.
+  _resume_fixture 'connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`.'
+  mv "$SK/scripts/remote.sh" "$SK/scripts/remote-real.sh"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'real="$(dirname "$0")/remote-real.sh"' \
+    'if [ "${1:-}" = status ] && [ "${2:-}" = testteam ]; then' \
+    '  bash "$real" "$@" || exit $?' \
+    '  i=0; while [ "$i" -lt 2048 ]; do printf "%064d\n" "$i"; i=$((i + 1)); done' \
+    '  exit 0' \
+    'fi' \
+    'exec bash "$real" "$@"' > "$SK/scripts/remote.sh"
+  chmod +x "$SK/scripts/remote.sh"
+  run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+  [ "$(printf '%s\n' "$output" | wc -l)" -gt 2048 ]
+
+  run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
+  [ "$status" -eq 0 ]
+  grep -qF "resuming the sync engine for 'testteam'" <<<"$output"
+  [ -n "$pid" ]
+  kill -0 "$pid"
+}
+
 @test "install --update: an engine stopped for any other reason is left stopped" {
   _resume_fixture 'sync configuration does not match the connected team binding'
   run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
