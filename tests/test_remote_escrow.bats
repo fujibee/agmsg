@@ -242,6 +242,32 @@ second_machine_pull() {
   stop_engine cloned
 }
 
+@test "escrow pull: after a rotation on the first machine, a new machine takes every epoch and reads old and new messages" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json" 2>/dev/null || true)"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  local waited=0
+  while [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" != 2 ] && [ "$waited" -lt 60 ]; do
+    waited=$((waited + 1))
+    bash "$SCRIPTS/remote.sh" escrow-sync testteam >/dev/null 2>&1 || true
+    read -r -t 1 < /dev/zero 2>/dev/null || true
+  done
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 2 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  has "$output" "The team key came from the server's escrow."
+  lacks "$output" "refusing to import"
+  has "$output" "this machine holds the key for its current epoch"
+  [ "$(ls "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" | wc -l | tr -d ' ')" = 2 ]
+  stop_engine cloned
+}
+
 @test "escrow pull: a digest the server reports that is not the bundle's installs nothing" {
   skip_if_no_age
   second_machine_pull MOCK_ESCROW_BUNDLE_DIGEST=wrong
@@ -256,6 +282,8 @@ second_machine_pull() {
   skip_if_no_age
   second_machine_pull MOCK_ESCROW_TAMPER=identity
   has "$output" "its key could not be installed from the server"
+  lacks "$output" "holds the key for its current epoch"
+  has "$output" "This team is local but locked."
   [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" ]
   [ ! -f "$TEST_SKILL_DIR/run/remote-sync.cloned.pid" ]
 }

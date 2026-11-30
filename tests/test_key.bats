@@ -571,6 +571,29 @@ EOS
   [ -f "$identity" ]
 }
 
+@test "key import --chain-member: a joining machine keeps every epoch of a verified chain, not only the first" {
+  skip_if_no_age
+  first=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  second=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  run bash -c "printf '%s' '$first' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-one --chain-member --identity-stdin"
+  [ "$status" -eq 0 ]
+  # Without the flag a second, unannounced key is refused, as before.
+  run bash -c "printf '%s' '$second' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-two --identity-stdin"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not match the current key or an announced rotation"* ]]
+  [ ! -f "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-two.key" ]
+  # With it the identity is kept under its key id, and the current epoch stays
+  # the first one.
+  run bash -c "printf '%s' '$second' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-two --chain-member --identity-stdin"
+  [ "$status" -eq 0 ]
+  [ -f "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-two.key" ]
+  config="$SCRIPTS/../teams/testteam/config.json"
+  [ "$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$config")') AS TEXT), '\$.remote_key.current.key_id');")" = "epoch-one" ]
+  # The flag does not stand in for a key id.
+  run bash -c "printf '%s' '$second' | bash '$SCRIPTS/key.sh' import testteam --chain-member --identity-stdin"
+  [ "$status" -ne 0 ]
+}
+
 @test "key import: rejects an authority key id absent from announced rotations" {
   skip_if_no_age
   bash "$SCRIPTS/key.sh" generate testteam
