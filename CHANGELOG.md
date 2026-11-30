@@ -4,6 +4,28 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.3] - 2026-11-30
+
+### Changed
+- remote: the plaintext-address rule is decided by the address alone, before any request, for `connect`, `pull`, `set-endpoint` and every sync cycle, and for every team, encrypted or not. `http://` is accepted to a local, LAN or Tailscale address (loopback, 10/8, 172.16/12, 192.168/16, link-local, `fc00::/7`, `100.64/10`, `*.ts.net`); any other `http://` address is refused with the reason. **Upgrade note:** an encrypted (age-v1) team that an earlier version connected to an internet `http://` address stops syncing; `remote status` shows `last fatal: connected team endpoint is refused`. Move it with `remote.sh set-endpoint --endpoint <url> <team>` to an `https://` address or a local or tailnet one (#2111)
+- remote: plaintext `http://` to a Tailscale address (`100.64/10`) or MagicDNS name (`*.ts.net`) is accepted (#2112)
+
+### Fixed
+- remote: on a team with many members and a large history, the sync engine no longer holds the message store long enough to make `send` fail with "the message store is busy". Each cycle's read-frontier step took members x messages (about 8 s at 64 members and 48,766 messages) and now takes a fraction of a second, with the same frontiers (#2119)
+- seats: a seat that proves it is itself puts its own registration, project hook and delivery state right (#2102)
+- agmsgd: one record decides whether a Claude Code seat can be reached, and a seat with none repairs itself (#2097)
+- where: `where <team> <member>` is refused instead of answering with this session's own placement (#2100)
+- uninstall: asks before removing anything, and changes nothing without a yes (#2057); after a full removal the emptied state directory is removed too (#2077)
+- install: a relocated install stays off the real Codex config (#2071)
+- Codex: a sandboxed seat's pane is recorded from agmsgd, and slow-launch TUIs are found (#2052)
+- the agent is told to show the locate token, and waits for a session rename to land (#2068)
+- grok: a session's leader connection is found on Linux hosts that hide socket addresses (#2107)
+- antigravity: the idle placeholder is recognized in 24-bit gray (#2104)
+- server: the build replaces dist/migrations instead of copying into it (#2094)
+- tests: a fixture never inherits the developer's terminal or agent session (#2103); remote_sync_engine.test.mjs says why it ended when it ends early (#2101); the #1941 launcher is signalled only after `sync start` has returned (#2073); the #2030/#2035 connect tests stop the sync engine before rewriting the roster journal it appends to (#2122)
+
+[1.9.3]: https://github.com/fujibee/agmsg/compare/v1.9.2...v1.9.3
+
 ## [1.9.2] - 2026-11-27
 
 ### Fixed
