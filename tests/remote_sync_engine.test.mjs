@@ -4724,6 +4724,51 @@ test("pull bootstrap dispatches a real mixed roster and message page", async () 
   assert.equal(result.age_v1_envelopes, 1);
 });
 
+test("pull bootstrap refuses an endpoint outside the allowlist before any request (#2111)", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  let snapshotCalled = false;
+  await assert.rejects(
+    pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://198.51.100.1/t/mocksecret" }, {
+      publicSnapshotCall: async () => { snapshotCalled = true; throw new Error("should not be called"); },
+    }),
+    /--endpoint must be https:\/\//,
+  );
+  assert.equal(snapshotCalled, false);
+});
+
+// validateEndpoint() refuses for several distinct reasons (control characters,
+// userinfo, an IPv6 zone index, an address outside the allowlist, ...), and
+// each one is a different sentence. A generic replacement message here would
+// make every one of those reasons read the same, so this drives a refusal
+// reason that is NOT "must start with https" and checks that reason, not just
+// any rejection, comes out of pullBootstrap.
+test("pull bootstrap passes through validateEndpoint's own refusal reason, not a generic one (#2114)", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  let snapshotCalled = false;
+  await assert.rejects(
+    pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://[fe80::1%eth0]:8787" }, {
+      publicSnapshotCall: async () => { snapshotCalled = true; throw new Error("should not be called"); },
+    }),
+    /zone index/,
+  );
+  assert.equal(snapshotCalled, false);
+});
+
+test("pull bootstrap still accepts a private-network (LAN/loopback-style) http endpoint", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const result = await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://192.168.1.50:8787" }, {
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: [],
+    }),
+    requestPublicCall: async () => ({ messages: [], next_after: "0", has_more: false }),
+    driverCall: async () => [{ type: "sync_apply_result", transport_cursor: "0", corrupt_count: 0 }],
+    eventCall: async () => {},
+  });
+  assert.equal(result.team_id, teamId);
+});
+
 function sealedRosterSnapshotBlob(teamId, epoch, seq, members) {
   return sealRosterSnapshot({
     teamId, epoch, sequence: seq, cipher: "none", maxBlobBytes: 1_048_576,

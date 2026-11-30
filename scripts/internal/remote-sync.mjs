@@ -4991,6 +4991,12 @@ export async function pullBootstrap(args, dependencies = {}) {
   // An address that is itself a credential arrives in the environment, not in argv.
   const serverUrl = args.endpoint ?? process.env.AGMSG_REMOTE_ENDPOINT ?? "";
   if (!serverUrl) throw new Error("endpoint is required");
+  // Decided by the address alone, before any request (the same rule
+  // connect/pull's shell wrapper applies): a plain-http address to an
+  // internet host is refused here too, so this entry point is safe to call
+  // on its own, not just safe behind remote.sh's own check.
+  const endpointCheck = validateEndpoint(serverUrl);
+  if (!endpointCheck.ok) throw new Error(endpointCheck.message);
   const limit = Number(args.limit ?? 1000);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
 

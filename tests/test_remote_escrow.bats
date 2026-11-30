@@ -437,6 +437,70 @@ path_without_age() {
   has "$output" "unknown escrow-sync option"
 }
 
+# A binding whose endpoint was changed to a plain-http address outside the
+# allowlist since it was recorded (the same case #2067 covers for sync start):
+# escrow-publish, escrow-sync and escrow-install each read the endpoint
+# straight out of the binding, so each must refuse it the same way, before
+# any request. 0.0.0.0 on the mock's OWN port, not an unrelated address: it
+# is refused by validateEndpoint exactly like an internet host, but still
+# reaches the same listening mock, so a guard that let the request through
+# would be caught by the "no counter moved" assertions below, not hidden by
+# the endpoint simply being unreachable either way.
+plaintext_binding_endpoint() {
+  local team="$1" port
+  port="$(cat "$TEST_SKILL_DIR/server.port")"
+  jq ".remote_binding.endpoint = \"http://0.0.0.0:$port/t/mocksecret\"" \
+    "$TEST_SKILL_DIR/teams/$team/config.json" > "$TEST_SKILL_DIR/teams/$team/config.json.tmp"
+  mv "$TEST_SKILL_DIR/teams/$team/config.json.tmp" "$TEST_SKILL_DIR/teams/$team/config.json"
+}
+
+@test "escrow publish: a binding endpoint outside the allowlist is refused before any request" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  before="$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')"
+  plaintext_binding_endpoint testteam
+  run bash "$SCRIPTS/remote.sh" escrow-publish testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'must be https://' <<<"$output"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')" = "$before" ]
+}
+
+@test "escrow sync: a binding endpoint outside the allowlist is refused before any request, with and without --fetch" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  bundle_gets_before="$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')"
+  epoch_posts_before="$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')"
+  plaintext_binding_endpoint testteam
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'must be https://' <<<"$output"
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam --fetch
+  [ "$status" -ne 0 ]
+  grep -qF 'must be https://' <<<"$output"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = "$bundle_gets_before" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')" = "$epoch_posts_before" ]
+}
+
+@test "escrow install: a binding endpoint outside the allowlist is refused before any request" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  before="$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')"
+  plaintext_binding_endpoint testteam
+  run bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'must be https://' <<<"$output"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = "$before" ]
+}
+
 @test "key rotate: on a device-approved team it says the key reaches the server, and still shows the manual way" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
