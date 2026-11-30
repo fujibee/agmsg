@@ -14,7 +14,7 @@ The shared file imports the existing `canonicalJson`, `ageSnapshotDigest`, and `
 
 Export `createFixture({baseUrl})`. Return `primary`, `foreign`, and `revoked` identities with the same capability URL, team ID, and device ID fields as the accounts fixture. `primary` and `foreign` additionally require `label`, `devicePubkey` (a real age recipient), and `deviceIdentity` (its matching private age identity). Both are activated original claimants of their separately owned teams, with registered devices. The primary team starts with no escrowed epochs; never point the suite at an existing user's team. The revoked fixture names a previously activated, revoked capability. Setup owns any claim creation, device registration prerequisites, and database isolation.
 
-Also return `unregistered: {capabilityUrl}`: a live, activated capability authorized for the primary team, but with no registered device recipient. Both key routes must refuse it with 403 `forbidden`, rather than confusing the missing registration with an invalid capability.
+Also return `unregistered: {capabilityUrl, deviceId, label, devicePubkey, deviceIdentity}`: a second approved device of the primary team (not the claimant): a live, activated capability authorized for the primary team, with a real age key of its own, but with no registered device recipient. Both key routes must refuse it with 403 `forbidden`, rather than confusing the missing registration with an invalid capability. Late in the run the suite registers it with the body the client sends (`device-registration-body.json`) and requires the same retained bundle sealed to its own recipient, so a server that only knows the claimant fails there.
 
 The required callbacks are:
 

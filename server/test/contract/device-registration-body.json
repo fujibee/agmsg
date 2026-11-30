@@ -1,0 +1,8 @@
+{
+  "comment": "The body of POST /v1/devices the agmsg client (scripts/remote.sh, _remote_escrow_register_device) sends with the approved capability as a bearer secret. tests/test_remote_escrow.bats runs the real client and fails if what it sent differs from this file; keys.contract.mjs sends it for a second approved device. $TEAM, $RECIPIENT and $MACHINE stand for the team id, the device's age recipient and its label.",
+  "body": {
+    "team_id": "$TEAM",
+    "device_pubkey": "$RECIPIENT",
+    "label": "$MACHINE"
+  }
+}
