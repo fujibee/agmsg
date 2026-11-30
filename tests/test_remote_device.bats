@@ -221,12 +221,12 @@ marker_dir() {
   [ "$(device_state | jq -r '.last_code_body | has("env_markers")')" = "false" ]
 }
 
-@test "device connect: sends no env_markers when none matches" {
+@test "device connect: sends env_markers as an empty array when none matches, to a server that lists env-markers" {
   printf 'hosted dir %s\n' "$BATS_TEST_TMPDIR/not-there" > "$SCRIPTS/drivers/env-markers.conf"
   start_mock MOCK_FEATURES=device-approval,env-markers
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
-  [ "$(device_state | jq -r '.last_code_body | has("env_markers")')" = "false" ]
+  [ "$(device_state | jq -c '.last_code_body.env_markers')" = '[]' ]
 }
 
 @test "env markers: a list line that does not parse is skipped, a repeat is sent once" {

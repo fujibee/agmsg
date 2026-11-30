@@ -1207,13 +1207,18 @@ _remote_device_approve() {
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
   # The ids of the environment markers that matched here, only to a server that
-  # lists "env-markers": an older one refuses a field it does not know.
+  # lists "env-markers": an older one refuses a field it does not know. Sent
+  # even when nothing matched (as an empty array) -- the cloud's absent-field
+  # rule (#602) reads a missing field as a pre-1.10 client that is always-on,
+  # so a 1.10 terminal with no marker must still say so explicitly (#2124).
   markers_json=""
-  markers="$(agmsg_env_markers)"
-  if [ -n "$markers" ] && _remote_server_lists_feature "$origin" env-markers; then
-    while IFS= read -r marker; do
-      markers_json="${markers_json:+$markers_json,}\"$marker\""
-    done <<< "$markers"
+  if _remote_server_lists_feature "$origin" env-markers; then
+    markers="$(agmsg_env_markers)"
+    if [ -n "$markers" ]; then
+      while IFS= read -r marker; do
+        markers_json="${markers_json:+$markers_json,}\"$marker\""
+      done <<< "$markers"
+    fi
     markers_json=",\"env_markers\":[$markers_json]"
   fi
   # The team the machine joins, when it is already known (connect knows its own
