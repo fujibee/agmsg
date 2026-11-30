@@ -362,11 +362,21 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
       forbiddenText.add(second.deviceIdentity);
       const body = JSON.parse(JSON.stringify(DEVICE_REGISTRATION_BODY).replaceAll("$TEAM", fixture.primary.teamId)
         .replaceAll("$RECIPIENT", second.devicePubkey).replaceAll("$MACHINE", second.label));
+      // The client never sends or keeps a device id (it reads only the status of
+      // this call), so a server that assigns the id at registration is as valid as
+      // one whose fixture knew it up front. The id of the first answer is the
+      // device's id: a fixture that did name one must get exactly that, and the
+      // repeat must return the same one, never the claimant's.
+      let registeredId = null;
       for (let index = 0; index < 2; index++) {
         const response = await device(unregistered, { method: "POST", body });
         assert.equal(response.status, 201, "a second approved device of the team must be able to register its recipient");
         object(response.body, ["device_id"], "registered device");
-        assert.ok(response.body.device_id === second.deviceId, "registration must name the second device, not the claimant");
+        nonempty(response.body.device_id, "registered device id");
+        assert.ok(response.body.device_id !== fixture.primary.deviceId, "registration must name the second device, not the claimant");
+        if (typeof second.deviceId === "string" && second.deviceId.length > 0) assert.ok(response.body.device_id === second.deviceId, "registration must name the fixture's second device");
+        if (registeredId === null) registeredId = response.body.device_id;
+        assert.ok(response.body.device_id === registeredId, "registering again must return the same device id");
         noStore(response); noSecretEcho(response);
       }
       await bundle(retained, unregistered, second.deviceIdentity);
