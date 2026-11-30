@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - grok: a session's leader connection is found on Linux hosts that hide socket addresses (#2107)
 - antigravity: the idle placeholder is recognized in 24-bit gray (#2104)
 - server: the build replaces dist/migrations instead of copying into it (#2094)
-- tests: a fixture never inherits the developer's terminal or agent session (#2103); remote_sync_engine.test.mjs says why it ended when it ends early (#2101); the #1941 launcher is signalled only after `sync start` has returned (#2073)
+- tests: a fixture never inherits the developer's terminal or agent session (#2103); remote_sync_engine.test.mjs says why it ended when it ends early (#2101); the #1941 launcher is signalled only after `sync start` has returned (#2073); the #2030/#2035 connect tests stop the sync engine before rewriting the roster journal it appends to (#2122)
 
 [1.9.3]: https://github.com/fujibee/agmsg/compare/v1.9.2...v1.9.3
 
