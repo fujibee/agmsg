@@ -185,7 +185,7 @@ test('named states: the server\'s refusal, a removed device, a limit and a key w
   assert.equal(h.state().state, 'removed');
   assert.match(h.state().reason, /removed by the server/);
   assert.match(h.state().reason, /remote\.sh connect or pull/);
-  // koit's decision: a device the server removed stops for good.
+  // A device the server removed stops for good.
   assert.deepEqual(child.kills, ['SIGTERM']);
 });
 
