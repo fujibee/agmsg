@@ -140,3 +140,55 @@ test("engine start: a team another machine rotated fetches the newer key and loa
     escrowSyncCall: async () => { throw new Error("must not run"); },
   }), /some other fault/);
 });
+
+test("publishIdentityExclusive: two different keys for one key id, only the first is kept", async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const { publishIdentityExclusive } = await import("../scripts/internal/remote-sync.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-excl-"));
+  const make = (name) => {
+    const path = join(dir, name);
+    const out = execFileSync("age-keygen", [], { encoding: "utf8" });
+    writeFileSync(path, out.split("\n").filter((l) => l.startsWith("AGE-SECRET-KEY-")).join("\n") + "\n", { mode: 0o600 });
+    return path;
+  };
+  const a = make("a.key");
+  const b = make("b.key");
+  const destination = join(dir, "keys", "epoch-x.key");
+  const results = await Promise.allSettled([
+    publishIdentityExclusive(destination, a), publishIdentityExclusive(destination, b)]);
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(results.filter((r) => r.status === "rejected").length, 1);
+  const winner = results[0].status === "fulfilled" ? a : b;
+  assert.equal(readFileSync(destination, "utf8"), readFileSync(winner, "utf8"));
+  // The same key again is accepted and changes nothing.
+  await publishIdentityExclusive(destination, winner);
+  assert.equal(existsSync(destination), true);
+});
+
+test("keyRotationPending: a rotation announced but not yet in force holds new sealing, and clears once it is", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { keyRotationPending } = await import("../scripts/internal/remote-sync.mjs");
+  const root = mkdtempSync(join(tmpdir(), "agmsg-pending-"));
+  mkdirSync(join(root, "teams", "t"), { recursive: true });
+  const previous = { teams: process.env.AGMSG_TEAMS_DIR, skill: process.env.SKILL_DIR, home: process.env.AGMSG_HOME };
+  process.env.AGMSG_TEAMS_DIR = join(root, "teams");
+  process.env.SKILL_DIR = root;
+  try {
+    const config = { local_team: "t", cipher_profile: "age-v1", age_v1: { epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1" }] }] } };
+    assert.equal(await keyRotationPending(config), false);
+    writeFileSync(join(root, "teams", "t", "roster.jsonl"),
+      '{"type":"key_rotated","id":"x","epoch":"1","key_id":"k","fingerprint":"f"}\n');
+    assert.equal(await keyRotationPending(config), true);
+    config.age_v1_runtime_history = [{ epoch_revision: "1", effective_from_seq: "7" }];
+    assert.equal(await keyRotationPending(config), false);
+  } finally {
+    for (const [key, value] of [["AGMSG_TEAMS_DIR", previous.teams], ["SKILL_DIR", previous.skill]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});

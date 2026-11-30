@@ -2,7 +2,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import process from "node:process";
 import http from "node:http";
@@ -71,6 +71,7 @@ function usage() {
   remote-sync.sh verify-age-snapshot --team NAME --age-snapshot FILE
   remote-sync.sh export-age-handoff --team NAME --out FILE
   remote-sync.sh verify-age-handoff --team NAME --bundle FILE --out-dir DIRECTORY
+  remote-sync.sh install-age-handoff-identities --team NAME --bundle FILE
   remote-sync.sh escrow-epoch-body --epoch N --key-id ID --recipient AGE1 --identity FILE --snapshot FILE
   remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
   remote-sync.sh once --team NAME [--limit N]
@@ -522,6 +523,30 @@ async function journalKeyRotations(config) {
     .map((record) => ({ ...record, server_seq: sequences.get(record.id) }))
     .sort((left, right) => BigInt(left.server_seq) < BigInt(right.server_seq) ? -1 :
       BigInt(left.server_seq) > BigInt(right.server_seq) ? 1 : 0);
+}
+
+// Whether this machine has announced (or been told of) a key rotation that is
+// not yet in force here. While one is pending, new messages are not sealed: the
+// storage driver seals a row the first time it prepares it and keeps that seal,
+// so a row sealed now would carry the old key into positions where the new key
+// is required, and every machine (this one included) would quarantine it. They
+// are sealed on a later cycle, once the rotation is active.
+export async function keyRotationPending(config) {
+  if (config.cipher_profile !== "age-v1" || !config.age_v1) return false;
+  let text;
+  try {
+    text = await readFile(rosterJournalPath(config.local_team), "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+  if (!text.includes('"key_rotated"')) return false;
+  const history = ageHistory(config);
+  const revision = BigInt(history.at(-1)?.epoch_revision ?? "0");
+  return parseStrictJsonl(text).some((record) => {
+    if (record.type !== "key_rotated") return false;
+    try { return BigInt(record.epoch) > revision; } catch { return false; }
+  });
 }
 
 export async function activateKeyRotations(config) {
@@ -1367,11 +1392,69 @@ export async function verifyAgeHandoff(args) {
     type: "age_handoff_verified",
     snapshot_sha256: digest,
     epoch_revision: latest.epoch_revision,
+    first_key_id: bundle.snapshots[0].history[0].key_id,
+    first_epoch: { key_id: bundle.snapshots[0].history[0].key_id,
+      recipients: bundle.snapshots[0].history[0].recipients },
     snapshot_paths: snapshotPaths,
     identities: identityMappings,
   };
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  if (!args.quiet) process.stdout.write(`${JSON.stringify(result)}\n`);
   return result;
+}
+
+// Puts `sourcePath`'s identity at `destination` only if nothing is there: the
+// file is linked into place, which fails when the name exists, so two writers
+// cannot both succeed with different keys. A name already held for the same key
+// is left alone; held for a different key is an error and is never replaced.
+export async function publishIdentityExclusive(destination, sourcePath) {
+  const incoming = readNativeAgeIdentity(sourcePath);
+  await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+  const temporary = `${destination}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(temporary, `${(await readFile(sourcePath, "utf8")).trim()}\n`, { mode: 0o600, flag: "wx" });
+  try {
+    await link(temporary, destination);
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    if (readNativeAgeIdentity(destination).recipient !== incoming.recipient) {
+      throw new Error(`key id ${basename(destination, ".key")} is already held for a different key`);
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+// Keeps this machine's copy of every epoch identity of a handed key bundle, in one operation that first verifies the bundle itself:
+// the whole snapshot chain (each epoch linked to the one before it), each
+// identity against its epoch's recipient manifest, and the chain's first epoch
+// against the first epoch this team was set up with. Nothing is written unless
+// all of that holds, and a file already held under a key id is never replaced by
+// a different key. Starting the team's key record (the first epoch, on a team
+// that has none) is `key.sh import`'s job and happens before this.
+export async function installAgeHandoffIdentities(args) {
+  const team = requireName(args.team, "team");
+  if (!args.bundle) throw new Error("install-age-handoff-identities requires --bundle");
+  const scratch = await mkdtemp(join(tmpdir(), "agmsg-handoff-install-"));
+  try {
+    await chmod(scratch, 0o700);
+    // Everything below is decided from what this one verification read.
+    const verified = await verifyAgeHandoff({ team, bundle: args.bundle, "out-dir": scratch, quiet: true });
+    const bytes = await readBoundedAuthorityFile(
+      teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
+    const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    // The first epoch this team was set up with, which stays put when the
+    // current epoch moves on.
+    const anchor = teamConfig?.remote_key?.epochs?.[0];
+    const first = verified.first_epoch;
+    if (!anchor || anchor.key_id !== first.key_id ||
+        !Array.isArray(first.recipients) || !first.recipients.includes(anchor.recipient)) {
+      throw new Error("the bundle's first epoch is not the first epoch of this team");
+    }
+    for (const mapping of verified.identities) {
+      await publishIdentityExclusive(replacementIdentityPath(team, mapping.key_id), mapping.path);
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 export async function verifyAgeSnapshot(args) {
@@ -3745,8 +3828,10 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // Only the storage driver is told what to leave out, and only when there is
     // something: its input is otherwise byte-for-byte what it always was.
     const plan = skipPlan(skips);
-    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? prepareInput :
-      [{ ...prepareInput[0],
+    const rotationPending = writeProfile.eligible && await keyRotationPending(config);
+    const storageBase = rotationPending ? [{ ...prepareInput[0], allow_new: false }] : prepareInput;
+    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? storageBase :
+      [{ ...storageBase[0],
         ...(plan.positions.length > 0 ? { skip_positions: plan.positions } : {}),
         ...(plan.recheck.length > 0 ? { recheck_positions: plan.recheck } : {}) }];
     const [prepared, rosterPrepared] = await Promise.all([
@@ -3775,11 +3860,16 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       .map((record) => ({ ...record, sync_axis: "roster" }));
     const rotationIndex = rosterCandidates.findIndex((record) =>
       record.projection?.kind === "key_rotated");
-    candidates = (rotationIndex === -1 ? [
-      ...rosterCandidates,
-      ...prepared.filter((record) => record.type === "sync_push_candidate")
-        .map((record) => ({ ...record, sync_axis: "messages" })),
-    ] : rosterCandidates.slice(0, rotationIndex + 1)).slice(0, pushLimit);
+    const messageCandidates = prepared.filter((record) => record.type === "sync_push_candidate")
+      .map((record) => ({ ...record, sync_axis: "messages" }));
+    // Rows already sealed to the old key go out BEFORE the announcement: they
+    // then sit ahead of the position where the new key takes over and stay
+    // valid. Only when none is left does the announcement go, alone; nothing new
+    // was sealed in the meantime (the storage driver was told not to), and what
+    // is written afterwards is sealed to the new key once it is in force.
+    candidates = (rotationIndex === -1 ? [...rosterCandidates, ...messageCandidates] :
+      messageCandidates.length > 0 ? [...rosterCandidates.slice(0, rotationIndex), ...messageCandidates] :
+        rosterCandidates.slice(0, rotationIndex + 1)).slice(0, pushLimit);
     if (!state) throw new Error("driver omitted sync_state");
     sequence(state.transport_cursor, "transport_cursor");
     await eventCall("push.prepared", { count: candidates.length, local_positions: candidates.map((item) => item.local_position),
@@ -3903,6 +3993,15 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // failing path above reports through note().
     await note(eventCall, "push.posted", { count: posted.acks.length });
     await reportAcks(eventCall, await recordAcks(posted.acks));
+    // This machine's own rotation announcement is now confirmed at a server
+    // sequence. It comes back in the pull below as a row this machine already
+    // holds (reconciled), which never activates anything, so without this the
+    // new epoch would stay unused until the engine restarted: the next message
+    // is sealed to the old key at a position where the new one is in force, and
+    // every machine quarantines it, this one included.
+    if (candidates.some((candidate) => candidate.projection?.kind === "key_rotated")) {
+      await activateKeyRotationsCall(config);
+    }
   }
   // A full push page (and eligible) means at least a full page was available,
   // so the loop treats it as "more remains" and stays in catch-up. An exactly-
@@ -5544,7 +5643,7 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
-        "verify-age-handoff", "once", "run", "reprocess", "resync",
+        "verify-age-handoff", "install-age-handoff-identities", "once", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint",
         "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
     throw new Error(usage());
@@ -5560,6 +5659,7 @@ async function main() {
     return;
   }
   if (command === "verify-age-handoff") { await verifyAgeHandoff(args); return; }
+  if (command === "install-age-handoff-identities") { await installAgeHandoffIdentities(args); return; }
   // Before any local team exists, so neither can go through loadConfig.
   if (command === "resolve-team") { await resolveTeam(args); return; }
   if (command === "pull-bootstrap") { await pullBootstrap(args); return; }

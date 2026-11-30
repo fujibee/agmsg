@@ -2278,11 +2278,13 @@ cmd_pull() {
   # a handed bundle (unlock); every check there applies, and nothing is
   # installed unless all of them pass. A manual end-to-end team never takes a
   # key from the server: this runs only for a team pulled by device approval.
+  local escrow_refused=0
   if [ "$device_pulled" -eq 1 ] && [ "$binding_cipher" = "age-v1" ] && ! _remote_holds_current_key "$team" "$cfg" \
       && _remote_server_lists_feature "$device_origin" key-escrow; then
     if _remote_escrow_install_bundle "$team" "${endpoint%%/t/*}" "$endpoint" "$pulled_id"; then
       echo "The team key came from the server's escrow."
     else
+      escrow_refused=1
       echo "agmsg: the team was pulled but its key could not be installed from the server; the sync engine stays halted." >&2
       echo "agmsg: to try again: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
     fi
@@ -2294,7 +2296,7 @@ cmd_pull() {
   # hole this decision closed. The value was always right; the label was the
   # dangerous part.
   local cannot_read=0
-  if [ "$needs_key" -eq 1 ] && ! _remote_holds_current_key "$team" "$cfg"; then
+  if [ "$needs_key" -eq 1 ] && { [ "$escrow_refused" -eq 1 ] || ! _remote_holds_current_key "$team" "$cfg"; }; then
     cannot_read=1
   fi
   # The binding is recorded, so the saved copy of the approved address has done
@@ -2647,16 +2649,28 @@ EOF
 
   local identity_tmp="" derived_recipient identity_dest mapping mapping_key mapping_path
   if [ -n "$bundle" ]; then
-    local configured_identity_args=()
+    local configured_identity_args=() first_key_id
+    first_key_id="$(_remote_json_field "$handoff_metadata" '$.first_key_id')"
+    # A team that already has a key record (a repeat install, or one whose
+    # current epoch has moved on) is not started again from the first epoch.
+    local have_current
+    have_current="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
+    [ "$have_current" != "null" ] || have_current=""
     for mapping in "${identity_args[@]}"; do
       mapping_key="${mapping%%=*}"
       mapping_path="${mapping#*=}"
-      grep '^AGE-SECRET-KEY-' "$mapping_path" |
-        bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$mapping_key" \
-          --identity-stdin || exit 1
+      # The chain's first epoch starts the team's key record, as before. The
+      # later ones are kept by one operation that verifies the bundle again.
+      if [ "$mapping_key" = "$first_key_id" ] && [ -z "$have_current" ]; then
+        grep '^AGE-SECRET-KEY-' "$mapping_path" |
+          bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$mapping_key" \
+            --identity-stdin || exit 1
+      fi
       identity_dest="$CONNECTION_ROOT/run/remote-credentials/$team/keys/$mapping_key.key"
       configured_identity_args+=(--age-identity "$mapping_key=$identity_dest")
     done
+    bash "$SCRIPT_DIR/remote-sync.sh" install-age-handoff-identities \
+      --team "$team" --bundle "$bundle" || exit 1
   else
     identity_tmp="$(mktemp "${TMPDIR:-/tmp}/agmsg-unlock-identity.XXXXXX")"
     chmod 600 "$identity_tmp"
@@ -3971,7 +3985,13 @@ _remote_status_one() {
   fi
   if [ "$binding_cipher" = "age-v1" ]; then
     if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
-      echo "		encryption: age-v1, key present"
+      # A key on disk is not a readable team: until the engine has configured
+      # this team's sealed sync, it reads nothing.
+      if [[ "$(_remote_last_fatal_message "$team")" == *"authenticated sync configuration is missing"* ]]; then
+        echo "		encryption: age-v1, key present but the sealed sync is not configured (nothing is read; to try again: remote.sh escrow-install $team)"
+      else
+        echo "		encryption: age-v1, key present"
+      fi
     else
       echo "		encryption: age-v1, local key missing"
     fi

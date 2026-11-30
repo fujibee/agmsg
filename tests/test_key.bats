@@ -571,6 +571,20 @@ EOS
   [ -f "$identity" ]
 }
 
+@test "key import: no flag combination imports an epoch that was not announced" {
+  skip_if_no_age
+  first=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  second=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  run bash -c "printf '%s' '$first' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-one --identity-stdin"
+  [ "$status" -eq 0 ]
+  for flags in "--chain-member" "--chain-member --key-id epoch-two" "--key-id epoch-two" "--key-id epoch-one --chain-member"; do
+    run bash -c "printf '%s' '$second' | bash '$SCRIPTS/key.sh' import testteam $flags --identity-stdin"
+    [ "$status" -ne 0 ]
+  done
+  [ ! -f "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-two.key" ]
+  [ "$(age-keygen -y "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-one.key")" = "$(printf '%s' "$first" | age-keygen -y)" ]
+}
+
 @test "key import: rejects an authority key id absent from announced rotations" {
   skip_if_no_age
   bash "$SCRIPTS/key.sh" generate testteam

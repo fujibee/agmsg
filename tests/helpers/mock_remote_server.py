@@ -401,9 +401,12 @@ class Handler(BaseHTTPRequestHandler):
             identities = [{"key_id": e["key_id"], "identity": e["identity"]} for e in ordered]
             if ESCROW_TAMPER == "identity" and identities:
                 identities[0]["identity"] = "AGE-SECRET-KEY-1" + "Q" * 58
+            snapshots = [e["snapshot"] for e in ordered]
+            if ESCROW_TAMPER == "chain" and len(snapshots) > 1:
+                snapshots[1] = dict(snapshots[1], previous_snapshot_sha256="0" * 64)
             plaintext = canonical({
                 "format_version": 1, "type": "agmsg_age_v1_handoff",
-                "snapshots": [e["snapshot"] for e in ordered], "identities": identities})
+                "snapshots": snapshots, "identities": identities})
             sealed = subprocess.run(["age", "-r", ESCROW["device_pubkey"]], input=plaintext.encode("utf-8"),
                                     capture_output=True, check=True).stdout
             import base64
