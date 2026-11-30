@@ -181,6 +181,50 @@ recorded_endpoint() {
   [ -z "$(saved_approvals)" ]
 }
 
+# The shapes of POST /v1/device/code the client sends are listed in
+# server/test/contract/device-code-bodies.json, which the server's contract test
+# sends to a real server. This runs the real client in each situation and fails
+# when what it sends is not in that file, so the client cannot gain or drop a field
+# without the contract following (rc.1 sent team_id; the contract never did).
+_sent_shape() {   # <machine-name> <team-id>: the last body, values normalized
+  device_state | jq -cS --arg m "$1" --arg t "$2" \
+    '.last_code_body | .machine_name = (if .machine_name == $m then "$MACHINE" else .machine_name end)
+     | if has("team_id") then .team_id = (if .team_id == $t then "$TEAM" else .team_id end) else . end'
+}
+_fixture_has() {   # <normalized body>
+  jq -e --argjson b "$1" 'any(.bodies[].body; . == $b)' \
+    "$BATS_TEST_DIRNAME/../server/test/contract/device-code-bodies.json" >/dev/null
+}
+
+@test "device-code body: every shape the client sends is one the server contract sends" {
+  local team_id
+  # connect: its own team id.
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
+  [ "$status" -eq 0 ]
+  team_id="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  _fixture_has "$(_sent_shape contract-machine "$team_id")"
+  [ "$(_sent_shape contract-machine "$team_id" | jq -r 'has("team_id")')" = true ]
+  # pull with no team named.
+  stop_engine
+  start_mock MOCK_FEATURES=device-approval MOCK_PULL_TEAM_ID="$PULL_TEAM_ID"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --machine-name contract-machine cloned
+  _fixture_has "$(_sent_shape contract-machine "$PULL_TEAM_ID")"
+  [ "$(_sent_shape contract-machine "$PULL_TEAM_ID" | jq -r 'has("team_id")')" = false ]
+  # pull --team-id.
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --machine-name contract-machine cloned2
+  _fixture_has "$(_sent_shape contract-machine "$PULL_TEAM_ID")"
+  [ "$(_sent_shape contract-machine "$PULL_TEAM_ID" | jq -r 'has("team_id")')" = true ]
+}
+
+@test "device-code body: with a matched marker on a server that lists env-markers the body is still a contract shape" {
+  marker_dir
+  start_mock MOCK_FEATURES=device-approval,env-markers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
+  [ "$status" -eq 0 ]
+  _fixture_has "$(_sent_shape contract-machine "$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")")"
+}
+
 @test "device connect: --machine-name labels this machine, and a name already taken says how to choose another" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name second-install testteam
