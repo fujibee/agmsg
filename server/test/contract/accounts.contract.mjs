@@ -2,9 +2,13 @@
 // fixture creation and approval are injected, never selected by host name.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { after, describe, it } from "node:test";
 
 const CLIENT = "agmsg-cli";
+// Every body shape the client sends to /v1/device/code, derived from what the real
+// client sends (tests/test_remote_device.bats fails when the two differ).
+const CLIENT_BODIES = JSON.parse(readFileSync(new URL("./device-code-bodies.json", import.meta.url), "utf8")).bodies;
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const SECRET = /^agsy_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/;
 const USER_CODE = /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/;
@@ -176,6 +180,37 @@ export function defineAccountsContract({ baseUrl, fixture, requestTimeoutMs = 50
         { client_id: CLIENT, machine_name: "test", unknown: true },
       ]) flatError(await control("/v1/device/code", { method: "POST", body }), 400, "bad_request");
       flatError(await control("/v1/device/code", { method: "POST", body: { client_id: "unregistered-contract-client", machine_name: "test" } }), 400, "invalid_client");
+    });
+
+    it("accepts every device-code body the client sends, and a grant for a named team approves for that team", async () => {
+      const health = await control("/v1/health");
+      assert.equal(health.status, 200);
+      const features = Array.isArray(health.body.features) ? health.body.features : [];
+      let ran = 0;
+      for (const { name, needs, body: shape } of CLIENT_BODIES) {
+        if (needs && !features.includes(needs)) continue;
+        const machineName = `contract-client-${randomBytes(8).toString("hex")}`;
+        // The body goes out exactly as the client builds it: the only edit is
+        // naming the machine and the team this deployment knows.
+        const body = JSON.parse(JSON.stringify(shape).replaceAll("$MACHINE", machineName).replaceAll("$TEAM", fixture.primary.teamId));
+        assert.equal(body.client_id, CLIENT, `${name}: client id`);
+        const response = await control("/v1/device/code", { method: "POST", body });
+        assert.equal(response.status, 200, `${name}: the server must accept the body the client sends`);
+        keys(response.body, CODE_KEYS, `device code (${name})`);
+        noStore(response, true);
+        ran += 1;
+        if (body.team_id !== undefined) {
+          // The grant already names the team, so the owner has nothing to choose;
+          // approving it gives a token for exactly that team.
+          await fixture.approveGrant({ userCode: response.body.user_code, decision: "approve", teamId: body.team_id });
+          const token = await control("/v1/device/token", { method: "POST", body: { device_code: response.body.device_code, client_id: CLIENT } });
+          assert.equal(token.status, 200, `${name}: approval must produce a token`);
+          if (fixture.expectedTokenTeam !== null) assert.ok(token.body.team_id === body.team_id, `${name}: the token must be for the team the grant named`);
+          assert.ok(token.body.machine_name === machineName && token.body.scope === "login", `${name}: token keeps the machine label and login scope`);
+          knownSecrets.push(capability(token.body.capability_url).secret);
+        }
+      }
+      assert.ok(ran >= 2, "at least the plain and the team-named shapes must run");
     });
 
     it("issues a grant and reports pending, slow_down, and opaque unknown/wrong-client token answers", async () => {
