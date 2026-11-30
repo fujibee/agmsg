@@ -20,6 +20,9 @@ setup() {
 
 teardown() { teardown_test_env; }
 
+_host() {   # make claude-desktop a HOST terminal, for the fixture
+  printf 'host=1\n' >> "$SCRIPTS/drivers/terminals/claude-desktop/terminal.conf"
+}
 _narrow() {   # make claude-desktop carry only <modes>
   printf 'delivery_modes=%s\n' "$1" >> "$SCRIPTS/drivers/terminals/claude-desktop/terminal.conf"
 }
@@ -108,11 +111,16 @@ _record() {       # this install recorded <terminal> (run/install-terminal)
   if grep -Fq "mismatch=" <<<"$output"; then return 1; fi
 }
 
-@test "record once: a terminal found by a marker is recorded 0600; nothing is recorded for the bare-shell fallback" {
+@test "record once: only a terminal that declares itself a host is recorded (0600); pane and app terminals are not" {
   run bash "$SCRIPTS/terminal-record.sh" once
   [ "$status" -eq 0 ]
   [ ! -e "$TEST_SKILL_DIR/run/install-terminal" ]
+  # Found by its marker but not a host: nothing recorded.
   _under_desktop
+  run bash "$SCRIPTS/terminal-record.sh" once
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/install-terminal" ]
+  _host
   run bash "$SCRIPTS/terminal-record.sh" once
   [ "$status" -eq 0 ]
   [ "$(cat "$TEST_SKILL_DIR/run/install-terminal")" = claude-desktop ]
@@ -120,6 +128,7 @@ _record() {       # this install recorded <terminal> (run/install-terminal)
 }
 
 @test "record once: an existing record is never overwritten, whatever the live environment says" {
+  _host
   _record tmux
   _under_desktop
   run bash "$SCRIPTS/terminal-record.sh" once
@@ -129,7 +138,8 @@ _record() {       # this install recorded <terminal> (run/install-terminal)
   [ "$output" = tmux ]
 }
 
-@test "join: records the install's terminal when install found nothing, and leaves an existing record alone" {
+@test "join: records a host terminal when install found nothing, and leaves an existing record alone" {
+  _host
   _under_desktop
   run bash "$SCRIPTS/join.sh" myteam alice claude-code "$PROJECT"
   [ "$status" -eq 0 ]
@@ -138,4 +148,13 @@ _record() {       # this install recorded <terminal> (run/install-terminal)
   run bash "$SCRIPTS/join.sh" myteam bob claude-code "$PROJECT"
   [ "$status" -eq 0 ]
   [ "$(cat "$TEST_SKILL_DIR/run/install-terminal")" = tmux ]
+}
+
+@test "join: under a pane or app terminal (not a host) nothing is recorded and delivery asks the live environment" {
+  _under_desktop
+  run bash "$SCRIPTS/join.sh" myteam alice claude-code "$PROJECT"
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/install-terminal" ]
+  run bash "$SCRIPTS/agmsg" delivery modes --type claude-code --project "$PROJECT"
+  grep -Fq "terminal claude-desktop, detected" <<<"$output"
 }

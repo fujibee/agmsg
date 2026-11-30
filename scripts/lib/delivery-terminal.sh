@@ -8,15 +8,15 @@
 # declare the key supports every mode, so every terminal that exists today keeps
 # behaving as it did.
 #
-# Which terminal applies is read from an INSTALL-level record, run/install-terminal
-# (0600), written once: at install, and at the first join only if install found
-# nothing. It is not the member placement record, which fix and actas rewrite and
-# which an always-on host's scheduled run does not have at all. When no record
-# exists the live environment is asked, once, and the answer is reported as
-# detected, never as recorded. Nothing here re-detects behind a record that
-# exists; a disagreement is reported by where.sh and delivery status. The
-# fallback terminal (plain: no marker found) is never recorded, so an install
-# done from a bare shell does not freeze "plain" for a machine used elsewhere.
+# A terminal that is a HOST (terminal.conf host=1: the whole machine or container
+# is that terminal, as for an always-on host) is a fact about the install, so it is
+# recorded once in run/install-terminal (0600): at install, and at the first join
+# only if install found nothing. Pane terminals (tmux, herdr, orca, plain) and the
+# desktop-app terminals are not recorded: one install serves sessions under
+# several of them, so each session keeps asking the live environment. When no
+# record exists the live environment is asked and the answer is reported as
+# detected, never as recorded. Nothing re-detects behind a record that exists; a
+# disagreement is reported by where.sh and delivery status, never switched.
 #
 # Requires: SKILL_DIR, lib/type-registry.sh, lib/terminal-registry.sh.
 
@@ -60,8 +60,8 @@ agmsg_install_terminal_read() {
   printf '%s\n' "$t"
 }
 
-# Detect once and record, unless a record exists. Only a terminal that was
-# identified by a marker is recorded (see the header). Prints the recorded name,
+# Detect once and record, unless a record exists. Only a terminal that declares
+# itself a host (host=1) is recorded (see the header). Prints the recorded name,
 # or nothing; always 0, because a record that could not be written costs only the
 # next call a detection.
 agmsg_install_terminal_record_once() {
@@ -69,7 +69,8 @@ agmsg_install_terminal_record_once() {
   f="$(agmsg_install_terminal_file)"
   [ ! -f "$f" ] || return 0
   t="$(agmsg_terminal_resolve_placement "" 2>/dev/null)" || return 0
-  case "$t" in ''|plain) return 0 ;; esac
+  [ -n "$t" ] || return 0
+  [ "$(agmsg_terminal_get "$t" host 0 2>/dev/null)" = 1 ] || return 0
   mkdir -p "$(dirname "$f")" 2>/dev/null || return 0
   tmp="$(mktemp "$f.XXXXXX" 2>/dev/null)" || return 0
   { chmod 600 "$tmp" && printf '%s\n' "$t" > "$tmp" && mv -n "$tmp" "$f"; } 2>/dev/null || true
