@@ -141,7 +141,9 @@ test("engine start: a team another machine rotated fetches the newer key and loa
   }), /some other fault/);
 });
 
-test("publishIdentityExclusive: two different keys for one key id, only the first is kept", async () => {
+test("publishIdentityExclusive: two different keys for one key id, only the first is kept", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  if (spawnSync("age-keygen", ["--version"]).error) { t.skip("age-keygen is not installed"); return; }
   const { mkdtempSync, writeFileSync, readFileSync, existsSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
