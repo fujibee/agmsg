@@ -249,6 +249,26 @@ test('status --json under agmsgd mode takes engine_state and engine_pid from the
   assert.equal(json().engine_runner, 'standalone');
 });
 
+test('no status output prints the capability in a team address: json and text, every mode, one team and all', (t) => {
+  const root = install(t, 'agmsgd');
+  const secret = ENDPOINT.split('/t/')[1]; // the fixture's made-up address, never a real one
+  writeState(root, { state: 'running', pid: 4242 });
+  const remote = (...args) => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), ...args], { env: cleanEnv({}), encoding: 'utf8' });
+  const outputs = () => [
+    remote('status', '--json', 'alpha'), remote('status', '--json'), remote('status', 'alpha'), remote('status'),
+    remote('sync', 'status', 'alpha'),
+  ].map(r => `${r.stdout}\n${r.stderr}`);
+  const json = JSON.parse(remote('status', '--json', 'alpha').stdout);
+  assert.equal(json.endpoint, 'https://cloud.example');
+  for (const mode of ['agmsgd', 'standalone']) {
+    writeFileSync(path.join(root, 'run', 'sync-mode'), `${mode}\n`);
+    for (const out of outputs()) assert.ok(!out.includes('agsy_') && !out.includes(secret), `${mode}: the address leaked`);
+  }
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.mode'), 'fetch\nfrom-now\n');
+  for (const out of outputs()) assert.ok(!out.includes('agsy_') && !out.includes(secret), 'fetch: the address leaked');
+  assert.equal(JSON.parse(remote('status', '--json', 'alpha').stdout).sync_mode, 'fetch');
+});
+
 // ---- hand-over ----
 
 function fakeSystemctl(root) {
