@@ -209,6 +209,28 @@ test('status shows the engine\'s own latest completed cycle, not the older copy 
   assert.doesNotMatch(result.stdout, /21:13:58/);
 });
 
+test('remote.sh status under agmsgd mode reports the agmsgd-run engine and gives no unit advice; standalone keeps the unit advice', (t) => {
+  const root = install(t, 'agmsgd');
+  const sysctl = path.join(root, 'fake-systemctl');
+  // an old unit that is installed but disabled and not running, as after a hand-over
+  writeFileSync(sysctl, `#!/bin/sh
+case "$*" in
+  *show*) printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;
+  *) exit 1 ;;
+esac
+`);
+  chmodSync(sysctl, 0o755);
+  writeState(root, { pid: 4242 });
+  const status = () => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'status', 'alpha'], { env: cleanEnv({ AGMSG_SYSTEMCTL: sysctl }), encoding: 'utf8' });
+  const under = status();
+  assert.match(under.stdout, /connected \(sync mode agmsgd: agmsgd runs the engine\)/);
+  assert.match(under.stdout, /run by agmsgd: state running; pid 4242/);
+  assert.doesNotMatch(under.stdout, /systemctl --user restart|engine inactive under systemd/);
+  writeFileSync(path.join(root, 'run', 'sync-mode'), 'standalone\n');
+  const alone = status();
+  assert.match(alone.stdout, /engine inactive under systemd; run: systemctl --user restart agmsg-remote-sync-alpha\.service/);
+});
+
 // ---- hand-over ----
 
 function fakeSystemctl(root) {

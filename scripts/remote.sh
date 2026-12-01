@@ -4040,7 +4040,22 @@ _remote_status_one() {
     engine_state=fetch
     fetch_rows="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/fetch-status.mjs" "$team" 2>&1)" || fetch_failed=1
   fi
+  # Under agmsgd mode agmsgd owns the engine, so the unit and pidfile states above say nothing
+  # true about it (a disabled old unit reads "inactive" and its advice would start a second
+  # engine). The same words `sync status` uses are shown instead; the unit advice stays for
+  # standalone mode.
+  local agmsgd_rows="" agmsgd_row
+  if [ "$engine_state" != fetch ] && [ "$(_remote_sync_mode)" = agmsgd ]; then
+    engine_state=agmsgd
+    agmsgd_rows="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" status "$team" 2>&1)" || true
+  fi
   case "$engine_state" in
+    agmsgd)
+      echo "$team	connected (sync mode agmsgd: agmsgd runs the engine) since $connected_at"
+      while IFS= read -r agmsgd_row; do
+        [ -n "$agmsgd_row" ] && echo "		$agmsgd_row"
+      done <<< "$agmsgd_rows"
+      ;;
     fetch)
       echo "$team	connected (syncs on demand; no engine runs) since $connected_at"
       if [ "$fetch_failed" -eq 1 ]; then
