@@ -1,0 +1,95 @@
+# claude-code-remote (Claude Duet / CCR)
+
+An always-on host: a Claude Code session running inside a Claude Duet (CCR)
+remote-session container, with no addressable pane. `terminal.conf` sets
+`host=1`, so this install's terminal is recorded once (`run/install-terminal`)
+at install or first join and never re-detected against it afterward.
+
+## Detection
+
+Env-only: `CLAUDE_CODE_REMOTE` marks a CCR surface. `CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE`
+and `CLAUDE_CODE_CCR_SURFACE` were also observed (`cloud_default` / `tag`,
+measured 2026-11-30) but are not required — they are host detail, not part of
+detection, since not every CCR surface need carry the same values.
+
+## Prerequisites
+
+The container image this was measured on (Ubuntu 24.04, bash 5.2, node 22.23,
+python 3.13, age 1.1.1) is **missing sqlite3**. Install it once per container
+lifetime (it does not survive a rebuild — see Persistence):
+
+```sh
+apt-get install -y sqlite3
+```
+
+`agmsg install`/`restore` below check this before doing anything else.
+
+## Persistence
+
+`/root` (this measurement's `HOME`) is wiped on every container rebuild.
+`/mnt/project-files` persists, but it is an rclone FUSE mount: no symlinks,
+and every file reads back mode 644 regardless of what was written — agmsg's
+sync trust and key files refuse a world/group-readable mode, so agmsg's own
+state cannot live there directly. Run the install on `/root` as usual, and
+back up onto the mount instead of running from it.
+
+## No Claude Code hooks run here
+
+Measured 2026-11-30: a CCR container's `~/.claude/settings.json` and any
+project `.claude/settings.local.json` carry no `hooks` key, so `SessionStart`
+never fires — unlike an ordinary terminal session, nothing here runs
+`session-start.sh` automatically, and `monitor`/`turn`/`both` delivery (all
+three need either a hook or a pollable pane) do not apply. This terminal's
+`delivery_modes=agmsgd off` reflects that: agmsgd's native `claude-code`
+channel (over `CLAUDE_CODE_MESSAGING_SOCKET`) is the only way messages reach
+a session here, and nothing starts agmsgd on its own.
+
+## Life support (do this, each session, by hand)
+
+Because there is no hook, the agent itself is the life support. At the start
+of a session on this host:
+
+```sh
+agmsg daemon start   # idempotent: does nothing if agmsgd is already up
+```
+
+That is the whole step. **Do not run `agmsg remote sync start`** (or let a
+reinstalled script do it): always-on hosts run in fetch mode, not the
+resident per-team sync engine — agmsgd's own fetch tick (and `send`/`inbox`'s
+own one-shot fetch) do the round trip once fetch mode ships (rc.3). Starting
+the resident engine here would be a second, competing writer for no benefit,
+since this host is never the one keeping a long poll loop alive.
+
+Delivery promise: immediate while this container and agmsgd are both up;
+otherwise, at the next session where this step runs. There is no scheduler
+here that could keep agmsgd alive between sessions (measured 2026-11-30: a
+scheduled routine runs in a *separate* container with no access to this
+one's `/root` or processes) — so, unlike muse, there is no floor shorter than
+"the next time someone opens a session."
+
+## Backup and restore
+
+A rebuild wipes `/root`. Back up before any step that might trigger one
+(an update, a long idle period), and after every `connect`/`join`:
+
+```sh
+./backup.sh <dest-dir>     # e.g. a directory under /mnt/project-files
+```
+
+and restore after a fresh `agmsg install` on a rebuilt container:
+
+```sh
+./restore.sh <backup-dir>
+```
+
+Both scripts live beside this README (`scripts/drivers/terminals/claude-code-remote/`).
+`backup.sh` uses `sqlite3 <db> ".backup <dest>"` (never `cp` on a live WAL
+database — a plain copy can be torn mid-write) for every `db/*.sqlite*` file,
+and `tar` for `teams/`, `run/remote-credentials/`, `run/remote-trust/` — kept
+intact. `restore.sh` checks `sqlite3` is installed first, copies everything
+back, then `chmod -R go-rwx` the restored state so the credential and trust
+directories are not left group/other-readable the way the FUSE mount would
+otherwise force them to be. Restore is for the SAME member on the SAME
+device after a rebuild — do not `join` again on a fresh install before
+restoring; `restore.sh` finishes by printing the member and team it restored
+so you can confirm before anything else runs.

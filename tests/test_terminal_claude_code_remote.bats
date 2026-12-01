@@ -1,0 +1,161 @@
+#!/usr/bin/env bats
+# claude-code-remote: a Claude Code session inside a Claude Duet (CCR)
+# container -- an always-on host with no addressable pane, detected by
+# CLAUDE_CODE_REMOTE alone (never CLAUDE_CODE_ENTRYPOINT, which
+# claude-desktop is exclusive on, #1563).
+
+load test_helper
+
+setup() {
+  setup_test_env
+  export AGMSG_PLUGIN_DIRS=""
+  export SKILL_DIR="$TEST_SKILL_DIR"
+  export SID="01234567-89ab-4def-8123-456789abcdef"
+}
+
+teardown() { teardown_test_env; }
+
+@test "where: a CCR session resolves to claude-code-remote by session id, never a pane, never on ENTRYPOINT alone" {
+  export CLAUDE_CODE_ENTRYPOINT=cli CLAUDE_CODE_SESSION_ID="$SID"
+  run bash "$SCRIPTS/where.sh"
+  [ "$status" -eq 0 ]
+  refute grep -q 'terminal=claude-code-remote' <<<"$output"
+
+  export CLAUDE_CODE_REMOTE=1
+  run bash "$SCRIPTS/where.sh"
+  [ "$status" -eq 0 ]
+  grep -q '^resolved=true' <<<"$output"
+  grep -q "placement=claude-code-remote:$SID" <<<"$output"
+  grep -q 'terminal=claude-code-remote' <<<"$output"
+  grep -q 'container=n/a:no_container_concept' <<<"$output"
+  grep -q 'capabilities=where' <<<"$output"
+}
+
+@test "where: falls back to CLAUDE_CODE_HOST_SESSION_ID when CLAUDE_CODE_SESSION_ID is unset" {
+  export CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_HOST_SESSION_ID="host-$SID"
+  unset CLAUDE_CODE_SESSION_ID
+  run bash "$SCRIPTS/where.sh"
+  [ "$status" -eq 0 ]
+  grep -q "placement=claude-code-remote:host-$SID" <<<"$output"
+}
+
+@test "manifest: exclusive, record_without_name, host, and the agmsgd-only delivery set" {
+  source "$SKILL_DIR/scripts/lib/terminal-registry.sh"
+  [ "$(agmsg_terminal_get claude-code-remote exclusive)" = "1" ]
+  [ "$(agmsg_terminal_get claude-code-remote record_without_name)" = "1" ]
+  [ "$(agmsg_terminal_get claude-code-remote host)" = "1" ]
+  [ "$(agmsg_terminal_get claude-code-remote delivery_modes)" = "agmsgd off" ]
+}
+
+@test "self-identity: records the placement without ever attempting a rename (#1563 shape)" {
+  export CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_HOST_SESSION_ID=duet-sid-9
+  unset CLAUDE_CODE_SESSION_ID TMUX TMUX_PANE AGMSG_TERMINAL_DRIVER AGMSG_SELF_NAME
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  source "$SKILL_DIR/scripts/lib/terminal-registry.sh"
+
+  local rec; rec="$(agmsg_spawn_path duetteam alice)"
+  run agmsg_terminal_name_self "" duetteam alice /proj/DUET claude-code record
+  [ "$status" -eq 0 ]
+  [ -f "$rec" ]
+  grep -q '^claude-code-remote:duet-sid-9	/proj/DUET	claude-code$' "$rec"
+}
+
+@test "ops: spawn/despawn/peek/poke/arrange/name are all refused, unsupported (exit 13)" {
+  source "$SKILL_DIR/scripts/lib/terminal-registry.sh"
+  agmsg_terminal_load claude-code-remote
+  run terminal_spawn name /proj target
+  [ "$status" -eq 13 ]
+  run terminal_despawn id
+  [ "$status" -eq 13 ]
+  run terminal_peek id
+  [ "$status" -eq 13 ]
+  run terminal_poke id text
+  [ "$status" -eq 13 ]
+  run terminal_arrange id
+  [ "$status" -eq 13 ]
+  run terminal_name id newname
+  [ "$status" -eq 13 ]
+  run terminal_pane_state id
+  [ "$status" -eq 13 ]
+}
+
+_backup_fixture() {   # a real install's layout: db/teams/run are symlinks
+  # into a separate state root, same as a real `agmsg install` (measured:
+  # ~/.agents/skills/agmsg/db -> ~/.agmsg/<install>/db, etc.) -- backup.sh
+  # must dereference these, not archive the three bare symlinks.
+  rm -rf "$SKILL_DIR/db" "$SKILL_DIR/teams"
+  mkdir -p "$SKILL_DIR/run" "$STATE/db/remote-sync" "$STATE/teams/duetteam" "$STATE/run/remote-credentials/duetteam" "$STATE/run/remote-trust/duetteam"
+  ln -s "$STATE/db" "$SKILL_DIR/db"
+  ln -s "$STATE/teams" "$SKILL_DIR/teams"
+  rmdir "$SKILL_DIR/run/remote-credentials" "$SKILL_DIR/run/remote-trust" 2>/dev/null || true
+  ln -s "$STATE/run/remote-credentials" "$SKILL_DIR/run/remote-credentials"
+  ln -s "$STATE/run/remote-trust" "$SKILL_DIR/run/remote-trust"
+
+  sqlite3 "$STATE/db/messages.db" "create table t(x int); insert into t values (1);"
+  echo 'drivers: {}' > "$STATE/db/config.yaml"
+  echo '{"endpoint":"https://duet.example/t/secret"}' > "$STATE/db/remote-sync/duetteam.json"
+  chmod 600 "$STATE/db/remote-sync/duetteam.json"
+  chmod 700 "$STATE/db/remote-sync"
+  echo '{"name":"duetteam"}' > "$STATE/teams/duetteam/config.json"
+  echo secret-cred > "$STATE/run/remote-credentials/duetteam/key"
+  echo secret-trust > "$STATE/run/remote-trust/duetteam/trust"
+  chmod -R go-rwx "$STATE/run"
+}
+
+@test "backup+restore: a round trip through a fresh install recovers the store, non-sqlite db config, teams and credentials, dereferencing the real install's db/teams/run symlinks on BOTH ends" {
+  command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+  export STATE="$BATS_TEST_TMPDIR/state"
+  _backup_fixture
+  local dest="$BATS_TEST_TMPDIR/backup"
+  run bash "$SCRIPTS/drivers/terminals/claude-code-remote/backup.sh" "$dest"
+  [ "$status" -eq 0 ]
+  [ -f "$dest/db/messages.db" ]
+  [ -f "$dest/db-config.tgz" ]
+  [ -f "$dest/state.tgz" ]
+
+  # Simulate a rebuild: a FRESH `agmsg install` is not a plain-directory
+  # layout either -- its own db/teams/run are freshly created symlinks into
+  # a DIFFERENT, empty state root (install.sh's own layout, same as the
+  # backed-up install's). restore.sh must write through them, never
+  # replace them with a plain directory.
+  local fresh_state="$BATS_TEST_TMPDIR/fresh-state"
+  mkdir -p "$fresh_state/db" "$fresh_state/teams" "$fresh_state/run/remote-credentials" "$fresh_state/run/remote-trust"
+  rm "$SKILL_DIR/db" "$SKILL_DIR/teams" "$SKILL_DIR/run/remote-credentials" "$SKILL_DIR/run/remote-trust"
+  ln -s "$fresh_state/db" "$SKILL_DIR/db"
+  ln -s "$fresh_state/teams" "$SKILL_DIR/teams"
+  ln -s "$fresh_state/run/remote-credentials" "$SKILL_DIR/run/remote-credentials"
+  ln -s "$fresh_state/run/remote-trust" "$SKILL_DIR/run/remote-trust"
+
+  run bash "$SCRIPTS/drivers/terminals/claude-code-remote/restore.sh" "$dest"
+  [ "$status" -eq 0 ]
+
+  # The fresh install's own symlinks must survive restore untouched --
+  # content lands at the target, not a plain directory replacing the link.
+  for l in db teams run/remote-credentials run/remote-trust; do
+    [ -L "$SKILL_DIR/$l" ]
+  done
+
+  [ "$(sqlite3 "$SKILL_DIR/db/messages.db" "select x from t;")" = "1" ]
+  [ "$(cat "$SKILL_DIR/db/config.yaml")" = 'drivers: {}' ]
+  [ "$(cat "$SKILL_DIR/db/remote-sync/duetteam.json")" = '{"endpoint":"https://duet.example/t/secret"}' ]
+  [ "$(cat "$SKILL_DIR/teams/duetteam/config.json")" = '{"name":"duetteam"}' ]
+  [ "$(cat "$SKILL_DIR/run/remote-credentials/duetteam/key")" = "secret-cred" ]
+  # The content actually landed in the fresh install's OWN state root, not
+  # merely readable through the link by coincidence.
+  [ -f "$fresh_state/run/remote-credentials/duetteam/key" ]
+  # go-rwx kept on the restored credential/trust/remote-sync directories.
+  for d in "$SKILL_DIR/run/remote-credentials/duetteam" "$SKILL_DIR/db/remote-sync"; do
+    [ "$(stat -f '%OLp' "$d" 2>/dev/null || stat -c '%a' "$d")" = "700" ]
+  done
+}
+
+@test "backup: a relative dest-dir is still written where it was asked, not under a cd subshell's cwd" {
+  command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+  export STATE="$BATS_TEST_TMPDIR/state"
+  _backup_fixture
+  mkdir -p "$BATS_TEST_TMPDIR/cwd"
+  cd "$BATS_TEST_TMPDIR/cwd"
+  run bash "$SCRIPTS/drivers/terminals/claude-code-remote/backup.sh" "./relative-backup"
+  [ "$status" -eq 0 ]
+  [ -f "$BATS_TEST_TMPDIR/cwd/relative-backup/db/messages.db" ]
+}
