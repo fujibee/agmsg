@@ -283,13 +283,25 @@ fi
 # A refusal or a pane that could not be identified comes back as one
 # `placement=unrecorded` line (lib/placement-report.sh), printed after the
 # status line; the claim itself is unaffected.
+#
+# Takeover: an actas typed in a pane takes that pane over -- the seat acting now
+# is the one sitting in it, so any older record for the pane is replaced
+# (placement=replaced), not obeyed. The pane is resolved from this process's own
+# terminal environment (HERDR_PANE_ID, TMUX_PANE, or the terminal's own lookup
+# by this session), so `replace_claim`. A Codex seat is the exception: its
+# commands can run under a shared app-server whose environment is another
+# pane's (#1736), so it keeps `replace_claim_session` -- the replacement waits
+# for the terminal to show this session in the pane -- and codex-record-session.sh
+# proves its own pane separately.
+PLACEMENT_REPLACE=replace_claim
+[ "$TYPE" != codex ] || PLACEMENT_REPLACE=replace_claim_session
 PLACEMENT_LINES=""
 if declare -F agmsg_terminal_name_self_safe >/dev/null 2>&1; then
   # shellcheck disable=SC1091
   . "$SCRIPT_DIR/lib/placement-report.sh" 2>/dev/null || true
   while IFS= read -r team; do
     [ -z "$team" ] && continue
-    _pl="$(agmsg_placement_report "$BARE_SID" "$team" "$NAME" "$PROJECT_PHYS" "$TYPE" record retire_previous "$SESSION_ID" replace_claim_session)" || true
+    _pl="$(agmsg_placement_report "$BARE_SID" "$team" "$NAME" "$PROJECT_PHYS" "$TYPE" record retire_previous "$SESSION_ID" "$PLACEMENT_REPLACE")" || true
     [ -z "$_pl" ] || PLACEMENT_LINES="${PLACEMENT_LINES:+$PLACEMENT_LINES$'\n'}$_pl"
   done <<< "$TEAMS"
 fi

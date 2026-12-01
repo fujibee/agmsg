@@ -986,6 +986,25 @@ _agmsg_placement_split() {   # <ref>
   return 0
 }
 
+# <record path> <run dir> <agent>: is this record THIS agent's own, under
+# any team that exists on disk? Decided EXACTLY: the file equals the agent's
+# record path for that team, built by the same agmsg_spawn_path every writer
+# uses -- never by cutting the file name at a separator, because "__" is legal
+# inside a name and cutting there made a peer called "foo__bar" look like "bar".
+# No suffix pre-filter either: a team whose members are keyed by id names the
+# record "<team id>__<member id>", which carries no agent name at all, and a
+# name-suffix test passed this seat's own record under such a team off as a
+# rival's (measured: a seat in two teams, one id-keyed, refused its own pane).
+_agmsg_placement_is_this_seat() {
+  local f="$1" dir="$2" agent="$3" t
+  for t in "$(dirname "$dir")"/teams/*/; do
+    [ -d "$t" ] || continue
+    t="${t%/}"; t="${t##*/}"
+    [ "$f" = "$(agmsg_spawn_path "$t" "$agent" 2>/dev/null)" ] && return 0
+  done
+  return 1
+}
+
 # <ref> <team> <agent> [all]
 #   Prints the claimant as its record file spells it ("<team>__<agent>", encoded)
 #   when ANOTHER seat's record claims this pane; prints nothing when the pane is
@@ -996,33 +1015,16 @@ _agmsg_placement_split() {   # <ref>
 #   skips a record whose ref cannot be read: "it cannot be ruled out as this
 #   pane" is a reason to refuse, and not a reason to take anything away.
 _agmsg_placement_claimed_by() {
-  local ref="$1" team="$2" agent="$3" mode="${4:-first}" dir f first mine enc_agent t is_mine
+  local ref="$1" team="$2" agent="$3" mode="${4:-first}" dir f first mine
   local want_term want_id want_sock out=""
   _agmsg_placement_split "$ref" || return 1          # undecidable, not "unclaimed"
   want_term="$_AGMSG_PS_TERM"; want_id="$_AGMSG_PS_ID"; want_sock="$_AGMSG_PS_SOCK"
   mine="$(agmsg_spawn_path "$team" "$agent")" || return 1
   dir="$(dirname "$mine")"
   [ -d "$dir" ] || return 0
-  enc_agent="$(_actas_lock_encode "$agent")"
   for f in "$dir"/spawn.*; do
     [ -f "$f" ] || continue
     [ "$f" = "$mine" ] && continue
-    # This seat under another team is not a rival. "This seat" is decided
-    # EXACTLY: the file equals this agent's record path for a team that exists
-    # on disk, spelled by the same encoder -- never by cutting the file name at
-    # a separator, because "__" is legal inside a name and cutting there made a
-    # peer called "foo__bar" look like "bar". The suffix test is only a cheap
-    # pre-filter before the exact comparison.
-    is_mine=0
-    case "$f" in
-      *"__$enc_agent")
-        for t in "$(dirname "$dir")"/teams/*/; do
-          [ -d "$t" ] || continue
-          t="${t%/}"; t="${t##*/}"
-          [ "$f" = "$(agmsg_spawn_path "$t" "$agent")" ] && { is_mine=1; break; }
-        done ;;
-    esac
-    [ "$is_mine" -eq 1 ] && continue
     IFS="$(printf '\t')" read -r first _ < "$f" 2>/dev/null || first=""
     # A record whose ref cannot be read as a pane -- empty, unreadable, or an
     # unknown spelling -- cannot be ruled out as THIS pane, so it claims. Naming
@@ -1030,6 +1032,7 @@ _agmsg_placement_claimed_by() {
     # exists to close.
     if [ -z "$first" ] || ! _agmsg_placement_split "$first"; then
       if [ "$mode" = all ]; then continue; fi
+      _agmsg_placement_is_this_seat "$f" "$dir" "$agent" && continue
       printf '%s' "${f##*/spawn.}"
       return 0
     fi
@@ -1045,6 +1048,9 @@ _agmsg_placement_claimed_by() {
        && [ "$_AGMSG_PS_SOCK" != "$want_sock" ]; then
       continue                                # different servers, different panes
     fi
+    # This seat under another team is not a rival. Asked only of a record that
+    # points at this pane, so a pane nobody else holds costs nothing extra.
+    _agmsg_placement_is_this_seat "$f" "$dir" "$agent" && continue
     if [ "$mode" = all ]; then
       out="${out}${f##*/spawn.}"$'\n'
       continue
@@ -1483,7 +1489,7 @@ agmsg_terminal_name_self() {
   local sid="${1:-}" team="${2:-}" agent="${3:-}" project="${4:-}" type="${5:-}"
   local write_record="${6:-}" retire="${7:-}" instance="${8:-}" replace="${9:-}"
   AGMSG_PLACEMENT_REPLACED=""
-  local _rp_spawn="" _rp_role="" _rp_mtime="" _rp_prev=""
+  local _rp_spawn="" _rp_mtime="" _rp_prev=""
   [ -n "$team" ] && [ -n "$agent" ] || {
     echo "agmsg: terminal_name_self needs <team> and <agent>" >&2; return 1
   }
@@ -1678,12 +1684,24 @@ agmsg_terminal_name_self() {
         # shellcheck disable=SC1091
         . "$SKILL_DIR/scripts/lib/compat.sh" 2>/dev/null || true
       fi
+      # EVERY record that points at this pane goes, not only the first one the
+      # scan met: one left behind would refuse this seat again on its next
+      # naming. Each is listed with its mtime now, before anything changes.
       _rp_spawn="$(agmsg_spawn_path "$team" "$agent" 2>/dev/null)" || _rp_spawn=""
       if [ -n "$_rp_spawn" ]; then
-        _rp_prev="$_claimed_by"
-        _rp_spawn="$(dirname "$_rp_spawn")/spawn.$_claimed_by"
-        _rp_mtime="$(compat_file_mtime "$_rp_spawn" 2>/dev/null)" || _rp_mtime=""
-        _rp_role="$(dirname "$_rp_spawn")/role-session.${_rp_spawn##*/spawn.}"
+        local _rp_dir _rp_s _rp_all=""
+        _rp_dir="$(dirname "$_rp_spawn")"
+        _rp_all="$(_agmsg_placement_claimed_by "$_claim_ref" "$team" "$agent" all 2>/dev/null)" || _rp_all=""
+        while IFS= read -r _rp_s; do
+          [ -n "$_rp_s" ] || continue
+          case $'\n'"$_rp_prev" in *$'\n'"$_rp_s"$'\t'*) continue ;; esac
+          _rp_mtime="$(compat_file_mtime "$_rp_dir/spawn.$_rp_s" 2>/dev/null)" || _rp_mtime=""
+          _rp_prev="${_rp_prev}${_rp_s}"$'\t'"${_rp_mtime}"$'\n'
+        done <<RPEOF
+$_claimed_by
+$_rp_all
+RPEOF
+        _rp_spawn="$_rp_dir"
         _claimed_by=""
       fi
     fi
@@ -1903,16 +1921,25 @@ agmsg_terminal_name_self() {
   # This seat's record is in place: now the record it replaced can go. The
   # claimant's role stays registered; only the naming mark it can no longer back
   # up is dropped (see the dead-claimant takeover above).
+  # _rp_prev holds one "<suffix>\t<mtime>" line per replaced record and
+  # _rp_spawn their run directory; AGMSG_PLACEMENT_REPLACED carries the lines.
   if [ -n "$_rp_prev" ] && [ -n "$_rp_spawn" ]; then
     if ! declare -F agmsg_role_session_clear_named_at >/dev/null 2>&1 \
        && [ -n "${SKILL_DIR:-}" ] && [ -r "$SKILL_DIR/scripts/lib/role-session.sh" ]; then
       # shellcheck disable=SC1090,SC1091
       . "$SKILL_DIR/scripts/lib/role-session.sh" 2>/dev/null || true
     fi
-    declare -F agmsg_role_session_clear_named_at >/dev/null 2>&1 \
-      && agmsg_role_session_clear_named_at "$_rp_role" 2>/dev/null
-    rm -f "$_rp_spawn"
-    AGMSG_PLACEMENT_REPLACED="$_rp_prev$(printf '\t')$_rp_mtime"
+    local _rp_line _rp_s
+    while IFS= read -r _rp_line; do
+      [ -n "$_rp_line" ] || continue
+      _rp_s="${_rp_line%%$'\t'*}"
+      declare -F agmsg_role_session_clear_named_at >/dev/null 2>&1 \
+        && agmsg_role_session_clear_named_at "$_rp_spawn/role-session.$_rp_s" 2>/dev/null
+      rm -f "$_rp_spawn/spawn.$_rp_s"
+    done <<RPEOF
+$_rp_prev
+RPEOF
+    AGMSG_PLACEMENT_REPLACED="${_rp_prev%$'\n'}"
   fi
   return 0
 }
