@@ -4396,6 +4396,24 @@ pushed_with() {
   [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
 }
 
+@test "remote fetch: a TERM ends it with 143, no 'No such file' from the files it removed, and frees the lock" {
+  fetch_team
+  mock_signal STOP
+  bash "$SCRIPTS/remote.sh" fetch testteam --bound 20 >"$BATS_TEST_TMPDIR/term.out" 2>&1 &
+  local fetch_pid=$!
+  wait_for_file_contains "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" 'token'
+  signal_ours TERM "$fetch_pid" "$SCRIPTS/remote.sh" " fetch " || { mock_signal CONT; return 1; }
+  mock_signal CONT
+  local rc=0
+  wait "$fetch_pid" || rc=$?
+  [ "$rc" -eq 143 ]
+  if grep -q "No such file" "$BATS_TEST_TMPDIR/term.out"; then return 1; fi
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+  # and the next fetch is fine
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+}
+
 @test "send on a fetch team says on the server only when the server acknowledged it" {
   fetch_team
   run bash "$SCRIPTS/send.sh" testteam alice bob "to the server"
@@ -4439,6 +4457,16 @@ pushed_with() {
   [ "$status" -eq 0 ]
   grep -qF "could not reach the server (another fetch of this team is running)" <<<"$output"
   grep -qF "already here" <<<"$output"
+}
+
+@test "inbox on a fetch team with nothing unread still says it could not reach the server" {
+  fetch_team
+  hold_fetch_lock
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  release_holder
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server (another fetch of this team is running)" <<<"$output"
+  grep -qF "No new messages." <<<"$output"
 }
 
 @test "inbox on a fetch team fetches first, and shows what it had with one line when the server is unreachable" {

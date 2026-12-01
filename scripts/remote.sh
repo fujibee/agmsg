@@ -2361,6 +2361,28 @@ cmd_pull() {
     *)    needs_key=1 ;;
   esac
 
+  # How this team syncs, recorded once the binding exists and BEFORE the key is
+  # installed, so that the install knows this team runs no engine. With --sync fetch the
+  # second line says whether the pull started from now or fell back to a full
+  # pull (the reason was printed when it happened).
+  local fetch_note=""
+  if [ "$sync_kind" = fetch ]; then
+    local from_now how
+    from_now="$(_remote_json_field "$result" '$.from_now')"
+    if [ "$from_now" = "1" ] || [ "$from_now" = "true" ]; then how="from-now"; else how="full: the pull could not start from now"; fi
+    if ! _remote_team_switch_mode "$team" fetch "$how"; then
+      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be set to fetch, so nothing was started. Run: remote.sh sync-mode $team fetch" >&2
+      exit 1
+    fi
+    fetch_note=" This team syncs on demand; nothing runs in the background."
+  else
+    # Nothing is written for the default; a leftover record of an earlier fetch team is reset.
+    if [ -e "$(_remote_team_mode_file "$team")" ] && ! _remote_team_switch_mode "$team" engine; then
+      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be reset to engine, so nothing was started. Run: remote.sh sync-mode $team engine" >&2
+      exit 1
+    fi
+  fi
+
   # A server that keeps a wrapped copy of the team key sends it sealed to this
   # machine's own device key. It is opened and imported through the same path as
   # a handed bundle (unlock); every check there applies, and nothing is
@@ -2390,27 +2412,6 @@ cmd_pull() {
   # The binding is recorded, so the saved copy of the approved address has done
   # its job.
   [ "$device_pulled" -eq 0 ] || rm -f "$(_remote_device_pending_file "$device_origin" "$team")"
-
-  # How this team syncs, recorded once the binding exists. With --sync fetch the
-  # second line says whether the pull started from now or fell back to a full
-  # pull (the reason was printed when it happened).
-  local fetch_note=""
-  if [ "$sync_kind" = fetch ]; then
-    local from_now how
-    from_now="$(_remote_json_field "$result" '$.from_now')"
-    if [ "$from_now" = "1" ] || [ "$from_now" = "true" ]; then how="from-now"; else how="full: the pull could not start from now"; fi
-    if ! _remote_team_switch_mode "$team" fetch "$how"; then
-      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be set to fetch, so nothing was started. Run: remote.sh sync-mode $team fetch" >&2
-      exit 1
-    fi
-    fetch_note=" This team syncs on demand; nothing runs in the background."
-  else
-    # Nothing is written for the default; a leftover record of an earlier fetch team is reset.
-    if [ -e "$(_remote_team_mode_file "$team")" ] && ! _remote_team_switch_mode "$team" engine; then
-      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be reset to engine, so nothing was started. Run: remote.sh sync-mode $team engine" >&2
-      exit 1
-    fi
-  fi
 
   if [ "$cannot_read" -ne 0 ]; then
     echo "Pulled '$pulled_name' into local team '$team' ($imported message(s))."
@@ -2832,6 +2833,16 @@ EOF
   if [ "$blocking" != "0" ]; then
     echo "agmsg: encrypted envelopes remain blocked after reprocessing; no sync engine was started" >&2
     exit 1
+  fi
+
+  # A team that syncs on demand runs no engine, so there is nothing to restart
+  # and nothing to wait for: the key is installed and the next fetch reads with it.
+  if [ "$(_remote_team_sync_mode "$team")" = fetch ]; then
+    echo "Unlocked '$team': imported $imported envelope(s); this team syncs on demand, so no sync engine was started."
+    echo "This team is now local and ready for normal use."
+    [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
+    trap - EXIT INT TERM HUP
+    return 0
   fi
 
   _remote_sync_engine_stop "$team" || {
@@ -5440,11 +5451,15 @@ cmd_fetch() {
   if [ "$rc" -eq 2 ]; then exit 1; fi
   if [ "$rc" -ne 0 ]; then exit 75; fi
   # shellcheck disable=SC2064
-  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN")" EXIT INT TERM
+  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN")" EXIT
+  # A signal ENDS the command (the EXIT trap above does the cleanup). A trap that
+  # only cleaned up let the command carry on into the files it had just removed.
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-out.XXXXXX")"
   err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-err.XXXXXX")"
   # shellcheck disable=SC2064
-  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN"); rm -f $(printf '%q' "$out") $(printf '%q' "$err")" EXIT INT TERM
+  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN"); rm -f $(printf '%q' "$out") $(printf '%q' "$err")" EXIT
 
   if [ "$keys" -eq 1 ]; then
     # Failure here is not the end: the round trip below fails the same way when

@@ -277,6 +277,7 @@ second_machine_pull() {
   [ "$status" -eq 0 ]
   stop_engine testteam
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" --sync fetch cloned
+  echo "$output" >&3
   [ "$status" -eq 0 ]
   has "$output" "starts from now"
   lacks "$output" "cannot start from now"
@@ -287,6 +288,15 @@ second_machine_pull() {
   # the key is installed the usual way, and nothing of the opened bundle is left behind
   [ -f "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json").key" ]
   [ -z "$(ls -d "${TMPDIR:-/tmp}"/agmsg-pull-key.* 2>/dev/null || true)" ]
+  # A team that syncs on demand runs no engine, so the key install starts none and
+  # does not call that a failure to start one.
+  has "$output" "no sync engine was started"
+  lacks "$output" "engine running"
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.cloned.pid" ]
+  run bash "$SCRIPTS/remote.sh" escrow-install cloned
+  [ "$status" -eq 0 ]
+  lacks "$output" "did not become ready"
+  has "$output" "no sync engine was started"
 }
 
 @test "escrow pull --sync fetch: a key that cannot open the snapshot is a stated full pull, not a silent one" {
