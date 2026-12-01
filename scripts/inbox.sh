@@ -73,6 +73,7 @@ UNREAD_JSONL=$(storage_list_unread "$TEAM" "$AGENT")
 
 if [ -z "$UNREAD_JSONL" ]; then
   if [ "$QUIET" = true ]; then exit 0; fi
+  [ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
   echo "No new messages."
   exit 0
 fi
