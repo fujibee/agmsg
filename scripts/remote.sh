@@ -4457,15 +4457,22 @@ _remote_sync_view() {
 # engine that does not release keeps serving; nothing is killed beyond what the stop
 # path already does, and running this again finishes the job.
 _remote_handover_record() {
-  local team="$1" state="$2" old_pid="${3:-}" reason="${4:-}" dir file now
+  local team="$1" state="$2" old_pid="${3:-}" reason="${4:-}" launchers="${5:-}" dir file now
   dir="$CONNECTION_ROOT/run/sync-handover"
   file="$dir/$team.json"
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   ( umask 077; mkdir -p "$dir" ) 2>/dev/null || return 1
   case "$old_pid" in ''|*[!0-9]*) old_pid="null" ;; esac
+  # The launchers this hand-over disabled and what each was before, kept so that going back
+  # to standalone can say how to restore them. Read from the existing record when none is
+  # passed, so a later step does not lose them.
+  if [ -z "$launchers" ] && [ -f "$file" ]; then
+    launchers="$(sed -n 's/.*"launchers":\(\[[^]]*\]\).*/\1/p' "$file" 2>/dev/null | head -n 1)"
+  fi
+  [ -n "$launchers" ] || launchers="[]"
   # reason is always one of this file's own fixed strings
-  ( umask 077; printf '{"type":"sync_handover","team":"%s","state":"%s","old_pid":%s,"reason":"%s","updated_at":"%s"}\n' \
-      "$team" "$state" "$old_pid" "$reason" "$now" > "$file.$$" ) 2>/dev/null &&
+  ( umask 077; printf '{"type":"sync_handover","team":"%s","state":"%s","old_pid":%s,"reason":"%s","launchers":%s,"updated_at":"%s"}\n' \
+      "$team" "$state" "$old_pid" "$reason" "$launchers" "$now" > "$file.$$" ) 2>/dev/null &&
     mv -f "$file.$$" "$file" 2>/dev/null || { rm -f "$file.$$" 2>/dev/null; return 1; }
 }
 
@@ -4492,11 +4499,25 @@ _remote_handover_team() {
   IFS=$'\t' read -r systemd_state systemd_pid < <(_remote_systemd_engine_status "$team")
   case "$systemd_state" in
     running|starting|inactive|unknown)
-      # Our own unit: disabled first, so nothing starts the engine again behind us.
-      _remote_handover_record "$team" pending "$systemd_pid" "disabling-launcher" || true
-      if ! "${AGMSG_SYSTEMCTL:-systemctl}" --user disable --now "$unit" >/dev/null 2>&1; then
+      # Our own unit. What it was (enabled, active) is written down BEFORE it is touched:
+      # `disable --now` stops the engine, so the record cannot come after it, and going
+      # back to standalone needs to know what to restore.
+      local sysctl="${AGMSG_SYSTEMCTL:-systemctl}" was_enabled=no was_active=no
+      "$sysctl" --user is-enabled "$unit" >/dev/null 2>&1 && was_enabled=yes
+      "$sysctl" --user is-active "$unit" >/dev/null 2>&1 && was_active=yes
+      _remote_handover_record "$team" pending "$systemd_pid" "disabling-launcher" \
+        "[{\"unit\":\"$unit\",\"enabled\":\"$was_enabled\",\"active\":\"$was_active\"}]" || true
+      if ! "$sysctl" --user disable --now "$unit" >/dev/null 2>&1; then
         echo "agmsg: hand-over for '$team' is pending: could not disable $unit; the engine it runs keeps serving." >&2
         echo "  Finish with: systemctl --user disable --now $unit; then remote.sh sync handover --team $team" >&2
+        agmsg_lock_release
+        return 1
+      fi
+      # Disabled AND not running, verified: a unit with Restart= brings the engine back
+      # behind a signal, so nothing is signalled until the unit is shown to be off.
+      if "$sysctl" --user is-enabled "$unit" >/dev/null 2>&1 || "$sysctl" --user is-active "$unit" >/dev/null 2>&1; then
+        echo "agmsg: hand-over for '$team' is pending: $unit is still enabled or active after disable, so its engine is not signalled." >&2
+        echo "  Check systemctl --user status $unit (this needs a user session bus), then: remote.sh sync handover --team $team" >&2
         agmsg_lock_release
         return 1
       fi
@@ -4552,21 +4573,51 @@ cmd_sync_handover() {
   return "$rc"
 }
 
+# agmsgd must be alive before a hand-over begins: otherwise it would stop a working
+# engine into nothing. AGMSG_TEST_DAEMON_HEALTH exists only so tests need no daemon.
+_remote_handover_preflight() {
+  local health="${AGMSG_TEST_DAEMON_HEALTH:-}"
+  if [ -z "$health" ]; then
+    # shellcheck source=lib/daemon-state.sh
+    . "$SCRIPT_DIR/lib/daemon-state.sh"
+    agmsg_daemon_read_state
+    health="${AGMSGD_HEALTH:-unknown}"
+  fi
+  [ "$health" = ready ] && return 0
+  echo "agmsg: agmsgd is not running (it reports '$health'), so no engine was touched and the sync mode is unchanged." >&2
+  echo "  Start it with: agmsg daemon start   then run this again." >&2
+  return 1
+}
+
 cmd_sync_mode() {
-  local want="${1:-}" file="$SKILL_DIR/run/sync-mode"
+  local want="${1:-}" file="$SKILL_DIR/run/sync-mode" record
   case "$want" in
     "") echo "Sync mode: $(_remote_sync_mode)" ;;
-    agmsgd|standalone)
-      mkdir -p "$SKILL_DIR/run"
-      printf '%s\n' "$want" > "$file.$$" && mv -f "$file.$$" "$file" || { echo "agmsg: could not write the sync mode" >&2; return 1; }
-      if [ "$want" = agmsgd ]; then
-        echo "Sync mode: agmsgd. agmsgd starts one engine per connected team; an engine started any other way now exits."
-        # Engines already running are handed over now; a team that does not release is
-        # said to be pending and keeps its engine until this is run again.
-        cmd_sync_handover || echo "Hand-over is pending for at least one team; the mode is set, and remote.sh sync status <team> says which." >&2
-      else
-        echo "Sync mode: standalone. agmsgd ends the engines it started; start them with: remote.sh sync start <team>"
+    agmsgd)
+      _remote_handover_preflight || return 1
+      # The mode file is written LAST, after every team is released: a failure or crash
+      # before it leaves a standalone install whose own start paths still work, and a
+      # failure after it leaves agmsgd mode with the supervisor starting each team.
+      if ! cmd_sync_handover; then
+        echo "Hand-over is pending for at least one team, so the sync mode stays $(_remote_sync_mode)." >&2
+        echo "  Finish the steps printed above, then run: remote.sh sync mode agmsgd" >&2
+        return 1
       fi
+      mkdir -p "$SKILL_DIR/run"
+      printf 'agmsgd\n' > "$file.$$" && mv -f "$file.$$" "$file" || { echo "agmsg: could not write the sync mode" >&2; return 1; }
+      echo "Sync mode: agmsgd. agmsgd starts one engine per connected team; an engine started any other way now exits."
+      ;;
+    standalone)
+      mkdir -p "$SKILL_DIR/run"
+      printf 'standalone\n' > "$file.$$" && mv -f "$file.$$" "$file" || { echo "agmsg: could not write the sync mode" >&2; return 1; }
+      echo "Sync mode: standalone. agmsgd ends the engines it started; start them with: remote.sh sync start <team>"
+      # Launchers the hand-over disabled are not brought back by itself; each is named here.
+      for record in "$CONNECTION_ROOT"/run/sync-handover/*.json; do
+        [ -f "$record" ] || continue
+        sed -n 's/.*"unit":"\([^"]*\)","enabled":"yes".*/\1/p' "$record" 2>/dev/null | while IFS= read -r unit; do
+          [ -n "$unit" ] && echo "  Restore the launcher the hand-over disabled: systemctl --user enable --now $unit"
+        done
+      done
       ;;
     *) echo "Usage: remote.sh sync mode [agmsgd|standalone]" >&2; exit 1 ;;
   esac
@@ -4895,7 +4946,7 @@ cmd_sync() {
     restart) shift; cmd_sync_restart "$@" ;;
     stop) shift; cmd_sync_stop "$@" ;;
     mode) shift; cmd_sync_mode "$@" ;;
-    handover) shift; cmd_sync_handover "$@" ;;
+    handover) shift; _remote_handover_preflight || return 1; cmd_sync_handover "$@" ;;
     status)
       shift
       if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view status "${1:-}"; return; fi

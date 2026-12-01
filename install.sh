@@ -1998,6 +1998,18 @@ agmsg_install_op_phase_end || exit 1
 # never re-detects behind it. Nothing is recorded when no terminal marker is found.
 bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
 
+# --- Keep an existing install's sync as it is (best effort) ---
+# The sync mode defaults to standalone only while no mode file exists, and that default is
+# going to change. An install that already has a connected team or one of our systemd
+# units gets `standalone` written down here, so an update never moves its sync to agmsgd
+# by itself; only `remote.sh sync mode agmsgd` does.
+if [ ! -f "$SKILL_DIR/run/sync-mode" ]; then
+  if grep -qs '"connected_at"' "$SKILL_DIR"/teams/*/config.json 2>/dev/null ||
+     ls "${HOME:-/nonexistent}"/.config/systemd/user/agmsg-remote-sync-*.service >/dev/null 2>&1; then
+    mkdir -p "$SKILL_DIR/run" 2>/dev/null && printf 'standalone\n' > "$SKILL_DIR/run/sync-mode" 2>/dev/null || true
+  fi
+fi
+
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
 configure_codex_sandbox || exit 1
