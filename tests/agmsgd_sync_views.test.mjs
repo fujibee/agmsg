@@ -416,6 +416,22 @@ esac
   assert.match(sync('mode', 'standalone').stdout, new RegExp(`enable --now ${unit}`));
 });
 
+test('a record that cannot be marked reverted is named with the way to retry, and the switch to standalone stands', (t) => {
+  const root = install(t, 'agmsgd');
+  const env = { AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: fakeSystemctl(root) };
+  assert.equal(handover(root, env).status, 0);
+  const dir = path.join(root, 'run', 'sync-handover');
+  chmodSync(dir, 0o500);
+  const back = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'standalone'], { env: cleanEnv(env), encoding: 'utf8' });
+  chmodSync(dir, 0o700);
+  assert.notEqual(back.status, 0);
+  assert.match(back.stdout, /Sync mode: standalone/);
+  assert.equal(readFileSync(path.join(root, 'run', 'sync-mode'), 'utf8'), 'standalone\n');
+  assert.match(back.stderr, /alpha\.json could not be marked reverted/);
+  assert.match(back.stderr, /remote\.sh sync mode standalone/);
+  assert.equal(JSON.parse(readFileSync(path.join(dir, 'alpha.json'), 'utf8')).state, 'done');
+});
+
 test('sync handover in standalone mode is refused before anything is stopped', (t) => {
   const root = install(t, 'standalone');
   const child = fakeEngine(root, t);

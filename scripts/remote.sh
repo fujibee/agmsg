@@ -4781,7 +4781,7 @@ _remote_handover_preflight() {
 }
 
 cmd_sync_mode() {
-  local want="${1:-}" file="$SKILL_DIR/run/sync-mode" record
+  local want="${1:-}" file="$SKILL_DIR/run/sync-mode" record unmarked=""
   case "$want" in
     "") echo "Sync mode: $(_remote_sync_mode)" ;;
     agmsgd)
@@ -4809,8 +4809,14 @@ cmd_sync_mode() {
           [ -n "$unit" ] && echo "  Restore the launcher the hand-over disabled: systemctl --user enable --now $unit"
         done
         # Going back is recorded, so the next hand-over looks at the units as they are then.
-        ( umask 077; sed 's/"state":"[a-z]*"/"state":"reverted"/' "$record" > "$record.$$" ) 2>/dev/null && mv -f "$record.$$" "$record" 2>/dev/null || rm -f "$record.$$" 2>/dev/null
+        if ! { ( umask 077; sed 's/"state":"[a-z]*"/"state":"reverted"/' "$record" > "$record.$$" ) 2>/dev/null && mv -f "$record.$$" "$record" 2>/dev/null; }; then
+          rm -f "$record.$$" 2>/dev/null
+          echo "agmsg: the sync mode is standalone, but the hand-over record $record could not be marked reverted, so it keeps its old state." >&2
+          echo "  The next hand-over would keep its old launcher state. Make $(dirname "$record") writable and run: remote.sh sync mode standalone" >&2
+          unmarked=1
+        fi
       done
+      [ -z "$unmarked" ] || return 1
       ;;
     *) echo "Usage: remote.sh sync mode [agmsgd|standalone]" >&2; exit 1 ;;
   esac
