@@ -66,6 +66,8 @@ Prefer to inspect the code first, track the latest `main`, or pick a custom comm
 
 To sync a team between two installs through the self-hosted reference server, follow [Remote setup](docs/remote-setup.md).
 
+**Always-on agents.** A container or VM that cannot keep a sync engine running can sync on demand instead (`remote.sh pull --sync fetch`), with agmsgd running one round trip a minute where agmsgd runs and the sync mode is `agmsgd`; see [Syncing on demand](docs/remote-setup.md#syncing-on-demand) and [Who runs sync](docs/remote-setup.md#who-runs-sync).
+
 ## How it works
 
 agmsg is a thin transport. Each agent has a hook (or a Monitor stream, depending on delivery mode) that reads from a shared SQLite file and surfaces incoming messages as text the agent can react to. Sending is a `send.sh` call that appends a row. agmsg itself runs with no daemon, no socket and no broker — the file is the shared floor and the agents take turns on it. The optional [agmsgd](#agmsgd-beta-160) is a resident service that is installed only if you choose it.
