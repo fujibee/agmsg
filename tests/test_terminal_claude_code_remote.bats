@@ -1,0 +1,111 @@
+#!/usr/bin/env bats
+# claude-code-remote: a Claude Code session inside a Claude Duet (CCR)
+# container -- an always-on host with no addressable pane, detected by
+# CLAUDE_CODE_REMOTE alone (never CLAUDE_CODE_ENTRYPOINT, which
+# claude-desktop is exclusive on, #1563).
+
+load test_helper
+
+setup() {
+  setup_test_env
+  export AGMSG_PLUGIN_DIRS=""
+  export SKILL_DIR="$TEST_SKILL_DIR"
+  export SID="01234567-89ab-4def-8123-456789abcdef"
+}
+
+teardown() { teardown_test_env; }
+
+@test "where: a CCR session resolves to claude-code-remote by session id, never a pane, never on ENTRYPOINT alone" {
+  export CLAUDE_CODE_ENTRYPOINT=cli CLAUDE_CODE_SESSION_ID="$SID"
+  run bash "$SCRIPTS/where.sh"
+  [ "$status" -eq 0 ]
+  refute grep -q 'terminal=claude-code-remote' <<<"$output"
+
+  export CLAUDE_CODE_REMOTE=1
+  run bash "$SCRIPTS/where.sh"
+  [ "$status" -eq 0 ]
+  grep -q '^resolved=true' <<<"$output"
+  grep -q "placement=claude-code-remote:$SID" <<<"$output"
+  grep -q 'terminal=claude-code-remote' <<<"$output"
+  grep -q 'container=n/a:no_container_concept' <<<"$output"
+  grep -q 'capabilities=where' <<<"$output"
+}
+
+@test "where: falls back to CLAUDE_CODE_HOST_SESSION_ID when CLAUDE_CODE_SESSION_ID is unset" {
+  export CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_HOST_SESSION_ID="host-$SID"
+  unset CLAUDE_CODE_SESSION_ID
+  run bash "$SCRIPTS/where.sh"
+  [ "$status" -eq 0 ]
+  grep -q "placement=claude-code-remote:host-$SID" <<<"$output"
+}
+
+@test "manifest: exclusive, record_without_name, host, and the agmsgd-only delivery set" {
+  source "$SKILL_DIR/scripts/lib/terminal-registry.sh"
+  [ "$(agmsg_terminal_get claude-code-remote exclusive)" = "1" ]
+  [ "$(agmsg_terminal_get claude-code-remote record_without_name)" = "1" ]
+  [ "$(agmsg_terminal_get claude-code-remote host)" = "1" ]
+  [ "$(agmsg_terminal_get claude-code-remote delivery_modes)" = "agmsgd off" ]
+}
+
+@test "self-identity: records the placement without ever attempting a rename (#1563 shape)" {
+  export CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_HOST_SESSION_ID=duet-sid-9
+  unset CLAUDE_CODE_SESSION_ID TMUX TMUX_PANE AGMSG_TERMINAL_DRIVER AGMSG_SELF_NAME
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  source "$SKILL_DIR/scripts/lib/terminal-registry.sh"
+
+  local rec; rec="$(agmsg_spawn_path duetteam alice)"
+  run agmsg_terminal_name_self "" duetteam alice /proj/DUET claude-code record
+  [ "$status" -eq 0 ]
+  [ -f "$rec" ]
+  grep -q '^claude-code-remote:duet-sid-9	/proj/DUET	claude-code$' "$rec"
+}
+
+@test "ops: spawn/despawn/peek/poke/arrange/name are all refused, unsupported (exit 13)" {
+  source "$SKILL_DIR/scripts/lib/terminal-registry.sh"
+  agmsg_terminal_load claude-code-remote
+  run terminal_spawn name /proj target
+  [ "$status" -eq 13 ]
+  run terminal_despawn id
+  [ "$status" -eq 13 ]
+  run terminal_peek id
+  [ "$status" -eq 13 ]
+  run terminal_poke id text
+  [ "$status" -eq 13 ]
+  run terminal_arrange id
+  [ "$status" -eq 13 ]
+  run terminal_name id newname
+  [ "$status" -eq 13 ]
+  run terminal_pane_state id
+  [ "$status" -eq 13 ]
+}
+
+_backup_fixture() {   # populates a minimal agmsg state tree under $SKILL_DIR
+  mkdir -p "$SKILL_DIR/db" "$SKILL_DIR/teams/duetteam" "$SKILL_DIR/run/remote-credentials/duetteam" "$SKILL_DIR/run/remote-trust/duetteam"
+  sqlite3 "$SKILL_DIR/db/messages.db" "create table t(x int); insert into t values (1);"
+  echo '{"name":"duetteam"}' > "$SKILL_DIR/teams/duetteam/config.json"
+  echo secret-cred > "$SKILL_DIR/run/remote-credentials/duetteam/key"
+  echo secret-trust > "$SKILL_DIR/run/remote-trust/duetteam/trust"
+  chmod -R go-rwx "$SKILL_DIR/run"
+}
+
+@test "backup+restore: a round trip onto a fresh install recovers the store, teams and credentials" {
+  command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+  _backup_fixture
+  local dest="$BATS_TEST_TMPDIR/backup"
+  run bash "$SCRIPTS/drivers/terminals/claude-code-remote/backup.sh" "$dest"
+  [ "$status" -eq 0 ]
+  [ -f "$dest/db/messages.db" ]
+  [ -f "$dest/state.tgz" ]
+
+  # Simulate a rebuild: a fresh install has no prior state.
+  rm -rf "$SKILL_DIR/db" "$SKILL_DIR/teams" "$SKILL_DIR/run/remote-credentials" "$SKILL_DIR/run/remote-trust"
+  mkdir -p "$SKILL_DIR/db"
+
+  run bash "$SCRIPTS/drivers/terminals/claude-code-remote/restore.sh" "$dest"
+  [ "$status" -eq 0 ]
+  [ "$(sqlite3 "$SKILL_DIR/db/messages.db" "select x from t;")" = "1" ]
+  [ "$(cat "$SKILL_DIR/teams/duetteam/config.json")" = '{"name":"duetteam"}' ]
+  [ "$(cat "$SKILL_DIR/run/remote-credentials/duetteam/key")" = "secret-cred" ]
+  # go-rwx kept on the restored credential/trust directories.
+  [ "$(stat -f '%OLp' "$SKILL_DIR/run/remote-credentials/duetteam" 2>/dev/null || stat -c '%a' "$SKILL_DIR/run/remote-credentials/duetteam")" = "700" ]
+}
