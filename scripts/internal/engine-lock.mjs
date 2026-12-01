@@ -25,12 +25,38 @@ export function defaultIsAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
 }
 
-export function defaultCmdline(pid) {
+// The command line of a process, or "" when it cannot be read. One process spawn per call
+// on macOS (ps) and Windows (PowerShell, bounded to 5 s); none on Linux (/proc).
+// `platform` and `run` are for tests.
+export function defaultCmdline(pid, { platform = process.platform, run = execFileSync } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return "";
   try {
-    if (process.platform === "linux") return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim();
-    if (process.platform === "win32") return "";
-    return execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 }).trim();
+    if (platform === "linux") return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim();
+    if (platform === "win32") {
+      // CIM, not wmic (gone from current Windows). The pid is an integer checked above.
+      const out = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`],
+      { encoding: "utf8", timeout: 5000, windowsHide: true });
+      return String(out).trim();
+    }
+    return String(run("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 })).trim();
   } catch { return ""; }
+}
+
+// Splits a command line into words, honouring double quotes ("C:\Program Files\node.exe" is one
+// word, as Windows writes it) and dropping the quotes.
+export function splitCommandLine(command) {
+  const words = [];
+  let current = "";
+  let inWord = false;
+  let quoted = false;
+  for (const ch of command) {
+    if (ch === '"') { quoted = !quoted; inWord = true; continue; }
+    if (!quoted && /\s/u.test(ch)) { if (inWord) { words.push(current); current = ""; inWord = false; } continue; }
+    current += ch; inWord = true;
+  }
+  if (inWord) words.push(current);
+  return words;
 }
 
 function readRecord(path) {
@@ -43,8 +69,8 @@ function readRecord(path) {
 // treated as the holder rather than risk a second writer.
 export function isEngineCommand(command, team) {
   if (command === "") return true;
-  const words = command.split(/\s+/u).filter(Boolean);
-  const script = words.findIndex(word => word.endsWith("remote-sync.mjs"));
+  const words = splitCommandLine(command);
+  const script = words.findIndex(word => /(^|[\\/])remote-sync\.mjs$/u.test(word));
   if (script < 0 || words[script + 1] !== "run") return false;
   for (let i = script + 2; i < words.length; i += 1) {
     if (words[i] === "--team") return words[i + 1] === team;
