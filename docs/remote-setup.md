@@ -270,7 +270,7 @@ Use it for an always-on or short-lived host. Keep the default engine on a deskto
 - `remote.sh fetch <team>` is one round trip, then it exits. It takes one lock per team: when two run at once, one does the round trip and the other says it is busy (exit 75). It exits 3 when something is still queued, and 14 when `--bound <seconds>` ran out.
 - `send.sh` on such a team runs one bounded round trip (10 seconds). It says `on the server` only when the server acknowledged the message; otherwise it says `queued on this machine, not sent yet: <reason>`, and the message goes out with the next round trip.
 - `inbox.sh` fetches first (5 seconds). When the server cannot be reached, it shows what this machine already has and says so in one line.
-- With agmsgd running, agmsgd runs one round trip per team when it starts and then about once a minute. Without agmsgd, run `remote.sh fetch <team>` from whatever wakes the host, for example a scheduler entry every few minutes. Sending and reading fetch for themselves either way, so a send is never a tick late. The scheduler never reads the inbox.
+- With agmsgd running and the sync mode set to `agmsgd` (see [Who runs sync](#who-runs-sync)), agmsgd runs one round trip per team when it starts and then about once a minute. Without that, run `remote.sh fetch <team>` from whatever wakes the host, for example a scheduler entry every few minutes. Sending and reading fetch for themselves either way, so a send is never a tick late. The scheduler never reads the inbox.
 
 ### Older messages
 
@@ -288,15 +288,15 @@ A team that started from now holds no history from before. `history.sh <team> --
 
 ## Who runs sync
 
-Every connected team is synced by something. Where agmsgd runs, agmsgd owns the round trip for every team, in either mode; without agmsgd, a command run by the host does. Delivery (waking the agent) is separate and stays with each agent's own channel.
+Every connected team is synced by something. When agmsgd is running **and** the sync mode is `agmsgd`, agmsgd owns the round trip for every team, in either team mode. Otherwise a command run by the host does. agmsgd running alone is not enough: an install whose sync mode is `standalone` can still run agmsgd for notices, and agmsgd then neither runs engines nor ticks fetch teams. Delivery (waking the agent) is separate and stays with each agent's own channel.
 
-| Host | agmsgd | Team mode | Who runs the round trip |
+| Host | agmsgd running, sync mode `agmsgd` | Team mode | Who runs the round trip |
 |---|---|---|---|
-| Mac or Linux desktop, Windows | yes (default on a new install) | engine (default) | agmsgd keeps one engine per team |
+| Mac or Linux desktop, Windows | yes (the default on a new install; an existing install needs `remote.sh sync mode agmsgd`) | engine (default) | agmsgd keeps one engine per team |
 | same | yes | on demand | agmsgd runs one round trip per team about every minute; send and inbox fetch for themselves |
 | A machine without a service manager (minimal Linux, WSL2 without systemd), or you chose standalone | no | engine | the standalone engine, started with the session |
 | same | no | on demand | `remote.sh fetch`, run by send, inbox and the host's own scheduler if any |
-| Always-on host, as a system service | yes (`agmsg daemon enable --system`) | on demand | agmsgd's tick; send and inbox |
+| Always-on host, as a system service | yes (`agmsg daemon enable --system`, and sync mode `agmsgd`) | on demand | agmsgd's tick; send and inbox |
 
 ### The mode
 
@@ -309,7 +309,7 @@ Every connected team is synced by something. Where agmsgd runs, agmsgd owns the 
 
 ### A host with no user service manager
 
-On Linux without `systemd --user` (a container, some servers), `agmsg daemon enable --system` registers agmsgd as a system unit that runs as your user. It writes the unit only where you can write system units; otherwise nothing is changed and it prints the commands an administrator needs. `agmsg daemon disable` removes it.
+On Linux without `systemd --user` (a container, some servers), `agmsg daemon enable --system` registers agmsgd as a system unit that runs as your user. Where you can write system units, it writes and enables the unit. Where you cannot, it records Node and turns agmsgd on for this install, writes the unit it would use under the install's `run/` directory, and prints the commands an administrator runs to install it; the unit is not registered until then. `agmsg daemon disable` turns agmsgd off and removes a unit you can remove. If the unit is root-owned, it changes nothing and prints what an administrator runs to disable and remove the unit; run `agmsg daemon disable` again afterwards.
 
 ## Extra: end-to-end encryption
 

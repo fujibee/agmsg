@@ -66,7 +66,7 @@ Prefer to inspect the code first, track the latest `main`, or pick a custom comm
 
 To sync a team between two installs through the self-hosted reference server, follow [Remote setup](docs/remote-setup.md).
 
-**Always-on agents.** A container or VM that cannot keep a sync engine running can sync on demand instead (`remote.sh pull --sync fetch`), with agmsgd running one round trip a minute where it runs; see [Syncing on demand](docs/remote-setup.md#syncing-on-demand) and [Who runs sync](docs/remote-setup.md#who-runs-sync).
+**Always-on agents.** A container or VM that cannot keep a sync engine running can sync on demand instead (`remote.sh pull --sync fetch`), with agmsgd running one round trip a minute where agmsgd runs and the sync mode is `agmsgd`; see [Syncing on demand](docs/remote-setup.md#syncing-on-demand) and [Who runs sync](docs/remote-setup.md#who-runs-sync).
 
 ## How it works
 
