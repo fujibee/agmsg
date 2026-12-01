@@ -2846,11 +2846,11 @@ EOF
   fi
 
   # Under agmsgd mode the engine is agmsgd's: this command starts none and has none
-  # to wait for. The key is installed; agmsgd is asked to restart the team's engine
-  # so it reads with it. Reporting a failure to start an engine that was never ours
+  # to wait for. The key is installed; the request to restart the team's engine is
+  # recorded for agmsgd (not waited on) so it reads with it. Reporting a failure to start an engine that was never ours
   # to start made a good key install look like a failed one.
   if [ "$(_remote_sync_mode)" = agmsgd ]; then
-    _remote_sync_view restart "$team" || echo "agmsg: could not ask agmsgd to restart the engine for '$team'; it picks up the key at its next start." >&2
+    _remote_sync_view request-restart "$team" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
     echo "Unlocked '$team': imported $imported envelope(s); agmsgd runs the sync engine for this team."
     echo "This team is now local and ready for normal use."
     [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
@@ -4722,7 +4722,7 @@ _remote_sync_view() {
   local action="$1" team="${2:-}" node_bin
   [ -n "$team" ] || { echo "Usage: remote.sh sync $action <team>" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
-  case "$action" in start|restart) _remote_record_ca_paths "$team" ;; esac
+  case "$action" in start|restart|request-restart) _remote_record_ca_paths "$team" ;; esac
   node_bin="$(agmsg_resolve_node)"
   "$node_bin" "$SCRIPT_DIR/internal/sync-view.mjs" "$action" "$team"
 }

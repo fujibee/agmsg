@@ -371,6 +371,46 @@ STUB
   lacks "$output" "did not become ready"
 }
 
+@test "escrow pull under agmsgd mode does not wait for a live agmsgd to act on the restart request" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  # A supervisor that is alive and fresh but has not acted on any request.
+  printf '{"state":"awaiting_unlock","supervisor_pid":%s,"updated_at":"%s"}\n' "$$" \
+    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" > "$TEST_SKILL_DIR/run/sync-supervisor/cloned.json"
+  local started=$SECONDS
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  [ $((SECONDS - started)) -lt 12 ]
+  has "$output" "Asked agmsgd to restart the sync engine for 'cloned'"
+  [ -s "$TEST_SKILL_DIR/run/sync-supervisor/cloned.restart" ]
+}
+
+@test "escrow pull under agmsgd mode says so when the restart request cannot be written" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  # A directory where the request file goes: the write fails, the key is still in.
+  mkdir "$TEST_SKILL_DIR/run/sync-supervisor/cloned.restart"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  has "$output" "the restart request for 'cloned' could not be recorded"
+  lacks "$output" "its key could not be installed"
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json").key" ]
+}
+
 @test "escrow pull: after a rotation on the first machine, a new machine takes every epoch and reads old and new messages" {
   skip_if_no_age
   tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json" 2>/dev/null || true)"
