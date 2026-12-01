@@ -75,6 +75,10 @@ async function main() {
   const running = agmsgdRunning(team);
   const state = readJson(supervisorStatePath(installRoot, team));
   if (action === "status") {
+    const handover = readJson(join(installRoot, "run", "sync-handover", `${team}.json`));
+    if (handover?.state === "pending") {
+      process.stdout.write(`Hand-over for '${team}' is pending (${handover.reason || "not finished"}); the old engine keeps serving. Finish with: remote.sh sync mode agmsgd\n`);
+    }
     if (!running) { process.stdout.write(`${NOT_RUNNING(team)}\n`); return 1; }
     process.stdout.write(state && fresh(state) ? `Sync for '${team}' is run by agmsgd: ${say(state)}\n` : `Sync for '${team}': agmsgd is running and has not reported this team yet.\n`);
     return 0;
