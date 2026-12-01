@@ -88,26 +88,32 @@ pushed_bodies() {
     jq -r '.messages[].envelope.blob | @base64d | fromjson | .body'
 }
 
-@test "concurrent cycles for one team push every message exactly once, and a later cycle pushes nothing" {
-  start_mock
-  local n=6 i total unique
+@test "four cycles in flight at once push every message exactly once, each call succeeds, and a later cycle pushes nothing" {
+  # The server holds every push until all four are in flight, so this only passes if the four
+  # cycles really overlapped.
+  start_mock MOCK_PUSH_GATE=4
+  local n=6 i p
   for i in $(seq 1 "$n"); do
     bash "$SCRIPTS/send.sh" testteam alice alice "concurrent message $i" >/dev/null
   done
   bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >/dev/null
   stop_engine
-  local pids=() p
+  local pids=()
   for i in 1 2 3 4; do
-    bash "$SCRIPTS/remote-sync.sh" once --team testteam >/dev/null 2>&1 &
+    ( bash "$SCRIPTS/remote-sync.sh" once --team testteam >"$BATS_TEST_TMPDIR/once.$i.out" 2>&1; echo "$?" >"$BATS_TEST_TMPDIR/once.$i.status" ) &
     pids+=("$!")
   done
   for p in "${pids[@]}"; do wait "$p" || true; done
-  bash "$SCRIPTS/remote-sync.sh" once --team testteam >/dev/null 2>&1 || true
-  total="$(pushed_bodies | grep -c 'concurrent message' || true)"
-  unique="$(pushed_bodies | grep 'concurrent message' | sort -u | wc -l | tr -d ' ')"
-  [ "$total" = "$n" ]
-  [ "$unique" = "$n" ]
+  for i in 1 2 3 4; do
+    [ "$(cat "$BATS_TEST_TMPDIR/once.$i.status")" = 0 ] || { cat "$BATS_TEST_TMPDIR/once.$i.out" >&2; return 1; }
+  done
+  # They overlapped: the server saw four pushes in flight together, and released them.
+  [ "$(curl -sS "$ENDPOINT/_test/push-gate" | jq -r '.reached')" = true ]
+  [ "$(curl -sS "$ENDPOINT/_test/push-gate" | jq -r '.max_in_flight')" = 4 ]
+  # Counted straight after the parallel calls, with no serial cycle in between.
+  [ "$(pushed_bodies | grep -c 'concurrent message' || true)" = "$n" ]
+  [ "$(pushed_bodies | grep 'concurrent message' | sort -u | wc -l | tr -d ' ')" = "$n" ]
   # A later round has nothing left to push.
-  bash "$SCRIPTS/remote-sync.sh" once --team testteam >/dev/null 2>&1 || true
+  bash "$SCRIPTS/remote-sync.sh" once --team testteam >/dev/null 2>&1
   [ "$(pushed_bodies | grep -c 'concurrent message' || true)" = "$n" ]
 }

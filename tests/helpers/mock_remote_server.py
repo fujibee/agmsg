@@ -12,8 +12,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from socketserver import TCPServer
+from socketserver import TCPServer, ThreadingMixIn
 
 PULL_MIXED = os.environ.get("MOCK_PULL_MIXED") == "1"
 PULL_AGE = os.environ.get("MOCK_PULL_AGE") == "1"
@@ -239,6 +240,15 @@ if PULL_FILE:
     with open(PULL_FILE, encoding="utf-8") as handle:
         PULL_MESSAGES = [json.loads(line) for line in handle if line.strip()]
 PUSHED_MESSAGES = []
+
+# MOCK_PUSH_GATE=<n> (test only): every POST /v1/messages waits until <n> of them are in
+# flight at once (or 20 s), so a test can prove its clients really overlapped. The server
+# is threaded when it is set; the stores below are touched under STORE_LOCK.
+PUSH_GATE = int(os.environ.get("MOCK_PUSH_GATE", "0") or "0")
+PUSH_GATE_STATE = {"in_flight": 0, "max_in_flight": 0, "reached": False}
+PUSH_GATE_EVENT = threading.Event()
+STORE_LOCK = threading.Lock()
+
 # Per team, because the sequence space is per team (server/spec/v1.md: "team
 # sequence", allocated inside the team row's lock). The flat list above stays
 # for /_test/pushed and for the pulled-team view, which predate this.
@@ -311,6 +321,11 @@ class LoopbackHTTPServer(HTTPServer):
         host, port = self.server_address[:2]
         self.server_name = host
         self.server_port = port
+
+
+class ThreadedLoopbackHTTPServer(ThreadingMixIn, LoopbackHTTPServer):
+    """One thread per request: only used when MOCK_PUSH_GATE is set."""
+    daemon_threads = True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -520,6 +535,10 @@ class Handler(BaseHTTPRequestHandler):
                 "team_id": team_id,
                 **stored,
             })
+            return
+        if self.path == "/_test/push-gate":
+            with STORE_LOCK:
+                self._send_json(200, dict(PUSH_GATE_STATE))
             return
         if self.path == "/_test/pushed":
             self._send_json(200, {"messages": PUSHED_MESSAGES})
@@ -912,6 +931,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "bad json"})
                 return
             team_id = self.headers.get("Agmsg-Team-ID", "")
+            if PUSH_GATE:
+                with STORE_LOCK:
+                    PUSH_GATE_STATE["in_flight"] += 1
+                    PUSH_GATE_STATE["max_in_flight"] = max(PUSH_GATE_STATE["max_in_flight"], PUSH_GATE_STATE["in_flight"])
+                    if PUSH_GATE_STATE["in_flight"] >= PUSH_GATE:
+                        PUSH_GATE_STATE["reached"] = True
+                        PUSH_GATE_EVENT.set()
+                PUSH_GATE_EVENT.wait(20)
+                with STORE_LOCK:
+                    PUSH_GATE_STATE["in_flight"] -= 1
+            STORE_LOCK.acquire()
             own = PUSHED_BY_TEAM.setdefault(team_id, [])
             index = PUSHED_INDEX.setdefault(team_id, {})
             acks = []
@@ -939,6 +969,7 @@ class Handler(BaseHTTPRequestHandler):
                     "server_seq": stored["server_seq"],
                     "disposition": "stored",
                 })
+            STORE_LOCK.release()
             # The binding fields the client checks on EVERY response
             # (validateBinding in remote-sync.mjs): without them a push cycle
             # ends in "server/team binding mismatch" after the server has
@@ -1130,7 +1161,7 @@ def main():
     if report:
         _report_open_fds(report)
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-    server = LoopbackHTTPServer(("127.0.0.1", port), Handler)
+    server = (ThreadedLoopbackHTTPServer if PUSH_GATE else LoopbackHTTPServer)(("127.0.0.1", port), Handler)
     print(server.server_port, flush=True)
     server.serve_forever()
 
