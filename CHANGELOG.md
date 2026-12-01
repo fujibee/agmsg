@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.5] - 2026-12-02
+
+### Fixed
+- sync: a store first synced with 1.7.2 or earlier and upgraded to 1.7.3 through 1.9.4 could hold the store's write lock for minutes on every sync cycle, so sends failed with `database is locked`. Preparing read state now looks up the store's held messages through their sequence index, and takes well under a second on such a store (#2148)
+- actas: an `actas` typed in a seat's own pane takes that pane over again. An older placement record for the pane, including the same seat's record from another team, is replaced and reported as `placement=replaced` instead of leaving the pane unrecorded (#2139)
+
+[1.9.5]: https://github.com/fujibee/agmsg/compare/v1.9.4...v1.9.5
+
 ## [1.9.4] - 2026-12-01
 
 ### Fixed
