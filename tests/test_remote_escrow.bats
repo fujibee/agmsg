@@ -266,6 +266,79 @@ second_machine_pull() {
   stop_engine cloned
 }
 
+# --sync fetch on a team whose key the server keeps: the roster snapshot is sealed,
+# so the key is fetched first and the pull starts from now instead of replaying.
+@test "escrow pull --sync fetch: the key comes before the snapshot, so the pull starts from now" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_FEATURES="roster-snapshot" MOCK_PULL_TEAM_ID="$tid" \
+    MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" --sync fetch cloned
+  [ "$status" -eq 0 ]
+  has "$output" "starts from now"
+  lacks "$output" "cannot start from now"
+  has "$output" "The team key came from the server's escrow."
+  lacks "$output" "AGE-SECRET-KEY"
+  [ "$(sed -n 1p "$TEST_SKILL_DIR/run/remote-sync.cloned.mode")" = fetch ]
+  [ "$(sed -n 2p "$TEST_SKILL_DIR/run/remote-sync.cloned.mode")" = from-now ]
+  # the key is installed the usual way, and nothing of the opened bundle is left behind
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json").key" ]
+  [ -z "$(ls -d "${TMPDIR:-/tmp}"/agmsg-pull-key.* 2>/dev/null || true)" ]
+}
+
+@test "escrow pull --sync fetch: a key that cannot open the snapshot is a stated full pull, not a silent one" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_FEATURES="roster-snapshot" MOCK_PULL_TEAM_ID="$tid" \
+    MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_ESCROW_TAMPER=identity
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" --sync fetch cloned
+  has "$output" "cannot start from now"
+  has "$output" "pulling the full history instead"
+  [ "$(sed -n 2p "$TEST_SKILL_DIR/run/remote-sync.cloned.mode")" != from-now ]
+}
+
+# The opened key bundle is a secret on disk for as long as the bootstrap runs. A
+# TERM that reaches the pull in that span must remove it, not only a normal return.
+@test "escrow pull --sync fetch: a TERM while the bootstrap runs removes the opened key bundle" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_FEATURES="roster-snapshot" MOCK_PULL_TEAM_ID="$tid" \
+    MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  # The bootstrap stands in as a script that records where the bundle is and waits.
+  mv "$SCRIPTS/remote-sync.sh" "$SCRIPTS/remote-sync.real.sh"
+  cat > "$SCRIPTS/remote-sync.sh" <<STUB
+#!/usr/bin/env bash
+if [ "\$1" = pull-bootstrap ]; then
+  printf '%s' "\$AGMSG_PULL_KEY_BUNDLE" > "$BATS_TEST_TMPDIR/bundle.path"
+  until [ -e "$BATS_TEST_TMPDIR/go" ]; do sleep 0.2; done
+  exit 1
+fi
+exec bash "$SCRIPTS/remote-sync.real.sh" "\$@"
+STUB
+  chmod +x "$SCRIPTS/remote-sync.sh"
+  rm -f "$BATS_TEST_TMPDIR/go"
+  bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" --sync fetch cloned >"$BATS_TEST_TMPDIR/pull.out" 2>&1 3>&- &
+  local pull_pid=$!
+  wait_for_file_contains "$BATS_TEST_TMPDIR/bundle.path" '/agmsg-pull-key\.'
+  local bundle; bundle="$(cat "$BATS_TEST_TMPDIR/bundle.path")"
+  [ -s "$bundle" ]
+  pid_is_ours "$pull_pid" "$SCRIPTS/remote.sh" " pull " || { : > "$BATS_TEST_TMPDIR/go"; return 1; }
+  kill -TERM "$pull_pid"
+  : > "$BATS_TEST_TMPDIR/go"
+  wait "$pull_pid" || true
+  [ ! -e "$bundle" ]
+  [ ! -d "$(dirname "$bundle")" ]
+}
+
 @test "escrow pull: after a rotation on the first machine, a new machine takes every epoch and reads old and new messages" {
   skip_if_no_age
   tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json" 2>/dev/null || true)"
@@ -479,8 +552,10 @@ path_without_age() {
   # before the write, and a failed write would then delete their file.
   if grep -q 'mktemp -u' "$SCRIPTS/remote.sh"; then return 1; fi
   grep -q 'mktemp -d "\$CRED_ROOT/.devkey' "$SCRIPTS/remote.sh"
-  # And the key bundle's output file is a fixed child of a private directory.
-  grep -q -- '--out "\$opened_dir/bundle"' "$SCRIPTS/remote.sh"
+  # And the key bundle's output file is a fixed child of a private directory,
+  # for the install and for the pull's key-first step alike.
+  grep -q -- '"\$opened_dir/bundle"' "$SCRIPTS/remote.sh"
+  grep -q -- '"\$key_dir/bundle"' "$SCRIPTS/remote.sh"
 }
 
 @test "escrow sync: sending the newest epoch again is a repeat, not a second epoch" {

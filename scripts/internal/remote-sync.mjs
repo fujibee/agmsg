@@ -5159,13 +5159,53 @@ function seededMutationId(teamId, epoch, sequence, memberId) {
 // is distinguishable from a failure writing what this already validated.
 // Conflating the two would tell an operator the SERVER's data is bad when
 // the real problem is this machine's own local storage, or the reverse.
-async function openSnapshotForSeed(config, snapshot) {
+async function openSnapshotForSeed(config, snapshot, identityFile, expectedRecipients) {
   const seedSequence = sequence(snapshot.sequence, "roster snapshot sequence");
   const opened = await openRosterSnapshot({
     teamId: config.remote_team_id, epoch: snapshot.epoch, sequence: snapshot.sequence,
     blob: snapshot.blob, protocolVersion: config.protocol_version, maxBlobBytes: 1_048_576,
+    ...(identityFile ? { identityFile, expectedRecipients } : {}),
   });
   return { seedSequence, epoch: snapshot.epoch, members: opened.members };
+}
+
+// A sealed roster snapshot needs the team key to open. `pull --sync fetch` on a
+// team that keeps its key with the server gets the key bundle BEFORE this runs
+// (remote.sh opens it into AGMSG_PULL_KEY_BUNDLE); the identity for the key the
+// snapshot was sealed to is written to a private file only for the one open and
+// removed after. Returns null when there is no bundle or no identity for that key,
+// which leaves the snapshot unreadable and the pull on its stated full-pull fallback.
+export async function withSnapshotIdentity(blob, bundlePath, use) {
+  if (!bundlePath) return use(null, null);
+  let keyId;
+  try {
+    keyId = JSON.parse(Buffer.from(blob, "base64").toString("utf8"))?.key_id;
+  } catch { return use(null); }
+  let identity;
+  let recipients;
+  try {
+    const bundle = JSON.parse(await readFile(bundlePath, "utf8"));
+    identity = (bundle.identities ?? []).find((entry) => entry?.key_id === keyId)?.identity;
+    recipients = (bundle.snapshots?.at(-1)?.history ?? []).find((epoch) => epoch?.key_id === keyId)?.recipients;
+  } catch { return use(null); }
+  if (typeof keyId !== "string" || typeof identity !== "string" || !Array.isArray(recipients)) return use(null);
+  const scratch = await mkdtemp(join(tmpdir(), "agmsg-pull-key-"));
+  // A terminating signal skips `finally`, so the secret file is removed from the
+  // handler itself, synchronously, and the process ends with the signal's code.
+  const handlers = [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129]].map(([signal, code]) => {
+    const handler = () => { try { rmSync(scratch, { recursive: true, force: true }); } catch { /* best effort */ } process.exit(code); };
+    process.on(signal, handler);
+    return [signal, handler];
+  });
+  try {
+    await chmod(scratch, 0o700);
+    const file = join(scratch, "identity");
+    await writeFile(file, `${identity.trim()}\n`, { mode: 0o600, flag: "wx" });
+    return await use(file, recipients);
+  } finally {
+    for (const [signal, handler] of handlers) process.removeListener(signal, handler);
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 // Writes the validated snapshot's member list AS OF S as synthetic
@@ -5316,7 +5356,10 @@ export async function pullBootstrap(args, dependencies = {}) {
     let opened;
     try {
       const snapshot = await requestPublicCall(config, "/v1/roster-snapshot");
-      if (snapshot.sequence !== null) opened = await openSnapshotForSeed(config, snapshot);
+      if (snapshot.sequence !== null) {
+        opened = await withSnapshotIdentity(snapshot.blob, process.env.AGMSG_PULL_KEY_BUNDLE,
+          (identityFile, recipients) => openSnapshotForSeed(config, snapshot, identityFile, recipients));
+      }
       else if (wantFetch) fetchFallback = "the server holds no roster snapshot yet";
     } catch (error) {
       if (wantFetch) fetchFallback = "the roster snapshot could not be read or verified";

@@ -1087,13 +1087,13 @@ _remote_escrow_server_epoch() {
   echo "$last"
 }
 
-# _remote_escrow_install_bundle <team> <origin> <address> <remote-team-id>
-# Fetches the key bundle sealed to this machine's device key, opens it, and
-# hands it to the existing import (unlock --authenticated-bundle-stdin). Nothing
-# is installed unless every check passes.
-_remote_escrow_install_bundle() {
-  local team="$1" origin="${2%/}" address="${3%/}" remote_team_id="$4" \
-    identity_file resp code opened_dir rc=0
+# _remote_escrow_open_bundle <team> <origin> <address> <remote-team-id> <out-file>
+# Fetches the key bundle sealed to this machine's device key and opens it into
+# <out-file> (new, mode 600). Nothing is installed: both the install below and the
+# pull's key-first step start here, and every check the open makes applies to both.
+_remote_escrow_open_bundle() {
+  local team="$1" origin="${2%/}" address="${3%/}" remote_team_id="$4" out_file="$5" \
+    identity_file resp code rc=0
   _remote_escrow_register_device "$origin" "$team" "$address" "$remote_team_id" || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
@@ -1106,17 +1106,44 @@ _remote_escrow_install_bundle() {
     fi
     rm -f "$resp"; return 1
   fi
+  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-open-bundle \
+      --response "$resp" --identity "$identity_file" --out "$out_file" ) || rc=$?
+  rm -f "$resp"
+  return "$rc"
+}
+
+# _remote_escrow_install_bundle <team> <origin> <address> <remote-team-id>
+# Fetches the key bundle sealed to this machine's device key, opens it, and
+# hands it to the existing import (unlock --authenticated-bundle-stdin). Nothing
+# is installed unless every check passes.
+_remote_escrow_install_bundle() {
+  local team="$1" opened_dir rc=0
   # The opened bundle is written into a private directory this call made, at a
   # fixed name, and only that directory is removed afterwards.
-  opened_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-escrow-bundle.XXXXXX")" || { rm -f "$resp"; return 1; }
+  opened_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-escrow-bundle.XXXXXX")" || return 1
   chmod 700 "$opened_dir" 2>/dev/null || true
-  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-open-bundle \
-      --response "$resp" --identity "$identity_file" --out "$opened_dir/bundle" ) || rc=$?
-  rm -f "$resp"
-  if [ "$rc" -ne 0 ]; then rm -rf "$opened_dir"; return 1; fi
+  if ! _remote_escrow_open_bundle "$1" "$2" "$3" "$4" "$opened_dir/bundle"; then
+    rm -rf "$opened_dir"; return 1
+  fi
   bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
   rm -rf "$opened_dir"
   return "$rc"
+}
+
+# _remote_pull_team_cipher <address> <team-id> prints the cipher profile the
+# server declares for the team (age-v1, none, or empty when it says nothing or
+# cannot be read). A public read, the same one the pull's bootstrap makes.
+_remote_pull_team_cipher() {
+  local out code cipher doc
+  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-team-snapshot.XXXXXX")" || return 0
+  code="$(_remote_http_get_json "${1%/}/v1/teams/$2" "$2" "$out" 2>/dev/null)" || code="000"
+  if [ "$code" = "200" ]; then
+    doc="$(LC_ALL=C sed "s/'/''/g" "$out")"
+    cipher="$(_remote_sql "SELECT CASE WHEN json_valid('$doc') THEN coalesce(json_extract('$doc','\$.cipher_profile'),'') ELSE '' END;" 2>/dev/null)" || cipher=""
+    printf '%s' "$cipher"
+  fi
+  rm -f "$out"
+  return 0
 }
 
 # _remote_device_rerun_command <origin> <team-id> <local-name> [<machine-name>]
@@ -2186,12 +2213,40 @@ cmd_pull() {
     pulled_age_v1 pulled_cipher binding_cipher
   local failure_file bootstrap_status=0
   failure_file="$(_remote_device_failure_file)"
+  # Start from now on a team whose key the server keeps: the roster snapshot is
+  # sealed, so the key comes first. The bundle is opened into a private directory
+  # that exists only for the bootstrap; the install below runs the usual way
+  # afterwards. When the key cannot be had here the pull says so and takes its
+  # stated full-pull fallback, as for any snapshot it cannot open.
+  local key_dir="" key_bundle=""
+  if [ "$sync_kind" = fetch ] && [ "$device_pulled" -eq 1 ] && \
+      _remote_server_lists_feature "$device_origin" key-escrow && \
+      [ "$(_remote_pull_team_cipher "$endpoint" "$team_id")" = "age-v1" ]; then
+    key_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-pull-key.XXXXXX")" || exit 1
+    chmod 700 "$key_dir" 2>/dev/null || true
+    # Armed before the key is written, so a signal or an exit anywhere in this
+    # span removes it. The path is baked in: the trap runs after this scope.
+    trap "rm -rf $(printf '%q' "$key_dir")" EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
+    if _remote_escrow_open_bundle "$team" "${endpoint%%/t/*}" "$endpoint" "$team_id" "$key_dir/bundle"; then
+      key_bundle="$key_dir/bundle"
+    else
+      echo "agmsg: --sync fetch could not get the team key before starting, so it cannot read the sealed roster snapshot." >&2
+    fi
+  fi
   result="$(AGMSG_SYNC_CONNECTION_DIR="$CONNECTION_ROOT" \
     AGMSG_SYNC_LOCAL_ROSTER_FILE="$cfg" \
     AGMSG_REMOTE_ENDPOINT="$endpoint" \
     AGMSG_REMOTE_FAILURE_FILE="$failure_file" \
+    AGMSG_PULL_KEY_BUNDLE="$key_bundle" \
     "$SCRIPT_DIR/remote-sync.sh" pull-bootstrap \
       --team "$team" --team-id "$team_id" ${sync_kind:+--sync "$sync_kind"})" || bootstrap_status=$?
+  if [ -n "$key_dir" ]; then
+    rm -rf "$key_dir"
+    trap - EXIT TERM INT HUP
+  fi
   if [ "$bootstrap_status" -ne 0 ]; then
     _remote_device_drop_if_refused "$failure_file"
     [ -z "$failure_file" ] || rm -f "$failure_file"
