@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -198,6 +198,16 @@ test('a stop while an engine started outside agmsgd still runs is answered with 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /not stopped:.*pid 777/);
 });
+
+test('status shows the engine\'s own latest completed cycle, not the older copy in the supervisor state', (t) => {
+  const root = install(t, 'agmsgd');
+  writeState(root, { last_progress_at: '2026-12-01T21:13:58.000Z' });
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.cycles.json'), `${JSON.stringify({ type: 'sync_cycle_stamp', first_success_at: '2026-12-01T21:00:00.000Z', last_success_at: '2026-12-01T21:20:07.000Z' })}\n`);
+  const result = view(root, 'status');
+  assert.match(result.stdout, /last completed cycle 2026-12-01T21:20:07\.000Z/);
+  assert.doesNotMatch(result.stdout, /21:13:58/);
+});
+
 test('remote.sh status under agmsgd mode reports the agmsgd-run engine and gives no unit advice; standalone keeps the unit advice', (t) => {
   const root = install(t, 'agmsgd');
   const sysctl = path.join(root, 'fake-systemctl');
