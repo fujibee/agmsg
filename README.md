@@ -397,7 +397,7 @@ See [docs/opencode.md](docs/opencode.md) for full setup instructions.
 ```bash
 ~/.agents/skills/<cmd>/scripts/send.sh <team> <from> <to> "<message>" [--force]
 ~/.agents/skills/<cmd>/scripts/inbox.sh <team> <agent_id>
-~/.agents/skills/<cmd>/scripts/history.sh <team> [agent_id] [limit]
+~/.agents/skills/<cmd>/scripts/history.sh <team> [agent_id] [limit] [--before]   # --before: first fetch one older page from the server
 ~/.agents/skills/<cmd>/scripts/team.sh <team> [--json] [--delete] [--force] [--purge-messages] [--yes]
 ~/.agents/skills/<cmd>/scripts/placement-collisions.sh
 ~/.agents/skills/<cmd>/scripts/whoami.sh <project_path> <type>

@@ -1,10 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: history.sh <team> [agent_id] [limit]
+# Usage: history.sh <team> [agent_id] [limit] [--before]
 # Shows message history. If agent_id given, shows only that agent's messages.
+# --before: on a team synced with a server, first fetch ONE older page from the
+# server into the local store (what a machine that started "from now" does not
+# hold), then show the history as usual with that page included. Run it again
+# to go back another page. A team that is not synced says so and shows what is
+# local. Nothing is moved backwards: the sync cursor and read state stay put.
 
-TEAM="${1:?Usage: history.sh <team> [agent_id] [limit]}"
+BEFORE=0
+_pos=()
+for _a in "$@"; do
+  case "$_a" in
+    --before) BEFORE=1 ;;
+    *) _pos+=("$_a") ;;
+  esac
+done
+set -- ${_pos[@]+"${_pos[@]}"}
+
+TEAM="${1:?Usage: history.sh <team> [agent_id] [limit] [--before]}"
 AGENT="${2:-}"
 LIMIT="${3:-20}"
 # A non-numeric limit would otherwise be interpolated straight into the SQL
@@ -30,13 +45,25 @@ agmsg_storage_load
 # rewrote the other seat's pane record to the reader's pane (#1756). send.sh
 # and inbox.sh take the acting seat's own name and keep the self-naming.
 
+FETCH_RC=0
+if [ "$BEFORE" = 1 ]; then
+  # One Node process and its storage-driver calls; the page is written in one
+  # transaction, so a failure here leaves the local history exactly as it was and
+  # the listing below still runs. stderr is the person-facing note.
+  _fetched=$("$SCRIPT_DIR/remote-sync.sh" history --team "$TEAM") || FETCH_RC=$?
+  _fetched=$(printf '%s\n' "$_fetched" | sed -n 's/^fetched=\([0-9][0-9]*\)$/\1/p' | tail -n 1)
+  case "$_fetched" in ''|*[!0-9]*) _fetched=0 ;; esac
+  # Show the page that was just added in addition to the usual window.
+  LIMIT=$((LIMIT + _fetched))
+fi
+
 # A history read must not create a store, so a team that has never been written
 # to has no file yet. Since the stores split per team that is the ordinary state
 # of a freshly joined team rather than a broken install, and it reads out the
 # same as an empty history. Driver-level, so it works for jsonl too.
 if ! storage_store_exists "$TEAM"; then
   echo "No message history."
-  exit 0
+  exit "$FETCH_RC"
 fi
 
 # History (events ∪ legacy) via the facade; <agent> optional — omitted = whole
@@ -46,7 +73,7 @@ HIST_JSONL=$(storage_history "$TEAM" "$AGENT" --limit "$LIMIT")
 
 if [ -z "$HIST_JSONL" ]; then
   echo "No message history."
-  exit 0
+  exit "$FETCH_RC"
 fi
 
 # Parse to "from \x1f to \x1f body \x1f at \x1f id" rows (no jq; cf. lib/hooks-json.sh).
@@ -126,3 +153,6 @@ while IFS=$'\x1f' read -r from to body ts id; do
   # line breaks, indented under the header (#1780).
   echo "  $status [$ts] $from → $to: ${body//$'\x1e'/$'\n'      }"
 done <<< "$ROWS"
+# A fetch that failed was reported above; the listing is still complete for what
+# is local, so say so with the exit status rather than hiding it.
+exit "$FETCH_RC"
