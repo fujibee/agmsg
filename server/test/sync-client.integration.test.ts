@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -213,6 +213,22 @@ storage_list_unread "$2" "$3"`;
       localTeam, agent], { cwd: repositoryRoot, env: environment(store) });
     return result.stdout.trim().split(/\r?\n/u).filter(Boolean).map((line) => JSON.parse(line));
   }
+
+  it("a real `once` against the server writes the last-round-trip stamp", async () => {
+    const stamp = join(connectionA, "run", `remote-sync.${localTeam}.cycles.json`);
+    const before = Date.now();
+    await sync(storeA, "once", "--team", localTeam);
+    const written = JSON.parse(await readFile(stamp, "utf8"));
+    expect(written.type).toBe("sync_cycle_stamp");
+    expect(Date.parse(written.last_success_at)).toBeGreaterThanOrEqual(before - 1000);
+    expect(Date.parse(written.first_success_at)).toBeLessThanOrEqual(Date.parse(written.last_success_at));
+    // A later round trip moves the last stamp and keeps the first.
+    await new Promise((done) => setTimeout(done, 20));
+    await sync(storeA, "once", "--team", localTeam);
+    const again = JSON.parse(await readFile(stamp, "utf8"));
+    expect(again.first_success_at).toBe(written.first_success_at);
+    expect(Date.parse(again.last_success_at)).toBeGreaterThan(Date.parse(written.last_success_at));
+  });
 
   it("synchronizes two isolated AGMSG_STORAGE_PATH stores without echo duplicates", async () => {
     await localSend(storeA, "machine-a", "machine-b", "fixture from machine A");
