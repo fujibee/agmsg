@@ -253,14 +253,63 @@ connect. A server that does not list `device-approval` gets the manual connect,
 exactly as before, including the upload of the existing history. A team that is
 already connected stays as it is.
 
-## Extra: a team that syncs on demand
+## Syncing on demand
 
-By default a connected team runs a resident sync engine. A machine that cannot keep one running (a container, a VM that is recycled) can sync on demand instead: `remote.sh connect --sync fetch ...` or `remote.sh pull --sync fetch ...`, or `remote.sh sync-mode <team> fetch` for a team that already exists (its cursor and binding are kept, and a running engine is stopped first). `remote.sh sync-mode <team> engine` goes back.
+By default a connected team runs a resident sync engine: a process that keeps this machine and the server in step all day. A machine that cannot keep one running (a container, a VM that is recycled, a host that sleeps) can sync on demand instead. Nothing runs in the background for that team; the machine does one round trip (send what is queued, pull what the server holds after its cursor) when something asks for it.
 
-- `pull --sync fetch` starts from now: the roster comes from the server's roster snapshot and no old message is pulled. A server that lists no `roster-snapshot`, or holds none yet, gets a stated line and today's full pull.
-- `remote.sh fetch <team>` is one round trip: it sends what is queued and pulls what the server holds after the cursor, then exits. It takes one lock per team, so two at once run one round trip and the other says it is busy (exit 75). It exits 3 when something is still queued, and 14 when `--bound <seconds>` ran out.
-- `send.sh` on such a team runs one bounded round trip (10 seconds) and says `on the server` only when the server acknowledged the message; otherwise it says `queued on this machine, not sent yet: <reason>` and the message goes out with the next round trip. `inbox.sh` fetches first (5 seconds) and, when the server cannot be reached, shows what this machine has with one line saying so.
-- With agmsgd running in its sync mode, agmsgd runs one round trip per team about every minute and when it starts. Without agmsgd, run `remote.sh fetch <team>` from whatever wakes the host, for example a scheduler entry every few minutes; send and inbox fetch for themselves either way. The scheduler never reads the inbox.
+Use it for an always-on or short-lived host. Keep the default engine on a desktop that stays up.
+
+### Choosing it
+
+- New machine: `remote.sh pull --sync fetch --endpoint <url> <team>`. It starts from now: the roster comes from the server's roster snapshot and no old message is pulled. A server that lists no `roster-snapshot`, or holds none yet, gets a stated line and a full pull instead.
+- First machine: `remote.sh connect --sync fetch --endpoint <url> <team>`.
+- A team that already syncs: `remote.sh sync-mode <team> fetch`. Its cursor and binding are kept, and a running engine is stopped first. `remote.sh sync-mode <team> engine` goes back, and `remote.sh sync-mode <team>` shows the current mode.
+
+### What runs when
+
+- `remote.sh fetch <team>` is one round trip, then it exits. It takes one lock per team: when two run at once, one does the round trip and the other says it is busy (exit 75). It exits 3 when something is still queued, and 14 when `--bound <seconds>` ran out.
+- `send.sh` on such a team runs one bounded round trip (10 seconds). It says `on the server` only when the server acknowledged the message; otherwise it says `queued on this machine, not sent yet: <reason>`, and the message goes out with the next round trip.
+- `inbox.sh` fetches first (5 seconds). When the server cannot be reached, it shows what this machine already has and says so in one line.
+- With agmsgd running, agmsgd runs one round trip per team when it starts and then about once a minute. Without agmsgd, run `remote.sh fetch <team>` from whatever wakes the host, for example a scheduler entry every few minutes. Sending and reading fetch for themselves either way, so a send is never a tick late. The scheduler never reads the inbox.
+
+### Older messages
+
+A team that started from now holds no history from before. `history.sh <team> --before` fetches one older page (up to 100 messages) from the server and lists it; run it again for the next page. It says `nothing older` once this machine holds the team's history from its first message, and says so when the rest is no longer on the server (the server's retention). It never moves the cursor, so new messages are not affected. Only the SQLite storage driver supports it today; another driver says so and changes nothing.
+
+### Status
+
+`remote.sh status` and `remote.sh sync status <team>` show, for such a team: that it syncs on demand, whether it started from now, the time of the last successful round trip (or `none recorded yet`), and how many messages are waiting to be sent (`nothing waiting to be sent`, or `not known yet` before the first round trip). `status --json` carries the same as `sync_mode` and `fetch`. When this machine cannot read that state, the line says why.
+
+### Limits
+
+- "From now" is as fresh as the roster snapshot. The machine that connected writes the first snapshot, and a fetch round trip rewrites it once the server is more than 100 messages ahead of it. Until then a new machine replays the messages since the snapshot, not an empty history.
+- A server may cap the number of teams or devices (see the server's own limits); a request over a cap is refused and nothing changes.
+- A message queued on this machine is sent by the next round trip from this machine. A machine that is off sends nothing.
+
+## Who runs sync
+
+Every connected team is synced by something. Where agmsgd runs, agmsgd owns the round trip for every team, in either mode; without agmsgd, a command run by the host does. Delivery (waking the agent) is separate and stays with each agent's own channel.
+
+| Host | agmsgd | Team mode | Who runs the round trip |
+|---|---|---|---|
+| Mac or Linux desktop, Windows | yes (default on a new install) | engine (default) | agmsgd keeps one engine per team |
+| same | yes | on demand | agmsgd runs one round trip per team about every minute; send and inbox fetch for themselves |
+| A machine without a service manager (minimal Linux, WSL2 without systemd), or you chose standalone | no | engine | the standalone engine, started with the session |
+| same | no | on demand | `remote.sh fetch`, run by send, inbox and the host's own scheduler if any |
+| Always-on host, as a system service | yes (`agmsg daemon enable --system`) | on demand | agmsgd's tick; send and inbox |
+
+### The mode
+
+`remote.sh sync mode` prints it: `agmsgd` or `standalone`.
+
+- A new install is set to `agmsgd`. An install that already syncs a team is left on `standalone` when it updates, so nothing moves by itself.
+- `remote.sh sync mode agmsgd` hands the engines over. It stops each running engine and disables a launcher it owns, in a safe order, and prints what is left if a step cannot finish; run it again to finish. Under agmsgd mode an engine started any other way exits.
+- `remote.sh sync mode standalone` goes back: agmsgd ends the engines it started, and you start them with `remote.sh sync start <team>`. The hand-over names any launcher it disabled, so you can re-enable it.
+- `remote.sh sync status|start|stop|restart <team>` under agmsgd mode read agmsgd's state or leave it a request; they never start an engine themselves.
+
+### A host with no user service manager
+
+On Linux without `systemd --user` (a container, some servers), `agmsg daemon enable --system` registers agmsgd as a system unit that runs as your user. It writes the unit only where you can write system units; otherwise nothing is changed and it prints the commands an administrator needs. `agmsg daemon disable` removes it.
 
 ## Extra: end-to-end encryption
 
