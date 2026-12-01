@@ -45,21 +45,27 @@ echo "claude-code-remote restore: restored $restored sqlite store(s)"
 # staging tree instead walks through an existing symlink the ordinary way
 # every ELSE here already does (mkdir -p / cp -p a few lines up) --
 # extraction is the only step that ever had tar's own guard in the way.
+#
+# The staging directory is never `rm -rf`'d: this is a variable path, and
+# review-criteria §7 (and this workspace's own AGENTS.md) bans a recursive
+# remove of one, on any outcome. It is left behind under $TMPDIR/$HOME's
+# tmp -- isolated scratch, named once below so it can be found and cleared
+# by hand if that is ever wanted, never deleted by this script itself.
 _merge_tgz_into() {   # <tgz> <dest-root>
   local tgz="$1" dest="$2" stage rel src out
   stage="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-ccr-restore.XXXXXX")" || return 1
-  tar -xzpf "$tgz" -C "$stage" || { rm -rf "$stage"; return 1; }
+  echo "claude-code-remote restore: staged $tgz under $stage (left in place, not removed)" >&2
+  tar -xzpf "$tgz" -C "$stage" || return 1
   while IFS= read -r -d '' rel; do
     rel="${rel#./}"
     src="$stage/$rel"
     out="$dest/$rel"
     if [ -d "$src" ]; then
-      mkdir -p "$out" || { rm -rf "$stage"; return 1; }
+      mkdir -p "$out" || return 1
     else
-      mkdir -p "$(dirname "$out")" && cp -p "$src" "$out" || { rm -rf "$stage"; return 1; }
+      mkdir -p "$(dirname "$out")" && cp -p "$src" "$out" || return 1
     fi
   done < <(cd "$stage" && find . -mindepth 1 -print0)
-  rm -rf "$stage"
 }
 
 if [ -f "$SRC/db-config.tgz" ]; then
