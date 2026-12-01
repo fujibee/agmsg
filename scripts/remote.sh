@@ -2845,6 +2845,19 @@ EOF
     return 0
   fi
 
+  # Under agmsgd mode the engine is agmsgd's: this command starts none and has none
+  # to wait for. The key is installed; agmsgd is asked to restart the team's engine
+  # so it reads with it. Reporting a failure to start an engine that was never ours
+  # to start made a good key install look like a failed one.
+  if [ "$(_remote_sync_mode)" = agmsgd ]; then
+    _remote_sync_view restart "$team" || echo "agmsg: could not ask agmsgd to restart the engine for '$team'; it picks up the key at its next start." >&2
+    echo "Unlocked '$team': imported $imported envelope(s); agmsgd runs the sync engine for this team."
+    echo "This team is now local and ready for normal use."
+    [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
+    trap - EXIT INT TERM HUP
+    return 0
+  fi
+
   _remote_sync_engine_stop "$team" || {
     echo "agmsg: the previous sync engine did not stop; unlock cannot safely restart it" >&2
     exit 1
