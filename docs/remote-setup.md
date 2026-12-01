@@ -449,3 +449,13 @@ Here `<storage>` is the install root, normally `~/.agents/skills/agmsg`.
    `bash <storage>/scripts/remote.sh disconnect <team>`.
 3. Copy both backups back to their original paths.
 4. Delete `<storage>/db/teams/<team>/`, then restart your normal delivery mode.
+
+### Known limitations
+
+- **Read state for members who joined after the first connect.** The server's
+  member list is the roster sent when the team was first connected; later joins
+  and leaves travel encrypted, so the server never learns them. Read positions
+  are synchronized only for members on that first roster. A member who joined
+  later and reads on more than one machine sees messages it already read
+  elsewhere as unread; on a single machine it is not affected. The sync log
+  line `roster.incomplete` is expected on such a team. Tracked in #2136.
