@@ -274,15 +274,26 @@ esac
   assert.match(status.stdout, /Hand-over for 'alpha' is pending/);
 });
 
-test('an engine the pidfile does not name is reported with the finishing steps and never killed', (t) => {
+test('an engine the pidfile does not name is reported with the finishing steps and never killed, and an engine of another install is not', (t) => {
   const root = install(t, 'agmsgd');
-  const script = path.join(root, 'remote-sync.mjs');
+  const script = path.join(root, 'scripts', 'internal', 'remote-sync.mjs');
   writeFileSync(script, 'setInterval(() => {}, 1000);\n');
   const foreign = orphan(script, t);
   const result = handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root) });
   assert.equal(result.status, 1);
   assert.match(result.stderr, new RegExp(`pending: an engine \\(pid ${foreign.pid}\\) was started outside agmsgd`));
   assert.doesNotThrow(() => process.kill(foreign.pid, 0), 'not killed');
+});
+
+test('an engine for a team of the same name in another install is not this install\'s foreign engine', (t) => {
+  const root = install(t, 'agmsgd');
+  const other = mkdtempSync(path.join(tmpdir(), 'agmsg-other-'));
+  t.after(() => rmSync(other, { recursive: true, force: true }));
+  const script = path.join(other, 'remote-sync.mjs');
+  writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+  orphan(script, t);
+  const result = handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root) });
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test('sync mode agmsgd runs the hand-over for connected teams; mode standalone does not touch engines', (t) => {
@@ -311,7 +322,7 @@ test('the hand-over does not begin when agmsgd is not running: no engine touched
 
 test('the mode file is written last: a team that does not release leaves the mode as it was', (t) => {
   const root = install(t, 'standalone');
-  const script = path.join(root, 'remote-sync.mjs');
+  const script = path.join(root, 'scripts', 'internal', 'remote-sync.mjs');
   writeFileSync(script, 'setInterval(() => {}, 1000);\n');
   orphan(script, t);
   const result = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'agmsgd'], { env: cleanEnv({ AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: fakeSystemctl(root) }), encoding: 'utf8' });
@@ -379,21 +390,53 @@ test('sync handover in standalone mode is refused before anything is stopped', (
   assert.doesNotThrow(() => process.kill(child.pid, 0));
 });
 
-test('update and fresh install write standalone for an install with a connected team, and leave a bare install alone', (t) => {
+test('the installer picks the sync mode: agmsgd for a new install with nothing connected, standalone for an existing one, nothing for an update with nothing connected, and it says which', (t) => {
   const source = readFileSync(path.join(REPO, 'install.sh'), 'utf8');
   const start = source.indexOf('agmsg_install_pin_sync_mode() {');
   const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
-  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR"\n\s+agmsg_install_restart_daemon/.test(source), 'called on the --update path');
-  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR"\n\n# --- Done ---/.test(source), 'called on the fresh path');
-  const pin = (dir) => spawnSync('bash', ['-c', `${body}\nagmsg_install_pin_sync_mode "$1"`, 'bash', dir], { env: cleanEnv({ HOME: '/nonexistent-home' }), encoding: 'utf8' });
-  const connected = install(t, null);
-  assert.equal(pin(connected).status, 0);
-  assert.equal(readFileSync(path.join(connected, 'run', 'sync-mode'), 'utf8'), 'standalone\n');
-  const bare = mkdtempSync(path.join(tmpdir(), 'agmsg-bare-'));
-  t.after(() => rmSync(bare, { recursive: true, force: true }));
-  assert.equal(pin(bare).status, 0);
-  assert.equal(existsSync(path.join(bare, 'run', 'sync-mode')), false);
-  writeFileSync(path.join(connected, 'run', 'sync-mode'), 'agmsgd\n');
-  pin(connected);
-  assert.equal(readFileSync(path.join(connected, 'run', 'sync-mode'), 'utf8'), 'agmsgd\n', 'an existing choice is never overwritten');
+  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" update\n\s+agmsg_install_restart_daemon/.test(source), 'called on the --update path');
+  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" fresh\n\n# --- Done ---/.test(source), 'called on the fresh path');
+  const home = mkdtempSync(path.join(tmpdir(), 'agmsg-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const pin = (dir, kind, homeDir = home) => spawnSync('bash', ['-c', `${body}\nagmsg_install_pin_sync_mode "$1" "$2"`, 'bash', dir, kind], { env: cleanEnv({ HOME: homeDir, CODEX_HOME: path.join(homeDir, '.codex') }), encoding: 'utf8' });
+  const modeOf = (dir) => { try { return readFileSync(path.join(dir, 'run', 'sync-mode'), 'utf8').trim(); } catch { return null; } };
+  const bare = () => { const d = mkdtempSync(path.join(tmpdir(), 'agmsg-bare-')); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
+
+  // new install, nothing connected -> agmsgd, said
+  let dir = bare();
+  let out = pin(dir, 'fresh');
+  assert.equal(modeOf(dir), 'agmsgd');
+  assert.match(out.stdout, /sync mode: agmsgd \(new install/);
+  // a team that is joined locally but not connected to a server does not count as connected
+  dir = bare();
+  mkdirSync(path.join(dir, 'teams', 'local'), { recursive: true });
+  writeFileSync(path.join(dir, 'teams', 'local', 'config.json'), JSON.stringify({ name: 'local', remote_binding: { connected_at: null } }));
+  pin(dir, 'fresh');
+  assert.equal(modeOf(dir), 'agmsgd');
+  // existing install (a connected team; no engine is running in this test, like after a reboot) -> standalone
+  dir = install(t, null);
+  out = pin(dir, 'fresh');
+  assert.equal(modeOf(dir), 'standalone');
+  assert.match(out.stdout, /sync mode: standalone \(this install already syncs a team/);
+  dir = install(t, null);
+  pin(dir, 'update');
+  assert.equal(modeOf(dir), 'standalone');
+  // one of our systemd units alone also marks an existing install
+  const unitHome = mkdtempSync(path.join(tmpdir(), 'agmsg-unithome-'));
+  t.after(() => rmSync(unitHome, { recursive: true, force: true }));
+  mkdirSync(path.join(unitHome, '.config', 'systemd', 'user'), { recursive: true });
+  writeFileSync(path.join(unitHome, '.config', 'systemd', 'user', 'agmsg-remote-sync-alpha.service'), '[Service]\n');
+  dir = bare();
+  pin(dir, 'fresh', unitHome);
+  assert.equal(modeOf(dir), 'standalone');
+  // an update with nothing connected writes nothing and says so
+  dir = bare();
+  out = pin(dir, 'update');
+  assert.equal(modeOf(dir), null);
+  assert.match(out.stdout, /sync mode: not set/);
+  // an existing choice is kept, whatever it is
+  dir = install(t, 'agmsgd');
+  out = pin(dir, 'update');
+  assert.equal(modeOf(dir), 'agmsgd');
+  assert.match(out.stdout, /sync mode: agmsgd \(kept as it was\)/);
 });

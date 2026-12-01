@@ -275,16 +275,34 @@ agmsg_install_stop_daemon() {   # <skill_dir>
   return 0
 }
 
-# An install that already has a connected team or one of our systemd units gets `standalone`
-# written to run/sync-mode when no mode file exists, so a later change of the default can
-# never move its sync to agmsgd by itself; only `remote.sh sync mode agmsgd` does. Runs on a
-# fresh install and on --update. Best effort: nothing here may fail an install.
+# The sync mode of this install, written once and never changed by an install or update.
+#   - a mode file already exists          -> kept, whatever it says
+#   - a connected team or one of our systemd units exists (an existing install, whether or
+#     not an engine is running right now)   -> `standalone`, so nothing moves by itself; only
+#     `remote.sh sync mode agmsgd` hands it over
+#   - nothing connected, a NEW install       -> `agmsgd`: agmsgd runs the engines from the start
+#   - nothing connected, an --update         -> left unwritten (no engine to move; the default
+#     for a missing file stays standalone)
+# Says which it chose. Best effort: nothing here may fail an install.
 agmsg_install_pin_sync_mode() {
-  local skill_dir="$1"
-  [ -f "$skill_dir/run/sync-mode" ] && return 0
-  if grep -qs '"connected_at"' "$skill_dir"/teams/*/config.json 2>/dev/null ||
+  local skill_dir="$1" kind="${2:-update}" chosen="" why=""
+  if [ -f "$skill_dir/run/sync-mode" ]; then
+    echo "  ~ sync mode: $(head -n 1 "$skill_dir/run/sync-mode" 2>/dev/null | tr -d ' \r') (kept as it was)"
+    return 0
+  fi
+  if grep -qsE '"connected_at"[[:space:]]*:[[:space:]]*"' "$skill_dir"/teams/*/config.json 2>/dev/null ||
      ls "${HOME:-/nonexistent}"/.config/systemd/user/agmsg-remote-sync-*.service >/dev/null 2>&1; then
-    mkdir -p "$skill_dir/run" 2>/dev/null && printf 'standalone\n' > "$skill_dir/run/sync-mode" 2>/dev/null || true
+    chosen=standalone; why="this install already syncs a team; move it with: remote.sh sync mode agmsgd"
+  elif [ "$kind" = fresh ]; then
+    chosen=agmsgd; why="new install; agmsgd runs the sync engines. Run them yourself instead with: remote.sh sync mode standalone"
+  else
+    echo "  ~ sync mode: not set (nothing is connected; standalone until set)"
+    return 0
+  fi
+  if mkdir -p "$skill_dir/run" 2>/dev/null && printf '%s\n' "$chosen" > "$skill_dir/run/sync-mode" 2>/dev/null; then
+    echo "  ✓ sync mode: $chosen ($why)"
+  else
+    echo "  ! could not record the sync mode; it stays standalone (set it with: remote.sh sync mode $chosen)"
   fi
   return 0
 }
@@ -1790,7 +1808,7 @@ $_agmsg_running_team"
   else
     echo "  ~ no sync engine was running before this update; nothing to restart"
   fi
-  agmsg_install_pin_sync_mode "$SKILL_DIR"
+  agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
   echo "  ✓ Update complete"
   echo ""
@@ -2013,7 +2031,7 @@ agmsg_install_op_phase_end || exit 1
 # never re-detects behind it. Nothing is recorded when no terminal marker is found.
 bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
 
-agmsg_install_pin_sync_mode "$SKILL_DIR"
+agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
