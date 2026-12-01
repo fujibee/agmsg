@@ -752,6 +752,74 @@ _max_prepare() {
     jq -r 'select(.type=="sync_read_frontier")|.server_seq'
 }
 
+_rq_pull() {   # <first> <last>: importable messages first..last, alternating bob/carol
+  jq -nc --argjson a "$1" --argjson b "$2" '
+    range($a; $b + 1) as $s |
+    {type:"sync_pull_message",server_seq:($s|tostring),
+     id:("550e8400-e29b-41d4-a716-" + ("000000000000" + ($s|tostring))[-12:]),
+     server_received_at:"2026-07-21T06:00:00.000000Z",
+     envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:"importable",
+     policy_revision:"0",local_security_revision:"0",
+     projection:{body:("m" + ($s|tostring)),created_at:"2026-07-21T06:00:00.000000Z",
+                 from_agent:"alice",to_agent:(if $s % 2 == 0 then "bob" else "carol" end)}}'
+  printf '{"type":"sync_pull_cursor","next_after":"%s"}\n' "$2"
+}
+
+_rq_prepare() {
+  jq -nc '{type:"sync_read_context",min_available_seq:"0",current_seq:"8",
+     local_agents:["bob","carol"],
+     members:[{member_id:"018f3f7e-0000-7000-8000-000000000021",name:"bob"},
+              {member_id:"018f3f7e-0000-7000-8000-000000000022",name:"carol"}]}' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 |
+    jq -c 'select(.type=="sync_read_frontier")' | LC_ALL=C sort
+}
+
+@test "read frontier: a message whose quarantine row was swept is held by its mapping, as before the sweep" {
+  # A store filled before the #1966 sweep and drained part of the way: the same
+  # messages, some with quarantine rows and some without. The frontier must not
+  # depend on which.
+  local before after db
+  export AGMSG_SYNC_SWEEP_MS=0   # keep every quarantine row, as before the sweep
+  _rq_pull 1 8 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db=$(agmsg_db_path demo)
+  [ "$(agmsg_sqlite "$db" 'SELECT count(*) FROM sync_quarantine;' | tr -d '\r')" -eq 8 ]
+  before=$(_rq_prepare)
+  [ -n "$before" ]
+  agmsg_sqlite "$db" "DELETE FROM sync_quarantine WHERE server_seq IN ('1','2','3','4');"
+  [ "$(agmsg_sqlite "$db" 'SELECT count(*) FROM sync_quarantine;' | tr -d '\r')" -eq 4 ]
+  after=$(_rq_prepare)
+  [ "$after" = "$before" ]
+}
+
+@test "read-prepare finds each quarantine row by its sequence through the index, not by a scan" {
+  # The statement that builds the held set asks, for every mapped message and
+  # every roster sequence, whether a quarantine row has the same sequence. With
+  # CAST(q.server_seq AS INTEGER) on the left that question could not use
+  # UNIQUE(server_instance_id,remote_team_id,protocol_version,server_seq), so
+  # each row walked the team's whole quarantine inside the write transaction:
+  # 548 s on a 32,000-message store with half its quarantine swept, every send
+  # failing meanwhile. The plan of the shipped statement is checked here, so a
+  # rewrite that loses the index fails without a slow store.
+  local db stmt plan
+  _rq_pull 1 2 | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db=$(agmsg_db_path demo)
+  stmt=$(awk '/^    INSERT INTO read_held\(seq,viol,to_agent,local_position,msg_id\)/{p=1}
+              p{print}
+              /^    SELECT seq,viol,to_agent,local_position,msg_id FROM joined;/{exit}' \
+    "$SCRIPTS/drivers/storage/sqlite-sync.sh" |
+    sed -e "s/\\\$tl/demo/g" -e "s/\\\$server/$SERVER_ID/g" -e "s/\\\$remote/$TEAM_ID/g" \
+        -e "s/\\\$protocol/1/g" -e "s/\\\$generation/g/g")
+  grep -Fq 'INSERT INTO read_held' <<<"$stmt"
+  grep -Fq 'FROM joined;' <<<"$stmt"
+  plan=$(sqlite3 "$db" "CREATE TEMP TABLE roster_read_seqs(server_seq INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE read_held(seq INTEGER NOT NULL,viol INTEGER NOT NULL,
+      to_agent TEXT,local_position INTEGER,msg_id TEXT);
+    EXPLAIN QUERY PLAN $stmt")
+  # The two per-row lookups: by sequence, through the unique index.
+  [ "$(grep -c 'SEARCH q USING INDEX sqlite_autoindex_sync_quarantine_2 (.*server_seq=?)' <<<"$plan")" -eq 2 ]
+  refute grep -Eq 'SCAN q( |$)' <<<"$plan"
+}
+
 @test "read frontier at the largest sequence: a message that fails on its own still stops it" {
   # A held run that reaches 9223372036854775807 has no next sequence, so there
   # is no hole to bound it; the checks inside the run must still apply up to top.
