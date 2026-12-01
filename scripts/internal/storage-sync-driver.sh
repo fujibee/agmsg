@@ -57,6 +57,8 @@ case "$op" in
                  storage_sync_history_bound "$@" ;;
   history-range) command -v storage_sync_history_range >/dev/null 2>&1 || exit 14
                  storage_sync_history_range "$@" ;;
+  queued-count) command -v storage_sync_queued_count >/dev/null 2>&1 || exit 14
+                storage_sync_queued_count "$@" ;;
   start-after) command -v storage_sync_start_after >/dev/null 2>&1 || exit 14
                storage_sync_start_after "$@" ;;
   resync-status) command -v storage_sync_resync_status >/dev/null 2>&1 || exit 14
@@ -71,7 +73,7 @@ case "$op" in
               storage_sync_block_read_state "$@" ;;
   read-unblock) command -v storage_sync_unblock_read_state >/dev/null 2>&1 || exit 14
                 storage_sync_unblock_read_state "$@" ;;
-  *) echo "usage: storage-sync-driver.sh capabilities|prepare|reconcile|apply|reprocess|history-position|history-bound|history-range|start-after|resync-status|resync|read-prepare|read-apply|read-block|read-unblock ..." >&2; exit 2 ;;
+  *) echo "usage: storage-sync-driver.sh capabilities|prepare|reconcile|apply|reprocess|history-position|history-bound|history-range|queued-count|start-after|resync-status|resync|read-prepare|read-apply|read-block|read-unblock ..." >&2; exit 2 ;;
 esac || rc=$?
 
 # The operation failed and its last statement was the one that ran out of busy

@@ -808,6 +808,43 @@ storage_sync_history_range() {
     ORDER BY CAST(m.server_seq AS INTEGER);" || { _sqlite_sync_why; return 13; }
 }
 
+# How many local messages this binding has not got onto the server yet: the ones
+# its next push would send. Read only -- no schema is created or changed -- so a
+# status call can ask. Prints {"type":"sync_queued_count","queued":N}, or
+# "queued":null when the store or this binding does not exist yet (nothing has
+# synced, so there is no cursor to count from).
+storage_sync_queued_count() {
+  local team="$1" server="$2" remote="$3" protocol="$4" db tl generation count tables
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  if [ ! -f "$db" ]; then printf '%s\n' '{"type":"sync_queued_count","queued":null}'; return 0; fi
+  tables=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+    AND name IN ('sync_store_metadata','sync_bindings','sync_messages','events');" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  if [ "$tables" != 4 ]; then printf '%s\n' '{"type":"sync_queued_count","queued":null}'; return 0; fi
+  generation=$(agmsg_sqlite "$db" "SELECT generation FROM sync_store_metadata WHERE singleton=1;" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  [ -n "$generation" ] || { printf '%s\n' '{"type":"sync_queued_count","queued":null}'; return 0; }
+  count=$(agmsg_sqlite "$db" "SELECT CASE WHEN EXISTS(SELECT 1 FROM sync_bindings b
+      WHERE b.local_team='$tl' AND b.server_instance_id='$server' AND b.remote_team_id='$remote'
+        AND b.protocol_version=$protocol AND b.driver_generation='$(_sqlite_lit "$generation")')
+    THEN (SELECT COUNT(*) FROM events e
+      JOIN sync_bindings b ON b.local_team='$tl' AND b.server_instance_id='$server'
+       AND b.remote_team_id='$remote' AND b.protocol_version=$protocol
+       AND b.driver_generation='$(_sqlite_lit "$generation")'
+      LEFT JOIN sync_messages m ON m.local_team=b.local_team
+       AND m.server_instance_id=b.server_instance_id AND m.remote_team_id=b.remote_team_id
+       AND m.protocol_version=b.protocol_version AND m.driver_generation=b.driver_generation
+       AND m.local_position=e.seq
+      WHERE e.type='message_sent' AND e.team='$tl' AND e.seq>b.push_cursor AND m.server_seq IS NULL)
+    ELSE -1 END;" 2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  case "$count" in
+    -1) printf '%s\n' '{"type":"sync_queued_count","queued":null}' ;;
+    ''|*[!0-9]*) _sqlite_sync_why; return 13 ;;
+    *) printf '{"type":"sync_queued_count","queued":%s}\n' "$count" ;;
+  esac
+}
+
 # Starts this binding's push after <position>: every local message at or before
 # it is left out of what this binding sends, and stays local. The position is
 # recorded under the binding so that the legacy-history rewind in prepare does

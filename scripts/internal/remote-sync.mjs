@@ -5957,6 +5957,9 @@ async function main() {
   const explicitCeiling = args.limit !== undefined ? Math.min(1000, limit) : null;
   if (command === "once") {
     await cycle(config, { pushLimit: explicitCeiling ?? 100, pullLimit: explicitCeiling ?? 1000 });
+    // One round trip finished. A team that syncs on demand has no engine loop to
+    // write this, and `status` reads it as the last successful round trip.
+    await recordCycleSuccess(config.local_team, new Date().toISOString());
     return;
   }
   const interval = Number(args.interval ?? 5);

@@ -10,6 +10,7 @@
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fetchLines, fetchStatus } from "./fetch-status.mjs";
 import { supervisorHoldPath, supervisorRestartPath, supervisorStatePath } from "../daemon/sync-supervisor.mjs";
 
 const installRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -75,6 +76,13 @@ async function main() {
   const running = agmsgdRunning(team);
   const state = readJson(supervisorStatePath(installRoot, team));
   if (action === "status") {
+    // A team that syncs on demand has no engine for agmsgd to run or for anyone to
+    // start: say how it syncs, whether or not agmsgd is up.
+    const onDemand = await fetchStatus(team, { installRoot });
+    if (onDemand) {
+      process.stdout.write(`Team '${team}' syncs on demand; nothing runs in the background.\n${fetchLines(onDemand).map(line => `  ${line}`).join("\n")}\n`);
+      return 0;
+    }
     const handover = readJson(join(installRoot, "run", "sync-handover", `${team}.json`));
     if (handover?.state === "pending") {
       process.stdout.write(`Hand-over for '${team}' is pending (${handover.reason || "not finished"}); the old engine keeps serving. Finish with: remote.sh sync mode agmsgd\n`);
