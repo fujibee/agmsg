@@ -4232,6 +4232,18 @@ fetch_team() {
 }
 
 pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq '.messages | length'; }
+
+# hold_fetch_lock: a live process whose command line names `remote.sh fetch testteam`
+# holds the team's fetch lock, recorded the way the lock records it.
+hold_fetch_lock() {
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 30\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+}
+release_holder() { kill "$HOLDER" 2>/dev/null || true; wait "$HOLDER" 2>/dev/null || true; }
 # How many pushed messages carry this text (a cipher "none" blob is the base64 of its JSON).
 pushed_with() {
   curl -sS "$ENDPOINT/_test/pushed" |
@@ -4260,20 +4272,46 @@ pushed_with() {
   grep -qF "remote.sh sync-mode testteam fetch" <<<"$output"
 }
 
-@test "remote fetch: a busy lock is stated and exits 75, and a dead holder's lock is broken" {
+@test "remote fetch: a busy lock is stated and exits 75; a gone holder, or a pid some other command now owns, is stale and replaced" {
   fetch_team
-  sleep 30 &
-  local holder=$!
-  mkdir -p "$TEST_SKILL_DIR/run"
-  printf '%s\n' "$holder" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  hold_fetch_lock
   run bash "$SCRIPTS/remote.sh" fetch testteam
   [ "$status" -eq 75 ]
   grep -qF "another fetch of team 'testteam' is running" <<<"$output"
   [ "$(pushed_count)" -eq 0 ]
-  kill "$holder" 2>/dev/null || true
-  wait "$holder" 2>/dev/null || true
+  # The busy answer leaves the holder's lock alone.
+  grep -qF '"token":"held"' "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  release_holder
   run bash "$SCRIPTS/remote.sh" fetch testteam
   [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+
+  # A live pid whose command line is not a fetch of this team (a reused pid) is stale.
+  sleep 30 &
+  local other=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"reused","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    "$other" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  kill "$other" 2>/dev/null || true
+  wait "$other" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+}
+
+@test "remote fetch: two at once run one round trip and the other says busy" {
+  fetch_team
+  kill -STOP "$MOCK_SERVER_PID"
+  bash "$SCRIPTS/remote.sh" fetch testteam --bound 6 >"$BATS_TEST_TMPDIR/first.out" 2>&1 &
+  local first=$!
+  wait_for_file_contains "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" 'token'
+  run bash "$SCRIPTS/remote.sh" fetch testteam --bound 2
+  local second_status=$status
+  kill -CONT "$MOCK_SERVER_PID"
+  wait "$first" || true
+  [ "$second_status" -eq 75 ]
+  grep -qF "another fetch of team 'testteam' is running" <<<"$output"
+  # The first one's lock is gone once it finishes.
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
 }
 
 @test "send on a fetch team says on the server only when the server acknowledged it" {
@@ -4302,15 +4340,23 @@ pushed_with() {
 
 @test "send on a fetch team is queued, not sent, while another fetch holds the team" {
   fetch_team
-  sleep 30 &
-  local holder=$!
-  printf '%s\n' "$holder" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  hold_fetch_lock
   run bash "$SCRIPTS/send.sh" testteam alice bob "behind a busy fetch"
-  kill "$holder" 2>/dev/null || true
-  wait "$holder" 2>/dev/null || true
+  release_holder
   [ "$status" -eq 0 ]
   grep -qF "queued on this machine, not sent yet: another fetch of this team is running" <<<"$output"
   [ "${output#*"(on the server)"}" = "$output" ]
+}
+
+@test "inbox on a fetch team behind a busy fetch shows what it has with the stated line" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "already here" >/dev/null
+  hold_fetch_lock
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  release_holder
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server (another fetch of this team is running)" <<<"$output"
+  grep -qF "already here" <<<"$output"
 }
 
 @test "inbox on a fetch team fetches first, and shows what it had with one line when the server is unreachable" {

@@ -5220,6 +5220,74 @@ cmd_team_sync_mode() {
 # tick and a plain `remote.sh fetch` do it.
 _remote_fetch_lock_file() { printf '%s' "$CONNECTION_ROOT/run/remote-fetch.$1.lock"; }
 
+# The lock is a file in the family of the engine's lifetime lock: created
+# exclusively, 0600, one line of JSON {format, team, pid, token, host, started_at,
+# command}, never waited for. A holder counts as live only when its pid answers
+# AND its command line still names `remote.sh fetch <team>` (a bare pid can be
+# reused); a command line that cannot be read counts as live. A stale one is
+# replaced under a short `<lock>.takeover` directory (itself stale after 30 s),
+# comparing the token before the file is removed. Released only if the token is
+# still ours. This is its own file: the engine's lifetime lock is about an engine.
+_REMOTE_FETCH_LOCK_TOKEN=""
+
+_remote_fetch_lock_write() {   # <lock> <team> -> exclusive create, 0600
+  local lock="$1" team="$2" started
+  started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  _REMOTE_FETCH_LOCK_TOKEN="$$.$RANDOM$RANDOM$RANDOM"
+  ( umask 077; set -C
+    printf '{"format":1,"team":"%s","pid":%s,"token":"%s","host":"%s","started_at":"%s","command":"remote.sh fetch %s"}\n' \
+      "$team" "$$" "$_REMOTE_FETCH_LOCK_TOKEN" "${HOSTNAME:-unknown}" "$started" "$team" > "$lock" ) 2>/dev/null
+}
+
+# Echoes nothing; returns 0 when the holder recorded in the lock is alive.
+_remote_fetch_lock_held() {   # <lock> <team>
+  local lock="$1" team="$2" doc="" pid="" line cmd
+  [ -f "$lock" ] && { IFS= read -r doc < "$lock" || true; }
+  [[ "$doc" =~ \"pid\":([0-9]+) ]] && pid="${BASH_REMATCH[1]}"
+  [ -n "$pid" ] || return 1                       # no readable holder: stale
+  kill -0 "$pid" 2>/dev/null || return 1          # gone: stale
+  cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || cmd=""
+  [ -n "$cmd" ] || return 0                       # cannot be read: counts as held
+  case "$cmd" in *"remote.sh fetch $team"*|*"remote.sh' fetch $team"*) return 0 ;; esac
+  return 1
+}
+
+_remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (said on stderr)
+  local team="$1" lock="$2" takeover="$2.takeover" age
+  if _remote_fetch_lock_write "$lock" "$team"; then return 0; fi
+  if _remote_fetch_lock_held "$lock" "$team"; then
+    echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
+    return 1
+  fi
+  # Stale. One taker at a time; a takeover directory older than 30 s is itself stale.
+  if ! mkdir "$takeover" 2>/dev/null; then
+    age="$(( $(date +%s) - $(stat -f %m "$takeover" 2>/dev/null || stat -c %Y "$takeover" 2>/dev/null || echo 0) ))"
+    if [ "$age" -gt 30 ]; then rmdir "$takeover" 2>/dev/null || true; mkdir "$takeover" 2>/dev/null || {
+        echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2; return 1; }
+    else
+      echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2
+      return 1
+    fi
+  fi
+  # Still stale now that this process is the only taker: replace it.
+  if _remote_fetch_lock_held "$lock" "$team"; then
+    rmdir "$takeover" 2>/dev/null || true
+    echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
+    return 1
+  fi
+  rm -f "$lock"
+  if _remote_fetch_lock_write "$lock" "$team"; then rmdir "$takeover" 2>/dev/null || true; return 0; fi
+  rmdir "$takeover" 2>/dev/null || true
+  echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
+  return 1
+}
+
+_remote_fetch_lock_release() {   # <lock> <token>
+  local doc=""
+  [ -f "$1" ] && { IFS= read -r doc < "$1" || true; }
+  case "$doc" in *"\"token\":\"$2\""*) rm -f "$1" ;; esac
+}
+
 cmd_fetch() {
   local team="" bound="" keys=1 cfg connected_at disconnected_at lock holder rc=0 \
     out err reason line sent unsent pulled blocked more
@@ -5251,25 +5319,13 @@ cmd_fetch() {
 
   mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || { echo "agmsg: could not create the run directory for the fetch lock" >&2; exit 1; }
   lock="$(_remote_fetch_lock_file "$team")"
-  if ! ( set -C; printf '%s\n' "$$" > "$lock" ) 2>/dev/null; then
-    holder=""
-    [ -f "$lock" ] && { IFS= read -r holder < "$lock" || true; }
-    case "$holder" in ''|*[!0-9]*) holder="" ;; esac
-    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
-      echo "agmsg: another fetch of team '$team' is running (pid $holder); nothing was sent or fetched" >&2
-      exit 75
-    fi
-    # The holder is gone (or the record is unreadable): break it once, then take it.
-    rm -f "$lock"
-    if ! ( set -C; printf '%s\n' "$$" > "$lock" ) 2>/dev/null; then
-      echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
-      exit 75
-    fi
-  fi
+  _remote_fetch_lock_take "$team" "$lock" || exit 75
+  # shellcheck disable=SC2064
+  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN")" EXIT INT TERM
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-out.XXXXXX")"
   err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-err.XXXXXX")"
   # shellcheck disable=SC2064
-  trap "rm -f $(printf '%q' "$lock") $(printf '%q' "$out") $(printf '%q' "$err")" EXIT INT TERM
+  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN"); rm -f $(printf '%q' "$out") $(printf '%q' "$err")" EXIT INT TERM
 
   if [ "$keys" -eq 1 ]; then
     # Failure here is not the end: the round trip below fails the same way when
