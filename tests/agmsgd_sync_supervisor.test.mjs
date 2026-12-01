@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  BACKOFF_BASE_MS, BACKOFF_CAP_MS, FETCH_TICK_MS, fetchIntervalMs, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
+  BACKOFF_BASE_MS, BACKOFF_CAP_MS, FETCH_TICK_MS, defaultSignalGroup, fetchIntervalMs, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
   supervisorStatePath, supervisorHoldPath, supervisorRestartPath,
 } from '../scripts/daemon/sync-supervisor.mjs';
 
@@ -725,4 +725,16 @@ test('the fetch interval is the operator\'s sync.fetch_interval_seconds, 10 to 3
   h.advance(1_000);
   await h.supervisor.pollOnce();
   assert.equal(h.spawned.length, 2);
+});
+
+test('a stop signals the whole tree: the process group on POSIX, taskkill /T on Windows', () => {
+  const calls = [];
+  defaultSignalGroup(4242, 'SIGTERM', { platform: 'linux', kill: (...args) => calls.push(['kill', ...args]) });
+  defaultSignalGroup(4242, 'SIGKILL', { platform: 'darwin', kill: (...args) => calls.push(['kill', ...args]) });
+  defaultSignalGroup(4242, 'SIGTERM', { platform: 'win32', run: (...args) => calls.push(['run', args[0], args[1]]) });
+  defaultSignalGroup(4242, 'SIGKILL', { platform: 'win32', run: (...args) => calls.push(['run', args[0], args[1]]) });
+  assert.deepEqual(calls, [
+    ['kill', -4242, 'SIGTERM'], ['kill', -4242, 'SIGKILL'],
+    ['run', 'taskkill', ['/PID', '4242', '/T']], ['run', 'taskkill', ['/PID', '4242', '/T', '/F']],
+  ]);
 });

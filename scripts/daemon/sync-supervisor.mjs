@@ -43,7 +43,7 @@
 // No secret is on the child's command line, and nothing here reads or logs a
 // capability URL: only team names, states, pids and timestamps are written.
 
-import { spawn as nodeSpawn } from "node:child_process";
+import { execFileSync, spawn as nodeSpawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
@@ -199,6 +199,16 @@ export function classifyRefusal(refusal) {
   return { state: "refused", reason: `the server answered ${said || "an answer this client does not name"}` };
 }
 
+// A whole process tree: a process group on POSIX; on Windows, where a negative pid is
+// not a thing, `taskkill /T` (and /F for a kill) takes the tree with it.
+export function defaultSignalGroup(pid, signal, { platform = process.platform, run = execFileSync, kill = process.kill } = {}) {
+  if (platform === "win32") {
+    run("taskkill", ["/PID", String(pid), "/T", ...(signal === "SIGKILL" ? ["/F"] : [])], { stdio: "ignore", timeout: 5000, windowsHide: true });
+    return;
+  }
+  kill(-pid, signal);
+}
+
 export function createSyncSupervisor({
   installRoot,
   now = Date.now,
@@ -210,7 +220,7 @@ export function createSyncSupervisor({
   listFetchTeams = () => listConnectedTeams(installRoot, "fetch"),
   // Signals a whole process group: a fetch child runs `remote.sh fetch`, `once`, and the
   // storage and roster drivers under it, and all of them have to hear a stop.
-  signalGroup = (pid, signal) => process.kill(-pid, signal),
+  signalGroup = defaultSignalGroup,
   readMode = () => readSyncMode(installRoot),
   env = process.env,
   limits = {},
