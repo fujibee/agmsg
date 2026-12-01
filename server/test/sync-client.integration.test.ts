@@ -214,6 +214,20 @@ storage_list_unread "$2" "$3"`;
     return result.stdout.trim().split(/\r?\n/u).filter(Boolean).map((line) => JSON.parse(line));
   }
 
+  // `once` has no vitest-default-friendly fast path to fall back on: unlike
+  // the long-running engine's own loop, a one-shot `once` process never
+  // carries an idleCheckpoint across calls (there is nothing to carry it IN
+  // -- main()'s "once" branch calls `cycle()` with no idleCheckpoint/
+  // pendingCheckpoint at all), so #1836's idle-skip can never apply here and
+  // EVERY `once` always runs a real `prepare` -- the ~50-process spawn
+  // between the storage and roster drivers the #1836 comment on the engine
+  // loop describes, even with nothing to push. Measured locally at ~3-4s per
+  // call; under CI's slower/shared runners that occasionally crossed
+  // vitest's 5000ms default (this test calls `once` twice), which is what
+  // made it flake. The other tests below that also drive several real
+  // `once` round trips already carry the same kind of explicit, measured
+  // timeout (20_000/45_000) for the same underlying reason -- this one
+  // never had one.
   it("a real `once` against the server writes the last-round-trip stamp", async () => {
     const stamp = join(connectionA, "run", `remote-sync.${localTeam}.cycles.json`);
     const before = Date.now();
@@ -228,7 +242,7 @@ storage_list_unread "$2" "$3"`;
     const again = JSON.parse(await readFile(stamp, "utf8"));
     expect(again.first_success_at).toBe(written.first_success_at);
     expect(Date.parse(again.last_success_at)).toBeGreaterThan(Date.parse(written.last_success_at));
-  });
+  }, 20_000);
 
   it("synchronizes two isolated AGMSG_STORAGE_PATH stores without echo duplicates", async () => {
     await localSend(storeA, "machine-a", "machine-b", "fixture from machine A");
