@@ -90,8 +90,14 @@ agmsg_sync_autostart() {
   local elapsed_start=$SECONDS
 
   local team out rc tmp started="" failed="" slow=""
+  # A team that syncs on demand has no engine to start: skipped here, by reading
+  # its mode record (a shell builtin, no process), before anything is spawned.
+  local _mode_root="${AGMSG_SYNC_CONNECTION_DIR:-${remote_sh%/scripts/remote.sh}}" _mode_line
   for team in "$@"; do
     [ -n "$team" ] || continue
+    _mode_line=""
+    [ -f "$_mode_root/run/remote-sync.$team.mode" ] && { IFS= read -r _mode_line < "$_mode_root/run/remote-sync.$team.mode" || true; }
+    [ "${_mode_line%$'\r'}" = fetch ] && continue
     # WHY THERE IS NO REFUSAL CHECK HERE, having had one (#773).
     #
     # The version of this that read `remote.sh status` before each start

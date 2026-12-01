@@ -2066,7 +2066,7 @@ _remote_resolve_team_id() {
 
 # The other half of connect: this machine takes a team it does not have.
 cmd_pull() {
-  local endpoint="" team_id="" team="" positional=()
+  local endpoint="" team_id="" team="" sync_kind="engine" positional=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
@@ -2075,10 +2075,13 @@ cmd_pull() {
       --team-id=*) team_id="${1#--team-id=}"; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
+      --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
+      --sync=*) sync_kind="${1#--sync=}"; shift ;;
       *) positional+=("$1"); shift ;;
     esac
   done
-  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--team-id <uuid>] <team>}"
+  case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
+  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--team-id <uuid>] [--sync fetch|engine] <team>}"
   _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
   team="${positional[0]:-}"
@@ -2188,7 +2191,7 @@ cmd_pull() {
     AGMSG_REMOTE_ENDPOINT="$endpoint" \
     AGMSG_REMOTE_FAILURE_FILE="$failure_file" \
     "$SCRIPT_DIR/remote-sync.sh" pull-bootstrap \
-      --team "$team" --team-id "$team_id")" || bootstrap_status=$?
+      --team "$team" --team-id "$team_id" ${sync_kind:+--sync "$sync_kind"})" || bootstrap_status=$?
   if [ "$bootstrap_status" -ne 0 ]; then
     _remote_device_drop_if_refused "$failure_file"
     [ -z "$failure_file" ] || rm -f "$failure_file"
@@ -2333,6 +2336,27 @@ cmd_pull() {
   # its job.
   [ "$device_pulled" -eq 0 ] || rm -f "$(_remote_device_pending_file "$device_origin" "$team")"
 
+  # How this team syncs, recorded once the binding exists. With --sync fetch the
+  # second line says whether the pull started from now or fell back to a full
+  # pull (the reason was printed when it happened).
+  local fetch_note=""
+  if [ "$sync_kind" = fetch ]; then
+    local from_now how
+    from_now="$(_remote_json_field "$result" '$.from_now')"
+    if [ "$from_now" = "1" ] || [ "$from_now" = "true" ]; then how="from-now"; else how="full: the pull could not start from now"; fi
+    if ! _remote_team_switch_mode "$team" fetch "$how"; then
+      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be set to fetch, so nothing was started. Run: remote.sh sync-mode $team fetch" >&2
+      exit 1
+    fi
+    fetch_note=" This team syncs on demand; nothing runs in the background."
+  else
+    # Nothing is written for the default; a leftover record of an earlier fetch team is reset.
+    if [ -e "$(_remote_team_mode_file "$team")" ] && ! _remote_team_switch_mode "$team" engine; then
+      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be reset to engine, so nothing was started. Run: remote.sh sync-mode $team engine" >&2
+      exit 1
+    fi
+  fi
+
   if [ "$cannot_read" -ne 0 ]; then
     echo "Pulled '$pulled_name' into local team '$team' ($imported message(s))."
     echo "This team is encrypted and this machine does not hold the key for its current epoch, so its sync engine is halted."
@@ -2349,6 +2373,7 @@ cmd_pull() {
     _remote_sync_engine_start "$team" || engine_started=0
     local engine_note=" Sync engine start requested (remote.sh status $team confirms)."
     [ "$engine_started" -eq 1 ] || engine_note=" The sync engine did not start; the reason is on stderr."
+    [ -z "$fetch_note" ] || engine_note="$fetch_note"
     if [ "$needs_key" -eq 1 ]; then
       # Says what was checked, and stops there. The identity for the current
       # epoch is here; messages sealed to an earlier key are a different
@@ -3023,6 +3048,8 @@ _remote_record_ca_paths() {
 
 _remote_sync_engine_start() {
   local team="$1"
+  # A fetch team has no resident engine. Callers say so in their own summary.
+  [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
   _remote_record_ca_paths "$team"
   if [ "$(_remote_sync_mode)" = agmsgd ]; then
     echo "agmsg: sync mode is agmsgd, so agmsgd runs the engine for '$team'; nothing was started here." >&2
@@ -3132,6 +3159,9 @@ _remote_sync_engine_spawn() {   # <logfile> <cmd...>
 
 _remote_sync_engine_start_locked() {
   local team="$1" startup_nonce="${2:-}" pidfile logfile old_pid old_state rundir
+  # The mode is asked again here, inside the lock: a switch to fetch that landed
+  # since the caller looked has the last word, and no engine starts for the team.
+  [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
   pidfile="$(_remote_sync_engine_pidfile "$team")"
   logfile="$CONNECTION_ROOT/run/remote-sync.$team.log"
   rundir="$CONNECTION_ROOT/run"
@@ -3501,7 +3531,7 @@ cmd_connect() {
   # the permission (docs/design/remote-sync.md). The team_id and every
   # member_id were minted locally at team creation; the server records what it
   # is sent and never originates a team.
-  local endpoint="" team="" e2ee=0 with_history="" positional=()
+  local endpoint="" team="" e2ee=0 with_history="" sync_kind="engine" positional=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
@@ -3510,17 +3540,20 @@ cmd_connect() {
       --with-history) with_history=1; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
+      --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
+      --sync=*) sync_kind="${1#--sync=}"; shift ;;
       *) positional+=("$1"); shift ;;
     esac
   done
-  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--e2ee] [--with-history] [--machine-name <name>] <team>}"
+  case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
+  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--e2ee] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
   # Decided by the address alone, before any request, for --e2ee too: sealed
   # bodies do not cover the team id, the endpoint path or the sync metadata,
   # which plaintext http to an internet address exposes on the way.
   _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
   team="${positional[0]:-}"
-  [ -n "$team" ] || { echo "agmsg: connect requires a team: remote.sh connect --endpoint <url> [--e2ee] [--with-history] [--machine-name <name>] <team>" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: connect requires a team: remote.sh connect --endpoint <url> [--e2ee] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>" >&2; exit 1; }
 
   local cfg team_id team_name key_id binding_cipher
   cfg="$(_remote_team_config "$team")"
@@ -3781,6 +3814,21 @@ cmd_connect() {
     fi
   fi
 
+  # How this team syncs, recorded before the engine is asked to start.
+  local fetch_note=""
+  if [ "$sync_kind" = fetch ]; then
+    if ! _remote_team_switch_mode "$team" fetch "connected"; then
+      echo "agmsg: team '$team' is connected, but its sync mode could not be set to fetch, so nothing was started. Run: remote.sh sync-mode $team fetch" >&2
+      exit 1
+    fi
+    fetch_note=" This team syncs on demand; nothing runs in the background."
+  else
+    # Nothing is written for the default; a leftover record of an earlier fetch team is reset.
+    if [ -e "$(_remote_team_mode_file "$team")" ] && ! _remote_team_switch_mode "$team" engine; then
+      echo "agmsg: team '$team' is connected, but its sync mode could not be reset to engine, so nothing was started. Run: remote.sh sync-mode $team engine" >&2
+      exit 1
+    fi
+  fi
   local engine_started=1
   _remote_sync_engine_start "$team" || engine_started=0
 
@@ -3815,6 +3863,7 @@ cmd_connect() {
   # that points at nothing is the kind of sentence this change exists to remove.
   local engine_note=" Sync engine start requested (remote.sh status $team confirms)."
   [ "$engine_started" -eq 1 ] || engine_note=" The sync engine did not start; the reason is on stderr."
+  [ -z "$fetch_note" ] || engine_note="$fetch_note"
   echo "Connected: team '$team'$server_side ($connection_security).$engine_note"
   # Carrying the snapshot and key by hand is the plain install's answer to
   # getting a second machine in. A larger tool may have a ceremony for exactly
@@ -4427,6 +4476,80 @@ _remote_reprocess_team() {
   echo "quarantine: reprocessed=$reprocessed imported=$imported unrecoverable=$unrecoverable pending=$unrecoverable"
 }
 
+# Per-team sync mode: `engine` (the resident engine, today's default) or `fetch`
+# (syncs on demand; nothing runs in the background). Stored next to the team's
+# other sync state, 0600, and not in the authenticated team config. Line 1 is the
+# mode; line 2, when present, says how the team was started ("from-now", or
+# "full: <reason>" when --sync fetch fell back to a full pull). Absent or
+# unreadable is `engine`.
+_remote_team_mode_file() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.mode"; }
+
+_remote_team_sync_mode() {
+  local file mode=""
+  file="$(_remote_team_mode_file "$1")"
+  [ -f "$file" ] && { IFS= read -r mode < "$file" || true; }
+  mode="${mode%$'\r'}"
+  [ "$mode" = fetch ] && printf 'fetch' || printf 'engine'
+}
+
+# _remote_team_sync_mode_write <team> <fetch|engine> [<how started>]
+# Returns non-zero, and says why, when the record could not be saved. The
+# destination must be absent or a regular file: `mv` onto a directory would move
+# the temporary file INTO it and still succeed, leaving the mode unsaved.
+_remote_team_sync_mode_write() {
+  local team="$1" mode="$2" how="${3:-}" file saved=""
+  file="$(_remote_team_mode_file "$team")"
+  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || { echo "agmsg: could not create the run directory for the sync mode of '$team'" >&2; return 1; }
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+      echo "agmsg: the sync mode record of '$team' is not a regular file; nothing was changed" >&2
+      return 1
+    fi
+  fi
+  ( umask 077
+    if [ -n "$how" ]; then printf '%s\n%s\n' "$mode" "$how"; else printf '%s\n' "$mode"; fi > "$file.$$" ) 2>/dev/null &&
+    mv -f "$file.$$" "$file" 2>/dev/null || { rm -f "$file.$$" 2>/dev/null; echo "agmsg: could not save the sync mode of '$team'" >&2; return 1; }
+  # Read back: what is on disk is what was asked for.
+  [ -f "$file" ] && { IFS= read -r saved < "$file" || true; }
+  [ "${saved%$'\r'}" = "$mode" ] || { echo "agmsg: the sync mode of '$team' did not take; nothing was started" >&2; return 1; }
+}
+
+# _remote_team_switch_mode <team> <fetch|engine> [<how started>]
+# The one path every change of a team's sync mode takes (connect, pull,
+# sync-mode). Under the team lock, so a concurrent start cannot slip in between:
+# going to fetch stops a running engine and checks it is gone before the record
+# is written, and a record that cannot be written leaves the team as it was.
+# The caller starts no engine after a failure.
+_remote_team_switch_mode() {
+  local team="$1" want="$2" how="${3:-}" engine_state engine_pid systemd_state systemd_pid rc=0
+  agmsg_lock_acquire "$TEAMS_DIR/$team" || return 1
+  if [ "$want" = fetch ]; then
+    if [ "$(_remote_sync_mode)" != agmsgd ]; then
+      IFS=$'\t' read -r systemd_state systemd_pid < <(_remote_systemd_engine_status "$team")
+      case "$systemd_state" in
+        running|starting|inactive|unknown)
+          echo "agmsg: systemd owns team '$team'; stop the user unit first. The sync mode was not changed" >&2
+          agmsg_lock_release; return 1 ;;
+      esac
+      IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+      if [ "$engine_state" = "running" ]; then
+        _remote_sync_engine_stop "$team" || true
+        IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+        if [ "$engine_state" = "running" ]; then
+          echo "agmsg: sync engine pid $engine_pid for '$team' did not stop; the sync mode was not changed" >&2
+          agmsg_lock_release; return 1
+        fi
+      fi
+    fi
+  fi
+  _remote_team_sync_mode_write "$team" "$want" "$how" || rc=1
+  agmsg_lock_release
+  return "$rc"
+}
+
+# The line every command that would start or stop an engine says for a fetch team.
+_remote_fetch_team_note() { echo "Team '$1' syncs on demand; nothing runs in the background."; }
+
 # The mode file the sync supervisor in agmsgd reads: `agmsgd` (agmsgd runs the engine)
 # or `standalone` (the default: engines are started as before). Anything else, or no
 # file, is standalone.
@@ -4638,6 +4761,9 @@ cmd_sync_mode() {
 }
 
 cmd_sync_start() {
+  if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
+    _remote_fetch_team_note "$1"; return 0
+  fi
   if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view start "${1:-}"; return; fi
   local team="${1:?Usage: remote.sh sync start <team>}" cfg connected_at disconnected_at \
     engine_state engine_pid started_pid ready_pid startup_nonce ready=0 i=0 \
@@ -4890,6 +5016,9 @@ cmd_sync_start() {
 # supervisor, not this command. A team with no engine running is simply
 # started, same as `sync start` would do.
 cmd_sync_restart() {
+  if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
+    _remote_fetch_team_note "$1"; return 0
+  fi
   if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view restart "${1:-}"; return; fi
   local team="${1:?Usage: remote.sh sync restart <team>}" systemd_state systemd_pid \
     engine_state engine_pid
@@ -4929,6 +5058,9 @@ cmd_sync_restart() {
 # the engine uses stops it, then `sync restart`s it). Nothing here is automatic:
 # it runs only when asked. A team with no engine running is already stopped.
 cmd_sync_stop() {
+  if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
+    _remote_fetch_team_note "$1"; return 0
+  fi
   if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view stop "${1:-}"; return; fi
   local team="${1:?Usage: remote.sh sync stop <team>}" systemd_state systemd_pid \
     engine_state engine_pid
@@ -4979,6 +5111,41 @@ cmd_sync() {
       ;;
     *) echo "Usage: remote.sh sync start|restart|stop|status <team> | sync mode [agmsgd|standalone] | sync handover [--team <team>]" >&2; exit 1 ;;
   esac
+}
+
+# remote.sh sync-mode <team> [fetch|engine]: how this team syncs. Only the mode
+# changes: the binding, the cursor and the stored messages are kept.
+cmd_team_sync_mode() {
+  local team="${1:-}" want="${2:-}" cfg connected_at disconnected_at current
+  [ -n "$team" ] && [ $# -le 2 ] || { echo "Usage: remote.sh sync-mode <team> [fetch|engine]" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
+  disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+  if [ -z "$connected_at" ] || [ "$connected_at" = "null" ] || { [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; }; then
+    echo "agmsg: team '$team' has no active remote binding; connect or pull it first" >&2
+    exit 1
+  fi
+  current="$(_remote_team_sync_mode "$team")"
+  case "$want" in
+    "") echo "Team '$team' sync mode: $current" ; return 0 ;;
+    fetch|engine) ;;
+    *) echo "Usage: remote.sh sync-mode <team> [fetch|engine]" >&2; exit 1 ;;
+  esac
+  if [ "$want" = "$current" ]; then
+    echo "Team '$team' already syncs in $want mode; nothing changed."
+    return 0
+  fi
+  if [ "$want" = fetch ]; then
+    # The resident engine ends first, under the team lock, and the record is
+    # written only once it is gone. The cursor and the binding stay as they are.
+    _remote_team_switch_mode "$team" fetch "switched" || exit 1
+    echo "Team '$team' now syncs on demand: no engine runs in the background. The cursor and the binding are kept."
+    [ "$(_remote_sync_mode)" != agmsgd ] || echo "agmsgd ends its engine for '$team' at its next pass."
+  else
+    _remote_team_switch_mode "$team" engine || exit 1
+    echo "Team '$team' now syncs with the resident engine, from the cursor it has. Start it with: remote.sh sync start $team (agmsgd starts it itself in agmsgd sync mode)."
+  fi
 }
 
 # The explicit form of the same catch-up cmd_sync_start already runs
@@ -5466,13 +5633,14 @@ case "${1:-}" in
   escrow-install) shift; agmsg_require_python3 "remote escrow-install" || exit 1; cmd_escrow_install "$@" ;;
   status) shift; agmsg_require_python3 "remote status" || exit 1; cmd_status "$@" ;;
   sync) shift; cmd_sync "$@" ;;
+  sync-mode) shift; cmd_team_sync_mode "$@" ;;
   reprocess) shift; cmd_reprocess "$@" ;;
   disconnect) shift; agmsg_require_python3 "remote disconnect" || exit 1; cmd_disconnect "$@" ;;
   set-endpoint) shift; agmsg_require_python3 "remote set-endpoint" || exit 1; cmd_set_endpoint "$@" ;;
   forget) shift; agmsg_require_python3 "remote forget" || exit 1; cmd_forget "$@" ;;
   doctor) shift; cmd_doctor "$@" ;;
   *)
-    echo "Usage: remote.sh <connect|pull|unlock|status|sync|reprocess|set-endpoint|disconnect|forget|doctor> ..." >&2
+    echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|reprocess|set-endpoint|disconnect|forget|doctor> ..." >&2
     exit 1 ;;
 esac
 fi
