@@ -4056,6 +4056,8 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
   return child;
 }
 
+export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
+
 export async function runLoop(config, options, dependencies = {}) {
   const cycleCall = dependencies.cycleCall ?? cycle;
   const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -4972,6 +4974,21 @@ function takeEngineLifetimeLock(team) {
   process.exit(EXIT_SYNC_HELD);
 }
 
+// Under agmsgd mode agmsgd runs the engine (it sets AGMSG_SYNC_SUPERVISED when it
+// does). An engine started any other way (a session start, a user unit, an old script)
+// would be a second writer, so it ends here and says who runs sync now.
+function refuseWhenAgmsgdRunsSync(team) {
+  if (process.env.AGMSG_SYNC_SUPERVISED === "agmsgd") return;
+  let mode = "";
+  try { mode = readFileSync(join(resolve(dirname(fileURLToPath(import.meta.url)), "..", ".."), "run", "sync-mode"), "utf8").split("\n")[0].trim(); } catch { /* no file: standalone */ }
+  if (mode !== "agmsgd") return;
+  const lines = [`agmsg: sync for team '${team}' is run by agmsgd (sync mode agmsgd); this engine was started another way and is ending.`,
+    `  See: remote.sh sync status ${team}    Run it yourself again: remote.sh sync mode standalone`];
+  if (process.env.INVOCATION_ID) lines.push(`  This was started by a systemd unit; stop it respawning: systemctl --user disable --now agmsg-remote-sync-${team}.service`);
+  process.stderr.write(`${lines.join("\n")}\n`);
+  process.exit(EXIT_SYNC_RUNS_UNDER_AGMSGD);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
@@ -4992,7 +5009,7 @@ async function main() {
   // the old address, and loadConfig refuses exactly that mismatch.
   if (command === "set-endpoint") { await setEndpoint(args); return; }
   const team = requireName(args.team, "team");
-  if (command === "run") takeEngineLifetimeLock(team);
+  if (command === "run") { refuseWhenAgmsgdRunsSync(team); takeEngineLifetimeLock(team); }
   const limit = Number(args.limit ?? 100);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
   const config = await loadConfig(team);
