@@ -71,6 +71,13 @@ async function queuedCount(team, root, installRoot, env, runCall) {
   }
 }
 
+// How many local messages the server does not have yet, for a caller that has just
+// finished a round trip: { queued: number | null, error? }.
+export async function unsentCount(team, { installRoot = defaultInstallRoot, env = process.env, runCall = runAdapter } = {}) {
+  if (!NAME.test(team ?? "")) throw new Error("not a team name");
+  return queuedCount(team, connectionRoot(env, installRoot), installRoot, env, runCall);
+}
+
 // null for a team that is not in fetch mode.
 export async function fetchStatus(team, { installRoot = defaultInstallRoot, env = process.env, runCall = runAdapter } = {}) {
   if (!NAME.test(team ?? "")) throw new Error("not a team name");

@@ -5195,6 +5195,226 @@ cmd_team_sync_mode() {
   fi
 }
 
+# remote.sh fetch <team> [--bound <seconds>] [--no-keys]
+#
+# One round trip for a team that syncs on demand: the key bundle (the same step
+# the engine takes at start), then one `remote-sync.mjs once`, which pushes what
+# is queued and pulls what the server holds after the cursor. The caller is
+# send.sh, inbox.sh, agmsgd's fetch tick, or a host's own scheduler.
+#
+# Exit status, so a caller never has to read prose:
+#   0   the round trip finished and nothing is left unsent
+#   3   the round trip finished and something is still queued (the reason is on stderr)
+#   14  the round trip did not finish within --bound
+#   75  another fetch of this team is running; nothing was sent or fetched
+#   2   this team syncs continuously (engine mode): fetch is for on-demand teams
+#   1   it failed; the reason is on stderr
+#
+# One fetch per team at a time: a lock file in run/, taken without waiting and
+# recording the pid. A holder that is gone is broken. Not the team config lock:
+# that one guards config writes, and a round trip over the network would hold it
+# for seconds.
+#
+# --no-keys skips the key bundle: send and inbox ask for a round trip they can
+# bound, and the key step is several processes and a server call of its own. The
+# tick and a plain `remote.sh fetch` do it.
+_remote_fetch_lock_file() { printf '%s' "$CONNECTION_ROOT/run/remote-fetch.$1.lock"; }
+
+# The lock is a file in the family of the engine's lifetime lock: created
+# exclusively, 0600, one line of JSON {format, team, pid, token, host, started_at,
+# command}, never waited for. A holder counts as live only when its pid answers
+# AND its command line still names `remote.sh fetch <team>` (a bare pid can be
+# reused); a command line that cannot be read counts as live. A stale one is
+# replaced under a short `<lock>.takeover` directory (itself stale after 30 s),
+# comparing the token before the file is removed. Released only if the token is
+# still ours. This is its own file: the engine's lifetime lock is about an engine.
+_REMOTE_FETCH_LOCK_TOKEN=""
+
+# Published whole: written to a private temporary file and then linked into
+# place, so the lock never exists half written (a half-written one would read as a
+# holder that is gone). `ln` fails when the lock is already there.
+_remote_fetch_lock_write() {   # <lock> <team> -> 0 when this process now holds it
+  local lock="$1" team="$2" started tmp="$1.$$.tmp" rc=0
+  # `ln` into a directory (or a symlink to one) would put the link INSIDE it and
+  # succeed, so every fetch could "hold" a lock nobody else sees. Only a regular
+  # file, or nothing, is a lock path.
+  if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then return 2; fi
+  started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  _REMOTE_FETCH_LOCK_TOKEN="$$.$RANDOM$RANDOM$RANDOM"
+  ( umask 077
+    printf '{"format":1,"team":"%s","pid":%s,"token":"%s","host":"%s","started_at":"%s","command":"remote.sh fetch %s"}\n' \
+      "$team" "$$" "$_REMOTE_FETCH_LOCK_TOKEN" "${HOSTNAME:-unknown}" "$started" "$team" > "$tmp" ) 2>/dev/null || { rm -f "$tmp"; return 1; }
+  ln "$tmp" "$lock" 2>/dev/null || rc=1
+  rm -f "$tmp"
+  return "$rc"
+}
+
+# Returns 0 when the holder recorded in the lock is alive. The command line has to
+# be a `remote.sh fetch` whose arguments include this team, in any order and with
+# any options (`remote.sh fetch --bound 10 <team>`).
+_remote_fetch_lock_held() {   # <lock> <team>
+  local lock="$1" team="$2" doc="" pid="" cmd
+  [ -f "$lock" ] && { IFS= read -r doc < "$lock" || true; }
+  [[ "$doc" =~ \"pid\":([0-9]+) ]] && pid="${BASH_REMATCH[1]}"
+  [ -n "$pid" ] || return 1                       # no readable holder: stale
+  # Gone is the only "stale": a probe that cannot be answered is undecidable and
+  # counts as held, never as gone (the liveness rule of lib/instance-id.sh).
+  _agmsg_pid_valid "$pid" || return 1              # not a pid: no holder
+  _agmsg_pid_alive_local "$pid" || return 1        # gone: stale
+  # The platform's own reader (/proc, ps, or CIM under Git Bash on Windows), the one
+  # the other holder checks use, not a bare `ps`.
+  if ! declare -F compat_get_cmdline >/dev/null 2>&1; then
+    # shellcheck source=lib/compat.sh
+    . "$SCRIPT_DIR/lib/compat.sh" 2>/dev/null || true
+  fi
+  cmd=""
+  if declare -F compat_get_cmdline >/dev/null 2>&1; then cmd="$(compat_get_cmdline "$pid" 2>/dev/null)" || cmd=""; fi
+  [ -n "$cmd" ] || return 0                       # cannot be read: counts as held
+  cmd=" ${cmd//[\'\"]/ } "
+  # Three plain tests rather than one pattern: " fetch " and " <team> " can share a
+  # space when the team follows `fetch` directly, and one pattern would miss that.
+  case "$cmd" in *"remote.sh"*) ;; *) return 1 ;; esac
+  case "$cmd" in *" fetch "*) ;; *) return 1 ;; esac
+  case "$cmd" in *" $team "*) return 0 ;; esac
+  return 1
+}
+
+_remote_fetch_lock_token_of() {   # <lock> -> the token recorded in it, or nothing
+  local doc=""
+  [ -f "$1" ] && { IFS= read -r doc < "$1" || true; }
+  [[ "$doc" =~ \"token\":\"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[1]}"
+  return 0
+}
+
+_remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (said on stderr)
+  local team="$1" lock="$2" takeover="$2.takeover" age stale_token wrote=0
+  _remote_fetch_lock_write "$lock" "$team" || wrote=$?
+  if [ "$wrote" -eq 0 ]; then return 0; fi
+  if [ "$wrote" -eq 2 ]; then
+    echo "agmsg: the fetch lock path for team '$team' is not a regular file ($lock); nothing was sent or fetched. Remove it and run the command again." >&2
+    return 2
+  fi
+  if _remote_fetch_lock_held "$lock" "$team"; then
+    echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
+    return 1
+  fi
+  stale_token="$(_remote_fetch_lock_token_of "$lock")"
+  # Stale. One taker at a time; a takeover directory older than 30 s is itself stale.
+  if ! mkdir "$takeover" 2>/dev/null; then
+    age="$(( $(date +%s) - $(stat -c %Y "$takeover" 2>/dev/null || stat -f %m "$takeover" 2>/dev/null || echo 0) ))"
+    if [ "$age" -gt 30 ]; then
+      rmdir "$takeover" 2>/dev/null || true
+      mkdir "$takeover" 2>/dev/null || { echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2; return 1; }
+    else
+      echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2
+      return 1
+    fi
+  fi
+  # Alone now: the lock has to still be the stale one we judged (same token) and
+  # still stale. A different token means someone replaced it first.
+  if [ "$(_remote_fetch_lock_token_of "$lock")" != "$stale_token" ] || _remote_fetch_lock_held "$lock" "$team"; then
+    rmdir "$takeover" 2>/dev/null || true
+    echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
+    return 1
+  fi
+  rm -f "$lock"
+  if _remote_fetch_lock_write "$lock" "$team"; then rmdir "$takeover" 2>/dev/null || true; return 0; fi
+  rmdir "$takeover" 2>/dev/null || true
+  echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
+  return 1
+}
+
+_remote_fetch_lock_release() {   # <lock> <token>
+  local doc=""
+  [ -f "$1" ] && { IFS= read -r doc < "$1" || true; }
+  case "$doc" in *"\"token\":\"$2\""*) rm -f "$1" ;; esac
+}
+
+cmd_fetch() {
+  local team="" bound="" keys=1 cfg connected_at disconnected_at lock holder rc=0 \
+    out err reason line sent unsent pulled blocked more
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --bound) bound="${2:?--bound requires a number of seconds}"; shift 2 ;;
+      --bound=*) bound="${1#--bound=}"; shift ;;
+      --no-keys) keys=0; shift ;;
+      --*) echo "agmsg: unknown fetch option: $1" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "Usage: remote.sh fetch <team> [--bound <seconds>] [--no-keys]" >&2; exit 1; }
+         team="$1"; shift ;;
+    esac
+  done
+  [ -n "$team" ] || { echo "Usage: remote.sh fetch <team> [--bound <seconds>] [--no-keys]" >&2; exit 1; }
+  case "$bound" in ''|*[!0-9]*) [ -z "$bound" ] || { echo "agmsg: --bound takes a whole number of seconds" >&2; exit 1; } ;; esac
+  [ -z "$bound" ] || { [ "$bound" -ge 1 ] && [ "$bound" -le 3600 ]; } || { echo "agmsg: --bound takes 1 to 3600 seconds" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
+  disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+  if [ -z "$connected_at" ] || [ "$connected_at" = "null" ] || { [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; }; then
+    echo "agmsg: team '$team' has no active remote binding; connect or pull it first" >&2
+    exit 1
+  fi
+  if [ "$(_remote_team_sync_mode "$team")" != fetch ]; then
+    echo "agmsg: team '$team' syncs continuously (engine mode), so fetch does not run a second round trip beside it. To sync on demand: remote.sh sync-mode $team fetch" >&2
+    exit 2
+  fi
+
+  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || { echo "agmsg: could not create the run directory for the fetch lock" >&2; exit 1; }
+  lock="$(_remote_fetch_lock_file "$team")"
+  rc=0
+  _remote_fetch_lock_take "$team" "$lock" || rc=$?
+  if [ "$rc" -eq 2 ]; then exit 1; fi
+  if [ "$rc" -ne 0 ]; then exit 75; fi
+  # shellcheck disable=SC2064
+  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN")" EXIT INT TERM
+  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-out.XXXXXX")"
+  err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-err.XXXXXX")"
+  # shellcheck disable=SC2064
+  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN"); rm -f $(printf '%q' "$out") $(printf '%q' "$err")" EXIT INT TERM
+
+  if [ "$keys" -eq 1 ]; then
+    # Failure here is not the end: the round trip below fails the same way when
+    # the server cannot be reached, and says so.
+    bash "$SCRIPT_DIR/remote.sh" escrow-sync "$team" --fetch >/dev/null 2>>"$err" || true
+  fi
+  bash "$SCRIPT_DIR/remote-sync.sh" once --team "$team" ${bound:+--max-seconds "$bound"} >"$out" 2>>"$err" || rc=$?
+
+  if [ "$rc" -ne 0 ]; then
+    reason=""
+    while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || reason="$line"; done < "$err"
+    reason="${reason#agmsg: }"
+    reason="$(printf '%.200s' "$reason")"
+    # A capability address never belongs in a reason: whatever carries one is cut.
+    case "$reason" in *agsy_*) reason="${reason%%agsy_*}(address withheld)" ;; esac
+    [ -n "$reason" ] || reason="the round trip failed (exit $rc)"
+    echo "agmsg: fetch of team '$team' failed: $reason" >&2
+    # 14: past --bound. 12: the team has no sync configuration yet (a supervisor reads that as awaiting_unlock).
+    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ]; then exit "$rc"; fi
+    exit 1
+  fi
+  line=""
+  while IFS= read -r l || [ -n "$l" ]; do case "$l" in *'"event":"fetch.summary"'*) line="$l" ;; esac; done < "$out"
+  sent=0 unsent="" pulled=0 blocked="" more=false
+  [[ "$line" =~ \"sent\":([0-9]+) ]] && sent="${BASH_REMATCH[1]}"
+  [[ "$line" =~ \"queued\":([0-9]+) ]] && unsent="${BASH_REMATCH[1]}"
+  [[ "$line" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}"
+  [[ "$line" =~ \"blocked\":\"([^\"]*)\" ]] && blocked="${BASH_REMATCH[1]}"
+  [[ "$line" =~ \"more_waiting\":true ]] && more=true
+  if [ -n "$blocked" ]; then
+    echo "agmsg: team '$team' fetched $pulled message(s); nothing was sent: $blocked" >&2
+    exit 3
+  fi
+  if [ -z "$unsent" ]; then
+    echo "agmsg: team '$team' fetched $pulled message(s); whether anything is still queued could not be read" >&2
+    exit 3
+  fi
+  if [ "$unsent" -gt 0 ] || [ "$more" = true ]; then
+    echo "agmsg: team '$team' fetched $pulled message(s); sent $sent, $unsent still queued for the next round trip" >&2
+    exit 3
+  fi
+  echo "Fetched team '$team': sent $sent, received $pulled message(s), queued here: 0."
+}
+
 # The explicit form of the same catch-up cmd_sync_start already runs
 # automatically (#1284): reprocesses quarantine rows this client's own
 # earlier parser could not understand, against the parser on disk right now,
@@ -5681,13 +5901,14 @@ case "${1:-}" in
   status) shift; agmsg_require_python3 "remote status" || exit 1; cmd_status "$@" ;;
   sync) shift; cmd_sync "$@" ;;
   sync-mode) shift; cmd_team_sync_mode "$@" ;;
+  fetch) shift; cmd_fetch "$@" ;;
   reprocess) shift; cmd_reprocess "$@" ;;
   disconnect) shift; agmsg_require_python3 "remote disconnect" || exit 1; cmd_disconnect "$@" ;;
   set-endpoint) shift; agmsg_require_python3 "remote set-endpoint" || exit 1; cmd_set_endpoint "$@" ;;
   forget) shift; agmsg_require_python3 "remote forget" || exit 1; cmd_forget "$@" ;;
   doctor) shift; cmd_doctor "$@" ;;
   *)
-    echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|reprocess|set-endpoint|disconnect|forget|doctor> ..." >&2
+    echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|fetch|reprocess|set-endpoint|disconnect|forget|doctor> ..." >&2
     exit 1 ;;
 esac
 fi

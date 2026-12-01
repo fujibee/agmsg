@@ -33,6 +33,25 @@ agmsg_self_name_on_action "$TEAM" "$AGENT"
 source "$SCRIPT_DIR/lib/self-rename.sh"
 agmsg_self_rename_on_action "$TEAM" "$AGENT"
 
+# A team that syncs on demand reads what the server holds first, for at most a
+# few seconds. A hook's --quiet check reads only what this machine has. When the
+# server cannot be reached the cached unread is shown, with one line saying so.
+_agmsg_fetch_note=""
+if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
+  # shellcheck source=scripts/lib/fetch-team.sh
+  . "$SCRIPT_DIR/lib/fetch-team.sh"
+  if agmsg_team_syncs_on_demand "$TEAM"; then
+    _agmsg_fetch_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    _agmsg_fetch_rc=0
+    agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_fetch_rc=$?
+    # 3: the round trip finished and received; only an unsent message is left, which
+    # is the sender's concern and not a reason to say the server was unreachable.
+    if [ "$_agmsg_fetch_rc" -ne 0 ] && [ "$_agmsg_fetch_rc" -ne 3 ]; then
+      _agmsg_fetch_note="could not reach the server (${AGMSG_FETCH_REASON:-}); showing what this machine had at $_agmsg_fetch_started"
+    fi
+  fi
+fi
+
 # An inbox check must not create the store, so a team that has never been
 # written to has no file yet. Since the stores split per team that is the
 # ORDINARY state of a freshly joined team, not a broken install — before the
@@ -41,6 +60,7 @@ agmsg_self_rename_on_action "$TEAM" "$AGENT"
 # Driver-level, so it covers jsonl's events.jsonl as well as sqlite's file.
 if ! storage_store_exists "$TEAM"; then
   if [ "$QUIET" = true ]; then exit 0; fi
+  [ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
   echo "No new messages."
   exit 0
 fi
@@ -91,6 +111,7 @@ ROWS=$(agmsg_sqlite ':memory:' < "$_agmsg_rows_sql")
 rm -f "$_agmsg_rows_sql"
 trap - EXIT HUP INT TERM
 
+[ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
 COUNT=$(printf '%s\n' "$ROWS" | wc -l | tr -d ' ')
 echo "$COUNT new message(s):"
 echo ""

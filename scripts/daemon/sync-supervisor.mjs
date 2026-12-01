@@ -43,7 +43,7 @@
 // No secret is on the child's command line, and nothing here reads or logs a
 // capability URL: only team names, states, pids and timestamps are written.
 
-import { spawn as nodeSpawn } from "node:child_process";
+import { execFileSync, spawn as nodeSpawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
@@ -63,6 +63,33 @@ export const HELD_RETRY_MS = 30_000;
 export const LOCK_RETRY_MS = 5_000;
 export const UNLOCK_RETRY_MS = 5 * 60_000;
 export const SAY_AGAIN_MS = 30 * 60_000;
+// A team that syncs on demand gets one round trip per tick, and one when agmsgd
+// starts. Not the 5 s poll: a round trip is a whole `once` child (no idle skip,
+// about fifty processes when it prepares a push), where the resident engine
+// skips an idle cycle. A message waiting for the next tick is a message that
+// send and inbox would have fetched themselves anyway.
+export const FETCH_TICK_MS = 60_000;
+// The operator's own interval: `config.sh set sync.fetch_interval_seconds <seconds>`
+// (10 to 3600), read again at every tick so a change needs no restart. Anything
+// else is the default above. `remote.sh status <team>` shows when the last round
+// trip succeeded.
+export function fetchIntervalMs(installRoot) {
+  let text = "";
+  try { text = readFileSync(join(installRoot, "db", "config.yaml"), "utf8"); } catch { return FETCH_TICK_MS; }
+  let inSection = false;
+  for (const line of text.split("\n")) {
+    if (/^[^ #\t]/u.test(line)) inSection = /^sync:\s*(#.*)?$/u.test(line);
+    const match = inSection ? /^ {2}fetch_interval_seconds:\s*([0-9]{1,4})\s*(#.*)?$/u.exec(line.replace(/\r$/u, "")) : null;
+    if (match) {
+      const seconds = Number(match[1]);
+      return seconds >= 10 && seconds <= 3600 ? seconds * 1000 : FETCH_TICK_MS;
+    }
+  }
+  return FETCH_TICK_MS;
+}
+// The round trip ends itself at --bound; this is the supervisor's own backstop.
+export const FETCH_BOUND_S = 120;
+export const FETCH_KILL_MS = 150_000;
 const STATE_REFRESH_MS = 60_000;
 
 const SAFE_TEAM = /^[^/\\\0]{1,128}$/u;
@@ -101,7 +128,7 @@ export function syncsOnDemand(installRoot, team) {
 // The teams that are connected: a team config with a binding that has an endpoint
 // and was not disconnected. The engine validates the binding itself; this only
 // decides which teams to start one for.
-export function listConnectedTeams(installRoot) {
+export function listConnectedTeams(installRoot, mode = "engine") {
   const root = join(connectionRoot(installRoot), "teams");
   let names;
   try { names = readdirSync(root); } catch { return []; }
@@ -113,7 +140,7 @@ export function listConnectedTeams(installRoot) {
       const binding = config?.remote_binding;
       if (binding && typeof binding.endpoint === "string" && binding.endpoint.length > 0 &&
           binding.disconnected_at === null && typeof binding.connected_at === "string" &&
-          !syncsOnDemand(installRoot, name)) teams.push(name);
+          syncsOnDemand(installRoot, name) === (mode === "fetch")) teams.push(name);
     } catch { /* not a team, or not connected */ }
   }
   return teams.sort();
@@ -172,6 +199,16 @@ export function classifyRefusal(refusal) {
   return { state: "refused", reason: `the server answered ${said || "an answer this client does not name"}` };
 }
 
+// A whole process tree: a process group on POSIX; on Windows, where a negative pid is
+// not a thing, `taskkill /T` (and /F for a kill) takes the tree with it.
+export function defaultSignalGroup(pid, signal, { platform = process.platform, run = execFileSync, kill = process.kill } = {}) {
+  if (platform === "win32") {
+    run("taskkill", ["/PID", String(pid), "/T", ...(signal === "SIGKILL" ? ["/F"] : [])], { stdio: "ignore", timeout: 5000, windowsHide: true });
+    return;
+  }
+  kill(-pid, signal);
+}
+
 export function createSyncSupervisor({
   installRoot,
   now = Date.now,
@@ -180,11 +217,15 @@ export function createSyncSupervisor({
   cmdlineOf = defaultCmdline,
   log = message => logLine(installRoot, message),
   listTeams = () => listConnectedTeams(installRoot),
+  listFetchTeams = () => listConnectedTeams(installRoot, "fetch"),
+  // Signals a whole process group: a fetch child runs `remote.sh fetch`, `once`, and the
+  // storage and roster drivers under it, and all of them have to hear a stop.
+  signalGroup = defaultSignalGroup,
   readMode = () => readSyncMode(installRoot),
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, ...limits };
+  const L = { FETCH_KILL_MS, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, ...limits };
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
@@ -543,10 +584,15 @@ export function createSyncSupervisor({
   async function pollOnce() {
     if (stopping) return;
     escalate();
+    serviceFetchKills();
     const mode = readMode();
     if (mode !== "agmsgd") {
       for (const entry of teams.values()) {
         if (entry.child) terminate(entry);
+        else if (entry.state !== "standalone") { entry.state = "standalone"; persist(entry, true); }
+      }
+      for (const entry of fetches.values()) {
+        if (entry.child) terminateFetch(entry);
         else if (entry.state !== "standalone") { entry.state = "standalone"; persist(entry, true); }
       }
       return;
@@ -559,15 +605,156 @@ export function createSyncSupervisor({
       try { await tick(team); }
       catch (error) { log(`sync: ${team}: supervisor error: ${error.message}`); }
     }
+    const fetchWanted = new Set(listFetchTeams());
+    for (const [team, entry] of fetches) {
+      if (!fetchWanted.has(team) && entry.child) terminateFetch(entry);
+    }
+    for (const team of fetchWanted) {
+      try { await fetchTick(team); }
+      catch (error) { log(`sync: ${team}: supervisor error: ${error.message}`); }
+    }
+  }
+
+  // ---- teams that sync on demand: one `remote.sh fetch` child per tick --------
+  const fetches = new Map();
+
+  function fetchRecord(team) {
+    let entry = fetches.get(team);
+    if (!entry) {
+      entry = { team, state: "waiting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
+        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", lastStartAt: null,
+        killAt: null, configMtime: null, removed: null };
+      fetches.set(team, entry);
+    }
+    return entry;
+  }
+
+  function onFetchExit(entry, child, code, signal) {
+    if (entry.child !== child) return;
+    entry.child = null; entry.pid = null; entry.killAt = null; entry.killed = false;
+    if (entry.terminating || stopping) {
+      entry.terminating = false;
+      if (!stopping) setState(entry, "stopped", "stopped by agmsgd");
+      return;
+    }
+    // 0: done. 3: done, something is still queued for the next round trip. 75: a
+    // send or inbox is fetching right now. None of these is a failure.
+    if (code === 0 || code === 3 || code === 75) {
+      entry.failures = 0;
+      if (code !== 75) entry.lastProgressAt = iso(now());
+      entry.state = "waiting"; entry.reason = code === 3 ? "something is still queued for the next round trip" : "";
+      persist(entry, true);
+      return;
+    }
+    if (code === EXIT_SYNC_CONFIG_MISSING) {
+      entry.configMtime = mtimeOf(join(root, "teams", entry.team, "config.json"));
+      setState(entry, "awaiting_unlock", "the team has no sync configuration yet; run remote.sh unlock for it");
+      return;
+    }
+    const facts = engineFacts(runDir, entry.team);
+    const named = classifyRefusal(facts.refusal);
+    if (named?.state === "removed") {
+      entry.removed = { configMtime: mtimeOf(join(root, "teams", entry.team, "config.json")) };
+      setState(entry, "removed", `removed by the server: ${named.reason}. Run remote.sh connect or pull to connect this machine again`);
+      return;
+    }
+    if (named) { entry.failures += 1; setState(entry, named.state, `${named.reason}; tried again at the next tick`); return; }
+    // Class A: the next tick tries again, and the failure is in the state meanwhile.
+    entry.failures += 1;
+    setState(entry, "backoff", `the round trip failed (${signal ? `signal ${signal}` : `exit ${code}`}); tried again at the next tick`);
+  }
+
+  // The signal goes to the child's process group (the child is started as a group
+  // leader), so `once` and the drivers it runs hear it too; a child that cannot be
+  // signalled as a group is signalled alone.
+  function signalFetch(entry, signal) {
+    const child = entry.child;
+    if (!child) return;
+    try {
+      if (Number.isInteger(child.pid) && child.pid > 1) signalGroup(child.pid, signal);
+      else child.kill(signal);
+    } catch {
+      try { child.kill(signal); } catch { /* gone */ }
+    }
+  }
+
+  // Asks the round trip to end, once; the kill deadline is set by the first request.
+  function terminateFetch(entry) {
+    if (!entry.child) return;
+    entry.terminating = true;
+    if (entry.killAt === null) { signalFetch(entry, "SIGTERM"); entry.killAt = now() + L.KILL_GRACE_MS; }
+  }
+
+  // Ends, with SIGKILL, every fetch child that was asked to stop and did not. Run on
+  // every poll in every mode, so a stop is never answered with TERM alone.
+  function serviceFetchKills() {
+    const t = now();
+    for (const entry of fetches.values()) {
+      if (entry.child && entry.killAt !== null && t >= entry.killAt && !entry.killed) {
+        entry.killed = true;
+        signalFetch(entry, "SIGKILL");
+      }
+    }
+  }
+
+  async function fetchTick(team) {
+    const entry = fetchRecord(team);
+    const t = now();
+    if (entry.child) {
+      // Never a second round trip for a team while one runs. One that outlives its
+      // own bound is ended.
+      if (entry.killAt === null && entry.startedAt !== null && t - entry.startedAt >= L.FETCH_KILL_MS) terminateFetch(entry);
+      return;
+    }
+    if (entry.removed) {
+      if (mtimeOf(join(root, "teams", team, "config.json")) === entry.removed.configMtime) { persist(entry); return; }
+      entry.removed = null; entry.failures = 0;
+    }
+    if (entry.state === "awaiting_unlock") {
+      if (mtimeOf(join(root, "teams", team, "config.json")) === entry.configMtime && t - (entry.lastStartAt ?? 0) < L.UNLOCK_RETRY_MS) { persist(entry); return; }
+    }
+    if (entry.lastStartAt !== null && t - entry.lastStartAt < (limits.FETCH_TICK_MS ?? fetchIntervalMs(installRoot))) { persist(entry); return; }
+    let fd;
+    try {
+      mkdirSync(runDir, { recursive: true, mode: 0o700 });
+      fd = openSync(logfileOf(team), "a", 0o600);
+    } catch (error) {
+      entry.lastStartAt = t; entry.failures += 1;
+      setState(entry, "backoff", `could not prepare its log (${error.code ?? error.message}); tried again at the next tick`);
+      return;
+    }
+    let child;
+    try {
+      child = spawnProcess("bash", [join(scriptsDir, "remote.sh"), "fetch", team, "--bound", String(FETCH_BOUND_S)], {
+        env: childEnv(team), stdio: ["ignore", fd, fd], windowsHide: true, detached: true,
+      });
+    } catch (error) {
+      try { closeSync(fd); } catch { /* ignore */ }
+      entry.lastStartAt = t; entry.failures += 1;
+      setState(entry, "backoff", `could not start a round trip (${error.code ?? error.message}); tried again at the next tick`);
+      return;
+    }
+    try { closeSync(fd); } catch { /* the child holds its own copy */ }
+    entry.lastStartAt = t; entry.child = child; entry.pid = Number.isInteger(child.pid) ? child.pid : null;
+    entry.startedAt = t; entry.killAt = null; entry.killed = false; entry.terminating = false; entry.restarts += 1;
+    child.on?.("exit", (code, signal) => onFetchExit(entry, child, code, signal));
+    child.on?.("error", error => onFetchExit(entry, child, null, `error:${error.code ?? "spawn"}`));
+    entry.state = "fetching"; entry.reason = "";
+    persist(entry, true);
   }
 
   async function stop() {
+    for (const entry of fetches.values()) terminateFetch(entry);
     stopping = true;
     for (const entry of teams.values()) terminate(entry);
     const deadline = now() + L.KILL_GRACE_MS;
-    while ([...teams.values()].some(entry => entry.child) && now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    while (([...teams.values(), ...fetches.values()].some(entry => entry.child)) && now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
     for (const entry of teams.values()) {
       if (entry.child) { try { entry.child.kill("SIGKILL"); } catch { /* gone */ } }
+      if (entry.state !== "stopped") setState(entry, "stopped", "agmsgd stopped");
+    }
+    for (const entry of fetches.values()) {
+      if (entry.child) signalFetch(entry, "SIGKILL");
       if (entry.state !== "stopped") setState(entry, "stopped", "agmsgd stopped");
     }
   }
@@ -578,7 +765,7 @@ export function createSyncSupervisor({
     stop,
     reportTimeout: () => false,
     // For tests and status: what is known per team right now.
-    states: () => [...teams.values()].map(entry => ({ team: entry.team, state: entry.state, reason: entry.reason, pid: entry.pid,
+    states: () => [...teams.values(), ...fetches.values()].map(entry => ({ team: entry.team, state: entry.state, reason: entry.reason, pid: entry.pid,
       restarts: entry.restarts, failures: entry.failures, nextRetryAt: entry.nextRetryAt })),
   };
 }

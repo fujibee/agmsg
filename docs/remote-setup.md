@@ -253,6 +253,15 @@ connect. A server that does not list `device-approval` gets the manual connect,
 exactly as before, including the upload of the existing history. A team that is
 already connected stays as it is.
 
+## Extra: a team that syncs on demand
+
+By default a connected team runs a resident sync engine. A machine that cannot keep one running (a container, a VM that is recycled) can sync on demand instead: `remote.sh connect --sync fetch ...` or `remote.sh pull --sync fetch ...`, or `remote.sh sync-mode <team> fetch` for a team that already exists (its cursor and binding are kept, and a running engine is stopped first). `remote.sh sync-mode <team> engine` goes back.
+
+- `pull --sync fetch` starts from now: the roster comes from the server's roster snapshot and no old message is pulled. A server that lists no `roster-snapshot`, or holds none yet, gets a stated line and today's full pull.
+- `remote.sh fetch <team>` is one round trip: it sends what is queued and pulls what the server holds after the cursor, then exits. It takes one lock per team, so two at once run one round trip and the other says it is busy (exit 75). It exits 3 when something is still queued, and 14 when `--bound <seconds>` ran out.
+- `send.sh` on such a team runs one bounded round trip (10 seconds) and says `on the server` only when the server acknowledged the message; otherwise it says `queued on this machine, not sent yet: <reason>` and the message goes out with the next round trip. `inbox.sh` fetches first (5 seconds) and, when the server cannot be reached, shows what this machine has with one line saying so.
+- With agmsgd running in its sync mode, agmsgd runs one round trip per team about every minute and when it starts. Without agmsgd, run `remote.sh fetch <team>` from whatever wakes the host, for example a scheduler entry every few minutes; send and inbox fetch for themselves either way. The scheduler never reads the inbox.
+
 ## Extra: end-to-end encryption
 
 The remote team's encryption choice is fixed by its first connect and cannot
