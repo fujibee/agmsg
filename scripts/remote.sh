@@ -5257,7 +5257,10 @@ _remote_fetch_lock_held() {   # <lock> <team>
   [ -f "$lock" ] && { IFS= read -r doc < "$lock" || true; }
   [[ "$doc" =~ \"pid\":([0-9]+) ]] && pid="${BASH_REMATCH[1]}"
   [ -n "$pid" ] || return 1                       # no readable holder: stale
-  kill -0 "$pid" 2>/dev/null || return 1          # gone: stale
+  # Gone is the only "stale": a probe that cannot be answered is undecidable and
+  # counts as held, never as gone (the liveness rule of lib/instance-id.sh).
+  _agmsg_pid_valid "$pid" || return 1              # not a pid: no holder
+  _agmsg_pid_alive_local "$pid" || return 1        # gone: stale
   # The platform's own reader (/proc, ps, or CIM under Git Bash on Windows), the one
   # the other holder checks use, not a bare `ps`.
   if ! declare -F compat_get_cmdline >/dev/null 2>&1; then
