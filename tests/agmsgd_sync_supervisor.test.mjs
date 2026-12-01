@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  BACKOFF_BASE_MS, BACKOFF_CAP_MS, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
+  BACKOFF_BASE_MS, BACKOFF_CAP_MS, FETCH_TICK_MS, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
   supervisorStatePath, supervisorHoldPath, supervisorRestartPath,
 } from '../scripts/daemon/sync-supervisor.mjs';
 
@@ -522,15 +522,133 @@ test('a team whose mode record says fetch gets no engine, and one that switches 
   writeFileSync(path.join(h.root, 'run', 'remote-sync.beta.mode'), 'fetch\nfrom-now\n');
   assert.deepEqual(listConnectedTeams(h.root), ['alpha']);
   await h.supervisor.pollOnce();
-  assert.equal(h.spawned.length, 1);
-  assert.equal(h.spawned[0].args[3], 'alpha');
+  // The engine team gets a `run` child; the fetch team gets a fetch child, never a `run` one.
+  assert.deepEqual(h.spawned.filter((s) => s.args[1] === 'run').map((s) => s.args[3]), ['alpha']);
+  assert.deepEqual(h.spawned.filter((s) => s.args[1] === 'fetch').map((s) => s.args[2]), ['beta']);
+  const before = h.spawned.length;
   // A record that says anything else is the default: an engine runs.
   writeFileSync(path.join(h.root, 'run', 'remote-sync.beta.mode'), 'engine\n');
   assert.deepEqual(listConnectedTeams(h.root), ['alpha', 'beta']);
   await h.supervisor.pollOnce();
-  assert.equal(h.spawned.length, 2);
+  assert.deepEqual(h.spawned.filter((s) => s.args[1] === 'run').map((s) => s.args[3]).sort(), ['alpha', 'beta']);
+  assert.equal(h.spawned.length, before + 1);
   // Switching a running team to fetch ends its child.
   writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.mode'), 'fetch\n');
   await h.supervisor.pollOnce();
   assert.ok(h.spawned[0].child.kills.length > 0, 'the engine of a team switched to fetch was not ended');
+});
+
+// ---- teams that sync on demand: one fetch child per tick ------------------
+
+function fetchHarness(t, options = {}) {
+  const h = harness(t, { teams: [], ...options });
+  addTeam(h.root, 'od');
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.mode'), 'fetch\nfrom-now\n');
+  return h;
+}
+
+test('a fetch team gets one fetch child at start, never two at once, and the next one only after the tick', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  assert.equal(h.spawned[0].command, 'bash');
+  assert.deepEqual(h.spawned[0].args.slice(1), ['fetch', 'od', '--bound', '120']);
+  assert.equal(h.state('od').state, 'fetching');
+  // Still running: more polls, even past the tick, start nothing.
+  h.advance(FETCH_TICK_MS * 2);
+  await h.supervisor.pollOnce();
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  h.spawned[0].child.die(0);
+  // The interval runs from the start of a round trip: this one began a full tick ago, so the next is due.
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  h.spawned[1].child.die(0);
+  assert.equal(h.state('od').state, 'waiting');
+  // Within the tick: nothing. At the tick: one more.
+  h.advance(FETCH_TICK_MS - 1000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  h.advance(1000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 3);
+});
+
+test('a fetch team never gets an engine child, and the engine teams beside it are untouched', async (t) => {
+  const h = fetchHarness(t);
+  addTeam(h.root, 'plain');
+  await h.supervisor.pollOnce();
+  const engines = h.spawned.filter((s) => s.args[1] === 'run');
+  const fetches = h.spawned.filter((s) => s.args[1] === 'fetch');
+  assert.equal(engines.length, 1);
+  assert.equal(engines[0].args[3], 'plain');
+  assert.equal(fetches.length, 1);
+  assert.equal(fetches[0].args[2], 'od');
+});
+
+test('a failed round trip is retried at the next tick with the failure in the state, and a busy one is not a failure', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(1);
+  assert.equal(h.state('od').state, 'backoff');
+  assert.match(h.state('od').reason, /exit 1.*next tick/);
+  assert.equal(h.state('od').failures, 1);
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  h.spawned[1].child.die(75);
+  assert.equal(h.state('od').state, 'waiting');
+  assert.equal(h.state('od').failures, 0);
+  assert.equal(h.file('od').state, 'waiting');
+});
+
+test('a fetch team names the same states as the engine: awaiting_unlock, removed, and a server refusal', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(12);
+  assert.equal(h.state('od').state, 'awaiting_unlock');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  // Nothing changed in the team's config: not asked again before the unlock retry window.
+  assert.equal(h.spawned.length, 1);
+  h.advance(5 * 60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'),
+    `${JSON.stringify({ type: 'sync_refusal', status: 402, code: 'limit-reached', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.spawned[1].child.die(1);
+  assert.equal(h.state('od').state, 'over_limit');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'),
+    `${JSON.stringify({ type: 'sync_refusal', status: 401, code: 'unauthorized', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.spawned[2].child.die(1);
+  assert.equal(h.state('od').state, 'removed');
+  h.advance(FETCH_TICK_MS * 3);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 3, 'a removed device is not asked again until it reconnects');
+});
+
+test('a round trip that outlives its bound is ended, and one for a team switched back to the engine is ended too', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.advance(150_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.spawned[0].child.kills, ['SIGTERM']);
+  h.advance(5_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.spawned[0].child.kills, ['SIGTERM', 'SIGKILL']);
+  h.spawned[0].child.die(null, 'SIGKILL');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.mode'), 'engine\n');
+  await h.supervisor.pollOnce();
+  assert.ok(h.spawned[1].child.kills.includes('SIGTERM'));
+});
+
+test('without agmsgd mode no fetch child starts', async (t) => {
+  const h = fetchHarness(t, { mode: 'standalone' });
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0);
 });

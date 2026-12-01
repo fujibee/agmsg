@@ -4266,6 +4266,7 @@ export const ESCROW_SYNC_INSTALLED = 10;
 // a supervisor can tell "waiting for unlock" from a crash by the exit status alone.
 export const EXIT_SYNC_CONFIG_MISSING = 12;
 export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
+export const EXIT_ONCE_TIMEOUT = 14;
 const SYNC_CONFIG_MISSING = "sync-config-missing";
 export const KEY_IMPORT_REQUIRED = "key-import-required";
 
@@ -5956,10 +5957,52 @@ async function main() {
   // An explicit --limit caps both push and pull; the default lets pull go large.
   const explicitCeiling = args.limit !== undefined ? Math.min(1000, limit) : null;
   if (command === "once") {
-    await cycle(config, { pushLimit: explicitCeiling ?? 100, pullLimit: explicitCeiling ?? 1000 });
-    // One round trip finished. A team that syncs on demand has no engine loop to
-    // write this, and `status` reads it as the last successful round trip.
-    await recordCycleSuccess(config.local_team, new Date().toISOString());
+    // `--max-seconds N` bounds one round trip: past it the process ends with
+    // EXIT_ONCE_TIMEOUT. What the server acknowledged before then is already
+    // recorded (acks are written as they arrive), so a later round resends nothing.
+    let bound = null;
+    if (args["max-seconds"] !== undefined) {
+      const seconds = Number(args["max-seconds"]);
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("max-seconds must be 1..3600");
+      bound = setTimeout(() => {
+        process.stderr.write(`the round trip did not finish within ${seconds}s\n`);
+        process.exit(EXIT_ONCE_TIMEOUT);
+      }, seconds * 1000);
+    }
+    // What this round trip did, said once at the end (`fetch.summary`), for the
+    // caller that has to tell "on the server" from "queued": the count the
+    // server acknowledged, how many were ready to send, why a push was blocked,
+    // and how many messages came back.
+    const tally = { sent: 0, ready: 0, pulled: 0, blocked: null };
+    const pushLimitForOnce = explicitCeiling ?? 100;
+    const tallyEvent = async (name, fields = {}) => {
+      if (name === "push.prepared" && Number.isInteger(fields.count)) tally.ready += fields.count;
+      if (name === "push.ack" && Array.isArray(fields.acks)) tally.sent += fields.acks.length;
+      if (name === "push.blocked") tally.blocked = String(fields.reason ?? "blocked").replace(/[^ -~]/gu, "").slice(0, 120);
+      if (name === "pull.received" && Array.isArray(fields.messages)) tally.pulled += fields.messages.length;
+      return event(name, fields);
+    };
+    try {
+      const result = await cycle(config, { pushLimit: pushLimitForOnce, pullLimit: explicitCeiling ?? 1000 }, { eventCall: tallyEvent });
+      // `more_waiting`: the push filled its batch, so messages beyond it were not
+      // part of this round trip.
+      await event("fetch.summary", { sent: tally.sent, unsent: Math.max(0, tally.ready - tally.sent),
+        pulled: tally.pulled, blocked: tally.blocked, more_waiting: result?.pushSaturated === true });
+      // The same bookkeeping the engine keeps, so `status` and the supervisor
+      // can say when the last round trip succeeded and what a server refused.
+      await recordCycleSuccess(config.local_team, new Date().toISOString());
+      await clearRefusal(config.local_team);
+    } catch (error) {
+      if (isRefusal(error)) {
+        await recordRefusal(config.local_team, {
+          status: error?.status ?? null, code: error?.code ?? null,
+          at: new Date().toISOString(), endpoint_host: hostOf(config.endpoint),
+        });
+      }
+      throw error;
+    } finally {
+      if (bound) clearTimeout(bound);
+    }
     return;
   }
   const interval = Number(args.interval ?? 5);

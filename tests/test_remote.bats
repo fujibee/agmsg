@@ -4221,3 +4221,154 @@ engine_pid_of() { cat "$TEST_SKILL_DIR/run/remote-sync.$1.pid" 2>/dev/null || tr
   [ ! -s "$calls" ]
   mv -f "$fake.real" "$fake"
 }
+
+# --- remote.sh fetch, and send/inbox on a team that syncs on demand ----------
+
+# A connected team that syncs on demand, with a second member to talk to.
+fetch_team() {
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -eq 0 ]
+}
+
+pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq '.messages | length'; }
+# How many pushed messages carry this text (a cipher "none" blob is the base64 of its JSON).
+pushed_with() {
+  curl -sS "$ENDPOINT/_test/pushed" |
+    jq --arg text "$1" '[.messages[] | select((.envelope.blob | @base64d | fromjson | .body? // "") == $text)] | length'
+}
+
+@test "remote fetch: one round trip sends what is queued and says so" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam alice bob "queued before the fetch" --force >/dev/null || true
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "Fetched team 'testteam'" <<<"$output"
+  [ "$(pushed_count)" -ge 1 ]
+  # Nothing is left behind: no lock file, no engine.
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote fetch: a team that syncs continuously is refused with the way out" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 2 ]
+  grep -qF "syncs continuously (engine mode)" <<<"$output"
+  grep -qF "remote.sh sync-mode testteam fetch" <<<"$output"
+}
+
+@test "remote fetch: a busy lock is stated and exits 75, and a dead holder's lock is broken" {
+  fetch_team
+  sleep 30 &
+  local holder=$!
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf '%s\n' "$holder" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 75 ]
+  grep -qF "another fetch of team 'testteam' is running" <<<"$output"
+  [ "$(pushed_count)" -eq 0 ]
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+}
+
+@test "send on a fetch team says on the server only when the server acknowledged it" {
+  fetch_team
+  run bash "$SCRIPTS/send.sh" testteam alice bob "to the server"
+  [ "$status" -eq 0 ]
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  [ "$(pushed_with "to the server")" -eq 1 ]
+}
+
+@test "send on a fetch team says queued, with the reason, when the server cannot be reached" {
+  fetch_team
+  kill "$MOCK_SERVER_PID"; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/send.sh" testteam alice bob "while the server is down"
+  [ "$status" -eq 0 ]
+  grep -qF "Stored for bob in team testteam: queued on this machine, not sent yet:" <<<"$output"
+  [ "${output#*"(on the server)"}" = "$output" ]
+  # The message is stored here and nothing was lost.
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  storage_history testteam | grep -qF "while the server is down"
+  # No address in the reason.
+  [ "${output#*"agsy_"}" = "$output" ]
+}
+
+@test "send on a fetch team is queued, not sent, while another fetch holds the team" {
+  fetch_team
+  sleep 30 &
+  local holder=$!
+  printf '%s\n' "$holder" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "behind a busy fetch"
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  grep -qF "queued on this machine, not sent yet: another fetch of this team is running" <<<"$output"
+  [ "${output#*"(on the server)"}" = "$output" ]
+}
+
+@test "inbox on a fetch team fetches first, and shows what it had with one line when the server is unreachable" {
+  fetch_team
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  [ "${output#*"could not reach the server"}" = "$output" ]
+
+  # A message for alice already on this machine, then the server goes away.
+  bash "$SCRIPTS/send.sh" testteam bob alice "left here earlier" >/dev/null
+  kill "$MOCK_SERVER_PID"; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server" <<<"$output"
+  grep -qE "showing what this machine had at [0-9]{4}-[0-9]{2}-[0-9]{2}T" <<<"$output"
+  grep -qF "left here earlier" <<<"$output"
+}
+
+@test "inbox --quiet on a fetch team reads only what this machine has" {
+  fetch_team
+  kill "$MOCK_SERVER_PID"; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/inbox.sh" testteam alice --quiet
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "send and inbox on an engine team do not fetch" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/send.sh" testteam alice bob "engine team"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Sent to bob in team testteam" ]
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "${output#*"could not reach the server"}" = "$output" ]
+}
+
+@test "inbox and send on a fetch team stop waiting at their bound when the server does not answer" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "held on this machine" >/dev/null
+  # A stopped server accepts the connection and never answers.
+  kill -STOP "$MOCK_SERVER_PID"
+  local started=$SECONDS
+  AGMSG_INBOX_FETCH_SECONDS=1 run bash "$SCRIPTS/inbox.sh" testteam alice
+  kill -CONT "$MOCK_SERVER_PID"
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server (the server did not answer within 1s)" <<<"$output"
+  grep -qF "held on this machine" <<<"$output"
+  [ $((SECONDS - started)) -lt 10 ]
+
+  kill -STOP "$MOCK_SERVER_PID"
+  started=$SECONDS
+  AGMSG_SEND_FETCH_SECONDS=1 run bash "$SCRIPTS/send.sh" testteam alice bob "sent into a stopped server"
+  kill -CONT "$MOCK_SERVER_PID"
+  [ "$status" -eq 0 ]
+  grep -qF "queued on this machine, not sent yet: the server did not answer within 1s" <<<"$output"
+  [ $((SECONDS - started)) -lt 10 ]
+  # The lock a timed-out round trip held is gone.
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+}
