@@ -79,33 +79,66 @@ teardown() { teardown_test_env; }
   [ "$status" -eq 13 ]
 }
 
-_backup_fixture() {   # populates a minimal agmsg state tree under $SKILL_DIR
-  mkdir -p "$SKILL_DIR/db" "$SKILL_DIR/teams/duetteam" "$SKILL_DIR/run/remote-credentials/duetteam" "$SKILL_DIR/run/remote-trust/duetteam"
-  sqlite3 "$SKILL_DIR/db/messages.db" "create table t(x int); insert into t values (1);"
-  echo '{"name":"duetteam"}' > "$SKILL_DIR/teams/duetteam/config.json"
-  echo secret-cred > "$SKILL_DIR/run/remote-credentials/duetteam/key"
-  echo secret-trust > "$SKILL_DIR/run/remote-trust/duetteam/trust"
-  chmod -R go-rwx "$SKILL_DIR/run"
+_backup_fixture() {   # a real install's layout: db/teams/run are symlinks
+  # into a separate state root, same as a real `agmsg install` (measured:
+  # ~/.agents/skills/agmsg/db -> ~/.agmsg/<install>/db, etc.) -- backup.sh
+  # must dereference these, not archive the three bare symlinks.
+  rm -rf "$SKILL_DIR/db" "$SKILL_DIR/teams"
+  mkdir -p "$SKILL_DIR/run" "$STATE/db/remote-sync" "$STATE/teams/duetteam" "$STATE/run/remote-credentials/duetteam" "$STATE/run/remote-trust/duetteam"
+  ln -s "$STATE/db" "$SKILL_DIR/db"
+  ln -s "$STATE/teams" "$SKILL_DIR/teams"
+  rmdir "$SKILL_DIR/run/remote-credentials" "$SKILL_DIR/run/remote-trust" 2>/dev/null || true
+  ln -s "$STATE/run/remote-credentials" "$SKILL_DIR/run/remote-credentials"
+  ln -s "$STATE/run/remote-trust" "$SKILL_DIR/run/remote-trust"
+
+  sqlite3 "$STATE/db/messages.db" "create table t(x int); insert into t values (1);"
+  echo 'drivers: {}' > "$STATE/db/config.yaml"
+  echo '{"endpoint":"https://duet.example/t/secret"}' > "$STATE/db/remote-sync/duetteam.json"
+  chmod 600 "$STATE/db/remote-sync/duetteam.json"
+  chmod 700 "$STATE/db/remote-sync"
+  echo '{"name":"duetteam"}' > "$STATE/teams/duetteam/config.json"
+  echo secret-cred > "$STATE/run/remote-credentials/duetteam/key"
+  echo secret-trust > "$STATE/run/remote-trust/duetteam/trust"
+  chmod -R go-rwx "$STATE/run"
 }
 
-@test "backup+restore: a round trip onto a fresh install recovers the store, teams and credentials" {
+@test "backup+restore: a round trip through a fresh install recovers the store, non-sqlite db config, teams and credentials, dereferencing the real install's db/teams/run symlinks" {
   command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+  export STATE="$BATS_TEST_TMPDIR/state"
   _backup_fixture
   local dest="$BATS_TEST_TMPDIR/backup"
   run bash "$SCRIPTS/drivers/terminals/claude-code-remote/backup.sh" "$dest"
   [ "$status" -eq 0 ]
   [ -f "$dest/db/messages.db" ]
+  [ -f "$dest/db-config.tgz" ]
   [ -f "$dest/state.tgz" ]
 
-  # Simulate a rebuild: a fresh install has no prior state.
-  rm -rf "$SKILL_DIR/db" "$SKILL_DIR/teams" "$SKILL_DIR/run/remote-credentials" "$SKILL_DIR/run/remote-trust"
+  # Simulate a rebuild: a fresh install has no prior state, and its own
+  # db/teams/run are freshly created real directories (not yet symlinks).
+  run rm -rf "$SKILL_DIR/db" "$SKILL_DIR/teams" "$SKILL_DIR/run/remote-credentials" "$SKILL_DIR/run/remote-trust"
+  [ "$status" -eq 0 ]
   mkdir -p "$SKILL_DIR/db"
 
   run bash "$SCRIPTS/drivers/terminals/claude-code-remote/restore.sh" "$dest"
   [ "$status" -eq 0 ]
   [ "$(sqlite3 "$SKILL_DIR/db/messages.db" "select x from t;")" = "1" ]
+  [ "$(cat "$SKILL_DIR/db/config.yaml")" = 'drivers: {}' ]
+  [ "$(cat "$SKILL_DIR/db/remote-sync/duetteam.json")" = '{"endpoint":"https://duet.example/t/secret"}' ]
   [ "$(cat "$SKILL_DIR/teams/duetteam/config.json")" = '{"name":"duetteam"}' ]
   [ "$(cat "$SKILL_DIR/run/remote-credentials/duetteam/key")" = "secret-cred" ]
-  # go-rwx kept on the restored credential/trust directories.
-  [ "$(stat -f '%OLp' "$SKILL_DIR/run/remote-credentials/duetteam" 2>/dev/null || stat -c '%a' "$SKILL_DIR/run/remote-credentials/duetteam")" = "700" ]
+  # go-rwx kept on the restored credential/trust/remote-sync directories.
+  for d in "$SKILL_DIR/run/remote-credentials/duetteam" "$SKILL_DIR/db/remote-sync"; do
+    [ "$(stat -f '%OLp' "$d" 2>/dev/null || stat -c '%a' "$d")" = "700" ]
+  done
+}
+
+@test "backup: a relative dest-dir is still written where it was asked, not under a cd subshell's cwd" {
+  command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+  export STATE="$BATS_TEST_TMPDIR/state"
+  _backup_fixture
+  mkdir -p "$BATS_TEST_TMPDIR/cwd"
+  cd "$BATS_TEST_TMPDIR/cwd"
+  run bash "$SCRIPTS/drivers/terminals/claude-code-remote/backup.sh" "./relative-backup"
+  [ "$status" -eq 0 ]
+  [ -f "$BATS_TEST_TMPDIR/cwd/relative-backup/db/messages.db" ]
 }

@@ -11,6 +11,7 @@ if [ -z "$SRC" ] || [ ! -d "$SRC" ]; then
   echo "usage: restore.sh <backup-dir>" >&2
   exit 2
 fi
+SRC="$(cd "$SRC" && pwd)" || { echo "claude-code-remote restore: cannot resolve $SRC" >&2; exit 1; }
 
 SKILL_DIR="${SKILL_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)}"
 if ! command -v sqlite3 >/dev/null 2>&1; then
@@ -35,6 +36,10 @@ if [ -f "$SRC/run/install.db" ]; then
 fi
 echo "claude-code-remote restore: restored $restored sqlite store(s)"
 
+if [ -f "$SRC/db-config.tgz" ]; then
+  tar -xzpf "$SRC/db-config.tgz" -C "$SKILL_DIR" || { echo "claude-code-remote restore: tar extract of db-config.tgz failed" >&2; exit 1; }
+  echo "claude-code-remote restore: extracted $SRC/db-config.tgz (config.yaml, remote-sync/<team>.json, ...)"
+fi
 if [ -f "$SRC/state.tgz" ]; then
   tar -xzpf "$SRC/state.tgz" -C "$SKILL_DIR" || { echo "claude-code-remote restore: tar extract failed" >&2; exit 1; }
   echo "claude-code-remote restore: extracted $SRC/state.tgz"
@@ -45,6 +50,7 @@ if [ -f "$SRC/agmsg-cloud.tgz" ]; then
 fi
 
 chmod -R go-rwx "$SKILL_DIR/run" 2>/dev/null || true
+[ -d "$SKILL_DIR/db/remote-sync" ] && chmod -R go-rwx "$SKILL_DIR/db/remote-sync" 2>/dev/null || true
 [ -d "$HOME/.agmsg-cloud" ] && chmod -R go-rwx "$HOME/.agmsg-cloud" 2>/dev/null || true
 
 for cfg in "$SKILL_DIR"/teams/*/config.json; do
