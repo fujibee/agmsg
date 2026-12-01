@@ -2344,11 +2344,17 @@ cmd_pull() {
     local from_now how
     from_now="$(_remote_json_field "$result" '$.from_now')"
     if [ "$from_now" = "1" ] || [ "$from_now" = "true" ]; then how="from-now"; else how="full: the pull could not start from now"; fi
-    _remote_team_sync_mode_write "$team" fetch "$how" || echo "agmsg: could not record the sync mode for '$team'; run: remote.sh sync-mode $team fetch" >&2
+    if ! _remote_team_switch_mode "$team" fetch "$how"; then
+      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be set to fetch, so nothing was started. Run: remote.sh sync-mode $team fetch" >&2
+      exit 1
+    fi
     fetch_note=" This team syncs on demand; nothing runs in the background."
   else
     # Nothing is written for the default; a leftover record of an earlier fetch team is reset.
-    [ ! -f "$(_remote_team_mode_file "$team")" ] || _remote_team_sync_mode_write "$team" engine || true
+    if [ -e "$(_remote_team_mode_file "$team")" ] && ! _remote_team_switch_mode "$team" engine; then
+      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be reset to engine, so nothing was started. Run: remote.sh sync-mode $team engine" >&2
+      exit 1
+    fi
   fi
 
   if [ "$cannot_read" -ne 0 ]; then
@@ -3153,6 +3159,9 @@ _remote_sync_engine_spawn() {   # <logfile> <cmd...>
 
 _remote_sync_engine_start_locked() {
   local team="$1" startup_nonce="${2:-}" pidfile logfile old_pid old_state rundir
+  # The mode is asked again here, inside the lock: a switch to fetch that landed
+  # since the caller looked has the last word, and no engine starts for the team.
+  [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
   pidfile="$(_remote_sync_engine_pidfile "$team")"
   logfile="$CONNECTION_ROOT/run/remote-sync.$team.log"
   rundir="$CONNECTION_ROOT/run"
@@ -3808,11 +3817,17 @@ cmd_connect() {
   # How this team syncs, recorded before the engine is asked to start.
   local fetch_note=""
   if [ "$sync_kind" = fetch ]; then
-    _remote_team_sync_mode_write "$team" fetch "connected" || echo "agmsg: could not record the sync mode for '$team'; run: remote.sh sync-mode $team fetch" >&2
+    if ! _remote_team_switch_mode "$team" fetch "connected"; then
+      echo "agmsg: team '$team' is connected, but its sync mode could not be set to fetch, so nothing was started. Run: remote.sh sync-mode $team fetch" >&2
+      exit 1
+    fi
     fetch_note=" This team syncs on demand; nothing runs in the background."
   else
     # Nothing is written for the default; a leftover record of an earlier fetch team is reset.
-    [ ! -f "$(_remote_team_mode_file "$team")" ] || _remote_team_sync_mode_write "$team" engine || true
+    if [ -e "$(_remote_team_mode_file "$team")" ] && ! _remote_team_switch_mode "$team" engine; then
+      echo "agmsg: team '$team' is connected, but its sync mode could not be reset to engine, so nothing was started. Run: remote.sh sync-mode $team engine" >&2
+      exit 1
+    fi
   fi
   local engine_started=1
   _remote_sync_engine_start "$team" || engine_started=0
@@ -4478,13 +4493,58 @@ _remote_team_sync_mode() {
 }
 
 # _remote_team_sync_mode_write <team> <fetch|engine> [<how started>]
+# Returns non-zero, and says why, when the record could not be saved. The
+# destination must be absent or a regular file: `mv` onto a directory would move
+# the temporary file INTO it and still succeed, leaving the mode unsaved.
 _remote_team_sync_mode_write() {
-  local team="$1" mode="$2" how="${3:-}" file
+  local team="$1" mode="$2" how="${3:-}" file saved=""
   file="$(_remote_team_mode_file "$team")"
-  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || return 1
+  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || { echo "agmsg: could not create the run directory for the sync mode of '$team'" >&2; return 1; }
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+      echo "agmsg: the sync mode record of '$team' is not a regular file; nothing was changed" >&2
+      return 1
+    fi
+  fi
   ( umask 077
-    if [ -n "$how" ]; then printf '%s\n%s\n' "$mode" "$how"; else printf '%s\n' "$mode"; fi > "$file.$$" ) &&
-    mv -f "$file.$$" "$file" || { rm -f "$file.$$" 2>/dev/null; return 1; }
+    if [ -n "$how" ]; then printf '%s\n%s\n' "$mode" "$how"; else printf '%s\n' "$mode"; fi > "$file.$$" ) 2>/dev/null &&
+    mv -f "$file.$$" "$file" 2>/dev/null || { rm -f "$file.$$" 2>/dev/null; echo "agmsg: could not save the sync mode of '$team'" >&2; return 1; }
+  # Read back: what is on disk is what was asked for.
+  [ -f "$file" ] && { IFS= read -r saved < "$file" || true; }
+  [ "${saved%$'\r'}" = "$mode" ] || { echo "agmsg: the sync mode of '$team' did not take; nothing was started" >&2; return 1; }
+}
+
+# _remote_team_switch_mode <team> <fetch|engine> [<how started>]
+# The one path every change of a team's sync mode takes (connect, pull,
+# sync-mode). Under the team lock, so a concurrent start cannot slip in between:
+# going to fetch stops a running engine and checks it is gone before the record
+# is written, and a record that cannot be written leaves the team as it was.
+# The caller starts no engine after a failure.
+_remote_team_switch_mode() {
+  local team="$1" want="$2" how="${3:-}" engine_state engine_pid systemd_state systemd_pid rc=0
+  agmsg_lock_acquire "$TEAMS_DIR/$team" || return 1
+  if [ "$want" = fetch ]; then
+    if [ "$(_remote_sync_mode)" != agmsgd ]; then
+      IFS=$'\t' read -r systemd_state systemd_pid < <(_remote_systemd_engine_status "$team")
+      case "$systemd_state" in
+        running|starting|inactive|unknown)
+          echo "agmsg: systemd owns team '$team'; stop the user unit first. The sync mode was not changed" >&2
+          agmsg_lock_release; return 1 ;;
+      esac
+      IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+      if [ "$engine_state" = "running" ]; then
+        _remote_sync_engine_stop "$team" || true
+        IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+        if [ "$engine_state" = "running" ]; then
+          echo "agmsg: sync engine pid $engine_pid for '$team' did not stop; the sync mode was not changed" >&2
+          agmsg_lock_release; return 1
+        fi
+      fi
+    fi
+  fi
+  _remote_team_sync_mode_write "$team" "$want" "$how" || rc=1
+  agmsg_lock_release
+  return "$rc"
 }
 
 # The line every command that would start or stop an engine says for a fetch team.
@@ -5077,23 +5137,13 @@ cmd_team_sync_mode() {
     return 0
   fi
   if [ "$want" = fetch ]; then
-    # The resident engine ends first: a fetch team must have none. The cursor and
-    # the binding stay as they are.
-    if [ "$(_remote_sync_mode)" != agmsgd ]; then
-      local engine_state engine_pid
-      agmsg_lock_acquire "$TEAMS_DIR/$team" || exit 1
-      IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
-      if [ "$engine_state" = "running" ] && ! _remote_sync_engine_stop "$team"; then
-        echo "agmsg: sync engine pid $engine_pid for '$team' did not stop; the mode was not changed" >&2
-        agmsg_lock_release
-        exit 1
-      fi
-      agmsg_lock_release
-    fi
-    _remote_team_sync_mode_write "$team" fetch "switched" || { echo "agmsg: could not write the sync mode" >&2; exit 1; }
+    # The resident engine ends first, under the team lock, and the record is
+    # written only once it is gone. The cursor and the binding stay as they are.
+    _remote_team_switch_mode "$team" fetch "switched" || exit 1
     echo "Team '$team' now syncs on demand: no engine runs in the background. The cursor and the binding are kept."
+    [ "$(_remote_sync_mode)" != agmsgd ] || echo "agmsgd ends its engine for '$team' at its next pass."
   else
-    _remote_team_sync_mode_write "$team" engine || { echo "agmsg: could not write the sync mode" >&2; exit 1; }
+    _remote_team_switch_mode "$team" engine || exit 1
     echo "Team '$team' now syncs with the resident engine, from the cursor it has. Start it with: remote.sh sync start $team (agmsgd starts it itself in agmsgd sync mode)."
   fi
 }

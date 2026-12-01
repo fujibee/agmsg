@@ -4147,6 +4147,65 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
 }
 
+# The pid the engine of a team holds, empty when it has none.
+engine_pid_of() { cat "$TEST_SKILL_DIR/run/remote-sync.$1.pid" 2>/dev/null || true; }
+
+@test "connect --sync fetch on a team whose engine is running stops that engine before it reports fetch" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  local pid
+  pid="$(engine_pid_of testteam)"
+  [ -n "$pid" ]
+  kill -0 "$pid"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "nothing runs in the background" <<<"$output"
+  # Not "gone from the pidfile": the process itself has ended.
+  wait_for_pid_exit "$pid"
+  [ "$(head -n 1 "$(mode_file testteam)")" = "fetch" ]
+}
+
+@test "sync-mode fetch stops a running engine, and a start that races it finds the mode already fetch" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  local pid
+  pid="$(engine_pid_of testteam)"
+  [ -n "$pid" ]
+  run bash "$SCRIPTS/remote.sh" sync-mode testteam fetch
+  [ "$status" -eq 0 ]
+  wait_for_pid_exit "$pid"
+  # Whatever asks for an engine now is told it syncs on demand, and none starts.
+  run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -eq 0 ]
+  [ "$output" = "Team 'testteam' syncs on demand; nothing runs in the background." ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ] || wait_for_pid_exit "$(engine_pid_of testteam)"
+}
+
+@test "a sync mode record that cannot be written fails, and starts nothing, on connect, pull and sync-mode" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  mkdir "$(mode_file testteam)"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -ne 0 ]
+  grep -qF "not a regular file" <<<"$output"
+  grep -qF "nothing was started" <<<"$output"
+  [ -z "$(engine_pid_of testteam)" ]
+  [ -d "$(mode_file testteam)" ]
+  # No stray temporary file was moved into the directory.
+  [ -z "$(ls -A "$(mode_file testteam)")" ]
+
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_CIPHER_PROFILE=none
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  seed_roster_snapshot 5
+  mkdir "$(mode_file blocked)"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch blocked
+  [ "$status" -ne 0 ]
+  grep -qF "nothing was started" <<<"$output"
+  [ -z "$(engine_pid_of blocked)" ]
+}
+
 @test "sync autostart skips a fetch team without starting any process for it" {
   # shellcheck disable=SC1091
   . "$SCRIPTS/lib/sync-autostart.sh"
