@@ -303,6 +303,42 @@ second_machine_pull() {
   [ "$(sed -n 2p "$TEST_SKILL_DIR/run/remote-sync.cloned.mode")" != from-now ]
 }
 
+# The opened key bundle is a secret on disk for as long as the bootstrap runs. A
+# TERM that reaches the pull in that span must remove it, not only a normal return.
+@test "escrow pull --sync fetch: a TERM while the bootstrap runs removes the opened key bundle" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_FEATURES="roster-snapshot" MOCK_PULL_TEAM_ID="$tid" \
+    MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  # The bootstrap stands in as a script that records where the bundle is and waits.
+  mv "$SCRIPTS/remote-sync.sh" "$SCRIPTS/remote-sync.real.sh"
+  cat > "$SCRIPTS/remote-sync.sh" <<STUB
+#!/usr/bin/env bash
+if [ "\$1" = pull-bootstrap ]; then
+  printf '%s' "\$AGMSG_PULL_KEY_BUNDLE" > "$BATS_TEST_TMPDIR/bundle.path"
+  until [ -e "$BATS_TEST_TMPDIR/go" ]; do sleep 0.2; done
+  exit 1
+fi
+exec bash "$SCRIPTS/remote-sync.real.sh" "\$@"
+STUB
+  chmod +x "$SCRIPTS/remote-sync.sh"
+  rm -f "$BATS_TEST_TMPDIR/go"
+  bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" --sync fetch cloned >"$BATS_TEST_TMPDIR/pull.out" 2>&1 3>&- &
+  local pull_pid=$!
+  wait_for_file_contains "$BATS_TEST_TMPDIR/bundle.path" '/agmsg-pull-key\.'
+  local bundle; bundle="$(cat "$BATS_TEST_TMPDIR/bundle.path")"
+  [ -s "$bundle" ]
+  pid_is_ours "$pull_pid" "$SCRIPTS/remote.sh" " pull " || { : > "$BATS_TEST_TMPDIR/go"; return 1; }
+  kill -TERM "$pull_pid"
+  : > "$BATS_TEST_TMPDIR/go"
+  wait "$pull_pid" || true
+  [ ! -e "$bundle" ]
+  [ ! -d "$(dirname "$bundle")" ]
+}
+
 @test "escrow pull: after a rotation on the first machine, a new machine takes every epoch and reads old and new messages" {
   skip_if_no_age
   tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json" 2>/dev/null || true)"

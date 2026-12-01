@@ -5175,7 +5175,7 @@ async function openSnapshotForSeed(config, snapshot, identityFile, expectedRecip
 // snapshot was sealed to is written to a private file only for the one open and
 // removed after. Returns null when there is no bundle or no identity for that key,
 // which leaves the snapshot unreadable and the pull on its stated full-pull fallback.
-async function withSnapshotIdentity(blob, bundlePath, use) {
+export async function withSnapshotIdentity(blob, bundlePath, use) {
   if (!bundlePath) return use(null, null);
   let keyId;
   try {
@@ -5190,12 +5190,20 @@ async function withSnapshotIdentity(blob, bundlePath, use) {
   } catch { return use(null); }
   if (typeof keyId !== "string" || typeof identity !== "string" || !Array.isArray(recipients)) return use(null);
   const scratch = await mkdtemp(join(tmpdir(), "agmsg-pull-key-"));
+  // A terminating signal skips `finally`, so the secret file is removed from the
+  // handler itself, synchronously, and the process ends with the signal's code.
+  const handlers = [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129]].map(([signal, code]) => {
+    const handler = () => { try { rmSync(scratch, { recursive: true, force: true }); } catch { /* best effort */ } process.exit(code); };
+    process.on(signal, handler);
+    return [signal, handler];
+  });
   try {
     await chmod(scratch, 0o700);
     const file = join(scratch, "identity");
     await writeFile(file, `${identity.trim()}\n`, { mode: 0o600, flag: "wx" });
     return await use(file, recipients);
   } finally {
+    for (const [signal, handler] of handlers) process.removeListener(signal, handler);
     await rm(scratch, { recursive: true, force: true });
   }
 }

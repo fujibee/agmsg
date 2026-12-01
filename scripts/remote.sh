@@ -2224,6 +2224,12 @@ cmd_pull() {
       [ "$(_remote_pull_team_cipher "$endpoint" "$team_id")" = "age-v1" ]; then
     key_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-pull-key.XXXXXX")" || exit 1
     chmod 700 "$key_dir" 2>/dev/null || true
+    # Armed before the key is written, so a signal or an exit anywhere in this
+    # span removes it. The path is baked in: the trap runs after this scope.
+    trap "rm -rf $(printf '%q' "$key_dir")" EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
     if _remote_escrow_open_bundle "$team" "${endpoint%%/t/*}" "$endpoint" "$team_id" "$key_dir/bundle"; then
       key_bundle="$key_dir/bundle"
     else
@@ -2237,7 +2243,10 @@ cmd_pull() {
     AGMSG_PULL_KEY_BUNDLE="$key_bundle" \
     "$SCRIPT_DIR/remote-sync.sh" pull-bootstrap \
       --team "$team" --team-id "$team_id" ${sync_kind:+--sync "$sync_kind"})" || bootstrap_status=$?
-  [ -z "$key_dir" ] || rm -rf "$key_dir"
+  if [ -n "$key_dir" ]; then
+    rm -rf "$key_dir"
+    trap - EXIT TERM INT HUP
+  fi
   if [ "$bootstrap_status" -ne 0 ]; then
     _remote_device_drop_if_refused "$failure_file"
     [ -z "$failure_file" ] || rm -f "$failure_file"
