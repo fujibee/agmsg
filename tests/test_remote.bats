@@ -4034,7 +4034,7 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
   [ "$(fetch_cursor fromnow)" = "5" ]
   [ "$(head -n 1 "$(mode_file fromnow)")" = "fetch" ]
   [ "$(sed -n 2p "$(mode_file fromnow)")" = "from-now" ]
-  [ "$(stat -f %Lp "$(mode_file fromnow)" 2>/dev/null || stat -c %a "$(mode_file fromnow)")" = "600" ]
+  [ "$(stat -c %a "$(mode_file fromnow)" 2>/dev/null || stat -f %Lp "$(mode_file fromnow)")" = "600" ]
   # Nothing runs in the background for it.
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.fromnow.pid" ]
 }
