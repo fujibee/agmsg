@@ -3017,7 +3017,7 @@ _remote_record_ca_paths() {
   if [ -n "$(printf '%s%s' "$curl_ca" "$node_ca" | LC_ALL=C tr -d '[:print:]')" ]; then return 0; fi
   [ -n "$curl_ca$node_ca" ] || return 0
   mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || return 0
-  printf '{"curl_ca_bundle":"%s","node_extra_ca_certs":"%s"}\n' "$curl_ca" "$node_ca" > "$file.$$" 2>/dev/null &&
+  ( umask 077; printf '{"curl_ca_bundle":"%s","node_extra_ca_certs":"%s"}\n' "$curl_ca" "$node_ca" > "$file.$$" ) 2>/dev/null &&
     mv -f "$file.$$" "$file" 2>/dev/null || rm -f "$file.$$" 2>/dev/null || true
 }
 

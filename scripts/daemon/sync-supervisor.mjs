@@ -186,6 +186,7 @@ export function createSyncSupervisor({
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
   const teams = new Map();
+  const caSaid = new Map();
   let stopping = false;
 
   const iso = ms => new Date(ms).toISOString();
@@ -237,7 +238,13 @@ export function createSyncSupervisor({
   function recordedCa(team) {
     const value = readJson(join(runDir, `remote-sync.${team}.ca.json`));
     const plain = text => typeof text === "string" && text.startsWith("/") && !/[\u0000-\u001f"\\]/u.test(text) ? text : null;
-    return { curl: plain(value?.curl_ca_bundle), node: plain(value?.node_extra_ca_certs) };
+    const out = { curl: plain(value?.curl_ca_bundle), node: plain(value?.node_extra_ca_certs) };
+    // A record that exists but cannot be used is said, once per change, never ignored.
+    const bad = existsSync(join(runDir, `remote-sync.${team}.ca.json`)) &&
+      (value === null || (value.curl_ca_bundle && !out.curl) || (value.node_extra_ca_certs && !out.node));
+    if (bad && caSaid.get(team) !== true) { caSaid.set(team, true); log(`sync: ${team}: the recorded CA file paths are not usable (run remote.sh sync start ${team} from the shell that trusts the CA)`); }
+    if (!bad) caSaid.delete(team);
+    return out;
   }
 
   function childEnv(team) {

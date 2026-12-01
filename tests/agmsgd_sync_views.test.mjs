@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,10 +69,11 @@ test('the engine agmsgd starts is allowed, and standalone mode (or no mode file)
 
 test('the supervised engine gets the CA file paths recorded for its team, and nothing else from the recording', async (t) => {
   const root = install(t, 'agmsgd');
+  const logs = [];
   const run = (extraEnv = {}) => {
     const spawned = [];
     const supervisor = createSyncSupervisor({
-      installRoot: root, env: extraEnv, log: () => {}, isAlive: () => false, cmdlineOf: () => '',
+      installRoot: root, env: extraEnv, log: (m) => logs.push(m), isAlive: () => false, cmdlineOf: () => '',
       spawnProcess: (cmd, args, opts) => { const child = new EventEmitter(); child.pid = 777; child.kill = () => true; spawned.push(opts.env); return child; },
     });
     return supervisor.pollOnce().then(() => spawned[0]);
@@ -87,6 +88,7 @@ test('the supervised engine gets the CA file paths recorded for its team, and no
   env = await run();
   assert.equal(env.CURL_CA_BUNDLE, undefined);
   assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
+  assert.equal(logs.filter((m) => /recorded CA file paths are not usable/.test(m)).length, 1, 'said once');
 });
 
 test('sync status and start under agmsgd read its state; stop and start leave and clear the hold file; a stale supervisor is reported as not running', (t) => {
@@ -162,6 +164,7 @@ test('recording the CA paths writes paths only, skips a relative or odd path, an
   assert.equal(existsSync(file), false);
   assert.equal(record({ CURL_CA_BUNDLE: '/etc/ca/a.pem' }).status, 0);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { curl_ca_bundle: '/etc/ca/a.pem', node_extra_ca_certs: '/etc/ca/a.pem' });
+  assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(record({ CURL_CA_BUNDLE: '/etc/ca/a.pem', NODE_EXTRA_CA_CERTS: '/etc/ca/b.pem' }).status, 0);
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).node_extra_ca_certs, '/etc/ca/b.pem');
   rmSync(file);
