@@ -63,13 +63,40 @@ EOF
   has "local-two"
 }
 
-@test "the page that was just fetched is shown on top of the usual window" {
-  stub_engine "fetched=1" 0 "note"
-  run bash "$SCRIPTS/history.sh" testteam bob 1 --before
+@test "the page that was just fetched is listed in full with the usual window, in time order, once each" {
+  SERVER_ID=018f3f7e-0000-7000-8000-000000000000
+  TEAM_ID=018f3f7e-0000-7000-8000-000000000001
+  export AGMSG_STORAGE_DRIVER=sqlite SKILL_DIR="$TEST_SKILL_DIR"
+  . "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  sync_page() {  # <from> <count> <low or empty>
+    jq -nc --argjson from "$1" --argjson count "$2" '
+      range($from; $from + $count) as $seq |
+      {type:"sync_pull_message",server_seq:($seq|tostring),
+       id:("550e8400-e29b-41d4-a716-" + (("000000000000" + ($seq|tostring))[-12:])),
+       server_received_at:"2026-07-20T13:00:00.000000Z",
+       envelope:{v:1,cipher:"none",key_id:null,blob:("blob-" + ($seq|tostring))},
+       status:"importable",policy_revision:"0",local_security_revision:"0",
+       projection:{body:("held-" + ($seq|tostring)),from_agent:"alice",to_agent:"bob",
+         created_at:("2026-07-" + (($seq + 10)|tostring) + "T13:00:00.000000Z")}}'
+    printf '{"type":"sync_pull_cursor","next_after":"15","history_low":"%s"}\n' "${3:-}"
+  }
+  # five recent messages are held; the window is only the latest ONE
+  run storage_sync_apply_pull testteam "$SERVER_ID" "$TEAM_ID" 1 <<<"$(sync_page 11 5 "")"
   [ "$status" -eq 0 ]
-  # limit 1 plus the one fetched message
-  has "local-one"
-  has "local-two"
+  # the engine stand-in applies the older page for real and says where it went
+  cat > "$SCRIPTS/remote-sync.sh" <<EOF
+#!/usr/bin/env bash
+cd "$BATS_TEST_TMPDIR" && cat "$BATS_TEST_TMPDIR/older.jsonl" | bash "$SCRIPTS/internal/storage-sync-driver.sh" apply testteam "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+printf 'fetched=5\nrange=6:10\n'
+EOF
+  chmod +x "$SCRIPTS/remote-sync.sh"
+  sync_page 6 5 6 > "$BATS_TEST_TMPDIR/older.jsonl"
+  run bash "$SCRIPTS/history.sh" testteam "" 1 --before
+  [ "$status" -eq 0 ]
+  # the fetched page (held-6..10) and the window of ONE (the newest, local-two),
+  # each once, oldest first; held-11..15 are older than local-two and outside it
+  [ "$(printf '%s\n' "$output" | grep -o 'held-[0-9]*\|local-[a-z]*' | paste -sd' ' -)" = "held-6 held-7 held-8 held-9 held-10 local-two" ]
 }
 
 @test "without --before the engine is not called" {

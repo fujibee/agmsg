@@ -46,15 +46,13 @@ agmsg_storage_load
 # and inbox.sh take the acting seat's own name and keep the self-naming.
 
 FETCH_RC=0
+RANGE=""
 if [ "$BEFORE" = 1 ]; then
   # One Node process and its storage-driver calls; the page is written in one
   # transaction, so a failure here leaves the local history exactly as it was and
   # the listing below still runs. stderr is the person-facing note.
   _fetched=$("$SCRIPT_DIR/remote-sync.sh" history --team "$TEAM") || FETCH_RC=$?
-  _fetched=$(printf '%s\n' "$_fetched" | sed -n 's/^fetched=\([0-9][0-9]*\)$/\1/p' | tail -n 1)
-  case "$_fetched" in ''|*[!0-9]*) _fetched=0 ;; esac
-  # Show the page that was just added in addition to the usual window.
-  LIMIT=$((LIMIT + _fetched))
+  RANGE=$(printf '%s\n' "$_fetched" | sed -n 's/^range=\([0-9][0-9]*:[0-9][0-9]*\)$/\1/p' | tail -n 1)
 fi
 
 # A history read must not create a store, so a team that has never been written
@@ -70,6 +68,17 @@ fi
 # team (§2.1). The driver returns the most recent --limit records already in
 # chronological order, so no reversal here.
 HIST_JSONL=$(storage_history "$TEAM" "$AGENT" --limit "$LIMIT")
+
+# The page --before just fetched is listed in full, with the usual window: the
+# window is the latest N, so an older page would otherwise fall outside it.
+MERGED=0
+if [ -n "$RANGE" ]; then
+  _page=$("$SCRIPT_DIR/internal/storage-sync-driver.sh" history-range "$TEAM" "${RANGE%%:*}" "${RANGE##*:}" "$AGENT") || _page=""
+  if [ -n "$_page" ]; then
+    HIST_JSONL="$HIST_JSONL"${HIST_JSONL:+$'\n'}"$_page"
+    MERGED=1
+  fi
+fi
 
 if [ -z "$HIST_JSONL" ]; then
   echo "No message history."
@@ -93,9 +102,17 @@ trap 'rm -f "$_agmsg_rows_sql"' EXIT HUP INT TERM
   printf "%s\n" "       replace(replace(${_AGMSG_SQL_BODY_DISPLAY}, char(13), ''), char(10), char(30)) || char(31) ||"
   printf "%s\n" "       json_extract(value,'\$.at') || char(31) ||"
   printf "%s\n" "       json_extract(value,'\$.id')"
-  printf "FROM json_each('"
-  printf '%s' "${_arr//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
-  printf "');\n"
+  if [ "$MERGED" = 1 ]; then
+    # The window and the fetched page overlap or sit side by side: one row per
+    # message id, in time order.
+    printf "FROM (SELECT value, MIN(key) AS k FROM json_each('"
+    printf '%s' "${_arr//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+    printf "') GROUP BY json_extract(value,'\$.id')) ORDER BY json_extract(value,'\$.at'), k;\n"
+  else
+    printf "FROM json_each('"
+    printf '%s' "${_arr//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+    printf "');\n"
+  fi
 } > "$_agmsg_rows_sql"
 # Windows sqlite3.exe may treat redirected stdin as interactive input unless
 # batch mode is explicit, returning success without evaluating the SQL. Keep

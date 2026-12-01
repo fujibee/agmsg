@@ -5715,10 +5715,11 @@ function takeEngineLifetimeLock(team) {
   process.exit(EXIT_SYNC_HELD);
 }
 
-// How long `history --before` waits for a busy store. A person is at the other
-// end, so this is seconds, not the engine's five minutes; the page is written in
-// one transaction, so giving up leaves nothing behind.
-const HISTORY_BUSY_BUDGET_MS = 10000;
+// The whole of `history --before` -- every storage call in it together -- waits at
+// most this long for a busy store. A person is at the other end, so this is
+// seconds, not the engine's five minutes; the page is written in one
+// transaction, so giving up before that write leaves nothing behind.
+const HISTORY_DEADLINE_MS = 10000;
 
 // One older page of a remotely synced team, fetched on request ("start from
 // now" leaves everything before the start on the server). It reads
@@ -5727,24 +5728,25 @@ const HISTORY_BUSY_BUDGET_MS = 10000;
 // engine: the page lies wholly below what this machine already holds, so the
 // transport cursor is handed back unchanged (the storage driver never lowers
 // it); roster and key events are left out, because applying an old one after a
-// newer one could undo it; and the lowest fetched sequence is recorded so the
-// next call walks back instead of asking for the same page.
-export async function historyPage(config, { pageLimit }, dependencies = {}) {
+// newer one could undo it; and the lowest sequence reached rides in the same
+// apply transaction, so the next call walks back instead of asking for the same
+// page, and a page and its marker are written together or not at all.
+export async function historyPage(config, { pageLimit, deadlineAt = Date.now() + HISTORY_DEADLINE_MS }, dependencies = {}) {
   const healthCall = dependencies.healthCall ?? health;
   const requestCall = dependencies.requestCall ?? request;
   const driverCall = dependencies.driverCall ??
     ((operation, cfg, input, extra) => driver(operation, cfg, input, extra, {
-      eventCall: dependencies.eventCall, busyBudgetMs: HISTORY_BUSY_BUDGET_MS }));
+      eventCall: dependencies.eventCall, busyBudgetMs: Math.max(0, deadlineAt - Date.now()) }));
   const eventCall = dependencies.eventCall ?? event;
   const evaluateCall = dependencies.evaluateCall ?? evaluatePull;
   const logApplyCall = dependencies.logApplyCall ?? logApplyOutcomes;
-  const readStateCycleCall = dependencies.readStateCycleCall ?? readStateCycle;
 
   const ready = await healthCall(config.server_url, config.remote_team_id);
   if (ready.server_instance_id !== config.server_instance_id) throw new Error("health server instance changed");
   if (ready.team_id !== config.remote_team_id) throw new Error("health team changed");
   const capabilities = await requestCall(config, "/v1/capabilities");
   validateCapabilities(config, capabilities);
+  await eventCall("history.step", { step: "server-read" });
 
   const [bound] = await driverCall("history-bound", config, [], []);
   if (bound?.type !== "sync_history_bound") throw new Error("history bound is invalid");
@@ -5753,9 +5755,11 @@ export async function historyPage(config, { pageLimit }, dependencies = {}) {
   let top = BigInt(bound.transport_cursor) + 1n;
   for (const held of [bound.held_low, bound.marker]) {
     if (held === null || held === undefined) continue;
-    const value = BigInt(sequence(String(held), "held history sequence"));
+    if (typeof held !== "string") throw new Error("history bound is invalid");
+    const value = BigInt(sequence(held, "held history sequence"));
     if (value < top) top = value;
   }
+  await eventCall("history.step", { step: "bound" });
   const floor = BigInt(capabilities.min_available_seq);
   if (top - 1n <= floor) {
     return floor === 0n ?
@@ -5766,8 +5770,11 @@ export async function historyPage(config, { pageLimit }, dependencies = {}) {
   const count = Number(top - 1n - after);
   const page = await requestCall(config, `/v1/messages?after=${after}&limit=${count}`);
   sequence(page.next_after, "next_after");
-  if (!Array.isArray(page.messages) || page.messages.length < 1 || page.messages.length > count ||
-      typeof page.has_more !== "boolean") {
+  // Exactly the gap, and nothing else. Everything above `after` up to the
+  // sequence already held exists on the server, so a shorter page is a server
+  // that did not answer the question; the marker below would otherwise move past
+  // rows this call never got.
+  if (!Array.isArray(page.messages) || page.messages.length !== count || typeof page.has_more !== "boolean") {
     throw new Error("history page is invalid");
   }
   let expected = after + 1n;
@@ -5776,8 +5783,9 @@ export async function historyPage(config, { pageLimit }, dependencies = {}) {
     if (BigInt(message.server_seq) !== expected) throw new Error("history page sequence is not contiguous");
     expected += 1n;
   }
-  if (page.next_after !== page.messages.at(-1).server_seq) throw new Error("history page cursor is inconsistent");
+  if (page.next_after !== (top - 1n).toString()) throw new Error("history page cursor is inconsistent");
 
+  await eventCall("history.step", { step: "page" });
   const records = [];
   let left = 0;
   for (const message of page.messages) {
@@ -5785,31 +5793,22 @@ export async function historyPage(config, { pageLimit }, dependencies = {}) {
     if (record.projection?.kind) { left += 1; continue; }
     records.push(record);
   }
+  await eventCall("history.step", { step: "evaluated" });
   // The cursor record is required by the apply and is the cursor already held,
   // so the apply leaves the transport cursor where it is.
   const applied = await driverCall("apply", config,
-    [...records, { type: "sync_pull_cursor", next_after: bound.transport_cursor }], []);
+    [...records, { type: "sync_pull_cursor", next_after: bound.transport_cursor, history_low: (after + 1n).toString() }], []);
   await logApplyCall(config, records, applied);
-  await driverCall("history-mark", config, [], [(after + 1n).toString()]);
   await eventCall("history.fetched", { after: after.toString(), through: (top - 1n).toString(),
     messages: page.messages.length, left_out: left });
-  let readMarks = true;
-  try {
-    // Messages read elsewhere arrive unread here until the read state is
-    // applied to them.
-    await readStateCycleCall(config, 1000, { eventCall });
-  } catch (error) {
-    readMarks = false;
-    await eventCall("history.read-state-failed", { message: error.message });
-  }
   return { outcome: "fetched", fetched: records.filter((r) => r.status === "importable").length,
-    from: (after + 1n).toString(), through: (top - 1n).toString(),
-    more: after > floor, readMarks };
+    from: (after + 1n).toString(), through: (top - 1n).toString(), more: after > floor };
 }
 
-// `history --team NAME`: stdout carries one line, `fetched=N` (N messages added),
-// and everything a person should read goes to stderr. A team with no server
-// binding is a stated no-op, not a failure.
+// `history --team NAME`: stdout carries `fetched=N` (N messages added) and, when a
+// page was fetched, `range=FROM:THROUGH` (the server sequences it covers);
+// everything a person should read goes to stderr. A team with no server binding
+// is a stated no-op, not a failure.
 async function historyCommand(team, args) {
   const pageLimit = Number(args.limit ?? 100);
   if (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 1000) throw new Error("limit must be 1..1000");
@@ -5843,6 +5842,8 @@ async function historyCommand(team, args) {
     result = await historyPage(config, { pageLimit }, { eventCall: quiet });
   } catch (error) {
     if (error?.code === "storage-busy") {
+      // Every storage call before the page is written only reads, and the write is
+      // one transaction that a busy store refuses whole: nothing was written.
       say("another process holds this team's store right now; nothing was fetched or written, try again shortly");
       process.stdout.write("fetched=0\n");
       return;
@@ -5861,11 +5862,10 @@ async function historyCommand(team, args) {
   } else {
     say(`fetched ${result.fetched} older message(s), server sequence ${result.from}..${result.through}` +
       (result.more ? "; run it again for the page before" : "; that is as far back as the server keeps"));
-    if (!result.readMarks) say("read marks were not refreshed, so some of these may show as unread until the next sync");
   }
   process.stdout.write(`fetched=${result.fetched ?? 0}\n`);
+  if (result.outcome === "fetched") process.stdout.write(`range=${result.from}:${result.through}\n`);
 }
-
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);

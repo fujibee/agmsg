@@ -20,8 +20,8 @@ const message = (seq) => ({ server_seq: String(seq), id: wire(seq),
 
 // A fake server and store: `held` is the lowest sequence this machine holds, the
 // cursor is where the engine's pull stands, the floor is the server's retention.
-function world({ cursor, held = null, marker = null, floor = 0, kinds = {} }) {
-  const state = { cursor: String(cursor), held, marker, applied: [], marks: [], requests: [], readStateCycles: 0 };
+function world({ cursor, held = null, marker = null, floor = 0, kinds = {}, shortBy = 0 }) {
+  const state = { cursor: String(cursor), held, marker, applied: [], requests: [] };
   const deps = {
     healthCall: async () => ({ server_instance_id: SERVER, team_id: TEAM }),
     requestCall: async (_cfg, path) => {
@@ -36,7 +36,7 @@ function world({ cursor, held = null, marker = null, floor = 0, kinds = {} }) {
       }
       const [, after, limit] = path.match(/after=(\d+)&limit=(\d+)/);
       const messages = [];
-      for (let seq = Number(after) + 1; messages.length < Number(limit); seq += 1) messages.push(message(seq));
+      for (let seq = Number(after) + 1; messages.length < Number(limit) - shortBy; seq += 1) messages.push(message(seq));
       return { next_after: messages.at(-1).server_seq, has_more: true, messages };
     },
     evaluateCall: async (_cfg, _caps, m) => ({ status: "importable", policy_revision: "0",
@@ -44,7 +44,6 @@ function world({ cursor, held = null, marker = null, floor = 0, kinds = {} }) {
         { kind: kinds[m.server_seq] } : { body: `b${m.server_seq}`, from_agent: "a", to_agent: "b",
           created_at: "2026-07-01T00:00:00.000000Z" } }),
     logApplyCall: async () => {},
-    readStateCycleCall: async () => { state.readStateCycles += 1; },
     eventCall: async () => {},
     driverCall: async (operation, _cfg, input, extra) => {
       if (operation === "history-bound") {
@@ -52,8 +51,13 @@ function world({ cursor, held = null, marker = null, floor = 0, kinds = {} }) {
           held_low: state.held === null ? null : String(state.held),
           held_low_at: "2026-07-05T08:00:00.000000Z", marker: state.marker === null ? null : String(state.marker) }];
       }
-      if (operation === "apply") { state.applied.push(input); return [{ type: "sync_apply_result" }]; }
-      if (operation === "history-mark") { state.marks.push(extra[0]); state.marker = Math.min(state.marker ?? Infinity, Number(extra[0])); return []; }
+      if (operation === "apply") {
+        state.applied.push(input);
+        // what the storage driver does with the marker: record it, only ever lowering it
+        const low = input.at(-1).history_low;
+        if (low !== undefined) state.marker = Math.min(state.marker ?? Infinity, Number(low));
+        return [{ type: "sync_apply_result" }];
+      }
       throw new Error(`unexpected ${operation}`);
     },
   };
@@ -68,9 +72,8 @@ test("one older page lands: below what is held, through the same apply, cursor h
   assert.ok(state.requests.includes("/v1/messages?after=299&limit=100"));
   const [records] = state.applied;
   assert.equal(records.filter((r) => r.type === "sync_pull_message").length, 100);
-  assert.deepEqual(records.at(-1), { type: "sync_pull_cursor", next_after: "500" });
-  assert.deepEqual(state.marks, ["300"]);
-  assert.equal(state.readStateCycles, 1);
+  // the cursor held, and the lowest sequence reached in the same apply
+  assert.deepEqual(records.at(-1), { type: "sync_pull_cursor", next_after: "500", history_low: "300" });
 });
 
 test("repeating walks back page by page, never asking for the same page twice", async () => {
@@ -129,18 +132,75 @@ test("a server page that skips a sequence is refused and nothing is written", as
     if (page.messages) { page.messages.splice(3, 1); }
     return page;
   };
-  await assert.rejects(() => historyPage(config, { pageLimit: 10 }, deps), /not contiguous/u);
+  await assert.rejects(() => historyPage(config, { pageLimit: 10 }, deps), /invalid|not contiguous/u);
   assert.equal(state.applied.length, 0);
-  assert.deepEqual(state.marks, []);
 });
 
-test("a failed read-state refresh does not undo the page and is reported", async () => {
-  const { state, deps } = world({ cursor: 500, held: 400 });
-  deps.readStateCycleCall = async () => { throw new Error("read state down"); };
-  const result = await historyPage(config, { pageLimit: 10 }, deps);
-  assert.equal(result.outcome, "fetched");
-  assert.equal(result.readMarks, false);
-  assert.equal(state.applied.length, 1);
+test("a short but contiguous page is refused, so the marker never moves past rows it did not get", async () => {
+  const { state, deps } = world({ cursor: 500, held: 400, shortBy: 5 });
+  await assert.rejects(() => historyPage(config, { pageLimit: 10 }, deps), /history page is invalid/u);
+  assert.equal(state.applied.length, 0);
+  assert.equal(state.marker, null);
+});
+
+test("sequences above 2^53 stay exact", async () => {
+  const big = 9007199254740993n;
+  const requests = [];
+  const applied = [];
+  const caps = { server_instance_id: SERVER, team_id: TEAM, protocol_version: 1, team_name: "n",
+    min_available_seq: "0", current_seq: (big + 10n).toString(), next_sequence_boundary: (big + 11n).toString(),
+    accepted_envelope_versions: [1], write_allowed_ciphers: ["none"], policy_revision: "0",
+    effective_from_seq: "1", max_blob_bytes: "1048576",
+    policy_history: [{ policy_revision: "0", effective_from_seq: "1",
+      accepted_envelope_versions: [1], write_allowed_ciphers: ["none"] }] };
+  const deps = {
+    healthCall: async () => ({ server_instance_id: SERVER, team_id: TEAM }),
+    requestCall: async (_cfg, path) => {
+      requests.push(path);
+      if (path === "/v1/capabilities") return caps;
+      const [, after, limit] = path.match(/after=(\d+)&limit=(\d+)/);
+      const messages = Array.from({ length: Number(limit) }, (_, i) =>
+        message((BigInt(after) + 1n + BigInt(i)).toString()));
+      return { next_after: messages.at(-1).server_seq, has_more: true, messages };
+    },
+    evaluateCall: async (_cfg, _caps, m) => ({ status: "importable", policy_revision: "0",
+      local_security_revision: "0", projection: { body: m.server_seq, from_agent: "a", to_agent: "b", created_at: "x" } }),
+    logApplyCall: async () => {},
+    eventCall: async () => {},
+    driverCall: async (operation, _cfg, input) => {
+      if (operation === "history-bound") {
+        return [{ type: "sync_history_bound", transport_cursor: (big + 2n).toString(),
+          held_low: big.toString(), held_low_at: null, marker: null }];
+      }
+      applied.push(input);
+      return [];
+    },
+  };
+  const result = await historyPage(config, { pageLimit: 3 }, deps);
+  assert.ok(requests.includes(`/v1/messages?after=${big - 4n}&limit=3`));
+  assert.deepEqual([result.from, result.through], [(big - 3n).toString(), (big - 1n).toString()]);
+  assert.equal(applied[0].at(-1).history_low, (big - 3n).toString());
+  assert.equal(applied[0].at(-1).next_after, (big + 2n).toString());
+});
+
+test("every storage call shares one deadline, so a busy store gives up when it passes", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-history-deadline-"));
+  const previous = process.env.AGMSG_SYNC_DRIVER;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_DRIVER; else process.env.AGMSG_SYNC_DRIVER = previous;
+    if (!root.startsWith(tmpdir())) throw new Error("unsafe test root");
+    await rm(root, { recursive: true, force: true });
+  });
+  const script = join(root, "busy.sh");
+  await writeFile(script, `#!/usr/bin/env bash\ncat > /dev/null\necho 'store is busy' >&2\nexit ${STORAGE_BUSY_EXIT}\n`);
+  await chmod(script, 0o755);
+  process.env.AGMSG_SYNC_DRIVER = script;
+  const { deps } = world({ cursor: 500, held: 400 });
+  delete deps.driverCall;                       // the real driver() path, with its budget
+  const started = Date.now();
+  await assert.rejects(() => historyPage(config, { pageLimit: 10, deadlineAt: Date.now() }, deps),
+    (error) => error.code === "storage-busy" && /the 0 s budget/u.test(error.message));
+  assert.ok(Date.now() - started < 3000, "an expired deadline does not wait");
 });
 
 test("a busy store is waited for seconds, not minutes, when a budget is given", async (t) => {
