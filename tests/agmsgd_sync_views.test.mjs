@@ -231,6 +231,24 @@ esac
   assert.match(alone.stdout, /engine inactive under systemd; run: systemctl --user restart agmsg-remote-sync-alpha\.service/);
 });
 
+test('status --json under agmsgd mode takes engine_state and engine_pid from the supervisor view and names who runs it; the other keys stay', (t) => {
+  const root = install(t, 'agmsgd');
+  writeState(root, { state: 'backoff', pid: null });
+  const json = () => JSON.parse(spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'status', '--json', 'alpha'], { env: cleanEnv({}), encoding: 'utf8' }).stdout);
+  const under = json();
+  assert.equal(under.engine_runner, 'agmsgd');
+  assert.equal(under.engine_state, 'backoff');
+  assert.equal(under.engine_pid, null);
+  for (const key of ['local_team', 'endpoint', 'state', 'refusal', 'skipped']) assert.ok(key in under, key);
+  writeState(root, { state: 'running', pid: 4242 });
+  assert.deepEqual([json().engine_state, json().engine_pid], ['running', 4242]);
+  // a state file no live supervisor wrote lately is not reported as running
+  writeState(root, { state: 'running', pid: 4242, supervisor_pid: 999999, updated_at: '2020-01-01T00:00:00.000Z' });
+  assert.equal(json().engine_state, 'unknown');
+  writeFileSync(path.join(root, 'run', 'sync-mode'), 'standalone\n');
+  assert.equal(json().engine_runner, 'standalone');
+});
+
 // ---- hand-over ----
 
 function fakeSystemctl(root) {
