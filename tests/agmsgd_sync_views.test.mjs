@@ -387,7 +387,7 @@ test('the installer picks the sync mode: agmsgd for a new install with nothing c
   assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" fresh\n\n# --- Done ---/.test(source), 'called on the fresh path');
   const home = mkdtempSync(path.join(tmpdir(), 'agmsg-home-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const pin = (dir, kind, homeDir = home) => spawnSync('bash', ['-c', `${body}\nagmsg_install_pin_sync_mode "$1" "$2"`, 'bash', dir, kind], { env: cleanEnv({ HOME: homeDir }), encoding: 'utf8' });
+  const pin = (dir, kind, homeDir = home) => spawnSync('bash', ['-c', `${body}\nagmsg_install_pin_sync_mode "$1" "$2"`, 'bash', dir, kind], { env: cleanEnv({ HOME: homeDir, CODEX_HOME: path.join(homeDir, '.codex') }), encoding: 'utf8' });
   const modeOf = (dir) => { try { return readFileSync(path.join(dir, 'run', 'sync-mode'), 'utf8').trim(); } catch { return null; } };
   const bare = () => { const d = mkdtempSync(path.join(tmpdir(), 'agmsg-bare-')); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
 
