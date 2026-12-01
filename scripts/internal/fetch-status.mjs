@@ -99,8 +99,8 @@ export function fetchLines(status) {
     "last successful round trip: none recorded yet");
   if (status.queued_error) lines.push(`queued here: could not be counted (${status.queued_error})`);
   else if (status.queued === null) lines.push("queued here: not known yet (nothing has synced)");
-  else if (status.queued === 0) lines.push("queued here: nothing; the server has every local message");
-  else lines.push(`queued here: ${status.queued} message(s) the server does not have yet`);
+  else if (status.queued === 0) lines.push("queued here: nothing waiting to be sent");
+  else lines.push(`queued here: ${status.queued} message(s) waiting to be sent`);
   return lines;
 }
 

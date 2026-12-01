@@ -84,16 +84,17 @@ bind_store() {
   bash "$SCRIPTS/send.sh" odteam alice bob "two" >/dev/null
   bash "$SCRIPTS/send.sh" odteam alice bob "three" >/dev/null
   run bash "$SCRIPTS/remote.sh" status odteam
-  has "queued here: 3 message(s) the server does not have yet"
+  has "queued here: 3 message(s) waiting to be sent"
   # The push cursor moves past the first two, as it does when they are sent.
   second="$(agmsg_sqlite "$(agmsg_db_path odteam)" "SELECT seq FROM events WHERE type='message_sent' AND body='two';" | tr -d '\r')"
   run bash "$SCRIPTS/internal/storage-sync-driver.sh" start-after odteam "$SERVER_ID" "$TEAM_ID" 1 "$second"
   [ "$status" -eq 0 ]
   run bash "$SCRIPTS/remote.sh" status odteam
-  has "queued here: 1 message(s) the server does not have yet"
+  has "queued here: 1 message(s) waiting to be sent"
   run bash "$SCRIPTS/internal/storage-sync-driver.sh" start-after odteam "$SERVER_ID" "$TEAM_ID" 1 999999
   run bash "$SCRIPTS/remote.sh" status odteam
-  has "queued here: nothing; the server has every local message"
+  has "queued here: nothing waiting to be sent"
+  lacks "the server has"
 }
 
 @test "status --json carries sync_mode and fetch for a fetch team only" {
@@ -144,4 +145,19 @@ bind_store() {
   [ "$status" -eq 0 ]
   [ "$(printf '%s' "$output" | jq -r '.queued')" = null ]
   [ ! -e "$(agmsg_db_path nosuchteam)" ]
+}
+
+@test "a status reader that fails is said so, in text and in JSON, never an empty success" {
+  set_mode from-now
+  printf 'throw new Error("reader broke");\n' > "$SCRIPTS/internal/fetch-status.mjs"
+  run bash "$SCRIPTS/remote.sh" status odteam
+  [ "$status" -eq 0 ]
+  has "fetch status could not be read:"
+  has "reader broke"
+  run bash "$SCRIPTS/remote.sh" status odteam --json
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r '.sync_mode')" = fetch ]
+  [ "$(printf '%s' "$output" | jq -r '.fetch')" = null ]
+  [ "$(printf '%s' "$output" | jq -r '.fetch_error')" != null ]
+  [[ "$(printf '%s' "$output" | jq -r '.fetch_error')" == *"reader broke"* ]]
 }

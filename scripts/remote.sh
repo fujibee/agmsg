@@ -3969,18 +3969,23 @@ _remote_status_one() {
   # A team that syncs on demand has no engine to be running or stopped, so the
   # engine rows would read as a fault ("stopped -- run: sync start"). It says how
   # it syncs and what the last round trip and the unsent count are instead.
-  local fetch_rows="" fetch_row
+  local fetch_rows="" fetch_row fetch_failed=0
   if [ "$(_remote_team_sync_mode "$team")" = fetch ]; then
     engine_state=fetch
-    fetch_rows="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/fetch-status.mjs" "$team" 2>/dev/null)" || fetch_rows=""
+    fetch_rows="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/fetch-status.mjs" "$team" 2>&1)" || fetch_failed=1
   fi
   case "$engine_state" in
     fetch)
       echo "$team	connected (syncs on demand; no engine runs) since $connected_at"
-      while IFS= read -r fetch_row; do
-        [ -n "$fetch_row" ] && echo "		$fetch_row"
-      done <<< "$fetch_rows"
-      [ -n "$fetch_rows" ] || echo "		mode: fetch (syncs on demand; no engine runs in the background)"
+      if [ "$fetch_failed" -eq 1 ]; then
+        # Not an empty answer: the reader failed, and its own words say why.
+        echo "		mode: fetch (syncs on demand; no engine runs in the background)"
+        echo "		fetch status could not be read: $(printf '%s\n' "$fetch_rows" | { grep -m1 -iE 'error' || head -n 1; } | cut -c1-200)"
+      else
+        while IFS= read -r fetch_row; do
+          [ -n "$fetch_row" ] && echo "		$fetch_row"
+        done <<< "$fetch_rows"
+      fi
       ;;
     running)
       echo "$team	connected (engine running, pid $engine_pid) since $connected_at" ;;
@@ -4232,11 +4237,15 @@ _remote_status_json_one() {
   [ ! -f "$(_remote_sync_engine_skipped "$team")" ] || skipped_raw="$(cat "$(_remote_sync_engine_skipped "$team")" 2>/dev/null || true)"
   # Only a team that syncs on demand carries sync_mode and fetch; an engine team's
   # object is exactly what it was.
-  local fetch_raw=""
+  local fetch_raw="" fetch_mode="" fetch_error=""
   if [ "$(_remote_team_sync_mode "$team")" = fetch ]; then
-    fetch_raw="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/fetch-status.mjs" "$team" --json 2>/dev/null)" || fetch_raw=""
+    fetch_mode=1
+    fetch_raw="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/fetch-status.mjs" "$team" --json 2>&1)" || {
+      fetch_error="$(printf '%s\n' "$fetch_raw" | { grep -m1 -iE 'error' || head -n 1; } | cut -c1-200)"; [ -n "$fetch_error" ] || fetch_error="the reader failed with no message"
+      fetch_raw=""
+    }
   fi
-  printf '%s' "$raw" | REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" python3 -c '
+  printf '%s' "$raw" | REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -4287,9 +4296,12 @@ status = {
     # null when none, or when the record cannot be read.
     "skipped": skipped,
 }
-if fetch is not None:
+if os.environ.get("FETCH_MODE"):
     status["sync_mode"] = "fetch"
-    status["fetch"] = {k: v for k, v in fetch.items() if k != "mode"}
+    status["fetch"] = {k: v for k, v in fetch.items() if k != "mode"} if fetch is not None else None
+    if fetch is None:
+        # the reader failed or answered nothing readable: say so, never an empty success
+        status["fetch_error"] = os.environ.get("FETCH_ERROR") or "the fetch status could not be read"
 print(json.dumps(status, sort_keys=True))
 ' "$team" "$engine_state" "$engine_pid"
 }
