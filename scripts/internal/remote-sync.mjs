@@ -76,6 +76,7 @@ function usage() {
   remote-sync.sh escrow-epoch-body --epoch N --key-id ID --recipient AGE1 --identity FILE --snapshot FILE
   remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
   remote-sync.sh once --team NAME [--limit N]
+  remote-sync.sh history --team NAME [--limit N]
   remote-sync.sh run --team NAME [--limit N] [--interval SECONDS]
   remote-sync.sh reprocess --team NAME [--limit N] [--scope malformed]
   remote-sync.sh resync --team NAME --accept-floor SEQUENCE
@@ -2589,7 +2590,7 @@ export async function driver(operation, config, input, extra = [], dependencies 
   if (!script) throw new Error("AGMSG_SYNC_DRIVER is not set");
   const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const eventCall = dependencies.eventCall ?? event;
-  const budgetMs = STORAGE_BUSY_RETRY_BUDGET_MS;
+  const budgetMs = dependencies.busyBudgetMs ?? STORAGE_BUSY_RETRY_BUDGET_MS;
   const run = () => runDriver({
     args: [script, operation, config.local_team, config.server_instance_id,
       config.remote_team_id, String(config.protocol_version), ...extra],
@@ -5714,11 +5715,163 @@ function takeEngineLifetimeLock(team) {
   process.exit(EXIT_SYNC_HELD);
 }
 
+// How long `history --before` waits for a busy store. A person is at the other
+// end, so this is seconds, not the engine's five minutes; the page is written in
+// one transaction, so giving up leaves nothing behind.
+const HISTORY_BUSY_BUDGET_MS = 10000;
+
+// One older page of a remotely synced team, fetched on request ("start from
+// now" leaves everything before the start on the server). It reads
+// GET /v1/messages like a pull and goes through the same evaluation and the same
+// storage apply, with three differences that keep it from disturbing the
+// engine: the page lies wholly below what this machine already holds, so the
+// transport cursor is handed back unchanged (the storage driver never lowers
+// it); roster and key events are left out, because applying an old one after a
+// newer one could undo it; and the lowest fetched sequence is recorded so the
+// next call walks back instead of asking for the same page.
+export async function historyPage(config, { pageLimit }, dependencies = {}) {
+  const healthCall = dependencies.healthCall ?? health;
+  const requestCall = dependencies.requestCall ?? request;
+  const driverCall = dependencies.driverCall ??
+    ((operation, cfg, input, extra) => driver(operation, cfg, input, extra, {
+      eventCall: dependencies.eventCall, busyBudgetMs: HISTORY_BUSY_BUDGET_MS }));
+  const eventCall = dependencies.eventCall ?? event;
+  const evaluateCall = dependencies.evaluateCall ?? evaluatePull;
+  const logApplyCall = dependencies.logApplyCall ?? logApplyOutcomes;
+  const readStateCycleCall = dependencies.readStateCycleCall ?? readStateCycle;
+
+  const ready = await healthCall(config.server_url, config.remote_team_id);
+  if (ready.server_instance_id !== config.server_instance_id) throw new Error("health server instance changed");
+  if (ready.team_id !== config.remote_team_id) throw new Error("health team changed");
+  const capabilities = await requestCall(config, "/v1/capabilities");
+  validateCapabilities(config, capabilities);
+
+  const [bound] = await driverCall("history-bound", config, [], []);
+  if (bound?.type !== "sync_history_bound") throw new Error("history bound is invalid");
+  sequence(bound.transport_cursor, "transport cursor");
+  // The lowest sequence whose predecessors this machine does not hold yet.
+  let top = BigInt(bound.transport_cursor) + 1n;
+  for (const held of [bound.held_low, bound.marker]) {
+    if (held === null || held === undefined) continue;
+    const value = BigInt(sequence(String(held), "held history sequence"));
+    if (value < top) top = value;
+  }
+  const floor = BigInt(capabilities.min_available_seq);
+  if (top - 1n <= floor) {
+    return floor === 0n ?
+      { outcome: "complete" } :
+      { outcome: "floor", floor: floor.toString(), since: bound.held_low_at ?? null };
+  }
+  const after = top - 1n - BigInt(pageLimit) > floor ? top - 1n - BigInt(pageLimit) : floor;
+  const count = Number(top - 1n - after);
+  const page = await requestCall(config, `/v1/messages?after=${after}&limit=${count}`);
+  sequence(page.next_after, "next_after");
+  if (!Array.isArray(page.messages) || page.messages.length < 1 || page.messages.length > count ||
+      typeof page.has_more !== "boolean") {
+    throw new Error("history page is invalid");
+  }
+  let expected = after + 1n;
+  for (const message of page.messages) {
+    sequence(message.server_seq, "message server_seq");
+    if (BigInt(message.server_seq) !== expected) throw new Error("history page sequence is not contiguous");
+    expected += 1n;
+  }
+  if (page.next_after !== page.messages.at(-1).server_seq) throw new Error("history page cursor is inconsistent");
+
+  const records = [];
+  let left = 0;
+  for (const message of page.messages) {
+    const record = { type: "sync_pull_message", ...message, ...(await evaluateCall(config, capabilities, message)) };
+    if (record.projection?.kind) { left += 1; continue; }
+    records.push(record);
+  }
+  // The cursor record is required by the apply and is the cursor already held,
+  // so the apply leaves the transport cursor where it is.
+  const applied = await driverCall("apply", config,
+    [...records, { type: "sync_pull_cursor", next_after: bound.transport_cursor }], []);
+  await logApplyCall(config, records, applied);
+  await driverCall("history-mark", config, [], [(after + 1n).toString()]);
+  await eventCall("history.fetched", { after: after.toString(), through: (top - 1n).toString(),
+    messages: page.messages.length, left_out: left });
+  let readMarks = true;
+  try {
+    // Messages read elsewhere arrive unread here until the read state is
+    // applied to them.
+    await readStateCycleCall(config, 1000, { eventCall });
+  } catch (error) {
+    readMarks = false;
+    await eventCall("history.read-state-failed", { message: error.message });
+  }
+  return { outcome: "fetched", fetched: records.filter((r) => r.status === "importable").length,
+    from: (after + 1n).toString(), through: (top - 1n).toString(),
+    more: after > floor, readMarks };
+}
+
+// `history --team NAME`: stdout carries one line, `fetched=N` (N messages added),
+// and everything a person should read goes to stderr. A team with no server
+// binding is a stated no-op, not a failure.
+async function historyCommand(team, args) {
+  const pageLimit = Number(args.limit ?? 100);
+  if (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 1000) throw new Error("limit must be 1..1000");
+  const say = (text) => process.stderr.write(`agmsg: history --before: ${text}\n`);
+  const quiet = async (name, fields = {}) => {
+    if (!process.env.AGMSG_SYNC_LOG_FILE) return;
+    await appendFile(process.env.AGMSG_SYNC_LOG_FILE,
+      `${JSON.stringify({ at: new Date().toISOString(), event: name, ...fields })}\n`, { encoding: "utf8", mode: 0o600 });
+  };
+  let stored;
+  try {
+    stored = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+      await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false)));
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+    stored = null;
+  }
+  if (!stored?.remote_binding) {
+    say("this team is not synced with a server, so there is no older history to fetch");
+    process.stdout.write("fetched=0\n");
+    return;
+  }
+  if (stored.remote_binding.disconnected_at) {
+    say("this team is disconnected from its server, so there is no older history to fetch");
+    process.stdout.write("fetched=0\n");
+    return;
+  }
+  const config = await loadConfig(team);
+  let result;
+  try {
+    result = await historyPage(config, { pageLimit }, { eventCall: quiet });
+  } catch (error) {
+    if (error?.code === "storage-busy") {
+      say("another process holds this team's store right now; nothing was fetched or written, try again shortly");
+      process.stdout.write("fetched=0\n");
+      return;
+    }
+    // Exit 14 is "the loaded storage driver has no such operation".
+    if (error?.driverExitCode === 14) {
+      throw new Error("this team's storage driver cannot fetch older history yet (only the sqlite driver can)");
+    }
+    throw error;
+  }
+  if (result.outcome === "complete") {
+    say("nothing older: this machine holds the team's history from its first message");
+  } else if (result.outcome === "floor") {
+    const since = result.since ? ` ${String(result.since).slice(0, 10)}` : "";
+    say(`history before${since || " the oldest message held here"} is no longer on the server (retention floor ${result.floor})`);
+  } else {
+    say(`fetched ${result.fetched} older message(s), server sequence ${result.from}..${result.through}` +
+      (result.more ? "; run it again for the page before" : "; that is as far back as the server keeps"));
+    if (!result.readMarks) say("read marks were not refreshed, so some of these may show as unread until the next sync");
+  }
+  process.stdout.write(`fetched=${result.fetched ?? 0}\n`);
+}
+
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
-        "verify-age-handoff", "install-age-handoff-identities", "once", "run", "reprocess", "resync",
+        "verify-age-handoff", "install-age-handoff-identities", "once", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint",
         "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
     throw new Error(usage());
@@ -5742,6 +5895,7 @@ async function main() {
   // the old address, and loadConfig refuses exactly that mismatch.
   if (command === "set-endpoint") { await setEndpoint(args); return; }
   const team = requireName(args.team, "team");
+  if (command === "history") { await historyCommand(team, args); return; }
   if (command === "run") { refuseWhenAgmsgdRunsSync(team); takeEngineLifetimeLock(team); }
   const limit = Number(args.limit ?? 100);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
