@@ -2311,7 +2311,7 @@ export function storageDriverExitGraceMs(busyTimeoutEnv = process.env.AGMSG_BUSY
 }
 
 function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
-  holdsRegistryLock = false, onNotice = null, busyTimeoutMs = null }) {
+  holdsRegistryLock = false, onNotice = null }) {
   return new Promise((resolve, reject) => {
     const childEnvironment = { ...process.env };
     delete childEnvironment.AGMSG_SYNC_TOKEN;
@@ -2329,9 +2329,6 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
     // comment rather than in the function. Naming the single variable keeps the
     // guarantee where it can be checked.
     if (rosterFile) childEnvironment.AGMSG_SYNC_LOCAL_ROSTER_FILE = rosterFile;
-    // The second named value: how long the child's own store waits on a lock
-    // (its sqlite busy timeout), so a caller with a deadline can bound one call.
-    if (busyTimeoutMs !== null) childEnvironment.AGMSG_BUSY_TIMEOUT = String(Math.max(0, Math.floor(busyTimeoutMs)));
     // The staged input, and the ONE place that undoes it. Whatever part of the
     // staging exists when something goes wrong -- a directory and no descriptor,
     // both, or neither -- this is what puts it back, and it is the only thing
@@ -2602,8 +2599,18 @@ export async function driver(operation, config, input, extra = [], dependencies 
   const deadlineError = (reason) => Object.assign(
     new Error(`storage sync ${operation} for team '${config.local_team}': ${reason}`),
     { code: "storage-busy", retryable: true });
-  const run = () => runDriver({
-    busyTimeoutMs: deadlineAt === null ? null : Math.min(5000, Math.max(0, deadlineAt - Date.now())),
+  // runDriver copies the environment when it is called, so the cap on the child's
+  // store wait is set around that one call and put back at once; runDriver itself
+  // takes no environment parameter (the secret boundary stays a single named value).
+  const run = () => {
+    if (deadlineAt === null) return start();
+    const previous = process.env.AGMSG_BUSY_TIMEOUT;
+    process.env.AGMSG_BUSY_TIMEOUT = String(Math.min(5000, Math.max(0, Math.floor(deadlineAt - Date.now()))));
+    try { return start(); } finally {
+      if (previous === undefined) delete process.env.AGMSG_BUSY_TIMEOUT; else process.env.AGMSG_BUSY_TIMEOUT = previous;
+    }
+  };
+  const start = () => runDriver({
     args: [script, operation, config.local_team, config.server_instance_id,
       config.remote_team_id, String(config.protocol_version), ...extra],
     label: "storage sync",
