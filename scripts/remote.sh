@@ -4328,23 +4328,17 @@ _remote_status_json_one() {
   fi
   # Under agmsgd mode the engine is agmsgd's: its state and pid come from the supervisor's
   # state file (the source `sync status` reads), and engine_runner names who runs it.
-  local runner=""
+  local runner="" view_json=""
   if [ -z "$fetch_mode" ]; then
     if [ "$(_remote_sync_mode)" = agmsgd ]; then
       runner=agmsgd
-      local view_json
+      # Read by the one python below, which also builds the object: no extra process.
       view_json="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" json "$team" 2>/dev/null)" || view_json=""
-      if [ -n "$view_json" ]; then
-        engine_state="$(printf '%s' "$view_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["engine_state"])' 2>/dev/null)" || engine_state=unknown
-        engine_pid="$(printf '%s' "$view_json" | python3 -c 'import json,sys; v=json.load(sys.stdin)["engine_pid"]; print("" if v is None else v)' 2>/dev/null)" || engine_pid=""
-      else
-        engine_state=unknown; engine_pid=""
-      fi
     else
       runner=standalone
     fi
   fi
-  printf '%s' "$raw" | ENGINE_RUNNER="$runner" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+  printf '%s' "$raw" | ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -4358,6 +4352,15 @@ if not isinstance(binding, dict) or not binding.get("connected_at"):
     sys.exit(1)
 state = "disconnected" if binding.get("disconnected_at") else "active"
 engine_pid = int(engine_pid_text) if engine_pid_text else None
+if os.environ.get("ENGINE_RUNNER") == "agmsgd":
+    # agmsgd runs the engine: state and pid are the supervisor view values (unknown when the
+    # view could not be read), not the unit or pidfile ones.
+    try:
+        view = json.loads(os.environ.get("VIEW_JSON") or "null")
+        engine_state = str(view["engine_state"])
+        engine_pid = view["engine_pid"] if isinstance(view["engine_pid"], int) else None
+    except Exception:
+        engine_state, engine_pid = "unknown", None
 if state == "disconnected":
     engine_state = "stopped"
     engine_pid = None
