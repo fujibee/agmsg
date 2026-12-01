@@ -145,7 +145,12 @@ _backup_fixture() {   # a real install's layout: db/teams/run are symlinks
   [ -f "$fresh_state/run/remote-credentials/duetteam/key" ]
   # go-rwx kept on the restored credential/trust/remote-sync directories.
   for d in "$SKILL_DIR/run/remote-credentials/duetteam" "$SKILL_DIR/db/remote-sync"; do
-    [ "$(stat -f '%OLp' "$d" 2>/dev/null || stat -c '%a' "$d")" = "700" ]
+    # GNU `stat -f` means "filesystem status", not BSD's "use this format":
+    # it treats '%OLp' as a second FILE argument and fails, but only after
+    # already printing filesystem info to stdout -- so GNU must be tried
+    # FIRST, with its own stdout also silenced on failure, or a `||`
+    # fallback's output gets the GNU attempt's garbage prepended to it.
+    [ "$(stat -c '%a' "$d" 2>/dev/null || stat -f '%OLp' "$d" 2>/dev/null)" = "700" ]
   done
 }
 
