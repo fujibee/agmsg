@@ -4235,6 +4235,7 @@ export const ESCROW_SYNC_INSTALLED = 10;
 // The engine ends with this status when the team has no sync configuration yet, so
 // a supervisor can tell "waiting for unlock" from a crash by the exit status alone.
 export const EXIT_SYNC_CONFIG_MISSING = 12;
+export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
 const SYNC_CONFIG_MISSING = "sync-config-missing";
 export const KEY_IMPORT_REQUIRED = "key-import-required";
 
@@ -5645,6 +5646,21 @@ export async function escrowOpenBundle(args) {
   await writeFile(resolve(args.out), `${text.trim()}\n`, { mode: 0o600, flag: "wx" });
 }
 
+// Under agmsgd mode agmsgd runs the engine (it sets AGMSG_SYNC_SUPERVISED when it
+// does). An engine started any other way (a session start, a user unit, an old script)
+// would be a second writer, so it ends here and says who runs sync now.
+function refuseWhenAgmsgdRunsSync(team) {
+  if (process.env.AGMSG_SYNC_SUPERVISED === "agmsgd") return;
+  let mode = "";
+  try { mode = readFileSync(join(resolve(dirname(fileURLToPath(import.meta.url)), "..", ".."), "run", "sync-mode"), "utf8").split("\n")[0].trim(); } catch { /* no file: standalone */ }
+  if (mode !== "agmsgd") return;
+  const lines = [`agmsg: sync for team '${team}' is run by agmsgd (sync mode agmsgd); this engine was started another way and is ending.`,
+    `  See: remote.sh sync status ${team}    Run it yourself again: remote.sh sync mode standalone`];
+  if (process.env.INVOCATION_ID) lines.push(`  This was started by a systemd unit; stop it respawning: systemctl --user disable --now agmsg-remote-sync-${team}.service`);
+  process.stderr.write(`${lines.join("\n")}\n`);
+  process.exit(EXIT_SYNC_RUNS_UNDER_AGMSGD);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
@@ -5673,6 +5689,7 @@ async function main() {
   // the old address, and loadConfig refuses exactly that mismatch.
   if (command === "set-endpoint") { await setEndpoint(args); return; }
   const team = requireName(args.team, "team");
+  if (command === "run") refuseWhenAgmsgdRunsSync(team);
   const limit = Number(args.limit ?? 100);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
   // The long-running engine (every command but the one-off ones below) may start
