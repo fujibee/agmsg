@@ -1719,6 +1719,7 @@ const readStateHarness = (members, localAgents, events) => {
     },
     eventCall: async (name, value) => { events.push([name, value]); },
     localAgentsCall: async () => localAgents,
+    rosterNoticeMemo: new Map(),
   };
 };
 
@@ -1789,6 +1790,47 @@ test("read-state compares members by id: a renamed or departed seat is not missi
   });
   await readStateCycle(config, 100, caughtUp);
   assert.deepEqual(quiet.filter(([name]) => name === "roster.incomplete"), []);
+});
+
+test("roster.incomplete is logged once per change of the missing set, not every cycle", async () => {
+  const events = [];
+  const memo = new Map();
+  const run = async (localAgents) => {
+    const harness = readStateHarness(threeMembers, localAgents, events);
+    harness.rosterNoticeMemo = memo;
+    await readStateCycle(config, 100, harness);
+  };
+  const notices = () => events.filter(([name]) =>
+    name === "roster.incomplete" || name === "roster.caught-up");
+  // The same gap for three cycles: one line.
+  await run(["masa-claude"]);
+  await run(["masa-claude"]);
+  await run(["masa-claude"]);
+  assert.equal(notices().length, 1);
+  assert.deepEqual(notices()[0], ["roster.incomplete",
+    { server_members: 3, local_members: 1, missing: ["masa-codex", "masa-grok"] }]);
+  // The set changes: one more line, with the new set.
+  await run(["masa-claude", "masa-codex"]);
+  await run(["masa-claude", "masa-codex"]);
+  assert.equal(notices().length, 2);
+  assert.deepEqual(notices()[1][1].missing, ["masa-grok"]);
+  // Caught up: one line saying so, then quiet.
+  await run(threeMembers.map((member) => member.name));
+  await run(threeMembers.map((member) => member.name));
+  assert.equal(notices().length, 3);
+  assert.deepEqual(notices()[2], ["roster.caught-up", { server_members: 3, local_members: 3 }]);
+  // A gap that comes back is reported again.
+  await run(["masa-claude"]);
+  assert.equal(notices().length, 4);
+  assert.equal(notices()[3][0], "roster.incomplete");
+});
+
+test("a machine that never had a gap never logs roster.caught-up", async () => {
+  const events = [];
+  const harness = readStateHarness(threeMembers, threeMembers.map((member) => member.name), events);
+  await readStateCycle(config, 100, harness);
+  await readStateCycle(config, 100, harness);
+  assert.deepEqual(events.filter(([name]) => name.startsWith("roster.")), []);
 });
 
 test("localMemberIds reads the roster's ids and the journal's departures, and gives up on anything unreadable", async () => {
