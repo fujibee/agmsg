@@ -5235,6 +5235,10 @@ _REMOTE_FETCH_LOCK_TOKEN=""
 # holder that is gone). `ln` fails when the lock is already there.
 _remote_fetch_lock_write() {   # <lock> <team> -> 0 when this process now holds it
   local lock="$1" team="$2" started tmp="$1.$$.tmp" rc=0
+  # `ln` into a directory (or a symlink to one) would put the link INSIDE it and
+  # succeed, so every fetch could "hold" a lock nobody else sees. Only a regular
+  # file, or nothing, is a lock path.
+  if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then return 2; fi
   started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   _REMOTE_FETCH_LOCK_TOKEN="$$.$RANDOM$RANDOM$RANDOM"
   ( umask 077
@@ -5280,8 +5284,13 @@ _remote_fetch_lock_token_of() {   # <lock> -> the token recorded in it, or nothi
 }
 
 _remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (said on stderr)
-  local team="$1" lock="$2" takeover="$2.takeover" age stale_token
-  if _remote_fetch_lock_write "$lock" "$team"; then return 0; fi
+  local team="$1" lock="$2" takeover="$2.takeover" age stale_token wrote=0
+  _remote_fetch_lock_write "$lock" "$team" || wrote=$?
+  if [ "$wrote" -eq 0 ]; then return 0; fi
+  if [ "$wrote" -eq 2 ]; then
+    echo "agmsg: the fetch lock path for team '$team' is not a regular file ($lock); nothing was sent or fetched. Remove it and run the command again." >&2
+    return 2
+  fi
   if _remote_fetch_lock_held "$lock" "$team"; then
     echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
     return 1
@@ -5349,7 +5358,10 @@ cmd_fetch() {
 
   mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || { echo "agmsg: could not create the run directory for the fetch lock" >&2; exit 1; }
   lock="$(_remote_fetch_lock_file "$team")"
-  _remote_fetch_lock_take "$team" "$lock" || exit 75
+  rc=0
+  _remote_fetch_lock_take "$team" "$lock" || rc=$?
+  if [ "$rc" -eq 2 ]; then exit 1; fi
+  if [ "$rc" -ne 0 ]; then exit 75; fi
   # shellcheck disable=SC2064
   trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN")" EXIT INT TERM
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-out.XXXXXX")"

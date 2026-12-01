@@ -4346,6 +4346,23 @@ pushed_with() {
   [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.$$.tmp" ]
 }
 
+@test "remote fetch: a lock path that is a directory, or a symlink to one, is refused with a reason and nothing is linked inside it" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run"
+  mkdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 1 ]
+  grep -qF "is not a regular file" <<<"$output"
+  [ -z "$(ls -A "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock")" ]
+  rmdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  mkdir "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 1 ]
+  grep -qF "is not a regular file" <<<"$output"
+  [ -z "$(ls -A "$BATS_TEST_TMPDIR/elsewhere")" ]
+}
+
 @test "remote fetch: the takeover of a stale lock is refused when another taker holds the takeover directory, and a stale one is cleared" {
   fetch_team
   mkdir -p "$TEST_SKILL_DIR/run"

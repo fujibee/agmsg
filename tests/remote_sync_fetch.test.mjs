@@ -102,3 +102,44 @@ test('a stop request (SIGTERM or SIGINT) expires the round trip the same way, an
   const response = await requestIdentity(`http://127.0.0.1:${second.address().port}/`, {});
   assert.equal(response.statusCode ?? response.status, 200);
 });
+
+test('a busy storage driver is not retried once the round trip has expired: only a call already running is waited for', async (t) => {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync, chmodSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { driver } = await import('../scripts/internal/remote-sync.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'agmsg-busy-'));
+  t.after(() => { stopRoundTripDeadline(); rmSync(dir, { recursive: true, force: true }); delete process.env.AGMSG_SYNC_DRIVER; });
+  const counter = path.join(dir, 'attempts');
+  const script = path.join(dir, 'driver.sh');
+  // Every call is "busy" (exit 11) and counts itself.
+  writeFileSync(script, `#!/usr/bin/env bash\necho x >> '${counter}'\nexit 11\n`);
+  chmodSync(script, 0o755);
+  process.env.AGMSG_SYNC_DRIVER = script;
+  startRoundTripDeadline(null);
+  await assert.rejects(
+    driver('prepare', { local_team: 'od', server_instance_id: 's', remote_team_id: 't', protocol_version: 1 }, [], [],
+      { eventCall: async () => {}, sleepCall: async () => { expireRoundTrip('the round trip did not finish within 1s'); } }),
+    (error) => error.code === 'round-trip-deadline');
+  assert.equal(readFileSync(counter, 'utf8').trim().split('\n').length, 1, 'a new storage call started after the bound');
+});
+
+test('the round trip bound also caps the busy wait: a busy store is not waited on past the bound', async (t) => {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync, chmodSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { driver } = await import('../scripts/internal/remote-sync.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'agmsg-busy-cap-'));
+  t.after(() => { stopRoundTripDeadline(); rmSync(dir, { recursive: true, force: true }); delete process.env.AGMSG_SYNC_DRIVER; });
+  const counter = path.join(dir, 'attempts');
+  const script = path.join(dir, 'driver.sh');
+  writeFileSync(script, `#!/usr/bin/env bash\necho x >> '${counter}'\nexit 11\n`);
+  chmodSync(script, 0o755);
+  process.env.AGMSG_SYNC_DRIVER = script;
+  startRoundTripDeadline(2);
+  const started = Date.now();
+  await assert.rejects(driver('prepare', { local_team: 'od', server_instance_id: 's', remote_team_id: 't', protocol_version: 1 }, [], [],
+    { eventCall: async () => {} }));
+  assert.ok(Date.now() - started < 6000, 'the busy wait outlived the bound');
+  assert.ok(readFileSync(counter, 'utf8').trim().split('\n').length <= 3);
+});

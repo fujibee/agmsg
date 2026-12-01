@@ -1808,11 +1808,12 @@ function endpoint(base, path) {
 // starts, so the round trip ends at its next network call. A running storage or
 // roster driver is never cut: it finishes, which is why the round trip can end a
 // little after its bound but never leaves a driver (and its locks) behind.
-const roundTrip = { controller: null, expired: false, reason: "", timer: null };
+const roundTrip = { controller: null, expired: false, reason: "", timer: null, deadlineAt: null };
 export function roundTripExpired() { return roundTrip.expired; }
 export function startRoundTripDeadline(seconds) {
   roundTrip.controller = new AbortController();
   roundTrip.expired = false; roundTrip.reason = "";
+  roundTrip.deadlineAt = seconds === null ? null : Date.now() + seconds * 1000;
   if (seconds !== null) {
     roundTrip.timer = setTimeout(() => expireRoundTrip(`the round trip did not finish within ${seconds}s`), seconds * 1000);
   }
@@ -1824,7 +1825,7 @@ export function expireRoundTrip(reason) {
 }
 export function stopRoundTripDeadline() {
   if (roundTrip.timer) clearTimeout(roundTrip.timer);
-  roundTrip.timer = null; roundTrip.controller = null;
+  roundTrip.timer = null; roundTrip.controller = null; roundTrip.deadlineAt = null;
 }
 function withRoundTrip(signal) {
   if (!roundTrip.controller) return signal;
@@ -2618,14 +2619,19 @@ const STORAGE_BUSY_RETRY_BUDGET_MS = 300000;
 export async function driver(operation, config, input, extra = [], dependencies = {}) {
   const script = process.env.AGMSG_SYNC_DRIVER;
   if (!script) throw new Error("AGMSG_SYNC_DRIVER is not set");
-  const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  // The wait between busy retries ends early when the round trip's bound passes.
+  const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    roundTrip.controller?.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  }));
   const eventCall = dependencies.eventCall ?? event;
   const budgetMs = dependencies.busyBudgetMs ?? STORAGE_BUSY_RETRY_BUDGET_MS;
   // A caller that must finish by a wall-clock time passes `deadlineAt` (ms since
   // the epoch). It then bounds every call by real elapsed time, not by the sum of
   // the waits: each call's store wait is capped at what is left, and no retry
   // starts or sleeps past it.
-  const deadlineAt = dependencies.deadlineAt ?? null;
+  // A bounded round trip is such a caller: its bound caps each store wait too.
+  const deadlineAt = dependencies.deadlineAt ?? roundTrip.deadlineAt ?? null;
   const deadlineError = (reason) => Object.assign(
     new Error(`storage sync ${operation} for team '${config.local_team}': ${reason}`),
     { code: "storage-busy", retryable: true });
@@ -2659,6 +2665,9 @@ export async function driver(operation, config, input, extra = [], dependencies 
   // last statement was the busy one -- the operation returned at that point.
   let waitedMs = 0;
   for (let attempt = 1; ; attempt += 1) {
+    // A bounded round trip that has expired starts no new driver call: only a call
+    // already running is waited for.
+    if (roundTrip.expired) throw Object.assign(new Error(roundTrip.reason), { code: "round-trip-deadline" });
     if (deadlineAt !== null && Date.now() >= deadlineAt) {
       throw deadlineError("the store did not come free before this command's deadline; nothing was started");
     }
