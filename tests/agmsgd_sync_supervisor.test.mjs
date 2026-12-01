@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -493,4 +493,26 @@ test('a restart file ends the running engine and starts a fresh one, once per re
   h.advance(10_000);
   await h.supervisor.pollOnce();
   assert.equal(h.spawned.length, 2, 'the same request is not served twice');
+});
+
+test('a hold request while an engine started outside agmsgd lives is shown as held_elsewhere and nothing is killed', async (t) => {
+  const h = harness(t, { supervisor: { cmdlineOf: () => 'node remote-sync.mjs run --team alpha' } });
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.pid'), '777\n');
+  h.alive.add(777);
+  mkdirSync(path.join(h.root, 'run', 'sync-supervisor'), { recursive: true });
+  writeFileSync(supervisorHoldPath(h.root, 'alpha'), 'held\n');
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'held_elsewhere');
+  assert.match(h.state().reason, /pid 777.*still running/);
+  assert.equal(h.spawned.length, 0);
+});
+
+test('restart_served names the request an engine was started for', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  writeFileSync(supervisorRestartPath(h.root, 'alpha'), 'now\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(0);
+  await h.supervisor.pollOnce();
+  assert.equal(h.file().restart_served, statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs);
 });

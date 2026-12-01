@@ -3010,7 +3010,7 @@ _remote_record_ca_paths() {
   [ -n "$curl_ca$node_ca" ] || return 0
   file="$CONNECTION_ROOT/run/remote-sync.$team.ca.json"
   case "$curl_ca$node_ca" in
-    *'"'*|*'\\'*) return 0 ;;
+    *'"'*|*'\'*) return 0 ;;
   esac
   case "$curl_ca" in ''|/*) ;; *) curl_ca="" ;; esac
   case "$node_ca" in ''|/*) ;; *) node_ca="" ;; esac

@@ -173,3 +173,28 @@ test('recording the CA paths writes paths only, skips a relative or odd path, an
   record({ CURL_CA_BUNDLE: '/etc/ca/"x.pem' });
   assert.equal(existsSync(file), false, 'a quote is not recorded');
 });
+
+test('a single backslash in a CA path is not recorded, so the record is never invalid JSON', (t) => {
+  const root = install(t, null);
+  const source = readFileSync(path.join(REPO, 'scripts', 'remote.sh'), 'utf8');
+  const start = source.indexOf('_remote_record_ca_paths() {');
+  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  spawnSync('bash', ['-c', `CONNECTION_ROOT="$1"; ${body}\n_remote_record_ca_paths alpha`, 'bash', root], { env: cleanEnv({ CURL_CA_BUNDLE: '/etc/ca/a\\z.pem' }), encoding: 'utf8' });
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.ca.json')), false);
+});
+
+test('a restart is reported done only for an engine started for that request, never for the old one still running', (t) => {
+  const root = install(t, 'agmsgd');
+  writeState(root);
+  const result = view(root, 'restart');
+  assert.equal(result.status, 1, 'no supervisor consumed the request');
+  assert.match(result.stderr, /has not started sync/);
+});
+
+test('a stop while an engine started outside agmsgd still runs is answered with that fact, not as stopped', (t) => {
+  const root = install(t, 'agmsgd');
+  writeState(root, { state: 'held_elsewhere', pid: null, reason: 'stop requested, but an engine for this team (pid 777) was started outside agmsgd and is still running; agmsgd does not stop it' });
+  const result = view(root, 'stop');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /not stopped:.*pid 777/);
+});

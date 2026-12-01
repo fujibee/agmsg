@@ -213,7 +213,7 @@ export function createSyncSupervisor({
         pid: entry.pid, started_at: entry.startedAt === null ? null : iso(entry.startedAt),
         restarts: entry.restarts, failures: entry.failures,
         next_retry_at: entry.nextRetryAt > t ? iso(entry.nextRetryAt) : null,
-        last_progress_at: entry.lastProgressAt, updated_at: iso(t), supervisor_pid: process.pid,
+        last_progress_at: entry.lastProgressAt, restart_served: entry.restartServed ?? null, updated_at: iso(t), supervisor_pid: process.pid,
       });
     } catch (error) { log(`sync: could not write the state of ${entry.team}: ${error.message}`); }
   }
@@ -348,7 +348,7 @@ export function createSyncSupervisor({
     // cannot run as an `error` event on the next tick, not as an exception, and an
     // `error` event nobody listens to ends the whole daemon.
     entry.child = child; entry.pid = Number.isInteger(child.pid) ? child.pid : null; entry.startedAt = now(); entry.killAt = null;
-    entry.restarts += 1; entry.stopRequested = false;
+    entry.restarts += 1; entry.stopRequested = false; entry.restartServed = entry.restartSeen ?? null;
     child.on?.("exit", (code, signal) => onExit(entry, child, code, signal));
     child.on?.("error", error => onExit(entry, child, null, `error:${error.code ?? "spawn"}`));
     // The pidfile is what makes this engine this team's one engine. If it cannot be
@@ -428,8 +428,17 @@ export function createSyncSupervisor({
     const entry = record(team);
     const t = now();
     if (existsSync(supervisorHoldPath(installRoot, team))) {
-      if (entry.child) terminate(entry);
-      else if (entry.state !== "held") setState(entry, "held", "stopped on request; run remote.sh sync start to run it again");
+      if (entry.child) { terminate(entry); return; }
+      // An engine started outside agmsgd is not ours to end here (handing those over is a
+      // separate step): the stop request is answered with that fact, never with "stopped".
+      const foreign = heldElsewhere(team, entry);
+      if (foreign !== null) {
+        entry.foreignPid = foreign;
+        setState(entry, "held_elsewhere", `stop requested, but an engine for this team (pid ${foreign}) was started outside agmsgd and is still running; agmsgd does not stop it`);
+        return;
+      }
+      entry.foreignPid = null;
+      if (entry.state !== "held") setState(entry, "held", "stopped on request; run remote.sh sync start to run it again");
       else persist(entry);
       return;
     }

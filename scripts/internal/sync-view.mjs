@@ -7,7 +7,7 @@
 //
 // Exit 0 when the asked state is reached or shown, 1 when it is not, 2 for a bad call.
 
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { supervisorHoldPath, supervisorRestartPath, supervisorStatePath } from "../daemon/sync-supervisor.mjs";
@@ -46,7 +46,8 @@ function say(state) {
 }
 
 const NOT_RUNNING = team => [
-  `agmsg: agmsgd is not running, so nothing is syncing team '${team}'.`,
+  `agmsg: agmsgd is not running, so agmsgd is not syncing team '${team}'.`,
+  "  An engine started another way may still be running: check remote.sh status.",
   "  Start it with: agmsg daemon start",
   "  or run the engine without it with: remote.sh sync mode standalone",
 ].join("\n");
@@ -81,17 +82,26 @@ async function main() {
   mkdirSync(dirname(holdPath), { recursive: true, mode: 0o700 });
   if (action === "stop") {
     writeFileSync(holdPath, `${new Date().toISOString()}\n`, { mode: 0o600 });
-    if (!running) { process.stdout.write(`Sync for '${team}' is held; agmsgd is not running, so nothing is syncing it.\n`); return 0; }
-    const result = await waitFor(team, s => s.state === "held" || s.state === "stopped");
+    if (!running) { process.stdout.write(`Sync for '${team}' is held for agmsgd; agmsgd is not running, so this did not stop anything. An engine started another way may still be running: check remote.sh status.\n`); return 1; }
+    const result = await waitFor(team, s => s.state === "held" || s.state === "stopped" || s.state === "held_elsewhere");
+    if (result.state?.state === "held_elsewhere" && fresh(result.state)) {
+      process.stderr.write(`agmsg: not stopped: ${result.state.reason}\n`);
+      return 1;
+    }
     process.stdout.write(result.ok ? `Sync for '${team}' is stopped; it stays stopped until: remote.sh sync start ${team}\n`
       : `agmsg: the request to stop '${team}' is recorded, and agmsgd has not confirmed it yet (${result.state ? say(result.state) : "no state"}).\n`);
     return result.ok ? 0 : 1;
   }
   rmSync(holdPath, { force: true });
-  if (action === "restart") writeFileSync(restartPath, `${new Date().toISOString()}\n`, { mode: 0o600 });
+  let generation = null;
+  if (action === "restart") {
+    writeFileSync(restartPath, `${new Date().toISOString()}\n`, { mode: 0o600 });
+    generation = statSync(restartPath).mtimeMs;
+  }
   if (!running) { process.stderr.write(`${NOT_RUNNING(team)}\n`); return 1; }
-  const since = Date.now();
-  const result = await waitFor(team, s => s.state === "running" && s.pid && (action === "start" || Date.parse(s.started_at) >= since - 1000));
+  // A restart is done only when the supervisor says it started an engine for THIS request
+  // (restart_served is the request file's mtime it acted on), not when an old one still runs.
+  const result = await waitFor(team, s => s.state === "running" && s.pid && (generation === null || s.restart_served === generation));
   if (result.ok) { process.stdout.write(`Sync for '${team}' is running under agmsgd (pid ${result.state.pid}).\n`); return 0; }
   process.stderr.write(`agmsg: agmsgd has not started sync for '${team}': ${result.state ? say(result.state) : "no state yet"}\n`);
   return 1;
