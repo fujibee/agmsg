@@ -1,0 +1,117 @@
+// The lifetime lock of a team's sync engine: the one place that says "an engine for this
+// team is running", taken by the engine itself for as long as it runs. Whoever starts an
+// engine (agmsgd's supervisor, a session start, a unit, an old script that reaches this
+// code) meets the same rule, and an engine that cannot take it ends instead of becoming
+// a second writer. Pid files and "is one running" checks before a start stay as they are
+// but are no longer what keeps two engines apart.
+//
+// The record names the engine (pid, start time, command) and, when agmsgd started it,
+// that agmsgd (pid, start time), so a new agmsgd can end only the engine its own previous
+// run started, and never an engine that is not its own.
+
+import { linkSync, mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { hostname } from "node:os";
+import { join } from "node:path";
+
+export const EXIT_SYNC_HELD = 14;
+const TAKEOVER_STALE_MS = 30_000;
+const UNREADABLE_GRACE_MS = 10_000;
+
+export function engineLockPath(runDir, team) { return join(runDir, `remote-sync.${team}.lifetime`); }
+
+export function defaultIsAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
+}
+
+export function defaultCmdline(pid) {
+  try {
+    if (process.platform === "linux") return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim();
+    if (process.platform === "win32") return "";
+    return execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 }).trim();
+  } catch { return ""; }
+}
+
+function readRecord(path) {
+  try { const value = JSON.parse(readFileSync(path, "utf8")); return value && typeof value === "object" ? value : null; } catch { return null; }
+}
+
+// An engine command line names remote-sync.mjs, then `run`, and carries `--team <team>`
+// as its own arguments; other options (--interval, --limit) may come before or after. A
+// command line that cannot be read (Windows, a sandbox) is taken as a match: a live pid is
+// treated as the holder rather than risk a second writer.
+export function isEngineCommand(command, team) {
+  if (command === "") return true;
+  const words = command.split(/\s+/u).filter(Boolean);
+  const script = words.findIndex(word => word.endsWith("remote-sync.mjs"));
+  if (script < 0 || words[script + 1] !== "run") return false;
+  for (let i = script + 2; i < words.length; i += 1) {
+    if (words[i] === "--team") return words[i + 1] === team;
+    if (words[i].startsWith("--team=")) return words[i] === `--team=${team}`;
+  }
+  return false;
+}
+
+// The record's engine is alive and is still this team's engine (not a reused pid).
+export function liveHolder(record, team, { isAlive = defaultIsAlive, cmdlineOf = defaultCmdline } = {}) {
+  if (!record || !Number.isInteger(record.pid) || record.pid <= 1) return false;
+  return isAlive(record.pid) && isEngineCommand(cmdlineOf(record.pid), team);
+}
+
+// Takes the lock or says who holds it. A record whose engine is gone (killed, a crash, a
+// hard kill with no cleanup) is stale and is replaced; two contenders replacing it at once
+// are serialised by a short-lived directory, so only one of them wins.
+export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = defaultIsAlive, cmdlineOf = defaultCmdline, now = Date.now, pid = process.pid }) {
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  const path = engineLockPath(runDir, team);
+  const token = randomBytes(12).toString("hex");
+  const mine = {
+    format: 1, team, pid, token, host: hostname(), started_at: new Date(now()).toISOString(),
+    command: `remote-sync.mjs run --team ${team}`, supervisor,
+  };
+  // The record is written to its own file first and published with link(2), which fails if
+  // the lock exists: a lock is never visible empty or half written, so a second contender
+  // can never mistake a record being created for a stale one.
+  const publish = () => {
+    const staged = `${path}.${pid}.${token}.tmp`;
+    writeFileSync(staged, `${JSON.stringify(mine)}\n`, { mode: 0o600 });
+    try { linkSync(staged, path); return true; }
+    catch (error) { if (error?.code === "EEXIST") return false; throw error; }
+    finally { try { unlinkSync(staged); } catch { /* gone */ } }
+  };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (publish()) return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
+    const record = readRecord(path);
+    // A record that cannot be read is not stale by itself: it may be someone's, just now.
+    // Only one that has stayed unreadable for a while is replaced.
+    if (record === null) {
+      let age = Infinity;
+      try { age = now() - statSync(path).mtimeMs; } catch { /* gone: try again */ }
+      if (age < UNREADABLE_GRACE_MS) return { held: false, holder: null, busy: true };
+    }
+    if (record && record.pid !== pid && liveHolder(record, team, { isAlive, cmdlineOf })) return { held: false, holder: record };
+    // Stale (or unreadable): replace it, one contender at a time.
+    const mutex = `${path}.takeover`;
+    try { mkdirSync(mutex); } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      let age = 0;
+      try { age = now() - statSync(mutex).mtimeMs; } catch { /* gone */ }
+      if (age > TAKEOVER_STALE_MS) { try { rmdirSync(mutex); } catch { /* another contender did */ } }
+      continue;
+    }
+    try {
+      const again = readRecord(path);
+      const same = (again === null && record === null) || (again && record && again.token === record.token);
+      if (same) { try { unlinkSync(path); } catch { /* gone */ } }
+    } finally { try { rmdirSync(mutex); } catch { /* gone */ } }
+  }
+  return { held: false, holder: readRecord(path), busy: true };
+}
+
+export function releaseEngineLock({ runDir, team, token }) {
+  const path = engineLockPath(runDir, team);
+  if (readRecord(path)?.token === token) { try { unlinkSync(path); } catch { /* gone */ } }
+}
+
+export function readEngineLock(runDir, team) { return readRecord(engineLockPath(runDir, team)); }

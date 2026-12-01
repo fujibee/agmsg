@@ -50,6 +50,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { logLine } from "./log.mjs";
+import { EXIT_SYNC_HELD, isEngineCommand, readEngineLock } from "../internal/engine-lock.mjs";
 
 // Same value as EXIT_SYNC_CONFIG_MISSING in internal/remote-sync.mjs (the engine is
 // not imported here: it is a program, not a module of the daemon).
@@ -188,6 +189,7 @@ export function createSyncSupervisor({
   const teams = new Map();
   const caSaid = new Map();
   let stopping = false;
+  const startedAtMs = now();
 
   const iso = ms => new Date(ms).toISOString();
   const pidfileOf = team => join(runDir, `remote-sync.${team}.pid`);
@@ -254,6 +256,8 @@ export function createSyncSupervisor({
     if (out.CURL_CA_BUNDLE === undefined && ca.curl) out.CURL_CA_BUNDLE = ca.curl;
     if (out.NODE_EXTRA_CA_CERTS === undefined && ca.node) out.NODE_EXTRA_CA_CERTS = ca.node;
     out.AGMSG_SYNC_SUPERVISED = "agmsgd";
+    // Named in the engine's lifetime lock, so a later agmsgd can tell its own previous child.
+    out.AGMSG_SYNC_SUPERVISED_BY = `${process.pid}:${startedAtMs}`;
     return out;
   }
 
@@ -263,12 +267,41 @@ export function createSyncSupervisor({
   }
   function readFileOrEmpty(path) { try { return readFileSync(path, "utf8"); } catch { return ""; } }
 
+  // The engine a previous agmsgd started: its lifetime lock names a supervisor other than
+  // this one that is no longer running, and the engine itself is alive and is this team's.
+  function previousChild(team) {
+    const record = readEngineLock(runDir, team);
+    const by = record?.supervisor;
+    if (!record || !by || !Number.isInteger(by.pid) || by.pid === process.pid) return null;
+    if (!Number.isInteger(record.pid) || record.pid <= 1 || record.pid === process.pid) return null;
+    if (isAlive(by.pid)) return null;
+    if (!isAlive(record.pid)) return null;
+    // One command-line read, and only a readable one that is this team's engine counts: an
+    // engine that cannot be identified is not ended.
+    const command = cmdlineOf(record.pid);
+    return command !== "" && isEngineCommand(command, team) ? record.pid : null;
+  }
+
+  // Ends that engine: asked once, killed when the grace has passed, and the team is tried
+  // again on the next poll either way.
+  function reclaim(entry, pid) {
+    const t = now();
+    if (entry.reclaim?.pid !== pid) {
+      entry.reclaim = { pid, killAt: t + L.KILL_GRACE_MS };
+      try { process.kill(pid, "SIGTERM"); } catch { /* gone */ }
+    } else if (t >= entry.reclaim.killAt) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    }
+    entry.nextRetryAt = t + 1_000;
+    setState(entry, "starting", `ending the engine (pid ${pid}) that a previous agmsgd started`);
+  }
+
   // A live engine for this team that is not ours.
   function heldElsewhere(team, entry) {
     const pid = ownedPidfileHolder(team);
     if (pid === null || pid === entry.pid || !isAlive(pid)) return null;
     const command = cmdlineOf(pid);
-    return command.includes("remote-sync.mjs") && command.endsWith(` run --team ${team}`) ? pid : null;
+    return command !== "" && isEngineCommand(command, team) ? pid : null;
   }
 
   // The same lock `remote.sh sync start` takes (teams/<team>/.config.lock, its
@@ -317,6 +350,14 @@ export function createSyncSupervisor({
     // (running, agmsgd mode, the team connected) is asked again now, and once the
     // daemon is stopping nothing is ever started.
     if (stopping || readMode() !== "agmsgd" || !listTeams().includes(team)) return;
+    // An engine the previous agmsgd started and left behind (it was killed, or crashed, with
+    // its child running) is that agmsgd's to end, so it is ended here: only when the lifetime
+    // lock names a supervisor that is gone, and never an engine that does not name one.
+    const previous = previousChild(team);
+    if (previous !== null) {
+      reclaim(entry, previous);
+      return;
+    }
     const holder = heldElsewhere(team, entry);
     if (holder !== null) {
       entry.nextRetryAt = now() + L.HELD_RETRY_MS;
@@ -390,6 +431,11 @@ export function createSyncSupervisor({
     const ranMs = now() - (entry.startedAt ?? now());
     const facts = engineFacts(runDir, entry.team);
     if (ranMs >= L.HEALTHY_RESET_MS && facts.lastSuccess !== null && Date.parse(facts.lastSuccess) >= (entry.startedAt ?? 0)) entry.failures = 0;
+    if (code === EXIT_SYNC_HELD) {
+      entry.nextRetryAt = now() + L.HELD_RETRY_MS;
+      setState(entry, "held_elsewhere", "another engine for this team holds its lifetime lock; this one ended instead of writing alongside it");
+      return;
+    }
     if (code === EXIT_SYNC_CONFIG_MISSING) {
       entry.configMtime = mtimeOf(join(root, "teams", entry.team, "config.json"));
       entry.nextRetryAt = now() + L.UNLOCK_RETRY_MS;
