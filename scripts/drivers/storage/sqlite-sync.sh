@@ -2120,8 +2120,16 @@ EOF
                          WHERE q.local_team='$tl' AND q.server_instance_id='$server'
                            AND q.remote_team_id='$remote' AND q.protocol_version=$protocol
                            AND q.driver_generation='$generation'
-                           AND CAST(q.server_seq AS INTEGER)=r.server_seq)
+                           AND q.server_seq=CAST(r.server_seq AS TEXT))
       UNION ALL
+      -- Both NOT EXISTS lookups above and below compare server_seq as the
+      -- stored TEXT, which is canonical: the sync engine validates every pull
+      -- sequence and push ack against /^(0|[1-9][0-9]*)$/ before this driver
+      -- writes it, unchanged since the first sync release. So they go through sync_quarantine's UNIQUE(...,server_seq) index. Wrapped in
+      -- CAST they could not, and each row scanned the team's whole quarantine:
+      -- messages x quarantine inside this write transaction, 548 s on a
+      -- 32,000-message store with half its quarantine swept, holding the store
+      -- so every send failed.
       -- A message whose quarantine row the cleanup removed (#1966) is held by
       -- its mapping: the cursor only passes a sequence in the same transaction
       -- that quarantines it, and the cleanup removes only imported/reconciled
@@ -2140,7 +2148,7 @@ EOF
                          WHERE q.local_team='$tl' AND q.server_instance_id='$server'
                            AND q.remote_team_id='$remote' AND q.protocol_version=$protocol
                            AND q.driver_generation='$generation'
-                           AND CAST(q.server_seq AS INTEGER)=CAST(m.server_seq AS INTEGER))
+                           AND q.server_seq=m.server_seq)
     ), joined AS (
       -- A roster sequence is accounted for by being a roster sequence: it has
       -- no message mapping and never will. Everything else keeps the strict
