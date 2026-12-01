@@ -457,5 +457,4 @@ Here `<storage>` is the install root, normally `~/.agents/skills/agmsg`.
   and leaves travel encrypted, so the server never learns them. Read positions
   are synchronized only for members on that first roster. A member who joined
   later and reads on more than one machine sees messages it already read
-  elsewhere as unread; on a single machine it is not affected. The sync log
-  line `roster.incomplete` is expected on such a team. Tracked in #2136.
+  elsewhere as unread; on a single machine it is not affected. Tracked in #2136.
