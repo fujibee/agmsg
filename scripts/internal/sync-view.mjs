@@ -37,12 +37,24 @@ function agmsgdRunning(team) {
   return names.some(name => name.endsWith(".json") && fresh(readJson(join(dir, name))));
 }
 
+// The engine writes the time of each completed cycle itself; the supervisor copies it into
+// its state file at most once a minute, and not at all while it does not run the engine.
+// A status that must follow the engine reads the engine's own stamp and shows the later one.
+function lastCycle(state) {
+  const stamp = readJson(join(dirname(dirname(supervisorStatePath(installRoot, state.team))), `remote-sync.${state.team}.cycles.json`));
+  const own = typeof stamp?.last_success_at === "string" ? stamp.last_success_at : null;
+  const copied = state.last_progress_at || null;
+  if (own && (!copied || Date.parse(own) > Date.parse(copied))) return own;
+  return copied;
+}
+
 function say(state) {
   const parts = [`state ${state.state}`];
   if (state.pid) parts.push(`pid ${state.pid}`);
   if (state.reason) parts.push(state.reason);
   if (state.next_retry_at) parts.push(`next try ${state.next_retry_at}`);
-  if (state.last_progress_at) parts.push(`last completed cycle ${state.last_progress_at}`);
+  const cycle = lastCycle(state);
+  if (cycle) parts.push(`last completed cycle ${cycle}`);
   return parts.join("; ");
 }
 
