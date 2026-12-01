@@ -5254,9 +5254,16 @@ _remote_fetch_lock_held() {   # <lock> <team>
   [[ "$doc" =~ \"pid\":([0-9]+) ]] && pid="${BASH_REMATCH[1]}"
   [ -n "$pid" ] || return 1                       # no readable holder: stale
   kill -0 "$pid" 2>/dev/null || return 1          # gone: stale
-  cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || cmd=""
+  # The platform's own reader (/proc, ps, or CIM under Git Bash on Windows), the one
+  # the other holder checks use, not a bare `ps`.
+  if ! declare -F compat_get_cmdline >/dev/null 2>&1; then
+    # shellcheck source=lib/compat.sh
+    . "$SCRIPT_DIR/lib/compat.sh" 2>/dev/null || true
+  fi
+  cmd=""
+  if declare -F compat_get_cmdline >/dev/null 2>&1; then cmd="$(compat_get_cmdline "$pid" 2>/dev/null)" || cmd=""; fi
   [ -n "$cmd" ] || return 0                       # cannot be read: counts as held
-  cmd=" ${cmd//\'/ } "
+  cmd=" ${cmd//[\'\"]/ } "
   # Three plain tests rather than one pattern: " fetch " and " <team> " can share a
   # space when the team follows `fetch` directly, and one pattern would miss that.
   case "$cmd" in *"remote.sh"*) ;; *) return 1 ;; esac
