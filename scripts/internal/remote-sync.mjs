@@ -5183,12 +5183,23 @@ export async function pullBootstrap(args, dependencies = {}) {
   // merely that replay starts there. Only "0" (through has never moved)
   // means nothing has ever been cut.
   const historyIntact = teamSnapshot.min_available_seq === "0";
+  // `--sync fetch`: start from now. The roster comes from the snapshot and the
+  // cursor is set to max(snapshot sequence, retention floor) instead of replaying
+  // messages. Anything that stops that (no feature, no snapshot yet, a snapshot
+  // that cannot be read, a floor that is not a sequence) is a stated fallback to
+  // today's full pull, never a silent one.
+  const wantFetch = args.sync === "fetch";
+  let fetchFallback = wantFetch && !(Array.isArray(teamSnapshot.features) &&
+    teamSnapshot.features.includes("roster-snapshot")) ? "the server does not list roster-snapshot" : "";
+  let fetchStart = null;
   if (Array.isArray(teamSnapshot.features) && teamSnapshot.features.includes("roster-snapshot")) {
     let opened;
     try {
       const snapshot = await requestPublicCall(config, "/v1/roster-snapshot");
       if (snapshot.sequence !== null) opened = await openSnapshotForSeed(config, snapshot);
+      else if (wantFetch) fetchFallback = "the server holds no roster snapshot yet";
     } catch (error) {
+      if (wantFetch) fetchFallback = "the roster snapshot could not be read or verified";
       if (!historyIntact) {
         throw new Error(
           `the server's roster snapshot could not be read or verified (${error.message}), and ` +
@@ -5210,13 +5221,36 @@ export async function pullBootstrap(args, dependencies = {}) {
       await eventCall("pull.bootstrap.roster_snapshot_seeded", {
         sequence: String(seedSequence), epoch: opened.epoch,
       });
+      if (wantFetch) {
+        const floor = teamSnapshot.min_available_seq;
+        if (typeof floor === "string" && /^[0-9]{1,20}$/.test(floor)) {
+          fetchStart = BigInt(floor) > seedSequence ? BigInt(floor) : seedSequence;
+        } else {
+          fetchFallback = "the server's retention floor is not a readable sequence";
+        }
+      }
     }
+  }
+  if (wantFetch && fetchStart === null) {
+    process.stderr.write(
+      `agmsg: --sync fetch cannot start from now (${fetchFallback || "no roster snapshot was used"}); ` +
+      "pulling the full history instead.\n");
   }
 
   let cursor = String(teamSnapshot.min_available_seq ?? "0");
   let imported = 0;
   let ageV1Envelopes = 0;
-  for (;;) {
+  if (fetchStart !== null) {
+    // From now: no message is read. The next fetch continues after this cursor.
+    const startCursor = String(fetchStart);
+    await driverCall("apply", config, [{ type: "sync_pull_cursor", next_after: startCursor }]);
+    await eventCall("pull.bootstrap.from_now", { next_after: startCursor });
+    process.stderr.write(
+      `agmsg: --sync fetch starts from now: messages after ${startCursor} are fetched later; ` +
+      "older history is not pulled.\n");
+    cursor = startCursor;
+  }
+  for (; fetchStart === null;) {
     // The cursor is the SERVER's value, and this path does not put it through
     // `sequence()` before using it. A canonical sequence is digits; anything
     // else goes to a terminal as a placeholder rather than as itself, because
@@ -5273,6 +5307,7 @@ export async function pullBootstrap(args, dependencies = {}) {
     capabilities: teamSnapshot,
     imported,
     age_v1_envelopes: ageV1Envelopes,
+    ...(wantFetch ? { from_now: fetchStart !== null, cursor: fetchStart !== null ? String(fetchStart) : null } : {}),
   };
   process.stdout.write(`${JSON.stringify(result)}\n`);
   return result;

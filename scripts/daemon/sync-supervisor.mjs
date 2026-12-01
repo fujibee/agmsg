@@ -90,6 +90,15 @@ export function supervisorStatePath(installRoot, team) {
   return join(connectionRoot(installRoot), "run", "sync-supervisor", `${team}.json`);
 }
 
+// A team whose mode record says `fetch` syncs on demand: no engine child is
+// started for it (`remote.sh sync-mode <team> fetch|engine` writes the record).
+export function syncsOnDemand(installRoot, team) {
+  try {
+    return readFileSync(join(connectionRoot(installRoot), "run", `remote-sync.${team}.mode`), "utf8")
+      .split("\n")[0].trim() === "fetch";
+  } catch { return false; }
+}
+
 // The teams that are connected: a team config with a binding that has an endpoint
 // and was not disconnected. The engine validates the binding itself; this only
 // decides which teams to start one for.
@@ -104,7 +113,8 @@ export function listConnectedTeams(installRoot) {
       const config = JSON.parse(readFileSync(join(root, name, "config.json"), "utf8"));
       const binding = config?.remote_binding;
       if (binding && typeof binding.endpoint === "string" && binding.endpoint.length > 0 &&
-          binding.disconnected_at === null && typeof binding.connected_at === "string") teams.push(name);
+          binding.disconnected_at === null && typeof binding.connected_at === "string" &&
+          !syncsOnDemand(installRoot, name)) teams.push(name);
     } catch { /* not a team, or not connected */ }
   }
   return teams.sort();

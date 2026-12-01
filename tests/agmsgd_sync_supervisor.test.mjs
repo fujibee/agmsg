@@ -516,3 +516,21 @@ test('restart_served names the request an engine was started for', async (t) => 
   await h.supervisor.pollOnce();
   assert.equal(h.file().restart_served, statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs);
 });
+
+test('a team whose mode record says fetch gets no engine, and one that switches to fetch has its engine ended', async (t) => {
+  const h = harness(t, { teams: ['alpha', 'beta'] });
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.beta.mode'), 'fetch\nfrom-now\n');
+  assert.deepEqual(listConnectedTeams(h.root), ['alpha']);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  assert.equal(h.spawned[0].args[3], 'alpha');
+  // A record that says anything else is the default: an engine runs.
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.beta.mode'), 'engine\n');
+  assert.deepEqual(listConnectedTeams(h.root), ['alpha', 'beta']);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  // Switching a running team to fetch ends its child.
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.mode'), 'fetch\n');
+  await h.supervisor.pollOnce();
+  assert.ok(h.spawned[0].child.kills.length > 0, 'the engine of a team switched to fetch was not ended');
+});
