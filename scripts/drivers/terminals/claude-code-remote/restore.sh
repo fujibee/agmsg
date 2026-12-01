@@ -36,21 +36,59 @@ if [ -f "$SRC/run/install.db" ]; then
 fi
 echo "claude-code-remote restore: restored $restored sqlite store(s)"
 
+# Extract into a STAGING dir, never straight onto $SKILL_DIR: a fresh
+# install's db/, teams/ and run/ are themselves symlinks into a separate
+# state root (same layout backup.sh dereferences on the way out), and tar
+# extraction refuses to create a directory entry where one of those names
+# already exists as a symlink ("Cannot extract through symlink" on a
+# libarchive/bsdtar build that enforces it). Copying file-by-file from the
+# staging tree instead walks through an existing symlink the ordinary way
+# every ELSE here already does (mkdir -p / cp -p a few lines up) --
+# extraction is the only step that ever had tar's own guard in the way.
+_merge_tgz_into() {   # <tgz> <dest-root>
+  local tgz="$1" dest="$2" stage rel src out
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-ccr-restore.XXXXXX")" || return 1
+  tar -xzpf "$tgz" -C "$stage" || { rm -rf "$stage"; return 1; }
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    src="$stage/$rel"
+    out="$dest/$rel"
+    if [ -d "$src" ]; then
+      mkdir -p "$out" || { rm -rf "$stage"; return 1; }
+    else
+      mkdir -p "$(dirname "$out")" && cp -p "$src" "$out" || { rm -rf "$stage"; return 1; }
+    fi
+  done < <(cd "$stage" && find . -mindepth 1 -print0)
+  rm -rf "$stage"
+}
+
 if [ -f "$SRC/db-config.tgz" ]; then
-  tar -xzpf "$SRC/db-config.tgz" -C "$SKILL_DIR" || { echo "claude-code-remote restore: tar extract of db-config.tgz failed" >&2; exit 1; }
-  echo "claude-code-remote restore: extracted $SRC/db-config.tgz (config.yaml, remote-sync/<team>.json, ...)"
+  _merge_tgz_into "$SRC/db-config.tgz" "$SKILL_DIR" || { echo "claude-code-remote restore: could not restore db-config.tgz" >&2; exit 1; }
+  echo "claude-code-remote restore: restored $SRC/db-config.tgz (config.yaml, remote-sync/<team>.json, ...)"
 fi
 if [ -f "$SRC/state.tgz" ]; then
-  tar -xzpf "$SRC/state.tgz" -C "$SKILL_DIR" || { echo "claude-code-remote restore: tar extract failed" >&2; exit 1; }
-  echo "claude-code-remote restore: extracted $SRC/state.tgz"
+  _merge_tgz_into "$SRC/state.tgz" "$SKILL_DIR" || { echo "claude-code-remote restore: could not restore state.tgz" >&2; exit 1; }
+  echo "claude-code-remote restore: restored $SRC/state.tgz"
 fi
 if [ -f "$SRC/agmsg-cloud.tgz" ]; then
   tar -xzpf "$SRC/agmsg-cloud.tgz" -C "$HOME" || { echo "claude-code-remote restore: tar extract of agmsg-cloud.tgz failed" >&2; exit 1; }
   echo "claude-code-remote restore: extracted $SRC/agmsg-cloud.tgz"
 fi
 
-chmod -R go-rwx "$SKILL_DIR/run" 2>/dev/null || true
-[ -d "$SKILL_DIR/db/remote-sync" ] && chmod -R go-rwx "$SKILL_DIR/db/remote-sync" 2>/dev/null || true
+# `chmod -R` does not descend into a symlinked directory at all -- not only
+# one it finds while recursing, but even one given as ITS OWN starting
+# argument (measured: `chmod -R go-rwx <symlink-to-dir>` touches nothing
+# under the target). run/remote-credentials and run/remote-trust can each
+# be such a symlink (into the state root), so each is resolved to its real
+# path first; chmod -R then runs on that, never on the symlink itself.
+_real_dir() {   # <path> -> its physical directory, dereferencing one symlink
+  [ -L "$1" ] && [ -d "$1" ] && { ( cd -P "$1" 2>/dev/null && pwd -P ) && return; }
+  printf '%s\n' "$1"
+}
+chmod go-rwx "$SKILL_DIR/run" 2>/dev/null || true
+for d in "$SKILL_DIR/run/remote-credentials" "$SKILL_DIR/run/remote-trust" "$SKILL_DIR/db/remote-sync"; do
+  [ -d "$d" ] && chmod -R go-rwx "$(_real_dir "$d")" 2>/dev/null || true
+done
 [ -d "$HOME/.agmsg-cloud" ] && chmod -R go-rwx "$HOME/.agmsg-cloud" 2>/dev/null || true
 
 for cfg in "$SKILL_DIR"/teams/*/config.json; do
