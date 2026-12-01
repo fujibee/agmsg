@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   BACKOFF_BASE_MS, BACKOFF_CAP_MS, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
-  supervisorStatePath,
+  supervisorStatePath, supervisorHoldPath, supervisorRestartPath,
 } from '../scripts/daemon/sync-supervisor.mjs';
 
 const SECRET_ENDPOINT = 'https://cloud.example/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
@@ -382,10 +382,12 @@ test('starting takes the team lock the CLI takes: a held lock means no spawn and
   writeFileSync(path.join(lockDir, '.owner'), '');
   await h.supervisor.pollOnce();
   assert.equal(h.spawned.length, 0, 'a command holds the lock: nothing is started');
-  assert.equal(h.state().state, 'backoff');
-  assert.match(h.state().reason, /team lock/);
+  // A held lock is not a failure and is never waited for: the poll returns at once and
+  // the team is asked again on the next poll after the short retry, with no backoff.
+  assert.equal(h.state().state, 'starting');
+  assert.equal(h.supervisor.states()[0].failures, 0);
   rmSync(lockDir, { recursive: true, force: true });
-  h.advance(BACKOFF_BASE_MS);
+  h.advance(5_000);
   await h.supervisor.pollOnce();
   assert.equal(h.spawned.length, 1);
   assert.equal(existsSync(lockDir), false, 'its own lock is released after the start');
@@ -448,4 +450,47 @@ test('a mode switch or a disconnect that happens while a start waits for the loc
   rmSync(lockDir, { recursive: true, force: true });
   await polling;
   assert.equal(h.spawned.length, 0);
+});
+
+test('a lock held by a command for one team does not delay the next team in the same poll', async (t) => {
+  const h = harness(t, { teams: ['alpha', 'beta'] });
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  const began = Date.now();
+  await h.supervisor.pollOnce();
+  assert.ok(Date.now() - began < 500, 'the held lock was waited for');
+  assert.equal(h.spawned.length, 1, 'beta started although alpha was contended');
+  assert.equal(h.state('beta').state, 'running');
+});
+
+test('a hold file stops the engine and keeps it stopped; removing it starts it again', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  writeFileSync(supervisorHoldPath(h.root, 'alpha'), 'held\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.spawned[0].child.kills, ['SIGTERM']);
+  h.spawned[0].child.die(0);
+  h.advance(60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'held');
+  assert.equal(h.spawned.length, 1, 'a held team is never started');
+  rmSync(supervisorHoldPath(h.root, 'alpha'));
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+});
+
+test('a restart file ends the running engine and starts a fresh one, once per request', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  writeFileSync(supervisorRestartPath(h.root, 'alpha'), 'now\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.spawned[0].child.kills, ['SIGTERM']);
+  h.spawned[0].child.die(0);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  h.advance(10_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'the same request is not served twice');
 });
