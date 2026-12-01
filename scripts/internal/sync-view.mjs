@@ -79,14 +79,22 @@ async function waitFor(team, wanted) {
 
 async function main() {
   const [action, team] = process.argv.slice(2);
-  if (!["status", "start", "stop", "restart"].includes(action) || !NAME.test(team ?? "")) {
-    process.stderr.write("usage: sync-view.mjs status|start|stop|restart <team>\n");
+  if (!["status", "json", "start", "stop", "restart"].includes(action) || !NAME.test(team ?? "")) {
+    process.stderr.write("usage: sync-view.mjs status|json|start|stop|restart <team>\n");
     return 2;
   }
   const holdPath = supervisorHoldPath(installRoot, team);
   const restartPath = supervisorRestartPath(installRoot, team);
   const running = agmsgdRunning(team);
   const state = readJson(supervisorStatePath(installRoot, team));
+  if (action === "json") {
+    // The engine fields of `remote.sh status --json` under agmsgd mode, from the same state
+    // file `status` reads. A state that is not fresh (agmsgd down, or not reporting this
+    // team) is "unknown", never a stale "running".
+    const current = fresh(state);
+    process.stdout.write(`${JSON.stringify({ engine_state: current ? state.state : "unknown", engine_pid: current && Number.isInteger(state.pid) ? state.pid : null })}\n`);
+    return 0;
+  }
   if (action === "status") {
     // A team that syncs on demand has no engine for agmsgd to run or for anyone to
     // start: say how it syncs, whether or not agmsgd is up.

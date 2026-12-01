@@ -4040,7 +4040,22 @@ _remote_status_one() {
     engine_state=fetch
     fetch_rows="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/fetch-status.mjs" "$team" 2>&1)" || fetch_failed=1
   fi
+  # Under agmsgd mode agmsgd owns the engine, so the unit and pidfile states above say nothing
+  # true about it (a disabled old unit reads "inactive" and its advice would start a second
+  # engine). The same words `sync status` uses are shown instead; the unit advice stays for
+  # standalone mode.
+  local agmsgd_rows="" agmsgd_row
+  if [ "$engine_state" != fetch ] && [ "$(_remote_sync_mode)" = agmsgd ]; then
+    engine_state=agmsgd
+    agmsgd_rows="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" status "$team" 2>&1)" || true
+  fi
   case "$engine_state" in
+    agmsgd)
+      echo "$team	connected (sync mode agmsgd: agmsgd runs the engine) since $connected_at"
+      while IFS= read -r agmsgd_row; do
+        [ -n "$agmsgd_row" ] && echo "		$agmsgd_row"
+      done <<< "$agmsgd_rows"
+      ;;
     fetch)
       echo "$team	connected (syncs on demand; no engine runs) since $connected_at"
       if [ "$fetch_failed" -eq 1 ]; then
@@ -4311,7 +4326,25 @@ _remote_status_json_one() {
       fetch_raw=""
     }
   fi
-  printf '%s' "$raw" | REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+  # Under agmsgd mode the engine is agmsgd's: its state and pid come from the supervisor's
+  # state file (the source `sync status` reads), and engine_runner names who runs it.
+  local runner=""
+  if [ -z "$fetch_mode" ]; then
+    if [ "$(_remote_sync_mode)" = agmsgd ]; then
+      runner=agmsgd
+      local view_json
+      view_json="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" json "$team" 2>/dev/null)" || view_json=""
+      if [ -n "$view_json" ]; then
+        engine_state="$(printf '%s' "$view_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["engine_state"])' 2>/dev/null)" || engine_state=unknown
+        engine_pid="$(printf '%s' "$view_json" | python3 -c 'import json,sys; v=json.load(sys.stdin)["engine_pid"]; print("" if v is None else v)' 2>/dev/null)" || engine_pid=""
+      else
+        engine_state=unknown; engine_pid=""
+      fi
+    else
+      runner=standalone
+    fi
+  fi
+  printf '%s' "$raw" | ENGINE_RUNNER="$runner" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -4362,6 +4395,8 @@ status = {
     # null when none, or when the record cannot be read.
     "skipped": skipped,
 }
+if os.environ.get("ENGINE_RUNNER"):
+    status["engine_runner"] = os.environ["ENGINE_RUNNER"]
 if os.environ.get("FETCH_MODE"):
     status["sync_mode"] = "fetch"
     status["fetch"] = {k: v for k, v in fetch.items() if k != "mode"} if fetch is not None else None
