@@ -459,11 +459,9 @@ _system_unit_dir_writable() { [ -d "$AGMSGD_SYSTEM_UNIT_DIR" ] && [ -w "$AGMSGD_
 _system_unit_admin_enable_commands() {
   local staged="$1" unit_path unit_name
   unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
-  echo "  1. An administrator installs and enables it:"
-  echo "       sudo install -m 644 '$staged' '$unit_path' && sudo systemctl daemon-reload && sudo systemctl enable '$unit_name'"
-  echo "  2. Then, as this user, finish the setup (it records Node, turns agmsgd on for this install, and accepts the unit as installed):"
-  echo "       agmsg daemon enable --system"
-  echo "  3. If that cannot start the unit as this user, an administrator runs: sudo systemctl start '$unit_name'"
+  echo "  An administrator completes it (this is the only step that needs root):" >&2
+  echo "    sudo install -m 644 '$staged' '$unit_path' && sudo systemctl daemon-reload && sudo systemctl enable --now '$unit_name'" >&2
+  echo "  Until then 'agmsg daemon status' reports agmsgd stopped while enabled. To cancel instead: agmsg daemon disable. Running 'agmsg daemon enable --system' again after the administrator is done is safe: it accepts the installed unit." >&2
 }
 
 # Registers the system unit. An administrator may already have installed it (the commands
@@ -480,23 +478,34 @@ _register_linux_system() {
     rm -f "$staged"
     return 0
   fi
+  # A unit that was already there is put back if a later step fails; one this run created
+  # is removed. Either way a failure leaves the registration as it was before.
+  local previous=""
+  if [ -f "$unit_path" ]; then
+    previous="$SKILL_DIR/run/$unit_name.previous.$$"
+    cp "$unit_path" "$previous" || { rm -f "$staged" "$previous"; echo "agmsg daemon enable --system: could not keep a copy of the existing $unit_path; nothing was changed" >&2; return 1; }
+  fi
+  _system_unit_undo() {
+    if [ -n "$previous" ]; then cp "$previous" "$unit_path.tmp.$$" && mv -f "$unit_path.tmp.$$" "$unit_path"; else rm -f "$unit_path"; fi
+    "$AGMSGD_SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+    rm -f "$staged" "$previous"
+  }
   if ! { cp "$staged" "$unit_path.tmp.$$" && mv -f "$unit_path.tmp.$$" "$unit_path"; }; then
-    rm -f "$staged" "$unit_path.tmp.$$"
-    echo "agmsg daemon enable --system: could not write $unit_path; nothing was registered" >&2
+    rm -f "$unit_path.tmp.$$" "$staged" "$previous"
+    echo "agmsg daemon enable --system: could not write $unit_path; the registration is as it was" >&2
     return 1
   fi
-  rm -f "$staged"
   if ! "$AGMSGD_SYSTEMCTL" daemon-reload; then
-    rm -f "$unit_path"
-    echo "agmsg daemon enable --system: systemctl daemon-reload failed; the unit file was removed again and nothing is registered" >&2
+    _system_unit_undo
+    echo "agmsg daemon enable --system: systemctl daemon-reload failed; the unit file is ${previous:+put back as it was}${previous:-removed again} and nothing new is registered" >&2
     return 1
   fi
   if ! "$AGMSGD_SYSTEMCTL" enable "$unit_name"; then
-    rm -f "$unit_path"
-    "$AGMSGD_SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
-    echo "agmsg daemon enable --system: systemctl enable $unit_name failed; the unit file was removed again and nothing is registered" >&2
+    _system_unit_undo
+    echo "agmsg daemon enable --system: systemctl enable $unit_name failed; the unit file is ${previous:+put back as it was}${previous:-removed again} and nothing new is registered" >&2
     return 1
   fi
+  rm -f "$staged" "$previous"
 }
 
 _unregister_linux_system() {
@@ -1234,6 +1243,15 @@ _codex_shim_sync() {
   return 0
 }
 
+# The statements `enable` runs under the operation lock to record Node and turn agmsgd on.
+_enable_record_sql() {
+  local node_path="$1" node_version codex_path
+  node_version="$("$node_path" -e 'console.log(process.versions.node)')"
+  codex_path="$(_resolve_codex 2>/dev/null || true)"
+  printf "UPDATE meta SET node_path = '%s', node_version = '%s', codex_path = '%s'; UPDATE daemon_intent SET desired = 'on';" \
+    "$(printf '%s' "$node_path" | LC_ALL=C sed "s/'/''/g")" "$node_version" "$(printf '%s' "$codex_path" | LC_ALL=C sed "s/'/''/g")"
+}
+
 # --system: everything that can be refused is refused before anything is changed.
 _enable_system_precheck() {
   local node_path staged unit_path
@@ -1264,8 +1282,14 @@ _enable_system_precheck() {
       rm -f "$staged"
       return 0
     fi
-    echo "agmsg daemon enable --system: this user cannot write system units in $AGMSGD_SYSTEM_UNIT_DIR, so nothing was registered. The unit it would use is written to $staged (the only file created)." >&2
-    _system_unit_admin_enable_commands "$staged" >&2
+    # What needs no administrator is done now: Node is recorded and agmsgd is turned on for
+    # this install, so the unit an administrator installs starts working at once.
+    if _with_op_lock "$(_enable_record_sql "$node_path")" :; then
+      echo "agmsg daemon enable --system: this user cannot write system units in $AGMSGD_SYSTEM_UNIT_DIR, so the unit is NOT registered yet. Done for this install: Node recorded and agmsgd turned on. The unit it would use is written to $staged." >&2
+    else
+      echo "agmsg daemon enable --system: this user cannot write system units in $AGMSGD_SYSTEM_UNIT_DIR, so nothing was registered, and the install could not be updated either. The unit it would use is written to $staged." >&2
+    fi
+    _system_unit_admin_enable_commands "$staged"
     return 1
   fi
 }

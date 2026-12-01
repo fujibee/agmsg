@@ -1499,7 +1499,7 @@ _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM
   grep -Fq "system unit $(basename "$UNIT") (runs as $(id -un))" <<<"$output"
 }
 
-@test "daemon enable --system without permission to write system units changes nothing and prints the administrator's commands" {
+@test "daemon enable --system without permission to write system units registers nothing, records Node and the intent itself, and prints only the root step" {
   _seed_install_db
   _write_completion_record
   _system_unit_fixture
@@ -1510,11 +1510,14 @@ _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM
   [ ! -e "$UNIT" ]
   grep -Fq 'this user cannot write system units' <<<"$output"
   grep -Fq "sudo install -m 644 '$TEST_SKILL_DIR/run/$(basename "$UNIT")' '$UNIT'" <<<"$output"
-  grep -Fq "sudo systemctl enable '$(basename "$UNIT")'" <<<"$output"
-  # the staged unit is the only thing created, and the install's intent is untouched
+  grep -Fq "sudo systemctl enable --now '$(basename "$UNIT")'" <<<"$output"
+  grep -Fq 'NOT registered yet. Done for this install: Node recorded and agmsgd turned on' <<<"$output"
+  # no unit was registered or enabled; the part that needs no administrator is done: Node is
+  # recorded and agmsgd is on for this install, so the installed unit works at once
   [ -f "$TEST_SKILL_DIR/run/$(basename "$UNIT")" ]
   grep -Fxq "User=$(id -un)" "$TEST_SKILL_DIR/run/$(basename "$UNIT")"
-  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" != on ]
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  [ -n "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT node_path FROM meta;")" ]
   [ ! -s "$SYSLOG" ] || refute grep -Fq 'enable' "$SYSLOG"
 }
 
@@ -1582,7 +1585,7 @@ _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM
   chmod 555 "$SYSDIR"
   _sys_env run bash "$DAEMON" enable --system
   [ "$status" -ne 0 ]
-  grep -Fq 'sudo systemctl enable' <<<"$output"
+  grep -Fq 'sudo systemctl enable --now' <<<"$output"
   grep -Fq 'agmsg daemon enable --system' <<<"$output"
   # the administrator's step, done as the fake root: install the staged file; the fake manager now reports it enabled
   chmod 755 "$SYSDIR"
@@ -1619,4 +1622,26 @@ EOS
     grep -Fq "systemctl $step" <<<"$output" || grep -Fq "systemctl enable" <<<"$output"
     [ ! -e "$UNIT" ]
   done
+}
+
+@test "daemon enable --system: a failing daemon-reload puts an existing, different unit back as it was" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  printf '[Service]\nExecStart=/old/launcher\n' > "$UNIT"
+  cp "$UNIT" "$TEST_SKILL_DIR/old-unit"
+  cat > "$FAKE/systemctl" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$SYSLOG"
+case "\$1" in --user) exit 1 ;; is-enabled) exit 1 ;; daemon-reload) [ -e "$TEST_SKILL_DIR/reload-ok" ] || exit 1 ;; esac
+exit 0
+EOS
+  chmod +x "$FAKE/systemctl"
+  _sys_env run bash "$DAEMON" enable --system
+  [ "$status" -ne 0 ]
+  [ -f "$UNIT" ]
+  cmp -s "$UNIT" "$TEST_SKILL_DIR/old-unit"
+  grep -Fq 'put back as it was' <<<"$output"
+  # no leftovers next to the unit or in run/
+  [ -z "$(ls "$SYSDIR" | grep -v '^agmsgd-.*\.service$' || true)" ]
 }
