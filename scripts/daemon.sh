@@ -55,6 +55,7 @@ _usage() {
   cat >&2 <<'EOF'
 usage: agmsg daemon start|stop|status|enable|disable|offer <type>
 status options: --json (machine-readable), --all (include older destinations)
+enable options: --system (Linux without systemd --user: register a system unit running as this user)
 EOF
 }
 
@@ -354,6 +355,15 @@ _systemd_user_usable() { "$AGMSGD_SYSTEMCTL" --user show-environment >/dev/null 
 
 _systemd_unit_path() { printf '%s/.config/systemd/user/agmsgd-%s.service' "$HOME" "$(_unit_id)"; }
 
+# The system unit (agmsg daemon enable --system), for hosts that have no systemd user
+# manager. Written only when asked for, and only where this user can write system units;
+# otherwise nothing is changed and the exact admin commands are printed.
+AGMSGD_SYSTEM_UNIT_DIR="${AGMSGD_SYSTEM_UNIT_DIR:-/etc/systemd/system}"
+_systemd_system_unit_path() { printf '%s/agmsgd-%s.service' "$AGMSGD_SYSTEM_UNIT_DIR" "$(_unit_id)"; }
+_systemd_system_unit_registered() { [ -f "$(_systemd_system_unit_path)" ]; }
+# False where there is no systemd system manager to talk to (a container, WSL1).
+_systemd_system_usable() { "$AGMSGD_SYSTEMCTL" show-environment >/dev/null 2>&1; }
+
 # The PATH a systemd --user service gets: the directories holding sqlite3 and
 # the recorded Node, then systemd's own default. systemd --user starts units
 # with a minimal PATH (no ~/.local/bin, no version-manager shims), and the
@@ -409,6 +419,74 @@ WantedBy=default.target
 EOF
   "$AGMSGD_SYSTEMCTL" --user daemon-reload
   "$AGMSGD_SYSTEMCTL" --user enable "$unit_name"
+}
+
+# The text of the system unit: the same ExecStart, PATH and restart policy as the user
+# unit, run as the user that enabled it. User and home are written as plain values; one
+# that cannot be written into a quoted unit line is refused rather than altered.
+_system_unit_text() {
+  local node_path="$1" run_user run_home unit_env
+  run_user="$(id -un)"
+  run_home="$HOME"
+  case "$run_user" in ''|*[!A-Za-z0-9._-]*) echo "agmsg daemon enable --system: the user name '$run_user' cannot be written into a unit; nothing was changed" >&2; return 1 ;; esac
+  case "$run_home" in /*) ;; *) echo "agmsg daemon enable --system: HOME is not an absolute path; nothing was changed" >&2; return 1 ;; esac
+  case "$run_home" in *[\\\"%[:cntrl:]]*) echo "agmsg daemon enable --system: HOME contains a character a unit cannot hold; nothing was changed" >&2; return 1 ;; esac
+  unit_env="$(_systemd_unit_path_dirs "$node_path")"
+  unit_env="${unit_env//%/%%}"
+  cat <<EOF
+[Unit]
+Description=agmsgd ($SKILL_DIR)
+StartLimitIntervalSec=600
+StartLimitBurst=0
+
+[Service]
+User=$run_user
+Environment="HOME=$run_home"
+Environment="PATH=$unit_env"
+ExecStart=$LAUNCHER
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# Can this user write system units: the directory is writable. Anything else is a refusal
+# that names what an administrator would run.
+_system_unit_dir_writable() { [ -d "$AGMSGD_SYSTEM_UNIT_DIR" ] && [ -w "$AGMSGD_SYSTEM_UNIT_DIR" ]; }
+
+_system_unit_admin_enable_commands() {
+  local staged="$1" unit_path unit_name
+  unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
+  echo "  An administrator can install it with:"
+  echo "    sudo install -m 644 '$staged' '$unit_path' && sudo systemctl daemon-reload && sudo systemctl enable --now '$unit_name'"
+}
+
+_register_linux_system() {
+  local node_path="$1" unit_path unit_name
+  unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
+  _system_unit_text "$node_path" > "$unit_path.tmp.$$" || { rm -f "$unit_path.tmp.$$"; return 1; }
+  mv -f "$unit_path.tmp.$$" "$unit_path"
+  "$AGMSGD_SYSTEMCTL" daemon-reload
+  "$AGMSGD_SYSTEMCTL" enable "$unit_name"
+}
+
+_unregister_linux_system() {
+  local unit_path unit_name
+  unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
+  [ -f "$unit_path" ] || return 0
+  if ! _system_unit_dir_writable; then
+    echo "agmsg daemon: the system unit $unit_name is registered but this user cannot remove it; nothing was changed. An administrator can run:" >&2
+    echo "    sudo systemctl disable --now '$unit_name' && sudo rm '$unit_path' && sudo systemctl daemon-reload" >&2
+    return 1
+  fi
+  if ! "$AGMSGD_SYSTEMCTL" disable --now "$unit_name"; then
+    echo "agmsg daemon: could not disable the system unit $unit_name (it may need an administrator: sudo systemctl disable --now '$unit_name')" >&2
+    return 1
+  fi
+  rm -f "$unit_path"
+  "$AGMSGD_SYSTEMCTL" daemon-reload
 }
 
 # A unit registered before this fix (StartLimitBurst=5) can still be sitting
@@ -469,7 +547,7 @@ _schtasks_name() { printf 'agmsgd-%s' "$(_unit_id)"; }
 _service_registered() {
   case "$(_os)" in
     darwin) [ -f "$(_launchd_plist_path)" ] ;;
-    linux) [ -f "$(_systemd_unit_path)" ] ;;
+    linux) [ -f "$(_systemd_unit_path)" ] || _systemd_system_unit_registered ;;
     windows) [ -f "$SKILL_DIR/run/$(_schtasks_name).xml" ] ;;
     *) return 1 ;;
   esac
@@ -478,7 +556,14 @@ _service_registered() {
 _start_registered_service() {
   case "$(_os)" in
     darwin) "$AGMSGD_LAUNCHCTL" kickstart "gui/$(id -u)/$(_launchd_label)" ;;
-    linux) "$AGMSGD_SYSTEMCTL" --user start "$(basename "$(_systemd_unit_path)")" ;;
+    linux)
+      if [ -f "$(_systemd_unit_path)" ]; then
+        "$AGMSGD_SYSTEMCTL" --user start "$(basename "$(_systemd_unit_path)")"
+      elif ! "$AGMSGD_SYSTEMCTL" start "$(basename "$(_systemd_system_unit_path)")"; then
+        echo "agmsg daemon start: could not start the system unit $(basename "$(_systemd_system_unit_path)") as this user. An administrator can run: sudo systemctl start '$(basename "$(_systemd_system_unit_path)")'" >&2
+        return 1
+      fi
+      ;;
     windows) _schtasks /Run /TN "$(_schtasks_name)" ;;
     *) echo "agmsg daemon start: unsupported resident manager" >&2; return 1 ;;
   esac
@@ -656,7 +741,7 @@ _unregister_windows() {
 _register() {
   case "$(_os)" in
     darwin) _register_darwin "$1" ;;
-    linux) _register_linux "$1" ;;
+    linux) if [ "${AGMSGD_ENABLE_SYSTEM:-0}" = 1 ]; then _register_linux_system "$1"; else _register_linux "$1"; fi ;;
     windows) _register_windows "$1" ;;
     *) echo "agmsg daemon: unsupported OS for resident registration" >&2; return 1 ;;
   esac
@@ -665,7 +750,7 @@ _register() {
 _unregister() {
   case "$(_os)" in
     darwin) _unregister_darwin ;;
-    linux) _unregister_linux ;;
+    linux) _unregister_linux && _unregister_linux_system ;;
     windows) _unregister_windows ;;
     *) return 0 ;;
   esac
@@ -1032,6 +1117,9 @@ cmd_status() {
     esac
   done
   if [ "$(_os)" = linux ]; then _linux_recover_if_failed || true; fi
+  if [ "$json" != true ] && [ "$(_os)" = linux ] && _systemd_system_unit_registered; then
+    echo "agmsgd service: system unit $(basename "$(_systemd_system_unit_path)") (runs as $(sed -n 's/^User=//p' "$(_systemd_system_unit_path)" 2>/dev/null | head -n 1)); 'agmsg daemon disable' removes it"
+  fi
   # Show agmsgd's own down_notice record (if any) in the TEXT output only --
   # the JSON contract (status.mjs's object, or the K14 fallback's
   # json_object(...) below) is unchanged (review round 2). The record
@@ -1119,10 +1207,53 @@ _codex_shim_sync() {
   return 0
 }
 
+# --system: everything that can be refused is refused before anything is changed.
+_enable_system_precheck() {
+  local node_path staged unit_path
+  if [ "$(_os)" != linux ]; then
+    echo "agmsg daemon enable --system: system units are for Linux with systemd; nothing was changed." >&2
+    return 1
+  fi
+  if [ -f "$(_systemd_unit_path)" ]; then
+    echo "agmsg daemon enable --system: agmsgd is registered as a systemd user unit; registering a system unit as well would run it twice. Nothing was changed. Use 'agmsg daemon disable' first." >&2
+    return 1
+  fi
+  if ! _systemd_system_usable; then
+    echo "agmsg daemon enable --system: there is no systemd system manager to talk to here (systemctl show-environment does not work); nothing was changed." >&2
+    return 1
+  fi
+  node_path="$(_resolve_node fresh-first)" || {
+    echo "agmsg daemon enable --system: no usable Node found (need >= 22.13.0 with node:sqlite). Nothing was changed." >&2
+    return 1
+  }
+  unit_path="$(_systemd_system_unit_path)"
+  if ! _system_unit_dir_writable; then
+    mkdir -p "$SKILL_DIR/run"
+    staged="$SKILL_DIR/run/$(basename "$unit_path")"
+    _system_unit_text "$node_path" > "$staged" || { rm -f "$staged"; return 1; }
+    echo "agmsg daemon enable --system: this user cannot write system units in $AGMSGD_SYSTEM_UNIT_DIR, so nothing was registered. The unit it would use is written to $staged (the only file created)." >&2
+    _system_unit_admin_enable_commands "$staged" >&2
+    return 1
+  fi
+}
+
 cmd_enable() {
+  local AGMSGD_ENABLE_SYSTEM=0 option
+  for option in "$@"; do
+    case "$option" in
+      --system) AGMSGD_ENABLE_SYSTEM=1 ;;
+      *) _usage; return 2 ;;
+    esac
+  done
   _ensure_install_db_schema
-  if [ "$(_os)" = linux ] && ! _systemd_user_usable; then
+  if [ "$AGMSGD_ENABLE_SYSTEM" = 1 ]; then
+    _enable_system_precheck || return 1
+  elif [ "$(_os)" = linux ] && _systemd_system_unit_registered; then
+    echo "agmsg daemon enable: agmsgd is registered as a system unit ($(basename "$(_systemd_system_unit_path)")); registering a user unit as well would run it twice. Nothing was changed. Use 'agmsg daemon disable' first, or 'agmsg daemon enable --system' to keep the system unit." >&2
+    return 1
+  elif [ "$(_os)" = linux ] && ! _systemd_user_usable; then
     echo "agmsg daemon enable: systemd user services are not available here (systemctl --user does not work), so agmsgd cannot be registered to start on its own. Nothing was changed. 'agmsg daemon start' runs it for this session only." >&2
+    echo "  On a host without systemd --user, 'agmsg daemon enable --system' registers a system unit that runs as this user (it needs permission to write system units, or it prints the commands an administrator would run)." >&2
     _path_hint start >&2
     return 1
   fi
@@ -1382,8 +1513,8 @@ cmd_offer() {
     fi
     return 0
   fi
-  if [ "$(_os)" = linux ] && ! _systemd_user_usable; then
-    echo "agmsgd=unavailable reason=systemd user services are not available here, so agmsgd cannot start on its own"
+  if [ "$(_os)" = linux ] && ! _systemd_user_usable && ! _systemd_system_unit_registered; then
+    echo "agmsgd=unavailable reason=systemd user services are not available here, so agmsgd cannot start on its own (agmsg daemon enable --system registers a system unit)"
     return 0
   fi
   node_path="$(_resolve_node)" || {
@@ -1412,7 +1543,7 @@ case "${1:-}" in
   start) shift; cmd_start "$@" ;;
   stop) cmd_stop ;;
   status) shift; cmd_status "$@" ;;
-  enable) cmd_enable ;;
+  enable) shift; cmd_enable "$@" ;;
   disable) cmd_disable ;;
   offer) shift; cmd_offer "$@" ;;
   *) _usage; exit 2 ;;

@@ -1446,3 +1446,125 @@ EOF
   printf '%s\n' "$output" | grep -q "could not be removed"
   printf '%s\n' "$output" | grep -q "CONTINUED"
 }
+
+# ---- agmsg daemon enable --system (hosts without systemd --user) ----
+
+_system_unit_fixture() {   # writes a fake Linux + fake systemctl; sets FAKE, SYSDIR, UNIT, SYSLOG
+  FAKE="$TEST_SKILL_DIR/fake-linux"; SYSDIR="$TEST_SKILL_DIR/etc-systemd-system"; SYSLOG="$TEST_SKILL_DIR/systemctl.log"
+  mkdir -p "$FAKE" "$SYSDIR"
+  printf '#!/usr/bin/env bash\necho Linux\n' > "$FAKE/uname"
+  # No user bus (every --user call fails); the system manager answers.
+  cat > "$FAKE/systemctl" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$SYSLOG"
+case "\$1" in --user) exit 1 ;; esac
+exit 0
+EOS
+  chmod +x "$FAKE/uname" "$FAKE/systemctl"
+  local unit_id
+  unit_id="$(printf '%s:%s' "$TEST_SKILL_DIR" daemon-sh-test | shasum -a 256 | cut -c1-12)"
+  UNIT="$SYSDIR/agmsgd-$unit_id.service"
+}
+
+_sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM_UNIT_DIR="$SYSDIR" "$@"; }
+
+@test "daemon enable (no --system) on a host without systemd --user still refuses, and names --system" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  _sys_env run bash "$DAEMON" enable
+  [ "$status" -ne 0 ]
+  grep -Fq 'systemd user services are not available' <<<"$output"
+  grep -Fq 'agmsg daemon enable --system' <<<"$output"
+  [ ! -e "$UNIT" ]
+}
+
+@test "daemon enable --system writes a system unit running as this user, enables it, and status says so" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  _sys_env _run_with_deadline 40 bash "$DAEMON" enable --system
+  [ -f "$UNIT" ]
+  grep -Fxq "User=$(id -un)" "$UNIT"
+  grep -Fxq "Environment=\"HOME=$HOME\"" "$UNIT"
+  grep -Fq "ExecStart=" "$UNIT"
+  grep -Fxq 'WantedBy=multi-user.target' "$UNIT"
+  grep -Fxq 'Restart=on-failure' "$UNIT"
+  grep -Fxq 'daemon-reload' "$SYSLOG"
+  grep -Fq "enable $(basename "$UNIT")" "$SYSLOG"
+  refute grep -Fq -- '--user enable' "$SYSLOG"
+  # no user unit was written
+  [ ! -e "$HOME/.config/systemd/user/agmsgd-$(basename "$UNIT" | sed 's/^agmsgd-//')" ]
+  _sys_env run bash "$DAEMON" status
+  grep -Fq "system unit $(basename "$UNIT") (runs as $(id -un))" <<<"$output"
+}
+
+@test "daemon enable --system without permission to write system units changes nothing and prints the administrator's commands" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  chmod 555 "$SYSDIR"
+  _sys_env run bash "$DAEMON" enable --system
+  chmod 755 "$SYSDIR"
+  [ "$status" -ne 0 ]
+  [ ! -e "$UNIT" ]
+  grep -Fq 'this user cannot write system units' <<<"$output"
+  grep -Fq "sudo install -m 644 '$TEST_SKILL_DIR/run/$(basename "$UNIT")' '$UNIT'" <<<"$output"
+  grep -Fq "sudo systemctl enable --now '$(basename "$UNIT")'" <<<"$output"
+  # the staged unit is the only thing created, and the install's intent is untouched
+  [ -f "$TEST_SKILL_DIR/run/$(basename "$UNIT")" ]
+  grep -Fxq "User=$(id -un)" "$TEST_SKILL_DIR/run/$(basename "$UNIT")"
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" != on ]
+  [ ! -s "$SYSLOG" ] || refute grep -Fq 'enable' "$SYSLOG"
+}
+
+@test "daemon enable --system refuses when a user unit is already registered, and plain enable refuses when a system unit is" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  local user_unit="$HOME/.config/systemd/user/agmsgd-$(basename "$UNIT" | sed 's/^agmsgd-//')"
+  mkdir -p "$(dirname "$user_unit")"
+  : > "$user_unit"
+  _sys_env run bash "$DAEMON" enable --system
+  [ "$status" -ne 0 ]
+  grep -Fq 'registered as a systemd user unit' <<<"$output"
+  [ ! -e "$UNIT" ]
+  rm -f "$user_unit"
+  : > "$UNIT"
+  _sys_env run bash "$DAEMON" enable
+  [ "$status" -ne 0 ]
+  grep -Fq 'registered as a system unit' <<<"$output"
+}
+
+@test "daemon enable --system refuses where there is no systemd system manager, and an unknown option is a usage error" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$FAKE/systemctl"
+  _sys_env run bash "$DAEMON" enable --system
+  [ "$status" -ne 0 ]
+  grep -Fq 'no systemd system manager' <<<"$output"
+  [ ! -e "$UNIT" ]
+  _sys_env run bash "$DAEMON" enable --bogus
+  [ "$status" -eq 2 ]
+}
+
+@test "daemon disable removes the system unit symmetrically, and says what an administrator runs when this user cannot" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  _sys_env _run_with_deadline 40 bash "$DAEMON" enable --system
+  [ -f "$UNIT" ]
+  # cannot remove: the directory is read-only
+  chmod 555 "$SYSDIR"
+  _sys_env _run_with_deadline 40 bash "$DAEMON" disable
+  chmod 755 "$SYSDIR"
+  [ "$status" -ne 0 ]
+  [ -f "$UNIT" ]
+  grep -Fq "sudo systemctl disable --now '$(basename "$UNIT")' && sudo rm '$UNIT'" <<<"$output"
+  # can remove
+  _sys_env _run_with_deadline 40 bash "$DAEMON" disable
+  [ "$status" -eq 0 ]
+  [ ! -e "$UNIT" ]
+  grep -Fq "disable --now $(basename "$UNIT")" "$SYSLOG"
+}
