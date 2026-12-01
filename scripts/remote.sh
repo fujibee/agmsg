@@ -5230,47 +5230,70 @@ _remote_fetch_lock_file() { printf '%s' "$CONNECTION_ROOT/run/remote-fetch.$1.lo
 # still ours. This is its own file: the engine's lifetime lock is about an engine.
 _REMOTE_FETCH_LOCK_TOKEN=""
 
-_remote_fetch_lock_write() {   # <lock> <team> -> exclusive create, 0600
-  local lock="$1" team="$2" started
+# Published whole: written to a private temporary file and then linked into
+# place, so the lock never exists half written (a half-written one would read as a
+# holder that is gone). `ln` fails when the lock is already there.
+_remote_fetch_lock_write() {   # <lock> <team> -> 0 when this process now holds it
+  local lock="$1" team="$2" started tmp="$1.$$.tmp" rc=0
   started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   _REMOTE_FETCH_LOCK_TOKEN="$$.$RANDOM$RANDOM$RANDOM"
-  ( umask 077; set -C
+  ( umask 077
     printf '{"format":1,"team":"%s","pid":%s,"token":"%s","host":"%s","started_at":"%s","command":"remote.sh fetch %s"}\n' \
-      "$team" "$$" "$_REMOTE_FETCH_LOCK_TOKEN" "${HOSTNAME:-unknown}" "$started" "$team" > "$lock" ) 2>/dev/null
+      "$team" "$$" "$_REMOTE_FETCH_LOCK_TOKEN" "${HOSTNAME:-unknown}" "$started" "$team" > "$tmp" ) 2>/dev/null || { rm -f "$tmp"; return 1; }
+  ln "$tmp" "$lock" 2>/dev/null || rc=1
+  rm -f "$tmp"
+  return "$rc"
 }
 
-# Echoes nothing; returns 0 when the holder recorded in the lock is alive.
+# Returns 0 when the holder recorded in the lock is alive. The command line has to
+# be a `remote.sh fetch` whose arguments include this team, in any order and with
+# any options (`remote.sh fetch --bound 10 <team>`).
 _remote_fetch_lock_held() {   # <lock> <team>
-  local lock="$1" team="$2" doc="" pid="" line cmd
+  local lock="$1" team="$2" doc="" pid="" cmd
   [ -f "$lock" ] && { IFS= read -r doc < "$lock" || true; }
   [[ "$doc" =~ \"pid\":([0-9]+) ]] && pid="${BASH_REMATCH[1]}"
   [ -n "$pid" ] || return 1                       # no readable holder: stale
   kill -0 "$pid" 2>/dev/null || return 1          # gone: stale
   cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || cmd=""
   [ -n "$cmd" ] || return 0                       # cannot be read: counts as held
-  case "$cmd" in *"remote.sh fetch $team"*|*"remote.sh' fetch $team"*) return 0 ;; esac
+  cmd=" ${cmd//\'/ } "
+  # Three plain tests rather than one pattern: " fetch " and " <team> " can share a
+  # space when the team follows `fetch` directly, and one pattern would miss that.
+  case "$cmd" in *"remote.sh"*) ;; *) return 1 ;; esac
+  case "$cmd" in *" fetch "*) ;; *) return 1 ;; esac
+  case "$cmd" in *" $team "*) return 0 ;; esac
   return 1
 }
 
+_remote_fetch_lock_token_of() {   # <lock> -> the token recorded in it, or nothing
+  local doc=""
+  [ -f "$1" ] && { IFS= read -r doc < "$1" || true; }
+  [[ "$doc" =~ \"token\":\"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[1]}"
+  return 0
+}
+
 _remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (said on stderr)
-  local team="$1" lock="$2" takeover="$2.takeover" age
+  local team="$1" lock="$2" takeover="$2.takeover" age stale_token
   if _remote_fetch_lock_write "$lock" "$team"; then return 0; fi
   if _remote_fetch_lock_held "$lock" "$team"; then
     echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
     return 1
   fi
+  stale_token="$(_remote_fetch_lock_token_of "$lock")"
   # Stale. One taker at a time; a takeover directory older than 30 s is itself stale.
   if ! mkdir "$takeover" 2>/dev/null; then
     age="$(( $(date +%s) - $(stat -c %Y "$takeover" 2>/dev/null || stat -f %m "$takeover" 2>/dev/null || echo 0) ))"
-    if [ "$age" -gt 30 ]; then rmdir "$takeover" 2>/dev/null || true; mkdir "$takeover" 2>/dev/null || {
-        echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2; return 1; }
+    if [ "$age" -gt 30 ]; then
+      rmdir "$takeover" 2>/dev/null || true
+      mkdir "$takeover" 2>/dev/null || { echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2; return 1; }
     else
       echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2
       return 1
     fi
   fi
-  # Still stale now that this process is the only taker: replace it.
-  if _remote_fetch_lock_held "$lock" "$team"; then
+  # Alone now: the lock has to still be the stale one we judged (same token) and
+  # still stale. A different token means someone replaced it first.
+  if [ "$(_remote_fetch_lock_token_of "$lock")" != "$stale_token" ] || _remote_fetch_lock_held "$lock" "$team"; then
     rmdir "$takeover" 2>/dev/null || true
     echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
     return 1
@@ -5349,9 +5372,9 @@ cmd_fetch() {
   fi
   line=""
   while IFS= read -r l || [ -n "$l" ]; do case "$l" in *'"event":"fetch.summary"'*) line="$l" ;; esac; done < "$out"
-  sent=0 unsent=0 pulled=0 blocked="" more=false
+  sent=0 unsent="" pulled=0 blocked="" more=false
   [[ "$line" =~ \"sent\":([0-9]+) ]] && sent="${BASH_REMATCH[1]}"
-  [[ "$line" =~ \"unsent\":([0-9]+) ]] && unsent="${BASH_REMATCH[1]}"
+  [[ "$line" =~ \"queued\":([0-9]+) ]] && unsent="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"blocked\":\"([^\"]*)\" ]] && blocked="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"more_waiting\":true ]] && more=true
@@ -5359,11 +5382,15 @@ cmd_fetch() {
     echo "agmsg: team '$team' fetched $pulled message(s); nothing was sent: $blocked" >&2
     exit 3
   fi
-  if [ "$unsent" -gt 0 ] || [ "$more" = true ]; then
-    echo "agmsg: team '$team' fetched $pulled message(s); sent $sent, more is still queued for the next round trip" >&2
+  if [ -z "$unsent" ]; then
+    echo "agmsg: team '$team' fetched $pulled message(s); whether anything is still queued could not be read" >&2
     exit 3
   fi
-  echo "Fetched team '$team': sent $sent, received $pulled message(s)."
+  if [ "$unsent" -gt 0 ] || [ "$more" = true ]; then
+    echo "agmsg: team '$team' fetched $pulled message(s); sent $sent, $unsent still queued for the next round trip" >&2
+    exit 3
+  fi
+  echo "Fetched team '$team': sent $sent, received $pulled message(s), queued here: 0."
 }
 
 # The explicit form of the same catch-up cmd_sync_start already runs

@@ -177,7 +177,7 @@ if [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
   . "$SCRIPT_DIR/lib/fetch-team.sh"
 fi
 if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_demand "$TEAM"; then
-  if agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_SEND_FETCH_SECONDS 10)" && [ "${AGMSG_FETCH_SENT:-0}" -gt 0 ]; then
+  if agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_SEND_FETCH_SECONDS 10)"; then
     echo "Sent to $TO in team $TEAM (on the server)"
   else
     [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"

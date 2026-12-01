@@ -15,14 +15,14 @@ agmsg_team_syncs_on_demand() {
 }
 
 # agmsg_fetch_round <team> <seconds>
-# One bounded round trip. Sets AGMSG_FETCH_REASON (one line, no address) and
-# returns 0 only when the server acknowledged what was queued and at least one
-# message went out; anything else is "not acknowledged", with the reason.
+# One bounded round trip. Sets AGMSG_FETCH_REASON (one line, no address). Returns 0
+# only when the round trip finished AND the store itself reports nothing left
+# unsent ("queued here: 0"): then everything stored before the call, including the
+# message that was just sent, is on the server. Anything else is "not acknowledged",
+# with the reason.
 agmsg_fetch_round() {
   local team="$1" seconds="$2" remote="$_AGMSG_FETCH_TEAM_DIR/../remote.sh" out="" err_file rc=0 line=""
   AGMSG_FETCH_REASON=""
-  # shellcheck disable=SC2034  # read by send.sh, which sources this file
-  AGMSG_FETCH_SENT=0
   [ -f "$remote" ] || { AGMSG_FETCH_REASON="remote.sh is not installed here"; return 1; }
   err_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-round.XXXXXX")" || { AGMSG_FETCH_REASON="no temporary file could be made"; return 1; }
   out="$(bash "$remote" fetch "$team" --bound "$seconds" --no-keys 2>"$err_file")" || rc=$?
@@ -31,9 +31,11 @@ agmsg_fetch_round() {
   AGMSG_FETCH_REASON="${AGMSG_FETCH_REASON#agmsg: }"
   case "$rc" in
     0)
-      # shellcheck disable=SC2034  # read by send.sh, which sources this file
-      [[ "$out" =~ sent\ ([0-9]+) ]] && AGMSG_FETCH_SENT="${BASH_REMATCH[1]}"
-      return 0 ;;
+      case "$out" in
+        *"queued here: 0."*) return 0 ;;
+      esac
+      AGMSG_FETCH_REASON="the round trip finished but did not confirm that nothing is left unsent"
+      return 1 ;;
     75) AGMSG_FETCH_REASON="another fetch of this team is running" ;;
     14) AGMSG_FETCH_REASON="the server did not answer within ${seconds}s" ;;
     *) [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip failed (exit $rc)" ;;

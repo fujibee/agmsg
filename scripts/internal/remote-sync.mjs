@@ -5,6 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { appendFile, chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { acquireEngineLock, EXIT_SYNC_HELD } from "./engine-lock.mjs";
+import { unsentCount } from "./fetch-status.mjs";
 import process from "node:process";
 import http from "node:http";
 import https from "node:https";
@@ -1802,10 +1803,39 @@ function endpoint(base, path) {
 // Raw HTTP never selects a content decoder. Reject an encoded response in
 // the headers callback, before attaching any body consumer. fetch cannot do
 // this: its decoder can receive bytes before its response promise resolves.
+// A bound on one `once` round trip, enforced where a round trip waits on the
+// network: past the deadline the request in flight is aborted and no new one
+// starts, so the round trip ends at its next network call. A running storage or
+// roster driver is never cut: it finishes, which is why the round trip can end a
+// little after its bound but never leaves a driver (and its locks) behind.
+const roundTrip = { controller: null, expired: false, reason: "", timer: null };
+export function roundTripExpired() { return roundTrip.expired; }
+export function startRoundTripDeadline(seconds) {
+  roundTrip.controller = new AbortController();
+  roundTrip.expired = false; roundTrip.reason = "";
+  if (seconds !== null) {
+    roundTrip.timer = setTimeout(() => expireRoundTrip(`the round trip did not finish within ${seconds}s`), seconds * 1000);
+  }
+}
+export function expireRoundTrip(reason) {
+  if (!roundTrip.controller || roundTrip.expired) return;
+  roundTrip.expired = true; roundTrip.reason = reason;
+  roundTrip.controller.abort(new Error(reason));
+}
+export function stopRoundTripDeadline() {
+  if (roundTrip.timer) clearTimeout(roundTrip.timer);
+  roundTrip.timer = null; roundTrip.controller = null;
+}
+function withRoundTrip(signal) {
+  if (!roundTrip.controller) return signal;
+  if (roundTrip.expired) throw Object.assign(new Error(roundTrip.reason), { code: "round-trip-deadline" });
+  return AbortSignal.any([signal, roundTrip.controller.signal]);
+}
+
 export function requestIdentity(url, init = {}) {
   const target = new URL(url);
   const transport = target.protocol === "https:" ? https : http;
-  const signal = init.signal ?? AbortSignal.timeout(15_000);
+  const signal = withRoundTrip(init.signal ?? AbortSignal.timeout(15_000));
   const headers = { ...init.headers };
   for (const name of Object.keys(headers)) {
     if (name.toLowerCase() === "accept-encoding") delete headers[name];
@@ -5043,6 +5073,7 @@ async function lastKnownRosterSequence(config) {
 // fresh one (the machine just pulled to the end, so its roster is current as of
 // the server's sequence). Best-effort: a failure is said and never fails the
 // round trip, and a server that lists no roster-snapshot is left alone.
+export const SNAPSHOT_LAG = 100n;
 export async function repairRosterSnapshot(config, dependencies = {}) {
   const requestCall = dependencies.requestCall ?? request;
   const publicCall = dependencies.publicCall ?? requestPublicCall;
@@ -5052,14 +5083,20 @@ export async function repairRosterSnapshot(config, dependencies = {}) {
     return { repaired: false, reason: "no-feature" };
   }
   const floor = BigInt(sequence(capabilities.min_available_seq, "min_available_seq"));
+  const current = BigInt(sequence(capabilities.current_seq, "current_seq"));
   const snapshot = await publicCall(config, "/v1/roster-snapshot");
   const known = await (dependencies.lastKnownCall ?? lastKnownRosterSequence)(config);
   const snapshotSeq = snapshot?.sequence === null || snapshot?.sequence === undefined ? null : BigInt(sequence(snapshot.sequence, "snapshot sequence"));
-  const behind = snapshotSeq === null ? known > 0n : (snapshotSeq < known || snapshotSeq < floor);
+  // `SNAPSHOT_LAG`: a quiet team's snapshot stays where connect wrote it, and a new
+  // machine that starts from it replays every message since. One rewrite (one POST)
+  // per this many messages keeps "start from now" close to now.
+  const lag = snapshotSeq === null ? current : current - snapshotSeq;
+  const behind = snapshotSeq === null ? (known > 0n || current > SNAPSHOT_LAG)
+    : (snapshotSeq < known || snapshotSeq < floor || lag > SNAPSHOT_LAG);
   if (!behind) return { repaired: false, reason: "current" };
   await writeCall({ team: config.local_team });
   return { repaired: true, snapshot_sequence: snapshotSeq === null ? null : String(snapshotSeq),
-    known_roster_sequence: String(known), retention_floor: String(floor) };
+    known_roster_sequence: String(known), retention_floor: String(floor), current_sequence: String(current) };
 }
 
 // The exact command that re-runs this pull, for an error that must not be
@@ -6001,37 +6038,36 @@ async function main() {
   // An explicit --limit caps both push and pull; the default lets pull go large.
   const explicitCeiling = args.limit !== undefined ? Math.min(1000, limit) : null;
   if (command === "once") {
-    // `--max-seconds N` bounds one round trip: past it the process ends with
-    // EXIT_ONCE_TIMEOUT. What the server acknowledged before then is already
-    // recorded (acks are written as they arrive), so a later round resends nothing.
-    let bound = null;
+    // `--max-seconds N` bounds one round trip (see startRoundTripDeadline): past it
+    // the round trip ends at its next network call, with EXIT_ONCE_TIMEOUT. What the
+    // server acknowledged before then is already recorded, so a later round resends
+    // nothing. SIGTERM and SIGINT ask the same thing: stop at the next safe point.
+    let seconds = null;
     if (args["max-seconds"] !== undefined) {
-      const seconds = Number(args["max-seconds"]);
+      seconds = Number(args["max-seconds"]);
       if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("max-seconds must be 1..3600");
-      bound = setTimeout(() => {
-        process.stderr.write(`the round trip did not finish within ${seconds}s\n`);
-        process.exit(EXIT_ONCE_TIMEOUT);
-      }, seconds * 1000);
     }
+    startRoundTripDeadline(seconds);
+    for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => expireRoundTrip(`the round trip was asked to stop (${signal})`));
     // What this round trip did, said once at the end (`fetch.summary`), for the
     // caller that has to tell "on the server" from "queued": the count the
-    // server acknowledged, how many were ready to send, why a push was blocked,
-    // and how many messages came back.
-    const tally = { sent: 0, ready: 0, pulled: 0, blocked: null };
-    const pushLimitForOnce = explicitCeiling ?? 100;
+    // server acknowledged, how many were still unsent afterwards (asked of the
+    // store itself, not inferred), why a push was blocked, and how many
+    // messages came back.
+    const tally = { sent: 0, pulled: 0, blocked: null };
     const tallyEvent = async (name, fields = {}) => {
-      if (name === "push.prepared" && Number.isInteger(fields.count)) tally.ready += fields.count;
       if (name === "push.ack" && Array.isArray(fields.acks)) tally.sent += fields.acks.length;
       if (name === "push.blocked") tally.blocked = String(fields.reason ?? "blocked").replace(/[^ -~]/gu, "").slice(0, 120);
       if (name === "pull.received" && Array.isArray(fields.messages)) tally.pulled += fields.messages.length;
       return event(name, fields);
     };
     try {
-      const result = await cycle(config, { pushLimit: pushLimitForOnce, pullLimit: explicitCeiling ?? 1000 }, { eventCall: tallyEvent });
+      const result = await cycle(config, { pushLimit: explicitCeiling ?? 100, pullLimit: explicitCeiling ?? 1000 }, { eventCall: tallyEvent });
+      const unsent = await unsentCount(config.local_team);
       // `more_waiting`: the push filled its batch, so messages beyond it were not
       // part of this round trip.
-      await event("fetch.summary", { sent: tally.sent, unsent: Math.max(0, tally.ready - tally.sent),
-        pulled: tally.pulled, blocked: tally.blocked, more_waiting: result?.pushSaturated === true });
+      await event("fetch.summary", { sent: tally.sent, queued: unsent.queued, pulled: tally.pulled,
+        blocked: tally.blocked, more_waiting: result?.pushSaturated === true });
       // The same bookkeeping the engine keeps, so `status` and the supervisor
       // can say when the last round trip succeeded and what a server refused.
       await recordCycleSuccess(config.local_team, new Date().toISOString());
@@ -6041,9 +6077,14 @@ async function main() {
         const repair = await repairRosterSnapshot(config);
         if (repair.repaired) await event("roster-snapshot.repaired", repair);
       } catch (repairError) {
-        process.stderr.write(`agmsg: the roster snapshot could not be checked or rewritten (${repairError.message}); it will be tried again at the next round trip\n`);
+        if (!roundTripExpired()) process.stderr.write(`agmsg: the roster snapshot could not be checked or rewritten (${repairError.message}); it will be tried again at the next round trip\n`);
       }
     } catch (error) {
+      if (roundTripExpired()) {
+        process.stderr.write(`${roundTrip.reason}\n`);
+        process.exitCode = EXIT_ONCE_TIMEOUT;
+        return;
+      }
       if (isRefusal(error)) {
         await recordRefusal(config.local_team, {
           status: error?.status ?? null, code: error?.code ?? null,
@@ -6052,7 +6093,7 @@ async function main() {
       }
       throw error;
     } finally {
-      if (bound) clearTimeout(bound);
+      stopRoundTripDeadline();
     }
     return;
   }

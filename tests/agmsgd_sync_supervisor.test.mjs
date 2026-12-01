@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  BACKOFF_BASE_MS, BACKOFF_CAP_MS, FETCH_TICK_MS, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
+  BACKOFF_BASE_MS, BACKOFF_CAP_MS, FETCH_TICK_MS, fetchIntervalMs, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
   supervisorStatePath, supervisorHoldPath, supervisorRestartPath,
 } from '../scripts/daemon/sync-supervisor.mjs';
 
@@ -33,6 +33,7 @@ function harness(t, options = {}) {
   const spawned = [];
   const lines = [];
   const alive = new Set();
+  const groupSignals = [];
   const spawnProcess = (command, args, opts) => {
     const child = new EventEmitter();
     child.pid = 5000 + spawned.length;
@@ -45,12 +46,15 @@ function harness(t, options = {}) {
   };
   const supervisor = createSyncSupervisor({
     installRoot: root, now: () => clock.t, spawnProcess, log: (m) => lines.push(m),
-    isAlive: (pid) => alive.has(pid), cmdlineOf: () => '', ...options.supervisor,
+    isAlive: (pid) => alive.has(pid), cmdlineOf: () => '',
+    // A real group signal would hit a real process group: the fake pids are signalled through the fake child.
+    signalGroup: (pid, signal) => { const found = spawned.find((entry) => entry.child.pid === pid); groupSignals.push([pid, signal]); found?.child.kill(signal); },
+    ...options.supervisor,
   });
   const advance = (ms) => { clock.t += ms; };
   const state = (team = 'alpha') => supervisor.states().find((s) => s.team === team);
   const file = (team = 'alpha') => JSON.parse(readFileSync(supervisorStatePath(root, team), 'utf8'));
-  return { root, clock, spawned, lines, alive, supervisor, advance, state, file };
+  return { root, clock, spawned, lines, alive, supervisor, advance, state, file, groupSignals };
 }
 
 test('standalone mode (the default, and when the file is absent) starts nothing', async (t) => {
@@ -651,4 +655,74 @@ test('without agmsgd mode no fetch child starts', async (t) => {
   const h = fetchHarness(t, { mode: 'standalone' });
   await h.supervisor.pollOnce();
   assert.equal(h.spawned.length, 0);
+});
+
+test('a fetch child is started as a process group leader and stopped as a group, TERM first and KILL after the grace', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned[0].opts.detached, true);
+  const pid = h.spawned[0].child.pid;
+  // The engine goes back to standalone mode: the fetch child is asked to stop...
+  writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals, [[pid, 'SIGTERM']]);
+  // ...and, when it ignores that, killed on a later poll once the grace has passed. Not before.
+  h.advance(4_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals, [[pid, 'SIGTERM']]);
+  h.advance(2_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals, [[pid, 'SIGTERM'], [pid, 'SIGKILL']]);
+  await h.supervisor.pollOnce();
+  assert.equal(h.groupSignals.length, 2, 'a child is killed once');
+});
+
+test('a fetch team switched to the engine, or removed from the list, has its running round trip stopped the same way', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  const pid = h.spawned[0].child.pid;
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.mode'), 'engine\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals.at(0), [pid, 'SIGTERM']);
+  h.advance(6_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals.at(-1), [pid, 'SIGKILL']);
+});
+
+test('stopping agmsgd ends a running round trip, and kills it when it does not end', async (t) => {
+  const h = fetchHarness(t, { supervisor: { now: Date.now, limits: { KILL_GRACE_MS: 60 } } });
+  await h.supervisor.pollOnce();
+  const pid = h.spawned[0].child.pid;
+  h.spawned[0].child.autoExit = false;
+  const done = h.supervisor.stop();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await done;
+  assert.deepEqual(h.groupSignals.map((entry) => entry[1]), ['SIGTERM', 'SIGKILL']);
+  assert.ok(h.groupSignals.every((entry) => entry[0] === pid));
+});
+
+test('the fetch interval is the operator\'s sync.fetch_interval_seconds, 10 to 3600, and the default otherwise', async (t) => {
+  const h = fetchHarness(t);
+  assert.equal(fetchIntervalMs(h.root), FETCH_TICK_MS);
+  const config = path.join(h.root, 'db', 'config.yaml');
+  mkdirSync(path.join(h.root, 'db'), { recursive: true });
+  const write = (body) => writeFileSync(config, body);
+  write('delivery:\n  monitor:\n    x: 1\n\nsync:\n  fetch_interval_seconds: 20 # seconds\n');
+  assert.equal(fetchIntervalMs(h.root), 20_000);
+  for (const bad of ['5', '4000', 'abc', '']) {
+    write(`sync:\n  fetch_interval_seconds: ${bad}\n`);
+    assert.equal(fetchIntervalMs(h.root), FETCH_TICK_MS, bad);
+  }
+  write('other:\n  fetch_interval_seconds: 20\n');
+  assert.equal(fetchIntervalMs(h.root), FETCH_TICK_MS, 'only the sync section counts');
+  // Read again at each tick: a change needs no restart.
+  write('sync:\n  fetch_interval_seconds: 20\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(0);
+  h.advance(19_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  h.advance(1_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
 });

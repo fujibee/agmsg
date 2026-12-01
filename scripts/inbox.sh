@@ -42,7 +42,11 @@ if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
   . "$SCRIPT_DIR/lib/fetch-team.sh"
   if agmsg_team_syncs_on_demand "$TEAM"; then
     _agmsg_fetch_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    if ! agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)"; then
+    _agmsg_fetch_rc=0
+    agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_fetch_rc=$?
+    # 3: the round trip finished and received; only an unsent message is left, which
+    # is the sender's concern and not a reason to say the server was unreachable.
+    if [ "$_agmsg_fetch_rc" -ne 0 ] && [ "$_agmsg_fetch_rc" -ne 3 ]; then
       _agmsg_fetch_note="could not reach the server (${AGMSG_FETCH_REASON:-}); showing what this machine had at $_agmsg_fetch_started"
     fi
   fi
