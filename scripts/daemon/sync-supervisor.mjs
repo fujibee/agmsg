@@ -48,9 +48,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
 import { logLine } from "./log.mjs";
-import { EXIT_SYNC_HELD, isEngineCommand, readEngineLock } from "../internal/engine-lock.mjs";
+import { defaultCmdline, EXIT_SYNC_HELD, isEngineCommand, readEngineLock } from "../internal/engine-lock.mjs";
 
 // Same value as EXIT_SYNC_CONFIG_MISSING in internal/remote-sync.mjs (the engine is
 // not imported here: it is a program, not a module of the daemon).
@@ -139,13 +138,6 @@ function defaultIsAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
 }
 
-function defaultCmdline(pid) {
-  try {
-    if (process.platform === "linux") return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim();
-    if (process.platform === "win32") return "";
-    return execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 }).trim();
-  } catch { return ""; }
-}
 
 // What the engine last said about itself, from the files it already writes.
 function engineFacts(runDir, team) {

@@ -175,3 +175,49 @@ test('an engine started with other options is still this team\'s engine, in any 
   acquireEngineLock({ runDir, team: 'alpha', pid: 100, isAlive: alive(live), cmdlineOf: () => 'node /i/remote-sync.mjs run --team beta' });
   assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 200, isAlive: alive(live), cmdlineOf: () => 'node /i/remote-sync.mjs run --team beta' }).held, true);
 });
+
+// ---- Windows command lines ----
+import { defaultCmdline, isEngineCommand, splitCommandLine } from '../scripts/internal/engine-lock.mjs';
+
+test('on Windows the command line is read with one PowerShell call per check, bounded, with the pid as an integer', () => {
+  const calls = [];
+  const run = (file, args, options) => { calls.push({ file, args, options }); return '"C:\\Program Files\\nodejs\\node.exe" C:\\agmsg\\scripts\\internal\\remote-sync.mjs run --team alpha\r\n'; };
+  const command = defaultCmdline(4242, { platform: 'win32', run });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, 'powershell.exe');
+  assert.ok(calls[0].args.includes('-NoProfile') && calls[0].args.includes('-NonInteractive'));
+  assert.match(calls[0].args.at(-1), /Get-CimInstance Win32_Process -Filter 'ProcessId=4242'/);
+  assert.equal(calls[0].options.timeout, 5000);
+  assert.equal(calls[0].options.windowsHide, true);
+  assert.equal(isEngineCommand(command, 'alpha'), true);
+  assert.equal(isEngineCommand(command, 'beta'), false);
+});
+
+test('a pid that is not a positive integer never reaches PowerShell, and a failed or empty read is an empty command line', () => {
+  let called = 0;
+  const run = () => { called += 1; throw new Error('boom'); };
+  for (const pid of ['1; calc', -1, 0, 1.5, NaN, null, undefined]) assert.equal(defaultCmdline(pid, { platform: 'win32', run }), '');
+  assert.equal(called, 0);
+  assert.equal(defaultCmdline(4242, { platform: 'win32', run }), '');
+  assert.equal(called, 1);
+});
+
+test('Windows command lines with quoted paths are understood, and a lookalike is not this team\'s engine', () => {
+  assert.deepEqual(splitCommandLine('"C:\\Program Files\\nodejs\\node.exe" "C:\\a b\\remote-sync.mjs" run --team alpha'), ['C:\\Program Files\\nodejs\\node.exe', 'C:\\a b\\remote-sync.mjs', 'run', '--team', 'alpha']);
+  assert.equal(isEngineCommand('"C:\\Program Files\\nodejs\\node.exe" "C:\\a b\\scripts\\internal\\remote-sync.mjs" run --interval 5 --team alpha', 'alpha'), true);
+  assert.equal(isEngineCommand('node.exe C:\\x\\not-remote-sync.mjs run --team alpha', 'alpha'), false);
+  assert.equal(isEngineCommand('powershell.exe -Command "echo remote-sync.mjs run --team alpha"', 'alpha'), false);
+});
+
+test('with a readable Windows command line a new agmsgd ends the engine its dead predecessor started', async (t) => {
+  const live = new Set([4001]);
+  const cmd = { 4001: '"C:\\Program Files\\nodejs\\node.exe" C:\\i\\scripts\\internal\\remote-sync.mjs run --team alpha' };
+  const h = supervisorHarness(t, { live, cmd });
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), `${JSON.stringify({ pid: 4001, token: 'a', team: 'alpha', supervisor: { pid: 3999, started_at: '2026-12-01T09:00:00Z' } })}\n`);
+  const kills = [];
+  const realKill = process.kill;
+  process.kill = (pid, sig) => { if (pid === 4001) { kills.push(sig); if (sig === 'SIGTERM') live.delete(4001); return true; } return realKill.call(process, pid, sig); };
+  t.after(() => { process.kill = realKill; });
+  await h.supervisor.pollOnce();
+  assert.deepEqual(kills, ['SIGTERM']);
+});
