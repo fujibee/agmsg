@@ -570,6 +570,8 @@ scan_uninstall() {   # <config.toml> <directory of the install>
 
 @test "remote.sh sync stop: a team with no engine is already stopped" {
   inst
+  # A new install runs the sync engines under agmsgd; this is the standalone command.
+  printf 'standalone\n' > "$SK/run/sync-mode"
   mkdir -p "$SK/teams/t1"
   run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync stop t1
   [ "$status" -eq 0 ]

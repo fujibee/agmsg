@@ -1314,6 +1314,8 @@ _hold_exclusive_sqlite() {
 # FAKE_HOME, so this never touches a real installed engine.
 @test "install --update: replaces a running sync engine with one on the new code (#963)" {
   _restore_install
+  # A new install runs the sync engines under agmsgd; this is the standalone path.
+  printf 'standalone\n' > "$SK/run/sync-mode"
   bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-963-proj
 
   local cfg="$SK/teams/testteam/config.json" escaped updated

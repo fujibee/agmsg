@@ -262,13 +262,23 @@ agmsg_install_stop_daemon() {   # <skill_dir>
   return 0
 }
 
-# An install that already has a connected team or one of our systemd units gets `standalone`
-# written to run/sync-mode when no mode file exists, so a later change of the default can
-# never move its sync to agmsgd by itself; only `remote.sh sync mode agmsgd` does. Runs on a
-# fresh install and on --update. Best effort: nothing here may fail an install.
+# The sync mode of this install, written once and never changed by an install or update.
+#   - a mode file already exists          -> kept, whatever it says
+#   - a connected team or one of our systemd units exists (an existing install, whether or
+#     not an engine is running right now)   -> `standalone`, so nothing moves by itself; only
+#     `remote.sh sync mode agmsgd` hands it over
+#   - nothing connected, a NEW install       -> `agmsgd`: agmsgd runs the engines from the start
+#   - nothing connected, an --update         -> left unwritten (no engine to move; the default
+#     for a missing file stays standalone)
+# Says which it chose. Best effort: nothing here may fail an install.
 agmsg_install_pin_sync_mode() {
-  local skill_dir="$1"
-  [ -f "$skill_dir/run/sync-mode" ] && return 0
+  local skill_dir="$1" kind="${2:-update}" chosen="" why=""
+  if [ -f "$skill_dir/run/sync-mode" ]; then
+    local _kept=""
+    IFS= read -r _kept < "$skill_dir/run/sync-mode" 2>/dev/null || true
+    echo "  ~ sync mode: ${_kept//[ $'\r']/} (kept as it was)"
+    return 0
+  fi
   # A team counts when it has a binding that was connected and not disconnected (builtins only).
   local _cfg _body _syncs=0
   for _cfg in "$skill_dir"/teams/*/config.json; do
@@ -278,7 +288,17 @@ agmsg_install_pin_sync_mode() {
   done
   if [ "$_syncs" -eq 1 ] ||
      ls "${HOME:-/nonexistent}"/.config/systemd/user/agmsg-remote-sync-*.service >/dev/null 2>&1; then
-    mkdir -p "$skill_dir/run" 2>/dev/null && printf 'standalone\n' > "$skill_dir/run/sync-mode" 2>/dev/null || true
+    chosen=standalone; why="this install already syncs a team; move it with: remote.sh sync mode agmsgd"
+  elif [ "$kind" = fresh ]; then
+    chosen=agmsgd; why="new install; agmsgd runs the sync engines. Run them yourself instead with: remote.sh sync mode standalone"
+  else
+    echo "  ~ sync mode: not set (nothing is connected; standalone until set)"
+    return 0
+  fi
+  if mkdir -p "$skill_dir/run" 2>/dev/null && printf '%s\n' "$chosen" > "$skill_dir/run/sync-mode" 2>/dev/null; then
+    echo "  ✓ sync mode: $chosen ($why)"
+  else
+    echo "  ! could not record the sync mode; it stays standalone (set it with: remote.sh sync mode $chosen)"
   fi
   return 0
 }
@@ -1965,7 +1985,7 @@ for line in sys.stdin:
     done <<< "$AGMSG_RESUME_TEAMS"
     unset _agmsg_team
   fi
-  agmsg_install_pin_sync_mode "$SKILL_DIR"
+  agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
   agmsg_install_hand_over_to_agmsgd "$SKILL_DIR"
   agmsg_install_restart_running_engines "$SKILL_DIR" "$AGMSG_RUNNING_TEAMS"
@@ -2171,7 +2191,7 @@ agmsg_install_op_phase_end || exit 1
 # (A legacy inline copy used to run here too, which double-mutated the array and
 # produced invalid TOML on a fresh install; it has been removed.)
 
-agmsg_install_pin_sync_mode "$SKILL_DIR"
+agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
