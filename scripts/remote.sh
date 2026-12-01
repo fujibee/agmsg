@@ -4447,6 +4447,111 @@ _remote_sync_view() {
   "$node_bin" "$SCRIPT_DIR/internal/sync-view.mjs" "$action" "$team"
 }
 
+# ---- hand-over of a running engine to agmsgd ---------------------------------------
+#
+# Under agmsgd mode the engine for a team is agmsgd's. This moves a team there without
+# a second writer: launchers we own are disabled first, a record is written BEFORE the
+# engine is touched (so a stop that stalls or a crash is resumable and `status` can say
+# "pending"), the old engine is ended by the existing stop path, and only then does the
+# supervisor's own check (no live foreign engine for the team) let it start its own. An
+# engine that does not release keeps serving; nothing is killed beyond what the stop
+# path already does, and running this again finishes the job.
+_remote_handover_record() {
+  local team="$1" state="$2" old_pid="${3:-}" reason="${4:-}" dir file now
+  dir="$CONNECTION_ROOT/run/sync-handover"
+  file="$dir/$team.json"
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  ( umask 077; mkdir -p "$dir" ) 2>/dev/null || return 1
+  case "$old_pid" in ''|*[!0-9]*) old_pid="null" ;; esac
+  # reason is always one of this file's own fixed strings
+  ( umask 077; printf '{"type":"sync_handover","team":"%s","state":"%s","old_pid":%s,"reason":"%s","updated_at":"%s"}\n' \
+      "$team" "$state" "$old_pid" "$reason" "$now" > "$file.$$" ) 2>/dev/null &&
+    mv -f "$file.$$" "$file" 2>/dev/null || { rm -f "$file.$$" 2>/dev/null; return 1; }
+}
+
+# A live engine for the team that the pidfile does not name (a hand-written unit, cron,
+# an old script). Report-only: finds the pid and, on Linux, the systemd unit it runs in.
+_remote_handover_foreign_engine() {
+  local team="$1" recorded pid line unit
+  recorded="$(cat "$(_remote_sync_engine_pidfile "$team")" 2>/dev/null || true)"
+  while IFS= read -r line; do
+    pid="${line%% *}"
+    [ -n "$pid" ] && [ "$pid" != "$recorded" ] || continue
+    unit=""
+    if [ -r "/proc/$pid/cgroup" ]; then
+      unit="$(sed -n 's#.*/\([^/]*\.service\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)"
+    fi
+    printf '%s\t%s\n' "$pid" "$unit"
+  done < <(ps -ax -o pid= -o command= 2>/dev/null | grep -F "remote-sync.mjs" | grep -E -- " run --team ${team}\$" | sed -n 's/^ *\([0-9][0-9]*\) .*/\1/p')
+}
+
+_remote_handover_team() {
+  local team="$1" unit systemd_state systemd_pid engine_state engine_pid="" pending="" fpid funit
+  unit="agmsg-remote-sync-$team.service"
+  agmsg_lock_acquire "$TEAMS_DIR/$team" || { echo "agmsg: hand-over for '$team': could not take the team lock; run it again" >&2; return 1; }
+  IFS=$'\t' read -r systemd_state systemd_pid < <(_remote_systemd_engine_status "$team")
+  case "$systemd_state" in
+    running|starting|inactive|unknown)
+      # Our own unit: disabled first, so nothing starts the engine again behind us.
+      _remote_handover_record "$team" pending "$systemd_pid" "disabling-launcher" || true
+      if ! "${AGMSG_SYSTEMCTL:-systemctl}" --user disable --now "$unit" >/dev/null 2>&1; then
+        echo "agmsg: hand-over for '$team' is pending: could not disable $unit; the engine it runs keeps serving." >&2
+        echo "  Finish with: systemctl --user disable --now $unit; then remote.sh sync handover --team $team" >&2
+        agmsg_lock_release
+        return 1
+      fi
+      ;;
+  esac
+  IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+  _remote_handover_record "$team" pending "$engine_pid" "stopping-engine" || true
+  if [ "$engine_state" = "running" ] && ! _remote_sync_engine_stop "$team"; then
+    echo "agmsg: hand-over for '$team' is pending: engine pid $engine_pid did not release and keeps serving." >&2
+    echo "  Finish with: remote.sh sync handover --team $team" >&2
+    agmsg_lock_release
+    return 1
+  fi
+  while IFS=$'\t' read -r fpid funit; do
+    [ -n "$fpid" ] || continue
+    pending=1
+    echo "agmsg: hand-over for '$team' is pending: an engine (pid $fpid) was started outside agmsgd and keeps serving; agmsgd does not stop it." >&2
+    if [ -n "$funit" ]; then
+      echo "  It runs in a systemd unit; disable it, then end the engine: systemctl --user disable --now $funit" >&2
+    else
+      echo "  Stop what starts it (a unit, cron entry or script), then end pid $fpid, then run: remote.sh sync handover --team $team" >&2
+    fi
+  done < <(_remote_handover_foreign_engine "$team")
+  if [ -n "$pending" ]; then
+    _remote_handover_record "$team" pending "" "engine-outside-agmsgd" || true
+    agmsg_lock_release
+    return 1
+  fi
+  _remote_handover_record "$team" done "" "" || true
+  agmsg_lock_release
+  echo "Hand-over for '$team' is done; agmsgd runs its engine."
+}
+
+cmd_sync_handover() {
+  local only="" team rc=0 cfg connected_at disconnected_at
+  if [ "${1:-}" = "--team" ]; then only="${2:-}"; [ -n "$only" ] || { echo "Usage: remote.sh sync handover [--team <team>]" >&2; exit 1; }; shift 2; fi
+  [ $# -eq 0 ] || { echo "Usage: remote.sh sync handover [--team <team>]" >&2; exit 1; }
+  if [ -n "$only" ]; then
+    agmsg_validate_team_name "$only" || exit 1
+    _remote_handover_team "$only" || rc=1
+    return "$rc"
+  fi
+  for cfg in "$TEAMS_DIR"/*/config.json; do
+    [ -f "$cfg" ] || continue
+    team="$(basename "$(dirname "$cfg")")"
+    agmsg_validate_team_name "$team" >/dev/null 2>&1 || continue
+    connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
+    disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+    if [ -z "$connected_at" ] || [ "$connected_at" = "null" ]; then continue; fi
+    if [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; then continue; fi
+    _remote_handover_team "$team" || rc=1
+  done
+  return "$rc"
+}
+
 cmd_sync_mode() {
   local want="${1:-}" file="$SKILL_DIR/run/sync-mode"
   case "$want" in
@@ -4456,6 +4561,9 @@ cmd_sync_mode() {
       printf '%s\n' "$want" > "$file.$$" && mv -f "$file.$$" "$file" || { echo "agmsg: could not write the sync mode" >&2; return 1; }
       if [ "$want" = agmsgd ]; then
         echo "Sync mode: agmsgd. agmsgd starts one engine per connected team; an engine started any other way now exits."
+        # Engines already running are handed over now; a team that does not release is
+        # said to be pending and keeps its engine until this is run again.
+        cmd_sync_handover || echo "Hand-over is pending for at least one team; the mode is set, and remote.sh sync status <team> says which." >&2
       else
         echo "Sync mode: standalone. agmsgd ends the engines it started; start them with: remote.sh sync start <team>"
       fi
@@ -4787,12 +4895,13 @@ cmd_sync() {
     restart) shift; cmd_sync_restart "$@" ;;
     stop) shift; cmd_sync_stop "$@" ;;
     mode) shift; cmd_sync_mode "$@" ;;
+    handover) shift; cmd_sync_handover "$@" ;;
     status)
       shift
       if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view status "${1:-}"; return; fi
       echo "Sync mode is standalone; the engine state is in: remote.sh status ${1:-<team>}"
       ;;
-    *) echo "Usage: remote.sh sync start|restart|stop|status <team> | sync mode [agmsgd|standalone]" >&2; exit 1 ;;
+    *) echo "Usage: remote.sh sync start|restart|stop|status <team> | sync mode [agmsgd|standalone] | sync handover [--team <team>]" >&2; exit 1 ;;
   esac
 }
 
