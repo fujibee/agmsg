@@ -5261,7 +5261,7 @@ _remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (said on stderr
   fi
   # Stale. One taker at a time; a takeover directory older than 30 s is itself stale.
   if ! mkdir "$takeover" 2>/dev/null; then
-    age="$(( $(date +%s) - $(stat -f %m "$takeover" 2>/dev/null || stat -c %Y "$takeover" 2>/dev/null || echo 0) ))"
+    age="$(( $(date +%s) - $(stat -c %Y "$takeover" 2>/dev/null || stat -f %m "$takeover" 2>/dev/null || echo 0) ))"
     if [ "$age" -gt 30 ]; then rmdir "$takeover" 2>/dev/null || true; mkdir "$takeover" 2>/dev/null || {
         echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2; return 1; }
     else
