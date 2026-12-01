@@ -4,6 +4,7 @@ import { constants } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFile, chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { acquireEngineLock, EXIT_SYNC_HELD } from "./engine-lock.mjs";
 import process from "node:process";
 import http from "node:http";
 import https from "node:https";
@@ -5661,6 +5662,23 @@ function refuseWhenAgmsgdRunsSync(team) {
   process.exit(EXIT_SYNC_RUNS_UNDER_AGMSGD);
 }
 
+// The engine holds this team's lifetime lock for as long as it runs. An engine that cannot
+// take it (another engine for the team is alive) ends here with a stated line instead of
+// becoming a second writer. The lock is released on every ordinary exit; after a hard kill
+// the next engine finds the record stale and replaces it.
+function takeEngineLifetimeLock(team) {
+  const root = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!root) throw new Error("sync connection root is unavailable");
+  const by = (process.env.AGMSG_SYNC_SUPERVISED_BY ?? "").split(":");
+  const supervisor = process.env.AGMSG_SYNC_SUPERVISED === "agmsgd" && /^[0-9]+$/u.test(by[0] ?? "") && /^[0-9]+$/u.test(by[1] ?? "")
+    ? { pid: Number(by[0]), started_at: new Date(Number(by[1])).toISOString() } : null;
+  const lock = acquireEngineLock({ runDir: join(root, "run"), team, supervisor });
+  if (lock.held) { process.on("exit", () => lock.release()); return; }
+  const who = lock.holder ? `pid ${lock.holder.pid}${lock.holder.supervisor ? " (started by agmsgd)" : ""}` : "another process";
+  process.stderr.write(`agmsg: an engine for team '${team}' is already running (${who}); this one is ending so two engines never write at once.\n  See: remote.sh sync status ${team}\n`);
+  process.exit(EXIT_SYNC_HELD);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
@@ -5689,7 +5707,7 @@ async function main() {
   // the old address, and loadConfig refuses exactly that mismatch.
   if (command === "set-endpoint") { await setEndpoint(args); return; }
   const team = requireName(args.team, "team");
-  if (command === "run") refuseWhenAgmsgdRunsSync(team);
+  if (command === "run") { refuseWhenAgmsgdRunsSync(team); takeEngineLifetimeLock(team); }
   const limit = Number(args.limit ?? 100);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
   // The long-running engine (every command but the one-off ones below) may start

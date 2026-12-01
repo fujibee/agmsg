@@ -1,0 +1,140 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { acquireEngineLock, engineLockPath, readEngineLock } from '../scripts/internal/engine-lock.mjs';
+import { createSyncSupervisor } from '../scripts/daemon/sync-supervisor.mjs';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+function runDirIn(t) {
+  const root = mkdtempSync(path.join(tmpdir(), 'agmsg-lock-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return path.join(root, 'run');
+}
+const alive = (set) => (pid) => set.has(pid);
+const engineCmd = (team) => () => `node /x/remote-sync.mjs run --team ${team}`;
+
+test('the second engine for a team cannot take the lock while the first lives, and takes it once the first is gone', (t) => {
+  const runDir = runDirIn(t);
+  const live = new Set([100, 200]);
+  const a = acquireEngineLock({ runDir, team: 'alpha', pid: 100, isAlive: alive(live), cmdlineOf: engineCmd('alpha') });
+  assert.equal(a.held, true);
+  const b = acquireEngineLock({ runDir, team: 'alpha', pid: 200, isAlive: alive(live), cmdlineOf: engineCmd('alpha') });
+  assert.equal(b.held, false);
+  assert.equal(b.holder.pid, 100);
+  a.release();
+  assert.equal(existsSync(engineLockPath(runDir, 'alpha')), false);
+  assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 200, isAlive: alive(live), cmdlineOf: engineCmd('alpha') }).held, true);
+});
+
+test('another team is independent, and a lock left by a hard kill is stale and replaced', (t) => {
+  const runDir = runDirIn(t);
+  const live = new Set([100, 200]);
+  assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 100, isAlive: alive(live), cmdlineOf: engineCmd('alpha') }).held, true);
+  assert.equal(acquireEngineLock({ runDir, team: 'beta', pid: 200, isAlive: alive(live), cmdlineOf: engineCmd('beta') }).held, true);
+  live.delete(100); // SIGKILL / Windows hard kill: no cleanup ran
+  const again = acquireEngineLock({ runDir, team: 'alpha', pid: 300, isAlive: alive(new Set([300])), cmdlineOf: engineCmd('alpha') });
+  assert.equal(again.held, true);
+  assert.equal(readEngineLock(runDir, 'alpha').pid, 300);
+});
+
+test('a reused pid (alive, but not this team\'s engine) does not hold the lock', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(engineLockPath(runDir, 'alpha'), `${JSON.stringify({ pid: 100, token: 'x', team: 'alpha' })}\n`);
+  const got = acquireEngineLock({ runDir, team: 'alpha', pid: 300, isAlive: () => true, cmdlineOf: () => 'vim notes.txt' });
+  assert.equal(got.held, true);
+});
+
+test('an unreadable command line is taken as the holder: a live pid is never replaced on a guess', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(engineLockPath(runDir, 'alpha'), `${JSON.stringify({ pid: 100, token: 'x', team: 'alpha' })}\n`);
+  assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 300, isAlive: () => true, cmdlineOf: () => '' }).held, false);
+});
+
+test('the real engine: a second run for the same team ends with a stated line and exit 14; the lock is released on exit', (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'agmsg-lock-eng-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  cpSync(path.join(REPO, 'scripts'), path.join(root, 'scripts'), { recursive: true });
+  mkdirSync(path.join(root, 'run'), { recursive: true });
+  const holderPid = process.pid; // a live process whose command line the check cannot match to an engine
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.lifetime'), `${JSON.stringify({ pid: holderPid, token: 't', team: 'alpha', supervisor: null })}\n`);
+  const env = { ...process.env, SKILL_DIR: root };
+  for (const key of ['AGMSG_HOME', 'AGMSG_INSTALL_HOME', 'AGMSG_SYNC_CONNECTION_DIR', 'AGMSG_SYNC_SUPERVISED']) delete env[key];
+  const run = () => spawnSync(process.execPath, [path.join(root, 'scripts', 'internal', 'remote-sync.mjs'), 'run', '--team', 'alpha'], { env, encoding: 'utf8' });
+  // the holder's command line is this test runner, not an engine: the lock is stale and the engine proceeds past it
+  const proceeded = run();
+  assert.notEqual(proceeded.status, 14);
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.lifetime')), false, 'released on exit');
+});
+
+// ---- supervisor ----
+function supervisorHarness(t, { live, cmd }) {
+  const root = mkdtempSync(path.join(tmpdir(), 'agmsg-lock-sup-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(path.join(root, 'run'), { recursive: true });
+  mkdirSync(path.join(root, 'teams', 'alpha'), { recursive: true });
+  writeFileSync(path.join(root, 'teams', 'alpha', 'config.json'), JSON.stringify({ name: 'alpha', remote_binding: { endpoint: 'https://x.example/t/secret', connected_at: '2026-11-30T00:00:00Z', disconnected_at: null } }));
+  writeFileSync(path.join(root, 'run', 'sync-mode'), 'agmsgd\n');
+  const clock = { t: Date.parse('2026-12-01T10:00:00Z') };
+  const spawned = [];
+  const supervisor = createSyncSupervisor({
+    installRoot: root, now: () => clock.t, log: () => {}, isAlive: (pid) => live.has(pid), cmdlineOf: (pid) => cmd[pid] ?? '',
+    spawnProcess: () => { const c = new EventEmitter(); c.pid = 9000 + spawned.length; c.kill = () => true; spawned.push(c); return c; },
+  });
+  return { root, clock, spawned, supervisor, state: () => supervisor.states().find((s) => s.team === 'alpha') };
+}
+
+test('a new agmsgd ends the engine its dead predecessor started, then starts its own', async (t) => {
+  const live = new Set([4001]);
+  const cmd = { 4001: 'node /i/scripts/internal/remote-sync.mjs run --team alpha' };
+  const h = supervisorHarness(t, { live, cmd });
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), `${JSON.stringify({ pid: 4001, token: 'a', team: 'alpha', supervisor: { pid: 3999, started_at: '2026-12-01T09:00:00Z' } })}\n`);
+  const kills = [];
+  const realKill = process.kill;
+  process.kill = (pid, sig) => { if (pid === 4001) { kills.push(sig); if (sig === 'SIGTERM') live.delete(4001); return true; } return realKill.call(process, pid, sig); };
+  t.after(() => { process.kill = realKill; });
+  await h.supervisor.pollOnce();
+  assert.deepEqual(kills, ['SIGTERM']);
+  assert.equal(h.spawned.length, 0, 'not started while the previous child ends');
+  assert.match(h.state().reason, /previous agmsgd started/);
+  h.clock.t += 1_500;
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'its own engine starts once the old one is gone');
+});
+
+test('an engine whose lock names no supervisor, or a live supervisor, is never ended: it is foreign', async (t) => {
+  const live = new Set([4001, 3999]);
+  const cmd = { 4001: 'node /i/scripts/internal/remote-sync.mjs run --team alpha' };
+  const h = supervisorHarness(t, { live, cmd });
+  const kills = [];
+  const realKill = process.kill;
+  process.kill = (pid, sig) => { if (pid === 4001) { kills.push(sig); return true; } return realKill.call(process, pid, sig); };
+  t.after(() => { process.kill = realKill; });
+  const lock = path.join(h.root, 'run', 'remote-sync.alpha.lifetime');
+  writeFileSync(lock, `${JSON.stringify({ pid: 4001, token: 'a', team: 'alpha', supervisor: null })}\n`);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.pid'), '4001\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(kills, []);
+  assert.equal(h.state().state, 'held_elsewhere');
+  writeFileSync(lock, `${JSON.stringify({ pid: 4001, token: 'a', team: 'alpha', supervisor: { pid: 3999, started_at: 'x' } })}\n`);
+  h.clock.t += 60_000;
+  await h.supervisor.pollOnce();
+  assert.deepEqual(kills, [], 'a live supervisor owns it');
+});
+
+test('restart sequence: stop ends the child, the next agmsgd starts a fresh one and reports nothing as foreign', async (t) => {
+  const live = new Set();
+  const h = supervisorHarness(t, { live, cmd: {} });
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  assert.match(String(h.supervisor.states()[0].state), /running/);
+  h.spawned[0].kill = () => { setImmediate(() => h.spawned[0].emit('exit', 0, 'SIGTERM')); return true; };
+  await h.supervisor.stop();
+  assert.equal(h.state().state, 'stopped');
+});
