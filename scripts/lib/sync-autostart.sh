@@ -63,6 +63,22 @@ agmsg_sync_autostart() {
   fi
   [ -x "$remote_sh" ] || return 0
   [ $# -gt 0 ] || return 0
+  # Under agmsgd mode starting is agmsgd's job (and `sync stop` there is respected): this
+  # starts nothing and spawns no process, and only says so when agmsgd is not running, so
+  # a session never opens on silently dead sync.
+  local _mode_file="${remote_sh%/scripts/remote.sh}/run/sync-mode" _mode=""
+  [ -f "$_mode_file" ] && _mode="$(head -n 1 "$_mode_file" 2>/dev/null | tr -d ' \r')"
+  if [ "$_mode" = agmsgd ]; then
+    if ! declare -F agmsg_daemon_read_state >/dev/null 2>&1; then
+      # shellcheck source=daemon-state.sh
+      . "${BASH_SOURCE[0]%/*}/daemon-state.sh"
+    fi
+    agmsg_daemon_read_state
+    if [ "${AGMSGD_HEALTH:-unknown}" != ready ]; then
+      echo "agmsg: sync mode is agmsgd but agmsgd is not running, so no team is syncing. Start it: agmsg daemon start"
+    fi
+    return 0
+  fi
   if ! declare -F _agmsg_dir_take >/dev/null 2>&1; then
     # shellcheck source=registry-lock.sh
     . "${BASH_SOURCE[0]%/*}/registry-lock.sh"

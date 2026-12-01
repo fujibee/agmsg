@@ -262,6 +262,20 @@ agmsg_install_stop_daemon() {   # <skill_dir>
   return 0
 }
 
+# An install that already has a connected team or one of our systemd units gets `standalone`
+# written to run/sync-mode when no mode file exists, so a later change of the default can
+# never move its sync to agmsgd by itself; only `remote.sh sync mode agmsgd` does. Runs on a
+# fresh install and on --update. Best effort: nothing here may fail an install.
+agmsg_install_pin_sync_mode() {
+  local skill_dir="$1"
+  [ -f "$skill_dir/run/sync-mode" ] && return 0
+  if grep -qs '"connected_at"' "$skill_dir"/teams/*/config.json 2>/dev/null ||
+     ls "${HOME:-/nonexistent}"/.config/systemd/user/agmsg-remote-sync-*.service >/dev/null 2>&1; then
+    mkdir -p "$skill_dir/run" 2>/dev/null && printf 'standalone\n' > "$skill_dir/run/sync-mode" 2>/dev/null || true
+  fi
+  return 0
+}
+
 agmsg_install_restart_daemon() {   # <skill_dir>
   local skill="$1" db="$1/run/install.db" intent op_gen state waited=0
   [ -f "$db" ] || return 0
@@ -1808,6 +1822,7 @@ for line in sys.stdin:
     done <<< "$AGMSG_RESUME_TEAMS"
     unset _agmsg_team
   fi
+  agmsg_install_pin_sync_mode "$SKILL_DIR"
   agmsg_install_restart_daemon "$SKILL_DIR"
   echo "  ✓ Update complete"
   echo ""
@@ -2010,6 +2025,8 @@ agmsg_install_op_phase_end || exit 1
 # the "Done" step below — the single source of truth for db/, teams/, and run/.
 # (A legacy inline copy used to run here too, which double-mutated the array and
 # produced invalid TOML on a fresh install; it has been removed.)
+
+agmsg_install_pin_sync_mode "$SKILL_DIR"
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
