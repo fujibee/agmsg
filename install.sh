@@ -1809,6 +1809,10 @@ $_agmsg_running_team"
     echo "  ~ no sync engine was running before this update; nothing to restart"
   fi
   agmsg_install_pin_sync_mode "$SKILL_DIR" update
+  # Refresh the Muse runtime hook on an update too (owner-checked; no-op elsewhere).
+  if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
+    bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
+  fi
   agmsg_install_restart_daemon "$SKILL_DIR"
   echo "  ✓ Update complete"
   echo ""

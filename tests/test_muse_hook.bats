@@ -63,3 +63,34 @@ teardown() { teardown_test_env; }
   run bash "$SCRIPTS/muse-hook.sh" install --interval abc
   [ "$status" -ne 0 ]
 }
+
+@test "muse-hook: a foreign definition alone is neither overwritten nor removed, and no script is written" {
+  mkdir -p "$AGMSG_MUSE_HOOKS_DIR/definitions"
+  echo '{"id":"agmsg-inbox","mine":true}' > "$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+  run bash "$SCRIPTS/muse-hook.sh" install
+  [ "$status" -ne 0 ]
+  [ ! -e "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh" ]
+  run bash "$SCRIPTS/muse-hook.sh" remove
+  [ "$status" -ne 0 ]
+  grep -q '"mine":true' "$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+}
+
+@test "muse-hook: a hook written by another install root is foreign" {
+  bash "$SCRIPTS/muse-hook.sh" install
+  sed -i.bak "s|owner=$TEST_SKILL_DIR|owner=/elsewhere/agmsg2|" "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh" "$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+  run bash "$SCRIPTS/muse-hook.sh" install
+  [ "$status" -ne 0 ]
+  run bash "$SCRIPTS/muse-hook.sh" remove
+  [ "$status" -ne 0 ]
+  [ -e "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh" ]
+}
+
+@test "muse-hook: an unreadable store is reported, not turned into a normal silent" {
+  bash "$SCRIPTS/muse-hook.sh" install
+  bash "$SCRIPTS/send.sh" testteam bob muse1 "hello"
+  echo "garbage" > "$TEST_SKILL_DIR/scripts/unread-count.sh"
+  run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'decision' <<<"$output"
+  case "$output" in *"could not read unread counts"*"muse1@testteam"*) ;; *) return 1 ;; esac
+}

@@ -42,27 +42,40 @@ esac
 hook_script_body() {
   cat <<EOF
 #!/usr/bin/env bash
-$MARK — written by scripts/muse-hook.sh; remove with: muse-hook.sh remove
+$MARK owner=$SKILL_DIR
+# written by scripts/muse-hook.sh; remove with: muse-hook.sh remove
 # Prints a wake result when a muse member of this agmsg install has unread
 # mail. Reads the local store only (no network, nothing marked read).
 SKILL_DIR="$SKILL_DIR"
 TEAMS_DIR="\$SKILL_DIR/teams"
 total=0
 names=""
+failed=""
 for cfg in "\$TEAMS_DIR"/*/config.json; do
   [ -f "\$cfg" ] || continue
   team=\$(basename "\$(dirname "\$cfg")")
-  for member in \$(bash "\$SKILL_DIR/scripts/muse-hook.sh" members "\$team" 2>/dev/null); do
-    n=\$(bash "\$SKILL_DIR/scripts/unread-count.sh" "\$team" "\$member" 2>/dev/null || echo 0)
-    case "\$n" in ''|*[!0-9]*) n=0 ;; esac
+  if ! members=\$(bash "\$SKILL_DIR/scripts/muse-hook.sh" members "\$team" 2>&1); then
+    failed="\$failed members:\$team(\$members)"
+    continue
+  fi
+  for member in \$members; do
+    if ! n=\$(bash "\$SKILL_DIR/scripts/unread-count.sh" "\$team" "\$member" 2>&1); then
+      failed="\$failed unread:\$member@\$team(\$n)"
+      continue
+    fi
+    case "\$n" in ''|*[!0-9]*) failed="\$failed unread:\$member@\$team(bad count)"; continue ;; esac
     if [ "\$n" -gt 0 ]; then
       total=\$((total + n))
       names="\$names \$member@\$team"
     fi
   done
 done
+[ -z "\$failed" ] || echo "agmsg muse hook: could not read unread counts:\$failed" >&2
 if [ "\$total" -gt 0 ]; then
   printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s unread agmsg message(s) for%s"}\n' "\$total" "\$names"
+elif [ -n "\$failed" ]; then
+  # Not a normal "nothing unread": no result line, a non-zero exit and the reason on stderr.
+  exit 1
 else
   printf 'HATCH_HOOK_RESULT:{"decision":"silent"}\n'
 fi
@@ -76,7 +89,7 @@ hook_definition() {
   "script_path": "$SCRIPT_FILE",
   "poll_interval_secs": $INTERVAL,
   "delivery": "wake",
-  "prompt": "agmsg has unread messages for you. Run: bash $SKILL_DIR/scripts/inbox.sh <team> <your-name> for each team named in the hook reason, read them and act on them."
+  "prompt": "[agmsg:muse-hook owner=$SKILL_DIR] agmsg has unread messages for you. Run: bash $SKILL_DIR/scripts/inbox.sh <team> <your-name> for each team named in the hook reason, read them and act on them."
 }
 EOF
 }
@@ -105,14 +118,27 @@ list_members() {
   "
 }
 
-ours() { [ -f "$SCRIPT_FILE" ] && grep -q "$MARK" "$SCRIPT_FILE" 2>/dev/null; }
+# A file is ours when it names THIS install as its owner; absent is fine, anything
+# else (foreign, or another install's) is not ours and is never touched.
+script_state() {
+  [ -e "$SCRIPT_FILE" ] || { echo absent; return; }
+  grep -Fxq "$MARK owner=$SKILL_DIR" "$SCRIPT_FILE" 2>/dev/null && echo ours || echo foreign
+}
+def_state() {
+  [ -e "$DEF_FILE" ] || { echo absent; return; }
+  grep -Fq "[agmsg:muse-hook owner=$SKILL_DIR]" "$DEF_FILE" 2>/dev/null && echo ours || echo foreign
+}
+refuse_foreign() {
+  local s d; s=$(script_state); d=$(def_state)
+  if [ "$s" = foreign ] || [ "$d" = foreign ]; then
+    echo "agmsg: $HOOK_ID hook files under $HOOKS_DIR are not this install's (script: $s, definition: $d); nothing changed" >&2
+    return 1
+  fi
+}
 
 case "$ACTION" in
   install)
-    if [ -e "$SCRIPT_FILE" ] && ! ours; then
-      echo "agmsg: $SCRIPT_FILE exists and is not agmsg's; leaving it alone" >&2
-      exit 1
-    fi
+    refuse_foreign || exit 1
     mkdir -p "$HOOKS_DIR/definitions" "$HOOKS_DIR/scripts"
     hook_script_body > "$SCRIPT_FILE.tmp.$$"
     chmod 755 "$SCRIPT_FILE.tmp.$$"
@@ -122,19 +148,16 @@ case "$ACTION" in
     echo "agmsg: muse hook installed ($HOOK_ID, every ${INTERVAL}s)"
     ;;
   remove)
-    if [ -e "$SCRIPT_FILE" ] && ! ours; then
-      echo "agmsg: $SCRIPT_FILE is not agmsg's; leaving it alone" >&2
-      exit 1
-    fi
+    refuse_foreign || exit 1
     rm -f "$SCRIPT_FILE" "$DEF_FILE"
     echo "agmsg: muse hook removed"
     ;;
   status)
-    if [ -f "$DEF_FILE" ] && ours; then
+    if [ "$(def_state)" = ours ] && [ "$(script_state)" = ours ]; then
       secs=$(grep -o '"poll_interval_secs": *[0-9]*' "$DEF_FILE" | grep -o '[0-9]*$' || true)
       echo "muse hook: installed (every ${secs:-?}s)"
     else
-      echo "muse hook: not installed"
+      echo "muse hook: not installed (script: $(script_state), definition: $(def_state))"
     fi
     ;;
   members)
