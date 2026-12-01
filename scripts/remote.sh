@@ -4466,9 +4466,11 @@ _remote_handover_record() {
   # The launchers this hand-over disabled and what each was before, kept so that going back
   # to standalone can say how to restore them. Read from the existing record when none is
   # passed, so a later step does not lose them.
-  if [ -z "$launchers" ] && [ -f "$file" ]; then
-    launchers="$(sed -n 's/.*"launchers":\(\[[^]]*\]\).*/\1/p' "$file" 2>/dev/null | head -n 1)"
-  fi
+  # The FIRST recorded state is kept: a retry sees the unit already disabled, and must not
+  # overwrite "it was enabled" with "it is not".
+  local existing=""
+  [ -f "$file" ] && existing="$(sed -n 's/.*"launchers":\(\[[^]]*\]\).*/\1/p' "$file" 2>/dev/null | head -n 1)"
+  if [ -n "$existing" ] && [ "$existing" != "[]" ]; then launchers="$existing"; fi
   [ -n "$launchers" ] || launchers="[]"
   # reason is always one of this file's own fixed strings
   ( umask 077; printf '{"type":"sync_handover","team":"%s","state":"%s","old_pid":%s,"reason":"%s","launchers":%s,"updated_at":"%s"}\n' \
@@ -4506,10 +4508,14 @@ _remote_handover_team() {
       "$sysctl" --user is-enabled "$unit" >/dev/null 2>&1 && was_enabled=yes
       "$sysctl" --user is-active "$unit" >/dev/null 2>&1 && was_active=yes
       _remote_handover_record "$team" pending "$systemd_pid" "disabling-launcher" \
-        "[{\"unit\":\"$unit\",\"enabled\":\"$was_enabled\",\"active\":\"$was_active\"}]" || true
+        "[{\"unit\":\"$unit\",\"enabled\":\"$was_enabled\",\"active\":\"$was_active\"}]" || {
+        echo "agmsg: hand-over for '$team' did not begin: its record could not be written under $CONNECTION_ROOT/run/sync-handover, so nothing was changed." >&2
+        agmsg_lock_release
+        return 1
+      }
       if ! "$sysctl" --user disable --now "$unit" >/dev/null 2>&1; then
         echo "agmsg: hand-over for '$team' is pending: could not disable $unit; the engine it runs keeps serving." >&2
-        echo "  Finish with: systemctl --user disable --now $unit; then remote.sh sync handover --team $team" >&2
+        echo "  Finish with: systemctl --user disable --now $unit; then: remote.sh sync mode agmsgd" >&2
         agmsg_lock_release
         return 1
       fi
@@ -4517,17 +4523,21 @@ _remote_handover_team() {
       # behind a signal, so nothing is signalled until the unit is shown to be off.
       if "$sysctl" --user is-enabled "$unit" >/dev/null 2>&1 || "$sysctl" --user is-active "$unit" >/dev/null 2>&1; then
         echo "agmsg: hand-over for '$team' is pending: $unit is still enabled or active after disable, so its engine is not signalled." >&2
-        echo "  Check systemctl --user status $unit (this needs a user session bus), then: remote.sh sync handover --team $team" >&2
+        echo "  Check systemctl --user status $unit (this needs a user session bus), then: remote.sh sync mode agmsgd" >&2
         agmsg_lock_release
         return 1
       fi
       ;;
   esac
   IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
-  _remote_handover_record "$team" pending "$engine_pid" "stopping-engine" || true
+  _remote_handover_record "$team" pending "$engine_pid" "stopping-engine" || {
+    echo "agmsg: hand-over for '$team' did not stop the engine: its record could not be written under $CONNECTION_ROOT/run/sync-handover, so nothing further was changed." >&2
+    agmsg_lock_release
+    return 1
+  }
   if [ "$engine_state" = "running" ] && ! _remote_sync_engine_stop "$team"; then
     echo "agmsg: hand-over for '$team' is pending: engine pid $engine_pid did not release and keeps serving." >&2
-    echo "  Finish with: remote.sh sync handover --team $team" >&2
+    echo "  Finish with: remote.sh sync mode agmsgd" >&2
     agmsg_lock_release
     return 1
   fi
@@ -4538,7 +4548,7 @@ _remote_handover_team() {
     if [ -n "$funit" ]; then
       echo "  It runs in a systemd unit; disable it, then end the engine: systemctl --user disable --now $funit" >&2
     else
-      echo "  Stop what starts it (a unit, cron entry or script), then end pid $fpid, then run: remote.sh sync handover --team $team" >&2
+      echo "  Stop what starts it (a unit, cron entry or script), then end pid $fpid, then run: remote.sh sync mode agmsgd" >&2
     fi
   done < <(_remote_handover_foreign_engine "$team")
   if [ -n "$pending" ]; then
@@ -4546,7 +4556,11 @@ _remote_handover_team() {
     agmsg_lock_release
     return 1
   fi
-  _remote_handover_record "$team" done "" "" || true
+  if ! _remote_handover_record "$team" done "" ""; then
+    echo "agmsg: hand-over for '$team' ended its engine, but the 'done' record could not be written; not reported as done. Run: remote.sh sync mode agmsgd" >&2
+    agmsg_lock_release
+    return 1
+  fi
   agmsg_lock_release
   echo "Hand-over for '$team' is done; agmsgd runs its engine."
 }
@@ -4946,7 +4960,18 @@ cmd_sync() {
     restart) shift; cmd_sync_restart "$@" ;;
     stop) shift; cmd_sync_stop "$@" ;;
     mode) shift; cmd_sync_mode "$@" ;;
-    handover) shift; _remote_handover_preflight || return 1; cmd_sync_handover "$@" ;;
+    handover)
+      shift
+      # A hand-over ends the standalone engine; only agmsgd mode starts one in its place.
+      # Under standalone this step belongs to `sync mode agmsgd`, which does all of it.
+      if [ "$(_remote_sync_mode)" != agmsgd ]; then
+        echo "agmsg: sync handover is a step of 'remote.sh sync mode agmsgd' and is refused in standalone mode; nothing was stopped." >&2
+        echo "  Run: remote.sh sync mode agmsgd" >&2
+        return 1
+      fi
+      _remote_handover_preflight || return 1
+      cmd_sync_handover "$@"
+      ;;
     status)
       shift
       if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view status "${1:-}"; return; fi

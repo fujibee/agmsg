@@ -275,6 +275,20 @@ agmsg_install_stop_daemon() {   # <skill_dir>
   return 0
 }
 
+# An install that already has a connected team or one of our systemd units gets `standalone`
+# written to run/sync-mode when no mode file exists, so a later change of the default can
+# never move its sync to agmsgd by itself; only `remote.sh sync mode agmsgd` does. Runs on a
+# fresh install and on --update. Best effort: nothing here may fail an install.
+agmsg_install_pin_sync_mode() {
+  local skill_dir="$1"
+  [ -f "$skill_dir/run/sync-mode" ] && return 0
+  if grep -qs '"connected_at"' "$skill_dir"/teams/*/config.json 2>/dev/null ||
+     ls "${HOME:-/nonexistent}"/.config/systemd/user/agmsg-remote-sync-*.service >/dev/null 2>&1; then
+    mkdir -p "$skill_dir/run" 2>/dev/null && printf 'standalone\n' > "$skill_dir/run/sync-mode" 2>/dev/null || true
+  fi
+  return 0
+}
+
 agmsg_install_restart_daemon() {   # <skill_dir>
   local skill="$1" db="$1/run/install.db" intent op_gen state waited=0
   [ -f "$db" ] || return 0
@@ -1776,6 +1790,7 @@ $_agmsg_running_team"
   else
     echo "  ~ no sync engine was running before this update; nothing to restart"
   fi
+  agmsg_install_pin_sync_mode "$SKILL_DIR"
   agmsg_install_restart_daemon "$SKILL_DIR"
   echo "  ✓ Update complete"
   echo ""
@@ -1998,17 +2013,7 @@ agmsg_install_op_phase_end || exit 1
 # never re-detects behind it. Nothing is recorded when no terminal marker is found.
 bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
 
-# --- Keep an existing install's sync as it is (best effort) ---
-# The sync mode defaults to standalone only while no mode file exists, and that default is
-# going to change. An install that already has a connected team or one of our systemd
-# units gets `standalone` written down here, so an update never moves its sync to agmsgd
-# by itself; only `remote.sh sync mode agmsgd` does.
-if [ ! -f "$SKILL_DIR/run/sync-mode" ]; then
-  if grep -qs '"connected_at"' "$SKILL_DIR"/teams/*/config.json 2>/dev/null ||
-     ls "${HOME:-/nonexistent}"/.config/systemd/user/agmsg-remote-sync-*.service >/dev/null 2>&1; then
-    mkdir -p "$SKILL_DIR/run" 2>/dev/null && printf 'standalone\n' > "$SKILL_DIR/run/sync-mode" 2>/dev/null || true
-  fi
-fi
+agmsg_install_pin_sync_mode "$SKILL_DIR"
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
