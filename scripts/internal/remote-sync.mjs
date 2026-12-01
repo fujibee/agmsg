@@ -3314,6 +3314,10 @@ export async function localMemberIds(config, dependencies = {}) {
   }
 }
 
+// The last missing set `roster.incomplete` reported, per local team, for this
+// engine process (see readStateCycle).
+const rosterNoticeLogged = new Map();
+
 export async function readStateCycle(config, limit, dependencies = {}) {
   const driverCall = dependencies.driverCall ?? driver;
   const requestCall = dependencies.requestCall ?? request;
@@ -3362,12 +3366,31 @@ export async function readStateCycle(config, limit, dependencies = {}) {
       ? !known.ids.has(member.member_id) && !known.left.has(member.member_id)
       : !localAgents.includes(member.name))
     .map((member) => member.name);
+  // Once per change, not once per cycle. The gap can stand for hours: the
+  // server's member list is the roster the team registered with, so a name on
+  // it that this machine never materialises stays missing. Logged every cycle
+  // (about every 13 s) it became hundreds of identical lines that buried the
+  // log. Now the line comes when the missing set first appears or changes,
+  // and one `roster.caught-up` line says when it clears. A restarted engine
+  // starts with no memory and says it once again.
+  const noticeMemo = dependencies.rosterNoticeMemo ?? rosterNoticeLogged;
+  const missingKey = JSON.stringify([...unmaterialised].sort());
+  const lastMissing = noticeMemo.get(config.local_team);
   if (unmaterialised.length > 0) {
-    await eventCall("roster.incomplete", {
+    if (lastMissing !== missingKey) {
+      await eventCall("roster.incomplete", {
+        server_members: members.length,
+        local_members: localAgents.length,
+        missing: unmaterialised,
+      });
+      noticeMemo.set(config.local_team, missingKey);
+    }
+  } else if (lastMissing !== undefined) {
+    await eventCall("roster.caught-up", {
       server_members: members.length,
       local_members: localAgents.length,
-      missing: unmaterialised,
     });
+    noticeMemo.delete(config.local_team);
   }
   const rosterSeqs = await rosterSequencesCall(config, dependencies);
   const prepared = await driverCall("read-prepare", config, [{ type: "sync_read_context",
