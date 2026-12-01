@@ -1645,3 +1645,30 @@ EOS
   # no leftovers next to the unit or in run/
   [ -z "$(ls "$SYSDIR" | grep -v '^agmsgd-.*\.service$' || true)" ]
 }
+
+@test "daemon enable --system: when the old unit cannot be put back its copy is kept, named, and the failure does not claim a restore" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  printf '[Service]\nExecStart=/old/launcher\n' > "$UNIT"
+  cp "$UNIT" "$TEST_SKILL_DIR/old-unit"
+  # daemon-reload fails AND leaves the unit directory read-only, so the restore cannot be written.
+  cat > "$FAKE/systemctl" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$SYSLOG"
+case "\$1" in --user) exit 1 ;; is-enabled) exit 1 ;; daemon-reload) chmod 555 "$SYSDIR"; exit 1 ;; esac
+exit 0
+EOS
+  chmod +x "$FAKE/systemctl"
+  _sys_env run bash "$DAEMON" enable --system
+  chmod 755 "$SYSDIR"
+  [ "$status" -ne 0 ]
+  grep -Fq 'could NOT be put back' <<<"$output"
+  refute grep -Fq 'was put back as it was' <<<"$output"
+  local kept
+  kept="$(ls "$TEST_SKILL_DIR"/run/agmsgd-*.previous.* 2>/dev/null | head -n 1)"
+  [ -n "$kept" ]
+  grep -Fq "$kept" <<<"$output"
+  grep -Fq "sudo cp '$kept' '$UNIT'" <<<"$output"
+  cmp -s "$kept" "$TEST_SKILL_DIR/old-unit"
+}

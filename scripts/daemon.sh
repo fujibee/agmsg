@@ -485,11 +485,29 @@ _register_linux_system() {
     previous="$SKILL_DIR/run/$unit_name.previous.$$"
     cp "$unit_path" "$previous" || { rm -f "$staged" "$previous"; echo "agmsg daemon enable --system: could not keep a copy of the existing $unit_path; nothing was changed" >&2; return 1; }
   fi
+  # Puts the registration back; says what happened and never claims a restore that did not.
+  # If the old unit cannot be written back, its copy is KEPT and named.
+  local undo_note=""
   _system_unit_undo() {
-    if [ -n "$previous" ]; then cp "$previous" "$unit_path.tmp.$$" && mv -f "$unit_path.tmp.$$" "$unit_path"; else rm -f "$unit_path"; fi
+    undo_note=""
+    if [ -n "$previous" ]; then
+      if cp "$previous" "$unit_path.tmp.$$" && mv -f "$unit_path.tmp.$$" "$unit_path"; then
+        undo_note="the previous unit file was put back as it was"
+      else
+        rm -f "$unit_path.tmp.$$"
+        undo_note="the previous unit file could NOT be put back; its copy is kept at $previous, and $unit_path now holds the new one. To restore it: sudo cp '$previous' '$unit_path' && sudo systemctl daemon-reload"
+        keep_previous=1
+      fi
+    elif rm -f "$unit_path" 2>/dev/null && [ ! -e "$unit_path" ]; then
+      undo_note="the unit file was removed again"
+    else
+      undo_note="the unit file this run wrote could NOT be removed; remove it with: sudo rm '$unit_path' && sudo systemctl daemon-reload"
+    fi
     "$AGMSGD_SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
-    rm -f "$staged" "$previous"
+    rm -f "$staged"
+    [ "${keep_previous:-0}" = 1 ] || rm -f "$previous"
   }
+  local keep_previous=0
   if ! { cp "$staged" "$unit_path.tmp.$$" && mv -f "$unit_path.tmp.$$" "$unit_path"; }; then
     rm -f "$unit_path.tmp.$$" "$staged" "$previous"
     echo "agmsg daemon enable --system: could not write $unit_path; the registration is as it was" >&2
@@ -497,12 +515,12 @@ _register_linux_system() {
   fi
   if ! "$AGMSGD_SYSTEMCTL" daemon-reload; then
     _system_unit_undo
-    echo "agmsg daemon enable --system: systemctl daemon-reload failed; the unit file is ${previous:+put back as it was}${previous:-removed again} and nothing new is registered" >&2
+    echo "agmsg daemon enable --system: systemctl daemon-reload failed; $undo_note; nothing new is registered" >&2
     return 1
   fi
   if ! "$AGMSGD_SYSTEMCTL" enable "$unit_name"; then
     _system_unit_undo
-    echo "agmsg daemon enable --system: systemctl enable $unit_name failed; the unit file is ${previous:+put back as it was}${previous:-removed again} and nothing new is registered" >&2
+    echo "agmsg daemon enable --system: systemctl enable $unit_name failed; $undo_note; nothing new is registered" >&2
     return 1
   fi
   rm -f "$staged" "$previous"
