@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -149,8 +149,11 @@ test('a record being created is never visible half written, so a second contende
   assert.equal(record.pid, 100);
   assert.equal(record.token, first.token);
   assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 200, isAlive: alive(live), cmdlineOf: engineCmd('alpha') }).held, false);
-  // an empty file (a creator killed mid-write by an older version) is stale and replaced, not held
+  // an empty file is not stale while it is fresh (it may be someone's, just now) ...
   writeFileSync(engineLockPath(runDir, 'beta'), '');
+  assert.equal(acquireEngineLock({ runDir, team: 'beta', pid: 300, isAlive: alive(live), cmdlineOf: engineCmd('beta') }).held, false);
+  // ... and is replaced once it has stayed unreadable for a while
+  utimesSync(engineLockPath(runDir, 'beta'), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
   assert.equal(acquireEngineLock({ runDir, team: 'beta', pid: 300, isAlive: alive(live), cmdlineOf: engineCmd('beta') }).held, true);
 });
 

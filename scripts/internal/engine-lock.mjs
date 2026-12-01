@@ -17,6 +17,7 @@ import { join } from "node:path";
 
 export const EXIT_SYNC_HELD = 14;
 const TAKEOVER_STALE_MS = 30_000;
+const UNREADABLE_GRACE_MS = 10_000;
 
 export function engineLockPath(runDir, team) { return join(runDir, `remote-sync.${team}.lifetime`); }
 
@@ -82,6 +83,13 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (publish()) return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
     const record = readRecord(path);
+    // A record that cannot be read is not stale by itself: it may be someone's, just now.
+    // Only one that has stayed unreadable for a while is replaced.
+    if (record === null) {
+      let age = Infinity;
+      try { age = now() - statSync(path).mtimeMs; } catch { /* gone: try again */ }
+      if (age < UNREADABLE_GRACE_MS) return { held: false, holder: null, busy: true };
+    }
     if (record && record.pid !== pid && liveHolder(record, team, { isAlive, cmdlineOf })) return { held: false, holder: record };
     // Stale (or unreadable): replace it, one contender at a time.
     const mutex = `${path}.takeover`;
