@@ -1961,8 +1961,9 @@ EOF
                            AND q.server_seq=CAST(r.server_seq AS TEXT))
       UNION ALL
       -- Both NOT EXISTS lookups above and below compare server_seq as the
-      -- stored canonical TEXT (every writer rejects a leading zero), so they
-      -- go through sync_quarantine's UNIQUE(...,server_seq) index. Wrapped in
+      -- stored TEXT, which is canonical: the sync engine validates every pull
+      -- sequence and push ack against /^(0|[1-9][0-9]*)$/ before this driver
+      -- writes it, unchanged since the first sync release. So they go through sync_quarantine's UNIQUE(...,server_seq) index. Wrapped in
       -- CAST they could not, and each row scanned the team's whole quarantine:
       -- messages x quarantine inside this write transaction, 548 s on a
       -- 32,000-message store with half its quarantine swept, holding the store
