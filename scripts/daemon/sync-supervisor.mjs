@@ -275,8 +275,11 @@ export function createSyncSupervisor({
     if (!record || !by || !Number.isInteger(by.pid) || by.pid === process.pid) return null;
     if (!Number.isInteger(record.pid) || record.pid <= 1 || record.pid === process.pid) return null;
     if (isAlive(by.pid)) return null;
-    if (!isAlive(record.pid) || !isEngineCommand(cmdlineOf(record.pid) || "", team) || cmdlineOf(record.pid) === "") return null;
-    return record.pid;
+    if (!isAlive(record.pid)) return null;
+    // One command-line read, and only a readable one that is this team's engine counts: an
+    // engine that cannot be identified is not ended.
+    const command = cmdlineOf(record.pid);
+    return command !== "" && isEngineCommand(command, team) ? record.pid : null;
   }
 
   // Ends that engine: asked once, killed when the grace has passed, and the team is tried
@@ -298,7 +301,7 @@ export function createSyncSupervisor({
     const pid = ownedPidfileHolder(team);
     if (pid === null || pid === entry.pid || !isAlive(pid)) return null;
     const command = cmdlineOf(pid);
-    return command.includes("remote-sync.mjs") && command.endsWith(` run --team ${team}`) ? pid : null;
+    return command !== "" && isEngineCommand(command, team) ? pid : null;
   }
 
   // The same lock `remote.sh sync start` takes (teams/<team>/.config.lock, its

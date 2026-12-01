@@ -138,3 +138,37 @@ test('restart sequence: stop ends the child, the next agmsgd starts a fresh one 
   await h.supervisor.stop();
   assert.equal(h.state().state, 'stopped');
 });
+
+test('a record being created is never visible half written, so a second contender cannot take it as stale', (t) => {
+  const runDir = runDirIn(t);
+  const live = new Set([100, 200]);
+  const first = acquireEngineLock({ runDir, team: 'alpha', pid: 100, isAlive: alive(live), cmdlineOf: engineCmd('alpha') });
+  assert.equal(first.held, true);
+  // whatever is published is complete JSON naming its owner, from the first moment it exists
+  const record = readEngineLock(runDir, 'alpha');
+  assert.equal(record.pid, 100);
+  assert.equal(record.token, first.token);
+  assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 200, isAlive: alive(live), cmdlineOf: engineCmd('alpha') }).held, false);
+  // an empty file (a creator killed mid-write by an older version) is stale and replaced, not held
+  writeFileSync(engineLockPath(runDir, 'beta'), '');
+  assert.equal(acquireEngineLock({ runDir, team: 'beta', pid: 300, isAlive: alive(live), cmdlineOf: engineCmd('beta') }).held, true);
+});
+
+test('an engine started with other options is still this team\'s engine, in any argument order', (t) => {
+  const runDir = runDirIn(t);
+  const live = new Set([100, 200]);
+  for (const command of [
+    'node /i/scripts/internal/remote-sync.mjs run --team alpha --interval 5',
+    'node /i/scripts/internal/remote-sync.mjs run --interval 5 --team alpha',
+    'node /i/scripts/internal/remote-sync.mjs run --team=alpha --limit 50',
+  ]) {
+    rmSync(engineLockPath(runDir, 'alpha'), { force: true });
+    assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 100, isAlive: alive(live), cmdlineOf: () => command }).held, true);
+    const second = acquireEngineLock({ runDir, team: 'alpha', pid: 200, isAlive: alive(live), cmdlineOf: () => command });
+    assert.equal(second.held, false, command);
+  }
+  // another team's engine, or a different program, does not hold alpha's lock
+  rmSync(engineLockPath(runDir, 'alpha'), { force: true });
+  acquireEngineLock({ runDir, team: 'alpha', pid: 100, isAlive: alive(live), cmdlineOf: () => 'node /i/remote-sync.mjs run --team beta' });
+  assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 200, isAlive: alive(live), cmdlineOf: () => 'node /i/remote-sync.mjs run --team beta' }).held, true);
+});

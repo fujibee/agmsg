@@ -9,7 +9,7 @@
 // that agmsgd (pid, start time), so a new agmsgd can end only the engine its own previous
 // run started, and never an engine that is not its own.
 
-import { closeSync, mkdirSync, openSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
@@ -36,12 +36,20 @@ function readRecord(path) {
   try { const value = JSON.parse(readFileSync(path, "utf8")); return value && typeof value === "object" ? value : null; } catch { return null; }
 }
 
-// An engine command line ends with this team's own arguments. An unreadable command line
-// (Windows, a sandbox) is taken as a match: a live pid is treated as the holder rather than
-// risk a second writer.
+// An engine command line names remote-sync.mjs, then `run`, and carries `--team <team>`
+// as its own arguments; other options (--interval, --limit) may come before or after. A
+// command line that cannot be read (Windows, a sandbox) is taken as a match: a live pid is
+// treated as the holder rather than risk a second writer.
 export function isEngineCommand(command, team) {
   if (command === "") return true;
-  return command.includes("remote-sync.mjs") && command.endsWith(` run --team ${team}`);
+  const words = command.split(/\s+/u).filter(Boolean);
+  const script = words.findIndex(word => word.endsWith("remote-sync.mjs"));
+  if (script < 0 || words[script + 1] !== "run") return false;
+  for (let i = script + 2; i < words.length; i += 1) {
+    if (words[i] === "--team") return words[i + 1] === team;
+    if (words[i].startsWith("--team=")) return words[i] === `--team=${team}`;
+  }
+  return false;
 }
 
 // The record's engine is alive and is still this team's engine (not a reused pid).
@@ -61,14 +69,18 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
     format: 1, team, pid, token, host: hostname(), started_at: new Date(now()).toISOString(),
     command: `remote-sync.mjs run --team ${team}`, supervisor,
   };
+  // The record is written to its own file first and published with link(2), which fails if
+  // the lock exists: a lock is never visible empty or half written, so a second contender
+  // can never mistake a record being created for a stale one.
+  const publish = () => {
+    const staged = `${path}.${pid}.${token}.tmp`;
+    writeFileSync(staged, `${JSON.stringify(mine)}\n`, { mode: 0o600 });
+    try { linkSync(staged, path); return true; }
+    catch (error) { if (error?.code === "EEXIST") return false; throw error; }
+    finally { try { unlinkSync(staged); } catch { /* gone */ } }
+  };
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const fd = openSync(path, "wx", 0o600);
-      try { writeFileSync(fd, `${JSON.stringify(mine)}\n`); } finally { closeSync(fd); }
-      return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
-    } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
-    }
+    if (publish()) return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
     const record = readRecord(path);
     if (record && record.pid !== pid && liveHolder(record, team, { isAlive, cmdlineOf })) return { held: false, holder: record };
     // Stale (or unreadable): replace it, one contender at a time.
