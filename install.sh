@@ -2033,6 +2033,12 @@ bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
 
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
 
+# On a Muse VM the runtime's own hook is what wakes the agent when mail waits.
+# Best effort; a hook someone else wrote is left alone (muse-hook.sh says so).
+if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
+  bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
+fi
+
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
 configure_codex_sandbox || exit 1

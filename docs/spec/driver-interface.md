@@ -431,7 +431,9 @@ Bundled terminal drivers live at `scripts/drivers/terminals/<name>/`,
 mirroring the `types` (agent) axis layout: `terminal.conf` (read-only
 key=value manifest, never sourced) plus `ops.sh` (sourced bash exposing
 `terminal_*` functions — the axis prefix from §1.2). Shipped drivers:
-`herdr`, `tmux`, `plain`, `orca`.
+`herdr`, `tmux`, `plain`, `orca`, and the host terminal `muse` (Meta's hosted
+VM: `where` only, delivery `off`, woken by the runtime hook that
+`scripts/muse-hook.sh` installs; see its README).
 
 `terminal.conf` fields:
 

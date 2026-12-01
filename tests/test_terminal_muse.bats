@@ -58,3 +58,12 @@ teardown() { teardown_test_env; }
   [ "$status" -eq 13 ]
   grep -Fq "hosted Muse VM" <<<"$output"
 }
+
+@test "muse: terminal-record shows muse once recorded (what install.sh keys the hook on)" {
+  cd "$PROJECT"
+  run bash "$SCRIPTS/terminal-record.sh" once
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/terminal-record.sh" show
+  [ "$status" -eq 0 ]
+  [ "$output" = muse ]
+}
