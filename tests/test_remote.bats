@@ -4262,6 +4262,16 @@ pushed_with() {
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
 }
 
+@test "remote fetch: on a server that lists roster-snapshot the round trip checks the snapshot and says nothing when it is current" {
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  fetch_team
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "Fetched team 'testteam'" <<<"$output"
+  [ "${output#*"could not be checked"}" = "$output" ]
+}
+
 @test "remote fetch: a team that syncs continuously is refused with the way out" {
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]

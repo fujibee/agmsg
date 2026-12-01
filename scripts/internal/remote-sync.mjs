@@ -5018,6 +5018,50 @@ export async function writeRosterSnapshot(args, dependencies = {}) {
   return { type: "roster_snapshot_written", sequence: result.sequence, epoch: result.epoch };
 }
 
+// The newest roster event this machine knows, by server sequence: the largest
+// `server_seq` of a `roster_synced` record of this binding in the local journal.
+// A snapshot older than that, or older than what the server still holds, hands a
+// new machine a roster that is behind; a member's own round trip is what mends it.
+async function lastKnownRosterSequence(config) {
+  let text = "";
+  try { text = await readFile(rosterJournalPath(config.local_team), "utf8"); } catch { return 0n; }
+  let newest = 0n;
+  for (const line of text.split("\n")) {
+    if (!line.includes('"roster_synced"')) continue;
+    let record;
+    try { record = JSON.parse(line); } catch { continue; }
+    if (record?.type !== "roster_synced" || record.server_instance_id !== config.server_instance_id ||
+        record.remote_team_id !== config.remote_team_id || !SEQUENCE.test(String(record.server_seq))) continue;
+    const seq = BigInt(record.server_seq);
+    if (seq > newest) newest = seq;
+  }
+  return newest;
+}
+
+// After a round trip: when the server's roster snapshot is older than the newest
+// roster event this machine knows, or sits below the retention floor, write a
+// fresh one (the machine just pulled to the end, so its roster is current as of
+// the server's sequence). Best-effort: a failure is said and never fails the
+// round trip, and a server that lists no roster-snapshot is left alone.
+export async function repairRosterSnapshot(config, dependencies = {}) {
+  const requestCall = dependencies.requestCall ?? request;
+  const publicCall = dependencies.publicCall ?? requestPublicCall;
+  const writeCall = dependencies.writeCall ?? writeRosterSnapshot;
+  const capabilities = await requestCall(config, "/v1/capabilities");
+  if (!Array.isArray(capabilities?.features) || !capabilities.features.includes("roster-snapshot")) {
+    return { repaired: false, reason: "no-feature" };
+  }
+  const floor = BigInt(sequence(capabilities.min_available_seq, "min_available_seq"));
+  const snapshot = await publicCall(config, "/v1/roster-snapshot");
+  const known = await (dependencies.lastKnownCall ?? lastKnownRosterSequence)(config);
+  const snapshotSeq = snapshot?.sequence === null || snapshot?.sequence === undefined ? null : BigInt(sequence(snapshot.sequence, "snapshot sequence"));
+  const behind = snapshotSeq === null ? known > 0n : (snapshotSeq < known || snapshotSeq < floor);
+  if (!behind) return { repaired: false, reason: "current" };
+  await writeCall({ team: config.local_team });
+  return { repaired: true, snapshot_sequence: snapshotSeq === null ? null : String(snapshotSeq),
+    known_roster_sequence: String(known), retention_floor: String(floor) };
+}
+
 // The exact command that re-runs this pull, for an error that must not be
 // swallowed into a silent fallback: a pull that goes on to replay the roster
 // from scratch after retention has cut its early history would reconstruct
@@ -5992,6 +6036,13 @@ async function main() {
       // can say when the last round trip succeeded and what a server refused.
       await recordCycleSuccess(config.local_team, new Date().toISOString());
       await clearRefusal(config.local_team);
+      // A member's round trip also mends a roster snapshot that has fallen behind.
+      try {
+        const repair = await repairRosterSnapshot(config);
+        if (repair.repaired) await event("roster-snapshot.repaired", repair);
+      } catch (repairError) {
+        process.stderr.write(`agmsg: the roster snapshot could not be checked or rewritten (${repairError.message}); it will be tried again at the next round trip\n`);
+      }
     } catch (error) {
       if (isRefusal(error)) {
         await recordRefusal(config.local_team, {
