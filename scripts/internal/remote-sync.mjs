@@ -2311,7 +2311,7 @@ export function storageDriverExitGraceMs(busyTimeoutEnv = process.env.AGMSG_BUSY
 }
 
 function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
-  holdsRegistryLock = false, onNotice = null }) {
+  holdsRegistryLock = false, onNotice = null, busyTimeoutMs = null }) {
   return new Promise((resolve, reject) => {
     const childEnvironment = { ...process.env };
     delete childEnvironment.AGMSG_SYNC_TOKEN;
@@ -2329,6 +2329,9 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
     // comment rather than in the function. Naming the single variable keeps the
     // guarantee where it can be checked.
     if (rosterFile) childEnvironment.AGMSG_SYNC_LOCAL_ROSTER_FILE = rosterFile;
+    // The second named value: how long the child's own store waits on a lock
+    // (its sqlite busy timeout), so a caller with a deadline can bound one call.
+    if (busyTimeoutMs !== null) childEnvironment.AGMSG_BUSY_TIMEOUT = String(Math.max(0, Math.floor(busyTimeoutMs)));
     // The staged input, and the ONE place that undoes it. Whatever part of the
     // staging exists when something goes wrong -- a directory and no descriptor,
     // both, or neither -- this is what puts it back, and it is the only thing
@@ -2591,7 +2594,16 @@ export async function driver(operation, config, input, extra = [], dependencies 
   const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const eventCall = dependencies.eventCall ?? event;
   const budgetMs = dependencies.busyBudgetMs ?? STORAGE_BUSY_RETRY_BUDGET_MS;
+  // A caller that must finish by a wall-clock time passes `deadlineAt` (ms since
+  // the epoch). It then bounds every call by real elapsed time, not by the sum of
+  // the waits: each call's store wait is capped at what is left, and no retry
+  // starts or sleeps past it.
+  const deadlineAt = dependencies.deadlineAt ?? null;
+  const deadlineError = (reason) => Object.assign(
+    new Error(`storage sync ${operation} for team '${config.local_team}': ${reason}`),
+    { code: "storage-busy", retryable: true });
   const run = () => runDriver({
+    busyTimeoutMs: deadlineAt === null ? null : Math.min(5000, Math.max(0, deadlineAt - Date.now())),
     args: [script, operation, config.local_team, config.server_instance_id,
       config.remote_team_id, String(config.protocol_version), ...extra],
     label: "storage sync",
@@ -2610,13 +2622,22 @@ export async function driver(operation, config, input, extra = [], dependencies 
   // last statement was the busy one -- the operation returned at that point.
   let waitedMs = 0;
   for (let attempt = 1; ; attempt += 1) {
+    if (deadlineAt !== null && Date.now() >= deadlineAt) {
+      throw deadlineError("the store did not come free before this command's deadline; nothing was started");
+    }
     try {
       return await run();
     } catch (error) {
       const busy = error?.driverExitCode === STORAGE_BUSY_EXIT;
       if (!busy && !(STORAGE_OPEN_RETRY_OPERATIONS.has(operation) && STORAGE_OPEN_FAILURE.test(error?.driverStderr ?? ""))) throw error;
       const waitMs = Math.min(STORAGE_BUSY_WAIT_CAP_MS, 1000 * 2 ** (attempt - 1));
-      if (waitedMs + waitMs > budgetMs) {
+      if (deadlineAt !== null && Date.now() + waitMs >= deadlineAt) {
+        error.message += " -- the store did not come free before this command's deadline";
+        error.code = busy ? "storage-busy" : "storage-unavailable";
+        error.retryable = true;
+        throw error;
+      }
+      if (deadlineAt === null && waitedMs + waitMs > budgetMs) {
         // The driver's own sentence stays in front; what is added is how long
         // this waited, so the operator can tell "held for minutes" from
         // "held forever".
@@ -5736,7 +5757,7 @@ export async function historyPage(config, { pageLimit, deadlineAt = Date.now() +
   const requestCall = dependencies.requestCall ?? request;
   const driverCall = dependencies.driverCall ??
     ((operation, cfg, input, extra) => driver(operation, cfg, input, extra, {
-      eventCall: dependencies.eventCall, busyBudgetMs: Math.max(0, deadlineAt - Date.now()) }));
+      eventCall: dependencies.eventCall, deadlineAt }));
   const eventCall = dependencies.eventCall ?? event;
   const evaluateCall = dependencies.evaluateCall ?? evaluatePull;
   const logApplyCall = dependencies.logApplyCall ?? logApplyOutcomes;

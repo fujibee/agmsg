@@ -199,11 +199,11 @@ test("every storage call shares one deadline, so a busy store gives up when it p
   delete deps.driverCall;                       // the real driver() path, with its budget
   const started = Date.now();
   await assert.rejects(() => historyPage(config, { pageLimit: 10, deadlineAt: Date.now() }, deps),
-    (error) => error.code === "storage-busy" && /the 0 s budget/u.test(error.message));
+    (error) => error.code === "storage-busy" && /deadline/u.test(error.message));
   assert.ok(Date.now() - started < 3000, "an expired deadline does not wait");
 });
 
-test("a busy store is waited for seconds, not minutes, when a budget is given", async (t) => {
+test("a busy store is waited for seconds, not minutes, when a deadline is given", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agmsg-history-busy-"));
   const previous = process.env.AGMSG_SYNC_DRIVER;
   t.after(async () => {
@@ -215,9 +215,37 @@ test("a busy store is waited for seconds, not minutes, when a budget is given", 
   await writeFile(script, `#!/usr/bin/env bash\ncat > /dev/null\necho 'store is busy' >&2\nexit ${STORAGE_BUSY_EXIT}\n`);
   await chmod(script, 0o755);
   process.env.AGMSG_SYNC_DRIVER = script;
-  const waits = [];
+  const started = Date.now();
   await assert.rejects(() => driver("history-bound", { ...config }, [], [], {
-    busyBudgetMs: 10000, sleepCall: async (ms) => { waits.push(ms); }, eventCall: async () => {},
-  }), (error) => error.code === "storage-busy" && /the 10 s budget/u.test(error.message));
-  assert.ok(waits.reduce((sum, ms) => sum + ms, 0) <= 10000);
+    deadlineAt: started + 1500, eventCall: async () => {},
+  }), (error) => error.code === "storage-busy" && /deadline/u.test(error.message));
+  // real time, not summed waits: one 1 s retry fits, the 2 s one does not
+  assert.ok(Date.now() - started < 2500, `took ${Date.now() - started} ms`);
+});
+
+test("the deadline is wall-clock: a call's own store wait is capped at what is left, and no retry runs past it", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-history-wall-"));
+  const previous = process.env.AGMSG_SYNC_DRIVER;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_DRIVER; else process.env.AGMSG_SYNC_DRIVER = previous;
+    if (!root.startsWith(tmpdir())) throw new Error("unsafe test root");
+    await rm(root, { recursive: true, force: true });
+  });
+  // A store that stays locked for as long as the caller lets the call wait, as
+  // sqlite does with AGMSG_BUSY_TIMEOUT, and then reports busy.
+  const script = join(root, "waits-then-busy.sh");
+  await writeFile(script, [
+    "#!/usr/bin/env bash",
+    "cat > /dev/null",
+    'sleep "$(awk "BEGIN{print ${AGMSG_BUSY_TIMEOUT:-5000}/1000}")"',
+    "echo 'store is busy' >&2",
+    `exit ${STORAGE_BUSY_EXIT}`, ""].join("\n"));
+  await chmod(script, 0o755);
+  process.env.AGMSG_SYNC_DRIVER = script;
+  const started = Date.now();
+  await assert.rejects(() => driver("history-bound", { ...config }, [], [], {
+    deadlineAt: started + 600, eventCall: async () => {},
+  }), (error) => error.code === "storage-busy");
+  // uncapped, one call alone would have waited the default 5 s
+  assert.ok(Date.now() - started < 2500, `took ${Date.now() - started} ms`);
 });

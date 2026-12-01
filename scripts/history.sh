@@ -73,7 +73,15 @@ HIST_JSONL=$(storage_history "$TEAM" "$AGENT" --limit "$LIMIT")
 # window is the latest N, so an older page would otherwise fall outside it.
 MERGED=0
 if [ -n "$RANGE" ]; then
-  _page=$("$SCRIPT_DIR/internal/storage-sync-driver.sh" history-range "$TEAM" "${RANGE%%:*}" "${RANGE##*:}" "$AGENT") || _page=""
+  _page_rc=0
+  _page=$("$SCRIPT_DIR/internal/storage-sync-driver.sh" history-range "$TEAM" "${RANGE%%:*}" "${RANGE##*:}" "$AGENT") || _page_rc=$?
+  if [ "$_page_rc" -ne 0 ]; then
+    # The page was fetched and stored, and could not be read back: say so, list
+    # the usual window only, and let the status carry it.
+    echo "agmsg: history --before: the fetched page (server sequence ${RANGE%%:*}..${RANGE##*:}) could not be read back (exit $_page_rc); showing the usual window only" >&2
+    FETCH_RC=$_page_rc
+    _page=""
+  fi
   if [ -n "$_page" ]; then
     HIST_JSONL="$HIST_JSONL"${HIST_JSONL:+$'\n'}"$_page"
     MERGED=1

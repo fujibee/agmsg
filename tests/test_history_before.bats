@@ -99,6 +99,22 @@ EOF
   [ "$(printf '%s\n' "$output" | grep -o 'held-[0-9]*\|local-[a-z]*' | paste -sd' ' -)" = "held-6 held-7 held-8 held-9 held-10 local-two" ]
 }
 
+@test "a fetched page that cannot be read back is said so, and the status fails" {
+  stub_engine "fetched=5
+range=6:10" 0 "note"
+  # the adapter the listing asks for the page now fails (11: the store is busy)
+  local real="$SCRIPTS/internal/storage-sync-driver.sh"
+  cp "$real" "$real.real"
+  printf '#!/usr/bin/env bash\nif [ "$1" = history-range ]; then echo "store is busy" >&2; exit 11; fi\nexec bash "%s.real" "$@"\n' "$real" > "$real"
+  chmod +x "$real"
+  run bash "$SCRIPTS/history.sh" testteam --before
+  mv -f "$real.real" "$real"
+  [ "$status" -eq 11 ]
+  has "could not be read back (exit 11)"
+  has "6..10"
+  has "local-two"
+}
+
 @test "without --before the engine is not called" {
   stub_engine "fetched=0" 0 "note"
   run bash "$SCRIPTS/history.sh" testteam
