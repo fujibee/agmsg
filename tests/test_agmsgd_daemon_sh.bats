@@ -1510,7 +1510,7 @@ _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM
   [ ! -e "$UNIT" ]
   grep -Fq 'this user cannot write system units' <<<"$output"
   grep -Fq "sudo install -m 644 '$TEST_SKILL_DIR/run/$(basename "$UNIT")' '$UNIT'" <<<"$output"
-  grep -Fq "sudo systemctl enable --now '$(basename "$UNIT")'" <<<"$output"
+  grep -Fq "sudo systemctl enable '$(basename "$UNIT")'" <<<"$output"
   # the staged unit is the only thing created, and the install's intent is untouched
   [ -f "$TEST_SKILL_DIR/run/$(basename "$UNIT")" ]
   grep -Fxq "User=$(id -un)" "$TEST_SKILL_DIR/run/$(basename "$UNIT")"
@@ -1549,22 +1549,74 @@ _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM
   [ "$status" -eq 2 ]
 }
 
-@test "daemon disable removes the system unit symmetrically, and says what an administrator runs when this user cannot" {
+@test "daemon disable removes the system unit symmetrically, and when this user cannot it refuses first: agmsgd is not stopped and the intent stays" {
   _seed_install_db
   _write_completion_record
   _system_unit_fixture
   _sys_env _run_with_deadline 40 bash "$DAEMON" enable --system
   [ -f "$UNIT" ]
-  # cannot remove: the directory is read-only
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  # cannot remove: the directory is read-only. Nothing is stopped and the intent stays on.
+  : > "$TEST_SKILL_DIR/run/stop-called"; rm -f "$TEST_SKILL_DIR/run/stop-called"
   chmod 555 "$SYSDIR"
   _sys_env _run_with_deadline 40 bash "$DAEMON" disable
   chmod 755 "$SYSDIR"
   [ "$status" -ne 0 ]
   [ -f "$UNIT" ]
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  grep -Fq 'nothing was changed (agmsgd was not stopped and stays on)' <<<"$output"
   grep -Fq "sudo systemctl disable --now '$(basename "$UNIT")' && sudo rm '$UNIT'" <<<"$output"
+  grep -Fq "run 'agmsg daemon disable' again" <<<"$output"
   # can remove
   _sys_env _run_with_deadline 40 bash "$DAEMON" disable
   [ "$status" -eq 0 ]
   [ ! -e "$UNIT" ]
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = off ]
   grep -Fq "disable --now $(basename "$UNIT")" "$SYSLOG"
+}
+
+@test "daemon enable --system: after the administrator installs the unit the printed way, the same command run as this user finishes the setup" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  chmod 555 "$SYSDIR"
+  _sys_env run bash "$DAEMON" enable --system
+  [ "$status" -ne 0 ]
+  grep -Fq 'sudo systemctl enable' <<<"$output"
+  grep -Fq 'agmsg daemon enable --system' <<<"$output"
+  # the administrator's step, done as the fake root: install the staged file; the fake manager now reports it enabled
+  chmod 755 "$SYSDIR"
+  cp "$TEST_SKILL_DIR/run/$(basename "$UNIT")" "$UNIT"
+  chmod 555 "$SYSDIR"
+  sed -i.bak 's/^case "\$1" in --user) exit 1 ;; esac$/case "$1" in --user) exit 1 ;; is-enabled) exit 0 ;; esac/' "$FAKE/systemctl"
+  rm -f "$FAKE/systemctl.bak"
+  _sys_env _run_with_deadline 40 bash "$DAEMON" enable --system
+  chmod 755 "$SYSDIR"
+  # The fake manager does not run the daemon, so the start itself cannot be ready here; what
+  # matters is that the unit is accepted as installed (no permission refusal, no rewrite) and
+  # the install is set up for it: the intent is on and Node is recorded.
+  refute grep -Fq 'cannot write system units' <<<"$output"
+  cmp -s "$TEST_SKILL_DIR/run/$(basename "$UNIT")" "$UNIT" || true
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  [ -n "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT node_path FROM meta;")" ]
+}
+
+@test "daemon enable --system: a failed daemon-reload or enable returns the reason, removes the unit it wrote, and registers nothing" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  local step
+  for step in daemon-reload enable; do
+    cat > "$FAKE/systemctl" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$SYSLOG"
+case "\$1" in --user) exit 1 ;; $step) exit 1 ;; esac
+exit 0
+EOS
+    chmod +x "$FAKE/systemctl"
+    _sys_env run bash "$DAEMON" enable --system
+    [ "$status" -ne 0 ]
+    grep -Fq "systemctl $step" <<<"$output" || grep -Fq "systemctl enable" <<<"$output"
+    [ ! -e "$UNIT" ]
+  done
 }

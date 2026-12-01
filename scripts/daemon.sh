@@ -459,17 +459,44 @@ _system_unit_dir_writable() { [ -d "$AGMSGD_SYSTEM_UNIT_DIR" ] && [ -w "$AGMSGD_
 _system_unit_admin_enable_commands() {
   local staged="$1" unit_path unit_name
   unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
-  echo "  An administrator can install it with:"
-  echo "    sudo install -m 644 '$staged' '$unit_path' && sudo systemctl daemon-reload && sudo systemctl enable --now '$unit_name'"
+  echo "  1. An administrator installs and enables it:"
+  echo "       sudo install -m 644 '$staged' '$unit_path' && sudo systemctl daemon-reload && sudo systemctl enable '$unit_name'"
+  echo "  2. Then, as this user, finish the setup (it records Node, turns agmsgd on for this install, and accepts the unit as installed):"
+  echo "       agmsg daemon enable --system"
+  echo "  3. If that cannot start the unit as this user, an administrator runs: sudo systemctl start '$unit_name'"
 }
 
+# Registers the system unit. An administrator may already have installed it (the commands
+# a refusal prints): a unit identical to what this would write and already enabled is
+# accepted as it is, so the user can finish the enable (Node, intent) without write access.
+# Every step is checked, and a unit this run wrote is removed again if a later step fails.
 _register_linux_system() {
-  local node_path="$1" unit_path unit_name
+  local node_path="$1" unit_path unit_name staged
   unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
-  _system_unit_text "$node_path" > "$unit_path.tmp.$$" || { rm -f "$unit_path.tmp.$$"; return 1; }
-  mv -f "$unit_path.tmp.$$" "$unit_path"
-  "$AGMSGD_SYSTEMCTL" daemon-reload
-  "$AGMSGD_SYSTEMCTL" enable "$unit_name"
+  mkdir -p "$SKILL_DIR/run"
+  staged="$SKILL_DIR/run/$unit_name.tmp.$$"
+  _system_unit_text "$node_path" > "$staged" || { rm -f "$staged"; return 1; }
+  if [ -f "$unit_path" ] && cmp -s "$staged" "$unit_path" && "$AGMSGD_SYSTEMCTL" is-enabled "$unit_name" >/dev/null 2>&1; then
+    rm -f "$staged"
+    return 0
+  fi
+  if ! { cp "$staged" "$unit_path.tmp.$$" && mv -f "$unit_path.tmp.$$" "$unit_path"; }; then
+    rm -f "$staged" "$unit_path.tmp.$$"
+    echo "agmsg daemon enable --system: could not write $unit_path; nothing was registered" >&2
+    return 1
+  fi
+  rm -f "$staged"
+  if ! "$AGMSGD_SYSTEMCTL" daemon-reload; then
+    rm -f "$unit_path"
+    echo "agmsg daemon enable --system: systemctl daemon-reload failed; the unit file was removed again and nothing is registered" >&2
+    return 1
+  fi
+  if ! "$AGMSGD_SYSTEMCTL" enable "$unit_name"; then
+    rm -f "$unit_path"
+    "$AGMSGD_SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+    echo "agmsg daemon enable --system: systemctl enable $unit_name failed; the unit file was removed again and nothing is registered" >&2
+    return 1
+  fi
 }
 
 _unregister_linux_system() {
@@ -1228,9 +1255,15 @@ _enable_system_precheck() {
   }
   unit_path="$(_systemd_system_unit_path)"
   if ! _system_unit_dir_writable; then
-    mkdir -p "$SKILL_DIR/run"
     staged="$SKILL_DIR/run/$(basename "$unit_path")"
+    mkdir -p "$SKILL_DIR/run"
     _system_unit_text "$node_path" > "$staged" || { rm -f "$staged"; return 1; }
+    # An administrator already installed exactly this unit and enabled it: nothing is
+    # written, and the rest of enable (Node, intent, start) goes ahead as this user.
+    if [ -f "$unit_path" ] && cmp -s "$staged" "$unit_path" && "$AGMSGD_SYSTEMCTL" is-enabled "$(basename "$unit_path")" >/dev/null 2>&1; then
+      rm -f "$staged"
+      return 0
+    fi
     echo "agmsg daemon enable --system: this user cannot write system units in $AGMSGD_SYSTEM_UNIT_DIR, so nothing was registered. The unit it would use is written to $staged (the only file created)." >&2
     _system_unit_admin_enable_commands "$staged" >&2
     return 1
@@ -1347,7 +1380,23 @@ _disable_restore_intent() {
   printf '%s\n' "UPDATE installdb.daemon_intent SET desired = '$DISABLE_PREV_INTENT', op_gen = op_gen + 1, set_by = 'disable', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');" >&8
 }
 
+# A registered system unit this user cannot remove is refused BEFORE agmsgd is touched:
+# disable stops the daemon and turns the intent off first, so a refusal found afterwards
+# would already have changed things.
+_disable_system_precheck() {
+  [ "$(_os)" = linux ] && _systemd_system_unit_registered || return 0
+  _system_unit_dir_writable && return 0
+  local unit_path unit_name
+  unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
+  echo "agmsg daemon disable: agmsgd is registered as the system unit $unit_name and this user cannot remove it, so nothing was changed (agmsgd was not stopped and stays on)." >&2
+  echo "  1. An administrator removes it:" >&2
+  echo "       sudo systemctl disable --now '$unit_name' && sudo rm '$unit_path' && sudo systemctl daemon-reload" >&2
+  echo "  2. Then, as this user, run 'agmsg daemon disable' again to turn agmsgd off for this install." >&2
+  return 1
+}
+
 cmd_disable() {
+  _disable_system_precheck || return 1
   _ensure_install_db_schema
   # The daemon writes stopping -> none into install.db on its way out, so it
   # must stop while no operation holds that database: commit the intent and
