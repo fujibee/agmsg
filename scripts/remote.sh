@@ -4687,11 +4687,22 @@ _remote_handover_record() {
   # The launchers this hand-over disabled and what each was before, kept so that going back
   # to standalone can say how to restore them. Read from the existing record when none is
   # passed, so a later step does not lose them.
-  # The FIRST recorded state is kept: a retry sees the unit already disabled, and must not
-  # overwrite "it was enabled" with "it is not".
-  local existing=""
-  [ -f "$file" ] && existing="$(sed -n 's/.*"launchers":\(\[[^]]*\]\).*/\1/p' "$file" 2>/dev/null | head -n 1)"
-  if [ -n "$existing" ] && [ "$existing" != "[]" ]; then launchers="$existing"; fi
+  # The FIRST recorded state is kept while the hand-over is pending: a retry sees the unit
+  # already disabled, and must not overwrite "it was enabled" with "it is not". Once the
+  # hand-over is done, or the install went back to standalone ("reverted"), the next one
+  # records fresh -- except that a "done" record is kept when the new look shows nothing to
+  # record (unit already off), so running it again does not forget what was disabled.
+  local existing="" existing_state=""
+  if [ -f "$file" ]; then
+    existing="$(sed -n 's/.*"launchers":\(\[[^]]*\]\).*/\1/p' "$file" 2>/dev/null | head -n 1)"
+    existing_state="$(sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1)"
+  fi
+  if [ -n "$existing" ] && [ "$existing" != "[]" ]; then
+    case "$existing_state" in
+      pending) launchers="$existing" ;;
+      done) case "$launchers" in *'"enabled":"yes"'*|*'"active":"yes"'*) ;; *) launchers="$existing" ;; esac ;;
+    esac
+  fi
   [ -n "$launchers" ] || launchers="[]"
   # reason is always one of this file's own fixed strings
   ( umask 077; printf '{"type":"sync_handover","team":"%s","state":"%s","old_pid":%s,"reason":"%s","launchers":%s,"updated_at":"%s"}\n' \
@@ -4825,7 +4836,7 @@ _remote_handover_preflight() {
 }
 
 cmd_sync_mode() {
-  local want="${1:-}" file="$SKILL_DIR/run/sync-mode" record
+  local want="${1:-}" file="$SKILL_DIR/run/sync-mode" record unmarked=""
   case "$want" in
     "") echo "Sync mode: $(_remote_sync_mode)" ;;
     agmsgd)
@@ -4852,7 +4863,15 @@ cmd_sync_mode() {
         sed -n 's/.*"unit":"\([^"]*\)","enabled":"yes".*/\1/p' "$record" 2>/dev/null | while IFS= read -r unit; do
           [ -n "$unit" ] && echo "  Restore the launcher the hand-over disabled: systemctl --user enable --now $unit"
         done
+        # Going back is recorded, so the next hand-over looks at the units as they are then.
+        if ! { ( umask 077; sed 's/"state":"[a-z]*"/"state":"reverted"/' "$record" > "$record.$$" ) 2>/dev/null && mv -f "$record.$$" "$record" 2>/dev/null; }; then
+          rm -f "$record.$$" 2>/dev/null
+          echo "agmsg: the sync mode is standalone, but the hand-over record $record could not be marked reverted, so it keeps its old state." >&2
+          echo "  The next hand-over would keep its old launcher state. Make $(dirname "$record") writable and run: remote.sh sync mode standalone" >&2
+          unmarked=1
+        fi
       done
+      [ -z "$unmarked" ] || return 1
       ;;
     *) echo "Usage: remote.sh sync mode [agmsgd|standalone]" >&2; exit 1 ;;
   esac

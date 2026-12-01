@@ -381,6 +381,57 @@ test('a retry keeps the first recorded launcher state', (t) => {
   assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8')).launchers, first);
 });
 
+test('after going back to standalone and restoring the launcher, the next hand-over records the unit as it is then', (t) => {
+  const root = install(t, 'agmsgd');
+  const sysctl = path.join(root, 'fake-systemctl');
+  // enabled/active tracked separately, like a real unit: disable --now clears both,
+  // enable --now sets both, stop clears active only.
+  writeFileSync(sysctl, `#!/bin/sh
+case "$*" in
+  *show*) printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;
+  *is-enabled*) [ -f "${root}/off-enabled" ] && exit 1; exit 0 ;;
+  *is-active*) [ -f "${root}/off-active" ] && exit 1; exit 0 ;;
+  *disable*) : > "${root}/off-enabled"; : > "${root}/off-active"; exit 0 ;;
+  *enable*) rm -f "${root}/off-enabled" "${root}/off-active"; exit 0 ;;
+  *" stop "*) : > "${root}/off-active"; exit 0 ;;
+esac
+`);
+  chmodSync(sysctl, 0o755);
+  const env = { AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: sysctl };
+  const sync = (...args) => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', ...args], { env: cleanEnv(env), encoding: 'utf8' });
+  const unit = 'agmsg-remote-sync-alpha.service';
+  const record = () => JSON.parse(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8'));
+  assert.equal(handover(root, env).status, 0);
+  assert.deepEqual(record().launchers, [{ unit, enabled: 'yes', active: 'yes' }]);
+  const back = sync('mode', 'standalone');
+  assert.match(back.stdout, new RegExp(`enable --now ${unit}`));
+  assert.equal(record().state, 'reverted');
+  assert.equal(statSync(path.join(root, 'run', 'sync-handover', 'alpha.json')).mode & 0o777, 0o600);
+  // the printed restore, then the unit is stopped (still enabled)
+  assert.equal(spawnSync(sysctl, ['--user', 'enable', '--now', unit]).status, 0);
+  assert.equal(spawnSync(sysctl, ['--user', 'stop', unit]).status, 0);
+  assert.equal(sync('mode', 'agmsgd').status, 0);
+  assert.deepEqual(record().launchers, [{ unit, enabled: 'yes', active: 'no' }]);
+  assert.equal(record().state, 'done');
+  assert.match(sync('mode', 'standalone').stdout, new RegExp(`enable --now ${unit}`));
+});
+
+test('a record that cannot be marked reverted is named with the way to retry, and the switch to standalone stands', (t) => {
+  const root = install(t, 'agmsgd');
+  const env = { AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: fakeSystemctl(root) };
+  assert.equal(handover(root, env).status, 0);
+  const dir = path.join(root, 'run', 'sync-handover');
+  chmodSync(dir, 0o500);
+  const back = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'standalone'], { env: cleanEnv(env), encoding: 'utf8' });
+  chmodSync(dir, 0o700);
+  assert.notEqual(back.status, 0);
+  assert.match(back.stdout, /Sync mode: standalone/);
+  assert.equal(readFileSync(path.join(root, 'run', 'sync-mode'), 'utf8'), 'standalone\n');
+  assert.match(back.stderr, /alpha\.json could not be marked reverted/);
+  assert.match(back.stderr, /remote\.sh sync mode standalone/);
+  assert.equal(JSON.parse(readFileSync(path.join(dir, 'alpha.json'), 'utf8')).state, 'done');
+});
+
 test('sync handover in standalone mode is refused before anything is stopped', (t) => {
   const root = install(t, 'standalone');
   const child = fakeEngine(root, t);
