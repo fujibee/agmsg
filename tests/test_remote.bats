@@ -3974,3 +3974,191 @@ PY
   [ "$(_config_json_path rebound 'previous_bindings[0].endpoint')" = "https://old-server.example:8443/t/former_home" ]
   [ -n "$(_config_json_path rebound 'previous_bindings[0].replaced_at')" ]
 }
+
+# --- --sync fetch: start from now, a mode per team, no engine ----------------
+
+# seed_roster_snapshot <sequence> [<member count>]: the server holds a roster
+# snapshot valid as of that sequence.
+seed_roster_snapshot() {
+  local seq="$1" count="${2:-5}" blob
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    const count = Number(process.argv[4]);
+    const members = Array.from({ length: count }, (_, i) => ({
+      member_id: `018f3f7e-4444-7000-8000-${String(i + 1).padStart(12, "0")}`,
+      name: `member-${i + 1}`,
+    }));
+    process.stdout.write(sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: process.argv[3], cipher: "none",
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: process.argv[3], members },
+    }));
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$PULL_TEAM_ID" "$seq" "$count")"
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $PULL_TEAM_ID" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" --arg seq "$seq" '{sequence: $seq, epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+}
+
+# The transport cursor the local store holds for a team.
+fetch_cursor() {
+  # shellcheck disable=SC1091
+  . "$SCRIPTS/lib/storage.sh"
+  sqlite3 "$(agmsg_db_path "$1")" "SELECT transport_cursor FROM sync_bindings;" | tr -d '\r' | head -1
+}
+
+mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
+
+@test "remote pull --sync fetch: starts from now on a server that lists roster-snapshot, with no message pulled" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_CIPHER_PROFILE=none
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  seed_roster_snapshot 5
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch fromnow
+  [ "$status" -eq 0 ]
+  grep -qF "starts from now" <<<"$output"
+  grep -qF "0 message(s)" <<<"$output"
+  grep -qF "syncs on demand" <<<"$output"
+  # The roster came from the snapshot; no history row was written.
+  local cfg="$TEST_SKILL_DIR/teams/fromnow/config.json"
+  [ "$(sqlite_mem "SELECT COUNT(*) FROM json_each(
+      json_extract(readfile('$(rf "$cfg")'), '\$.agents'));")" -eq 5 ]
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  [ "$(storage_history fromnow | jq -s 'length')" -eq 0 ]
+  [ "$(fetch_cursor fromnow)" = "5" ]
+  [ "$(head -n 1 "$(mode_file fromnow)")" = "fetch" ]
+  [ "$(sed -n 2p "$(mode_file fromnow)")" = "from-now" ]
+  [ "$(stat -f %Lp "$(mode_file fromnow)" 2>/dev/null || stat -c %a "$(mode_file fromnow)")" = "600" ]
+  # Nothing runs in the background for it.
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.fromnow.pid" ]
+}
+
+@test "remote pull --sync fetch: a retention floor above the snapshot sets the cursor to the floor" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  MOCK_PULL_MIN_AVAILABLE_SEQ="9"
+  restart_mock_server
+  seed_roster_snapshot 5
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch floored
+  [ "$status" -eq 0 ]
+  [ "$(fetch_cursor floored)" = "9" ]
+}
+
+@test "remote pull --sync fetch: a server without roster-snapshot says so and pulls in full" {
+  MOCK_PULL_MIXED=1
+  restart_mock_server
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch nofeature
+  [ "$status" -eq 0 ]
+  grep -qF "cannot start from now (the server does not list roster-snapshot)" <<<"$output"
+  grep -qF "80 message(s)" <<<"$output"
+  # The mode is still the one that was asked for, and the file says how it started.
+  [ "$(head -n 1 "$(mode_file nofeature)")" = "fetch" ]
+  [ "$(sed -n 2p "$(mode_file nofeature)")" = "full: the pull could not start from now" ]
+}
+
+@test "remote pull --sync fetch: a server that holds no snapshot yet says so and pulls in full" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch nosnapshot
+  [ "$status" -eq 0 ]
+  grep -qF "the server holds no roster snapshot yet" <<<"$output"
+  grep -qF "80 message(s)" <<<"$output"
+}
+
+@test "remote pull: --sync takes fetch or engine, and without it nothing is recorded" {
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync bogus bad
+  [ "$status" -ne 0 ]
+  grep -qF -e "--sync takes fetch or engine" <<<"$output"
+
+  MOCK_PULL_MIXED=1
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" plain
+  [ "$status" -eq 0 ]
+  [ ! -e "$(mode_file plain)" ]
+}
+
+@test "remote sync start|stop|restart on a fetch team say it syncs on demand and start nothing" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  seed_roster_snapshot 5
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch ondemand
+  [ "$status" -eq 0 ]
+
+  for action in start stop restart; do
+    run bash "$SCRIPTS/remote.sh" sync "$action" ondemand
+    [ "$status" -eq 0 ]
+    [ "$output" = "Team 'ondemand' syncs on demand; nothing runs in the background." ]
+  done
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.ondemand.pid" ]
+}
+
+@test "remote sync-mode: switching keeps the cursor and the binding, and says what it did" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  seed_roster_snapshot 5
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch switch
+  [ "$status" -eq 0 ]
+  local cfg="$TEST_SKILL_DIR/teams/switch/config.json" before after
+  before="$(jq -c '.remote_binding' "$cfg")"
+
+  run bash "$SCRIPTS/remote.sh" sync-mode switch
+  [ "$output" = "Team 'switch' sync mode: fetch" ]
+  run bash "$SCRIPTS/remote.sh" sync-mode switch fetch
+  [ "$status" -eq 0 ]
+  grep -qF "already syncs in fetch mode" <<<"$output"
+
+  run bash "$SCRIPTS/remote.sh" sync-mode switch engine
+  [ "$status" -eq 0 ]
+  grep -qF "now syncs with the resident engine, from the cursor it has" <<<"$output"
+  [ "$(head -n 1 "$(mode_file switch)")" = "engine" ]
+  [ "$(fetch_cursor switch)" = "5" ]
+
+  run bash "$SCRIPTS/remote.sh" sync-mode switch fetch
+  [ "$status" -eq 0 ]
+  grep -qF "now syncs on demand" <<<"$output"
+  grep -qF "The cursor and the binding are kept" <<<"$output"
+  [ "$(fetch_cursor switch)" = "5" ]
+  after="$(jq -c '.remote_binding' "$cfg")"
+  [ "$before" = "$after" ]
+
+  run bash "$SCRIPTS/remote.sh" sync-mode switch bogus
+  [ "$status" -ne 0 ]
+  run bash "$SCRIPTS/remote.sh" sync-mode nosuchteam fetch
+  [ "$status" -ne 0 ]
+}
+
+@test "remote connect --sync fetch: records the mode and starts no engine" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "This team syncs on demand; nothing runs in the background." <<<"$output"
+  [ "$(head -n 1 "$(mode_file testteam)")" = "fetch" ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "sync autostart skips a fetch team without starting any process for it" {
+  # shellcheck disable=SC1091
+  . "$SCRIPTS/lib/sync-autostart.sh"
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'fetch\nfrom-now\n' > "$(mode_file ondemand)"
+  local fake="$TEST_SKILL_DIR/scripts/remote.sh" calls="$BATS_TEST_TMPDIR/calls"
+  cp "$fake" "$fake.real"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s"\n' "$calls" > "$fake"
+  chmod +x "$fake"
+  run agmsg_sync_autostart "$fake" ondemand
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -s "$calls" ]
+  mv -f "$fake.real" "$fake"
+}
