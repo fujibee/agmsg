@@ -76,6 +76,7 @@ function usage() {
   remote-sync.sh escrow-epoch-body --epoch N --key-id ID --recipient AGE1 --identity FILE --snapshot FILE
   remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
   remote-sync.sh once --team NAME [--limit N]
+  remote-sync.sh history --team NAME [--limit N]
   remote-sync.sh run --team NAME [--limit N] [--interval SECONDS]
   remote-sync.sh reprocess --team NAME [--limit N] [--scope malformed]
   remote-sync.sh resync --team NAME --accept-floor SEQUENCE
@@ -2589,8 +2590,27 @@ export async function driver(operation, config, input, extra = [], dependencies 
   if (!script) throw new Error("AGMSG_SYNC_DRIVER is not set");
   const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const eventCall = dependencies.eventCall ?? event;
-  const budgetMs = STORAGE_BUSY_RETRY_BUDGET_MS;
-  const run = () => runDriver({
+  const budgetMs = dependencies.busyBudgetMs ?? STORAGE_BUSY_RETRY_BUDGET_MS;
+  // A caller that must finish by a wall-clock time passes `deadlineAt` (ms since
+  // the epoch). It then bounds every call by real elapsed time, not by the sum of
+  // the waits: each call's store wait is capped at what is left, and no retry
+  // starts or sleeps past it.
+  const deadlineAt = dependencies.deadlineAt ?? null;
+  const deadlineError = (reason) => Object.assign(
+    new Error(`storage sync ${operation} for team '${config.local_team}': ${reason}`),
+    { code: "storage-busy", retryable: true });
+  // runDriver copies the environment when it is called, so the cap on the child's
+  // store wait is set around that one call and put back at once; runDriver itself
+  // takes no environment parameter (the secret boundary stays a single named value).
+  const run = () => {
+    if (deadlineAt === null) return start();
+    const previous = process.env.AGMSG_BUSY_TIMEOUT;
+    process.env.AGMSG_BUSY_TIMEOUT = String(Math.min(5000, Math.max(0, Math.floor(deadlineAt - Date.now()))));
+    try { return start(); } finally {
+      if (previous === undefined) delete process.env.AGMSG_BUSY_TIMEOUT; else process.env.AGMSG_BUSY_TIMEOUT = previous;
+    }
+  };
+  const start = () => runDriver({
     args: [script, operation, config.local_team, config.server_instance_id,
       config.remote_team_id, String(config.protocol_version), ...extra],
     label: "storage sync",
@@ -2609,13 +2629,22 @@ export async function driver(operation, config, input, extra = [], dependencies 
   // last statement was the busy one -- the operation returned at that point.
   let waitedMs = 0;
   for (let attempt = 1; ; attempt += 1) {
+    if (deadlineAt !== null && Date.now() >= deadlineAt) {
+      throw deadlineError("the store did not come free before this command's deadline; nothing was started");
+    }
     try {
       return await run();
     } catch (error) {
       const busy = error?.driverExitCode === STORAGE_BUSY_EXIT;
       if (!busy && !(STORAGE_OPEN_RETRY_OPERATIONS.has(operation) && STORAGE_OPEN_FAILURE.test(error?.driverStderr ?? ""))) throw error;
       const waitMs = Math.min(STORAGE_BUSY_WAIT_CAP_MS, 1000 * 2 ** (attempt - 1));
-      if (waitedMs + waitMs > budgetMs) {
+      if (deadlineAt !== null && Date.now() + waitMs >= deadlineAt) {
+        error.message += " -- the store did not come free before this command's deadline";
+        error.code = busy ? "storage-busy" : "storage-unavailable";
+        error.retryable = true;
+        throw error;
+      }
+      if (deadlineAt === null && waitedMs + waitMs > budgetMs) {
         // The driver's own sentence stays in front; what is added is how long
         // this waited, so the operator can tell "held for minutes" from
         // "held forever".
@@ -5714,11 +5743,163 @@ function takeEngineLifetimeLock(team) {
   process.exit(EXIT_SYNC_HELD);
 }
 
+// The whole of `history --before` -- every storage call in it together -- waits at
+// most this long for a busy store. A person is at the other end, so this is
+// seconds, not the engine's five minutes; the page is written in one
+// transaction, so giving up before that write leaves nothing behind.
+const HISTORY_DEADLINE_MS = 10000;
+
+// One older page of a remotely synced team, fetched on request ("start from
+// now" leaves everything before the start on the server). It reads
+// GET /v1/messages like a pull and goes through the same evaluation and the same
+// storage apply, with three differences that keep it from disturbing the
+// engine: the page lies wholly below what this machine already holds, so the
+// transport cursor is handed back unchanged (the storage driver never lowers
+// it); roster and key events are left out, because applying an old one after a
+// newer one could undo it; and the lowest sequence reached rides in the same
+// apply transaction, so the next call walks back instead of asking for the same
+// page, and a page and its marker are written together or not at all.
+export async function historyPage(config, { pageLimit, deadlineAt = Date.now() + HISTORY_DEADLINE_MS }, dependencies = {}) {
+  const healthCall = dependencies.healthCall ?? health;
+  const requestCall = dependencies.requestCall ?? request;
+  const driverCall = dependencies.driverCall ??
+    ((operation, cfg, input, extra) => driver(operation, cfg, input, extra, {
+      eventCall: dependencies.eventCall, deadlineAt }));
+  const eventCall = dependencies.eventCall ?? event;
+  const evaluateCall = dependencies.evaluateCall ?? evaluatePull;
+  const logApplyCall = dependencies.logApplyCall ?? logApplyOutcomes;
+
+  const ready = await healthCall(config.server_url, config.remote_team_id);
+  if (ready.server_instance_id !== config.server_instance_id) throw new Error("health server instance changed");
+  if (ready.team_id !== config.remote_team_id) throw new Error("health team changed");
+  const capabilities = await requestCall(config, "/v1/capabilities");
+  validateCapabilities(config, capabilities);
+  await eventCall("history.step", { step: "server-read" });
+
+  const [bound] = await driverCall("history-bound", config, [], []);
+  if (bound?.type !== "sync_history_bound") throw new Error("history bound is invalid");
+  sequence(bound.transport_cursor, "transport cursor");
+  // The lowest sequence whose predecessors this machine does not hold yet.
+  let top = BigInt(bound.transport_cursor) + 1n;
+  for (const held of [bound.held_low, bound.marker]) {
+    if (held === null || held === undefined) continue;
+    if (typeof held !== "string") throw new Error("history bound is invalid");
+    const value = BigInt(sequence(held, "held history sequence"));
+    if (value < top) top = value;
+  }
+  await eventCall("history.step", { step: "bound" });
+  const floor = BigInt(capabilities.min_available_seq);
+  if (top - 1n <= floor) {
+    return floor === 0n ?
+      { outcome: "complete" } :
+      { outcome: "floor", floor: floor.toString(), since: bound.held_low_at ?? null };
+  }
+  const after = top - 1n - BigInt(pageLimit) > floor ? top - 1n - BigInt(pageLimit) : floor;
+  const count = Number(top - 1n - after);
+  const page = await requestCall(config, `/v1/messages?after=${after}&limit=${count}`);
+  sequence(page.next_after, "next_after");
+  // Exactly the gap, and nothing else. Everything above `after` up to the
+  // sequence already held exists on the server, so a shorter page is a server
+  // that did not answer the question; the marker below would otherwise move past
+  // rows this call never got.
+  if (!Array.isArray(page.messages) || page.messages.length !== count || typeof page.has_more !== "boolean") {
+    throw new Error("history page is invalid");
+  }
+  let expected = after + 1n;
+  for (const message of page.messages) {
+    sequence(message.server_seq, "message server_seq");
+    if (BigInt(message.server_seq) !== expected) throw new Error("history page sequence is not contiguous");
+    expected += 1n;
+  }
+  if (page.next_after !== (top - 1n).toString()) throw new Error("history page cursor is inconsistent");
+
+  await eventCall("history.step", { step: "page" });
+  const records = [];
+  let left = 0;
+  for (const message of page.messages) {
+    const record = { type: "sync_pull_message", ...message, ...(await evaluateCall(config, capabilities, message)) };
+    if (record.projection?.kind) { left += 1; continue; }
+    records.push(record);
+  }
+  await eventCall("history.step", { step: "evaluated" });
+  // The cursor record is required by the apply and is the cursor already held,
+  // so the apply leaves the transport cursor where it is.
+  const applied = await driverCall("apply", config,
+    [...records, { type: "sync_pull_cursor", next_after: bound.transport_cursor, history_low: (after + 1n).toString() }], []);
+  await logApplyCall(config, records, applied);
+  await eventCall("history.fetched", { after: after.toString(), through: (top - 1n).toString(),
+    messages: page.messages.length, left_out: left });
+  return { outcome: "fetched", fetched: records.filter((r) => r.status === "importable").length,
+    from: (after + 1n).toString(), through: (top - 1n).toString(), more: after > floor };
+}
+
+// `history --team NAME`: stdout carries `fetched=N` (N messages added) and, when a
+// page was fetched, `range=FROM:THROUGH` (the server sequences it covers);
+// everything a person should read goes to stderr. A team with no server binding
+// is a stated no-op, not a failure.
+async function historyCommand(team, args) {
+  const pageLimit = Number(args.limit ?? 100);
+  if (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 1000) throw new Error("limit must be 1..1000");
+  const say = (text) => process.stderr.write(`agmsg: history --before: ${text}\n`);
+  const quiet = async (name, fields = {}) => {
+    if (!process.env.AGMSG_SYNC_LOG_FILE) return;
+    await appendFile(process.env.AGMSG_SYNC_LOG_FILE,
+      `${JSON.stringify({ at: new Date().toISOString(), event: name, ...fields })}\n`, { encoding: "utf8", mode: 0o600 });
+  };
+  let stored;
+  try {
+    stored = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+      await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false)));
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+    stored = null;
+  }
+  if (!stored?.remote_binding) {
+    say("this team is not synced with a server, so there is no older history to fetch");
+    process.stdout.write("fetched=0\n");
+    return;
+  }
+  if (stored.remote_binding.disconnected_at) {
+    say("this team is disconnected from its server, so there is no older history to fetch");
+    process.stdout.write("fetched=0\n");
+    return;
+  }
+  const config = await loadConfig(team);
+  let result;
+  try {
+    result = await historyPage(config, { pageLimit }, { eventCall: quiet });
+  } catch (error) {
+    if (error?.code === "storage-busy") {
+      // Every storage call before the page is written only reads, and the write is
+      // one transaction that a busy store refuses whole: nothing was written.
+      say("another process holds this team's store right now; nothing was fetched or written, try again shortly");
+      process.stdout.write("fetched=0\n");
+      return;
+    }
+    // Exit 14 is "the loaded storage driver has no such operation".
+    if (error?.driverExitCode === 14) {
+      throw new Error("this team's storage driver cannot fetch older history yet (only the sqlite driver can)");
+    }
+    throw error;
+  }
+  if (result.outcome === "complete") {
+    say("nothing older: this machine holds the team's history from its first message");
+  } else if (result.outcome === "floor") {
+    const since = result.since ? ` ${String(result.since).slice(0, 10)}` : "";
+    say(`history before${since || " the oldest message held here"} is no longer on the server (retention floor ${result.floor})`);
+  } else {
+    say(`fetched ${result.fetched} older message(s), server sequence ${result.from}..${result.through}` +
+      (result.more ? "; run it again for the page before" : "; that is as far back as the server keeps"));
+  }
+  process.stdout.write(`fetched=${result.fetched ?? 0}\n`);
+  if (result.outcome === "fetched") process.stdout.write(`range=${result.from}:${result.through}\n`);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
-        "verify-age-handoff", "install-age-handoff-identities", "once", "run", "reprocess", "resync",
+        "verify-age-handoff", "install-age-handoff-identities", "once", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint",
         "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
     throw new Error(usage());
@@ -5742,6 +5923,7 @@ async function main() {
   // the old address, and loadConfig refuses exactly that mismatch.
   if (command === "set-endpoint") { await setEndpoint(args); return; }
   const team = requireName(args.team, "team");
+  if (command === "history") { await historyCommand(team, args); return; }
   if (command === "run") { refuseWhenAgmsgdRunsSync(team); takeEngineLifetimeLock(team); }
   const limit = Number(args.limit ?? 100);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
