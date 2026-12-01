@@ -274,15 +274,26 @@ esac
   assert.match(status.stdout, /Hand-over for 'alpha' is pending/);
 });
 
-test('an engine the pidfile does not name is reported with the finishing steps and never killed', (t) => {
+test('an engine the pidfile does not name is reported with the finishing steps and never killed, and an engine of another install is not', (t) => {
   const root = install(t, 'agmsgd');
-  const script = path.join(root, 'remote-sync.mjs');
+  const script = path.join(root, 'scripts', 'internal', 'remote-sync.mjs');
   writeFileSync(script, 'setInterval(() => {}, 1000);\n');
   const foreign = orphan(script, t);
   const result = handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root) });
   assert.equal(result.status, 1);
   assert.match(result.stderr, new RegExp(`pending: an engine \\(pid ${foreign.pid}\\) was started outside agmsgd`));
   assert.doesNotThrow(() => process.kill(foreign.pid, 0), 'not killed');
+});
+
+test('an engine for a team of the same name in another install is not this install\'s foreign engine', (t) => {
+  const root = install(t, 'agmsgd');
+  const other = mkdtempSync(path.join(tmpdir(), 'agmsg-other-'));
+  t.after(() => rmSync(other, { recursive: true, force: true }));
+  const script = path.join(other, 'remote-sync.mjs');
+  writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+  orphan(script, t);
+  const result = handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root) });
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test('sync mode agmsgd runs the hand-over for connected teams; mode standalone does not touch engines', (t) => {
@@ -311,7 +322,7 @@ test('the hand-over does not begin when agmsgd is not running: no engine touched
 
 test('the mode file is written last: a team that does not release leaves the mode as it was', (t) => {
   const root = install(t, 'standalone');
-  const script = path.join(root, 'remote-sync.mjs');
+  const script = path.join(root, 'scripts', 'internal', 'remote-sync.mjs');
   writeFileSync(script, 'setInterval(() => {}, 1000);\n');
   orphan(script, t);
   const result = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'agmsgd'], { env: cleanEnv({ AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: fakeSystemctl(root) }), encoding: 'utf8' });

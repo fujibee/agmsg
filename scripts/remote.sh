@@ -4491,7 +4491,7 @@ _remote_handover_foreign_engine() {
       unit="$(sed -n 's#.*/\([^/]*\.service\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)"
     fi
     printf '%s\t%s\n' "$pid" "$unit"
-  done < <(ps -ax -o pid= -o command= 2>/dev/null | grep -F "remote-sync.mjs" | grep -E -- " run --team ${team}\$" | sed -n 's/^ *\([0-9][0-9]*\) .*/\1/p')
+  done < <(ps -ax -o pid= -o command= 2>/dev/null | grep -F "$SCRIPT_DIR/internal/remote-sync.mjs" | grep -E -- " run --team ${team}\$" | sed -n 's/^ *\([0-9][0-9]*\) .*/\1/p')
 }
 
 _remote_handover_team() {
