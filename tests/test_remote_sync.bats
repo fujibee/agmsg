@@ -2363,6 +2363,19 @@ push_fingerprint() {
   storage_sync_push_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1
 }
 
+# mtime and size of each file, or "absent": on Linux the sqlite3 CLI removes
+# the -wal file when its last connection closes, on macOS it leaves it empty.
+store_file_stats() {
+  local f
+  for f in "$@"; do
+    if [ -e "$f" ]; then
+      stat -f '%m %z' "$f" 2>/dev/null || stat -c '%Y %s' "$f"
+    else
+      echo "$f absent"
+    fi
+  done
+}
+
 @test "sync contract: the push fingerprint stays put across idle prepares and moves on a send and on an ack (#1836)" {
   local db first again after_send after_ack stats_before stats_after
   db="$AGMSG_STORAGE_PATH/messages.db"
@@ -2378,9 +2391,9 @@ push_fingerprint() {
   [ "$again" = "$first" ]
 
   # Reading it writes nothing: the store's files are as they were.
-  stats_before=$(stat -f '%m %z' "$db" "$db-wal" 2>/dev/null || stat -c '%Y %s' "$db" "$db-wal")
+  stats_before=$(store_file_stats "$db" "$db-wal")
   push_fingerprint >/dev/null
-  stats_after=$(stat -f '%m %z' "$db" "$db-wal" 2>/dev/null || stat -c '%Y %s' "$db" "$db-wal")
+  stats_after=$(store_file_stats "$db" "$db-wal")
   [ "$stats_after" = "$stats_before" ]
 
   storage_send demo alice bob "new" >/dev/null
