@@ -68,7 +68,7 @@ npx agmsg
 
 > Install and connect agmsg cloud by running `npx -y agmsg-cloud@latest` in your shell and following the step it prints. If it prints a sign-in URL and code, show them to me right away, wait for me to say I approved, and then run `npx -y agmsg-cloud@latest` again to finish setup.
 
-**常時稼働のエージェント。** 同期エンジンを常駐させられないコンテナや VM では、必要なときだけ同期する方法(`remote.sh pull --sync fetch`)を使えます。agmsgd が動き、同期モードが `agmsgd` の環境では、agmsgd が 1 分ごとに 1 往復します。詳しくは[必要なときだけ同期する](docs/remote-setup.ja.md#必要なときだけ同期する)と[同期は誰が動かすか](docs/remote-setup.ja.md#同期は誰が動かすか)を参照。
+**常時稼働のエージェント。** 同期エンジンを常駐させられないコンテナや VM では、必要なときだけ同期します(常時稼働の端末では既定で、ほかでは `--sync fetch` で選べます)。agmsgd が動き、同期モードが `agmsgd` の環境では、agmsgd が 1 分ごとに 1 往復します。詳しくは[必要なときだけ同期する](docs/remote-setup.ja.md#必要なときだけ同期する)と[同期は誰が動かすか](docs/remote-setup.ja.md#同期は誰が動かすか)を参照。
 
 ## 仕組み
 
