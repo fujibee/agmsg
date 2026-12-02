@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { canonicalJson } from "../../../scripts/internal/remote-sync.mjs";
 import { expect, it } from "vitest";
 import { epochBytes, grantBytes, normaliseAudience, privateKeyFromSeed, publicKeyB64url, signBytes, tokenBytes, verifyBytes } from "./authz.bytes.mjs";
 
@@ -21,4 +23,13 @@ it("the pinned vectors match the byte builders and verify under the pinned key",
 });
 it("audience normalisation follows the pinned cases", () => {
   for (const c of v.audience_cases) expect(normaliseAudience(c.input)).toBe(c.normalised);
+});
+it("the canonical snapshot form and the epoch signature over it are pinned", () => {
+  const c = v.epoch_canonical;
+  const canon = canonicalJson(JSON.parse(c.snapshot_input));
+  expect(canon).toBe(c.snapshot_canonical);
+  expect(createHash("sha256").update(canon, "utf8").digest("hex")).toBe(c.snapshot_sha256);
+  const bytes = epochBytes({ teamId: c.teamId, epoch: c.epoch, keyId: c.keyId, snapshotBytes: Buffer.from(canon, "utf8") });
+  expect(bytes.toString()).toBe(c.bytes);
+  expect(signBytes(key, bytes)).toBe(c.sig);
 });

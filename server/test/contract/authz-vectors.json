@@ -40,5 +40,15 @@
       "input": "http://Host.test:80",
       "normalised": "http://host.test"
     }
-  ]
+  ],
+  "epoch_canonical": {
+    "snapshot_input": "{\"z\":{\"b\":[1,2.5,-0,1e21,1.5e-7,100,0.1],\"a\":null},\"é\":\"naïve ☃ 日本語 \\ud83d\\ude00\",\"A\":true,\"a\":\"line\\nbreak \\\"q\\\" \\\\ /\\u0007\",\"n\":{\"k\":{\"y\":false,\"x\":[{\"2\":2,\"10\":10,\"1\":1}]}}}",
+    "snapshot_canonical": "{\"A\":true,\"a\":\"line\\nbreak \\\"q\\\" \\\\ /\\u0007\",\"n\":{\"k\":{\"x\":[{\"1\":1,\"10\":10,\"2\":2}],\"y\":false}},\"z\":{\"a\":null,\"b\":[1,2.5,0,1e+21,1.5e-7,100,0.1]},\"é\":\"naïve ☃ 日本語 😀\"}",
+    "snapshot_sha256": "57609dd94d01cf7cd469e5a3cd2b34035f965c3fd32fdc8bd4fdcb2d535b9a32",
+    "teamId": "018f3f7e-0000-7000-8000-0000000000a1",
+    "epoch": 3,
+    "keyId": "epoch-key-3",
+    "bytes": "agmsg-epoch-v1\n018f3f7e-0000-7000-8000-0000000000a1\n3\nepoch-key-3\n57609dd94d01cf7cd469e5a3cd2b34035f965c3fd32fdc8bd4fdcb2d535b9a32",
+    "sig": "_RcWrlyyGqj549vGKS4ZcugeKFbjBxG6DxermC8j2MZUbKY9TvSjgJWT9ieZ_EHqKn6_hfPfDtXJaD-qPcRnDA"
+  }
 }
