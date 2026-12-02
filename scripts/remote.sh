@@ -6304,7 +6304,7 @@ _remote_device_adopt() {
     local refusal_file
     refusal_file="$(_remote_sync_engine_refusal "$team")"
     if ! rm -f "$refusal_file" 2>/dev/null; then
-      echo "agmsg: the new credential is stored, but the old refusal record for team '$team' could not be removed, so status may still show it until a sync cycle succeeds; remove it by hand: rm -rf $(agmsg_shq "$refusal_file")" >&2
+      echo "agmsg: the new credential is stored, but the old refusal record for team '$team' could not be removed, so status may still show it until a sync cycle succeeds. Look at $(agmsg_shq "$refusal_file"): if it is the refusal file, fix its permissions and remove it; if it is something else, move it aside and run this command again" >&2
     fi
     return 0
   fi

@@ -787,6 +787,8 @@ STUB
   [ "$status" -eq 0 ]
   has "$output" "the new credential is stored, but the old refusal record for team 'testteam' could not be removed"
   has "$output" "remote-sync.testteam.refusal.json"
+  has "$output" "move it aside"
+  lacks "$output" "rm -rf"
   has "$output" "is approved again"
   [ "$(device_state | jq -r '.codes')" = 2 ]
 }
