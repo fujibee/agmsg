@@ -42,7 +42,7 @@ _agmsg_tools_find_in_usual_dirs() {   # <tool> -> prints the first directory hol
 agmsg_daemon_extend_path() {   # <install-root>
   local root="$1" record line dir recorded found newest
   record="$root/run/agmsgd-tool-path"
-  if [ -r "$record" ]; then
+  if [ -f "$record" ] && [ -r "$record" ]; then
     IFS= read -r line < "$record" || true
     while [ -n "$line" ]; do
       dir="${line%%:*}"
