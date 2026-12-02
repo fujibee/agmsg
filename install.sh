@@ -345,6 +345,16 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   fi
   first="$(printf '%s\n' "$out" | sed -n '1p')"
   rest="$(printf '%s\n' "$out" | sed -n '2,$p' | sed -n '1,6p')"
+  # The command writes the mode last and then removes the earlier explicit-standalone record, so
+  # it can fail AFTER the hand-over finished. Read the mode as it is now: when it is agmsgd the
+  # hand-over is done and nothing is put back; only the leftover record needs attention.
+  mode="$(head -n 1 "$skill/run/sync-mode" 2>/dev/null | tr -d ' \r')" || mode=""
+  if [ "$mode" = agmsgd ]; then
+    echo "  ✓ sync mode: agmsgd. The hand-over finished, and agmsgd runs the engines now." >&2
+    echo "  ! One leftover: ${first:-a record of an earlier explicit standalone could not be removed}" >&2
+    if [ -n "$rest" ]; then printf '%s\n' "$rest" | sed 's/^/    /' >&2; fi
+    return 0
+  fi
   echo "  ! sync mode stays standalone for now (the hand-over to agmsgd did not finish): ${first:-it did not finish}" >&2
   if [ -n "$rest" ]; then printf '%s\n' "$rest" | sed 's/^/    /' >&2; fi
   agmsg_install_hand_over_recover "$skill"

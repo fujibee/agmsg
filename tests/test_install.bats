@@ -1540,6 +1540,20 @@ _connect_testteam_for_handover() {
   [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
 }
 
+@test "install --update: a hand-over that finished but could not remove the old explicit-standalone record reports agmsgd, and puts nothing back" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  # not a file, so the update does not read it as a choice to keep, and rm -f cannot remove it
+  mkdir -p "$SK/run/sync-mode-chosen/inside"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  grep -Fq 'The hand-over finished' <<<"$output"
+  grep -Fq 'could not be removed' <<<"$output"
+  refute grep -Fq 'stays standalone' <<<"$output"
+  refute grep -Fq 'its sync engine is running (standalone)' <<<"$output"
+}
+
 @test "install --update: an install already on agmsgd is left alone, with no hand-over line" {
   _connect_testteam_for_handover
   printf 'agmsgd\n' > "$SK/run/sync-mode"
