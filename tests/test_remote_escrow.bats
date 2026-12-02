@@ -162,6 +162,19 @@ ESCROW_FEATURES="device-approval,key-escrow"
   stop_engine testteam
 }
 
+@test "escrow connect: an expired access token is replaced once by the shell's own requests, and the command still succeeds" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_AUTHZ_EXPIRE_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "tok"
+  [ "$(curl -sS "$ENDPOINT/_test/authz-state" | jq -r '.expired_answers')" = 1 ]
+  # the first token, then one replacement for the refused request; nothing loops
+  [ "$(curl -sS "$ENDPOINT/_test/authz-state" | jq -r '.issued')" -le 3 ]
+  [ "$(curl -sS "$ENDPOINT/_test/authz-state" | jq -r '.issued')" -ge 2 ]
+  stop_engine testteam
+}
+
 @test "escrow connect: the same key is accepted again, so the retry command is safe to repeat" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"

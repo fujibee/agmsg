@@ -527,6 +527,16 @@ _remote_curl_path() {
 # body (which holds the token) never appears in curl's own argv/ps. The
 # config file is 0600 and removed immediately after the call.
 _remote_http_post_json() {
+  local code
+  code="$(_remote_http_post_json_once "$@")" || return $?
+  if [ "$code" = "401" ]; then
+    # One retry with a fresh token, never a loop.
+    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_post_json_once "$@")" || return $?
+  fi
+  printf '%s' "$code"
+}
+
+_remote_http_post_json_once() {
   local url="$1" body_file="$2" out_file="$3" header_file="$4" cfg http_code \
     work_dir header_fifo copier_pid curl_output curl_status=0 curl_err
   # ONE ALLOCATION BEFORE THE TRAP, AND EVERYTHING ELSE INSIDE IT.
