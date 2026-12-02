@@ -149,11 +149,11 @@ A team already connected somewhere else — say you are trying this server with 
 team you use against the hosted one — can be pointed here with the same
 command. The binding it had is not lost: it is kept under `previous_bindings`
 in the team's `config.json`, and `remote status` lists each replaced server
-(host only, with the time it was replaced — the full endpoint is not printed,
-because for a hosted endpoint the path embeds the access token). The local
-sync state and keys for the old server also stay on disk, so reconnecting to
-the full endpoint stored in the config restores the old binding and picks
-that state back up.
+(host only, with the time it was replaced). 1.10 servers use device approval,
+and the address of a team is the plain server origin. An address saved in
+`previous_bindings` before 1.10 may still contain the old secret in its path.
+It no longer works on a 1.10 server, and it stays on disk until that binding is
+removed. The local sync state and keys for the old server also stay on disk.
 
 **If you connected with `--e2ee`, export the handoff bundle now**, while you are
 still on the machine that holds the key:
@@ -262,6 +262,8 @@ the command is unchanged:
 3. The server records the machine together with its keys and hands the client nothing secret. From then on the client proves it is this machine by signing a one-time challenge with its signing key, and gets a short-lived access token (about 15 minutes) for the requests it makes. The token is kept in a file only you can read, renewed on its own, and never printed. A copied token is useless once it expires, and the signing key never leaves the machine.
 4. `connect` registers the team as usual, with its whole roster.
 5. `pull` needs no `--team-id`: when the approval is bound to one team, the server names it (id and name together) in its answer and `pull` uses that id. A server that does not name a team gets the usual look-up by name, and `--team-id` given on the command line always wins.
+
+The client sends a credential only to a server this machine is approved at. To a server with no approval (an open self-hosted server) it sends none; an accounts server answers that with a request to approve.
 
 There is one approved machine per agmsg install (per `--cmd` name), shared by every team that install syncs; a second install on the same computer is a separate machine and is approved on its own. Connecting or pulling another team on an approved machine asks for approval to add that team, and does not make new keys.
 

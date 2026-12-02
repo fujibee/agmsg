@@ -758,6 +758,87 @@ STUB
   [ "$(device_state | jq -r '.codes')" = 4 ]
 }
 
+# The seed is byte-for-byte what the 50de9a0c engine writes: same file, type, status, code null, ISO instant with
+# milliseconds, endpoint_host.
+@test "device reapprove: a refusal the engine recorded is gone from status right after, with no engine cycle" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null 2>&1 || true
+  printf '%s\n' '{"type":"sync_refusal","status":404,"code":null,"at":"2026-08-14T00:00:00.000Z","endpoint_host":"sync.example.test"}' \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  has "$output" "refused: the server answered 404"
+  run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json" ]
+  run bash "$SCRIPTS/remote.sh" status testteam
+  lacks "$output" "refused:"
+}
+
+@test "device reapprove: a refusal record that cannot be removed is said with its path, and the approval still stands" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null 2>&1 || true
+  # a non-empty directory where the file belongs: rm -f cannot remove it
+  mkdir -p "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json/keep"
+  run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "the new credential is stored, but the old refusal record for team 'testteam' could not be removed"
+  has "$output" "remote-sync.testteam.refusal.json"
+  has "$output" "move it aside"
+  lacks "$output" "rm -rf"
+  has "$output" "is approved again"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+@test "device connect: a refusal recorded for the team is cleared once the machine is approved" {
+  start_mock MOCK_FEATURES=device-approval
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf '%s\n' '{"type":"sync_refusal","status":404,"code":null,"at":"2026-08-14T00:00:00.000Z","endpoint_host":"sync.example.test"}' \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json" ]
+}
+
+# A machine whose last token answer was a stop (removed, or idle past the expiry) with a dead pidfile.
+stale_engine_with_refusal() {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null 2>&1 || true
+  printf '999999\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.pid"
+  jq --arg a "$ENDPOINT" --arg s "$1" '.last_refusal = {($a): {state: $s, expected: null}}' \
+    "$TEST_SKILL_DIR/run/device/device.json" > "$BATS_TEST_TMPDIR/dev.json"
+  cp "$BATS_TEST_TMPDIR/dev.json" "$TEST_SKILL_DIR/run/device/device.json"
+}
+
+@test "device status: a removed machine's stale engine says the stop line and offers no sync start" {
+  start_mock MOCK_FEATURES=device-approval
+  stale_engine_with_refusal device_revoked
+  run bash "$SCRIPTS/remote.sh" status testteam
+  has "$output" "stays stopped for good"
+  has "$output" "engine stale"
+  lacks "$output" "sync start"
+}
+
+@test "device status: an expired machine's stale engine points at reapprove, not sync start" {
+  start_mock MOCK_FEATURES=device-approval
+  stale_engine_with_refusal device_expired
+  run bash "$SCRIPTS/remote.sh" status testteam
+  has "$output" "engine stale"
+  has "$output" "reapprove testteam"
+  lacks "$output" "sync start"
+}
+
+@test "device status: a stale engine on a healthy credential still offers sync start" {
+  start_mock MOCK_FEATURES=device-approval
+  stale_engine_with_refusal ok
+  run bash "$SCRIPTS/remote.sh" status testteam
+  has "$output" "sync start"
+}
+
 @test "device connect: a grant that cannot be recorded is said, and the connect still finishes" {
   start_mock MOCK_FEATURES=device-approval
   mkdir -p "$TEST_SKILL_DIR/run/device-grants"

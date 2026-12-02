@@ -1058,14 +1058,27 @@ _remote_old_binding() {
   return 0
 }
 
+# _remote_start_hint <team> [sep] [credential doc] -> the "run: sync start" advice for a stopped or stale engine, or
+# the advice that fits when starting cannot help: a removed machine gets none (its stated credential
+# line says it), an expired one is pointed at reapprove. The doc is the `credential info` answer the
+# caller already holds (status reads it once and hands it to both this and the credential rows).
+_remote_start_hint() {
+  local team="$1" sep="${2:-; }" doc="${3-}" state=""
+  [ -z "$doc" ] || state="$(_remote_device_field "$doc" '$.state')"
+  case "$state" in
+    device_revoked) return 0 ;;
+    device_expired) printf '%srun: bash %s reapprove %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
+    *) printf '%srun: bash %s sync start %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
+  esac
+}
+
 _remote_reapprove_needed_line() {
   echo "this machine must be approved again on that server: remote.sh reapprove $1"
 }
 
 # _remote_credential_rows <team> -> status rows (no leading indent) about the credential, or none.
 _remote_credential_rows() {
-  local team="$1" doc id valid state origin line
-  doc="$(_remote_credential_info "$team")"
+  local team="$1" doc="${2-}" id valid state origin line
   [ -n "$doc" ] || return 0
   id="$(_remote_device_field "$doc" '$.device_id')"
   valid="$(_remote_device_field "$doc" '$.token_valid_until')"
@@ -4126,6 +4139,9 @@ _remote_status_one() {
   binding_cipher="$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')"
 
   IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team")
+  # Read once: the start advice below and the credential rows both use it.
+  local cred_doc
+  cred_doc="$(_remote_credential_info "$team")"
   # A team that syncs on demand has no engine to be running or stopped, so the
   # engine rows would read as a fault ("stopped -- run: sync start"). It says how
   # it syncs and what the last round trip and the unsent count are instead.
@@ -4171,7 +4187,7 @@ _remote_status_one() {
     unknown)
       echo "$team	connected (engine state unknown under systemd; do not run sync start; inspect systemctl --user status agmsg-remote-sync-$team.service) since $connected_at" ;;
     stopped)
-      echo "$team	connected (engine stopped — run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")) since $connected_at" ;;
+      echo "$team	connected (engine stopped$(_remote_start_hint "$team" " — " "$cred_doc")) since $connected_at" ;;
     stale)
       # Names the command, exactly as `stopped` does. The asymmetry mattered:
       # `stopped` is what an operator reaches by stopping the engine themselves,
@@ -4179,9 +4195,9 @@ _remote_status_one() {
       # the one reached by someone who did nothing and has the least idea what
       # to type (#761).
       if [ -n "$engine_pid" ]; then
-        echo "$team	connected (engine stale — pidfile $engine_pid points at a dead or foreign process; run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")) since $connected_at"
+        echo "$team	connected (engine stale — pidfile $engine_pid points at a dead or foreign process$(_remote_start_hint "$team" "; " "$cred_doc")) since $connected_at"
       else
-        echo "$team	connected (engine stale — pidfile does not contain a valid process id; run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")) since $connected_at"
+        echo "$team	connected (engine stale — pidfile does not contain a valid process id$(_remote_start_hint "$team" "; " "$cred_doc")) since $connected_at"
       fi
       ;;
   esac
@@ -4308,7 +4324,7 @@ _remote_status_one() {
   local credential_row
   while IFS= read -r credential_row; do
     [ -n "$credential_row" ] && echo "		$credential_row"
-  done < <(_remote_credential_rows "$team")
+  done < <(_remote_credential_rows "$team" "$cred_doc")
   # What this team was bound to before, and when it was replaced (#849). The
   # archived binding is the only pointer back to that server's local sync rows
   # and keys, so a repair must not depend on the operator remembering the URL.
@@ -6282,6 +6298,14 @@ sys.stdout.write(json.dumps(body))
 _remote_device_adopt() {
   local origin="$1" team="$2" state
   if state="$(_remote_device_module adopt "$origin" "$REMOTE_DEVICE_ID" "$REMOTE_DEVICE_NONCE" 2>/dev/null)"; then
+    # A refusal the engine recorded under the old credential says nothing about the new one, and
+    # status would keep printing it until an engine cycle succeeds. The approval is done and stays
+    # done either way; a record that cannot be removed is said, with the path to remove by hand.
+    local refusal_file
+    refusal_file="$(_remote_sync_engine_refusal "$team")"
+    if ! rm -f "$refusal_file" 2>/dev/null; then
+      echo "agmsg: the new credential is stored, but the old refusal record for team '$team' could not be removed, so status may still show it until a sync cycle succeeds. Look at $(agmsg_shq "$refusal_file"): if it is the refusal file, fix its permissions and remove it; if it is something else, move it aside and run this command again" >&2
+    fi
     return 0
   fi
   case "$state" in
@@ -6338,7 +6362,6 @@ cmd_reapprove() {
       exit 1
     }
   fi
-  rm -f "$(_remote_sync_engine_refusal "$team")"
   echo "Team '$team' is approved again on $origin. Its messages, read state and keys are unchanged."
 }
 
