@@ -537,7 +537,7 @@ _remote_http_post_json_retrying() {
 }
 
 _remote_http_post_json() {
-  local url="$1" body_file="$2" out_file="$3" header_file="$4" cfg http_code \
+  local url="$1" body_file="$2" out_file="$3" header_file="$4" team_header="${5:-}" cfg http_code \
     work_dir header_fifo copier_pid curl_output curl_status=0 curl_err
   # ONE ALLOCATION BEFORE THE TRAP, AND EVERYTHING ELSE INSIDE IT.
   #
@@ -613,6 +613,8 @@ _remote_http_post_json() {
     printf 'header = "Content-Type: application/json"\n'
     printf 'header = "Agmsg-Protocol-Version: 1"\n'
     printf 'header = "Agmsg-Client-Version: %s"\n' "$(_remote_curl_quote "$(_remote_client_version)")"
+    # A device whose grants were widened is scoped by this header, as on every team route.
+    if [ -n "$team_header" ]; then printf 'header = "Agmsg-Team-ID: %s"\n' "$(_remote_curl_quote "$team_header")"; fi
     printf 'dump-header = "%s"\n' "$(_remote_curl_path "$header_fifo")"
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
@@ -701,7 +703,9 @@ _remote_has_device() {
   doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$1")" 2>/dev/null)" || return 1
   id="$(_remote_device_field "$doc" '$.device_id')"
   state="$(_remote_device_field "$doc" '$.state')"
-  [ -n "$id" ] && { [ -z "$state" ] || [ "$state" = ok ]; }
+  REMOTE_DEVICE_ID_NOW=""
+  [ -n "$id" ] && { [ -z "$state" ] || [ "$state" = ok ]; } || return 1
+  REMOTE_DEVICE_ID_NOW="$id"
 }
 
 # _remote_auth_append <url> <curl-config> [force] -> 0 sent or not needed, 1 a stated stop
@@ -1030,7 +1034,7 @@ _remote_credential_say() {
 # a host terminal, host=1 in its manifest), engine everywhere else. --sync overrides it.
 _remote_default_sync_kind() {
   local t="" conf line
-  IFS= read -r t < "$SKILL_DIR/run/install-terminal" 2>/dev/null || true
+  { IFS= read -r t < "$SKILL_DIR/run/install-terminal"; } 2>/dev/null || true
   case "$t" in ''|*[!a-z0-9-]*) echo engine; return 0 ;; esac
   conf="$SCRIPT_DIR/drivers/terminals/$t/terminal.conf"
   if [ -f "$conf" ]; then
@@ -1341,8 +1345,35 @@ _remote_device_machine_remember() {
 # server answers with is adopted. The start position is saved BEFORE the approval opens, and kept
 # until the binding holds it, so a message written during a failed first attempt is still sent by
 # the re-run.
+# _remote_device_grants_file -> the teams this install asked a grant for, one "origin device-id team-id"
+# line each, so a connect that is run again does not ask the owner again for a team already allowed
+# to THAT device. The device id is part of the line: a machine approved again is a new device, and
+# a grant recorded for the old one says nothing about it.
+_remote_device_grants_file() { printf '%s' "$CONNECTION_ROOT/run/device-grants"; }
+# Succeeds when the grant is recorded for this device. A record that cannot be read is said, and
+# counts as not recorded (the owner may be asked again).
+_remote_device_grant_recorded() {   # <origin> <device-id> <team-id>
+  local file line; file="$(_remote_device_grants_file)"
+  [ -e "$file" ] || [ -L "$file" ] || return 1
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "agmsg: the record of allowed teams ($file) cannot be read; the owner may be asked again. Remove it if it is not a file." >&2
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do [ "$line" = "$1 $2 $3" ] && return 0; done < "$file"
+  return 1
+}
+_remote_device_grant_record() {   # <origin> <device-id> <team-id>
+  local file; file="$(_remote_device_grants_file)"
+  if [ -d "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; } \
+     || ! { [ -d "$CONNECTION_ROOT/run" ] || mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null; } \
+     || ! printf '%s %s %s\n' "$1" "$2" "$3" >> "$file" 2>/dev/null; then
+    echo "agmsg: team $3 is allowed for this machine, but that could not be recorded ($file); connecting it again may ask the owner again. Make the run directory writable, or remove that path if it is not a file." >&2
+  fi
+  return 0
+}
+
 _remote_device_approve() {
-  local origin="${1%/}" team="$2" position="${3:-}" team_id_arg="${4:-}" pending machine body saved_pos="" ignored
+  local origin="${1%/}" team="$2" position="${3:-}" team_id_arg="${4:-}" new_team="${5:-}" pending machine body saved_pos="" ignored
   REMOTE_DEVICE_ADDRESS="$origin"
   REMOTE_DEVICE_TEAM_ID=""
   REMOTE_DEVICE_POSITION="$position"
@@ -1360,6 +1391,22 @@ _remote_device_approve() {
   fi
   if _remote_has_device "$origin"; then
     echo "  this machine is already approved at that server; using that approval for team '$team'" >&2
+    # A team this machine is registering for the first time is not in the grants of the approval it
+    # already holds: ask for it before the registration (the owner approves, as for any grant).
+    if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
+      # The id was read by the check above. An id that is not known is never used as a record key:
+      # the grant is asked for and not recorded, and the line says so.
+      local device_now="$REMOTE_DEVICE_ID_NOW"
+      if [ -z "$device_now" ] || [ "$device_now" = null ] || ! _remote_device_grant_recorded "$origin" "$device_now" "$team_id_arg"; then
+        echo "  asking for team '$team' to be allowed for this machine" >&2
+        bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$origin" --team-id "$team_id_arg" "$team" >/dev/null || return 1
+        if [ -n "$device_now" ] && [ "$device_now" != null ]; then
+          _remote_device_grant_record "$origin" "$device_now" "$team_id_arg"
+        else
+          echo "agmsg: this machine's device could not be identified, so the allowed team was not recorded; connecting it again may ask the owner again." >&2
+        fi
+      fi
+    fi
     return 0
   fi
   machine="$(_remote_device_machine_label)" || return 1
@@ -1374,6 +1421,13 @@ _remote_device_approve() {
   rm -f "$body"
   _remote_device_adopt "$origin" "$team" || return 1
   _remote_device_machine_remember "$machine"
+  if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
+    if [ -n "${REMOTE_DEVICE_ID:-}" ]; then
+      _remote_device_grant_record "$origin" "$REMOTE_DEVICE_ID" "$team_id_arg"
+    else
+      echo "agmsg: this machine's device could not be identified, so the allowed team was not recorded; connecting it again may ask the owner again." >&2
+    fi
+  fi
 }
 
 # _remote_device_failure_file -> prints a fresh temp file for the engine to name a
@@ -3714,7 +3768,7 @@ cmd_connect() {
       echo "Team '$team' is already connected; it stays as it is (a manual end-to-end key is not moved by device approval)." >&2
     else
       device_origin="$endpoint"
-      _remote_device_approve "$endpoint" "$team" "$history_pos" "$team_id" || exit 1
+      _remote_device_approve "$endpoint" "$team" "$history_pos" "$team_id" new || exit 1
       endpoint="${REMOTE_DEVICE_ADDRESS%/}"
       [ "$with_history" -ne 0 ] || history_pos="$REMOTE_DEVICE_POSITION"
       _remote_validate_endpoint "$endpoint" || exit 1
@@ -3814,7 +3868,7 @@ cmd_connect() {
       "$binding_cipher" "$existing_server_instance" "" report || exit 1
   else
     echo "Connecting team '$team' to $(_remote_endpoint_display "$endpoint") ..." >&2
-    http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file")"
+    http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file" "$team_id")"
     if [ "$http_code" = "409" ]; then
       # The server holds this team_id and we hold no binding for it. That is
       # what a POST which committed but whose response never arrived leaves
