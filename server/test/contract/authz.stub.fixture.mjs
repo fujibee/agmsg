@@ -141,7 +141,7 @@ export async function createFixture({ baseUrl }) {
       if (!t) return unauth();
       const d = devices.get(t.deviceId);
       if (!d || (d.revoked && MUTATE !== "revoked_cached")) return unauth();
-      if (now() - t.at > 900_000) return nested(res, 401, "token_expired", { nonce: MUTATE === "expired_no_nonce" ? undefined : issueNonce(d.id) });
+      if (now() - t.at > 900_000) return nested(res, 401, "token_expired", { nonce: MUTATE === "expired_no_nonce" ? undefined : MUTATE === "expired_bad_nonce" ? "AAAAAAAAAAAAAAAAAAAAAAAA" : issueNonce(d.id) });
       const team = req.headers["agmsg-team-id"];
       const pathTeam = /^\/v1\/teams\/([^/]+)/.exec(path)?.[1];
       if (pathTeam && !d.teams.includes(pathTeam)) return nested(res, 404, "team-not-found");
