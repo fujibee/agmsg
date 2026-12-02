@@ -129,9 +129,8 @@ _remote_sql() { agmsg_sqlite_mem_stdin <<< "$1"; }
 _remote_read_config_field() {
   local cfg="$1" path="$2"
   [ -f "$cfg" ] || { echo "null"; return; }
-  # The team config holds the server address, which is a capability for a
-  # device-approved team, so sqlite reads it from the file; it is never put in
-  # an argument.
+  # sqlite reads the team config from the file; the server address in it is
+  # never put in an argument.
   _remote_sql "SELECT json_extract(CAST(readfile('$(agmsg_sql_readfile_path "$cfg")') AS TEXT), '$path');"
 }
 
@@ -172,17 +171,16 @@ _remote_ensure_team() {
 _remote_validate_endpoint() {
   local node
   node="$(agmsg_resolve_node)"
-  # The address goes in on stdin, never in argv: an approved address is a
-  # capability, and a process list is readable by every user on the machine.
+  # The address goes in on stdin, never in argv: a process list is readable by
+  # every user on the machine.
   printf '%s' "$1" | "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" --stdin
 }
 
 # An endpoint, safe to print. Keeps the scheme, host and port; DROPS everything
 # else, and the list of what it drops is the point of this function:
 #
-#   path      — a hosted endpoint is `https://host/t/<token>`, and that token IS
-#               the capability. Anyone who reads it off a terminal, a screen
-#               share or a pasted log can connect as this team.
+#   path      — the host and port name the destination; a path is not needed
+#               for that and can carry more than a pasted log should.
 #   userinfo  — `scheme://user:pass@host` puts a credential before the host, so
 #               a "host and port only" rule that forgets it prints the password.
 #   query, fragment — no current endpoint carries either, and that is exactly
@@ -788,9 +786,8 @@ _remote_http_get_json_once() {
 # not JSON, has no `features`, or does not list "device-approval" leaves every
 # command exactly as it was.
 #
-# The data address the server returns is a capability: whoever holds it can act
-# as this machine. It is never printed, never put on a command line, and only
-# ever written to a 0600 file under the credentials directory.
+# The device keys and the access-token cache are written only as 0600 files under
+# the install's run directory. No key or token is printed or put on a command line.
 
 _REMOTE_DEVICE_CLIENT_ID="agmsg-cli"
 # Set only by --machine-name; never read from the caller's environment.
@@ -1033,7 +1030,7 @@ _remote_local_hhmm() {
 # A limit the server states (the limit, the count, the step to take) is shown
 # exactly as it came, on its own line before the code line, never paraphrased.
 # Only what makes it safe to print is changed: control characters are dropped,
-# any /t/<secret> path segment is redacted, and it is cut at 1000 characters.
+# any address-shaped path segment is redacted, and it is cut at 1000 characters.
 _remote_say_server_message() {
   local doc="${1:-}" msg
   [ -n "$doc" ] || return 0
@@ -1725,9 +1722,8 @@ _remote_adopt_registration() {
       # argument -- age-v1 is --e2ee and none is its absence -- so "re-run for
       # age-v1" would be an instruction with no command behind it.
       #
-      # The endpoint is deliberately NOT reproduced here. It can carry a
-      # capability, and this line exists to be read off a terminal and acted
-      # on; printing a runnable command would mean printing the secret in it.
+      # The endpoint is deliberately NOT reproduced here: this line exists to be
+      # read off a terminal and acted on, and the address stays in the team config.
       # So the instruction names the flag and the team, and refers to the
       # endpoint the caller already has rather than echoing it back.
       #
@@ -4125,7 +4121,7 @@ _remote_status_one() {
   # and keys, so a repair must not depend on the operator remembering the URL.
   #
   # Displayed through _remote_endpoint_display, which keeps scheme/host/port
-  # and DROPS the path -- for a hosted endpoint the path IS the capability.
+  # and DROPS the path.
   # That means the printed form is NOT the value to reconnect with; the exact
   # endpoint stays in the team's config, and the trailing line says so instead
   # of pretending the display is it.

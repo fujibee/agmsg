@@ -5307,9 +5307,8 @@ export async function pullBootstrap(args, dependencies = {}) {
   // There is no connected binding yet, so this one call validates itself
   // rather than going through the checks the rest of the pull relies on.
   const pullStartedAt = Date.now();
-  // THE HOST, NEVER THE ENDPOINT. A hosted endpoint is `https://host/t/<token>`
-  // and that token IS the capability: anyone who reads it off a terminal, a
-  // screen share, or a pasted log can connect as this team. This line is the
+  // THE HOST, NEVER THE ENDPOINT: the host names the destination, and nothing
+  // after it belongs in a line people paste. This line is the
   // one people paste -- it exists because someone sat in front of a silent
   // command for 79 minutes and then wrote an issue about it.
   //
