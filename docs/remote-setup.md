@@ -2,11 +2,27 @@
 
 *[日本語](remote-setup.ja.md)*
 
-This walkthrough connects an existing team on machine A to the reference
-server, then pulls it into a normal agmsg install on machine B. Your local
-agents handle the client commands. This setup uses plaintext sync.
-For encrypted sync, read
-[Extra: end-to-end encryption](#extra-end-to-end-encryption).
+Paste one line into your agent, approve once in the browser, done.
+
+## The short path
+
+On agmsg.cloud the line is a prompt the agent runs for you; the cloud's own page
+gives it. For your own reference server (the rest of this page) the line is the
+request you give the agent:
+
+| You want | Tell the agent | Then |
+|---|---|---|
+| A new team on the server | `Connect my agmsg team <team> to https://<server-url>.` | The agent prints an approval link and a code. Open the link, type the code, approve. |
+| A team that already exists on the server | `Bring in the agmsg team <team> from https://<server-url>.` | Same: approve once. |
+
+That is the whole main path. After a pull, the agent joins you to the team with
+the ordinary `/agmsg` first run ([step 4](#4-join-from-machine-b)). No flags,
+no sync choice and no key to carry are part of it. Everything else is an
+override, listed in [Overrides](#overrides) and described where it belongs
+below.
+
+The longer walkthrough that follows starts the server, connects the team on
+machine A, pulls it on machine B and checks that a message arrives.
 
 ## What you are about to do
 
@@ -208,6 +224,22 @@ The history should contain:
 ```text
 <from> → <to>: hello from machine A
 ```
+
+## Overrides
+
+The main path above needs none of these. Each one changes a default; use it
+only when you have the reason it names.
+
+| Override | Where | What it changes |
+|---|---|---|
+| `--sync fetch`, `remote.sh sync-mode <team> fetch\|engine` | `connect`, `pull`, existing team | Sync on demand instead of a resident engine. For a container or recycled VM. See [Syncing on demand](#syncing-on-demand). |
+| `remote.sh sync mode agmsgd\|standalone` | the install | Who runs the sync. See [Who runs sync](#who-runs-sync). |
+| `--e2ee` | `connect` | End-to-end encryption with a hand-carried key. See [Extra: end-to-end encryption](#extra-end-to-end-encryption). |
+| `key.sh handoff`, `unlock --bundle` | machine A, machine B | Carry and open that key by hand. Same section. |
+| `--machine-name` | `connect`, `pull` | The name the approval page shows for this machine. See [connecting by device approval](#extra-connecting-by-device-approval). |
+| `remote.sh grant-add <team>` | an approved machine | Ask approval to reach one more team. Same section. |
+| `remote.sh reapprove <team>` | an approved machine | Approve this machine again. Same section. |
+| `--team-id`, `--with-history` | `pull`, `connect` | Name the team by id; upload existing messages. See [Reference](#reference). |
 
 ## Extra: connecting by device approval
 

@@ -64,7 +64,9 @@ npx agmsg
 
 先にコードを確認したい、最新の `main` を追いたい、あるいはカスタムのコマンド名にしたい場合は、下記の[インストール](#インストール)にある `setup.sh` ワンライナー、`git clone`、Claude Codeプラグインマーケットプレイスの各手順を参照。
 
-セルフホストのリファレンスサーバー経由で2つのインストール間でチームを同期するには、[リモートセットアップ](docs/remote-setup.ja.md)の手順に従う。`device-approval` を載せるサーバーでは、入力するコードでマシンを承認して参加させられます。承認ページにはマシンの鍵が表示され、マシンはあとから外せます。以前のリリースで接続したマシンは `remote.sh reapprove <team>` でもう一度承認します([デバイス承認で接続する](docs/remote-setup.ja.md#追補-デバイス承認で接続する)を参照)。
+**マシン間でチームを同期する。** エージェントに1行を貼り、ブラウザで1回承認すれば完了です。[agmsg.cloud](https://agmsg.cloud) では、その1行は下のプロンプトです。 自前のリファレンスサーバーでは、一方のマシンでエージェントに「agmsg のチーム <team> を https://<server-url> に接続して」、もう一方で「agmsg のチーム <team> を https://<server-url> から取り込んで」と頼みます。どちらも承認リンクとコードを表示するので、1回承認します。同期モード、暗号化、マシン名、マシンの再承認などの選択は上書き設定です。[リモートセットアップ](docs/remote-setup.ja.md#上書き設定)を参照してください。
+
+> Install and connect agmsg cloud by running `npx -y agmsg-cloud@latest` in your shell and following the step it prints. If it prints a sign-in URL and code, show them to me right away, wait for me to say I approved, and then run `npx -y agmsg-cloud@latest` again to finish setup.
 
 **常時稼働のエージェント。** 同期エンジンを常駐させられないコンテナや VM では、必要なときだけ同期する方法(`remote.sh pull --sync fetch`)を使えます。agmsgd が動き、同期モードが `agmsgd` の環境では、agmsgd が 1 分ごとに 1 往復します。詳しくは[必要なときだけ同期する](docs/remote-setup.ja.md#必要なときだけ同期する)と[同期は誰が動かすか](docs/remote-setup.ja.md#同期は誰が動かすか)を参照。
 
