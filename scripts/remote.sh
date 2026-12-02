@@ -3191,9 +3191,22 @@ try:
 except Exception:
     skipped = None
 skipped = skipped.get("rows") if isinstance(skipped, dict) and isinstance(skipped.get("rows"), list) and skipped["rows"] else None
+def shown_endpoint(url):
+    # Scheme, host and port only, exactly as _remote_endpoint_display shows it
+    # in the text status: path, query and fragment are cut first, then userinfo.
+    if not isinstance(url, str):
+        return url
+    scheme, rest = ("", url)
+    if "://" in url:
+        scheme, rest = url.split("://", 1)
+        scheme += "://"
+    for sep in ("/", "?", "#"):
+        rest = rest.split(sep, 1)[0]
+    rest = rest.rsplit("@", 1)[-1]
+    return scheme + rest
 print(json.dumps({
     "local_team": team,
-    "endpoint": binding.get("endpoint"),
+    "endpoint": shown_endpoint(binding.get("endpoint")),
     "server_instance_id": binding.get("server_instance_id"),
     "remote_team_id": binding.get("remote_team_id"),
     "credential_id": binding.get("credential_id"),

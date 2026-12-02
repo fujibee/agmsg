@@ -1778,6 +1778,23 @@ PY
   [ "$(sqlite_mem "SELECT json_type('$(echo "$output" | sed "s/'/''/g")', '\$.engine_pid');")" = "null" ]
 }
 
+@test "status --json: the endpoint is scheme, host and port only, as in the text status" {
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  bash "$SCRIPTS/remote.sh" disconnect testteam
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" updated
+  updated="$(jq '.remote_binding.endpoint = "http://user:pw@127.0.0.1:1/t/path-part/x?q=1#frag"' "$cfg")"
+  printf '%s' "$updated" > "$cfg"
+  run bash "$SCRIPTS/remote.sh" status testteam --json
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_extract('$(echo "$output" | sed "s/'/''/g")', '\$.endpoint');")" = "http://127.0.0.1:1" ]
+  refute grep -Fq 'path-part' <<<"$output"
+  refute grep -Fq 'user:pw' <<<"$output"
+  refute grep -Fq 'q=1' <<<"$output"
+  run bash "$SCRIPTS/remote.sh" status --json
+  [ "$status" -eq 0 ]
+  refute grep -Fq 'path-part' <<<"$output"
+}
+
 @test "status --json: errors for a team that has never been connected" {
   run bash "$SCRIPTS/remote.sh" status ghostteam --json
   [ "$status" -ne 0 ]
