@@ -661,6 +661,17 @@ STUB
   [ -s "$(saved_approvals)" ]
 }
 
+@test "device pull: a team the approved machine is not allowed says so and names grant-add with the ids" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_DATA_STATUS=404
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
+  [ "$status" -eq 1 ]
+  has "$output" "is approved at"
+  has "$output" "grant-add --endpoint '$ENDPOINT' --team-id '$PULL_TEAM_ID' 'cloned'"
+  has "$output" "pull failed"
+  lacks "$output" "dropped"
+  [ -s "$(saved_approvals)" ]
+}
+
 @test "device pull: a data-side server error keeps the saved approval" {
   start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_DATA_STATUS=503
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
