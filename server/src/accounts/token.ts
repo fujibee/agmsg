@@ -21,7 +21,7 @@ const TOKEN_TTL_SECONDS = 900;
 // Idle expiry: 90 days unused, plus manual revoke. No
 // absolute expiry -- "by the time an absolute expiry fires it is already too
 // late."
-const IDLE_EXPIRY_DAYS = 90;
+export const IDLE_EXPIRY_DAYS = 90;
 
 function sha256(value: Buffer | string): Buffer {
   return createHash("sha256").update(value).digest();
