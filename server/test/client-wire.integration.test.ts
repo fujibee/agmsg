@@ -98,8 +98,8 @@ describeDatabase("sync client against the reference server", () => {
       method: "POST", headers: json, body: JSON.stringify({ device_code: code.device_code, client_id: "agmsg-cli" }),
     });
     expect(pollRes.status).toBe(200);
-    const ready = await pollRes.json() as { device_id: string; nonce: string };
-    expect(Object.keys(ready).sort()).toEqual(["device_id", "nonce"]);
+    const ready = await pollRes.json() as { device_id: string; nonce: string; team_ids?: string[] };
+    expect(Object.keys(ready).sort()).toEqual(["device_id", "nonce", "team_ids"]);
 
     // the client's own exchange: nonce signed with the device key, audience in the body
     const issued = await client.adopt(origin, home, ready.device_id, ready.nonce);

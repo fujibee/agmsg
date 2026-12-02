@@ -90,7 +90,7 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
     await fixture.approveGrant({ userCode: grant.user_code, decision: "approve", teamIds });
     const response = await poll(grant);
     assert.equal(response.status, 200, "an approved grant must answer the poll");
-    keys(response.body, ["device_id", "nonce"], "approved poll");
+    keys(response.body, ["device_id", "nonce"], "approved poll", ["team_ids"]);
     text(response.body.device_id, "device id");
     assert.ok(NONCE.test(response.body.nonce), "nonce shape differs");
     noStore(response);
@@ -166,9 +166,21 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       await fixture.approveGrant({ userCode: grant.user_code, decision: "approve", teamIds: [primaryTeam] });
       const response = await poll(grant);
       assert.equal(response.status, 200);
-      keys(response.body, ["device_id", "nonce"], "approved poll");
+      keys(response.body, ["device_id", "nonce"], "approved poll", ["team_ids"]);
       noEcho(response);
       flat(await poll(grant), 400, "expired_token");
+    });
+
+    it("if team_ids is present on an approved poll, it lists exactly the granted teams", async () => {
+      const machine = await newMachine();
+      const grant = await issue(machine);
+      await fixture.approveGrant({ userCode: grant.user_code, decision: "approve", teamIds: [primaryTeam] });
+      const response = await poll(grant);
+      assert.equal(response.status, 200);
+      if (Object.hasOwn(response.body, "team_ids")) {
+        assert.ok(Array.isArray(response.body.team_ids), "team_ids must be an array");
+        assert.deepEqual([...response.body.team_ids].sort(), [primaryTeam].sort(), "team_ids must list exactly the granted teams");
+      }
     });
 
     it("issues {access_token, expires_in: 900, expires_at} for a nonce signed over the audience, device and nonce", async () => {
@@ -390,6 +402,9 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       const approved = await poll(response.body);
       assert.equal(approved.status, 200);
       assert.ok(approved.body.device_id === machine.deviceId, "the same device must stay, not a new one");
+      if (Object.hasOwn(approved.body, "team_ids")) {
+        assert.deepEqual([...approved.body.team_ids].sort(), [primaryTeam].sort(), "a grant-add's team_ids must list the added team");
+      }
       // While every grant is the whole org this has no visible effect; the device still works.
       assert.equal((await data((await token(machine, approved.body.nonce)).access_token, "/members", primaryTeam)).status, 200);
     });

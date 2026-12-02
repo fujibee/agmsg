@@ -50,7 +50,7 @@ it("the token contract skips exactly the per-device narrowing cases, with the st
   expect(narrowed.out).not.toMatch(/# SKIP profile-specific/);
   for (const name of narrowing) expect(narrowed.out.split("\n").find(l => l.includes(` - ${name}`)) ?? "", name).not.toMatch(/# TODO/);
 });
-it.each(["keys_optional", "nonce_reuse", "oracle", "revoke_others", "no_audience_check", "expired_bad_nonce", "expired_reason"])("the token contract fails when the stub breaks %s", async mutation => {
+it.each(["keys_optional", "nonce_reuse", "oracle", "revoke_others", "no_audience_check", "expired_bad_nonce", "expired_reason", "wrong_team_ids"])("the token contract fails when the stub breaks %s", async mutation => {
   expect(await run("authz.run.mjs", "authz.stub.fixture.mjs", mutation)).not.toBe(0);
 });
 it.each(["epoch_unsigned", "epoch_canonical_only", "revoked_cached", "team_oracle"])("the keys contract fails when the stub breaks %s", async mutation => {
