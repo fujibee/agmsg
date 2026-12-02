@@ -311,6 +311,16 @@ Every connected team is synced by something. When agmsgd is running **and** the 
 
 On Linux without `systemd --user` (a container, some servers), `agmsg daemon enable --system` registers agmsgd as a system unit that runs as your user. Where you can write system units, it writes and enables the unit. Where you cannot, it records Node and turns agmsgd on for this install, writes the unit it would use under the install's `run/` directory, and prints the commands an administrator runs to install it; the unit is not registered until then. `agmsg daemon disable` turns agmsgd off and removes a unit you can remove. If the unit is root-owned, it changes nothing and prints what an administrator runs to disable and remove the unit; run `agmsg daemon disable` again afterwards.
 
+### Keeping agmsgd up on an always-on host
+
+An agent on an always-on host decides by one read-only check, `sudo -n true`:
+
+- It passes on Linux with a reachable systemd system manager: the agent runs `agmsg daemon enable --system`. If the system unit directory is writable it registers the unit directly. If it prints a root line, the agent runs that line, then runs `agmsg daemon enable --system` again to accept the installed unit. agmsgd then runs as a system unit.
+- It fails, or the host is not Linux, or there is no reachable systemd system manager (a container with sudo but no systemd): use no sudo and no system unit. The host's own scheduler runs `agmsg daemon start` at least every 5 minutes. It starts agmsgd if it is dead and never reads the inbox.
+- Neither applies and the host has no scheduler that can reach the machine (a container that is rebuilt and has no job runner): the agent runs `agmsg daemon start` first in every session. Messages arrive at once while the container and agmsgd are up, and otherwise at the next session that runs it.
+
+Either way, do not start a sync engine by hand on such a host; an on-demand team needs none.
+
 ## Extra: end-to-end encryption
 
 The remote team's encryption choice is fixed by its first connect and cannot
