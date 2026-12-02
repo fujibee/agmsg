@@ -53,25 +53,9 @@ it.skipIf(!databaseUrl)("runs the shared token contract against the reference HT
     app = createApp(pool, config);
     await app.listen({ host: "127.0.0.1", port });
     const directory = fileURLToPath(new URL("../", import.meta.url));
-    // The suite covers both halves of the token contract (#604 Part 2): the
-    // device-code/approval/token side done here, and the Bearer data/key
-    // routes + /t/<secret> removal, which land in a separate PR on top of
-    // this one. These specific cases are expected red until that lands --
-    // named individually, and every OTHER case is required to pass with no
-    // skip, so a regression in either half (including one that happens to
-    // turn a different case red while "fixing" one of these, netting the
-    // same total) still fails CI. Delete this set (and the branch below)
-    // once that PR lands and the full contract is green.
-    const KNOWN_RED = new Set([
-      "keeps every issued token alive until its own expiry: tokens are independent",
-      "reads data with Bearer and the team header, on the origin, with no capability path",
-      "answers a missing, malformed or unknown token with one identical 401",
-      "hides a team outside the device's grants exactly as a team that does not exist",
-      "answers an expired token with token_expired; a nonce in it, if present, is fresh and single use, and without one the nonce route buys the next token",
-      "stops a revoked device at once: old tokens look unknown, and a signed request says why",
-      "adds a team to an approved device with the device's own signature and no new keys",
-      "no longer serves capability paths, device registration or provisional activation",
-    ]);
+    // Every case of the contract is required to pass, except the few the reference fixture cannot drive
+    // (listed below, pinned so a change in either direction is noticed).
+    const KNOWN_RED = new Set<string>();
     // Skipped because the reference fixture has no clock control and only one
     // owned team -- a fixture limitation, not a half-the-split gap. Fixed set,
     // same drift protection as KNOWN_RED.
