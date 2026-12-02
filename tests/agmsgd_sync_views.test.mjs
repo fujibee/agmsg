@@ -248,3 +248,12 @@ test('status --json under agmsgd mode takes engine_state and engine_pid from the
   assert.equal(json().engine_runner, 'standalone');
 });
 
+test('sync status shows a next try only while the supervisor waits to start the engine, never beside a running one', (t) => {
+  const root = install(t, 'agmsgd');
+  const later = new Date(Date.now() + 60_000).toISOString();
+  writeState(root, { state: 'running', pid: 4242, next_retry_at: later });
+  assert.doesNotMatch(view(root, 'status').stdout, /next try/);
+  writeState(root, { state: 'backoff', pid: null, next_retry_at: later });
+  assert.match(view(root, 'status').stdout, /next try /);
+});
+
