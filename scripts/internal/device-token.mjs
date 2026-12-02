@@ -9,6 +9,26 @@
 //
 // The token is never printed. It lives in a 0600 cache file and is handed to
 // curl through a config file by the caller (see remote.sh).
+//
+// CLI contract (one JSON object on stdout unless stated; the token is never printed)
+//   Environment: AGMSG_INSTALL_DIR = the install directory that owns run/device/
+//                (falls back to AGMSG_HOME). Without it every command exits 2.
+//   info [endpoint]            -> {device_id, token_valid_until, state, origin}
+//       Pass the endpoint to get that server's device_id and state; without it
+//       device_id is null. Exit 0. state: ok|device_revoked|device_expired|
+//       grant_missing|audience_mismatch|rate_limited (the last refusal).
+//   keys                       -> {device_recipient, device_sign_key}; makes the keys. Exit 0.
+//   adopt <endpoint> <device_id> <nonce>
+//       stores device_id for that server and exchanges the nonce for the first
+//       token. Exit 0, nothing on stdout; exit 1 with the refusal code alone on stdout.
+//   sign-grant <endpoint> <team_id>...
+//       -> {status:"ok", body:{client_id, device_id, nonce, audience, team_ids, sig}} exit 0;
+//          {status:<code>, message} exit 1. Send only the `body` object.
+//   token-file <endpoint>      -> {status:"ok", expires_at, file} | {status:<code>, message}
+//   curl-config <endpoint> <out-file> [--force [nonce]]
+//       writes a 0600 curl -K file holding only the Authorization header.
+//       -> {status:"ok"} exit 0 | {status:<code>, message} exit 1.
+//   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import {
   chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
