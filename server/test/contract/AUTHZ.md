@@ -39,4 +39,10 @@ Proposed here and open for review: `audience` in the token body, `expected_audie
 node server/test/contract/authz.run.mjs --base-url http://127.0.0.1:18791 --fixture-module server/test/contract/authz.stub.fixture.mjs
 ```
 
-Keys routes (Bearer, signed epochs) follow in the keys contract.
+## Keys on Bearer
+
+`authz-keys.contract.mjs` (runner `authz-keys.run.mjs`, fixture `authz-keys.stub.fixture.mjs` for shape) is the key-escrow contract on the same credential: `GET /v1/keys/bundle` and `POST /v1/keys/epochs` take `Authorization: Bearer` + `Agmsg-Team-ID`; there is no `/t/<secret>` path and no `POST /v1/devices` (the recipient is bound at approval, and a device that is not approved is simply unauthenticated). Epoch bodies carry `sig`: Ed25519 by the device key over `agmsg-epoch-v1\n<team_id>\n<epoch>\n<key_id>\n<hex sha256 of the snapshot>`, where the snapshot bytes are the canonical JSON (`canonicalJson`) of the snapshot, which is also how it is sent. A missing or malformed `sig` is 400 `bad_request`; a well-formed signature that does not verify for the calling device is 403 `signature_invalid`. The bundle is sealed only to the recipient bound at approval, so two devices of one team each get their own copy.
+
+Fixture: `{audience, primary, second, doomed, foreign, newEpoch, openSealed, sealMessage, revokeDevice({deviceId}), fenceEpoch({teamId, keyId}), dispose}` where each device is `{deviceId, teamId, signPrivateKey (Node KeyObject), devicePubkey, deviceIdentity, label}`. `primary`, `second` and `doomed` belong to the primary team (`doomed` is revoked mid-run); `foreign` belongs to another owner's team. The old capability-URL files stay until both servers have moved.
+
+`authz-stub.test.mjs` runs both suites against the stub and checks nine mutations fail them; `authz-vectors.test.mjs` pins the signed bytes.

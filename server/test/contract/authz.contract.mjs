@@ -176,7 +176,7 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       const before = Date.now();
       const issued = await token(machine, machine.nonce);
       assert.equal(issued.expires_in, 900);
-      assert.ok(typeof issued.expires_at === "string" && Number.isFinite(Date.parse(issued.expires_at)), "expires_at must be an ISO 8601 UTC time");
+      assert.ok(typeof issued.expires_at === "string" && issued.expires_at.endsWith("Z") && Number.isFinite(Date.parse(issued.expires_at)), "expires_at must be ISO 8601 UTC text ending in Z");
       const at = Date.parse(issued.expires_at);
       assert.ok(at > before + 800_000 && at < Date.now() + 960_000, "expires_at must be about 900 s ahead");
       assert.ok(issued.access_token.length >= 43, "access token must carry at least 256 bits");

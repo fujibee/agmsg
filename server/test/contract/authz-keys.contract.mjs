@@ -97,24 +97,16 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
     return t.body.access_token;
   }
   const unknown = { unknown: true, signPrivateKey: null };
-  // POST /v1/keys/epochs carries the snapshot as base64 text (snapshot_b64) so "the bytes as sent" is
-  // exact, and sig is Ed25519 by the device key over agmsg-epoch-v1 bytes with the sha256 of those very
-  // bytes. A fixture epoch has the snapshot as an object; by default it is sent as its canonical JSON text.
-  // Options: omitSig, signer (another device's key), snapshotText (the bytes sent), signedText (the bytes
-  // the signature covers, when different), sig (an explicit signature string).
+  // POST /v1/keys/epochs bodies are signed by the caller's device key (agmsg-epoch-v1 bytes over the
+  // snapshot in canonical JSON, which is also what is sent). Pass sign:false to send the body as given.
   async function data(caller, path, teamId, options = {}) {
-    const { omitSig = false, signer, snapshotText, signedText, sig: sigOverride, ...rest } = options;
+    const { sign = true, signer, ...rest } = options;
     const headers = { "agmsg-protocol-version": "1", "agmsg-team-id": teamId, authorization: `Bearer ${await tokenOf(caller)}`, ...rest.headers };
     const body = rest.body;
-    if (path === "/keys/epochs" && rest.method === "POST" && body && typeof body.key_id === "string" && body.snapshot && typeof body.snapshot === "object") {
-      const text = snapshotText ?? canonicalJson(body.snapshot);
-      const { snapshot: _object, ...others } = body;
-      const full = { ...others, snapshot_b64: Buffer.from(text, "utf8").toString("base64") };
-      if (!omitSig) {
-        const key = (signer ?? caller).signPrivateKey ?? fixture.primary.signPrivateKey;
-        full.sig = sigOverride ?? signBytes(key, epochBytes({ teamId, epoch: body.epoch, keyId: body.key_id, snapshotBytes: Buffer.from(signedText ?? text, "utf8") }));
-      }
-      return request(`/v1${path}`, { ...rest, body: full, headers });
+    if (path === "/keys/epochs" && rest.method === "POST" && sign && body && typeof body.key_id === "string" && body.snapshot && typeof body.snapshot === "object") {
+      const key = (signer ?? caller).signPrivateKey ?? fixture.primary.signPrivateKey;
+      const sig = signBytes(key, epochBytes({ teamId, epoch: body.epoch, keyId: body.key_id, snapshotBytes: Buffer.from(canonicalJson(body.snapshot)) }));
+      return request(`/v1${path}`, { method: "POST", headers, raw: canonicalJson({ ...body, sig }) });
     }
     return request(`/v1${path}`, { ...rest, headers });
   }
@@ -277,29 +269,21 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
       error(await data(primary, "/keys/bundle", fixture.primary.teamId), 409, "no_team_key", fixture.primary.teamId);
     });
 
-    it("requires a valid device signature over the snapshot bytes exactly as sent", async () => {
+    it("requires a valid device signature on every epoch, over the exact fixed bytes", async () => {
       const candidate = await material(1, null);
       validateChain([candidate.snapshot]);
       const teamId = fixture.primary.teamId;
-      const post = (options = {}) => data(primary, "/keys/epochs", teamId, { method: "POST", body: candidate, ...options });
-      // missing signature, or one that is not base64url of 64 bytes: the strict body refuses it
-      error(await post({ omitSig: true }), 400, "bad_request", teamId);
-      error(await post({ sig: "not-a-signature" }), 400, "bad_request", teamId);
-      // the old object-valued snapshot field is not accepted; the bytes travel as snapshot_b64
-      const { snapshot, ...others } = candidate;
-      error(await data(primary, "/keys/epochs", teamId, { method: "POST", body: undefined, raw: JSON.stringify({ ...others, snapshot, sig: "x".repeat(86) }) }), 400, "bad_request", teamId);
-      // snapshot_b64 that is not base64, or not JSON once decoded
-      for (const bad of ["***not base64***", Buffer.from("not json").toString("base64")]) {
-        error(await data(primary, "/keys/epochs", teamId, { method: "POST", body: undefined, raw: JSON.stringify({ ...others, snapshot_b64: bad, sig: "x".repeat(86) }) }), 400, "bad_request", teamId);
-      }
-      // another device's key signs the right bytes: it does not verify for this device
-      error(await post({ signer: foreign }), 403, "signature_invalid", teamId);
-      // this device signs different bytes than the ones it sends: re-serialised after signing fails,
-      // even though the content is the same
-      error(await post({ snapshotText: JSON.stringify(candidate.snapshot, null, 2), signedText: canonicalJson(candidate.snapshot) }), 403, "signature_invalid", teamId);
-      // and so does any change of content after signing
-      const altered = { ...candidate.snapshot, writer_generation: "7" };
-      error(await post({ snapshotText: canonicalJson(altered), signedText: canonicalJson(candidate.snapshot) }), 403, "signature_invalid", teamId);
+      const post = (body, options = {}) => data(primary, "/keys/epochs", teamId, { method: "POST", body, ...options });
+      // (raw replaces body when given)
+      // missing signature: the strict body refuses it
+      error(await post(candidate, { sign: false }), 400, "bad_request", teamId);
+      // another device's key signs the right bytes: the signature does not verify for this device
+      error(await post(candidate, { signer: foreign }), 403, "signature_invalid", teamId);
+      // this device's key signs the bytes of a different epoch number
+      const wrong = signBytes(primary.signPrivateKey, epochBytes({ teamId, epoch: candidate.epoch + 1, keyId: candidate.key_id, snapshotBytes: Buffer.from(canonicalJson(candidate.snapshot)) }));
+      error(await post(candidate, { sign: false, body: undefined, raw: canonicalJson({ ...candidate, sig: wrong }) }), 403, "signature_invalid", teamId);
+      // a signature that is not base64url of 64 bytes is a malformed body
+      error(await post(candidate, { sign: false, body: undefined, raw: canonicalJson({ ...candidate, sig: "not-a-signature" }) }), 400, "bad_request", teamId);
       // none of the refused candidates registered an epoch
       error(await data(primary, "/keys/bundle", teamId), 409, "no_team_key", teamId);
     });
@@ -323,13 +307,6 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
       error(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: { ...second, key_id: winner.key_id } }), 422, "key_id_conflict", fixture.primary.teamId);
       epochResponse(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: second }), 201, 2, second);
       epochResponse(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: second }), 200, 2, second);
-      // The bytes that were signed are the bytes that were sent: the same epoch sent again with a
-      // pretty-printed snapshot is accepted (200 exists) when that is what was signed, and refused when
-      // the signature covers other bytes.
-      const teamId = fixture.primary.teamId;
-      const pretty = JSON.stringify(second.snapshot, null, 2);
-      epochResponse(await data(primary, "/keys/epochs", teamId, { method: "POST", body: second, snapshotText: pretty }), 200, 2, second);
-      error(await data(primary, "/keys/epochs", teamId, { method: "POST", body: second, snapshotText: pretty, signedText: canonicalJson(second.snapshot) }), 403, "signature_invalid", teamId);
       await bundle([winner, second]);
       retained = [winner, second];
     });
