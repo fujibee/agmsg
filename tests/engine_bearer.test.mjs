@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { adopt, ensureDevice } from "../scripts/internal/device-token.mjs";
-import { request } from "../scripts/internal/remote-sync.mjs";
+import { confirmTeamWithCredential, request } from "../scripts/internal/remote-sync.mjs";
 
 const SERVER_ID = "srv-1";
 const TEAM_ID = "team-1";
@@ -122,6 +122,51 @@ test("broken device metadata stops the request: nothing is sent to the data rout
       return true;
     });
     assert.deepEqual(seen, []);
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const HEALTH = { status: "ok", database: "ok", server_instance_id: SERVER_ID };
+
+test("a silent health answer is confirmed by an authenticated team read, and only for this machine's device", async () => {
+  let dir;
+  await withServer((req, body, res, seen) => {
+    seen.push({ url: req.url, auth: req.headers.authorization ?? null });
+    if (req.url === "/v1/token/nonce") return json(res, 200, { nonce: "n" });
+    if (req.url === "/v1/token") return json(res, 200, tokenReply(1));
+    return json(res, 200, { protocol_version: 1, server_instance_id: SERVER_ID, team_id: TEAM_ID });
+  }, async (origin, seen) => {
+    // no device for this server: nothing is confirmed, and no read is made
+    dir = approved(origin);
+    const without = await confirmTeamWithCredential(origin, TEAM_ID, { ...HEALTH });
+    assert.equal(without.team_id, undefined);
+    assert.deepEqual(seen, []);
+    // with a device: confirmed by /v1/capabilities carrying Bearer, then remembered
+    await adopt(origin, dir, "dev-1", "n0");
+    seen.length = 0;
+    const confirmed = await confirmTeamWithCredential(origin, TEAM_ID, { ...HEALTH });
+    assert.equal(confirmed.team_id, TEAM_ID);
+    assert.equal(seen.filter((r) => r.url === "/v1/capabilities").length, 1);
+    assert.match(seen.find((r) => r.url === "/v1/capabilities").auth, /^Bearer /u);
+    await confirmTeamWithCredential(origin, TEAM_ID, { ...HEALTH });
+    assert.equal(seen.filter((r) => r.url === "/v1/capabilities").length, 1, "the second ask is served from memory");
+    // a body that already names the team is passed through untouched
+    assert.equal((await confirmTeamWithCredential(origin, "other", { ...HEALTH, team_id: "x" })).team_id, "x");
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a team read that names another team does not confirm the team", async () => {
+  let dir;
+  await withServer((req, body, res) => {
+    if (req.url === "/v1/token/nonce") return json(res, 200, { nonce: "n" });
+    if (req.url === "/v1/token") return json(res, 200, tokenReply(1));
+    return json(res, 200, { protocol_version: 1, server_instance_id: SERVER_ID, team_id: TEAM_ID });
+  }, async (origin) => {
+    dir = approved(origin);
+    await adopt(origin, dir, "dev-1", "n0");
+    await assert.rejects(() => confirmTeamWithCredential(origin, "some-other-team", { ...HEALTH }),
+      /binding mismatch/u);
   });
   rmSync(dir, { recursive: true, force: true });
 });

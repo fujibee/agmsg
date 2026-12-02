@@ -2110,7 +2110,7 @@ export function validateErrorBinding(config, status, body) {
 const TEAM_CONFIRM_TTL_MS = 5 * 60_000;
 const teamConfirmedUntil = new Map();
 
-async function confirmTeamWithCredential(serverUrl, teamId, body) {
+export async function confirmTeamWithCredential(serverUrl, teamId, body) {
   if (body.team_id !== undefined) return body;
   const key = `${serverUrl}|${teamId}`;
   if ((teamConfirmedUntil.get(key) ?? 0) > Date.now()) return { ...body, team_id: teamId };

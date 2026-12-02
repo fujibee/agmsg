@@ -244,7 +244,15 @@ ESCROW_FEATURES="device-approval,key-escrow"
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  # the connect itself works through approval and a token, and the binding is age-v1 on the team's own key
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/authz-state" | jq -r '.approved')" = true ]
+  [ "$(curl -sS "$ENDPOINT/_test/authz-state" | jq -r '.issued')" -ge 1 ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+  [ -n "$(jq -r '.remote_binding.remote_team_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  # and the server keeps no copy of the key
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = 0 ]
   stop_engine testteam
 }
 
