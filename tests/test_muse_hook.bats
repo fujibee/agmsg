@@ -139,6 +139,30 @@ EOF
   case "$output" in *'"decision":"wake"'*'"via":"runtime"'*) ;; *) return 1 ;; esac
 }
 
+@test "muse-hook: HATCH_HOOK_RUNTIME that fails partway through sourcing is a stated fault, not a normal tick" {
+  bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1
+  runtime="$BATS_TEST_TMPDIR/broken_runtime.sh"
+  cat > "$runtime" <<'EOF'
+silent() { printf 'HATCH_HOOK_RESULT:{"decision":"silent"}\n'; }
+wake() { printf 'HATCH_HOOK_RESULT:{"decision":"wake"}\n'; }
+return 1
+EOF
+  HATCH_HOOK_RUNTIME="$runtime" run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'decision' <<<"$output"
+  case "$output" in *"HATCH_HOOK_RUNTIME"*"failed while sourcing"*) ;; *) return 1 ;; esac
+}
+
+@test "muse-hook: HATCH_HOOK_RUNTIME that does not define silent/wake is a stated fault, not a normal tick" {
+  bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1
+  runtime="$BATS_TEST_TMPDIR/incomplete_runtime.sh"
+  echo ': noop' > "$runtime"
+  HATCH_HOOK_RUNTIME="$runtime" run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'decision' <<<"$output"
+  case "$output" in *"HATCH_HOOK_RUNTIME"*"did not define both silent and wake"*) ;; *) return 1 ;; esac
+}
+
 @test "muse-hook: HATCH_HOOK_RUNTIME set to a missing path is a stated fault, not a normal silent" {
   bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1
   HATCH_HOOK_RUNTIME="$BATS_TEST_TMPDIR/does-not-exist.sh" run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"

@@ -135,12 +135,20 @@ done
 # printf here. Fall back to printf (with JSON-escaped reason/names) only when no
 # runtime is given, e.g. running this script by hand.
 if [ -n "\${HATCH_HOOK_RUNTIME:-}" ]; then
-  # A runtime was named but is not there to source: that is a fault in the
-  # host's own setup, never silently treated as "no runtime" -- otherwise a
-  # dead/misconfigured HATCH_HOOK_RUNTIME would read as a normal silent tick.
+  # A runtime was named but is not there to source, fails partway through
+  # sourcing, or does not actually define both helpers: each is a fault in
+  # the host's own setup, never silently treated as "no runtime" or papered
+  # over by continuing into a tick that looks normal.
   [ -r "\${HATCH_HOOK_RUNTIME:-}" ] || { echo "agmsg muse hook: HATCH_HOOK_RUNTIME=\${HATCH_HOOK_RUNTIME:-} is set but not readable" >&2; exit 1; }
   # shellcheck disable=SC1090
-  source "\${HATCH_HOOK_RUNTIME:-}"
+  if ! source "\${HATCH_HOOK_RUNTIME:-}"; then
+    echo "agmsg muse hook: HATCH_HOOK_RUNTIME=\${HATCH_HOOK_RUNTIME:-} failed while sourcing" >&2
+    exit 1
+  fi
+  if ! declare -F silent >/dev/null 2>&1 || ! declare -F wake >/dev/null 2>&1; then
+    echo "agmsg muse hook: HATCH_HOOK_RUNTIME=\${HATCH_HOOK_RUNTIME:-} did not define both silent and wake" >&2
+    exit 1
+  fi
   if [ "\$total" -gt 0 ]; then
     wake "\$total unread agmsg message(s) for\$names"
   elif [ -n "\$failed" ]; then
