@@ -3,7 +3,7 @@
 // read its state files and leave it a request file, and say plainly when agmsgd is
 // not running. No new channel: lifecycle and the files agmsgd already writes.
 //
-//   sync-view.mjs status|start|stop|restart <team>
+//   sync-view.mjs status|json|start|stop|restart|request-restart <team>
 //
 // Exit 0 when the asked state is reached or shown, 1 when it is not, 2 for a bad call.
 
@@ -79,8 +79,8 @@ async function waitFor(team, wanted) {
 
 async function main() {
   const [action, team] = process.argv.slice(2);
-  if (!["status", "json", "start", "stop", "restart"].includes(action) || !NAME.test(team ?? "")) {
-    process.stderr.write("usage: sync-view.mjs status|json|start|stop|restart <team>\n");
+  if (!["status", "json", "start", "stop", "restart", "request-restart"].includes(action) || !NAME.test(team ?? "")) {
+    process.stderr.write("usage: sync-view.mjs status|json|start|stop|restart|request-restart <team>\n");
     return 2;
   }
   const holdPath = supervisorHoldPath(installRoot, team);
@@ -112,6 +112,21 @@ async function main() {
     return 0;
   }
   mkdirSync(dirname(holdPath), { recursive: true, mode: 0o700 });
+  if (action === "request-restart") {
+    // Records the request and returns: nothing waits for agmsgd to act on it. For a
+    // caller that must not tie its own outcome to the engine (a key install).
+    try {
+      rmSync(holdPath, { force: true });
+      writeFileSync(restartPath, `${new Date().toISOString()}\n`, { mode: 0o600 });
+    } catch (error) {
+      process.stderr.write(`agmsg: could not record the restart request for '${team}': ${error.message}\n`);
+      return 1;
+    }
+    process.stdout.write(running
+      ? `Asked agmsgd to restart the sync engine for '${team}'.\n`
+      : `Recorded a restart request for '${team}'; agmsgd is not running, so it acts on it when it next runs.\n`);
+    return 0;
+  }
   if (action === "stop") {
     writeFileSync(holdPath, `${new Date().toISOString()}\n`, { mode: 0o600 });
     if (!running) { process.stdout.write(`Sync for '${team}' is held for agmsgd; agmsgd is not running, so this did not stop anything. An engine started another way may still be running: check remote.sh status.\n`); return 1; }

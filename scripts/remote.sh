@@ -2845,6 +2845,19 @@ EOF
     return 0
   fi
 
+  # Under agmsgd mode the engine is agmsgd's: this command starts none and has none
+  # to wait for. The key is installed; the request to restart the team's engine is
+  # recorded for agmsgd (not waited on) so it reads with it. Reporting a failure to start an engine that was never ours
+  # to start made a good key install look like a failed one.
+  if [ "$(_remote_sync_mode)" = agmsgd ]; then
+    _remote_sync_view request-restart "$team" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
+    echo "Unlocked '$team': imported $imported envelope(s); agmsgd runs the sync engine for this team."
+    echo "This team is now local and ready for normal use."
+    [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
+    trap - EXIT INT TERM HUP
+    return 0
+  fi
+
   _remote_sync_engine_stop "$team" || {
     echo "agmsg: the previous sync engine did not stop; unlock cannot safely restart it" >&2
     exit 1
@@ -4328,23 +4341,17 @@ _remote_status_json_one() {
   fi
   # Under agmsgd mode the engine is agmsgd's: its state and pid come from the supervisor's
   # state file (the source `sync status` reads), and engine_runner names who runs it.
-  local runner=""
+  local runner="" view_json=""
   if [ -z "$fetch_mode" ]; then
     if [ "$(_remote_sync_mode)" = agmsgd ]; then
       runner=agmsgd
-      local view_json
+      # Read by the one python below, which also builds the object: no extra process.
       view_json="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" json "$team" 2>/dev/null)" || view_json=""
-      if [ -n "$view_json" ]; then
-        engine_state="$(printf '%s' "$view_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["engine_state"])' 2>/dev/null)" || engine_state=unknown
-        engine_pid="$(printf '%s' "$view_json" | python3 -c 'import json,sys; v=json.load(sys.stdin)["engine_pid"]; print("" if v is None else v)' 2>/dev/null)" || engine_pid=""
-      else
-        engine_state=unknown; engine_pid=""
-      fi
     else
       runner=standalone
     fi
   fi
-  printf '%s' "$raw" | ENGINE_RUNNER="$runner" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+  printf '%s' "$raw" | ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, re, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -4367,6 +4374,15 @@ if not isinstance(binding, dict) or not binding.get("connected_at"):
     sys.exit(1)
 state = "disconnected" if binding.get("disconnected_at") else "active"
 engine_pid = int(engine_pid_text) if engine_pid_text else None
+if os.environ.get("ENGINE_RUNNER") == "agmsgd":
+    # agmsgd runs the engine: state and pid are the supervisor view values (unknown when the
+    # view could not be read), not the unit or pidfile ones.
+    try:
+        view = json.loads(os.environ.get("VIEW_JSON") or "null")
+        engine_state = str(view["engine_state"])
+        engine_pid = view["engine_pid"] if isinstance(view["engine_pid"], int) else None
+    except Exception:
+        engine_state, engine_pid = "unknown", None
 if state == "disconnected":
     engine_state = "stopped"
     engine_pid = None
@@ -4720,7 +4736,7 @@ _remote_sync_view() {
   local action="$1" team="${2:-}" node_bin
   [ -n "$team" ] || { echo "Usage: remote.sh sync $action <team>" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
-  case "$action" in start|restart) _remote_record_ca_paths "$team" ;; esac
+  case "$action" in start|restart|request-restart) _remote_record_ca_paths "$team" ;; esac
   node_bin="$(agmsg_resolve_node)"
   "$node_bin" "$SCRIPT_DIR/internal/sync-view.mjs" "$action" "$team"
 }
