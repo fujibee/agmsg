@@ -502,6 +502,11 @@ _uninstall_one() {
     STATE_PARENT_REAL="$(cd -P "$STATE_PARENT" 2>/dev/null && pwd -P)" || STATE_PARENT_REAL=""
   fi
 
+  # --- Muse runtime hook (only if this install owns it; a no-op elsewhere) ---
+  if [ -f "$SKILL_DIR/scripts/muse-hook.sh" ]; then
+    bash "$SKILL_DIR/scripts/muse-hook.sh" remove >/dev/null 2>&1 || true
+  fi
+
   # --- Remove the skill directory ---
   if [ "$KEEP_DATA" = true ]; then
     echo ""
