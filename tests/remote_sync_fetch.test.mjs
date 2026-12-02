@@ -143,3 +143,24 @@ test('the round trip bound also caps the busy wait: a busy store is not waited o
   assert.ok(Date.now() - started < 6000, 'the busy wait outlived the bound');
   assert.ok(readFileSync(counter, 'utf8').trim().split('\n').length <= 3);
 });
+
+test('the snapshot is read through the engine\'s own public request when no reader is injected', async () => {
+  const { createServer } = await import('node:http');
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'agmsg-protocol-version': '1' });
+    res.end(JSON.stringify({ protocol_version: 1, server_instance_id: 's', team_id: 't', sequence: '10' }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const writes = [];
+    const value = await repairRosterSnapshot(
+      { ...config, server_url: `http://127.0.0.1:${server.address().port}` },
+      {
+        requestCall: async () => ({ features: ['roster-snapshot'], min_available_seq: '0', current_seq: '99' }),
+        lastKnownCall: async () => 12n,
+        writeCall: async (args) => { writes.push(args); },
+      });
+    assert.equal(value.repaired, true);
+    assert.deepEqual(writes, [{ team: 'od' }]);
+  } finally { server.close(); }
+});

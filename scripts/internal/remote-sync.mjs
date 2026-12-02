@@ -5014,7 +5014,7 @@ async function lastKnownRosterSequence(config) {
 export const SNAPSHOT_LAG = 100n;
 export async function repairRosterSnapshot(config, dependencies = {}) {
   const requestCall = dependencies.requestCall ?? request;
-  const publicCall = dependencies.publicCall ?? requestPublicCall;
+  const publicCall = dependencies.publicCall ?? requestPublic;
   const writeCall = dependencies.writeCall ?? writeRosterSnapshot;
   const capabilities = await requestCall(config, "/v1/capabilities");
   if (!Array.isArray(capabilities?.features) || !capabilities.features.includes("roster-snapshot")) {
