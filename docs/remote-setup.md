@@ -17,7 +17,14 @@ request you give the agent:
 
 That is the whole main path. After a pull, the agent joins you to the team with
 the ordinary `/agmsg` first run ([step 4](#4-join-from-machine-b)). No flags,
-no sync choice and no key to carry are part of it. Everything else is an
+no sync choice and no key to carry are part of it: the machine chooses.
+
+- **Sync mode** comes from the terminal recorded for the install. An always-on host (the muse and claude-code-remote terminals) syncs on demand; every other install keeps the engine.
+- **Encryption** is on when the server offers key escrow: `connect` seals a new team and `pull` takes the key from the server. The server's operator can read such a team; see [When the server keeps a copy of the team key](#when-the-server-keeps-a-copy-of-the-team-key).
+- **Machine name** is kept: the name an install was approved under is used by its next approval.
+- **A team this machine is not yet allowed to reach**: `pull` asks for that grant itself (one more address and code to approve) and then pulls again.
+- **Updating** an install hands it over to agmsgd by itself and says so on one line; see [Who runs sync](#who-runs-sync).
+- **Keeping agmsgd alive** is one command, `agmsg daemon enable`; see [Keeping agmsgd up on an always-on host](#keeping-agmsgd-up-on-an-always-on-host). Everything else is an
 override, listed in [Overrides](#overrides) and described where it belongs
 below.
 
@@ -232,13 +239,13 @@ only when you have the reason it names.
 
 | Override | Where | What it changes |
 |---|---|---|
-| `--sync fetch`, `remote.sh sync-mode <team> fetch\|engine` | `connect`, `pull`, existing team | Sync on demand instead of a resident engine. For a container or recycled VM. See [Syncing on demand](#syncing-on-demand). |
-| `remote.sh sync mode agmsgd\|standalone` | the install | Who runs the sync. See [Who runs sync](#who-runs-sync). |
-| `--e2ee` | `connect` | End-to-end encryption with a hand-carried key, even if the server would otherwise escrow one. See [Extra: end-to-end encryption](#extra-end-to-end-encryption). |
+| `--sync fetch\|engine`, `remote.sh sync-mode <team> fetch\|engine` | `connect`, `pull`, existing team | Choose the sync mode yourself instead of the one the recorded terminal gives (on demand for an always-on host, the engine otherwise). For a container or recycled VM. See [Syncing on demand](#syncing-on-demand). |
+| `remote.sh sync mode standalone` | the install | Keep running the engines yourself: an update leaves a mode you chose this way alone. `remote.sh sync mode agmsgd` ends the choice. See [Who runs sync](#who-runs-sync). |
 | `--plain` | `connect` | Stay unencrypted even if the server offers key escrow. See [When the server keeps a copy of the team key](#when-the-server-keeps-a-copy-of-the-team-key). |
+| `--e2ee` | `connect` | End-to-end encryption with a hand-carried key, even if the server would otherwise escrow one. See [Extra: end-to-end encryption](#extra-end-to-end-encryption). |
 | `key.sh handoff`, `unlock --bundle` | machine A, machine B | Carry and open that key by hand. Same section. |
-| `--machine-name` | `connect`, `pull` | The name the approval page shows for this machine. See [connecting by device approval](#extra-connecting-by-device-approval). |
-| `remote.sh grant-add <team>` | an approved machine | Ask approval to reach one more team. Same section. |
+| `--machine-name` | `connect`, `pull` | The name the approval page shows for this machine, replacing the kept one. See [connecting by device approval](#extra-connecting-by-device-approval). |
+| `remote.sh grant-add <team>` | an approved machine | Ask approval to reach one more team by hand (`pull` does it itself, and prints this line only if that fails); works for a team not yet held here. Same section. |
 | `remote.sh reapprove <team>` | an approved machine | Approve this machine again. Same section. |
 | `--team-id`, `--with-history` | `pull`, `connect` | Name the team by id; upload existing messages. See [Reference](#reference). |
 
@@ -299,7 +306,7 @@ already connected stays as it is.
 
 ## Syncing on demand
 
-By default a connected team runs a resident sync engine: a process that keeps this machine and the server in step all day. A machine that cannot keep one running (a container, a VM that is recycled, a host that sleeps) can sync on demand instead. Nothing runs in the background for that team; the machine does one round trip (send what is queued, pull what the server holds after its cursor) when something asks for it.
+A connected team runs a resident sync engine unless the install's recorded terminal is an always-on host (`host=1`: the muse and claude-code-remote terminals), where `connect` and `pull` choose on-demand sync themselves; `--sync fetch|engine` overrides either. The engine is a process that keeps this machine and the server in step all day. A machine that cannot keep one running (a container, a VM that is recycled, a host that sleeps) can sync on demand instead. Nothing runs in the background for that team; the machine does one round trip (send what is queued, pull what the server holds after its cursor) when something asks for it.
 
 Use it for an always-on or short-lived host. Keep the default engine on a desktop that stays up.
 
@@ -336,7 +343,7 @@ Every connected team is synced by something. When agmsgd is running **and** the 
 
 | Host | agmsgd running, sync mode `agmsgd` | Team mode | Who runs the round trip |
 |---|---|---|---|
-| Mac or Linux desktop, Windows | yes (the default on a new install; an existing install needs `remote.sh sync mode agmsgd`) | engine (default) | agmsgd keeps one engine per team |
+| Mac or Linux desktop, Windows | yes (the default on a new install; an update hands an existing install over) | engine (default) | agmsgd keeps one engine per team |
 | same | yes | on demand | agmsgd runs one round trip per team about every minute; send and inbox fetch for themselves |
 | A machine without a service manager (minimal Linux, WSL2 without systemd), or you chose standalone | no | engine | the standalone engine, started with the session |
 | same | no | on demand | `remote.sh fetch`, run by send, inbox and the host's own scheduler if any |
@@ -357,19 +364,18 @@ Every connected team is synced by something. When agmsgd is running **and** the 
 
 ### Keeping agmsgd up on an always-on host
 
-An agent on an always-on host decides by one read-only check, `sudo -n true`:
+`agmsg daemon enable` chooses how agmsgd stays alive, in this order:
 
-- It passes on Linux with a reachable systemd system manager: the agent runs `agmsg daemon enable`, which registers a system unit through root or that sudo. agmsgd then runs as a system unit.
-- It fails, or the host is not Linux, or there is no reachable systemd system manager (a container with sudo but no systemd): use no sudo and no system unit. The host's own scheduler runs `agmsg daemon start` at least every 5 minutes. It starts agmsgd if it is dead and never reads the inbox.
-- Neither applies and the host has no scheduler that can reach the machine (a container that is rebuilt and has no job runner): the agent runs `agmsg daemon start` first in every session. Messages arrive at once while the container and agmsgd are up, and otherwise at the next session that runs it.
+1. A unit that is already registered, of either kind, is kept as it is.
+2. Otherwise, on Linux with a reachable systemd system manager and root or passwordless sudo (`sudo -n true`, never a prompt): a system unit.
+3. Otherwise `systemd --user`, launchd or the Windows task scheduler, where they exist.
+4. Anywhere else (a container with no service manager): agmsgd is turned on and started now, and the command prints the one line to put in the host's scheduler. The line runs at least every 5 minutes, starts agmsgd if it is dead and never reads the inbox. A host with no scheduler that can reach the machine (a container that is rebuilt and has no job runner) is told that the next session start restarts it: the agent runs `agmsg daemon start` first in every session. Messages arrive at once while the container and agmsgd are up, and otherwise at the next session that runs it.
 
-The scheduler job runs with its own, often minimal, `PATH` (cron's default does not find `node` or `sqlite3` on many hosts), so set it on the line itself. Example for cron:
+The scheduler job runs with its own, often minimal, `PATH` (cron's default does not find `node` or `sqlite3` on many hosts), so the printed line sets it, with the directories of `node` and `sqlite3`. It looks like this for cron (the paths are quoted, so it runs as printed):
 
 ```
-*/5 * * * * PATH=/usr/local/bin:/usr/bin:/bin:$HOME/bin:$HOME/.local/bin ~/.agents/skills/agmsg/scripts/agmsg daemon start
+*/5 * * * * PATH='/usr/local/bin:/usr/bin:/bin:/home/you/.local/bin' '/home/you/.agents/skills/agmsg/scripts/agmsg' daemon start
 ```
-
-Replace the `PATH` value with the directories that hold `node` and `sqlite3` on that host (`command -v node sqlite3` shows them).
 
 On a host with the muse wake hook, the hook only wakes members registered with type `muse` on that host, so join the host's member with type `muse` (`join.sh <team> <name> muse "$(pwd)"`).
 

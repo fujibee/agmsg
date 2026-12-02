@@ -68,7 +68,7 @@ Prefer to inspect the code first, track the latest `main`, or pick a custom comm
 
 > Install and connect agmsg cloud by running `npx -y agmsg-cloud@latest` in your shell and following the step it prints. If it prints a sign-in URL and code, show them to me right away, wait for me to say I approved, and then run `npx -y agmsg-cloud@latest` again to finish setup.
 
-**Always-on agents.** A container or VM that cannot keep a sync engine running can sync on demand instead (`remote.sh pull --sync fetch`), with agmsgd running one round trip a minute where agmsgd runs and the sync mode is `agmsgd`; see [Syncing on demand](docs/remote-setup.md#syncing-on-demand) and [Who runs sync](docs/remote-setup.md#who-runs-sync).
+**Always-on agents.** A container or VM that cannot keep a sync engine running syncs on demand instead (the default on an always-on terminal; `--sync fetch` asks for it anywhere), with agmsgd running one round trip a minute where agmsgd runs and the sync mode is `agmsgd`; see [Syncing on demand](docs/remote-setup.md#syncing-on-demand) and [Who runs sync](docs/remote-setup.md#who-runs-sync).
 
 ## How it works
 
