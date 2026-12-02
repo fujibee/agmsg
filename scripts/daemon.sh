@@ -33,6 +33,13 @@ source "$SCRIPT_DIR/lib/hash.sh"
 source "$SCRIPT_DIR/lib/update-command.sh"
 # shellcheck source=lib/down-notice.sh
 source "$SCRIPT_DIR/lib/down-notice.sh"
+# shellcheck source=lib/daemon-tools.sh
+source "$SCRIPT_DIR/lib/daemon-tools.sh"
+
+# A scheduler starts this with its own minimal PATH (cron: /usr/bin:/bin), where the user's
+# ~/.local/bin and version-manager directories are missing. Find sqlite3 and node the way the
+# last `agmsg daemon start` did before anything below needs them.
+agmsg_daemon_extend_path "$SKILL_DIR"
 
 _path_hint() {
   printf 'If agmsg is not found, use "%s/scripts/agmsg" daemon %s.\n' "$SKILL_DIR" "$1"
@@ -62,6 +69,10 @@ EOF
 _require_install_db() {
   if [ ! -f "$INSTALL_DB" ]; then
     echo "agmsg daemon: run/install.db does not exist -- run install.sh first" >&2
+    exit 1
+  fi
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    echo "agmsg daemon: sqlite3 was not found (searched: $(agmsg_daemon_tools_searched), the directories recorded by an earlier agmsg daemon start, and the usual user and package-manager directories). Nothing was changed. Run this from a shell where sqlite3 works, or put its directory on PATH, then run it again." >&2
     exit 1
   fi
 }
@@ -934,7 +945,9 @@ _record_tool_path() {
   local file bins bin found dir out="" old=""
   file="$(_tool_path_file)"
   bins="$(grep -h -E '^[[:space:]]*bin[[:space:]]*=' "$SCRIPT_DIR"/drivers/terminals/*/terminal.conf 2>/dev/null | LC_ALL=C sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//; s/^"(.*)"$/\1/' || true)"
-  for bin in $bins; do
+  # The directories of sqlite3 and node as THIS run found them: a scheduler's own PATH lacks them,
+  # and the next run finds them here (scripts/lib/daemon-tools.sh reads this record).
+  for bin in $bins sqlite3 node; do
     case "$bin" in */*|'') continue ;; esac
     found="$(command -v "$bin" 2>/dev/null || true)"
     case "$found" in /*) ;; *) continue ;; esac
