@@ -4352,7 +4352,7 @@ _remote_status_json_one() {
     fi
   fi
   printf '%s' "$raw" | ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
-import json, os, sys
+import json, os, re, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
     cfg = json.loads(sys.stdin.read())
@@ -4360,6 +4360,15 @@ except Exception:
     sys.exit(2)
 if not isinstance(cfg, dict):
     sys.exit(2)
+def shown_endpoint(value):
+    if not isinstance(value, str):
+        return value
+    scheme, rest = "", value
+    if "://" in value:
+        scheme, rest = value.split("://", 1)
+        scheme += "://"
+    rest = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return scheme + rest.rsplit("@", 1)[-1]
 binding = cfg.get("remote_binding")
 if not isinstance(binding, dict) or not binding.get("connected_at"):
     sys.exit(1)
@@ -4396,7 +4405,9 @@ if not isinstance(fetch, dict):
     fetch = None
 status = {
     "local_team": team,
-    "endpoint": binding.get("endpoint"),
+    # The stored path is not printed: scheme and host[:port] only, the form
+    # _remote_endpoint_display gives every other message.
+    "endpoint": shown_endpoint(binding.get("endpoint")),
     "server_instance_id": binding.get("server_instance_id"),
     "remote_team_id": binding.get("remote_team_id"),
     "credential_id": binding.get("credential_id"),
