@@ -758,12 +758,14 @@ STUB
   [ "$(device_state | jq -r '.codes')" = 4 ]
 }
 
+# The seed is byte-for-byte what the 50de9a0c engine writes: same file, type, status, code null, ISO instant with
+# milliseconds, endpoint_host.
 @test "device reapprove: a refusal the engine recorded is gone from status right after, with no engine cycle" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null 2>&1 || true
-  printf '%s\n' '{"type":"sync_refusal","status":404,"code":"","at":"2026-08-14T00:00:00Z","endpoint_host":"sync.example.test"}' \
+  printf '%s\n' '{"type":"sync_refusal","status":404,"code":null,"at":"2026-08-14T00:00:00.000Z","endpoint_host":"sync.example.test"}' \
     > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
   run bash "$SCRIPTS/remote.sh" status testteam
   has "$output" "refused: the server answered 404"
@@ -777,7 +779,7 @@ STUB
 @test "device connect: a refusal recorded for the team is cleared once the machine is approved" {
   start_mock MOCK_FEATURES=device-approval
   mkdir -p "$TEST_SKILL_DIR/run"
-  printf '%s\n' '{"type":"sync_refusal","status":404,"code":"","at":"2026-08-14T00:00:00Z","endpoint_host":"sync.example.test"}' \
+  printf '%s\n' '{"type":"sync_refusal","status":404,"code":null,"at":"2026-08-14T00:00:00.000Z","endpoint_host":"sync.example.test"}' \
     > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
