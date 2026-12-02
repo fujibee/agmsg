@@ -706,6 +706,29 @@ STUB
   stop_engine_of cloned
 }
 
+@test "device connect: a second team on an approved machine asks for its grant before registering, once" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
+  [ "$status" -eq 0 ]
+  has "$output" "asking for team 'second' to be allowed for this machine"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  run grep -c . "$TEST_SKILL_DIR/run/device-grants"
+  [ "$output" = 2 ]
+}
+
+@test "device connect: no missing-file message when the install has no recorded terminal" {
+  start_mock MOCK_FEATURES=device-approval
+  [ ! -e "$TEST_SKILL_DIR/run/install-terminal" ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "No such file"
+  lacks "$output" "install-terminal"
+}
+
 @test "device connect: an always-on host terminal makes the connect a fetch team without --sync" {
   mkdir -p "$TEST_SKILL_DIR/run"
   printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"

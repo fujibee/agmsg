@@ -1030,7 +1030,7 @@ _remote_credential_say() {
 # a host terminal, host=1 in its manifest), engine everywhere else. --sync overrides it.
 _remote_default_sync_kind() {
   local t="" conf line
-  IFS= read -r t < "$SKILL_DIR/run/install-terminal" 2>/dev/null || true
+  { IFS= read -r t < "$SKILL_DIR/run/install-terminal"; } 2>/dev/null || true
   case "$t" in ''|*[!a-z0-9-]*) echo engine; return 0 ;; esac
   conf="$SCRIPT_DIR/drivers/terminals/$t/terminal.conf"
   if [ -f "$conf" ]; then
@@ -1341,8 +1341,23 @@ _remote_device_machine_remember() {
 # server answers with is adopted. The start position is saved BEFORE the approval opens, and kept
 # until the binding holds it, so a message written during a failed first attempt is still sent by
 # the re-run.
+# _remote_device_grants_file -> the teams this install asked a grant for (one "origin team-id" line each),
+# so a connect that is run again does not ask the owner again for a team already allowed.
+_remote_device_grants_file() { printf '%s' "$CONNECTION_ROOT/run/device-grants"; }
+_remote_device_grant_recorded() {
+  local file line; file="$(_remote_device_grants_file)"
+  [ -f "$file" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do [ "$line" = "$1 $2" ] && return 0; done < "$file"
+  return 1
+}
+_remote_device_grant_record() {
+  local file; file="$(_remote_device_grants_file)"
+  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || return 0
+  printf '%s %s\n' "$1" "$2" >> "$file" 2>/dev/null || true
+}
+
 _remote_device_approve() {
-  local origin="${1%/}" team="$2" position="${3:-}" team_id_arg="${4:-}" pending machine body saved_pos="" ignored
+  local origin="${1%/}" team="$2" position="${3:-}" team_id_arg="${4:-}" new_team="${5:-}" pending machine body saved_pos="" ignored
   REMOTE_DEVICE_ADDRESS="$origin"
   REMOTE_DEVICE_TEAM_ID=""
   REMOTE_DEVICE_POSITION="$position"
@@ -1360,6 +1375,13 @@ _remote_device_approve() {
   fi
   if _remote_has_device "$origin"; then
     echo "  this machine is already approved at that server; using that approval for team '$team'" >&2
+    # A team this machine is registering for the first time is not in the grants of the approval it
+    # already holds: ask for it before the registration (the owner approves, as for any grant).
+    if [ -n "$new_team" ] && [ -n "$team_id_arg" ] && ! _remote_device_grant_recorded "$origin" "$team_id_arg"; then
+      echo "  asking for team '$team' to be allowed for this machine" >&2
+      bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$origin" --team-id "$team_id_arg" "$team" >/dev/null || return 1
+      _remote_device_grant_record "$origin" "$team_id_arg"
+    fi
     return 0
   fi
   machine="$(_remote_device_machine_label)" || return 1
@@ -1374,6 +1396,7 @@ _remote_device_approve() {
   rm -f "$body"
   _remote_device_adopt "$origin" "$team" || return 1
   _remote_device_machine_remember "$machine"
+  if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then _remote_device_grant_record "$origin" "$team_id_arg"; fi
 }
 
 # _remote_device_failure_file -> prints a fresh temp file for the engine to name a
@@ -3714,7 +3737,7 @@ cmd_connect() {
       echo "Team '$team' is already connected; it stays as it is (a manual end-to-end key is not moved by device approval)." >&2
     else
       device_origin="$endpoint"
-      _remote_device_approve "$endpoint" "$team" "$history_pos" "$team_id" || exit 1
+      _remote_device_approve "$endpoint" "$team" "$history_pos" "$team_id" new || exit 1
       endpoint="${REMOTE_DEVICE_ADDRESS%/}"
       [ "$with_history" -ne 0 ] || history_pos="$REMOTE_DEVICE_POSITION"
       _remote_validate_endpoint "$endpoint" || exit 1
