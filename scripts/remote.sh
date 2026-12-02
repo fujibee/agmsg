@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Usage:
-#   remote.sh connect --endpoint <url> [--e2ee] <team>
+#   remote.sh connect --endpoint <url> [--e2ee|--plain] <team>
 #   remote.sh pull --endpoint <url> [--team-id <uuid>] <team>
 #   remote.sh unlock <team> --bundle <file> --confirm-digest <sha256>
 #   remote.sh unlock <team> --snapshot <file> (--identity <file>|--identity-stdin)
@@ -3557,12 +3557,13 @@ cmd_connect() {
   # the permission (docs/design/remote-sync.md). The team_id and every
   # member_id were minted locally at team creation; the server records what it
   # is sent and never originates a team.
-  local endpoint="" team="" e2ee=0 with_history="" sync_kind="engine" positional=()
+  local endpoint="" team="" e2ee=0 plain=0 with_history="" sync_kind="engine" positional=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
       --e2ee) e2ee=1; shift ;;
+      --plain) plain=1; shift ;;
       --with-history) with_history=1; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
@@ -3571,15 +3572,18 @@ cmd_connect() {
       *) positional+=("$1"); shift ;;
     esac
   done
+  if [ "$e2ee" -eq 1 ] && [ "$plain" -eq 1 ]; then
+    echo "agmsg: --e2ee and --plain are opposites; pass at most one" >&2; exit 1
+  fi
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
-  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--e2ee] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
+  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
   # Decided by the address alone, before any request, for --e2ee too: sealed
   # bodies do not cover the team id, the endpoint path or the sync metadata,
   # which plaintext http to an internet address exposes on the way.
   _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
   team="${positional[0]:-}"
-  [ -n "$team" ] || { echo "agmsg: connect requires a team: remote.sh connect --endpoint <url> [--e2ee] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: connect requires a team: remote.sh connect --endpoint <url> [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>" >&2; exit 1; }
 
   local cfg team_id team_name key_id binding_cipher
   cfg="$(_remote_team_config "$team")"
@@ -3605,17 +3609,22 @@ cmd_connect() {
   live_disconnected="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
   # Key escrow: a server that keeps a wrapped copy of the team key gets a team
   # sealed with a new key (age-v1), so another machine can join without a
-  # hand-carried key. Only for a team that has no key of its own; one that does
-  # keeps its manual key and the manual path.
+  # hand-carried key. This is the default whenever the server offers it and
+  # the team has no key of its own yet; --e2ee instead takes the manual path
+  # (a hand-carried key, never escrowed), and --plain stays unencrypted even
+  # though escrow is on offer. A team that already has its own key keeps that
+  # manual key and the manual path regardless of any of these.
   local escrow=0
   if _remote_server_lists_feature "$endpoint" device-approval; then
     use_device=1
     key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
-    if { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && [ "$e2ee" -eq 0 ] && _remote_server_lists_feature "$endpoint" key-escrow; then
+    if { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && [ "$e2ee" -eq 0 ] && [ "$plain" -eq 0 ] && _remote_server_lists_feature "$endpoint" key-escrow; then
       escrow=1
       _remote_escrow_need_age "$endpoint" "$team" "$with_history" || exit 1
     elif [ -n "$key_id" ] && [ "$key_id" != "null" ] && _remote_server_lists_feature "$endpoint" key-escrow; then
       echo "Note: team '$team' has its own key, so this server's key escrow is not used for it; it stays on the manual key." >&2
+    elif [ "$plain" -eq 1 ] && { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && _remote_server_lists_feature "$endpoint" key-escrow; then
+      echo "Note: --plain was given, so this server's key escrow is not used; the team stays unencrypted." >&2
     fi
   fi
   if [ -z "$with_history" ]; then

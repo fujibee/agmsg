@@ -256,6 +256,25 @@ ESCROW_FEATURES="device-approval,key-escrow"
   stop_engine testteam
 }
 
+@test "escrow connect: --plain stays unencrypted even though the server offers escrow" {
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --plain testteam
+  [ "$status" -eq 0 ]
+  has "$output" "--plain was given, so this server's key escrow is not used"
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "none" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = 0 ]
+  stop_engine testteam
+}
+
+@test "escrow connect: --e2ee and --plain together are refused before any request" {
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee --plain testteam
+  [ "$status" -ne 0 ]
+  [ "$(jq -r '.remote_binding // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "" ]
+  [ "$(curl -sS "$ENDPOINT/_test/authz-state" | jq -r '.issued')" = 0 ]
+}
+
 @test "escrow connect: a different key already held for epoch 1 stops it, saying so, and starts no engine" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_ESCROW_PRELOAD_KEY_ID=someone-elses-key
