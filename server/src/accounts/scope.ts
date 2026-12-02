@@ -78,17 +78,18 @@ export const registerBearerScope: FastifyPluginAsync<Options> = async (app, opti
         `SELECT team_id FROM devices WHERE device_id = $1 AND revoked_at IS NULL`, [auth.deviceId]);
       const teamId = home.rows[0]?.team_id;
       if (!teamId) return refuse(reply, unauthenticated());
-      // A device whose grants were narrowed to a list reaches only the teams on it; a team off the list
-      // answers like one that does not exist.
-      if (auth.teamGrants !== "all" && !auth.teamGrants.includes(teamId)) return refuse(reply, teamNotFound());
-      // The team is the device's, whatever the request says. A header naming another team is a
-      // cross-team request, refused like an unknown team.
+      // The teams this device may reach: its live grant list, or (no list recorded) its own team. A request
+      // names the team in Agmsg-Team-ID, and in the path where a route has one; a team that is not granted
+      // answers exactly like one that does not exist, an empty list reaches nothing, and with no header the
+      // device's own team is meant (when it is still granted).
+      const grants = auth.teamGrants === "all" ? [teamId] : auth.teamGrants;
       const named = request.headers["agmsg-team-id"];
-      if (named !== undefined && named !== teamId) return refuse(reply, teamNotFound());
-      request.headers["agmsg-team-id"] = teamId;
-      callers.set(request, { deviceId: auth.deviceId, teamId });
+      const target = typeof named === "string" ? named : teamId;
+      if (Array.isArray(named) || !grants.includes(target)) return refuse(reply, teamNotFound());
+      request.headers["agmsg-team-id"] = target;
+      callers.set(request, { deviceId: auth.deviceId, teamId: target });
       const pathTeam = (request.params as { teamId?: string }).teamId;
-      if (pathTeam !== undefined && pathTeam !== teamId) return refuse(reply, teamNotFound());
+      if (pathTeam !== undefined && pathTeam !== target) return refuse(reply, teamNotFound());
     });
     scope.addHook("preHandler", async (request, reply) => {
       const route = request.routeOptions.url ?? "";

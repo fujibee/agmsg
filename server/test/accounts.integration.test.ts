@@ -168,16 +168,33 @@ describeDatabase("accounts profile", () => {
       expect(typeof expired.json().error.details.nonce).toBe("string");
     });
 
-    it("honours a narrowed grant list: a device whose grants no longer name its team answers 404 like an unknown team", async () => {
+    it("allows a request only for a team on the device's live grant list; anything else is a 404 like an unknown team", async () => {
       const made = await insertDevice(pool, { teamId: teamA, name: "narrowed", deviceType: "codex", active: true });
-      expect((await at(made.secret, "/v1/capabilities")).statusCode).toBe(200);
+      const caps = (team: string) => at(made.secret, "/v1/capabilities", { "agmsg-team-id": team });
+      expect((await caps(teamA)).statusCode).toBe(200);
+      expect((await caps(teamB)).statusCode).toBe(404);
+      const absent = await caps(missing);
+      // an empty list reaches nothing, not even the device's own team
+      await pool.query(`UPDATE devices SET team_grants = '{}' WHERE device_id = $1`, [made.deviceId]);
+      for (const team of [teamA, teamB]) {
+        const refused = await caps(team);
+        expect(refused.statusCode, team).toBe(404);
+        expect(refused.body, team).toBe(absent.body);
+      }
+      expect((await at(made.secret, "/v1/capabilities")).statusCode).toBe(404);
+      // a list naming only another team does not reach the home team
       await pool.query(`UPDATE devices SET team_grants = ARRAY[$2]::uuid[] WHERE device_id = $1`, [made.deviceId, teamB]);
-      const narrowed = await at(made.secret, "/v1/capabilities", { "agmsg-team-id": teamA });
-      const absent = await at(made.secret, "/v1/capabilities", { "agmsg-team-id": missing });
-      expect(narrowed.statusCode).toBe(404);
-      expect(narrowed.body).toBe(absent.body);
-      await pool.query(`UPDATE devices SET team_grants = ARRAY[$2]::uuid[] WHERE device_id = $1`, [made.deviceId, teamA]);
-      expect((await at(made.secret, "/v1/capabilities")).statusCode).toBe(200);
+      expect((await caps(teamA)).statusCode).toBe(404);
+      expect((await caps(teamB)).statusCode).toBe(200);
+      // a grant added later (as an approved grant-add leaves it) makes the second team reachable too
+      await pool.query(`UPDATE devices SET team_grants = ARRAY[$2, $3]::uuid[] WHERE device_id = $1`, [made.deviceId, teamA, teamB]);
+      expect((await caps(teamA)).statusCode).toBe(200);
+      expect((await caps(teamB)).statusCode).toBe(200);
+      expect((await caps(missing)).statusCode).toBe(404);
+      // the path binds to the same team
+      const path = await at(made.secret, `/v1/teams/${teamB}`, { "agmsg-team-id": teamB });
+      expect(path.statusCode).toBe(200);
+      expect((await at(made.secret, `/v1/teams/${teamB}`, { "agmsg-team-id": teamA })).statusCode).toBe(404);
     });
 
     it("resolves a live secret to its team without any team header, and lists the team features", async () => {
