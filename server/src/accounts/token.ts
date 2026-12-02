@@ -240,10 +240,11 @@ export type AuthResult =
 // tokens, and a revoked or idle-expired device, all answer the same way as an
 // unknown token on data routes -- a single caller cannot tell "stale" from
 // "never existed" or "later revoked", by design (the Part 2 draft's §5).
-// `teamGrants` is "all" (every team the org claims, for now) or a
-// device's own narrowed set; whether the Agmsg-Team-ID header is in it, and
-// whether the org still claims that team, is the data-route middleware's own
-// check, not this function's.
+// `teamGrants` is "all" (the device has never grant-added past its own home
+// team -- the Bearer scope reads this as that one team, not every team the
+// org claims) or the device's own explicit list once at least one grant-add
+// has widened it. Whether the Agmsg-Team-ID header is in it is the
+// data-route middleware's own check, not this function's.
 export async function authenticateBearer(pool: Pool, token: string): Promise<AuthResult> {
   const { rows } = await pool.query<{
     device_id: string; team_grants: string[] | null; live: boolean; token_live: boolean;

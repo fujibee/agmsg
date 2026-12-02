@@ -262,6 +262,38 @@ describeDatabase("device flow", () => {
     expect((await poll(code.device_code)).json().error).toBe("machine_exists");
   });
 
+  it("frees a legacy capability device's name on migration, so reapprove under it succeeds", async () => {
+    // insertDevice is the capability-URL mint: no device_sign_key, exactly
+    // the shape a pre-cutover install's devices table still holds.
+    const legacy = await insertDevice(pool, { teamId: teamA, name: "legacy-machine", deviceType: "codex", active: true });
+    const before = await pool.query<{ revoked: boolean }>(
+      `SELECT revoked_at IS NOT NULL AS revoked FROM devices WHERE device_id = $1`, [legacy.deviceId]);
+    expect(before.rows[0]?.revoked).toBe(false);
+
+    // Re-running the migrations is the upgrade: migration 012 finds this row
+    // (device_sign_key IS NULL, revoked_at IS NULL) and revokes it.
+    await migrate(pool);
+    const after = await pool.query<{ revoked: boolean }>(
+      `SELECT revoked_at IS NOT NULL AS revoked FROM devices WHERE device_id = $1`, [legacy.deviceId]);
+    expect(after.rows[0]?.revoked).toBe(true);
+
+    // The name is free: a fresh device-flow approval under the same name,
+    // team and type now succeeds instead of machine_exists.
+    const { deviceId } = await mint("legacy-machine");
+    expect(deviceId).not.toBe(legacy.deviceId);
+
+    // Running the migration again (a later restart) leaves an already-live
+    // device alone -- it is not re-revoked just for having no sign key before
+    // its own approval binds one.
+    const freshDevice = await pool.query<{ revoked: boolean }>(
+      `SELECT revoked_at IS NOT NULL AS revoked FROM devices WHERE device_id = $1`, [deviceId]);
+    expect(freshDevice.rows[0]?.revoked).toBe(false);
+    await migrate(pool);
+    const stillLive = await pool.query<{ revoked: boolean }>(
+      `SELECT revoked_at IS NOT NULL AS revoked FROM devices WHERE device_id = $1`, [deviceId]);
+    expect(stillLive.rows[0]?.revoked).toBe(false);
+  });
+
   it("answers a wrong, foreign-client and expired device code the same way", async () => {
     const code = (await requestCode({ machine_name: "expiring" })).json();
     const wrong = await poll("x".repeat(43));
@@ -457,6 +489,38 @@ describeDatabase("device flow", () => {
     }, address());
     expect(answer.statusCode).toBe(401);
     expect(answer.json()).toEqual({ error: "unauthenticated" });
+  });
+
+  it("widens a device's live grants on grant-add approval, without narrowing its original team", async () => {
+    const { deviceId, keys, token } = await mint("grant-add-widens");
+    const dataFor = (bearer: string, teamId: string) => app.inject({
+      method: "GET", url: "/v1/members",
+      headers: { authorization: `Bearer ${bearer}`, "agmsg-protocol-version": "1", "agmsg-team-id": teamId },
+    });
+    expect((await dataFor(token, teamA)).statusCode).toBe(200);
+    expect((await dataFor(token, teamB)).statusCode).toBe(404); // not granted yet
+
+    const nonce = (await post("/v1/token/nonce", { device_id: deviceId }, address())).json().nonce;
+    const teamIds = [teamB];
+    const grantAddMessage = Buffer.from(
+      `agmsg-grant-add-v1\n${origin}\n${deviceId}\n${nonce}\n${[...teamIds].sort().join(",")}`, "utf8");
+    const sig = signEd25519(null, grantAddMessage, keys.privateKey).toString("base64url");
+    const request = await post("/v1/device/code", {
+      client_id: "agmsg-cli", device_id: deviceId, nonce, audience: origin, team_ids: teamIds, sig,
+    }, address());
+    expect(request.statusCode).toBe(200);
+    expect((await approve(request.json().user_code, { team_id: teamB })).statusCode).toBe(200);
+    const polled = await poll(request.json().device_code);
+    expect(polled.statusCode).toBe(200);
+    const { device_id: sameDeviceId, nonce: tokenNonce } = polled.json();
+    expect(sameDeviceId).toBe(deviceId);
+    const sig2 = signToken(keys.privateKey, origin, deviceId, tokenNonce);
+    const issued = await post("/v1/token", { device_id: deviceId, nonce: tokenNonce, audience: origin, sig: sig2 }, address());
+    expect(issued.statusCode).toBe(200);
+    const widened = issued.json().access_token;
+
+    expect((await dataFor(widened, teamB)).statusCode).toBe(200); // now granted
+    expect((await dataFor(widened, teamA)).statusCode).toBe(200); // original team still granted
   });
 
   describe("the owner's side", () => {

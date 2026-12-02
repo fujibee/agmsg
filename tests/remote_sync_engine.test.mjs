@@ -3901,12 +3901,11 @@ test("runLoop: an explicit --limit caps both push and pull page sizes, even in c
 
 // #1836: an idle engine's cycle used to call the storage/roster drivers'
 // `prepare` on every tick regardless of whether anything local had changed,
-// spawning on the order of 50 processes for nothing. The watched paths are
-// the ones the drivers themselves report back on a real `prepare` call
-// (storage-sync-driver.sh's `db_path`, roster-sync.mjs's
-// `config_path`/`journal_path`) -- never re-derived or re-resolved by this
-// file, after three rounds of review finding another way a self-resolved
-// path could go stale. `cycle()` owns the skip decision; these runLoop-level
+// spawning on the order of 90 processes for nothing. The skip compares one
+// fingerprint taken before each `prepare`: the storage driver's own
+// fingerprint of what `prepare` reads, plus a stat of the roster paths the
+// roster driver reported (`config_path`/`journal_path`), never re-derived
+// here. `cycle()` owns the skip decision; these runLoop-level
 // tests confirm the plumbing (whatever `checkpoint` a cycle returns is
 // exactly what the next cycle receives as `idleCheckpoint`), and the direct
 // `cycle()` tests below cover the decision itself.
@@ -3962,52 +3961,57 @@ const idleDrivers = (overrides = {}) => ({
   },
 });
 
-test("cycle: a single drained, eligible prepare only PENDS -- arming needs a second prepare that confirms it (#1836 review)", async () => {
-  // A single post-prepare stat cannot rule out a concurrent writer acting
-  // DURING `prepare`'s own execution (an unrelated `send.sh` process is not
-  // confined to a gap this file's code leaves open). Two real `prepare`
-  // calls bracketed by matching stats are required before anything arms.
-  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, pendingCheckpoint: null },
+const rosterPaths = ["/conn/teams/t/config.json", "/conn/teams/t/roster.jsonl"];
+
+test("cycle: the first prepare cannot arm (no paths to fingerprint before it yet) and hands its reported paths on", async () => {
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: null },
     idleCycleBaseDeps({ extra: idleDrivers() }));
   assert.equal(result.checkpoint, null);
-  assert.deepEqual(result.pendingCheckpoint, {
-    paths: ["/db/messages.db", "/db/messages.db-wal", "/conn/teams/t/config.json", "/conn/teams/t/roster.jsonl"],
-    fingerprint: ["/db/messages.db", "/db/messages.db-wal", "/conn/teams/t/config.json", "/conn/teams/t/roster.jsonl"].join("|"),
-  });
+  assert.deepEqual(result.watchPaths, rosterPaths);
 });
 
-test("cycle: a SECOND prepare that confirms the pending candidate (same paths, stable before/after stats) arms the checkpoint", async () => {
-  const first = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, pendingCheckpoint: null },
-    idleCycleBaseDeps({ extra: idleDrivers() }));
-  const second = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, pendingCheckpoint: first.pendingCheckpoint },
-    idleCycleBaseDeps({ extra: idleDrivers() }));
-  assert.deepEqual(second.checkpoint, {
-    paths: ["/db/messages.db", "/db/messages.db-wal", "/conn/teams/t/config.json", "/conn/teams/t/roster.jsonl"],
-    fingerprint: ["/db/messages.db", "/db/messages.db-wal", "/conn/teams/t/config.json", "/conn/teams/t/roster.jsonl"].join("|"),
-    eligible: true, cursor: "9", armedAt: 1000,
-  });
+test("cycle: an empty, eligible prepare arms with the fingerprint taken BEFORE it ran", async () => {
+  const calls = [];
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      localStoreFingerprintCall: async (paths) => { calls.push("fingerprint"); return `fp:${paths.join("|")}`; },
+      extra: { ...idleDrivers(), driverCall: async (operation, ...rest) => {
+        if (operation === "prepare") calls.push("prepare");
+        return idleDrivers().driverCall(operation, ...rest);
+      } },
+    }));
+  assert.deepEqual(calls, ["fingerprint", "prepare"]);
+  assert.deepEqual(result.checkpoint, { paths: rosterPaths, fingerprint: `fp:${rosterPaths.join("|")}`,
+    eligible: true, cursor: "9", armedAt: 1000 });
 });
 
-test("cycle: a write landing DURING the second prepare's own execution (pre-stat matches, post-stat does not) is never confirmed (#1836 review)", async () => {
-  // The exact gap the review flagged: a concurrent writer acting while
-  // `prepare` itself is running, strictly between the pre- and
-  // post-prepare stats -- not in any gap this file's own code leaves open.
-  const first = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, pendingCheckpoint: null },
-    idleCycleBaseDeps({ extra: idleDrivers() }));
-  let fingerprintCalls = 0;
-  const localStoreFingerprintCall = async (paths) => {
-    fingerprintCalls += 1;
-    // Call 1: the pre-prepare stat of the pending candidate's paths --
-    // still matches (nothing changed yet). Call 2: the post-prepare stat
-    // of the SAME paths -- a write happened while `prepare` was running.
-    return fingerprintCalls === 1 ? first.pendingCheckpoint.fingerprint : "CHANGED-DURING-PREPARE";
-  };
-  const second = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, pendingCheckpoint: first.pendingCheckpoint },
-    idleCycleBaseDeps({ localStoreFingerprintCall, extra: idleDrivers() }));
-  assert.equal(second.checkpoint, null);
-  // Not thrown away either -- it becomes the new candidate for a THIRD
-  // prepare to confirm, so the engine keeps trying rather than giving up.
-  assert.equal(second.pendingCheckpoint.fingerprint, "CHANGED-DURING-PREPARE");
+test("cycle: a write landing during or after an arming prepare moves the next fingerprint, so the next cycle prepares (#1836)", async () => {
+  // The fingerprint that armed was taken before `prepare` ran; any write after
+  // that point -- inside `prepare` or later -- is a different fingerprint now.
+  let fingerprint = "before";
+  const armed = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({ localStoreFingerprintCall: async () => fingerprint,
+      extra: { ...idleDrivers(), driverCall: async (operation, ...rest) => {
+        if (operation === "prepare") fingerprint = "written-during-prepare";
+        return idleDrivers().driverCall(operation, ...rest);
+      } } }));
+  assert.equal(armed.checkpoint.fingerprint, "before");
+  let prepared = 0;
+  const next = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths },
+    idleCycleBaseDeps({ localStoreFingerprintCall: async () => fingerprint,
+      extra: { ...idleDrivers(), driverCall: async (operation, ...rest) => {
+        if (operation === "prepare") prepared += 1;
+        return idleDrivers().driverCall(operation, ...rest);
+      } } }));
+  assert.equal(prepared, 1);
+  assert.equal(next.checkpoint.fingerprint, "written-during-prepare");
+});
+
+test("cycle: an unknown fingerprint (null) runs prepare and does not arm", async () => {
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({ localStoreFingerprintCall: async () => null, extra: idleDrivers() }));
+  assert.equal(result.checkpoint, null);
+  assert.deepEqual(result.watchPaths, rosterPaths);
 });
 
 test("cycle: a driver that does not report db_path (an older build, or a custom driver) never arms a checkpoint", async () => {
@@ -4020,14 +4024,13 @@ test("cycle: a driver that does not report db_path (an older build, or a custom 
     rosterDriverCall: async (operation) => operation === "prepare" ?
       [{ type: "roster_sync_state", transport_cursor: "0" }] : [],
   } });
-  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null }, noFieldDeps);
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, noFieldDeps);
   assert.equal(result.checkpoint, null);
 });
 
-test("cycle: an unchanged checkpoint (matching paths, matching eligibility, within the safety-net window) skips both drivers' prepare", async () => {
+test("cycle: an unchanged checkpoint (matching fingerprint and eligibility, within the safety-net window) skips both drivers' prepare", async () => {
   let prepareCalls = 0;
-  const watchedPaths = ["/db/messages.db", "/db/messages.db-wal"];
-  const idleCheckpoint = { paths: watchedPaths, fingerprint: watchedPaths.join("|"), eligible: true, cursor: "7", armedAt: 1000 };
+  const idleCheckpoint = { paths: rosterPaths, fingerprint: rosterPaths.join("|"), eligible: true, cursor: "7", armedAt: 1000 };
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint }, idleCycleBaseDeps({
     clockCall: () => 1000 + 10000, // well under the 60s safety net
     extra: {
@@ -4038,27 +4041,23 @@ test("cycle: an unchanged checkpoint (matching paths, matching eligibility, with
   assert.equal(prepareCalls, 0);
   assert.equal(result.cursor, "7");
   assert.deepEqual(result.checkpoint, { ...idleCheckpoint, cursor: "7" });
+  assert.deepEqual(result.watchPaths, rosterPaths);
 });
 
-test("cycle: a changed fingerprint on the checkpoint's own watched paths runs prepare for real", async () => {
-  const watchedPaths = ["/db/messages.db"];
-  const idleCheckpoint = { paths: watchedPaths, fingerprint: "OLD", eligible: true, cursor: "7", armedAt: 1000 };
+test("cycle: a changed fingerprint runs prepare for real and re-arms at the new fingerprint", async () => {
+  const idleCheckpoint = { paths: rosterPaths, fingerprint: "OLD", eligible: true, cursor: "7", armedAt: 1000 };
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint }, idleCycleBaseDeps({
     clockCall: () => 1000 + 10000,
     localStoreFingerprintCall: async (paths) => `NEW:${paths.join("|")}`,
     extra: idleDrivers(),
   }));
   assert.equal(result.cursor, "9"); // from a real prepare, not the checkpoint's stale cursor
-  // Not re-armed on the spot (no pendingCheckpoint was passed to bracket
-  // against) -- it becomes the new pending candidate for a confirming
-  // second prepare instead.
-  assert.equal(result.checkpoint, null);
-  assert.notEqual(result.pendingCheckpoint.fingerprint, "OLD");
+  assert.equal(result.checkpoint.fingerprint, `NEW:${rosterPaths.join("|")}`);
+  assert.equal(result.checkpoint.armedAt, 1000 + 10000);
 });
 
 test("cycle: write eligibility flipping disarms a checkpoint that still matches on fingerprint (#1836 review point 3)", async () => {
-  const watchedPaths = ["/db/messages.db"];
-  const idleCheckpoint = { paths: watchedPaths, fingerprint: watchedPaths.join("|"), eligible: true, cursor: "7", armedAt: 1000 };
+  const idleCheckpoint = { paths: rosterPaths, fingerprint: rosterPaths.join("|"), eligible: true, cursor: "7", armedAt: 1000 };
   const ineligibleCapabilities = { ...idleCapabilities, write_allowed_ciphers: [],
     policy_history: [{ ...idleCapabilities.policy_history[0], write_allowed_ciphers: [] }] };
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint }, idleCycleBaseDeps({
@@ -4068,93 +4067,58 @@ test("cycle: write eligibility flipping disarms a checkpoint that still matches 
   assert.equal(result.checkpoint, null);
 });
 
-test("cycle: the 60s safety net forces a real prepare, and re-arms immediately when the old checkpoint is handed back as the bracket anchor", async () => {
-  // This is what runLoop actually does (its own `effectivePending`
-  // fallback): a safety-net-forced re-prepare of an already-armed
-  // checkpoint re-verifies that SAME checkpoint's paths/fingerprint as
-  // its bracket anchor, so it does not lose the skip for an extra cycle
-  // when nothing has actually changed.
+test("cycle: the 60s safety net forces a real prepare even on a matching fingerprint, and re-arms with a fresh armedAt", async () => {
   let prepareCalls = 0;
-  // Matches exactly what the driver mocks below report, so the pending
-  // bracket's path-equality check (same axes, same order) actually holds.
-  const watchedPaths = ["/db/messages.db", "/db/messages.db-wal", "/conn/teams/t/config.json", "/conn/teams/t/roster.jsonl"];
-  const idleCheckpoint = { paths: watchedPaths, fingerprint: watchedPaths.join("|"), eligible: true, cursor: "7", armedAt: 1000 };
-  const pendingCheckpoint = { paths: idleCheckpoint.paths, fingerprint: idleCheckpoint.fingerprint };
-  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint, pendingCheckpoint }, idleCycleBaseDeps({
-    clockCall: () => 1000 + 60000, // exactly at the 60s boundary -- no longer "fresh"
-    localStoreFingerprintCall: async (paths) => paths.join("|"), // would have matched, if asked
-    extra: {
-      driverCall: async (operation) => {
-        if (operation === "prepare") { prepareCalls += 1; return [{ type: "sync_state", driver_generation: "g", transport_cursor: "9", db_path: "/db/messages.db" }]; }
-        return [];
-      },
-      rosterDriverCall: async (operation) => { if (operation === "prepare") prepareCalls += 1; return [{ type: "roster_sync_state", transport_cursor: "0",
-        config_path: "/conn/teams/t/config.json", journal_path: "/conn/teams/t/roster.jsonl" }]; },
-    },
+  const idleCheckpoint = { paths: rosterPaths, fingerprint: rosterPaths.join("|"), eligible: true, cursor: "7", armedAt: 1000 };
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint }, idleCycleBaseDeps({
+    clockCall: () => 1000 + 60000, // exactly at the 60s boundary -- no longer fresh
+    extra: { ...idleDrivers(), driverCall: async (operation, ...rest) => {
+      if (operation === "prepare") prepareCalls += 1;
+      return idleDrivers().driverCall(operation, ...rest);
+    } },
   }));
-  assert.equal(prepareCalls, 2);
-  // Re-armed with a fresh armedAt, not the stale one.
+  assert.equal(prepareCalls, 1);
   assert.equal(result.checkpoint.armedAt, 1000 + 60000);
 });
 
-test("cycle: the 60s safety net WITHOUT a bracket anchor only pends -- the skip is lost for one extra cycle rather than re-armed blindly", async () => {
-  let prepareCalls = 0;
-  const watchedPaths = ["/db/messages.db"];
-  const idleCheckpoint = { paths: watchedPaths, fingerprint: watchedPaths.join("|"), eligible: true, cursor: "7", armedAt: 1000 };
-  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint, pendingCheckpoint: null }, idleCycleBaseDeps({
-    clockCall: () => 1000 + 60000,
-    localStoreFingerprintCall: async (paths) => paths.join("|"),
-    extra: {
-      driverCall: async (operation) => {
-        if (operation === "prepare") { prepareCalls += 1; return [{ type: "sync_state", driver_generation: "g", transport_cursor: "9", db_path: "/db/messages.db" }]; }
-        return [];
-      },
-      rosterDriverCall: async (operation) => { if (operation === "prepare") prepareCalls += 1; return [{ type: "roster_sync_state", transport_cursor: "0",
-        config_path: "/conn/teams/t/config.json", journal_path: "/conn/teams/t/roster.jsonl" }]; },
-    },
-  }));
-  assert.equal(prepareCalls, 2);
-  assert.equal(result.checkpoint, null);
-  assert.notEqual(result.pendingCheckpoint, null);
-});
-
 test("cycle: a prepare that finds something to push never arms a checkpoint", async () => {
-  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null }, idleCycleBaseDeps({
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, idleCycleBaseDeps({
     extra: idleDrivers({ candidates: [{ type: "sync_push_candidate", local_position: "1", id: "550e8400-e29b-41d4-a716-446655440001" }] }),
   }));
   assert.equal(result.checkpoint, null);
 });
 
 test("cycle: a drained, eligible prepare never arms a checkpoint when the ROSTER driver omits config_path/journal_path, even though storage reported db_path", async () => {
-  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null }, idleCycleBaseDeps({
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, idleCycleBaseDeps({
     extra: idleDrivers({ configPath: null, journalPath: null }),
   }));
   // Skipping `prepare` next time would skip BOTH drivers' prepare, so
   // arming only on the storage side would stop re-checking the roster
   // axis the moment its driver does not report a path.
   assert.equal(result.checkpoint, null);
+  assert.equal(result.watchPaths, null);
 });
 
-test("runLoop: a cycle's returned checkpoint is handed to the very next cycle, unchanged, and a null checkpoint clears it", async () => {
+test("runLoop: a cycle's returned checkpoint and watch paths are handed to the very next cycle, unchanged, and a null checkpoint clears it", async () => {
   const seen = [];
   const checkpointA = { paths: ["/p"], fingerprint: "fp-a", eligible: true, cursor: "c1", armedAt: 1000 };
   let i = 0;
   await assert.rejects(() => runLoop(config, {}, {
     collectInstallBaselineCall: async () => null,
-    cycleCall: async (_config, { idleCheckpoint }) => {
-      seen.push(idleCheckpoint);
+    cycleCall: async (_config, { idleCheckpoint, watchPaths }) => {
+      seen.push({ idleCheckpoint, watchPaths });
       i += 1;
-      if (i === 1) return { pushSaturated: false, cursor: "c1", hadActivity: false, checkpoint: checkpointA };
-      if (i === 2) return { pushSaturated: false, cursor: "c2", hadActivity: false, checkpoint: null };
+      if (i === 1) return { pushSaturated: false, cursor: "c1", hadActivity: false, checkpoint: checkpointA, watchPaths: ["/p"] };
+      if (i === 2) return { pushSaturated: false, cursor: "c2", hadActivity: false, checkpoint: null, watchPaths: ["/q"] };
       const stop = new Error("stop"); stop.retryable = false; throw stop;
     },
     sleepCall: async () => {},
     isRetryableCall: (error) => error.retryable === true,
     eventCall: async () => {},
   }), /stop/);
-  assert.equal(seen[0], null);
-  assert.deepEqual(seen[1], checkpointA);
-  assert.equal(seen[2], null);
+  assert.deepEqual(seen[0], { idleCheckpoint: null, watchPaths: null });
+  assert.deepEqual(seen[1], { idleCheckpoint: checkpointA, watchPaths: ["/p"] });
+  assert.deepEqual(seen[2], { idleCheckpoint: null, watchPaths: ["/q"] });
 });
 
 test("runLoop: a failed cycle disarms the idle-prepare checkpoint for the next one", async () => {
@@ -4163,10 +4127,10 @@ test("runLoop: a failed cycle disarms the idle-prepare checkpoint for the next o
   let i = 0;
   await assert.rejects(() => runLoop(config, {}, {
     collectInstallBaselineCall: async () => null,
-    cycleCall: async (_config, { idleCheckpoint }) => {
-      seen.push(idleCheckpoint);
+    cycleCall: async (_config, { idleCheckpoint, watchPaths }) => {
+      seen.push({ idleCheckpoint, watchPaths });
       i += 1;
-      if (i === 1) return { pushSaturated: false, cursor: "c1", hadActivity: false, checkpoint: checkpointA };
+      if (i === 1) return { pushSaturated: false, cursor: "c1", hadActivity: false, checkpoint: checkpointA, watchPaths: ["/p"] };
       if (i === 2) { const net = new Error("net"); net.retryable = true; throw net; }
       const stop = new Error("stop"); stop.retryable = false; throw stop;
     },
@@ -4174,112 +4138,20 @@ test("runLoop: a failed cycle disarms the idle-prepare checkpoint for the next o
     isRetryableCall: (error) => error.retryable === true,
     eventCall: async () => {},
   }), /stop/);
-  assert.deepEqual(seen[1], checkpointA);
-  assert.equal(seen[2], null);
+  assert.deepEqual(seen[1].idleCheckpoint, checkpointA);
+  assert.deepEqual(seen[2], { idleCheckpoint: null, watchPaths: null });
 });
 
-test("runLoop: consecutive idle cycles stretch the steady interval towards 60s, and activity collapses it", async () => {
+test("runLoop: an idle machine waits the steady interval between cycles, armed or not, so a message from another machine is pulled as soon as on a busy one", async () => {
   const sleeps = [];
-  const script = [false, false, false, false, true, false];
-  const stableCheckpoint = { paths: ["/p"], fingerprint: "fp-stable", eligible: true, cursor: "c", armedAt: 1000 };
-  let i = 0;
-  await assert.rejects(() => runLoop(config, {}, {
-    collectInstallBaselineCall: async () => null,
-    localStoreFingerprintCall: async () => "fp-stable", // no local write during any sleep in this script
-    clockCall: () => 1000, // matches stableCheckpoint.armedAt -- the 60s safety net is not under test here
-    cycleCall: async () => {
-      if (i >= script.length) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
-      return { pushSaturated: false, hadActivity: script[i++], checkpoint: stableCheckpoint };
-    },
-    sleepCall: async (ms) => { sleeps.push(ms); },
-    isRetryableCall: (error) => error.retryable === true,
-    eventCall: async () => {},
-  }), /stop/);
-  // The first idle cycle in any run stays at the 5s floor; the second and
-  // later consecutive ones double: 5s, 10s, 20s, 40s. The active cycle
-  // resets the streak, so its own wait (and the lone idle cycle right
-  // after it) are both back at the floor. A wait over the 5s floor is slept
-  // in 5s-sized chunks, each re-checking the checkpoint's own paths; none
-  // of them differ from "fp-stable" in this script, so nothing ever wakes
-  // early and every wait sleeps out in full.
-  const expected = [5000, 10000, 20000, 40000, 5000, 5000]
-    .flatMap((total) => Array(total / 5000).fill(5000));
-  assert.deepEqual(sleeps, expected);
-});
-
-test("runLoop: the idle interval never exceeds 60s", async () => {
-  const sleeps = [];
-  const stableCheckpoint = { paths: ["/p"], fingerprint: "fp-stable", eligible: true, cursor: "c", armedAt: 1000 };
-  let i = 0;
-  await assert.rejects(() => runLoop(config, {}, {
-    collectInstallBaselineCall: async () => null,
-    localStoreFingerprintCall: async () => "fp-stable",
-    clockCall: () => 1000, // matches stableCheckpoint.armedAt -- the 60s safety net is not under test here
-    cycleCall: async () => {
-      i += 1;
-      if (i > 8) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
-      return { pushSaturated: false, hadActivity: false, checkpoint: stableCheckpoint };
-    },
-    sleepCall: async (ms) => { sleeps.push(ms); },
-    isRetryableCall: (error) => error.retryable === true,
-    eventCall: async () => {},
-  }), /stop/);
-  assert.ok(sleeps.every((ms) => ms === 5000));
-  const totalsPerCycle = [5000, 10000, 20000, 40000, 60000, 60000, 60000, 60000];
-  assert.equal(sleeps.length, totalsPerCycle.reduce((sum, ms) => sum + ms / 5000, 0));
-  assert.equal(sleeps.reduce((sum, ms) => sum + ms, 0), totalsPerCycle.reduce((sum, ms) => sum + ms, 0));
-});
-
-// #1836 review point 3: checked only at cycle() entry, a checkpoint armed
-// just before a long sleep begins could go unverified for close to double
-// IDLE_SAFETY_NET_MS. The sleep itself must clamp against the remaining
-// budget so the NEXT cycle entry is never more than 60s past armedAt.
-test("runLoop: a stretched-out sleep is clamped so the next cycle entry is never more than 60s past armedAt", async () => {
-  const sleeps = [];
-  const stableCheckpoint = { paths: ["/p"], fingerprint: "fp-stable", eligible: true, cursor: "c", armedAt: 0 };
-  let elapsed = 0; // a simple simulated clock: advances by whatever was just slept
-  let i = 0;
-  await assert.rejects(() => runLoop(config, {}, {
-    collectInstallBaselineCall: async () => null,
-    localStoreFingerprintCall: async () => "fp-stable",
-    clockCall: () => elapsed,
-    cycleCall: async () => {
-      i += 1;
-      if (i > 5) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
-      return { pushSaturated: false, hadActivity: false, checkpoint: stableCheckpoint };
-    },
-    sleepCall: async (ms) => { sleeps.push(ms); elapsed += ms; },
-    isRetryableCall: (error) => error.retryable === true,
-    eventCall: async () => {},
-  }), /stop/);
-  // Unclamped, streak 1..5 would ask for totals 5000,10000,20000,40000,60000
-  // -- a cumulative 135000ms, well past armedAt+60000. Clamped against the
-  // remaining budget each time, no cycle entry is ever more than 60000ms
-  // (IDLE_SAFETY_NET_MS) after armedAt=0: the running total of sleeps,
-  // measured right before each cycle entry, never exceeds 60000.
-  let total = 0;
-  for (const ms of sleeps) {
-    total += ms;
-    assert.ok(total <= 60000, `cumulative sleep ${total}ms exceeded the 60s safety-net budget`);
-  }
-  // And the clamp actually DID bind somewhere (the unclamped schedule would
-  // have exceeded 60000 well before the 5th cycle) -- otherwise this test
-  // would pass trivially without the fix ever running.
-  assert.ok(sleeps.some((ms, index) => ms !== [5000, 10000, 20000, 40000, 60000][index]));
-});
-
-// #1836 review point A: no checkpoint (a driver that never reported its
-// paths, or one that is currently busy/ineligible) must never be stretched
-// past the floor -- there is no way to wake early for it.
-test("runLoop: no checkpoint (unknown paths) never stretches the interval past the floor, even across many idle cycles", async () => {
-  const sleeps = [];
+  const armed = { paths: ["/p"], fingerprint: "fp", eligible: true, cursor: "c", armedAt: 1000 };
   let i = 0;
   await assert.rejects(() => runLoop(config, {}, {
     collectInstallBaselineCall: async () => null,
     cycleCall: async () => {
       i += 1;
       if (i > 6) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
-      return { pushSaturated: false, hadActivity: false, checkpoint: null };
+      return { pushSaturated: false, hadActivity: false, checkpoint: i % 2 === 0 ? armed : null, watchPaths: ["/p"] };
     },
     sleepCall: async (ms) => { sleeps.push(ms); },
     isRetryableCall: (error) => error.retryable === true,
@@ -4288,61 +4160,6 @@ test("runLoop: no checkpoint (unknown paths) never stretches the interval past t
   assert.deepEqual(sleeps, [5000, 5000, 5000, 5000, 5000, 5000]);
 });
 
-test("runLoop: a write that already landed by the time the sleep begins still wakes it early, because the baseline is the cycle's OWN checkpoint fingerprint", async () => {
-  // Cycle 2 arms fingerprint "fp-2" (as of ITS own prepare). By the time the
-  // sleep's first in-sleep poll runs, the real store has already moved to
-  // "fp-3" (a write landed in the gap). A baseline taken FRESH at
-  // sleep-start would also read "fp-3" and see no difference on that first
-  // poll -- exactly the swallow #1836 review point A flagged. Using the
-  // checkpoint's own "fp-2" as the baseline instead, the very first poll
-  // ("fp-3" vs "fp-2") differs and wakes the sleep immediately.
-  const sleeps = [];
-  let i = 0;
-  await assert.rejects(() => runLoop(config, {}, {
-    collectInstallBaselineCall: async () => null,
-    localStoreFingerprintCall: async () => "fp-3",
-    clockCall: () => 1000, // matches armedAt -- the 60s safety net is not under test here
-    cycleCall: async () => {
-      i += 1;
-      if (i === 1) return { pushSaturated: false, hadActivity: false,
-        checkpoint: { paths: ["/p"], fingerprint: "fp-1", eligible: true, cursor: "c", armedAt: 1000 } };
-      if (i === 2) return { pushSaturated: false, hadActivity: false,
-        checkpoint: { paths: ["/p"], fingerprint: "fp-2", eligible: true, cursor: "c", armedAt: 1000 } };
-      const stop = new Error("stop"); stop.retryable = false; throw stop;
-    },
-    sleepCall: async (ms) => { sleeps.push(ms); },
-    isRetryableCall: (error) => error.retryable === true,
-    eventCall: async () => {},
-  }), /stop/);
-  // Cycle 1 (streak 1) sleeps its single 5000ms floor chunk, no polling.
-  // Cycle 2 (streak 2 -> a 10000ms, two-chunk wait) sleeps its first 5000ms
-  // chunk, polls, sees "fp-3" != its own baseline "fp-2", and wakes.
-  assert.deepEqual(sleeps, [5000, 5000]);
-});
-
-test("runLoop: a null poll mid-sleep (#1836 review point 4) wakes immediately rather than sleeping out the rest of the wait", async () => {
-  const sleeps = [];
-  const fingerprints = [null]; // the very first in-sleep poll is already unknown
-  let poll = 0;
-  let i = 0;
-  await assert.rejects(() => runLoop(config, {}, {
-    collectInstallBaselineCall: async () => null,
-    localStoreFingerprintCall: async () => fingerprints[Math.min(poll++, fingerprints.length - 1)],
-    clockCall: () => 1000, // matches armedAt -- the 60s safety net is not under test here
-    cycleCall: async () => {
-      i += 1;
-      if (i === 1) return { pushSaturated: false, hadActivity: false,
-        checkpoint: { paths: ["/p"], fingerprint: "fp-1", eligible: true, cursor: "c", armedAt: 1000 } };
-      if (i === 2) return { pushSaturated: false, hadActivity: false,
-        checkpoint: { paths: ["/p"], fingerprint: "fp-2", eligible: true, cursor: "c", armedAt: 1000 } };
-      const stop = new Error("stop"); stop.retryable = false; throw stop;
-    },
-    sleepCall: async (ms) => { sleeps.push(ms); },
-    isRetryableCall: (error) => error.retryable === true,
-    eventCall: async () => {},
-  }), /stop/);
-  assert.deepEqual(sleeps, [5000, 5000]);
-});
 
 test("localStoreFingerprint: stable across repeated reads, moves on a write, and returns null on a non-ENOENT stat failure", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agmsg-fp-"));
@@ -4356,6 +4173,26 @@ test("localStoreFingerprint: stable across repeated reads, moves on a write, and
     assert.notEqual(before, afterWrite);
     const failingStat = async () => { const error = new Error("denied"); error.code = "EACCES"; throw error; };
     assert.equal(await localStoreFingerprint([filePath], failingStat), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("localStoreFingerprint: the store's own fingerprint leads, and anything but exactly one record is unknown", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agmsg-fp-store-"));
+  const filePath = join(dir, "config.json");
+  try {
+    const record = (value) => async () => [{ type: "sync_push_fingerprint", fingerprint: value }];
+    const first = await localStoreFingerprint([filePath], stat, record(["db", "g", 0, "1", 5, 0]));
+    assert.equal(first, `store:${JSON.stringify(["db", "g", 0, "1", 5, 0])}|${filePath}:absent`);
+    assert.equal(await localStoreFingerprint([filePath], stat, record(["db", "g", 0, "1", 5, 0])), first);
+    assert.notEqual(await localStoreFingerprint([filePath], stat, record(["db", "g", 0, "1", 6, 1])), first);
+    // An older driver (no such operation), no binding yet, a failed read, two answers.
+    assert.equal(await localStoreFingerprint([filePath], stat, async () => { throw new Error("exit 14"); }), null);
+    assert.equal(await localStoreFingerprint([filePath], stat, async () => []), null);
+    assert.equal(await localStoreFingerprint([filePath], stat, async () => [{ type: "sync_push_fingerprint" }]), null);
+    assert.equal(await localStoreFingerprint([filePath], stat, async () => [
+      { type: "sync_push_fingerprint", fingerprint: ["a"] }, { type: "sync_push_fingerprint", fingerprint: ["b"] }]), null);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -4405,6 +4242,89 @@ test("roster-sync-driver.sh prepare: the real driver reports the config_path/jou
     assert.equal(record.journal_path, join(teamDir, "roster.jsonl"));
   } finally {
     await rm(connectionDir, { recursive: true, force: true });
+  }
+});
+
+// The real drivers on a real sqlite store, the HTTP side stubbed: what #1836's
+// unit tests could not show, because they replace the fingerprint. `prepare`
+// and the read-state step write bookkeeping rows on every cycle, which moved
+// the store's -wal file every cycle, so a stat of it never matched twice and
+// the skip never armed on a real store.
+test("cycle: on a real sqlite store the third idle cycle skips prepare, and a new local message is sent on the next cycle (#1836)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-idle-real-"));
+  const internal = dirname(fileURLToPath(new URL("../scripts/internal/remote-sync.mjs", import.meta.url)));
+  const skillDir = dirname(dirname(internal));
+  const storageDir = join(root, "store");
+  const rosterFile = join(root, "teams", "demo", "config.json");
+  await mkdir(dirname(rosterFile), { recursive: true });
+  await writeFile(rosterFile, JSON.stringify({ name: "demo", agents: {} }));
+  const env = { ...process.env, SKILL_DIR: skillDir, AGMSG_STORAGE_PATH: storageDir,
+    AGMSG_STORAGE_DRIVER: "sqlite", AGMSG_SYNC_LOCAL_ROSTER_FILE: rosterFile };
+  const realDriver = (script) => async (operation, cfg, input = [], extra = []) => {
+    const result = spawnSync("bash", [join(internal, script), operation, cfg.local_team,
+      cfg.server_instance_id, cfg.remote_team_id, String(cfg.protocol_version), ...extra],
+    { input: input.map((record) => `${JSON.stringify(record)}\n`).join(""), env, encoding: "utf8" });
+    if (result.status !== 0) {
+      const error = new Error(`${script} ${operation} exited ${result.status}: ${result.stderr}`);
+      error.driverExitCode = result.status;
+      throw error;
+    }
+    return result.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  };
+  const events = [];
+  const posted = [];
+  const deps = idleCycleBaseDeps({ extra: {
+    driverCall: realDriver("storage-sync-driver.sh"),
+    rosterDriverCall: realDriver("roster-sync-driver.sh"),
+    eventCall: async (name, payload) => { events.push({ name, payload }); },
+    localAgentsCall: async () => ["alice"],
+    localMemberIdsCall: async () => null,
+    rosterSequencesCall: async () => [],
+  } });
+  // The real fingerprint and the real read-state step are what is under test.
+  delete deps.localStoreFingerprintCall;
+  delete deps.readStateCycleCall;
+  const member = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice", registrations: [] };
+  const binding = { protocol_version: 1, server_instance_id: config.server_instance_id, team_id: config.remote_team_id };
+  const baseRequest = deps.requestCall;
+  deps.requestCall = async (cfg, path, init) => {
+    if (path === "/v1/messages" && init?.method === "POST") posted.push(...JSON.parse(init.body).messages);
+    if (path === "/v1/members") return { ...binding, min_available_seq: "0", members_revision: "0", members: [member] };
+    if (path === "/v1/read-state/sync") {
+      return { ...binding, min_available_seq: "0", current_seq: "1000",
+        items: [{ kind: "frontier", member_id: member.member_id, server_seq: "0" }],
+        next_page_after: null, has_more: false };
+    }
+    return baseRequest(cfg, path, init);
+  };
+  const run = async (state) => {
+    events.length = 0;
+    const result = await cycle(config, { pushLimit: 100, pullLimit: 1000,
+      idleCheckpoint: state.idleCheckpoint, watchPaths: state.watchPaths }, deps);
+    return { idleCheckpoint: result.checkpoint ?? null, watchPaths: result.watchPaths ?? null,
+      names: events.map((item) => item.name) };
+  };
+  try {
+    let state = { idleCheckpoint: null, watchPaths: null };
+    state = await run(state);
+    assert.ok(state.names.includes("push.prepared"));
+    assert.equal(state.idleCheckpoint, null);
+    state = await run(state);
+    assert.ok(state.names.includes("push.prepared"));
+    assert.notEqual(state.idleCheckpoint, null, "the second idle prepare (the first with paths to fingerprint) arms the skip");
+    state = await run(state);
+    assert.ok(state.names.includes("push.skipped"), `third cycle events: ${state.names.join(",")}`);
+    assert.ok(!state.names.includes("push.prepared"));
+
+    const sent = spawnSync("bash", ["-c", '. "$SKILL_DIR/scripts/lib/storage.sh" && agmsg_storage_load && storage_send demo alice bob "after idle"'],
+      { env, encoding: "utf8" });
+    assert.equal(sent.status, 0, sent.stderr);
+    state = await run(state);
+    assert.ok(!state.names.includes("push.skipped"), "a new local message disarms the skip");
+    assert.equal(posted.length, 1);
+    assert.equal(state.idleCheckpoint, null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -6571,7 +6491,7 @@ test("cycle: a row the driver skips is reported once, kept out of later pages, a
     eventCall: async (name, payload) => { log.events.push([name, payload]); },
     recordSkipsCall: async (_team, state) => { log.records.push([...state.rows.values()].map((row) => ({ ...row }))); state.dirty = false; },
   } });
-  const params = { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, pendingCheckpoint: null, skips };
+  const params = { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: null, skips };
   await cycle(config, params, deps);
   await cycle(config, params, deps);
   await cycle(config, params, deps);
@@ -6596,7 +6516,7 @@ test("cycle: every few cycles the skipped rows are offered again, and one that c
     eventCall: async (name, payload) => { log.events.push([name, payload]); },
     recordSkipsCall: async (_team, state) => { log.records.push(state.rows.size); state.dirty = false; },
   } });
-  const params = { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, pendingCheckpoint: null, skips };
+  const params = { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: null, skips };
   await cycle(config, params, deps);                 // found
   broken = false;                                    // the cause goes away
   for (let i = 0; i < 25; i += 1) await cycle(config, params, deps);
@@ -6619,7 +6539,7 @@ test("cycle: a row that is still unsendable at the retry stays, counted, and is 
     eventCall: async (name, payload) => { log.events.push([name, payload]); },
     recordSkipsCall: async (_team, state) => { log.records.push(state.rows.size); state.dirty = false; },
   } });
-  const params = { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, pendingCheckpoint: null, skips };
+  const params = { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: null, skips };
   for (let i = 0; i < 45; i += 1) await cycle(config, params, deps);
   assert.equal(log.events.filter(([name]) => name === "sync.skipped").length, 1);
   assert.equal(log.events.filter(([name]) => name === "sync.skip-cleared").length, 0);

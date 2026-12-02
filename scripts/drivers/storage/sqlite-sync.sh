@@ -868,6 +868,43 @@ storage_sync_start_after() {
        AND driver_generation='$generation';" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
 }
 
+# One line that changes whenever storage_sync_prepare_push could find something
+# new to send for this binding, read with a single query and no write of any
+# kind. The engine compares it across idle cycles to decide that a `prepare`
+# would find nothing (#1836) instead of watching the store's files: `prepare`
+# and the read-state step both write bookkeeping rows on every cycle, so the
+# files change on every cycle whether or not anything new was sent.
+#
+# It is built from what the candidate query in storage_sync_prepare_push reads:
+# the store, its generation, the binding's push_cursor, the newest sent event,
+# how many sent events past the cursor the server has not acknowledged, and
+# whether the one-time legacy projection has run. A new message moves the
+# newest event; an ack moves the unacknowledged count; a reset moves the
+# generation or the cursor. No binding yet prints nothing, which the engine
+# reads as "unknown" and answers with a real `prepare`.
+storage_sync_push_fingerprint() {
+  local team="$1" server="$2" remote="$3" protocol="$4" db tl
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  _sqlite_data "$team" "SELECT json_object('type','sync_push_fingerprint','fingerprint',
+      json_array('$(_sqlite_lit "$db")', g.generation, b.push_cursor,
+        (SELECT value FROM storage_metadata WHERE key='legacy_push_projected_v1'),
+        (SELECT MAX(seq) FROM events WHERE type='message_sent' AND team='$tl'),
+        (SELECT COUNT(*) FROM events e
+           LEFT JOIN sync_messages m ON m.local_team=b.local_team
+            AND m.server_instance_id=b.server_instance_id
+            AND m.remote_team_id=b.remote_team_id
+            AND m.protocol_version=b.protocol_version
+            AND m.driver_generation=b.driver_generation AND m.local_position=e.seq
+          WHERE e.type='message_sent' AND e.team='$tl' AND e.seq>b.push_cursor
+            AND m.server_seq IS NULL)))
+    FROM sync_store_metadata g
+    JOIN sync_bindings b ON b.local_team='$tl' AND b.server_instance_id='$server'
+     AND b.remote_team_id='$remote' AND b.protocol_version=$protocol
+     AND b.driver_generation=g.generation
+   WHERE g.singleton=1;"
+}
+
 # Emits sync_state followed by ordered, durable push reservations.
 storage_sync_prepare_push() {
   local team="$1" server="$2" remote="$3" protocol="$4" limit="$5"
