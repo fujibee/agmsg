@@ -4405,8 +4405,8 @@ if not isinstance(fetch, dict):
     fetch = None
 status = {
     "local_team": team,
-    # A team address carries its capability in the path, so it is never printed: scheme and
-    # host[:port] only, the form _remote_endpoint_display gives every other message.
+    # The stored path is not printed: scheme and host[:port] only, the form
+    # _remote_endpoint_display gives every other message.
     "endpoint": shown_endpoint(binding.get("endpoint")),
     "server_instance_id": binding.get("server_instance_id"),
     "remote_team_id": binding.get("remote_team_id"),

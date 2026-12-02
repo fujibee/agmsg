@@ -249,9 +249,9 @@ test('status --json under agmsgd mode takes engine_state and engine_pid from the
   assert.equal(json().engine_runner, 'standalone');
 });
 
-test('no status output prints the capability in a team address: json and text, every mode, one team and all', (t) => {
+test('status and sync status show the endpoint as scheme and host[:port]; the stored path is not printed, json and text, every mode, one team and all', (t) => {
   const root = install(t, 'agmsgd');
-  const secret = ENDPOINT.split('/t/')[1]; // the fixture's made-up address, never a real one
+  const storedPath = ENDPOINT.split('/t/')[1]; // the path of the fixture's made-up address
   writeState(root, { state: 'running', pid: 4242 });
   const remote = (...args) => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), ...args], { env: cleanEnv({}), encoding: 'utf8' });
   const outputs = () => [
@@ -262,10 +262,10 @@ test('no status output prints the capability in a team address: json and text, e
   assert.equal(json.endpoint, 'https://cloud.example');
   for (const mode of ['agmsgd', 'standalone']) {
     writeFileSync(path.join(root, 'run', 'sync-mode'), `${mode}\n`);
-    for (const out of outputs()) assert.ok(!out.includes('agsy_') && !out.includes(secret), `${mode}: the address leaked`);
+    for (const out of outputs()) assert.ok(!out.includes('agsy_') && !out.includes(storedPath), `${mode}: the stored path was printed`);
   }
   writeFileSync(path.join(root, 'run', 'remote-sync.alpha.mode'), 'fetch\nfrom-now\n');
-  for (const out of outputs()) assert.ok(!out.includes('agsy_') && !out.includes(secret), 'fetch: the address leaked');
+  for (const out of outputs()) assert.ok(!out.includes('agsy_') && !out.includes(storedPath), 'fetch: the stored path was printed');
   assert.equal(JSON.parse(remote('status', '--json', 'alpha').stdout).sync_mode, 'fetch');
 });
 
