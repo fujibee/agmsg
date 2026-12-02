@@ -25,7 +25,7 @@ it("the token contract passes against the stub", async () => {
 it("the keys contract passes against the stub", async () => {
   expect(await run("authz-keys.run.mjs", "authz-keys.stub.fixture.mjs")).toBe(0);
 });
-it.each(["keys_optional", "nonce_reuse", "oracle", "revoke_others", "no_audience_check", "expired_no_nonce"])("the token contract fails when the stub breaks %s", async mutation => {
+it.each(["keys_optional", "nonce_reuse", "oracle", "revoke_others", "no_audience_check", "expired_no_nonce", "expired_reason"])("the token contract fails when the stub breaks %s", async mutation => {
   expect(await run("authz.run.mjs", "authz.stub.fixture.mjs", mutation)).not.toBe(0);
 });
 it.each(["epoch_unsigned", "revoked_cached", "team_oracle"])("the keys contract fails when the stub breaks %s", async mutation => {

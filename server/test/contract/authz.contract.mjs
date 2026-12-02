@@ -204,16 +204,29 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       const other = await newMachine();
       const nonce = await freshNonce(machine);
       const unknownDevice = "018f3f7e-0000-7000-8000-00000000dead";
+      const spent = await freshNonce(machine);
+      await token(machine, spent);
       const answers = [
         await tokenRequest(machine, { nonce, key: other.privateKey }),                    // wrong key
         await tokenRequest(machine, { nonce, signedAudience: "http://other.invalid" }),   // signed for another audience
         await tokenRequest(machine, { nonce: `${nonce.slice(0, -1)}${nonce.endsWith("A") ? "B" : "A"}` }), // tampered nonce
         await tokenRequest({ ...machine, deviceId: unknownDevice }, { nonce }),           // unknown device
+        await tokenRequest(machine, { nonce: spent }),                                    // spent nonce
+        await tokenRequest(machine, { nonce: randomBytes(24).toString("base64url") }),    // nonce never issued
+        // An unverified signature gets no say about the audience either: the wrong audience is named
+        // only to a request whose signature verifies.
+        await tokenRequest(machine, { nonce, key: other.privateKey, audience: "http://other.invalid" }),
+        await tokenRequest({ ...machine, deviceId: unknownDevice }, { nonce, audience: "http://other.invalid" }),
       ];
+      if (typeof fixture.advanceClock === "function") {
+        const old = await freshNonce(machine);
+        await fixture.advanceClock(61);
+        answers.push(await tokenRequest(machine, { nonce: old }));                         // expired nonce
+      }
       for (const answer of answers) { flat(answer, 401, "unauthenticated"); noEcho(answer); noStore(answer); }
-      assert.ok(answers.every(a => a.raw === answers[0].raw), "unverified refusals must be indistinguishable");
-      // The failed attempts did not spend the genuine nonce.
-      await token(machine, nonce);
+      assert.ok(answers.every(a => a.raw === answers[0].raw), "unverified refusals must be indistinguishable, byte for byte");
+      // The failed attempts did not spend the genuine nonce (unless the clock was moved past its life).
+      if (typeof fixture.advanceClock !== "function") await token(machine, nonce);
     });
 
     it("names the expected origin when the audience is wrong and the client must normalise", async () => {
