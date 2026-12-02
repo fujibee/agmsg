@@ -198,8 +198,18 @@ export async function pollToken(
     let deviceId: string;
     if (grant.device_id !== null) {
       // Grant-add: the device named itself at issuance with its own
-      // signature, so there is nothing to mint -- today every device already
-      // holds every team, so this only consumes the grant.
+      // signature, so there is nothing to mint, but the team it asked for
+      // must actually be added to its live grants (null means "its own team
+      // only", not "every team" -- the Bearer scope's own reading of it).
+      // array_agg(DISTINCT ...) both seeds the list with the device's
+      // existing home team on the very first grant-add and is idempotent
+      // against asking for a team it already holds.
+      await client.query(
+        `UPDATE devices SET team_grants = (
+           SELECT array_agg(DISTINCT t ORDER BY t) FROM unnest(coalesce(team_grants, ARRAY[team_id]) || ARRAY[$2::uuid]) AS t
+         ) WHERE device_id = $1`,
+        [grant.device_id, grant.team_id],
+      );
       await client.query(`UPDATE device_grants SET state = 'consumed' WHERE grant_id = $1`, [grant.grant_id]);
       deviceId = grant.device_id;
     } else {

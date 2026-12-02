@@ -491,6 +491,38 @@ describeDatabase("device flow", () => {
     expect(answer.json()).toEqual({ error: "unauthenticated" });
   });
 
+  it("widens a device's live grants on grant-add approval, without narrowing its original team", async () => {
+    const { deviceId, keys, token } = await mint("grant-add-widens");
+    const dataFor = (bearer: string, teamId: string) => app.inject({
+      method: "GET", url: "/v1/members",
+      headers: { authorization: `Bearer ${bearer}`, "agmsg-protocol-version": "1", "agmsg-team-id": teamId },
+    });
+    expect((await dataFor(token, teamA)).statusCode).toBe(200);
+    expect((await dataFor(token, teamB)).statusCode).toBe(404); // not granted yet
+
+    const nonce = (await post("/v1/token/nonce", { device_id: deviceId }, address())).json().nonce;
+    const teamIds = [teamB];
+    const grantAddMessage = Buffer.from(
+      `agmsg-grant-add-v1\n${origin}\n${deviceId}\n${nonce}\n${[...teamIds].sort().join(",")}`, "utf8");
+    const sig = signEd25519(null, grantAddMessage, keys.privateKey).toString("base64url");
+    const request = await post("/v1/device/code", {
+      client_id: "agmsg-cli", device_id: deviceId, nonce, audience: origin, team_ids: teamIds, sig,
+    }, address());
+    expect(request.statusCode).toBe(200);
+    expect((await approve(request.json().user_code, { team_id: teamB })).statusCode).toBe(200);
+    const polled = await poll(request.json().device_code);
+    expect(polled.statusCode).toBe(200);
+    const { device_id: sameDeviceId, nonce: tokenNonce } = polled.json();
+    expect(sameDeviceId).toBe(deviceId);
+    const sig2 = signToken(keys.privateKey, origin, deviceId, tokenNonce);
+    const issued = await post("/v1/token", { device_id: deviceId, nonce: tokenNonce, audience: origin, sig: sig2 }, address());
+    expect(issued.statusCode).toBe(200);
+    const widened = issued.json().access_token;
+
+    expect((await dataFor(widened, teamB)).statusCode).toBe(200); // now granted
+    expect((await dataFor(widened, teamA)).statusCode).toBe(200); // original team still granted
+  });
+
   describe("the owner's side", () => {
     it("refuses approval without a session, from another origin, and with no origin", async () => {
       const code = (await requestCode({ machine_name: "guarded", team_id: teamA })).json();
