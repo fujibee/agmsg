@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: muse-hook.sh install|remove|status [--interval <secs>]
+# Usage: muse-hook.sh install --surface <surface> --to <destination> [--interval <secs>] [--timeout <secs>] [--locale <locale>]
+#        muse-hook.sh remove|status
 #
 # Manages the agmsg-inbox hook of Muse's runtime (Meta's hosted VM). The runtime
 # runs ~/hooks/scripts/agmsg-inbox.sh every poll_interval_secs; when it prints a
@@ -10,7 +11,19 @@ set -euo pipefail
 # (unread-count.sh, no network, nothing marked read), so waking never depends on
 # agmsgd or a sync engine; those only keep the store current.
 #
-# Env: AGMSG_MUSE_HOOKS_DIR overrides ~/hooks (tests).
+# Env: AGMSG_MUSE_HOOKS_DIR overrides ~/hooks (tests). AGMSG_MUSE_HOOK_SURFACE /
+# AGMSG_MUSE_HOOK_TO / AGMSG_MUSE_HOOK_LOCALE set the --surface/--to/--locale
+# below when the flag is not given (install.sh's own best-effort call has no
+# flags to pass, so it relies on these being set in the environment it runs in).
+#
+# install needs --surface and --to (flag or env): the real hook definition's
+# delivery is an object naming where a "wake" result is delivered (e.g.
+# {"surface":"side_chat","to":"<chat id>"}), not a bare string. Without a real
+# destination the host would accept the definition but never actually wake
+# anything, so install refuses rather than writing a guessed value.
+# presentation_locale is taken from the host's own locale when one can be read;
+# --locale/AGMSG_MUSE_HOOK_LOCALE overrides it, and it is left out of the
+# definition when neither is available (the real host's own default applies).
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -20,6 +33,10 @@ DEF_FILE="$HOOKS_DIR/definitions/$HOOK_ID.json"
 SCRIPT_FILE="$HOOKS_DIR/scripts/$HOOK_ID.sh"
 MARK="# agmsg:muse-hook"
 INTERVAL=30
+TIMEOUT_SECS=300
+SURFACE="${AGMSG_MUSE_HOOK_SURFACE:-}"
+DELIVERY_TO="${AGMSG_MUSE_HOOK_TO:-}"
+LOCALE="${AGMSG_MUSE_HOOK_LOCALE:-}"
 
 ACTION="${1:-status}"
 [ $# -gt 0 ] && shift
@@ -31,6 +48,22 @@ while [ $# -gt 0 ]; do
       INTERVAL="${2:-}"
       shift 2 || { echo "agmsg: --interval needs a value" >&2; exit 2; }
       ;;
+    --timeout)
+      TIMEOUT_SECS="${2:-}"
+      shift 2 || { echo "agmsg: --timeout needs a value" >&2; exit 2; }
+      ;;
+    --surface)
+      SURFACE="${2:-}"
+      shift 2 || { echo "agmsg: --surface needs a value" >&2; exit 2; }
+      ;;
+    --to)
+      DELIVERY_TO="${2:-}"
+      shift 2 || { echo "agmsg: --to needs a value" >&2; exit 2; }
+      ;;
+    --locale)
+      LOCALE="${2:-}"
+      shift 2 || { echo "agmsg: --locale needs a value" >&2; exit 2; }
+      ;;
     *) echo "agmsg: unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -38,6 +71,19 @@ case "$INTERVAL" in
   ''|*[!0-9]*) echo "agmsg: --interval must be whole seconds" >&2; exit 2 ;;
 esac
 [ "$INTERVAL" -ge 10 ] || { echo "agmsg: --interval must be at least 10 seconds" >&2; exit 2; }
+case "$TIMEOUT_SECS" in
+  ''|*[!0-9]*) echo "agmsg: --timeout must be whole seconds" >&2; exit 2 ;;
+esac
+[ "$TIMEOUT_SECS" -ge 10 ] || { echo "agmsg: --timeout must be at least 10 seconds" >&2; exit 2; }
+if [ "$ACTION" = install ]; then
+  [ -n "$SURFACE" ] || { echo "agmsg: install needs --surface <surface> (where a wake result is delivered)" >&2; exit 2; }
+  [ -n "$DELIVERY_TO" ] || { echo "agmsg: install needs --to <destination> (the chat/surface id a wake result is delivered to)" >&2; exit 2; }
+fi
+if [ -z "$LOCALE" ]; then
+  LOCALE="$(locale 2>/dev/null | sed -n 's/^LANG=//p' | head -1)"
+  [ -n "$LOCALE" ] || LOCALE="${LANG:-}"
+  LOCALE="${LOCALE%%.*}"
+fi
 
 hook_script_body() {
   cat <<EOF
@@ -71,24 +117,66 @@ for cfg in "\$TEAMS_DIR"/*/config.json; do
   done
 done
 [ -z "\$failed" ] || echo "agmsg muse hook: could not read unread counts:\$failed" >&2
-if [ "\$total" -gt 0 ]; then
-  printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s unread agmsg message(s) for%s"}\n' "\$total" "\$names"
-elif [ -n "\$failed" ]; then
-  # Not a normal "nothing unread": no result line, a non-zero exit and the reason on stderr.
-  exit 1
+
+# Prefer the host's own runtime helpers (silent/wake) when it sources one in for
+# us: they format and escape HATCH_HOOK_RESULT the way the host actually reads
+# it, so a change on the host's side cannot drift out from under a hand-rolled
+# printf here. Fall back to printf (with JSON-escaped reason/names) only when no
+# runtime is given, e.g. running this script by hand.
+if [ -n "\${HATCH_HOOK_RUNTIME:-}" ] && [ -r "\$HATCH_HOOK_RUNTIME" ]; then
+  # shellcheck disable=SC1090
+  source "\$HATCH_HOOK_RUNTIME"
+  if [ "\$total" -gt 0 ]; then
+    wake "\$total unread agmsg message(s) for\$names"
+  elif [ -n "\$failed" ]; then
+    exit 1
+  else
+    silent "nothing unread"
+  fi
 else
-  printf 'HATCH_HOOK_RESULT:{"decision":"silent"}\n'
+  json_escape() { printf '%s' "\$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'; }
+  if [ "\$total" -gt 0 ]; then
+    printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s unread agmsg message(s) for%s"}\n' "\$total" "\$(json_escape "\$names")"
+  elif [ -n "\$failed" ]; then
+    # Not a normal "nothing unread": no result line, a non-zero exit and the reason on stderr.
+    exit 1
+  else
+    printf 'HATCH_HOOK_RESULT:{"decision":"silent"}\n'
+  fi
 fi
 EOF
 }
 
+# created_at_ms: kept across a reinstall of OUR OWN definition (the host may key
+# on it); a definition that is foreign or absent gets a fresh one.
+existing_created_at_ms() {
+  [ "$(def_state)" = ours ] || { echo ""; return; }
+  grep -o '"created_at_ms": *[0-9]*' "$DEF_FILE" 2>/dev/null | grep -o '[0-9]*$' | head -1
+}
+epoch_ms() { echo $(( $(date +%s) * 1000 )); }
+
 hook_definition() {
+  local created updated locale_line
+  created="$(existing_created_at_ms)"
+  [ -n "$created" ] || created="$(epoch_ms)"
+  updated="$(epoch_ms)"
+  locale_line=""
+  [ -z "$LOCALE" ] || locale_line="  \"presentation_locale\": \"$LOCALE\","
   cat <<EOF
 {
+  "version": 1,
   "id": "$HOOK_ID",
+  "enabled": true,
   "script_path": "$SCRIPT_FILE",
   "poll_interval_secs": $INTERVAL,
-  "delivery": "wake",
+  "script_timeout_secs": $TIMEOUT_SECS,
+  "delivery": {
+    "surface": "$SURFACE",
+    "to": "$DELIVERY_TO"
+  },
+$locale_line
+  "created_at_ms": $created,
+  "updated_at_ms": $updated,
   "prompt": "[agmsg:muse-hook owner=$SKILL_DIR] agmsg has unread messages for you. Run: bash $SKILL_DIR/scripts/inbox.sh <team> <your-name> for each team named in the hook reason, read them and act on them."
 }
 EOF
@@ -164,7 +252,8 @@ case "$ACTION" in
     list_members "$MEMBERS_TEAM"
     ;;
   *)
-    echo "Usage: muse-hook.sh install|remove|status [--interval <secs>]" >&2
+    echo "Usage: muse-hook.sh install --surface <surface> --to <destination> [--interval <secs>] [--timeout <secs>] [--locale <locale>]" >&2
+    echo "       muse-hook.sh remove|status" >&2
     exit 2
     ;;
 esac
