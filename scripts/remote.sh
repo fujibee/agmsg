@@ -901,6 +901,63 @@ _remote_escrow_need_age() {
   return 1
 }
 
+# _remote_credential_info -> one JSON object on stdout, or nothing when this install holds
+# no device credential (a self-hosted open server, or a binding made before devices).
+# The object is the shared token module's own `info` answer: {"device_id", "token_valid_until",
+# "state", "origin"}. It never carries the token.
+_remote_credential_info() {
+  local mod="${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}" out
+  [ -f "$mod" ] || return 0
+  out="$("$(agmsg_resolve_node)" "$mod" info 2>/dev/null)" || return 0
+  printf '%s' "$out"
+}
+
+# _remote_credential_say <state> <team> [<origin>] -> the stated line for a refusal code of the
+# token exchange. One sentence, what happened and the one step to take, with no retry advice
+# where a retry cannot help. Used by status, sync status and the commands that need a token.
+_remote_credential_say() {
+  local state="$1" team="$2" origin="${3:-}"
+  case "$state" in
+    device_revoked)
+      echo "this machine was removed from the team on the server; sync stays stopped for good. Messages and keys already here are kept." ;;
+    device_expired)
+      echo "this machine was not used for 90 days and its approval ran out; sync is stopped until it is approved again: remote.sh reapprove $team" ;;
+    grant_missing)
+      echo "this machine is not allowed to use team '$team' on that server; ask the team owner, then run: remote.sh grant-add $team" ;;
+    audience_mismatch)
+      echo "the server answers to ${origin:-a different address} and not to the address this team uses; run: remote.sh set-endpoint --endpoint <address> $team" ;;
+    rate_limited)
+      echo "the server asked this machine to slow down; it will try again on its own." ;;
+    *) return 1 ;;
+  esac
+}
+
+# _remote_credential_rows <team> -> status rows (no leading indent) about the credential, or none.
+_remote_credential_rows() {
+  local team="$1" doc id valid state origin line
+  doc="$(_remote_credential_info)"
+  [ -n "$doc" ] || return 0
+  id="$(_remote_device_field "$doc" '$.device_id')"
+  valid="$(_remote_device_field "$doc" '$.token_valid_until')"
+  state="$(_remote_device_field "$doc" '$.state')"
+  origin="$(_remote_device_field "$doc" '$.origin')"
+  [ -n "$id" ] || return 0
+  if line="$(_remote_credential_say "$state" "$team" "$origin")"; then
+    echo "credential: device $id; $line"
+  elif [ -n "$valid" ]; then
+    echo "credential: device $id, token valid until $(_remote_local_hhmm "$valid")"
+  else
+    echo "credential: device $id, no token fetched yet"
+  fi
+}
+
+# _remote_local_hhmm <iso time> -> HH:MM in local time; the input unchanged if it cannot be read.
+_remote_local_hhmm() {
+  local t="$1" out
+  out="$(date -d "$t" +%H:%M 2>/dev/null)" || out="$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "${t%%.*}Z" +%H:%M 2>/dev/null)" || out=""
+  [ -n "$out" ] && printf '%s' "$out" || printf '%s' "$t"
+}
+
 # _remote_say_server_message <body-json>
 # A limit the server states (the limit, the count, the step to take) is shown
 # exactly as it came, on its own line before the code line, never paraphrased.
@@ -4222,6 +4279,10 @@ _remote_status_one() {
   else
     echo "		encryption: none"
   fi
+  local credential_row
+  while IFS= read -r credential_row; do
+    [ -n "$credential_row" ] && echo "		$credential_row"
+  done < <(_remote_credential_rows "$team")
   # What this team was bound to before, and when it was replaced (#849). The
   # archived binding is the only pointer back to that server's local sync rows
   # and keys, so a repair must not depend on the operator remembering the URL.
@@ -4351,7 +4412,9 @@ _remote_status_json_one() {
       runner=standalone
     fi
   fi
-  printf '%s' "$raw" | ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+  local credential_json
+  credential_json="$(_remote_credential_info)"
+  printf '%s' "$raw" | CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, re, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -4424,6 +4487,16 @@ status = {
 }
 if os.environ.get("ENGINE_RUNNER"):
     status["engine_runner"] = os.environ["ENGINE_RUNNER"]
+# The device credential, when this install holds one: the device id, how long the cached token
+# is good, and the last refusal of the token exchange. Never the token itself.
+try:
+    credential = json.loads(os.environ.get("CREDENTIAL_JSON") or "null")
+except ValueError:
+    credential = None
+if isinstance(credential, dict) and credential.get("device_id"):
+    status["device_id"] = credential.get("device_id")
+    status["token_valid_until"] = credential.get("token_valid_until")
+    status["credential_state"] = credential.get("state") or "ok"
 if os.environ.get("FETCH_MODE"):
     status["sync_mode"] = "fetch"
     status["fetch"] = {k: v for k, v in fetch.items() if k != "mode"} if fetch is not None else None
