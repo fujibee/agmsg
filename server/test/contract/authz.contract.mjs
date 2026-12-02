@@ -359,7 +359,11 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       flat(await tokenRequest(machine, { nonce }), 401, "device_expired");
     });
 
+    // Profile-specific (reference server only): the OSS reference server narrows a device to the teams its
+    // approvals granted; the cloud gives every approved machine all of the org's teams. A fixture says which
+    // it is with `perDeviceGrants`; a case that needs narrowing skips, with a stated reason, when it is not true.
     it("says grant_missing, without a retry hint, when the device holds no team", async context => {
+      if (fixture.perDeviceGrants !== true) return context.skip("profile-specific: this profile gives every approved device all of the org's teams (no per-device narrowing)");
       if (typeof fixture.removeGrant !== "function") return context.skip("fixture cannot remove a grant (every device holds all of the org's teams)");
       const machine = await enroll();
       const nonce = await freshNonce(machine);
@@ -390,7 +394,8 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       assert.equal((await data((await token(machine, approved.body.nonce)).access_token, "/members", primaryTeam)).status, 200);
     });
 
-    it("lets one device hold grants for several teams", { todo: "reference server grants only the device's own team; enable once team grants exist" }, async context => {
+    it("lets one device hold grants for several teams", async context => {
+      if (fixture.perDeviceGrants !== true) return context.skip("profile-specific: this profile gives every approved device all of the org's teams (no per-device narrowing)");
       if (!fixture.teams.secondary) return context.skip("fixture has no second team for the same owner");
       const machine = await enroll({}, [primaryTeam, fixture.teams.secondary.teamId]);
       const { access_token: bearer } = await token(machine);

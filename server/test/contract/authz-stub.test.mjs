@@ -28,6 +28,9 @@ it("the keys contract passes against the stub", async () => {
 it("the token contract still passes when token_expired offers no nonce", async () => {
   expect(await run("authz.run.mjs", "authz.stub.fixture.mjs", "expired_no_nonce")).toBe(0);
 });
+it("the token contract passes, skipping the per-device narrowing cases, when the fixture's profile does not narrow", async () => {
+  expect(await run("authz.run.mjs", "authz.stub.fixture.mjs", "no_narrowing_claim")).toBe(0);
+});
 it.each(["keys_optional", "nonce_reuse", "oracle", "revoke_others", "no_audience_check", "expired_bad_nonce", "expired_reason"])("the token contract fails when the stub breaks %s", async mutation => {
   expect(await run("authz.run.mjs", "authz.stub.fixture.mjs", mutation)).not.toBe(0);
 });
