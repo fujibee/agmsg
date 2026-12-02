@@ -922,12 +922,20 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "machine_exists"})
                     return
                 DEVICE_MINTED.add(name)
+            last = DEVICE_STATE.get("last_code_body") or {}
+            grant_add = "device_id" in last
             AUTHZ["approved"] = True
-            AUTHZ["device_id"] = "mock-device"
-            ESCROW["registrations"] += 1
+            AUTHZ["device_id"] = last["device_id"] if grant_add else "mock-device"
+            if not grant_add:
+                ESCROW["registrations"] += 1
             nonce = "mocknonce" + secrets.token_hex(16)
             AUTHZ["nonces"][nonce] = time.time() + 60
             answer = {"device_id": AUTHZ["device_id"], "nonce": nonce}
+            if grant_add:
+                # A grant add changes no keys and hands back the same device.
+                AUTHZ["grant_adds"] = AUTHZ.get("grant_adds", 0) + 1
+                AUTHZ["last_grant_team_ids"] = last.get("team_ids")
+                answer["team_ids"] = last.get("team_ids")
             if DEVICE_TOKEN_TEAM_ID:
                 answer["team_id"] = DEVICE_TOKEN_TEAM_ID
             if DEVICE_TOKEN_TEAM_NAME:
