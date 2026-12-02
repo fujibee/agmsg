@@ -319,6 +319,16 @@ An agent on an always-on host decides by one read-only check, `sudo -n true`:
 - It fails, or the host is not Linux, or there is no reachable systemd system manager (a container with sudo but no systemd): use no sudo and no system unit. The host's own scheduler runs `agmsg daemon start` at least every 5 minutes. It starts agmsgd if it is dead and never reads the inbox.
 - Neither applies and the host has no scheduler that can reach the machine (a container that is rebuilt and has no job runner): the agent runs `agmsg daemon start` first in every session. Messages arrive at once while the container and agmsgd are up, and otherwise at the next session that runs it.
 
+The scheduler job runs with its own, often minimal, `PATH` (cron's default does not find `node` or `sqlite3` on many hosts), so set it on the line itself. Example for cron:
+
+```
+*/5 * * * * PATH=/usr/local/bin:/usr/bin:/bin:$HOME/bin:$HOME/.local/bin ~/.agents/skills/agmsg/scripts/agmsg daemon start
+```
+
+Replace the `PATH` value with the directories that hold `node` and `sqlite3` on that host (`command -v node sqlite3` shows them).
+
+On a host with the muse wake hook, the hook only wakes members registered with type `muse` on that host, so join the host's member with type `muse` (`join.sh <team> <name> muse "$(pwd)"`).
+
 Either way, do not start a sync engine by hand on such a host; an on-demand team needs none.
 
 ## Extra: end-to-end encryption
