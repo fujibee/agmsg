@@ -342,12 +342,11 @@ export async function registerDeviceRoutes(
   });
 
   // Removed in the token contract: the activation step, and the slot-filler
-  // for a key that is now bound at approval. (The /t/<secret> path itself is
-  // registerCapabilityScope's mount, replaced by the Bearer scope alongside
-  // the data/key routes -- not this file's concern.)
-  const gone = async (_request: FastifyRequest, reply: FastifyReply) => reply.status(404).send({ error: "not_found" });
-  app.post("/v1/device/activate", gone);
-  app.post("/v1/devices", gone);
+  // for a key that is now bound at approval. Not registered at all (rather
+  // than a stub that answers 404) -- default-deny (auth-class.ts) already
+  // answers 404 for any route with no declared class, and a route that is
+  // both registered and absent from the class table would fail the server's
+  // own startup consistency check.
 
   // ---- the owner ------------------------------------------------------
 
