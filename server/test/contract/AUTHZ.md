@@ -29,7 +29,7 @@ Proposed here and open for review: `audience` in the token body, `expected_audie
 
 ## Fixture
 
-`createFixture({baseUrl})` returns `{audience, teams: {primary: {teamId}, foreign: {teamId}, secondary?}, newRecipient(), approveGrant({userCode, decision, teamIds}), revokeDevice({deviceId}), expireDevice({deviceId}), dispose()}` and optionally `advanceClock(seconds)`, `expireAccessToken(token)`, `removeGrant({deviceId, teamId})`. Cases that need an optional callback skip with a stated reason. The several-teams case is marked `todo` (the reference server grants a device its own team only).
+`createFixture({baseUrl})` returns `{audience, teams: {primary: {teamId}, foreign: {teamId}, secondary?}, newRecipient(), approveGrant({userCode, decision, teamIds}), revokeDevice({deviceId}), expireDevice({deviceId}), dispose()}` and optionally `advanceClock(seconds)`, `expireAccessToken(token)`, `removeGrant({deviceId, teamId})`. Cases that need an optional callback skip with a stated reason. Per-device narrowing is profile-specific: the OSS reference server keeps per-device grants, the cloud gives every approved machine all of the org's teams. A fixture sets `perDeviceGrants: true` when its profile narrows; the `grant_missing` case and the several-teams case skip with a stated reason when it is not true, so the cloud profile does not fail them. The grant-add case stays shared (accepted, same device back; with whole-org grants it changes nothing visible).
 
 ## Self-check
 

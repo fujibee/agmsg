@@ -159,6 +159,7 @@ export async function createFixture({ baseUrl }) {
   return {
     ctx,
     audience,
+    perDeviceGrants: process.env.AUTHZ_STUB_MUTATE !== "no_narrowing_claim",
     teams: { primary: { teamId: PRIMARY }, foreign: { teamId: FOREIGN }, secondary: { teamId: SECOND } },
     async newRecipient() { return identityToRecipient(await generateX25519Identity()); },
     async approveGrant({ userCode, decision, teamIds }) {

@@ -64,7 +64,9 @@ That's it. The slash command prompts you for a team name and an agent name on fi
 
 Prefer to inspect the code first, track the latest `main`, or pick a custom command name? See [Install](#install) below for the `setup.sh` one-liner, `git clone`, and the Claude Code plugin marketplace paths.
 
-To sync a team between two installs through the self-hosted reference server, follow [Remote setup](docs/remote-setup.md).
+**Sync a team between machines.** Paste one line into your agent, approve once in the browser, done. With [agmsg.cloud](https://agmsg.cloud) the line is the prompt below. With your own reference server, tell the agent `Connect my agmsg team <team> to https://<server-url>` on one machine and `Bring in the agmsg team <team> from https://<server-url>` on another; each prints an approval link and a code, and you approve once. Sync mode, encryption, the machine name, approving a machine again and the other choices are overrides; see [Remote setup](docs/remote-setup.md#overrides).
+
+> Install and connect agmsg cloud by running `npx -y agmsg-cloud@latest` in your shell and following the step it prints. If it prints a sign-in URL and code, show them to me right away, wait for me to say I approved, and then run `npx -y agmsg-cloud@latest` again to finish setup.
 
 **Always-on agents.** A container or VM that cannot keep a sync engine running can sync on demand instead (`remote.sh pull --sync fetch`), with agmsgd running one round trip a minute where agmsgd runs and the sync mode is `agmsgd`; see [Syncing on demand](docs/remote-setup.md#syncing-on-demand) and [Who runs sync](docs/remote-setup.md#who-runs-sync).
 
