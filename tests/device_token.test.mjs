@@ -138,3 +138,26 @@ test("the CLI runs when it is reached through a symlinked path", async () => {
     assert.match(JSON.parse(done.stdout).device_recipient, /^age1/u);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a refresh uses the nonce from the refusal when there is one, and asks for a nonce when there is not", async () => {
+  const dir = install();
+  try {
+    ensureDevice(dir);
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push(url.replace("https://sync.example.test", ""));
+      if (url.endsWith("/v1/token/nonce")) return resp(200, { nonce: "cold" });
+      const { nonce } = JSON.parse(init.body);
+      return resp(200, { access_token: `tok_${nonce}`, expires_in: 900, expires_at: new Date(Date.now() + 900_000).toISOString() });
+    };
+    await adopt("https://sync.example.test", dir, "dev-1", "first", { fetch: fetchImpl });
+    calls.length = 0;
+    await tokenFor("https://sync.example.test", dir, { force: true, nonce: "from-401", fetch: fetchImpl });
+    assert.deepEqual(calls, ["/v1/token"]);
+    calls.length = 0;
+    const r = await tokenFor("https://sync.example.test", dir, { force: true, nonce: null, fetch: fetchImpl });
+    assert.equal(r.status, "ok");
+    assert.deepEqual(calls, ["/v1/token/nonce", "/v1/token"]);
+    assert.match(readFileSync(r.file, "utf8"), /tok_cold/u);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
