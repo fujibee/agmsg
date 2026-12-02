@@ -4,8 +4,12 @@
 // beyond the process.
 import { createServer } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
+import { ageSnapshotDigest } from "../../../scripts/internal/remote-sync.mjs";
 import { Decrypter, Encrypter, generateX25519Identity, identityToRecipient } from "age-encryption";
-import { grantBytes, normaliseAudience, tokenBytes, verifyBytes } from "./authz.bytes.mjs";
+import { createPrivateKey } from "node:crypto";
+import { epochBytes, grantBytes, normaliseAudience, publicKeyB64url, tokenBytes, verifyBytes } from "./authz.bytes.mjs";
+import { canonicalJson } from "../../../scripts/internal/remote-sync.mjs";
+import { generateKeyPairSync } from "node:crypto";
 
 const MUTATE = process.env.AUTHZ_STUB_MUTATE ?? "";
 const PRIMARY = "018f3f7e-0000-7000-8000-0000000000a1";
@@ -31,6 +35,7 @@ export async function createFixture({ baseUrl }) {
   const nested = (res, status, code, details) => send(res, status, { error: { code, ...(details ? { details } : {}) }, protocol_version: 1 });
   const issueNonce = deviceId => { const nonce = rid(24); nonces.set(nonce, { deviceId, at: now() }); return nonce; };
   const KEY = /^[A-Za-z0-9_-]{43}$/;
+  const escrow = {};
 
   const server = createServer(async (req, res) => {
     const chunks = []; for await (const c of req) chunks.push(c);
@@ -85,6 +90,46 @@ export async function createFixture({ baseUrl }) {
       const access = rid(32); tokens.set(access, { deviceId: id, at: now() });
       return send(res, 200, { access_token: access, expires_in: 900, expires_at: new Date(now() + 900_000).toISOString() });
     }
+    if (path === "/v1/health") return send(res, 200, { features: ["device-approval", "key-escrow"] });
+    if (path === "/v1/keys/epochs" || path === "/v1/keys/bundle" || (path === "/v1/messages" && req.method === "POST")) {
+      const m = /^Bearer (\S+)$/.exec(req.headers.authorization ?? ""); const t = m ? tokens.get(m[1]) : undefined;
+      const d = t && devices.get(t.deviceId);
+      if (!d || (d.revoked && MUTATE !== "revoked_cached")) return nested(res, 401, "unauthenticated");
+      const team = req.headers["agmsg-team-id"];
+      if (!d.teams.includes(team)) return nested(res, 404, MUTATE === "team_oracle" && [PRIMARY, FOREIGN].includes(team) ? "not_found" : "team-not-found");
+      const st = (escrow[team] ??= { epochs: [], fence: null, messages: new Map() });
+      if (path === "/v1/messages") {
+        const msg = body.messages?.[0]; const kid = msg?.envelope?.key_id;
+        if (st.fence && st.fence === kid) return send(res, 409, { error: { code: "epoch-fenced", details: { team_id: team, key_id: kid } }, protocol_version: 1 });
+        const prior = st.messages.get(msg.id);
+        const seq = prior ?? String(st.messages.size + 1); st.messages.set(msg.id, seq);
+        return send(res, 200, { acks: [{ id: msg.id, disposition: prior ? "duplicate" : "stored", server_seq: seq }] });
+      }
+      if (path === "/v1/keys/bundle") {
+        if (st.epochs.length === 0) return nested(res, 409, "no_team_key");
+        const plaintext = canonicalJson({ format_version: 1, type: "agmsg_age_v1_handoff", snapshots: st.epochs.map(e => e.snapshot), identities: st.epochs.map(e => ({ key_id: e.key_id, identity: e.identity })) });
+        const enc = new Encrypter(); enc.addRecipient(d.recipient);
+        const sealed = Buffer.from(await enc.encrypt(plaintext)).toString("base64");
+        return send(res, 200, { format: "agmsg_age_v1_handoff", epochs: st.epochs.map(e => e.epoch), snapshot_sha256: ageSnapshotDigest(st.epochs.at(-1).snapshot), bundle: sealed, protocol_version: 1, team_id: team });
+      }
+      const keysAllowed = ["epoch", "key_id", "identity", "recipient", "snapshot", "sig"];
+      const e = body;
+      if (!Number.isInteger(e.epoch) && e.epoch !== 0 || Object.keys(e).some(k => !keysAllowed.includes(k)) || typeof e.sig !== "string" || !e.snapshot) return nested(res, 400, "bad_request");
+      if (!/^[A-Za-z0-9_-]{86}$/.test(e.sig)) return nested(res, 400, "bad_request");
+      if (MUTATE !== "epoch_unsigned" && !verifyBytes(d.signKey, epochBytes({ teamId: team, epoch: e.epoch, keyId: e.key_id, snapshotBytes: Buffer.from(canonicalJson(e.snapshot)) }), e.sig)) return nested(res, 403, "signature_invalid");
+      const bad = code => nested(res, 422, code);
+      if (e.epoch < 1) return bad("epoch_invalid");
+      if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(e.key_id)) return bad("key_id_invalid");
+      if (!/^age1[0-9a-z]{58}$/.test(e.recipient)) return bad("recipient_invalid");
+      if ((await identityToRecipient(e.identity).catch(() => null)) !== e.recipient) return bad("identity_mismatch");
+      if (e.snapshot.epoch_revision !== String(e.epoch - 1)) return bad("snapshot_mismatch");
+      const have = st.epochs.find(x => x.epoch === e.epoch);
+      if (have) return send(res, 200, { status: "exists", epoch: have.epoch, key_id: have.key_id, recipient: have.recipient, protocol_version: 1, team_id: team });
+      if (st.epochs.some(x => x.key_id === e.key_id)) return bad("key_id_conflict");
+      if (e.epoch > 1 && !st.epochs.some(x => x.epoch === e.epoch - 1)) return bad("previous_epoch_missing");
+      st.epochs.push(e); st.fence = null;
+      return send(res, 201, { status: "registered", epoch: e.epoch, protocol_version: 1, team_id: team });
+    }
     if (path.startsWith("/v1/")) {
       if (req.method === "POST" && (path === "/v1/devices" || path === "/v1/device/activate") && MUTATE !== "old_routes") return flat(res, 404, "not_found");
       const auth = req.headers.authorization ?? ""; const m = /^Bearer (\S+)$/.exec(auth);
@@ -100,14 +145,16 @@ export async function createFixture({ baseUrl }) {
       const granted = d.teams.includes(team) || (MUTATE === "all_teams" && [PRIMARY, FOREIGN].includes(team));
       if (path === "/v1/devices") return send(res, 200, { devices: [...devices.values()].filter(x => !x.revoked).map(x => ({ id: x.id, devicePubkey: x.recipient, label: x.label, createdAt: new Date().toISOString(), thisMachine: x.id === d.id })) });
       if (!granted) return nested(res, 404, MUTATE === "team_oracle" && [PRIMARY, FOREIGN].includes(team) ? "not_found" : "team-not-found");
-      if (path === "/v1/capabilities") return send(res, 200, { protocol_version: 1, team_id: team, features: ["devices"] });
+      if (path === "/v1/capabilities") return send(res, 200, { protocol_version: 1, team_id: team, server_instance_id: "stub-server", features: ["devices"] });
       return send(res, 200, { members: [] });
     }
     return flat(res, 404, "not_found");
   });
   await new Promise(r => server.listen(Number(url.port), url.hostname, r));
 
+  const ctx = { audience, devices, escrow, server, async stop() { await new Promise(r => server.close(r)); } };
   return {
+    ctx,
     audience,
     teams: { primary: { teamId: PRIMARY }, foreign: { teamId: FOREIGN }, secondary: { teamId: SECOND } },
     async newRecipient() { return identityToRecipient(await generateX25519Identity()); },
@@ -119,5 +166,40 @@ export async function createFixture({ baseUrl }) {
     async removeGrant({ deviceId, teamId }) { const d = devices.get(deviceId); d.teams = d.teams.filter(t => t !== teamId); },
     async advanceClock(seconds) { clock += seconds; },
     async dispose() { await new Promise(r => server.close(r)); },
+  };
+}
+
+// The keys contract's fixture: four approved devices with their own keys, a fence, and real age.
+export async function createKeysFixture({ baseUrl }) {
+  const base = await createFixture({ baseUrl });
+  const { devices, escrow } = base.ctx;
+  async function device(teamId, label) {
+    const { privateKey } = generateKeyPairSync("ed25519");
+    const deviceIdentity = await generateX25519Identity();
+    const devicePubkey = await identityToRecipient(deviceIdentity);
+    const deviceId = randomUUID();
+    devices.set(deviceId, { id: deviceId, recipient: devicePubkey, signKey: publicKeyB64url(privateKey), teams: [teamId], revoked: false, expired: false, label });
+    return { deviceId, teamId, signPrivateKey: privateKey, devicePubkey, deviceIdentity, label };
+  }
+  const [primary, second, doomed, foreign] = [await device(base.teams.primary.teamId, "primary"), await device(base.teams.primary.teamId, "second"), await device(base.teams.primary.teamId, "doomed"), await device(base.teams.foreign.teamId, "foreign")];
+  return {
+    audience: base.audience, primary, second, doomed, foreign,
+    async newEpoch({ epoch, teamId, previous }) {
+      const identity = await generateX25519Identity();
+      const recipient = await identityToRecipient(identity);
+      const key_id = `key-${epoch}-${Math.random().toString(36).slice(2, 10)}`;
+      const entry = { epoch_revision: String(epoch - 1), effective_from_seq: String(epoch * 10 - 9), cipher: "age-v1", key_id, recipients: [recipient] };
+      const snapshot = {
+        profile: "age-v1", server_instance_id: "stub-server", team_id: teamId, epoch_revision: String(epoch - 1), writer_generation: String(epoch - 1),
+        authorized_writers: [key_id], previous_snapshot_sha256: previous ? ageSnapshotDigest(previous.snapshot) : null,
+        history: [...(previous ? previous.snapshot.history : []), entry],
+      };
+      return { key_id, identity, recipient, snapshot };
+    },
+    async openSealed(b64, deviceIdentity) { const d = new Decrypter(); d.addIdentity(deviceIdentity); return d.decrypt(Buffer.from(b64, "base64"), "text"); },
+    async sealMessage(plaintext, recipient) { const e = new Encrypter(); e.addRecipient(recipient); return Buffer.from(await e.encrypt(plaintext)).toString("base64"); },
+    async revokeDevice({ deviceId }) { devices.get(deviceId).revoked = true; },
+    async fenceEpoch({ teamId, keyId }) { escrow[teamId].fence = keyId; },
+    async dispose() { await base.dispose(); },
   };
 }
