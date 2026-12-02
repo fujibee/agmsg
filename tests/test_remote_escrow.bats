@@ -189,6 +189,25 @@ ESCROW_FEATURES="device-approval,key-escrow"
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = "$before" ]
 }
 
+@test "escrow install: device metadata that is a directory or a dangling link stops the command before any request" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  before="$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')"
+  rm "$TEST_SKILL_DIR/run/device/device.json"
+  mkdir "$TEST_SKILL_DIR/run/device/device.json"
+  run bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -ne 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = "$before" ]
+  rmdir "$TEST_SKILL_DIR/run/device/device.json"
+  ln -s "$TEST_SKILL_DIR/run/device/nowhere" "$TEST_SKILL_DIR/run/device/device.json"
+  run bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -ne 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = "$before" ]
+}
+
 @test "escrow connect: the same key is accepted again, so the retry command is safe to repeat" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"

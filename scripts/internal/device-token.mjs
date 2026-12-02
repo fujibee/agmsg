@@ -33,7 +33,7 @@
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
   rmSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -138,7 +138,13 @@ function readMeta(p) {
   try {
     text = readFileSync(p.meta, "utf8");
   } catch (cause) {
-    if (cause?.code === "ENOENT") return {};
+    // Absent means nothing at that path at all: a dangling link or a directory is something
+    // that is there and cannot be read, which is a fault.
+    if (cause?.code === "ENOENT") {
+      let present = true;
+      try { lstatSync(p.meta); } catch (inner) { present = inner?.code !== "ENOENT"; }
+      if (!present) return {};
+    }
     const error = new Error("the device metadata file is unreadable");
     error.code = typeof cause?.code === "string" ? cause.code : "EMETA";
     throw error;

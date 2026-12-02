@@ -704,7 +704,9 @@ _remote_auth_append() {
   case "$path" in /v1/health*|/v1/device/*|/v1/token*) return 0 ;; esac
   # An install that has never been approved anywhere has no device file: nothing to send, and no
   # process is started to find that out.
-  [ -f "$CONNECTION_ROOT/run/device/device.json" ] || return 0
+  # Anything at that path (a file, a directory, a link, even a dangling one) is handed to the
+  # module, which reads it or stops with a stated fault; only an absent path is "never approved".
+  [ -e "$CONNECTION_ROOT/run/device/device.json" ] || [ -L "$CONNECTION_ROOT/run/device/device.json" ] || return 0
   origin="$(_remote_endpoint_origin "$url")"
   node="$(agmsg_resolve_node)" || { echo "agmsg: node is required to get an access token and was not found; nothing was sent." >&2; return 1; }
   # Inside the caller's own private work directory, so its trap removes this file

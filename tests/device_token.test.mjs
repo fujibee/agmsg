@@ -179,3 +179,20 @@ test("unreadable or malformed device metadata is a local fault, never 'no device
     assert.equal(ensureDevice(dir, "https://sync.example.test").device_id, null, "a missing file is simply no device yet");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("metadata that is a directory or a dangling link is a local fault, not 'no device'", async () => {
+  const { mkdirSync, symlinkSync } = await import("node:fs");
+  for (const make of [(path) => mkdirSync(path), (path) => symlinkSync(join(path, "..", "missing-target"), path)]) {
+    const dir = install();
+    try {
+      ensureDevice(dir);
+      const meta = join(dir, "run", "device", "device.json");
+      make(meta);
+      assert.throws(() => ensureDevice(dir, "https://sync.example.test"), (error) => {
+        assert.equal(typeof error.code, "string");
+        assert.doesNotMatch(error.message, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"));
+        return true;
+      });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
