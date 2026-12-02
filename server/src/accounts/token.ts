@@ -61,11 +61,27 @@ function grantAddSigningBytes(audience: string, deviceId: string, nonce: string,
 // an indexed column and run opportunistically on the same request that would
 // otherwise add one more row, so the table never grows past "recently live
 // plus one sweep's worth of expired stragglers".
+//
+// A nonce has no informative state once expired -- authenticateBearer never
+// distinguishes "this nonce expired" from "never existed" -- so sweeping it
+// the instant it expires loses nothing. A token is different: authenticate-
+// Bearer's token_expired answer (with its retry-granting fresh nonce) depends
+// on the row still existing a little past its own expires_at, and this sweep
+// is triggered by ANY device's token issuance, not the same device's -- an
+// unrelated device minting a token must not be able to erase another
+// device's still-meaningful "yes, refresh" answer out from under it. A grace
+// window keeps the row (and that answer) alive for a while after expiry,
+// comfortably past any realistic retry delay, before the row is reclaimed.
+const TOKEN_RETENTION_AFTER_EXPIRY_HOURS = 24;
 async function sweepExpiredNonces(db: Queryable): Promise<void> {
   await db.query(`DELETE FROM device_nonces WHERE expires_at <= clock_timestamp()`);
 }
 async function sweepExpiredTokens(db: Queryable): Promise<void> {
-  await db.query(`DELETE FROM access_tokens WHERE expires_at <= clock_timestamp()`);
+  await db.query(
+    `DELETE FROM access_tokens
+      WHERE expires_at <= clock_timestamp() - make_interval(hours => $1)`,
+    [TOKEN_RETENTION_AFTER_EXPIRY_HOURS],
+  );
 }
 
 export async function issueNonce(db: Queryable, deviceId: string): Promise<{ nonce: string; expiresIn: number }> {

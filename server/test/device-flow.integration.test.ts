@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomBytes, sign as signEd25519 } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign as signEd25519 } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
@@ -371,32 +371,57 @@ describeDatabase("device flow", () => {
     expect(revokedAndExpired.json()).toEqual({ error: "unauthenticated" });
   });
 
-  it("sweeps expired nonces and tokens on the next issue, bounding the tables' size", async () => {
+  it("sweeps a long-expired nonce immediately, and a long-expired token only past its retention window", async () => {
     const { deviceId } = await mint("sweeps-expired");
     await pool.query(
       `INSERT INTO device_nonces (nonce_hash, device_id, expires_at)
        VALUES (decode($1, 'hex'), $2, clock_timestamp() - interval '1 second')`,
       [randomBytes(32).toString("hex"), deviceId],
     );
+    // Within the retention window: must survive the sweep -- an unrelated
+    // device's token mint must not erase a token_expired answer (this test
+    // alone cannot observe that past expiry; the next test does).
     await pool.query(
       `INSERT INTO access_tokens (token_hash, device_id, expires_at)
        VALUES (decode($1, 'hex'), $2, clock_timestamp() - interval '1 second')`,
       [randomBytes(32).toString("hex"), deviceId],
     );
-    const before = await pool.query<{ n: string }>(
-      `SELECT (SELECT count(*) FROM device_nonces WHERE expires_at <= clock_timestamp())::text
-        || ',' || (SELECT count(*) FROM access_tokens WHERE expires_at <= clock_timestamp())::text AS n`,
+    // Past the retention window: must be swept eventually.
+    await pool.query(
+      `INSERT INTO access_tokens (token_hash, device_id, expires_at)
+       VALUES (decode($1, 'hex'), $2, clock_timestamp() - interval '25 hours')`,
+      [randomBytes(32).toString("hex"), deviceId],
     );
-    expect(before.rows[0]?.n).not.toBe("0,0");
-    // Any nonce issuance sweeps expired nonces; any token issuance sweeps
-    // expired tokens.
     await post("/v1/token/nonce", { device_id: deviceId }, address());
     await mint("sweeps-expired-trigger");
-    const after = await pool.query<{ n: string }>(
-      `SELECT (SELECT count(*) FROM device_nonces WHERE expires_at <= clock_timestamp())::text
-        || ',' || (SELECT count(*) FROM access_tokens WHERE expires_at <= clock_timestamp())::text AS n`,
-    );
-    expect(after.rows[0]?.n).toBe("0,0");
+    const nonces = await pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM device_nonces WHERE device_id = $1 AND expires_at <= clock_timestamp()`,
+      [deviceId]);
+    expect(nonces.rows[0]?.n).toBe("0");
+    const tokens = await pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM access_tokens
+        WHERE device_id = $1 AND expires_at <= clock_timestamp() - interval '24 hours'`,
+      [deviceId]);
+    expect(tokens.rows[0]?.n).toBe("0");
+    const recentlyExpired = await pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM access_tokens
+        WHERE device_id = $1 AND expires_at <= clock_timestamp() AND expires_at > clock_timestamp() - interval '24 hours'`,
+      [deviceId]);
+    expect(recentlyExpired.rows[0]?.n).toBe("1");
+  });
+
+  it("keeps a recently expired token's token_expired answer even after an unrelated device mints a token", async () => {
+    const { token } = await mint("expired-survives-unrelated-mint");
+    const tokenHash = createHash("sha256").update(token).digest();
+    await pool.query(`UPDATE access_tokens SET expires_at = clock_timestamp() - interval '1 second'
+      WHERE token_hash = $1`, [tokenHash]);
+    const expired = await app.inject({ method: "GET", url: "/v1/devices", headers: { authorization: `Bearer ${token}` } });
+    expect(expired.statusCode).toBe(401);
+    expect(expired.json().error).toMatchObject({ code: "token_expired" });
+    await mint("unrelated-device-mint"); // sweeps tokens, but this one is within retention
+    const still = await app.inject({ method: "GET", url: "/v1/devices", headers: { authorization: `Bearer ${token}` } });
+    expect(still.statusCode).toBe(401);
+    expect(still.json().error).toMatchObject({ code: "token_expired" });
   });
 
   it("refuses a non-UUID-shaped device id cleanly, not with a 500 from the devices query", async () => {
