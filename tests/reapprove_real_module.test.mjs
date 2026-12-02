@@ -16,7 +16,7 @@ const rid = n => randomBytes(n).toString('base64url');
 
 // The accounts contract's approval and token routes, verifying signatures the way a server does.
 async function contractServer(t) {
-  const state = { devices: new Map(), grants: new Map(), nonces: new Set(), codes: [], tokens: 0 };
+  const state = { revoked: new Set(), devices: new Map(), grants: new Map(), nonces: new Set(), codes: [], tokens: 0 };
   const server = createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
@@ -56,6 +56,7 @@ async function contractServer(t) {
         const bytes = `agmsg-token-v1\n${body.audience}\n${body.device_id}\n${body.nonce}`;
         if (body.audience !== audience) return send(401, { error: 'audience_mismatch', expected_audience: audience });
         if (!state.nonces.delete(body.nonce) || !signedOk(body.device_id, bytes)) return send(401, { error: 'unauthenticated' });
+        if (state.revoked.has(body.device_id)) return send(401, { error: 'device_revoked' });
         state.tokens += 1;
         return send(200, { access_token: `tok${rid(24)}`, expires_in: 900, expires_at: new Date(Date.now() + 900_000).toISOString() });
       }
@@ -131,4 +132,18 @@ test('with the real module: a normal call with no install-root variable still fi
   assert.equal((await run(root, ['reapprove', 'alpha'])).status, 0);
   assert.ok(existsSync(path.join(root, 'run', 'device')), 'the keys live under this install, not elsewhere');
   assert.ok(readdirSync(path.join(root, 'run', 'device')).length > 0);
+});
+
+test('with the real module: reapprove reaches the approval even when the old device was removed, and the new device works', { skip }, async (t) => {
+  const server = await contractServer(t);
+  const root = install(t, server.origin);
+  assert.equal((await run(root, ['reapprove', 'alpha'])).status, 0);
+  const first = JSON.parse((await run(root, ['status', '--json', 'alpha'])).stdout).device_id;
+  server.state.revoked.add(first);
+  // Without the exemption the approval request itself would first try to buy a token for the
+  // removed device and stop with the removal line.
+  const again = await run(root, ['reapprove', 'alpha']);
+  assert.equal(again.status, 0, again.stderr);
+  assert.doesNotMatch(again.stderr, /removed/);
+  assert.equal(server.state.codes.length, 2, 'both approvals reached the server');
 });

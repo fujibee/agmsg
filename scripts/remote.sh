@@ -689,7 +689,7 @@ _remote_auth_append() {
   local url="$1" cfg="$2" force="${3:-}" origin path node auth rc=0 out
   case "$url" in *://*) ;; *) return 0 ;; esac
   origin="${url%%://*}://$(printf '%s' "${url#*://}" | cut -d/ -f1)"
-  path="/${url#*://}"; path="/${path#*/}"
+  path="${url#*://}"; case "$path" in */*) path="/${path#*/}" ;; *) path="/" ;; esac
   case "$path" in /v1/health*|/v1/device/*|/v1/token*) return 0 ;; esac
   node="$(agmsg_resolve_node)" || return 0
   auth="$(mktemp "${TMPDIR:-/tmp}/agmsg-auth.XXXXXX")" || return 1
