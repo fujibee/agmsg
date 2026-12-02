@@ -27,6 +27,30 @@ describe("default deny", () => {
     await expect(app.ready()).rejects.toThrow(/classified but not served: GET \/v1\/capabilities/);
   });
 
+  for (const method of ["HEAD", "OPTIONS", "PUT"] as const) {
+    it(`refuses to start when an explicit ${method} route has no class`, async () => {
+      const app = Fastify({ logger: false });
+      enforceDefaultDeny(app, "open");
+      app.get("/v1/health", async () => ({}));
+      app.route({ method, url: "/unclassified", handler: async () => ({}) });
+      await expect(app.ready()).rejects.toThrow(new RegExp(`no class for: ${method} /unclassified`));
+    });
+  }
+
+  it("serves the HEAD twin of a classified GET route and answers an OPTIONS request with no route as unknown", async () => {
+    const app = Fastify({ logger: false });
+    const table = routeClasses("open");
+    enforceDefaultDeny(app, "open");
+    for (const key of Object.keys(table)) {
+      const [method, url] = key.split(" ") as ["GET" | "POST", string];
+      app.route({ method, url, handler: async () => ({}) });
+    }
+    await app.ready();
+    expect((await app.inject({ method: "HEAD", url: "/v1/health" })).statusCode).toBe(200);
+    expect((await app.inject({ method: "OPTIONS", url: "/v1/health" })).statusCode).toBe(404);
+    await app.close();
+  });
+
   for (const profile of ["open", "accounts"] as const) {
     it(`serves exactly the classified routes in the ${profile} profile`, async () => {
       const app = createApp(({ query: async () => ({ rows: [], rowCount: 0 }), end: async () => undefined }) as unknown as Pool, config(profile));

@@ -54,6 +54,15 @@ export function routeClasses(profile: Profile): Record<string, AuthClass> {
   return profile === "accounts" ? ACCOUNTS : OPEN;
 }
 
+// Fastify answers HEAD for every GET route by registering a HEAD twin. Such a twin is served under the
+// class of its GET route; a HEAD (or any other method, OPTIONS included) that has no entry of its own and
+// no GET entry on the same path is a route like any other and needs a class.
+function classOf(table: Record<string, AuthClass>, method: string, url: string): AuthClass | undefined {
+  const own = table[`${method} ${url}`];
+  if (own !== undefined) return own;
+  return method === "HEAD" ? table[`GET ${url}`] : undefined;
+}
+
 // Install before any route is registered.
 export function enforceDefaultDeny(app: FastifyInstance, profile: Profile): void {
   const table = routeClasses(profile);
@@ -61,10 +70,10 @@ export function enforceDefaultDeny(app: FastifyInstance, profile: Profile): void
   const unclassified: string[] = [];
   app.addHook("onRoute", (route) => {
     for (const method of [route.method].flat()) {
-      if (method === "HEAD" || method === "OPTIONS") continue;
       const key = `${method} ${route.url}`;
+      if (method === "HEAD" && table[`GET ${route.url}`] !== undefined && table[key] === undefined) continue;
       seen.add(key);
-      if (!Object.hasOwn(table, key)) unclassified.push(key);
+      if (classOf(table, method, route.url) === undefined) unclassified.push(key);
     }
   });
   app.addHook("onReady", async () => {
@@ -79,8 +88,8 @@ export function enforceDefaultDeny(app: FastifyInstance, profile: Profile): void
   });
   app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions?.url;
-    if (route === undefined || request.method === "HEAD" || request.method === "OPTIONS") return;
-    if (!Object.hasOwn(table, `${request.method} ${route}`)) {
+    if (route === undefined) return;
+    if (classOf(table, request.method, route) === undefined) {
       void reply.header("Cache-Control", "no-store").status(404).send({ error: { code: "not-found", message: "no such route" } });
       return reply;
     }
