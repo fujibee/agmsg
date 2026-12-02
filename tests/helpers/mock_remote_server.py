@@ -946,6 +946,9 @@ class Handler(BaseHTTPRequestHandler):
             if grant_add:
                 # A grant add changes no keys and hands back the same device.
                 AUTHZ["grant_adds"] = AUTHZ.get("grant_adds", 0) + 1
+                if os.environ.get("MOCK_DATA_STATUS_UNTIL_GRANT"):
+                    # The data side refused until the grant arrived: the next data call is answered.
+                    globals()["DATA_STATUS"] = ""
                 AUTHZ["last_grant_team_ids"] = last.get("team_ids")
                 answer["team_ids"] = last.get("team_ids")
             if DEVICE_TOKEN_TEAM_ID:

@@ -661,15 +661,70 @@ STUB
   [ -s "$(saved_approvals)" ]
 }
 
-@test "device pull: a team the approved machine is not allowed says so and names grant-add with the ids" {
+@test "device pull: a team the approved machine is not allowed is asked for by the pull itself, once, then named if still refused" {
   start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_DATA_STATUS=404
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
   [ "$status" -eq 1 ]
-  has "$output" "is approved at"
+  has "$output" "not allowed to use that team yet; asking for it now"
+  # the first approval and the grant request: two device codes, not a loop
+  [ "$(device_state | jq -r '.codes')" = 2 ]
   has "$output" "grant-add --endpoint '$ENDPOINT' --team-id '$PULL_TEAM_ID' 'cloned'"
   has "$output" "pull failed"
   lacks "$output" "dropped"
   [ -s "$(saved_approvals)" ]
+}
+
+@test "device pull: a grant asked for by the pull lets the same pull finish" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_DATA_STATUS=404 MOCK_DATA_STATUS_UNTIL_GRANT=1
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
+  [ "$status" -eq 0 ]
+  has "$output" "asking for it now"
+  has "$output" "Pulled "
+  lacks "$output" "pull failed"
+  [ -f "$TEST_SKILL_DIR/teams/cloned/config.json" ]
+  stop_engine_of cloned
+}
+
+@test "device pull: an always-on host terminal makes the pull a fetch team without --sync" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
+  [ "$status" -eq 0 ]
+  has "$output" "syncs on demand"
+  [ "$(head -n1 "$TEST_SKILL_DIR/run/remote-sync.cloned.mode")" = fetch ]
+}
+
+@test "device pull: --sync engine overrides an always-on host terminal" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync engine cloned
+  [ "$status" -eq 0 ]
+  lacks "$output" "syncs on demand"
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.cloned.mode" ] || [ "$(head -n1 "$TEST_SKILL_DIR/run/remote-sync.cloned.mode")" != fetch ]
+  stop_engine_of cloned
+}
+
+@test "device connect: an always-on host terminal makes the connect a fetch team without --sync" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "syncs on demand"
+  [ "$(head -n1 "$TEST_SKILL_DIR/run/remote-sync.testteam.mode")" = fetch ]
+}
+
+@test "device pull: a pane terminal keeps the engine default" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'tmux\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
+  [ "$status" -eq 0 ]
+  lacks "$output" "syncs on demand"
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.cloned.mode" ] || [ "$(head -n1 "$TEST_SKILL_DIR/run/remote-sync.cloned.mode")" != fetch ]
+  stop_engine_of cloned
 }
 
 @test "device pull: a data-side server error keeps the saved approval" {
