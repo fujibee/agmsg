@@ -45,6 +45,8 @@ case "$op" in
                   '{type:"sync_driver_capabilities",capabilities:($value|split(",")|map(select(length>0)))}' ;;
   prepare)   command -v storage_sync_prepare_push >/dev/null 2>&1 || exit 14
              storage_sync_prepare_push "$@" ;;
+  push-fingerprint) command -v storage_sync_push_fingerprint >/dev/null 2>&1 || exit 14
+                    storage_sync_push_fingerprint "$@" ;;
   reconcile) command -v storage_sync_reconcile_push >/dev/null 2>&1 || exit 14
              storage_sync_reconcile_push "$@" ;;
   apply)     command -v storage_sync_apply_pull >/dev/null 2>&1 || exit 14
@@ -63,7 +65,7 @@ case "$op" in
               storage_sync_block_read_state "$@" ;;
   read-unblock) command -v storage_sync_unblock_read_state >/dev/null 2>&1 || exit 14
                 storage_sync_unblock_read_state "$@" ;;
-  *) echo "usage: storage-sync-driver.sh capabilities|prepare|reconcile|apply|reprocess|resync-status|resync|read-prepare|read-apply|read-block|read-unblock ..." >&2; exit 2 ;;
+  *) echo "usage: storage-sync-driver.sh capabilities|prepare|push-fingerprint|reconcile|apply|reprocess|resync-status|resync|read-prepare|read-apply|read-block|read-unblock ..." >&2; exit 2 ;;
 esac || rc=$?
 
 # The operation failed and its last statement was the one that ran out of busy
