@@ -655,11 +655,77 @@ _remote_http_post_json() {
   printf '%s' "$http_code"
 }
 
+# --- access token (accounts profile) -----------------------------------------
+#
+# A server that issues credentials approves this machine's device keys once, then
+# trades a signed single-use nonce for a short-lived access token. The token is
+# written by scripts/internal/device-token.mjs into a 0600 curl config line and
+# appended to the request's own 0600 config: it is never in argv, in a shell
+# variable, or on a terminal. A server with no device for it (the open profile)
+# gets no credential at all.
+_remote_device_token_module() {
+  printf '%s' "${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}"
+}
+
+# _remote_endpoint_origin <endpoint> -> scheme://host[:port], whatever path it carried
+_remote_endpoint_origin() {
+  local url="$1" scheme rest
+  scheme="${url%%://*}"; rest="${url#*://}"
+  rest="${rest%%/*}"; rest="${rest##*@}"
+  printf '%s://%s' "$scheme" "$rest"
+}
+
+# _remote_has_device <endpoint> -> 0 when this install holds an approved device for that server
+_remote_has_device() {
+  local node doc id
+  node="$(agmsg_resolve_node)" || return 1
+  doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$1")" 2>/dev/null)" || return 1
+  id="$(_remote_device_field "$doc" '$.device_id')"
+  [ -n "$id" ]
+}
+
+# _remote_auth_append <url> <curl-config> [force] -> 0 sent or not needed, 1 a stated stop
+_remote_auth_append() {
+  local url="$1" cfg="$2" force="${3:-}" origin path node auth rc=0 out
+  case "$url" in *://*) ;; *) return 0 ;; esac
+  origin="${url%%://*}://$(printf '%s' "${url#*://}" | cut -d/ -f1)"
+  path="/${url#*://}"; path="/${path#*/}"
+  case "$path" in /v1/health*|/v1/device/*|/v1/token*) return 0 ;; esac
+  node="$(agmsg_resolve_node)" || return 0
+  auth="$(mktemp "${TMPDIR:-/tmp}/agmsg-auth.XXXXXX")" || return 1
+  out="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" curl-config "$origin" "$auth" ${force:+--force} 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    cat "$auth" >> "$cfg"
+  else
+    case "$out" in
+      *device_unapproved*) rc=0 ;;
+      *device_revoked*) echo "agmsg: this machine was removed from the account; it will not sync again until it is approved again." >&2 ;;
+      *device_expired*) echo "agmsg: this machine's approval expired from disuse; approve it again with: remote.sh reapprove <team>" >&2 ;;
+      *grant_missing*) echo "agmsg: this machine is not approved for this team; run: remote.sh reapprove <team>" >&2 ;;
+      *audience_mismatch*) echo "agmsg: the server answers to a different origin than the one this machine signed for." >&2 ;;
+      *rate_limited*) echo "agmsg: the server asked this machine to slow down; try again shortly." >&2 ;;
+      *) echo "agmsg: could not get an access token from the server." >&2 ;;
+    esac
+  fi
+  rm -f "$auth"
+  return "$rc"
+}
+
 # _remote_http_get_json <url> <team_id> <out_body_file> -> prints http_code
 # The team-scoped read routes take their team from the Agmsg-Team-ID header.
 # Nothing else is sent, because there is nothing else to send: this protocol
 # carries no credential at all (see cmd_connect).
 _remote_http_get_json() {
+  local code
+  code="$(_remote_http_get_json_once "$@")" || return $?
+  if [ "$code" = "401" ]; then
+    # One retry with a fresh token, never a loop.
+    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_get_json_once "$@")" || return $?
+  fi
+  printf '%s' "$code"
+}
+
+_remote_http_get_json_once() {
   local url="$1" team_id="$2" out_file="$3" cfg curl_output curl_status=0 \
     curl_err work_dir
   # One allocation, then the trap, then everything else inside it -- the same
@@ -683,6 +749,7 @@ _remote_http_get_json() {
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
   } > "$cfg"
+  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '000'; return 0; }
   # Same reason as the POST helper: discarding stderr leaves "000" as the only
   # thing anyone sees, and "000" is what this reports for every failure alike.
   # `pull` goes through here, so a failure on this path was as undiagnosable as
@@ -729,7 +796,16 @@ REMOTE_DEVICE_MACHINE_NAME=""
 # One request, no team header (the device routes have no team yet). The bearer,
 # when given, goes in the 0600 curl config file, never in argv.
 _remote_http_json_call() {
-  local method="$1" url="$2" body_file="$3" out_file="$4" bearer="${5:-}" team_header="${6:-}" \
+  local code
+  code="$(_remote_http_json_call_once "$@")" || return $?
+  if [ "$code" = "401" ]; then
+    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_json_call_once "$@")" || return $?
+  fi
+  printf '%s' "$code"
+}
+
+_remote_http_json_call_once() {
+  local method="$1" url="$2" body_file="$3" out_file="$4" team_header="${5:-}" \
     cfg curl_output curl_status=0 curl_err work_dir
   work_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-curl.XXXXXX")"
   trap "rm -rf $(printf '%q' "$work_dir")" EXIT INT TERM
@@ -746,9 +822,6 @@ _remote_http_json_call() {
       printf 'header = "Content-Type: application/json"\n'
       printf 'data = "@%s"\n' "$(_remote_curl_path "$body_file")"
     fi
-    if [ -n "$bearer" ]; then
-      printf 'header = "Authorization: Bearer %s"\n' "$(_remote_curl_quote "$bearer")"
-    fi
     if [ -n "$team_header" ]; then
       printf 'header = "Agmsg-Team-ID: %s"\n' "$(_remote_curl_quote "$team_header")"
     fi
@@ -756,6 +829,7 @@ _remote_http_json_call() {
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
   } > "$cfg"
+  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '000'; return 0; }
   if curl_output=$(curl -sS -o "$out_file" -w '%{http_code}' -K "$cfg" 2>"$curl_err"); then
     :
   else
@@ -846,10 +920,9 @@ _remote_device_pending_write() {
 # Idempotent on the server, so it is safe to repeat after a failure. A refusal
 # that says the address is gone (401, 410) returns 2: the saved copy is dead.
 _remote_device_activate() {
-  local origin="${1%/}" address="$2" secret out code
-  secret="${address##*/t/}"; secret="${secret%%/*}"
+  local origin="${1%/}" address="$2" out code
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
-  code="$(_remote_http_json_call POST "$origin/v1/device/activate" - "$out" "$secret")" || code="000"
+  code="$(_remote_http_json_call POST "$origin/v1/device/activate" - "$out")" || code="000"
   case "$code" in 200|204) ;; *) _remote_say_server_message "$(cat "$out" 2>/dev/null || true)" ;; esac
   rm -f "$out"
   case "$code" in
@@ -872,9 +945,16 @@ _remote_device_field() { _remote_json_field "$1" "$2" 2>/dev/null || true; }
 # either.
 
 _remote_device_identity_file() {
-  local key
-  key="$(printf '%s' "${1%/}" | agmsg_sha1)"
-  printf '%s' "$CRED_ROOT/device-identity.$2.${key:0:16}"
+  printf '%s' "$CONNECTION_ROOT/run/device/age.key"
+}
+
+# Makes this install's device keys when it has none (the same keys the approval
+# binds), so the age identity the bundle is sealed to exists on disk.
+_remote_escrow_ensure_device_key() {
+  local node
+  node="$(agmsg_resolve_node)" || return 1
+  AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" keys >/dev/null 2>&1 || {
+    echo "agmsg: could not make this machine's device key" >&2; return 1; }
 }
 
 # _remote_escrow_need_age <endpoint> <team> <with-history> <- 0 when age and
@@ -932,62 +1012,6 @@ _remote_escrow_error() {
   echo "agmsg: $what (HTTP $status${code:+, $code})." >&2
 }
 
-# _remote_escrow_device_recipient <origin> <team> prints the device recipient,
-# making the device key first when this machine has none for that server.
-_remote_escrow_device_recipient() {
-  local file scratch made
-  file="$(_remote_device_identity_file "$1" "$2")"
-  command -v age-keygen >/dev/null 2>&1 || {
-    echo "agmsg: key escrow needs age-keygen on PATH (install age)." >&2; return 1; }
-  if [ ! -s "$file" ]; then
-    mkdir -p "$CRED_ROOT" || return 1
-    # Made inside a private directory this call owns, then linked into place
-    # without replacing anything: two calls at once end with ONE key on disk, the
-    # winner's, and the loser reads it back. The key registered with the server
-    # is always the key that is on disk.
-    # Under the credential directory itself, so the link below stays on one
-    # filesystem however /tmp is mounted.
-    scratch="$(mktemp -d "$CRED_ROOT/.devkey.XXXXXX")" || return 1
-    chmod 700 "$scratch" 2>/dev/null || true
-    made=0
-    ( umask 077; age-keygen -o "$scratch/key" >/dev/null 2>&1 ) && made=1
-    if [ "$made" -eq 1 ]; then
-      chmod 600 "$scratch/key" 2>/dev/null || true
-      ln "$scratch/key" "$file" 2>/dev/null || true
-    fi
-    rm -rf "$scratch"
-    [ -s "$file" ] || { echo "agmsg: could not make this machine's device key" >&2; return 1; }
-  fi
-  age-keygen -y "$file" 2>/dev/null
-}
-
-# _remote_escrow_register_device <origin> <team> <address> <team-id>
-_remote_escrow_register_device() {
-  local origin="${1%/}" team="$2" address="$3" team_id="$4" recipient secret body out code label label_json
-  recipient="$(_remote_escrow_device_recipient "$origin" "$team")" || return 1
-  # The device's own name for itself: the machine name given, else this host's.
-  label="${REMOTE_DEVICE_MACHINE_NAME:-}"
-  if [ -z "$label" ]; then
-    label="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
-    label="$(printf '%s' "$label" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
-    [ -n "$label" ] || label="machine"
-  fi
-  label_json="$(_remote_sql "SELECT json_quote('$(_agmsg_sqlesc "$label")');")"
-  [ -n "$recipient" ] || { echo "agmsg: could not read this machine's device key" >&2; return 1; }
-  secret="${address##*/t/}"; secret="${secret%%/*}"
-  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
-  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
-  printf '{"team_id":"%s","device_pubkey":"%s","label":%s}' "$team_id" "$recipient" "$label_json" > "$body"
-  code="$(_remote_http_json_call POST "$origin/v1/devices" "$body" "$out" "$secret")" || code="000"
-  rm -f "$body"
-  case "$code" in
-    200|201) rm -f "$out"; return 0 ;;
-    409) rm -f "$out"
-      echo "agmsg: the server already holds a different device key for this machine's approval; nothing was installed." >&2; return 1 ;;
-    *) _remote_escrow_error "$code" "$out" "the server did not accept this machine's device key"; rm -f "$out"; return 1 ;;
-  esac
-}
-
 # _remote_escrow_local_epoch <team> -> prints the newest epoch number this machine holds
 _remote_escrow_local_epoch() {
   local snapshot_file snap epoch
@@ -1002,7 +1026,7 @@ _remote_escrow_local_epoch() {
 }
 
 # _remote_escrow_publish_epoch <team> <cfg> <origin> <address> <remote-team-id>
-# Registers the device key and sends the team's epochs the server does not hold
+# Sends the team's epochs the server does not hold
 # yet, oldest first, each with its own key and snapshot from this machine's key
 # chain. A run that stopped part way is finished by running it again, and with
 # nothing missing it sends the newest epoch once more as a repeat check: the
@@ -1011,7 +1035,6 @@ _remote_escrow_publish_epoch() {
   local team="$1" cfg="$2" origin="${3%/}" address="${4%/}" remote_team_id="$5" \
     local_epoch server_epoch next
   local_epoch="$(_remote_escrow_local_epoch "$team")" || return 1
-  _remote_escrow_register_device "$origin" "$team" "$address" "$remote_team_id" || return 1
   server_epoch="$(_remote_escrow_server_epoch "$address" "$remote_team_id")" || {
     echo "agmsg: could not ask the server which team key epochs it holds; nothing was sent." >&2; return 1; }
   next=$((server_epoch + 1))
@@ -1030,7 +1053,7 @@ _remote_escrow_send_epoch() {
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
   chmod 600 "$body"
-  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" > "$body" ) || {
+  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
     rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
   # The body holds the private key, so it is only ever read by the file the
   # request sends; what is compared with the server's answer comes from a
@@ -1039,7 +1062,7 @@ _remote_escrow_send_epoch() {
     rm -f "$body" "$out"; echo "agmsg: could not read the team key's public half; nothing was sent." >&2; return 1; }
   key_id="$(_remote_device_field "$meta" '$.key_id')"
   recipient="$(_remote_device_field "$meta" '$.recipient')"
-  code="$(_remote_http_json_call POST "$address/v1/keys/epochs" "$body" "$out" "" "$remote_team_id")" || code="000"
+  code="$(_remote_http_json_call POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id")" || code="000"
   rm -f "$body"
   case "$code" in
     201)
@@ -1094,7 +1117,7 @@ _remote_escrow_server_epoch() {
 _remote_escrow_open_bundle() {
   local team="$1" origin="${2%/}" address="${3%/}" remote_team_id="$4" out_file="$5" \
     identity_file resp code rc=0
-  _remote_escrow_register_device "$origin" "$team" "$address" "$remote_team_id" || return 1
+  _remote_escrow_ensure_device_key || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
   code="$(_remote_http_get_json "$address/v1/keys/bundle" "$remote_team_id" "$resp")" || code="000"
@@ -2230,7 +2253,7 @@ cmd_pull() {
     trap 'exit 143' TERM
     trap 'exit 130' INT
     trap 'exit 129' HUP
-    if _remote_escrow_open_bundle "$team" "${endpoint%%/t/*}" "$endpoint" "$team_id" "$key_dir/bundle"; then
+    if _remote_escrow_open_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$team_id" "$key_dir/bundle"; then
       key_bundle="$key_dir/bundle"
     else
       echo "agmsg: --sync fetch could not get the team key before starting, so it cannot read the sealed roster snapshot." >&2
@@ -2391,7 +2414,7 @@ cmd_pull() {
   local escrow_refused=0
   if [ "$device_pulled" -eq 1 ] && [ "$binding_cipher" = "age-v1" ] && ! _remote_holds_current_key "$team" "$cfg" \
       && _remote_server_lists_feature "$device_origin" key-escrow; then
-    if _remote_escrow_install_bundle "$team" "${endpoint%%/t/*}" "$endpoint" "$pulled_id"; then
+    if _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$pulled_id"; then
       echo "The team key came from the server's escrow."
     else
       escrow_refused=1
@@ -2502,12 +2525,9 @@ cmd_escrow_publish() {
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
   remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
-  case "$endpoint" in
-    */t/*) ;;
-    *) echo "agmsg: team '$team' was not connected by device approval; there is no key to send." >&2; exit 1 ;;
-  esac
+  _remote_has_device "$endpoint" || { echo "agmsg: team '$team' was not connected by device approval; there is no key to send." >&2; exit 1; }
   _remote_validate_endpoint "$endpoint" || exit 1
-  _remote_escrow_publish_epoch "$team" "$cfg" "${endpoint%%/t/*}" "$endpoint" "$remote_team_id" || exit 1
+  _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || exit 1
   echo "The team key is on the server."
   _remote_sync_engine_start "$team" || { echo "agmsg: the sync engine did not start; see remote.sh status $team" >&2; exit 1; }
   echo "Sync engine start requested (remote.sh status $team confirms)."
@@ -2537,10 +2557,7 @@ cmd_escrow_sync() {
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
-  case "$endpoint" in
-    */t/*) ;;
-    *) exit 0 ;;   # not a device-approved team: nothing to keep in step
-  esac
+  _remote_has_device "$endpoint" || exit 0   # not a device-approved team: nothing to keep in step
   _remote_validate_endpoint "$endpoint" || exit 1
   [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ] || exit 0
   remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
@@ -2556,7 +2573,7 @@ cmd_escrow_sync() {
       echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; exit 1; }
     if [ "$server_epoch" -gt "$local_epoch" ]; then
       echo "agmsg: another machine rotated the team key; installing the new key. Queued messages are kept and will be sent under it." >&2
-      _remote_escrow_install_bundle "$team" "${endpoint%%/t/*}" "$endpoint" "$remote_team_id" >/dev/null || {
+      _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" >/dev/null || {
         echo "agmsg: could not install the new team key; the paused messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2; exit 1; }
       exit 10
     fi
@@ -2569,7 +2586,7 @@ cmd_escrow_sync() {
   server_epoch="$(_remote_escrow_server_epoch "$endpoint" "$remote_team_id")" || {
     echo "agmsg: could not ask the server about the team key; nothing was sent and this will be tried again." >&2; exit 1; }
   [ "$server_epoch" -gt 0 ] || exit 0
-  _remote_escrow_publish_epoch "$team" "$cfg" "${endpoint%%/t/*}" "$endpoint" "$remote_team_id" || {
+  _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
     echo "agmsg: the server's copy of the team key could not be updated; queued messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-sync $(agmsg_shq "$team")" >&2; exit 1; }
 }
 
@@ -2584,15 +2601,12 @@ cmd_escrow_install() {
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
   remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
-  case "$endpoint" in
-    */t/*) ;;
-    *) echo "agmsg: team '$team' was not pulled by device approval; there is no server key to fetch." >&2; exit 1 ;;
-  esac
+  _remote_has_device "$endpoint" || { echo "agmsg: team '$team' was not pulled by device approval; there is no server key to fetch." >&2; exit 1; }
   _remote_validate_endpoint "$endpoint" || exit 1
   if [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" != "age-v1" ]; then
     echo "agmsg: team '$team' is not an encrypted team; there is no key to fetch." >&2; exit 1
   fi
-  _remote_escrow_install_bundle "$team" "${endpoint%%/t/*}" "$endpoint" "$remote_team_id" || exit 1
+  _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || exit 1
 }
 
 cmd_unlock() {
@@ -3886,7 +3900,7 @@ cmd_connect() {
   # made that claim unconditionally, from a function that could not fail.
   # The team's key goes to the server before anything is sent under it.
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then
-    if ! _remote_escrow_publish_epoch "$team" "$cfg" "${endpoint%%/t/*}" "$endpoint" "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"; then
+    if ! _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"; then
       echo "agmsg: the remote binding was recorded, but the team key was not sent and no sync engine was started." >&2
       echo "agmsg: run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-publish $(agmsg_shq "$team")" >&2
       exit 1
