@@ -1,3 +1,4 @@
+import { enforceDefaultDeny } from "./auth-class.js";
 import Fastify, {
   type FastifyInstance,
   type FastifyReply,
@@ -127,6 +128,8 @@ export function createApp(
     },
     bodyLimit: MAX_REQUEST_BYTES,
   });
+
+  enforceDefaultDeny(app, config.profile);
 
   if (config.profile === "accounts") {
     // No bare /v1 data route exists here: a device reaches the data plane only
