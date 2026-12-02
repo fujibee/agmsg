@@ -80,6 +80,12 @@ fi
 # include where sqlite3 lives (systemd --user has no ~/.local/bin). Say so
 # plainly rather than letting every sqlite3 call below fail as "could not be
 # read". `agmsg daemon enable` records the directories into the unit's PATH.
+# The directories the last `agmsg daemon start` recorded are tried before giving up.
+if ! command -v sqlite3 >/dev/null 2>&1 && [ -f "$SKILL_DIR/scripts/lib/daemon-tools.sh" ]; then
+  # shellcheck source=../lib/daemon-tools.sh
+  . "$SKILL_DIR/scripts/lib/daemon-tools.sh"
+  agmsg_daemon_extend_path "$SKILL_DIR"
+fi
 if ! command -v sqlite3 >/dev/null 2>&1; then
   echo "agmsgd-launch: sqlite3 not found on PATH (searched: ${PATH:-<empty>}); run 'agmsg daemon enable' again so the service is registered with a PATH that includes it" >&2
   exit 0

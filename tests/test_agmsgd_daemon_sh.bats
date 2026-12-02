@@ -1672,3 +1672,87 @@ EOS
   grep -Fq "sudo cp '$kept' '$UNIT'" <<<"$output"
   cmp -s "$kept" "$TEST_SKILL_DIR/old-unit"
 }
+
+# --- a minimal PATH (cron, a resident manager, a bare `env -i`) --------------------------------
+#
+# A scheduler's PATH is /usr/bin:/bin, where the user's own sqlite3 and node (in ~/.local/bin or
+# a version manager's directory) are not. `agmsg daemon start` used to fail there with "could not
+# bring run/install.db up to date" (sqlite3 rc=127). It now finds them the way the last start did.
+
+# _minimal_path: a directory of links to everything in /usr/bin and /bin EXCEPT sqlite3 and node,
+# so a command can run with a PATH that has the system tools and not the user's.
+_minimal_path() {
+  local dir="$BATS_TEST_TMPDIR/minpath" f b
+  mkdir -p "$dir"
+  for f in /usr/bin/* /bin/*; do
+    b="${f##*/}"
+    case "$b" in sqlite3|node) continue ;; esac
+    [ -e "$dir/$b" ] || ln -s "$f" "$dir/$b" 2>/dev/null || true
+  done
+  printf '%s' "$dir"
+}
+
+# _user_tools <dir>: links to this machine's real sqlite3 and node inside <dir>.
+_user_tools() {
+  mkdir -p "$1"
+  ln -sf "$(command -v sqlite3)" "$1/sqlite3"
+  ln -sf "$(command -v node)" "$1/node"
+}
+
+@test "tools on a minimal PATH: the usual user directory is searched, after the system's own" {
+  local min home; min="$(_minimal_path)"; home="$BATS_TEST_TMPDIR/home"
+  _user_tools "$home/.local/bin"
+  run env -i PATH="$min" HOME="$home" bash -c '
+    . "$1/lib/daemon-tools.sh"
+    ! command -v sqlite3 >/dev/null || exit 90
+    agmsg_daemon_extend_path "$2"
+    printf "%s\n%s\n%s\n" "$(command -v sqlite3)" "$(command -v node)" "$PATH"' _ "$SCRIPTS" "$TEST_SKILL_DIR"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | sed -n 1p)" = "$home/.local/bin/sqlite3" ]
+  [ "$(printf '%s\n' "$output" | sed -n 2p)" = "$home/.local/bin/node" ]
+  case "$(printf '%s\n' "$output" | sed -n 3p)" in "$min":*) ;; *) return 1 ;; esac
+}
+
+@test "tools on a minimal PATH: the directories the last start recorded are used, and so is the recorded node" {
+  local min home other; min="$(_minimal_path)"; home="$BATS_TEST_TMPDIR/nohome"; other="$BATS_TEST_TMPDIR/elsewhere"
+  mkdir -p "$home" "$TEST_SKILL_DIR/run"
+  _user_tools "$other/sqlite-dir"
+  mkdir -p "$other/node-dir"; ln -sf "$(command -v node)" "$other/node-dir/node"
+  # sqlite3 comes from the record; node from the node_path install.db holds
+  printf '%s\n' "$other/sqlite-dir" > "$TEST_SKILL_DIR/run/agmsgd-tool-path"
+  rm "$other/sqlite-dir/node"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE meta SET install_id = 'tools-test', node_path = '$other/node-dir/node';"
+  run env -i PATH="$min" HOME="$home" bash -c '
+    . "$1/lib/daemon-tools.sh"
+    agmsg_daemon_extend_path "$2"
+    printf "%s\n%s\n" "$(command -v sqlite3)" "$(command -v node)"' _ "$SCRIPTS" "$TEST_SKILL_DIR"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | sed -n 1p)" = "$other/sqlite-dir/sqlite3" ]
+  [ "$(printf '%s\n' "$output" | sed -n 2p)" = "$other/node-dir/node" ]
+}
+
+@test "daemon.sh start with no sqlite3 anywhere: a stated line, exit 1, and nothing changed" {
+  local min home; min="$(_minimal_path)"; home="$BATS_TEST_TMPDIR/emptyhome"; mkdir -p "$home"
+  _seed_install_db
+  local before; before="$(sqlite3 "$TEST_SKILL_DIR/run/install.db" '.dump')"
+  run env -i PATH="$min" HOME="$home" bash "$DAEMON" start
+  [ "$status" -eq 1 ]
+  grep -Fq 'sqlite3 was not found' <<<"$output"
+  grep -Fq 'Nothing was changed' <<<"$output"
+  refute grep -Fq 'checking for meta column' <<<"$output"
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" '.dump')" = "$before" ]
+}
+
+@test "daemon.sh start under a minimal PATH finds the user's sqlite3 and node, starts, and records their directories" {
+  local min home; min="$(_minimal_path)"; home="$BATS_TEST_TMPDIR/home2"
+  _user_tools "$home/.local/bin"
+  _seed_install_db
+  _write_completion_record
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE meta SET node_path = NULL, node_version = NULL;"
+  _run_with_deadline 20 env -i PATH="$min" HOME="$home" bash "$DAEMON" start
+  refute grep -Fq 'could not bring run/install.db up to date' <<<"$output"
+  _assert_start_result 'running'
+  grep -Fq "$home/.local/bin" "$TEST_SKILL_DIR/run/agmsgd-tool-path"
+  env -i PATH="$min" HOME="$home" bash "$DAEMON" stop >/dev/null 2>&1 || true
+}
