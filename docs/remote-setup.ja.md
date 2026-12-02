@@ -279,13 +279,13 @@ connectとpullが同期エンジンをすでに起動している。数秒待っ
 | 同上 | あり | オンデマンド | agmsgd がチームごとに約 1 分ごとに 1 往復。send と inbox は自分で取得 |
 | サービスマネージャーのないマシン(最小構成の Linux、systemd なしの WSL2)、または standalone を選んだ場合 | なし | エンジン | セッションと一緒に起動する standalone のエンジン |
 | 同上 | なし | オンデマンド | `remote.sh fetch`。send、inbox、あればホスト自身のスケジューラが実行 |
-| システムサービスとして動く常時稼働ホスト | あり(`agmsg daemon enable --system` と同期モード `agmsgd`) | オンデマンド | agmsgd の定期往復と、send / inbox |
+| システムサービスとして動く常時稼働ホスト | あり(`agmsg daemon enable` と同期モード `agmsgd`) | オンデマンド | agmsgd の定期往復と、send / inbox |
 
 ### モード
 
 `remote.sh sync mode` で表示します: `agmsgd` または `standalone`。
 
-- 新規インストールは `agmsgd` に設定されます。すでにチームを同期しているインストールは、更新しても `standalone` のままで、勝手には動きません。
+- 新規インストールは `agmsgd` に設定されます。更新は、`standalone` だったインストールを自分で `agmsgd` に引き継ぎ、そのことを 1 行で表示します。agmsgd がまだ動いていなければ、更新は完了し、モードは `standalone` のままで、残りの手順が表示されます(agmsgd が動いてから `remote.sh sync mode agmsgd`)。それまでは今動いているエンジンがそのまま動きます。`remote.sh sync mode standalone` で自分で選んだ standalone は、更新では維持されます(更新がそう表示し、変え方も示します)。エンジンを自分で動かし続けたい場合は、そのコマンドを一度実行してください。`remote.sh sync mode agmsgd` でその選択は終わります。
 - `remote.sh sync mode agmsgd` でエンジンを agmsgd に引き継ぎます。動いているエンジンを止め、こちらが持つ起動設定を無効にします。順序は安全な順で、終えられない手順があれば残りを表示します。もう一度実行すれば続きを終えます。agmsgd モードでは、ほかの方法で起動したエンジンは終了します。
 - `remote.sh sync mode standalone` で戻せます。agmsgd は自分が起動したエンジンを終了し、あとは `remote.sh sync start <team>` で起動します。引き継ぎで無効にした起動設定は表示されるので、再度有効にできます。
 - agmsgd モードの `remote.sh sync status|start|stop|restart <team>` は、agmsgd の状態を読むか依頼を残すだけで、自分ではエンジンを起動しません。
@@ -298,7 +298,7 @@ connectとpullが同期エンジンをすでに起動している。数秒待っ
 
 常時稼働ホストのエージェントは、読み取りだけの確認 `sudo -n true` で分かれます。
 
-- 通り、かつ Linux で systemd のシステムマネージャーに届く場合: エージェント自身が `agmsg daemon enable --system` を実行します。システムユニットのディレクトリに書ければ、そのまま登録されます。root 用の1行が表示された場合は、その1行を実行してから、もう一度 `agmsg daemon enable --system` でインストール済みのユニットを受け入れます。以後 agmsgd はシステムユニットとして動きます。
+- 通り、かつ Linux で systemd のシステムマネージャーに届く場合: エージェント自身が `agmsg daemon enable` を実行し、root か、その sudo でシステムユニットが登録されます。(以下は、ユニットのディレクトリに書けない場合の旧手順です。)システムユニットのディレクトリに書ければ、そのまま登録されます。root 用の1行が表示された場合は、その1行を実行してから、もう一度 `agmsg daemon enable --system` でインストール済みのユニットを受け入れます。以後 agmsgd はシステムユニットとして動きます。
 - 通らない場合、Linux でない場合、または systemd のシステムマネージャーに届かない場合(sudo はあるが systemd のないコンテナなど): sudo もシステムユニットも使いません。ホスト自身のスケジューラが、5 分以内の間隔で `agmsg daemon start` を実行します。agmsgd が止まっていれば起動し、受信箱は読みません。
 - どちらにも当てはまらず、マシンに届くスケジューラもないホスト(作り直されるコンテナで、ジョブ実行の仕組みがない場合): エージェントが毎セッションの最初に `agmsg daemon start` を実行します。メッセージは、コンテナと agmsgd が動いている間はすぐに届き、そうでなければこれを実行する次のセッションで届きます。
 
