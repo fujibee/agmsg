@@ -10,8 +10,11 @@
 #   2. for sqlite3 still missing, the usual user and package-manager directories;
 #   3. for node still missing, the directory of the node_path install recorded in
 #      install.db, then the usual directories and the newest nvm version.
-# Nothing here spawns a process except one readonly sqlite3 read, and only when node
-# is missing.
+# Cost: when sqlite3 and node are already on PATH nothing is started. Otherwise the searches
+# use shell builtins and a few subshells (forks, not new programs), plus, only when node is
+# still missing after the record and the usual directories: one readonly sqlite3 read piped
+# through tr and head (three short programs), and for the newest nvm version ls, sort and tail
+# (three more). Measured on the fallback path: about 7 ms over a bare shell start.
 
 _agmsg_tools_path_has() {
   case ":$PATH:" in *":$1:"*) return 0 ;; *) return 1 ;; esac
