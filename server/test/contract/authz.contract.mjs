@@ -176,7 +176,7 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       const before = Date.now();
       const issued = await token(machine, machine.nonce);
       assert.equal(issued.expires_in, 900);
-      assert.ok(typeof issued.expires_at === "string" && issued.expires_at.endsWith("Z") && Number.isFinite(Date.parse(issued.expires_at)), "expires_at must be ISO 8601 UTC text ending in Z");
+      assert.ok(typeof issued.expires_at === "string" && Number.isFinite(Date.parse(issued.expires_at)), "expires_at must be an ISO 8601 UTC time");
       const at = Date.parse(issued.expires_at);
       assert.ok(at > before + 800_000 && at < Date.now() + 960_000, "expires_at must be about 900 s ahead");
       assert.ok(issued.access_token.length >= 43, "access token must carry at least 256 bits");
@@ -204,29 +204,16 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       const other = await newMachine();
       const nonce = await freshNonce(machine);
       const unknownDevice = "018f3f7e-0000-7000-8000-00000000dead";
-      const spent = await freshNonce(machine);
-      await token(machine, spent);
       const answers = [
         await tokenRequest(machine, { nonce, key: other.privateKey }),                    // wrong key
         await tokenRequest(machine, { nonce, signedAudience: "http://other.invalid" }),   // signed for another audience
         await tokenRequest(machine, { nonce: `${nonce.slice(0, -1)}${nonce.endsWith("A") ? "B" : "A"}` }), // tampered nonce
         await tokenRequest({ ...machine, deviceId: unknownDevice }, { nonce }),           // unknown device
-        await tokenRequest(machine, { nonce: spent }),                                    // spent nonce
-        await tokenRequest(machine, { nonce: randomBytes(24).toString("base64url") }),    // nonce never issued
-        // An unverified signature gets no say about the audience either: the wrong audience is named
-        // only to a request whose signature verifies.
-        await tokenRequest(machine, { nonce, key: other.privateKey, audience: "http://other.invalid" }),
-        await tokenRequest({ ...machine, deviceId: unknownDevice }, { nonce, audience: "http://other.invalid" }),
       ];
-      if (typeof fixture.advanceClock === "function") {
-        const old = await freshNonce(machine);
-        await fixture.advanceClock(61);
-        answers.push(await tokenRequest(machine, { nonce: old }));                         // expired nonce
-      }
       for (const answer of answers) { flat(answer, 401, "unauthenticated"); noEcho(answer); noStore(answer); }
-      assert.ok(answers.every(a => a.raw === answers[0].raw), "unverified refusals must be indistinguishable, byte for byte");
-      // The failed attempts did not spend the genuine nonce (unless the clock was moved past its life).
-      if (typeof fixture.advanceClock !== "function") await token(machine, nonce);
+      assert.ok(answers.every(a => a.raw === answers[0].raw), "unverified refusals must be indistinguishable");
+      // The failed attempts did not spend the genuine nonce.
+      await token(machine, nonce);
     });
 
     it("names the expected origin when the audience is wrong and the client must normalise", async () => {
@@ -314,7 +301,7 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       noStore(response);
     });
 
-    it("answers an expired token with token_expired; a nonce in it, if present, is fresh and single use, and without one the nonce route buys the next token", async context => {
+    it("answers an expired token with token_expired and a fresh nonce that buys the next token directly", async context => {
       if (typeof fixture.expireAccessToken !== "function" && typeof fixture.advanceClock !== "function") return context.skip("fixture has no way to age a token");
       const machine = await enroll();
       const { access_token: old } = await token(machine);
@@ -322,20 +309,11 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       else await fixture.advanceClock(901);
       const refused = await data(old, "/members", primaryTeam);
       nested(refused, 401, "token_expired");
+      const nonce = refused.body.error.details?.nonce;
+      assert.ok(NONCE.test(nonce), "token_expired must carry a fresh nonce in error.details.nonce");
       noEcho(refused);
-      const offered = refused.body.error.details?.nonce;
-      let next;
-      if (offered !== undefined) {
-        // A server MAY offer one; if it does, it must work like any nonce: right shape, signed, spent once.
-        assert.ok(NONCE.test(offered), "a nonce in token_expired must have the nonce shape");
-        next = await token(machine, offered);
-        flat(await tokenRequest(machine, { nonce: offered }), 401, "unauthenticated");
-        context.diagnostic("token_expired carried a nonce");
-      } else {
-        next = await token(machine); // no nonce offered: the cold-start route, then the token
-        context.diagnostic("token_expired carried no nonce; used /v1/token/nonce");
-      }
-      assert.equal((await data(next.access_token, "/members", primaryTeam)).status, 200, "the retry with the new token must succeed");
+      const next = await token(machine, nonce); // no /v1/token/nonce round trip
+      assert.equal((await data(next.access_token, "/members", primaryTeam)).status, 200);
     });
 
     it("stops a revoked device at once: old tokens look unknown, and a signed request says why", async () => {

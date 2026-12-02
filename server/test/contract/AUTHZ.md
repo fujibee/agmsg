@@ -20,8 +20,8 @@ Needs Node 22+, no package dependency. Run only against a disposable deployment.
 
 - **Signed bytes** (`authz.bytes.mjs`, pinned by `authz-vectors.json`): token `agmsg-token-v1\n<audience>\n<device_id>\n<nonce>`; epoch `agmsg-epoch-v1\n<team_id>\n<epoch>\n<key_id>\n<hex sha256 of the snapshot bytes as sent>`; grant add `agmsg-grant-add-v1\n<audience>\n<device_id>\n<nonce>\n<team ids sorted, comma joined>`.
 - **Audience** is the lowercase origin: no default port, no path, no trailing slash. The client sends the audience it signed; a different string gets 401 `audience_mismatch` with `expected_audience`.
-- **Before the signature verifies** every refusal (unknown device, wrong key, wrong audience in the signed bytes, tampered, spent, expired or never-issued nonce) is one identical 401 `unauthenticated`, byte for byte. That includes a request whose signature does not verify but names the wrong audience: `audience_mismatch` is only for a request whose signature verifies over the audience it sent. After it verifies, `/v1/token` may answer 401 `device_revoked`, `device_expired` or `grant_missing`.
-- **Data routes** answer a missing, malformed, unknown, or revoked-device token with one identical nested 401 `unauthenticated`; an expired token with 401 `token_expired`; the response MAY carry `error.details.nonce`, and if it does the nonce is fresh, single use and good for 60 s at `/v1/token`, and if it does not the client calls `POST /v1/token/nonce` (the suite checks whichever the server does); a team outside the grants with the same 404 as a nonexistent team (header and path binding).
+- **Before the signature verifies** every refusal (unknown device, wrong key, wrong audience in the signed bytes, tampered, spent or expired nonce) is one identical 401 `unauthenticated`. After it verifies, `/v1/token` may answer 401 `device_revoked`, `device_expired` or `grant_missing`.
+- **Data routes** answer a missing, malformed, unknown, or revoked-device token with one identical nested 401 `unauthenticated`; an expired token with 401 `token_expired` and `error.details.nonce`; a team outside the grants with the same 404 as a nonexistent team (header and path binding).
 - **Grant add** for an existing device: `POST /v1/device/code {client_id, device_id, nonce, audience, team_ids, sig}`, same approval, no keys, same `device_id` back. While grants are the whole org it is accepted and changes nothing.
 - **Removed**: `/t/<secret>/...`, `POST /v1/devices`, `POST /v1/device/activate` answer 404.
 
@@ -39,14 +39,4 @@ Proposed here and open for review: `audience` in the token body, `expected_audie
 node server/test/contract/authz.run.mjs --base-url http://127.0.0.1:18791 --fixture-module server/test/contract/authz.stub.fixture.mjs
 ```
 
-## Keys on Bearer
-
-`authz-keys.contract.mjs` (runner `authz-keys.run.mjs`) is the key-escrow contract on the same credential: `GET /v1/keys/bundle` and `POST /v1/keys/epochs` take `Authorization: Bearer` + `Agmsg-Team-ID`; there is no `/t/<secret>` path and no `POST /v1/devices` (the recipient is bound at approval, and a device that is not approved is simply unauthenticated).
-
-**Epoch body**: strict `{epoch, key_id, identity, recipient, snapshot_b64, sig}`. `snapshot_b64` is the standard base64 of the snapshot's JSON text, the exact bytes the client signed; the server hashes the decoded bytes and parses them for validation (not base64 or not JSON: 400 `bad_request`; the old object-valued `snapshot` field is not accepted). `sig` is base64url of the 64-byte Ed25519 signature by the device key over `agmsg-epoch-v1\n<team_id>\n<epoch>\n<key_id>\n<hex sha256 of the decoded snapshot bytes>`. The signature covers the bytes as sent, not the content: the same snapshot re-serialised after signing (pretty-printed, other key order) fails with 403 `signature_invalid`, as does any change of content, another device's key, or a signature over different bytes. A missing or malformed `sig` is 400 `bad_request`. Clients should send the repository's canonical JSON (`canonicalJson`) so every digest stays stable, but the server does not require it. `authz-vectors.json` `epoch_as_sent` pins a snapshot with nested objects, numeric keys, non-ASCII text, an astral character and edge-case numbers, the bytes sent, their sha256, the signature, and the different signature the canonical re-encoding of the same content needs. The bundle returned by `GET /v1/keys/bundle` stays the existing canonical handoff JSON.
-
-The bundle is sealed only to the recipient bound at approval, so two devices of one team each get their own copy.
-
-Fixture: `{audience, primary, second, doomed, foreign, newEpoch, openSealed, sealMessage, revokeDevice({deviceId}), fenceEpoch({teamId, keyId}), dispose}` where each device is `{deviceId, teamId, signPrivateKey (Node KeyObject), devicePubkey, deviceIdentity, label}`. `primary`, `second` and `doomed` belong to the primary team (`doomed` is revoked mid-run); `foreign` belongs to another owner's team. The old capability-URL files stay until both servers have moved.
-
-`authz-stub.test.mjs` runs both suites against the stub and checks nine mutations fail them; `authz-vectors.test.mjs` pins the signed bytes.
+Keys routes (Bearer, signed epochs) follow in the keys contract.
