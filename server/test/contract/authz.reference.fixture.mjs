@@ -32,6 +32,7 @@ export async function createFixture({ baseUrl }) {
     }
     return {
       audience: normalizeAudience(baseUrl),
+      perDeviceGrants: true,
       teams: { primary: { teamId: primaryTeam }, foreign: { teamId: foreignTeam } },
       async newRecipient() { return identityToRecipient(await generateX25519Identity()); },
       async approveGrant({ userCode, decision, teamIds }) {

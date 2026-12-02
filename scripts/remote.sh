@@ -1026,6 +1026,21 @@ _remote_credential_say() {
   esac
 }
 
+# _remote_default_sync_kind -> fetch on an always-on host (the terminal recorded for this install is
+# a host terminal, host=1 in its manifest), engine everywhere else. --sync overrides it.
+_remote_default_sync_kind() {
+  local t="" conf line
+  IFS= read -r t < "$SKILL_DIR/run/install-terminal" 2>/dev/null || true
+  case "$t" in ''|*[!a-z0-9-]*) echo engine; return 0 ;; esac
+  conf="$SCRIPT_DIR/drivers/terminals/$t/terminal.conf"
+  if [ -f "$conf" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ "$line" = "host=1" ] && { echo fetch; return 0; }
+    done < "$conf"
+  fi
+  echo engine
+}
+
 # _remote_old_binding <team> succeeds when the team is bound by an address that still carries a
 # path (the form of an earlier credential scheme) and holds no approved device at that server:
 # the server answers such a binding with 404 until this machine is approved again.
@@ -1273,11 +1288,48 @@ _remote_device_machine_label() {
       return 1
     fi
   else
-    machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
-    machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
-    [ -n "$machine" ] || machine="machine"
+    # The name this install used when it was last approved; a second install on the same host
+    # keeps its own name that way instead of colliding with the first one's host name.
+    machine=""
+    local kept="$CONNECTION_ROOT/run/device-machine-name"
+    if [ -e "$kept" ] || [ -L "$kept" ]; then
+      # A record that is there but cannot be used is said, not skipped: the host name would be
+      # taken instead, and that is the collision the record exists to avoid.
+      if [ -f "$kept" ] && [ -r "$kept" ] && IFS= read -r machine < "$kept" 2>/dev/null \
+         && [ -n "$machine" ] && [ "${#machine}" -le 128 ]; then
+        case "$machine" in
+          *[[:cntrl:]]*) machine="" ;;
+          *) [ "$machine" = "${machine#"${machine%%[![:space:]]*}"}" ] && [ "$machine" = "${machine%"${machine##*[![:space:]]}"}" ] || machine="" ;;
+        esac
+      else
+        machine=""
+      fi
+      if [ -z "$machine" ]; then
+        echo "agmsg: the saved machine name ($kept) cannot be used; the host name is taken instead. Pass --machine-name <name> to choose, or remove that file." >&2
+      fi
+    fi
+    if [ -z "$machine" ]; then
+      machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
+      machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
+      [ -n "$machine" ] || machine="machine"
+    fi
   fi
   printf '%s' "$machine"
+}
+
+# _remote_device_machine_remember <name> -> keeps the name an approval was made under.
+# The approval has already succeeded when this runs, so a failure to save is stated and does not
+# fail the command: the next approval would take the host name unless --machine-name is passed.
+_remote_device_machine_remember() {
+  local name="$1" file="$CONNECTION_ROOT/run/device-machine-name"
+  if [ -d "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; } \
+     || ! { [ -d "$CONNECTION_ROOT/run" ] || mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null; } \
+     || ! printf '%s\n' "$name" > "$file.tmp.$$" 2>/dev/null \
+     || ! mv -f "$file.tmp.$$" "$file" 2>/dev/null; then
+    rm -f "$file.tmp.$$" 2>/dev/null || true
+    echo "agmsg: this machine is approved, but its name could not be saved ($file); the next approval will use the host name unless you pass --machine-name '$name'." >&2
+  fi
+  return 0
 }
 
 # _remote_device_approve <origin> <team> <position> [<team-id>] -> sets REMOTE_DEVICE_ADDRESS
@@ -1321,6 +1373,7 @@ _remote_device_approve() {
   fi
   rm -f "$body"
   _remote_device_adopt "$origin" "$team" || return 1
+  _remote_device_machine_remember "$machine"
 }
 
 # _remote_device_failure_file -> prints a fresh temp file for the engine to name a
@@ -2056,7 +2109,7 @@ _remote_resolve_team_id() {
 
 # The other half of connect: this machine takes a team it does not have.
 cmd_pull() {
-  local endpoint="" team_id="" team="" sync_kind="engine" positional=()
+  local endpoint="" team_id="" team="" sync_kind="" positional=() orig_args=("$@")
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
@@ -2070,6 +2123,7 @@ cmd_pull() {
       *) positional+=("$1"); shift ;;
     esac
   done
+  [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
   : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--team-id <uuid>] [--sync fetch|engine] <team>}"
   _remote_validate_endpoint "$endpoint" || exit 1
@@ -2205,7 +2259,22 @@ cmd_pull() {
   fi
   if [ "$bootstrap_status" -ne 0 ]; then
     _remote_device_drop_if_refused "$failure_file"
+    local refused_code=""
+    if [ -n "$failure_file" ] && [ -s "$failure_file" ]; then IFS= read -r refused_code < "$failure_file" || true; fi
     [ -z "$failure_file" ] || rm -f "$failure_file"
+    if [ "$refused_code" = 404 ] && [ "$device_pulled" -eq 1 ] && [ -z "${AGMSG_PULL_GRANT_TRIED:-}" ]; then
+      # The machine is approved but the team is not allowed for it yet: ask for that now (the
+      # owner approves in the browser), then run this same pull again once.
+      echo "agmsg: this machine is not allowed to use that team yet; asking for it now." >&2
+      if bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$(_remote_endpoint_display "$device_origin")" --team-id "$team_id" "$team" >/dev/null; then
+        AGMSG_PULL_GRANT_TRIED=1 exec bash "$SCRIPT_DIR/remote.sh" pull "${orig_args[@]}"
+      fi
+    fi
+    if [ "$refused_code" = 404 ] && [ "$device_pulled" -eq 1 ]; then
+      echo "agmsg: this machine is approved at $(_remote_endpoint_display "$device_origin"), but the server has no team with that id for it." >&2
+      echo "  If the team exists, it has not been allowed for this machine yet. Allow it, then pull again:" >&2
+      echo "    bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") grant-add --endpoint $(agmsg_shq "$(_remote_endpoint_display "$device_origin")") --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")" >&2
+    fi
     echo "agmsg: pull failed" >&2; exit 1
   fi
   [ -z "$failure_file" ] || rm -f "$failure_file"
@@ -3557,7 +3626,7 @@ cmd_connect() {
   # the permission (docs/design/remote-sync.md). The team_id and every
   # member_id were minted locally at team creation; the server records what it
   # is sent and never originates a team.
-  local endpoint="" team="" e2ee=0 plain=0 with_history="" sync_kind="engine" positional=()
+  local endpoint="" team="" e2ee=0 plain=0 with_history="" sync_kind="" positional=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
@@ -3575,6 +3644,7 @@ cmd_connect() {
   if [ "$e2ee" -eq 1 ] && [ "$plain" -eq 1 ]; then
     echo "agmsg: --e2ee and --plain are opposites; pass at most one" >&2; exit 1
   fi
+  [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
   : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
   # Decided by the address alone, before any request, for --e2ee too: sealed
@@ -6193,6 +6263,7 @@ cmd_reapprove() {
   _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body" || { rm -f "$body"; exit 1; }
   rm -f "$body"
   _remote_device_adopt "$origin" "$team" || exit 1
+  _remote_device_machine_remember "$machine"
   if [ "$endpoint" != "$origin" ]; then
     # An address stored with a path is the old form; the server's own address replaces it.
     bash "$SCRIPT_DIR/remote.sh" set-endpoint --endpoint "$origin" "$team" >/dev/null || {
@@ -6209,16 +6280,34 @@ cmd_reapprove() {
 # Asks the server to let this machine's existing device use one more team, with the same
 # approval page and no new keys: the request is signed with the device key.
 cmd_grant_add() {
-  local team="${1:-}" cfg endpoint origin team_id body
-  [ $# -eq 1 ] && [ -n "$team" ] || { echo "agmsg: usage: remote.sh grant-add <team>" >&2; exit 1; }
+  local team="" cfg endpoint="" origin team_id="" body bound=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
+      --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
+      --team-id) team_id="${2:?--team-id requires a value}"; shift 2 ;;
+      --team-id=*) team_id="${1#--team-id=}"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh grant-add [--endpoint <url> --team-id <id>] <team>" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh grant-add [--endpoint <url> --team-id <id>] <team>" >&2; exit 1; }; team="$1"; shift ;;
+    esac
+  done
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh grant-add [--endpoint <url> --team-id <id>] <team>" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
-  cfg="$(_remote_team_config "$team")"
-  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
-  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
-  team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
-  if [ -z "$endpoint" ] || [ "$endpoint" = "null" ] || [ -z "$team_id" ] || [ "$team_id" = "null" ]; then
-    echo "agmsg: team '$team' has no remote binding; connect or pull it first." >&2
-    exit 1
+  if [ -n "$endpoint" ] || [ -n "$team_id" ]; then
+    # A team this machine does not hold yet: the server address and the team id come from the caller.
+    { [ -n "$endpoint" ] && [ -n "$team_id" ]; } || { echo "agmsg: --endpoint and --team-id go together" >&2; exit 1; }
+    case "$team_id" in *[!0-9A-Fa-f-]*) echo "agmsg: --team-id is not a team id" >&2; exit 1 ;; esac
+    _remote_validate_endpoint "$endpoint" || exit 1
+    bound=0
+  else
+    cfg="$(_remote_team_config "$team")"
+    [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team; to allow a team this machine does not hold yet: remote.sh grant-add --endpoint <url> --team-id <id> $team" >&2; exit 1; }
+    endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+    team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+    if [ -z "$endpoint" ] || [ "$endpoint" = "null" ] || [ -z "$team_id" ] || [ "$team_id" = "null" ]; then
+      echo "agmsg: team '$team' has no remote binding; connect or pull it first." >&2
+      exit 1
+    fi
   fi
   origin="$(_remote_endpoint_display "$endpoint")"
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
@@ -6226,7 +6315,11 @@ cmd_grant_add() {
   # nonce, audience, team ids, signature). Only a signature is in it.
   if ! _remote_device_module sign-grant "$origin" "$team_id" > "$body.answer"; then
     rm -f "$body" "$body.answer"
-    echo "agmsg: this machine has no approved device at that server yet; run: remote.sh reapprove $team" >&2
+    if [ "$bound" -eq 1 ]; then
+      echo "agmsg: this machine has no approved device at that server yet; run: remote.sh reapprove $team" >&2
+    else
+      echo "agmsg: this machine has no approved device at that server yet; pull the team instead and approve it there: remote.sh pull --endpoint $(agmsg_shq "$origin") --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")" >&2
+    fi
     exit 1
   fi
   # The module answers {"status":"ok","body":{...}}; the server is sent the body alone.
@@ -6239,6 +6332,9 @@ open(sys.argv[2], "w").write(json.dumps(answer["body"]))
   _remote_device_flow "$origin" "allow this machine to use team '$team'" "$body" || { rm -f "$body"; exit 1; }
   rm -f "$body"
   echo "Team '$team' is allowed for this machine on $origin."
+  if [ "$bound" -eq 0 ]; then
+    echo "Now pull it: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$origin") --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")"
+  fi
 }
 
 # The dispatcher runs only when this file is EXECUTED. Sourcing it defines the

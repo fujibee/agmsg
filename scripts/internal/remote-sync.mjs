@@ -6119,11 +6119,11 @@ if (process.argv[1] &&
     await event("fatal", { message: error.message, code: error.code ?? null });
     process.stderr.write(`${error.message}\n`);
     // A caller that has to tell "the server no longer accepts this address"
-    // (401, 410) from a failure that may pass names a file here, and gets the
+    // (401, 410) or "does not know this team for this device" (404) from a failure that may pass names a file here, and gets the
     // status code and nothing else: no URL, no message text.
     const failureFile = process.env.AGMSG_REMOTE_FAILURE_FILE;
     const refused = error.httpStatus ?? error.status;
-    if (failureFile && [401, 410].includes(refused)) {
+    if (failureFile && [401, 404, 410].includes(refused)) {
       try { writeFileSync(failureFile, `${refused}\n`); } catch { /* best effort */ }
     }
     process.exitCode = error.code === SYNC_CONFIG_MISSING ? EXIT_SYNC_CONFIG_MISSING : 1;

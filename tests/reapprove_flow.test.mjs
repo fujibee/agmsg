@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -101,6 +101,63 @@ test('reapprove clears the refusal the engine recorded before the approval', asy
   const result = await run(box, ['reapprove', 'alpha', '--machine-name', 'laptop']);
   assert.equal(result.status, 0, result.stderr);
   assert.ok(!existsSync(refusal), 'the old refusal is gone once the machine is approved again');
+});
+
+test('reapprove keeps the machine name this install was approved under, and an explicit name replaces it', async (t) => {
+  const server = await approvalServer(t);
+  const box = install(t, server.origin);
+  writeFileSync(path.join(box.root, 'run', 'device-machine-name'), 'work-two\n');
+  const first = await run(box, ['reapprove', 'alpha']);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(server.seen.code[0].machine_name, 'work-two');
+  const second = await run(box, ['reapprove', 'alpha', '--machine-name', 'renamed']);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(server.seen.code[1].machine_name, 'renamed');
+  assert.equal(readFileSync(path.join(box.root, 'run', 'device-machine-name'), 'utf8'), 'renamed\n');
+  const third = await run(box, ['reapprove', 'alpha']);
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(server.seen.code[2].machine_name, 'renamed');
+});
+
+test('a kept machine name that cannot be used is said, and a name that cannot be saved is said without failing the approval', async (t) => {
+  const server = await approvalServer(t);
+  const box = install(t, server.origin);
+  const kept = path.join(box.root, 'run', 'device-machine-name');
+  writeFileSync(kept, '   \n');
+  const broken = await run(box, ['reapprove', 'alpha']);
+  assert.equal(broken.status, 0, broken.stderr);
+  assert.match(broken.stderr, /saved machine name .* cannot be used; the host name is taken instead/);
+  rmSync(kept, { force: true });
+  mkdirSync(kept);
+  const blocked = await run(box, ['reapprove', 'alpha', '--machine-name', 'laptop']);
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.match(blocked.stderr, /approved, but its name could not be saved/);
+  assert.match(blocked.stderr, /--machine-name 'laptop'/);
+  assert.ok(!existsSync(path.join(kept, `device-machine-name.tmp`)), 'nothing was moved into the directory');
+  assert.deepEqual(readdirSync(kept), [], 'the directory is left as it was');
+});
+
+test('grant-add allows a team this machine does not hold yet, from the server address and the team id', async (t) => {
+  const server = await approvalServer(t);
+  const box = install(t, server.origin);
+  const id = '018f3f7e-1111-7000-8000-000000000001';
+  const result = await run(box, ['grant-add', '--endpoint', server.origin, '--team-id', id, 'beta']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(server.seen.code[0].team_ids, [id]);
+  assert.ok(!calls(box).some(c => c[0] === 'keys' || c[0] === 'adopt'));
+  assert.match(result.stdout, /Now pull it: .*pull --endpoint .*--team-id .*beta/);
+  assert.ok(!existsSync(path.join(box.root, 'teams', 'beta')), 'no local team is made by granting');
+});
+
+test('grant-add for a team that is not here and no address says how to name it', async (t) => {
+  const server = await approvalServer(t);
+  const box = install(t, server.origin);
+  const result = await run(box, ['grant-add', 'beta']);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /grant-add --endpoint <url> --team-id <id> beta/);
+  const half = await run(box, ['grant-add', '--endpoint', server.origin, 'beta']);
+  assert.notEqual(half.status, 0);
+  assert.match(half.stderr, /go together/);
 });
 
 test('reapprove omits env_markers when the server does not list the feature', async (t) => {

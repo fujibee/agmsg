@@ -2,11 +2,27 @@
 
 *[日本語](remote-setup.ja.md)*
 
-This walkthrough connects an existing team on machine A to the reference
-server, then pulls it into a normal agmsg install on machine B. Your local
-agents handle the client commands. This setup uses plaintext sync.
-For encrypted sync, read
-[Extra: end-to-end encryption](#extra-end-to-end-encryption).
+Paste one line into your agent, approve once in the browser, done.
+
+## The short path
+
+On agmsg.cloud the line is a prompt the agent runs for you; the cloud's own page
+gives it. For your own reference server (the rest of this page) the line is the
+request you give the agent:
+
+| You want | Tell the agent | Then |
+|---|---|---|
+| A new team on the server | `Connect my agmsg team <team> to https://<server-url>.` | The agent prints an approval link and a code. Open the link, type the code, approve. |
+| A team that already exists on the server | `Bring in the agmsg team <team> from https://<server-url>.` | Same: approve once. |
+
+That is the whole main path. After a pull, the agent joins you to the team with
+the ordinary `/agmsg` first run ([step 4](#4-join-from-machine-b)). No flags,
+no sync choice and no key to carry are part of it. Everything else is an
+override, listed in [Overrides](#overrides) and described where it belongs
+below.
+
+The longer walkthrough that follows starts the server, connects the team on
+machine A, pulls it on machine B and checks that a message arrives.
 
 ## What you are about to do
 
@@ -209,6 +225,23 @@ The history should contain:
 <from> → <to>: hello from machine A
 ```
 
+## Overrides
+
+The main path above needs none of these. Each one changes a default; use it
+only when you have the reason it names.
+
+| Override | Where | What it changes |
+|---|---|---|
+| `--sync fetch`, `remote.sh sync-mode <team> fetch\|engine` | `connect`, `pull`, existing team | Sync on demand instead of a resident engine. For a container or recycled VM. See [Syncing on demand](#syncing-on-demand). |
+| `remote.sh sync mode agmsgd\|standalone` | the install | Who runs the sync. See [Who runs sync](#who-runs-sync). |
+| `--e2ee` | `connect` | End-to-end encryption with a hand-carried key, even if the server would otherwise escrow one. See [Extra: end-to-end encryption](#extra-end-to-end-encryption). |
+| `--plain` | `connect` | Stay unencrypted even if the server offers key escrow. See [When the server keeps a copy of the team key](#when-the-server-keeps-a-copy-of-the-team-key). |
+| `key.sh handoff`, `unlock --bundle` | machine A, machine B | Carry and open that key by hand. Same section. |
+| `--machine-name` | `connect`, `pull` | The name the approval page shows for this machine. See [connecting by device approval](#extra-connecting-by-device-approval). |
+| `remote.sh grant-add <team>` | an approved machine | Ask approval to reach one more team. Same section. |
+| `remote.sh reapprove <team>` | an approved machine | Approve this machine again. Same section. |
+| `--team-id`, `--with-history` | `pull`, `connect` | Name the team by id; upload existing messages. See [Reference](#reference). |
+
 ## Extra: connecting by device approval
 
 Some servers let a machine join by approval instead of by a hand-carried
@@ -217,16 +250,27 @@ address. A server says so in the `features` array of its unauthenticated
 When `device-approval` is listed, `connect` and `pull` do this and the rest of
 the command is unchanged:
 
-1. The client asks the server to open an approval and prints one URL and a
-   short code. Open the URL, check the code, approve.
-2. The server answers with the address this machine uses from then on. It is a
-   capability: whoever holds it can act as this machine. It is saved in a file
-   only you can read, recorded in the team's binding, and never printed.
-3. `connect` registers the team as usual, with its whole roster.
-4. `pull` needs no `--team-id`: when the approval is bound to one team, the
-   server names it (id and name together) in its answer and `pull` uses that id.
-   A server that does not name a team gets the usual look-up by name, and
-   `--team-id` given on the command line always wins.
+1. The client makes this machine's own keys (one for opening what is sealed to it, one for signing) and asks the server to open an approval. It prints a web address and a short code.
+2. Open the address and type the code. The approval page shows what you are about to allow: the machine's name, where the request came from (address and rough location), the time, the environment the machine reported, and the fingerprints of the two keys the machine sent. Check that they are the machine in front of you, then approve. The code is not carried in the address, so approving always means typing it.
+3. The server records the machine together with its keys and hands the client nothing secret. From then on the client proves it is this machine by signing a one-time challenge with its signing key, and gets a short-lived access token (about 15 minutes) for the requests it makes. The token is kept in a file only you can read, renewed on its own, and never printed. A copied token is useless once it expires, and the signing key never leaves the machine.
+4. `connect` registers the team as usual, with its whole roster.
+5. `pull` needs no `--team-id`: when the approval is bound to one team, the server names it (id and name together) in its answer and `pull` uses that id. A server that does not name a team gets the usual look-up by name, and `--team-id` given on the command line always wins.
+
+There is one approved machine per agmsg install (per `--cmd` name), shared by every team that install syncs; a second install on the same computer is a separate machine and is approved on its own. Connecting or pulling another team on an approved machine asks for approval to add that team, and does not make new keys.
+
+### What an approved machine can reach
+
+A machine reaches the teams it was approved for, and only through its access token. Today a server grants all of the account's teams to every approved machine. Its sealed key bundles open only with its own device key. The tokens of one machine do not cancel each other: the sync engine, `send`, `inbox`, `fetch` and `status` can all hold one at the same time.
+
+### Approving again
+
+Machines connected by an earlier release hold a credential this release no longer accepts. After the upgrade each of them stops with a line that says so, and is approved again with `remote.sh reapprove <team>` (the same approval as above). Only the credential is replaced: the team's binding, cursors, queued messages, read state and installed keys stay as they are, and nothing needs to be pulled again.
+
+A machine that has not been used for about 90 days is treated the same way and is approved again; there is no other expiry.
+
+### Removing a machine
+
+An owner removes a machine from the approval page or the server's device list. A removed machine stops for good: its token stops working and it cannot ask for a new one, and the client says so and does not retry. Removing a machine does not rotate the team's key. Keys the machine already fetched stay with it, so whatever it could read before it can still read. If you want later messages to be unreadable to it, rotating the key is your own choice (`key.sh rotate <team>`); nothing rotates it for you.
 
 ### When the server keeps a copy of the team key
 
@@ -239,7 +283,7 @@ A server that lists `key-escrow` in its `features` keeps a wrapped copy of a tea
 
 
 If anything fails after you approved and before the binding is recorded, the
-local team is untouched and still works, the approved address is kept, and
+local team is untouched and still works, the approval is kept, and
 running the same command again does not ask you to approve again. A denied or
 expired approval changes nothing.
 
