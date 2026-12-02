@@ -55,7 +55,7 @@ const [cmd, ...args] = process.argv.slice(2);
 appendFileSync(process.env.FAKE_LOG, JSON.stringify([cmd, ...args]) + '\\n');
 if (cmd === 'keys') process.stdout.write(JSON.stringify({ device_recipient: '${RECIPIENT}', device_sign_key: '${SIGN_KEY}' }));
 else if (cmd === 'adopt') { if (process.env.FAKE_ADOPT) { process.stdout.write(process.env.FAKE_ADOPT); process.exit(1); } }
-else if (cmd === 'sign-grant') process.stdout.write(JSON.stringify({ client_id: 'agmsg-cli', device_id: 'dev-old', nonce: 'n-9', audience: args[0], team_ids: args.slice(1), sig: 'SIG' }));
+else if (cmd === 'sign-grant') process.stdout.write(JSON.stringify({ status: 'ok', body: { client_id: 'agmsg-cli', device_id: 'dev-old', nonce: 'n-9', audience: args[0], team_ids: args.slice(1), sig: 'SIG' } }));
 else process.exit(2);
 `);
   return { root, config: path.join(root, 'teams', 'alpha', 'config.json'), log: path.join(root, 'fake.log') };

@@ -901,14 +901,17 @@ _remote_escrow_need_age() {
   return 1
 }
 
-# _remote_credential_info -> one JSON object on stdout, or nothing when this install holds
+# _remote_credential_info <team> -> one JSON object on stdout, or nothing when this install holds
 # no device credential (a self-hosted open server, or a binding made before devices).
-# The object is the shared token module's own `info` answer: {"device_id", "token_valid_until",
-# "state", "origin"}. It never carries the token.
+# The object is the shared token module's own `info` answer for the server this team is bound to:
+# {"device_id", "token_valid_until", "state", "origin"}. It never carries the token. A device
+# approved at another server is not shown for this team.
 _remote_credential_info() {
-  local mod="${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}" out
+  local team="$1" mod="${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}" endpoint out
   [ -f "$mod" ] || return 0
-  out="$("$(agmsg_resolve_node)" "$mod" info 2>/dev/null)" || return 0
+  endpoint="$(_remote_read_config_field "$(_remote_team_config "$team")" '$.remote_binding.endpoint')"
+  { [ -n "$endpoint" ] && [ "$endpoint" != "null" ]; } || return 0
+  out="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$mod" info "$(_remote_endpoint_display "$endpoint")" 2>/dev/null)" || return 0
   printf '%s' "$out"
 }
 
@@ -935,7 +938,7 @@ _remote_credential_say() {
 # _remote_credential_rows <team> -> status rows (no leading indent) about the credential, or none.
 _remote_credential_rows() {
   local team="$1" doc id valid state origin line
-  doc="$(_remote_credential_info)"
+  doc="$(_remote_credential_info "$team")"
   [ -n "$doc" ] || return 0
   id="$(_remote_device_field "$doc" '$.device_id')"
   valid="$(_remote_device_field "$doc" '$.token_valid_until')"
@@ -4422,7 +4425,7 @@ _remote_status_json_one() {
     fi
   fi
   local credential_json
-  credential_json="$(_remote_credential_info)"
+  credential_json="$(_remote_credential_info "$team")"
   printf '%s' "$raw" | CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, re, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
@@ -6125,7 +6128,7 @@ cmd_set_endpoint() {
 _remote_device_module() {
   local mod="${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}"
   [ -f "$mod" ] || { echo "agmsg: the device credential module is missing from this install (${mod##*/}); update agmsg" >&2; return 1; }
-  "$(agmsg_resolve_node)" "$mod" "$@"
+  AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$mod" "$@"
 }
 
 # _remote_device_flow <origin> <what> <body-file> -> sets REMOTE_DEVICE_ID and REMOTE_DEVICE_NONCE
@@ -6318,11 +6321,18 @@ cmd_grant_add() {
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   # The module fetches a nonce, signs the request and prints the whole body (client id, device id,
   # nonce, audience, team ids, signature). Only a signature is in it.
-  if ! _remote_device_module sign-grant "$origin" "$team_id" > "$body"; then
-    rm -f "$body"
-    echo "agmsg: this machine has no approved device yet; run: remote.sh reapprove $team" >&2
+  if ! _remote_device_module sign-grant "$origin" "$team_id" > "$body.answer"; then
+    rm -f "$body" "$body.answer"
+    echo "agmsg: this machine has no approved device at that server yet; run: remote.sh reapprove $team" >&2
     exit 1
   fi
+  # The module answers {"status":"ok","body":{...}}; the server is sent the body alone.
+  python3 -c '
+import json, sys
+answer = json.load(open(sys.argv[1]))
+open(sys.argv[2], "w").write(json.dumps(answer["body"]))
+' "$body.answer" "$body" || { rm -f "$body" "$body.answer"; echo "agmsg: the device module answered something unreadable; nothing was changed" >&2; exit 1; }
+  rm -f "$body.answer"
   _remote_device_flow "$origin" "allow this machine to use team '$team'" "$body" || { rm -f "$body"; exit 1; }
   rm -f "$body"
   echo "Team '$team' is allowed for this machine on $origin."
