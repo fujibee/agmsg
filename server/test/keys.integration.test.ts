@@ -155,6 +155,54 @@ describeDatabase("escrowed team keys over a Bearer token", () => {
     }
   });
 
+  it("refuses badly encoded snapshot and signature text as a malformed body before it checks the signature", async () => {
+    const candidate = await epochOf(9, null);
+    const good = signedEpochBody(device.secret, candidate) as Record<string, string>;
+    const send = (patch: Record<string, string>) => app.inject({
+      method: "POST", url: `/t/${device.secret}/v1/keys/epochs`, headers: json, payload: { ...good, ...patch },
+    });
+    const b64 = good.snapshot_b64 ?? "";
+    for (const [name, patch] of Object.entries({
+      "bad padding": { snapshot_b64: "e30==" },
+      "padding in the middle": { snapshot_b64: `${b64.slice(0, 8)}=${b64.slice(9)}` },
+      "stray character": { snapshot_b64: `${b64}!` },
+      "url alphabet in the snapshot": { snapshot_b64: b64.replaceAll("+", "-").replaceAll("/", "_") + "-" },
+      "empty snapshot": { snapshot_b64: "" },
+      "padded signature": { sig: `${(good.sig ?? "").slice(0, 85)}=` },
+      "signature of the wrong length": { sig: (good.sig ?? "").slice(0, 80) },
+      "signature with non-zero spare bits": { sig: `${(good.sig ?? "").slice(0, 85)}B` },
+      "standard-alphabet signature": { sig: `${(good.sig ?? "").slice(0, 85)}+` },
+    })) {
+      const response = await send(patch);
+      expect(response.statusCode, name).toBe(400);
+      expect(response.json().error.code, name).toBe("bad_request");
+    }
+    // nothing was registered by any of them
+    expect((await pool.query(`SELECT 1 FROM team_key_epochs WHERE team_id = $1 AND epoch = 9`, [team])).rowCount).toBe(0);
+  });
+
+  it("stops serving a device the next request after its grant is removed, token and keys alike", async () => {
+    const holder = await insertDevice(pool, {
+      teamId: team, name: "grants", deviceType: "test", active: true,
+      devicePubkey: await identityToRecipient(await generateX25519Identity()),
+    });
+    expect((await app.inject({ method: "GET", url: `/t/${holder.secret}/v1/capabilities`, headers: wire })).statusCode).toBe(200);
+    await pool.query(`UPDATE devices SET team_grants = '{}' WHERE device_id = $1`, [holder.deviceId]);
+    const unknownTeam = await app.inject({
+      method: "GET", url: `/t/${holder.secret}/v1/keys/bundle`,
+      headers: { ...wire, "agmsg-team-id": "018f3f7e-ffff-7fff-8fff-ffffffffffff" },
+    });
+    for (const request of [
+      () => bundle(holder.secret),
+      () => post(holder.secret, "epochs", { epoch: 1, key_id: "k", identity: "i", recipient: "r", snapshot: {} }),
+      () => app.inject({ method: "GET", url: `/t/${holder.secret}/v1/capabilities`, headers: wire }),
+    ]) {
+      const response = await request();
+      expect(response.statusCode).toBe(404);
+      expect(response.body).toBe(unknownTeam.body);
+    }
+  });
+
   describe("against a removal that commits while a key request is in flight", () => {
     const team2 = "018f3f7e-0000-7000-8000-0000000000d4";
     // A gate holds a backend call open. `entered` settles once a request is

@@ -104,8 +104,14 @@ export function registerKeyRoutes(
     const parsed = epochBody.safeParse(request.body);
     if (!parsed.success) throw badRequest();
     const body = parsed.data;
-    if (!SIG.test(body.sig) || !STD_BASE64.test(body.snapshot_b64)) throw badRequest();
+    // Strict encodings, checked before anything is verified: canonical standard base64 (re-encoding the
+    // decoded bytes gives back exactly the text sent, so bad padding or stray characters fail), and a
+    // signature that is base64url of exactly 64 bytes with no padding.
+    if (!STD_BASE64.test(body.snapshot_b64)) throw badRequest();
     const snapshotBytes = Buffer.from(body.snapshot_b64, "base64");
+    if (snapshotBytes.length === 0 || snapshotBytes.toString("base64") !== body.snapshot_b64) throw badRequest();
+    if (!SIG.test(body.sig) || Buffer.from(body.sig, "base64url").length !== 64 ||
+        Buffer.from(body.sig, "base64url").toString("base64url") !== body.sig) throw badRequest();
     let snapshot: Record<string, unknown>;
     try {
       const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(snapshotBytes)) as unknown;
