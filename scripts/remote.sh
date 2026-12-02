@@ -3557,7 +3557,7 @@ cmd_connect() {
   if _remote_server_lists_feature "$endpoint" device-approval; then
     use_device=1
     key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
-    if { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && _remote_server_lists_feature "$endpoint" key-escrow; then
+    if { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && [ "$e2ee" -eq 0 ] && _remote_server_lists_feature "$endpoint" key-escrow; then
       escrow=1
       _remote_escrow_need_age "$endpoint" "$team" "$with_history" || exit 1
     elif [ -n "$key_id" ] && [ "$key_id" != "null" ] && _remote_server_lists_feature "$endpoint" key-escrow; then

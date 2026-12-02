@@ -39,6 +39,8 @@ source "$SCRIPT_DIR/lib/roster-journal.sh"
 # digest below is either a fingerprint a human compares or an E2EE checkpoint.
 # shellcheck source=lib/hash.sh
 source "$SCRIPT_DIR/lib/hash.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/node.sh"
 
 TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
@@ -819,8 +821,16 @@ EOF
   fp_short="$(_key_fingerprint "$recipient")"
   echo "Generated replacement key for team '$team' (epoch=$next_epoch, key_id=$key_id)."
   echo "Recipient fingerprint: $fp_short"
-  case "$(_key_read_config_field "$cfg" '$.remote_binding.endpoint')" in
-    */t/*)
+  # Whether this install holds an approved device for the team's server.
+  local binding_endpoint binding_origin device_doc device_state="plain"
+  binding_endpoint="$(_key_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  if [ -n "$binding_endpoint" ]; then
+    binding_origin="${binding_endpoint%%://*}://$(printf '%s' "${binding_endpoint#*://}" | cut -d/ -f1)"
+    device_doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/device-token.mjs" info "$binding_origin" 2>/dev/null || true)"
+    case "$device_doc" in *'"device_id":"'*) device_state="device" ;; esac
+  fi
+  case "$device_state" in
+    device)
       # Joined by device approval: the sync engine sends the new key to the
       # server once the rotation is confirmed, and another machine fetches it
       # from there. Nothing to carry by hand.

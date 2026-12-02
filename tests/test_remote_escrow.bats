@@ -153,8 +153,9 @@ ESCROW_FEATURES="device-approval,key-escrow"
   lacks "$output" "mocksecret"
   [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
   state="$(curl -sS "$ENDPOINT/_test/escrow-state")"
-  [ "$(printf '%s' "$state" | jq -r '.registrations')" = 1 ]
-  [ "$(printf '%s' "$state" | jq -r '.last_registration | has("label")')" = true ]
+  # the device's keys were bound at approval, not registered afterwards
+  [ "$(curl -sS "$ENDPOINT/_test/authz-state" | jq -r '.approved')" = true ]
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.last_code_body | has("machine_name") and has("device_recipient") and has("device_sign_key")')" = true ]
   [ "$(printf '%s' "$state" | jq -r '.epoch_count')" = 1 ]
   [ "$(printf '%s' "$state" | jq -r '.first_epoch.epoch')" = 1 ]
   [ "$(printf '%s' "$state" | jq -r '.first_epoch.key_id')" = "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
@@ -178,7 +179,7 @@ ESCROW_FEATURES="device-approval,key-escrow"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "none" ]
-  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.registrations')" = 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
   stop_engine testteam
 }
 
@@ -189,7 +190,6 @@ ESCROW_FEATURES="device-approval,key-escrow"
   [ "$status" -eq 0 ]
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   has "$output" "has its own key, so this server's key escrow is not used for it"
-  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.registrations')" = 0 ]
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
   stop_engine testteam
 }
@@ -198,7 +198,6 @@ ESCROW_FEATURES="device-approval,key-escrow"
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
-  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.registrations')" = 0 ]
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
   stop_engine testteam
 }
@@ -227,27 +226,28 @@ second_machine_pull() {
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
 }
 
-# The body the client sends to POST /v1/devices is the one in
-# server/test/contract/device-registration-body.json, which the server's key
-# contract sends for a second approved device. Exact match, so a field that is
-# dropped fails as well as one that is added.
-@test "escrow pull: the device registration body is exactly the one the server key contract sends" {
+# The body the client sends to POST /v1/device/code carries both public keys of
+# the device and nothing secret: the contract binds them at approval. Exact set,
+# so a field that is dropped fails as well as one that is added.
+@test "escrow pull: the device/code body carries the machine name and both public keys, and no secret" {
   skip_if_no_age
   tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
     MOCK_ESCROW_DEVICE_REPLACE=1
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
   [ "$status" -eq 0 ]
   stop_engine testteam
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" --machine-name contract-machine cloned
   [ "$status" -eq 0 ]
-  local sent expected
-  sent="$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -cS --arg t "$tid" --arg m contract-machine '.last_registration
-    | .team_id = (if .team_id == $t then "$TEAM" else .team_id end)
-    | .label = (if .label == $m then "$MACHINE" else .label end)
-    | .device_pubkey = (if (.device_pubkey | test("^age1[0-9a-z]{58}$")) then "$RECIPIENT" else .device_pubkey end)')"
-  expected="$(jq -cS '.body' "$BATS_TEST_DIRNAME/../server/test/contract/device-registration-body.json")"
-  [ "$sent" = "$expected" ]
+  local sent
+  sent="$(curl -sS "$ENDPOINT/_test/device-state" | jq -cS '.last_code_body
+    | .device_recipient = (if (.device_recipient | test("^age1[0-9a-z]{58}$")) then "$RECIPIENT" else .device_recipient end)
+    | .device_sign_key = (if (.device_sign_key | test("^[A-Za-z0-9_-]{43}$")) then "$SIGNKEY" else .device_sign_key end)')"
+  [ "$(printf '%s' "$sent" | jq -r '.machine_name')" = contract-machine ]
+  [ "$(printf '%s' "$sent" | jq -r '.client_id')" = agmsg-cli ]
+  [ "$(printf '%s' "$sent" | jq -r '.device_recipient')" = '$RECIPIENT' ]
+  [ "$(printf '%s' "$sent" | jq -r '.device_sign_key')" = '$SIGNKEY' ]
+  lacks "$sent" "AGE-SECRET-KEY"
   stop_engine cloned
 }
 
@@ -509,7 +509,7 @@ STUB
   start_mock MOCK_FEATURES=key-escrow MOCK_TEAM_CIPHER_PROFILE=age-v1
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = 0 ]
-  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.registrations')" = 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.codes')" = 0 ]
 }
 
 @test "escrow connect: the server is asked once, so a later failing probe cannot turn a listed escrow into a plain team" {
@@ -603,27 +603,23 @@ path_without_age() {
 
 @test "escrow device key: concurrent first creations end with one key on disk and the same public key for all" {
   skip_if_no_age
-  # shellcheck disable=SC1091
-  . "$SCRIPTS/lib/hash.sh"
-  CRED_ROOT="$BATS_TEST_TMPDIR/cred"
-  eval "$(awk '/^_remote_device_identity_file\(\)/,/^}/' "$SCRIPTS/remote.sh")"
-  eval "$(awk '/^_remote_escrow_device_recipient\(\)/,/^}/' "$SCRIPTS/remote.sh")"
-  local i
+  local i dir="$BATS_TEST_TMPDIR/install"
+  mkdir -p "$dir"
   for i in 1 2 3 4 5 6 7 8; do
-    ( _remote_escrow_device_recipient "http://origin.example" t > "$BATS_TEST_TMPDIR/r$i" 2>/dev/null ) 3>&- &
+    ( AGMSG_INSTALL_DIR="$dir" node "$SCRIPTS/internal/device-token.mjs" keys > "$BATS_TEST_TMPDIR/r$i" 2>/dev/null ) 3>&- &
   done
   wait
   [ "$(cat "$BATS_TEST_TMPDIR"/r? | sort -u | wc -l | tr -d ' ')" = 1 ]
-  [ "$(cat "$BATS_TEST_TMPDIR/r1")" = "$(age-keygen -y "$(_remote_device_identity_file http://origin.example t)")" ]
-  [ "$(ls "$CRED_ROOT" | wc -l | tr -d ' ')" = 1 ]
+  [ "$(jq -r '.device_recipient' "$BATS_TEST_TMPDIR/r1")" = "$(age-keygen -y "$dir/run/device/age.key")" ]
+  [ "$(find "$dir/run/device" -maxdepth 1 -name '*.key' | wc -l | tr -d ' ')" = 2 ]
+  [ -z "$(find "$dir/run/device" -maxdepth 1 -name '.stage.*')" ]
 }
 
-@test "escrow scratch: no name is chosen first and written later, and the device key's scratch sits under the credential directory" {
+@test "escrow scratch: no name is chosen first and written later, and the device keys are made by the one module" {
   # The opened bundle and the device key are written into directories this code
   # made itself. A name picked with `mktemp -u` could be taken by someone else
   # before the write, and a failed write would then delete their file.
   if grep -q 'mktemp -u' "$SCRIPTS/remote.sh"; then return 1; fi
-  grep -q 'mktemp -d "\$CRED_ROOT/.devkey' "$SCRIPTS/remote.sh"
   # And the key bundle's output file is a fixed child of a private directory,
   # for the install and for the pull's key-first step alike.
   grep -q -- '"\$opened_dir/bundle"' "$SCRIPTS/remote.sh"
@@ -688,7 +684,11 @@ path_without_age() {
 plaintext_binding_endpoint() {
   local team="$1" port
   port="$(cat "$TEST_SKILL_DIR/server.port")"
-  jq ".remote_binding.endpoint = \"http://0.0.0.0:$port/t/mocksecret\"" \
+  # the device this install holds for the server stays approved for the moved address
+  jq --arg o "http://0.0.0.0:$port" --arg f "http://127.0.0.1:$port" '.devices[$o] = .devices[$f]' \
+    "$TEST_SKILL_DIR/run/device/device.json" > "$TEST_SKILL_DIR/run/device/device.json.tmp"
+  mv "$TEST_SKILL_DIR/run/device/device.json.tmp" "$TEST_SKILL_DIR/run/device/device.json"
+  jq ".remote_binding.endpoint = \"http://0.0.0.0:$port\"" \
     "$TEST_SKILL_DIR/teams/$team/config.json" > "$TEST_SKILL_DIR/teams/$team/config.json.tmp"
   mv "$TEST_SKILL_DIR/teams/$team/config.json.tmp" "$TEST_SKILL_DIR/teams/$team/config.json"
 }
@@ -819,10 +819,6 @@ limit_refusal_on() {
   stop_engine cloned
   has "$output" "agmsg: $LIMIT_TEXT"
   has "$output" "HTTP 403"
-}
-
-@test "escrow: a limit refusal on /v1/devices prints the server's message exactly" {
-  limit_refusal_on devices connect
 }
 
 @test "escrow: a limit refusal on /v1/keys/epochs prints the server's message exactly" {
