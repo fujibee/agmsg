@@ -685,10 +685,18 @@ _remote_endpoint_origin() {
   printf '%s://%s' "$scheme" "$rest"
 }
 
+# _remote_device_meta_present -> 0 when anything exists at the device metadata path (a file, a
+# directory, a link, even a dangling one). Only an absent path means this install was never
+# approved anywhere; everything else goes to the module, which reads it or stops with a fault.
+_remote_device_meta_present() {
+  [ -e "$CONNECTION_ROOT/run/device/device.json" ] || [ -L "$CONNECTION_ROOT/run/device/device.json" ]
+}
+
 # _remote_has_device <endpoint> -> 0 when this install holds an approved device for that server and
 # the server has not refused it since (a removed or expired device is approved again)
 _remote_has_device() {
   local node doc id state
+  _remote_device_meta_present || return 1
   node="$(agmsg_resolve_node)" || return 1
   doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$1")" 2>/dev/null)" || return 1
   id="$(_remote_device_field "$doc" '$.device_id')"
@@ -706,7 +714,7 @@ _remote_auth_append() {
   # process is started to find that out.
   # Anything at that path (a file, a directory, a link, even a dangling one) is handed to the
   # module, which reads it or stops with a stated fault; only an absent path is "never approved".
-  [ -e "$CONNECTION_ROOT/run/device/device.json" ] || [ -L "$CONNECTION_ROOT/run/device/device.json" ] || return 0
+  _remote_device_meta_present || return 0
   origin="$(_remote_endpoint_origin "$url")"
   node="$(agmsg_resolve_node)" || { echo "agmsg: node is required to get an access token and was not found; nothing was sent." >&2; return 1; }
   # Inside the caller's own private work directory, so its trap removes this file
@@ -991,6 +999,7 @@ _remote_escrow_need_age() {
 _remote_credential_info() {
   local team="$1" mod="${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}" endpoint out
   [ -f "$mod" ] || return 0
+  _remote_device_meta_present || return 0
   endpoint="$(_remote_read_config_field "$(_remote_team_config "$team")" '$.remote_binding.endpoint')"
   { [ -n "$endpoint" ] && [ "$endpoint" != "null" ]; } || return 0
   out="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$mod" info "$(_remote_endpoint_display "$endpoint")" 2>/dev/null)" || return 0
