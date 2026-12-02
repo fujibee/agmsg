@@ -67,7 +67,7 @@ it.skipIf(!databaseUrl)("runs the shared token contract against the reference HT
       "reads data with Bearer and the team header, on the origin, with no capability path",
       "answers a missing, malformed or unknown token with one identical 401",
       "hides a team outside the device's grants exactly as a team that does not exist",
-      "answers an expired token with token_expired and a fresh nonce that buys the next token directly",
+      "answers an expired token with token_expired; a nonce in it, if present, is fresh and single use, and without one the nonce route buys the next token",
       "stops a revoked device at once: old tokens look unknown, and a signed request says why",
       "adds a team to an approved device with the device's own signature and no new keys",
       "no longer serves capability paths, device registration or provisional activation",
