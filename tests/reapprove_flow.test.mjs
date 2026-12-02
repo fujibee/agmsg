@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -117,6 +117,24 @@ test('reapprove keeps the machine name this install was approved under, and an e
   const third = await run(box, ['reapprove', 'alpha']);
   assert.equal(third.status, 0, third.stderr);
   assert.equal(server.seen.code[2].machine_name, 'renamed');
+});
+
+test('a kept machine name that cannot be used is said, and a name that cannot be saved is said without failing the approval', async (t) => {
+  const server = await approvalServer(t);
+  const box = install(t, server.origin);
+  const kept = path.join(box.root, 'run', 'device-machine-name');
+  writeFileSync(kept, '   \n');
+  const broken = await run(box, ['reapprove', 'alpha']);
+  assert.equal(broken.status, 0, broken.stderr);
+  assert.match(broken.stderr, /saved machine name .* cannot be used; the host name is taken instead/);
+  rmSync(kept, { force: true });
+  mkdirSync(kept);
+  const blocked = await run(box, ['reapprove', 'alpha', '--machine-name', 'laptop']);
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.match(blocked.stderr, /approved, but its name could not be saved/);
+  assert.match(blocked.stderr, /--machine-name 'laptop'/);
+  assert.ok(!existsSync(path.join(kept, `device-machine-name.tmp`)), 'nothing was moved into the directory');
+  assert.deepEqual(readdirSync(kept), [], 'the directory is left as it was');
 });
 
 test('grant-add allows a team this machine does not hold yet, from the server address and the team id', async (t) => {

@@ -1276,9 +1276,23 @@ _remote_device_machine_label() {
     # The name this install used when it was last approved; a second install on the same host
     # keeps its own name that way instead of colliding with the first one's host name.
     machine=""
-    IFS= read -r machine < "$CONNECTION_ROOT/run/device-machine-name" 2>/dev/null || true
-    case "$machine" in *[[:cntrl:]]*) machine="" ;; esac
-    if [ "${#machine}" -gt 128 ]; then machine=""; fi
+    local kept="$CONNECTION_ROOT/run/device-machine-name"
+    if [ -e "$kept" ] || [ -L "$kept" ]; then
+      # A record that is there but cannot be used is said, not skipped: the host name would be
+      # taken instead, and that is the collision the record exists to avoid.
+      if [ -f "$kept" ] && [ -r "$kept" ] && IFS= read -r machine < "$kept" 2>/dev/null \
+         && [ -n "$machine" ] && [ "${#machine}" -le 128 ]; then
+        case "$machine" in
+          *[[:cntrl:]]*) machine="" ;;
+          *) [ "$machine" = "${machine#"${machine%%[![:space:]]*}"}" ] && [ "$machine" = "${machine%"${machine##*[![:space:]]}"}" ] || machine="" ;;
+        esac
+      else
+        machine=""
+      fi
+      if [ -z "$machine" ]; then
+        echo "agmsg: the saved machine name ($kept) cannot be used; the host name is taken instead. Pass --machine-name <name> to choose, or remove that file." >&2
+      fi
+    fi
     if [ -z "$machine" ]; then
       machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
       machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
@@ -1289,10 +1303,17 @@ _remote_device_machine_label() {
 }
 
 # _remote_device_machine_remember <name> -> keeps the name an approval was made under.
+# The approval has already succeeded when this runs, so a failure to save is stated and does not
+# fail the command: the next approval would take the host name unless --machine-name is passed.
 _remote_device_machine_remember() {
   local name="$1" file="$CONNECTION_ROOT/run/device-machine-name"
-  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || return 0
-  printf '%s\n' "$name" > "$file.tmp.$$" 2>/dev/null && mv -f "$file.tmp.$$" "$file" 2>/dev/null || rm -f "$file.tmp.$$"
+  if [ -d "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; } \
+     || ! { [ -d "$CONNECTION_ROOT/run" ] || mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null; } \
+     || ! printf '%s\n' "$name" > "$file.tmp.$$" 2>/dev/null \
+     || ! mv -f "$file.tmp.$$" "$file" 2>/dev/null; then
+    rm -f "$file.tmp.$$" 2>/dev/null || true
+    echo "agmsg: this machine is approved, but its name could not be saved ($file); the next approval will use the host name unless you pass --machine-name '$name'." >&2
+  fi
   return 0
 }
 
