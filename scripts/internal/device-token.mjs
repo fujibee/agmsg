@@ -28,6 +28,8 @@
 //   curl-config <endpoint> <out-file> [--force [nonce]]
 //       writes a 0600 curl -K file holding only the Authorization header.
 //       -> {status:"ok"} exit 0 | {status:<code>, message} exit 1.
+//   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
+//       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import {
@@ -368,6 +370,20 @@ export function infoFor(installDir, endpoint = null) {
   };
 }
 
+// Forgets the device approved at one server: its id, the cached token and the last refusal.
+// The keys stay, so approving again needs no new identity.
+export function forgetDevice(installDir, endpoint) {
+  const audience = audienceOf(endpoint);
+  const p = paths(installDir);
+  if (!existsSync(p.meta)) return { status: "ok" };
+  updateMeta(p, (meta) => {
+    if (meta.devices) delete meta.devices[audience];
+    if (meta.last_refusal) delete meta.last_refusal[audience];
+  });
+  rmSync(p.tokenFor(audience), { force: true });
+  return { status: "ok" };
+}
+
 // Writes a curl config file holding only the Authorization header, mode 0600.
 // The caller adds it with a second -K, so the token is in no argv and no shell
 // variable.
@@ -408,11 +424,13 @@ async function main(argv) {
     const r = await writeCurlConfig(rest[0], need(), rest[1], { force: rest[2] === "--force", nonce: rest[3] });
     out(r.status === "ok" ? { status: "ok" } : r);
     process.exit(r.status === "ok" ? 0 : 1);
+  } else if (command === "forget") {
+    out(forgetDevice(need(), rest[0]));
   } else if (command === "sign-epoch") {
     // sign-epoch <team_id> <epoch> <key_id> <snapshot-file>
     process.stdout.write(`${signEpoch(need(), rest[0], rest[1], rest[2], readFileSync(rest[3]))}\n`);
   } else {
-    out({ status: "error", message: "usage: device-token.mjs info [endpoint]|keys|adopt <endpoint> <device_id> <nonce>|sign-grant <endpoint> <team_id>...|token-file <endpoint>|curl-config <endpoint> <out-file> [--force [nonce]]|sign-epoch <team_id> <epoch> <key_id> <snapshot-file>" });
+    out({ status: "error", message: "usage: device-token.mjs info [endpoint]|keys|adopt <endpoint> <device_id> <nonce>|forget <endpoint>|sign-grant <endpoint> <team_id>...|token-file <endpoint>|curl-config <endpoint> <out-file> [--force [nonce]]|sign-epoch <team_id> <epoch> <key_id> <snapshot-file>" });
     process.exit(2);
   }
 }
