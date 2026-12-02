@@ -253,7 +253,11 @@ export async function registerDeviceRoutes(
       case "ready":
         // No credential here: the machine takes {device_id, nonce} to POST
         // /v1/token, signed by the key it already sent at /v1/device/code.
-        return reply.status(200).send({ device_id: result.deviceId, nonce: result.nonce });
+        // team_ids names the team(s) this approval granted (the team the owner
+        // chose; the added team for a grant-add) -- optional in the shared
+        // contract, since another profile may not have one to report yet, but
+        // this server always knows it.
+        return reply.status(200).send({ device_id: result.deviceId, nonce: result.nonce, team_ids: [result.teamId] });
       default:
         return reply.status(400).send({ error: result.status });
     }

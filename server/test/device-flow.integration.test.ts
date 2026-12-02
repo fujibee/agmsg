@@ -133,7 +133,8 @@ describeDatabase("device flow", () => {
     const ready = (await poll(code.device_code)).json();
     expect("team_id" in ready).toBe(false);
     expect("team_name" in ready).toBe(false);
-    expect(Object.keys(ready).sort()).toEqual(["device_id", "nonce"]);
+    expect(Object.keys(ready).sort()).toEqual(["device_id", "nonce", "team_ids"]);
+    expect(ready.team_ids).toEqual([unregistered]);
   });
 
   it("runs code, approval, poll and token, and the token then reaches the team's data", async () => {
@@ -534,8 +535,9 @@ describeDatabase("device flow", () => {
     expect((await approve(request.json().user_code, { team_id: teamB })).statusCode).toBe(200);
     const polled = await poll(request.json().device_code);
     expect(polled.statusCode).toBe(200);
-    const { device_id: sameDeviceId, nonce: tokenNonce } = polled.json();
+    const { device_id: sameDeviceId, nonce: tokenNonce, team_ids: polledTeamIds } = polled.json();
     expect(sameDeviceId).toBe(deviceId);
+    expect(polledTeamIds).toEqual([teamB]); // the added team, not the device's whole, now-wider grant set
     const sig2 = signToken(keys.privateKey, origin, deviceId, tokenNonce);
     const issued = await post("/v1/token", { device_id: deviceId, nonce: tokenNonce, audience: origin, sig: sig2 }, address());
     expect(issued.statusCode).toBe(200);
