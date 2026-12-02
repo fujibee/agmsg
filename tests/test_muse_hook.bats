@@ -57,6 +57,23 @@ teardown() { teardown_test_env; }
   [ "$(cat "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh")" = mine ]
 }
 
+@test "muse-hook: members/status/remove never resolve a locale (no locale/sed/head spawn per tick)" {
+  bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1
+  marker="$BATS_TEST_TMPDIR/locale-called"
+  rm -f "$marker"
+  cat > "$BATS_TEST_TMPDIR/locale" <<EOF
+#!/usr/bin/env bash
+echo called >> "$marker"
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/locale"
+  PATH="$BATS_TEST_TMPDIR:$PATH" run bash "$SCRIPTS/muse-hook.sh" members testteam
+  [ ! -e "$marker" ]
+  PATH="$BATS_TEST_TMPDIR:$PATH" run bash "$SCRIPTS/muse-hook.sh" status
+  [ ! -e "$marker" ]
+  PATH="$BATS_TEST_TMPDIR:$PATH" run bash "$SCRIPTS/muse-hook.sh" remove
+  [ ! -e "$marker" ]
+}
+
 @test "muse-hook: a bad interval is refused" {
   run bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1 --interval 3
   [ "$status" -ne 0 ]

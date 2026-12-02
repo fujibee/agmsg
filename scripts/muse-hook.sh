@@ -94,7 +94,13 @@ host_locale() {
   esac
   printf '%s' "${raw//_/-}"
 }
-[ -n "$LOCALE" ] || LOCALE="$(host_locale)"
+# Only install needs a locale value at all; resolving it unconditionally would
+# spawn locale|sed|head on every "members" call too -- and members runs once
+# per team, per tick, from the generated script's own loop (review-criteria §4:
+# a process launch that scales with team count on a periodic tick).
+if [ "$ACTION" = install ] && [ -z "$LOCALE" ]; then
+  LOCALE="$(host_locale)"
+fi
 
 hook_script_body() {
   cat <<EOF
