@@ -10,19 +10,14 @@ import { loadConfig } from "../src/config.js";
 import { migrate } from "../src/db.js";
 import { testConfig } from "./helpers/config.js";
 
-const databaseUrl = process.env.TEST_DATABASE_URL;
 const execFileAsync = promisify(execFile);
-const configurations = [
-  { name: "unlimited", expectedLimits: {}, environment: {} },
-  {
-    name: "finite",
-    expectedLimits: { teams: "8", live_messages: "1000" },
-    environment: { AGMSG_LIMIT_TEAMS: "8", AGMSG_RETENTION_MAX_LIVE_MESSAGES: "1000" },
-  },
-];
 
-// Reserve a loopback port before registering routes: the approval URLs need
-// the advertised origin during registration. A competing bind fails setup.
+// Runs the shared token contract (test/contract/authz.contract.mjs, the
+// AUTHZ.md) against this server over real HTTP, the same suite the stub
+// self-checks against. Replaces the old accounts-contract.integration.test.ts,
+// which ran the capability-URL contract this server no longer speaks.
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
 async function unusedPort(): Promise<number> {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -31,11 +26,11 @@ async function unusedPort(): Promise<number> {
   });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("no loopback port assigned");
-  await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   return address.port;
 }
 
-it.skipIf(!databaseUrl).each(configurations)("runs the $name shared accounts contract against the reference HTTP server", async ({ expectedLimits, environment }) => {
+it.skipIf(!databaseUrl)("runs the shared token contract against the reference HTTP server", async () => {
   const schema = `agmsg_contract_${randomBytes(8).toString("hex")}`;
   const admin = new Pool({ connectionString: databaseUrl });
   const pool = new Pool({ connectionString: databaseUrl, options: `-c search_path=${schema}` });
@@ -54,23 +49,17 @@ it.skipIf(!databaseUrl).each(configurations)("runs the $name shared accounts con
       AGMSG_PUBLIC_URL: baseUrl,
       LOG_LEVEL: "silent",
       PORT: String(port),
-      ...environment,
     }));
     app = createApp(pool, config);
     await app.listen({ host: "127.0.0.1", port });
     const directory = fileURLToPath(new URL("../", import.meta.url));
     try {
       const result = await execFileAsync(process.execPath, [
-        "--test-reporter=tap", "--import", "tsx", "test/contract/run.mjs", "--base-url", baseUrl,
-        "--fixture-module", "test/contract/reference.fixture.mjs",
+        "--test-reporter=tap", "--import", "tsx", "test/contract/authz.run.mjs", "--base-url", baseUrl,
+        "--fixture-module", "test/contract/authz.reference.fixture.mjs",
       ], {
         cwd: directory,
-        env: {
-          ...process.env,
-          CONTRACT_TEST_DATABASE_URL: databaseUrl,
-          CONTRACT_TEST_SCHEMA: schema,
-          CONTRACT_EXPECTED_LIMITS: JSON.stringify(expectedLimits),
-        },
+        env: { ...process.env, CONTRACT_TEST_DATABASE_URL: databaseUrl, CONTRACT_TEST_SCHEMA: schema },
         timeout: 30_000,
         maxBuffer: 1024 * 1024,
       });
@@ -80,7 +69,7 @@ it.skipIf(!databaseUrl).each(configurations)("runs the $name shared accounts con
       // Shared assertions sanitize credentials. Do not include execFile's
       // command/environment in errors; only the runner's test report is useful.
       const output = error as { stdout?: string; stderr?: string };
-      throw new Error(`Shared accounts contract failed:\n${output.stdout ?? ""}\n${output.stderr ?? ""}`);
+      throw new Error(`Shared token contract failed:\n${output.stdout ?? ""}\n${output.stderr ?? ""}`);
     }
   } finally {
     await app?.close();

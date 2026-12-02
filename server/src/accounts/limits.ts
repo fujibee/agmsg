@@ -45,4 +45,9 @@ export const DEVICE_LIMITS = {
   unknownDeviceCodesPerAddressPerHour: 60,
   // Wrong or unknown user codes entered per address; a real code is 40 bits.
   codeAttemptsPerAddressPerHour: 30,
+  // POST /v1/token/nonce and POST /v1/token together, per address. A token is
+  // good for 15 minutes and is reused across every call in that window (about
+  // 4 issues per hour per device for an always-on agent); this leaves
+  // headroom for many devices and restarts behind one NAT.
+  tokenIssuesPerAddressPerHour: 2000,
 } as const;
