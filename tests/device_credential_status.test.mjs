@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOKEN = 'tok_NOT_A_REAL_TOKEN_0123456789';
 
-function install(t) {
+function install(t, { approved = true } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'agmsg-cred-status-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   cpSync(path.join(REPO, 'scripts'), path.join(root, 'scripts'), { recursive: true });
@@ -20,10 +20,19 @@ function install(t) {
     name: 'alpha', remote_binding: { endpoint: 'https://cloud.example', connected_at: '2026-11-30T00:00:00Z', disconnected_at: null },
   }));
   writeFileSync(path.join(root, 'run', 'sync-mode'), 'standalone\n');
+  // An install that was approved somewhere holds its device metadata; one that never was has
+  // nothing at that path, and the lookups then start no process at all.
+  if (approved) {
+    mkdirSync(path.join(root, 'run', 'device'), { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(root, 'run', 'device', 'device.json'),
+      JSON.stringify({ devices: { 'https://cloud.example': 'dev_123' } }), { mode: 0o600 });
+  }
   // Stands in for the shared token module: prints what FAKE_INFO holds, plus a token field
   // that status must never pass on.
   writeFileSync(path.join(root, 'fake-device-token.mjs'),
-    `process.stdout.write(JSON.stringify({ ...JSON.parse(process.env.FAKE_INFO || '{}'), access_token: '${TOKEN}' }));\n`);
+    `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(path.join(root, 'module-was-run'))}, 'yes');
+process.stdout.write(JSON.stringify({ ...JSON.parse(process.env.FAKE_INFO || '{}'), access_token: '${TOKEN}' }));\n`);
   return root;
 }
 function env(root, info) {
@@ -55,10 +64,11 @@ test('a refused exchange is stated with the one step to take', (t) => {
   assert.match(say('audience_mismatch'), /answers to https:\/\/other\.example/);
 });
 
-test('an install with no device credential shows no credential row and no extra keys', (t) => {
-  const root = install(t);
+test('an install with no device credential shows no credential row and no extra keys, and starts no module', (t) => {
+  const root = install(t, { approved: false });
   const text = remote(root, {}, 'status', 'alpha');
   assert.doesNotMatch(text.stdout, /credential:/);
   const json = JSON.parse(remote(root, {}, 'status', '--json', 'alpha').stdout);
   assert.ok(!('device_id' in json));
+  assert.ok(!existsSync(path.join(root, 'module-was-run')), 'the token module was started for an install never approved');
 });
