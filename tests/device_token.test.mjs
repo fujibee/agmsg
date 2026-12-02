@@ -124,3 +124,17 @@ test("grant add signs the sorted team list under a fresh nonce and sends no keys
     assert.equal(r.body.sig, signGrantAdd(dir, "https://sync.example.test", "dev-1", "gn", ["a", "b"]));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("the CLI runs when it is reached through a symlinked path", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { symlinkSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const dir = install();
+  const link = join(dir, "link.mjs");
+  try {
+    symlinkSync(fileURLToPath(new URL("../scripts/internal/device-token.mjs", import.meta.url)), link);
+    const done = spawnSync(process.execPath, [link, "keys"], { env: { ...process.env, AGMSG_INSTALL_DIR: dir }, encoding: "utf8" });
+    assert.equal(done.status, 0);
+    assert.match(JSON.parse(done.stdout).device_recipient, /^age1/u);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

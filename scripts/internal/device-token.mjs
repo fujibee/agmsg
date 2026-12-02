@@ -31,7 +31,7 @@
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
   rmSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -417,7 +417,13 @@ async function main(argv) {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+function isMain() {
+  // Through a symlinked path (macOS /var -> /private/var) the two spellings
+  // differ, so compare the real paths.
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+}
+
+if (isMain()) {
   main(process.argv.slice(2)).catch((error) => {
     out({ status: "error", message: String(error?.message ?? error) });
     process.exit(1);
