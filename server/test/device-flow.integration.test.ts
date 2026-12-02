@@ -262,6 +262,28 @@ describeDatabase("device flow", () => {
     expect((await poll(code.device_code)).json().error).toBe("machine_exists");
   });
 
+  it("lets reapproval replace a device idle past the expiry under the same name, and only then", async () => {
+    // 89 days idle is still a live device: its name stays taken.
+    const recent = await insertDevice(pool, { teamId: teamA, name: "idle-machine", deviceType: "codex", active: true });
+    await pool.query(
+      `UPDATE devices SET last_token_at = clock_timestamp() - interval '89 days', activated_at = clock_timestamp() - interval '89 days' WHERE device_id = $1`,
+      [recent.deviceId]);
+    const refused = (await requestCode({ machine_name: "idle-machine", team_id: teamA })).json();
+    expect((await approve(refused.user_code)).statusCode).toBe(200);
+    expect((await poll(refused.device_code)).json().error).toBe("machine_exists");
+
+    // 91 days idle is expired (device_expired on its own token): reapproval under the same name
+    // revokes that row and mints one new live device, so the team keeps one live row per name.
+    await pool.query(
+      `UPDATE devices SET last_token_at = clock_timestamp() - interval '91 days', activated_at = clock_timestamp() - interval '91 days' WHERE device_id = $1`,
+      [recent.deviceId]);
+    const { deviceId } = await mint("idle-machine");
+    expect(deviceId).not.toBe(recent.deviceId);
+    const rows = await pool.query<{ device_id: string; live: boolean }>(
+      `SELECT device_id, revoked_at IS NULL AS live FROM devices WHERE team_id = $1 AND name = 'idle-machine' ORDER BY created_at`, [teamA]);
+    expect(rows.rows.map(r => [r.device_id, r.live])).toEqual([[recent.deviceId, false], [deviceId, true]]);
+  });
+
   it("frees a legacy capability device's name on migration, so reapprove under it succeeds", async () => {
     // insertDevice is the capability-URL mint: no device_sign_key, exactly
     // the shape a pre-cutover install's devices table still holds.
