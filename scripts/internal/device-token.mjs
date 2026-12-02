@@ -179,12 +179,19 @@ export function ensureDevice(installDir, audience = null) {
     const secret = bech32Encode("age-secret-key-", raw).toUpperCase();
     writeOnce(p.age, `# created by agmsg\n${secret}\n`);
   }
-  return {
-    device_id: audience ? (readMeta(p).devices?.[audience] ?? null) : null,
-    recipient: ageRecipient(p),
-    sign_pub: signPublicB64url(p),
-    age_identity_file: p.age,
-  };
+  try {
+    return {
+      device_id: audience ? (readMeta(p).devices?.[audience] ?? null) : null,
+      recipient: ageRecipient(p),
+      sign_pub: signPublicB64url(p),
+      age_identity_file: p.age,
+    };
+  } catch (cause) {
+    // Never carry the file's bytes or path in the message.
+    const error = new Error("the device key files are unreadable");
+    error.code = typeof cause?.code === "string" ? cause.code : "EKEY";
+    throw error;
+  }
 }
 
 function updateMeta(p, change) {

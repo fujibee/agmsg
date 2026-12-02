@@ -12,7 +12,7 @@ const RECIPIENT = `age1${'q'.repeat(58)}`;
 const SIGN_KEY = 'A'.repeat(43);
 
 // A server that answers the device approval of the accounts contract and records what it was sent.
-async function approvalServer(t, { codeStatus = 200, codeBody } = {}) {
+async function approvalServer(t, { codeStatus = 200, codeBody, features = ['device-approval', 'env-markers'] } = {}) {
   const seen = { code: [], poll: 0 };
   const server = createServer((req, res) => {
     const chunks = [];
@@ -20,6 +20,7 @@ async function approvalServer(t, { codeStatus = 200, codeBody } = {}) {
     req.on('end', () => {
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
       const send = (status, doc) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(doc)); };
+      if (req.url === '/v1/health') return send(200, { status: 'ok', protocol_version: 1, features });
       if (req.url === '/v1/device/code') {
         seen.code.push(body);
         if (codeStatus !== 200) return send(codeStatus, codeBody);
@@ -90,6 +91,15 @@ test('reapprove sends the device keys, shows the address and code, adopts the an
   assert.deepEqual(calls(box).filter(c => c[0] === 'adopt'), [['adopt', server.origin, 'dev-new', 'nonce-1']]);
   assert.equal(readFileSync(box.config, 'utf8'), before, 'the binding is untouched');
   assert.match(result.stdout, /approved again/);
+});
+
+test('reapprove omits env_markers when the server does not list the feature', async (t) => {
+  const server = await approvalServer(t, { features: ['device-approval'] });
+  const box = install(t, server.origin);
+  const result = await run(box, ['reapprove', 'alpha', '--machine-name', 'laptop']);
+  assert.equal(result.status, 0, result.stderr);
+  const [request] = server.seen.code;
+  assert.deepEqual(Object.keys(request).sort(), ['client_id', 'device_recipient', 'device_sign_key', 'machine_name', 'team_ids']);
 });
 
 test('reapprove refuses a team with no live binding, before anything is asked of the server', async (t) => {

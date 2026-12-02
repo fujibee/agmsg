@@ -988,8 +988,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "bad_request"}})
                 return
             ESCROW["last_epoch_body_keys"] = sorted(body)
+            # Strict body, as the contract pins it: the snapshot is base64 text of the
+            # bytes the device signed, and an object-valued `snapshot` is refused.
+            allowed = {"epoch", "key_id", "identity", "recipient", "snapshot_b64", "sig"}
+            if "snapshot" in body or not set(body) <= allowed or not isinstance(body.get("snapshot_b64"), str):
+                self._send_json(400, {"error": {"code": "bad_request"}})
+                return
+            import base64
+            try:
+                snapshot_bytes = base64.b64decode(body["snapshot_b64"], validate=True)
+                body["snapshot"] = json.loads(snapshot_bytes)
+            except Exception:
+                self._send_json(400, {"error": {"code": "bad_request"}})
+                return
             if AUTHZ["approved"]:
-                snapshot_bytes = canonical(body.get("snapshot")).encode()
                 signed = ("agmsg-epoch-v1\n%s\n%s\n%s\n%s" % (
                     self.headers.get("Agmsg-Team-ID", ""), body.get("epoch"), body.get("key_id"),
                     hashlib.sha256(snapshot_bytes).hexdigest())).encode()
@@ -997,7 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
                     AUTHZ["epoch_sig_ok"] += 1
                 else:
                     AUTHZ["epoch_sig_bad"] += 1
-                    self._send_json(401, {"error": {"code": "unauthenticated"}})
+                    self._send_json(403, {"error": {"code": "signature_invalid"}})
                     return
             if ESCROW_EXISTS and not ESCROW["epochs"]:
                 ESCROW["epochs"].append(body)

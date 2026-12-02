@@ -693,7 +693,7 @@ _remote_auth_append() {
   origin="${url%%://*}://$(printf '%s' "${url#*://}" | cut -d/ -f1)"
   path="${url#*://}"; case "$path" in */*) path="/${path#*/}" ;; *) path="/" ;; esac
   case "$path" in /v1/health*|/v1/device/*|/v1/token*) return 0 ;; esac
-  node="$(agmsg_resolve_node)" || return 0
+  node="$(agmsg_resolve_node)" || { echo "agmsg: node is required to get an access token and was not found; nothing was sent." >&2; return 1; }
   auth="$(mktemp "${TMPDIR:-/tmp}/agmsg-auth.XXXXXX")" || return 1
   out="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" curl-config "$origin" "$auth" ${force:+--force} 2>/dev/null)" || rc=$?
   if [ "$rc" -eq 0 ]; then

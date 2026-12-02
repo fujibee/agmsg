@@ -1917,7 +1917,21 @@ async function bearerFor(serverUrl, opts = {}) {
   const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (!installDir) return {};
   let result;
-  try { result = await tokenFor(serverUrl, installDir, opts); } catch { return {}; }
+  try {
+    result = await tokenFor(serverUrl, installDir, opts);
+  } catch (caught) {
+    // A key or storage failure is a stop with its reason. It never falls back
+    // to sending the request without a credential: only an install that holds
+    // no device for this server (device_unapproved) talks to it unauthenticated.
+    const error = new Error(
+      "this machine's device key or token file could not be used" +
+      `${caught && typeof caught.code === "string" ? ` (${caught.code})` : ""}; ` +
+      "nothing was sent. Check the files under run/device, or approve this machine again with `remote.sh reapprove <team>`.");
+    error.code = "device_key_unusable";
+    error.authStop = true;
+    error.retryable = false;
+    throw error;
+  }
   if (result.status === "device_unapproved") return {};
   if (result.status !== "ok") {
     const error = new Error(AUTH_STOP[result.status] ?? `could not get an access token (${result.status})`);
@@ -5842,13 +5856,17 @@ export async function escrowEpochBody(args) {
     .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
   if (identityLines.length !== 1) throw new Error("the key file does not hold exactly one age identity");
   if (snapshot === undefined) snapshot = parseStrictJson(await readFile(resolve(args.snapshot), "utf8"));
-  const fields = { epoch, key_id: keyId, recipient, identity: identityLines[0], snapshot };
-  // The device signs the epoch it publishes, over fixed bytes: team id, epoch,
-  // key id and the sha256 of the snapshot exactly as it is sent in this body.
+  // The snapshot travels as base64 text of its canonical JSON so "the bytes as
+  // sent" is one thing: the device signs team id, epoch, key id and the sha256 of
+  // exactly these bytes, and the server hashes the same decoded bytes.
+  const snapshotBytes = Buffer.from(canonicalJson(snapshot), "utf8");
+  const fields = {
+    epoch, key_id: keyId, recipient, identity: identityLines[0], snapshot_b64: snapshotBytes.toString("base64"),
+  };
   const teamId = args["team-id"];
   const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (teamId !== undefined && installDir) {
-    fields.sig = signEpoch(installDir, teamId, epoch, keyId, Buffer.from(canonicalJson(snapshot), "utf8"));
+    fields.sig = signEpoch(installDir, teamId, epoch, keyId, snapshotBytes);
   }
   process.stdout.write(`${canonicalJson(fields)}\n`);
 }
