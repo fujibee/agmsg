@@ -728,7 +728,7 @@ _remote_auth_append() {
       *device_unapproved*) rc=0 ;;
       *device_revoked*) echo "agmsg: this machine was removed from the account; it will not sync again until it is approved again." >&2 ;;
       *device_expired*) echo "agmsg: this machine's approval expired from disuse; approve it again with: remote.sh reapprove <team>" >&2 ;;
-      *grant_missing*) echo "agmsg: this machine is not approved for this team; run: remote.sh reapprove <team>" >&2 ;;
+      *grant_missing*) echo "agmsg: this machine is not approved for this team; run: remote.sh grant-add <team>" >&2 ;;
       *audience_mismatch*) echo "agmsg: the server answers to a different origin than the one this machine signed for." >&2 ;;
       *rate_limited*) echo "agmsg: the server asked this machine to slow down; try again shortly." >&2 ;;
       *) echo "agmsg: could not get an access token from the server." >&2 ;;
@@ -1024,6 +1024,23 @@ _remote_credential_say() {
       echo "the server asked this machine to slow down; it will try again on its own." ;;
     *) return 1 ;;
   esac
+}
+
+# _remote_old_binding <team> succeeds when the team is bound by an address that still carries a
+# path (the form of an earlier credential scheme) and holds no approved device at that server:
+# the server answers such a binding with 404 until this machine is approved again.
+_remote_old_binding() {
+  local team="$1" endpoint
+  endpoint="$(_remote_read_config_field "$(_remote_team_config "$team")" '$.remote_binding.endpoint')"
+  { [ -n "$endpoint" ] && [ "$endpoint" != "null" ]; } || return 1
+  [ "$(_remote_endpoint_display "$endpoint")" != "${endpoint%/}" ] || return 1
+  # A device recorded for another server does not count: only one approved at this server does.
+  if _remote_has_device "$endpoint"; then return 1; fi
+  return 0
+}
+
+_remote_reapprove_needed_line() {
+  echo "this machine must be approved again on that server: remote.sh reapprove $1"
 }
 
 # _remote_credential_rows <team> -> status rows (no leading indent) about the credential, or none.
@@ -1986,14 +2003,29 @@ _remote_resolve_team_id() {
   status=0
   local failure_file
   failure_file="$(_remote_device_failure_file)"
+  local err_file
+  err_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-lookup.XXXXXX")"
   out="$(AGMSG_REMOTE_FAILURE_FILE="$failure_file" AGMSG_REMOTE_ENDPOINT="$endpoint" \
-    "$SCRIPT_DIR/remote-sync.sh" resolve-team --name "$name")" || status=$?
+    "$SCRIPT_DIR/remote-sync.sh" resolve-team --name "$name" 2>"$err_file")" || status=$?
   if [ "$status" -ne 0 ]; then _remote_device_drop_if_refused "$failure_file"; fi
   [ -z "$failure_file" ] || rm -f "$failure_file"
   if [ "$status" -ne 0 ]; then
+    if grep -q 'this server cannot look up teams by name' "$err_file"; then
+      rm -f "$err_file"
+      {
+        echo "agmsg: this server cannot find teams by name, so '$name' cannot be looked up."
+        echo "Give the team id instead:"
+        echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$(_remote_endpoint_display "$endpoint")") --team-id <team-id> $(agmsg_shq "$name")"
+        echo "The id is the remote_team_id field of 'remote.sh status <team> --json' on a machine that is already connected to this team."
+      } >&2
+      return 1
+    fi
+    cat "$err_file" >&2
+    rm -f "$err_file"
     echo "agmsg: could not look up '$name'" >&2
     return 1
   fi
+  rm -f "$err_file"
   result="$(printf '%s\n' "$out" | grep '"team_lookup_result"' | tail -1)" || true
   [ -n "$result" ] || { echo "agmsg: the server did not answer the lookup for '$name'" >&2; return 1; }
 
@@ -4100,7 +4132,9 @@ _remote_status_one() {
     refusal_host="$(_remote_read_config_field "$refusal_file" '$.endpoint_host')"
     if [ -n "$refusal_status" ] && [ "$refusal_status" != "null" ]; then
       echo "		refused: the server answered $refusal_status${refusal_code:+ $refusal_code} at $refusal_at"
-      if [ -n "$refusal_host" ] && [ "$refusal_host" != "null" ]; then
+      if [ "$refusal_status" = "404" ] && _remote_old_binding "$team"; then
+        echo "		         $(_remote_reapprove_needed_line "$team")"
+      elif [ -n "$refusal_host" ] && [ "$refusal_host" != "null" ]; then
         echo "		         that server is $refusal_host — what the answer means is theirs to say"
       fi
     fi
@@ -5064,6 +5098,7 @@ cmd_sync_start() {
         echo "  the engine is stopped; its pidfile is left, and 'remote.sh status' reads it as stale." >&2
       fi
       echo "agmsg: sync engine for '$team' did not become ready" >&2
+      if _remote_old_binding "$team"; then echo "agmsg: $(_remote_reapprove_needed_line "$team")" >&2; fi
       return 1
     fi
     [ "$relocked" -eq 1 ] && agmsg_lock_release
@@ -6156,6 +6191,7 @@ cmd_reapprove() {
       exit 1
     }
   fi
+  rm -f "$(_remote_sync_engine_refusal "$team")"
   echo "Team '$team' is approved again on $origin. Its messages, read state and keys are unchanged."
 }
 

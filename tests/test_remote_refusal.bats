@@ -58,6 +58,57 @@ write_refusal() {
   refute grep -qi 'plan' <<<"$output"
 }
 
+# Re-point the binding at an address that carries a path, the form an earlier credential
+# scheme stored.
+bind_old_scheme() {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "SELECT json_set('$escaped', '\$.remote_binding.endpoint', 'https://sync.example.test/t/oldcapability');")"
+  printf '%s\n' "$updated" > "$cfg"
+}
+
+@test "status: a 404 on an old-scheme binding says this machine must be approved again, with the command" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  printf '%s' "$output" | grep -q 'approved again on that server: remote.sh reapprove testteam'
+  refute grep -q 'oldcapability' <<<"$output"
+}
+
+@test "status: a device approved at another server does not hide the need to approve again here" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  printf '{}\n' > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$TEST_SKILL_DIR/stub-device-token.mjs" <<'JS'
+process.stdout.write(JSON.stringify({ device_id: null, token_valid_until: null, state: 'ok', origin: process.argv[3] }));
+JS
+  AGMSG_DEVICE_TOKEN_MODULE="$TEST_SKILL_DIR/stub-device-token.mjs" run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'remote.sh reapprove testteam'
+}
+
+@test "status: an approved device at this server means the 404 line is left as the server said it" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  printf '{}\n' > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$TEST_SKILL_DIR/stub-device-token.mjs" <<'JS'
+process.stdout.write(JSON.stringify({ device_id: 'dev-1', token_valid_until: null, state: 'ok', origin: process.argv[3] }));
+JS
+  AGMSG_DEVICE_TOKEN_MODULE="$TEST_SKILL_DIR/stub-device-token.mjs" run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  refute grep -q 'must be approved again' <<<"$output"
+}
+
+@test "status: a 404 on a binding that holds only the server address keeps the plain refusal line" {
+  write_refusal 404 unknown-error
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  refute grep -q 'reapprove' <<<"$output"
+}
+
 @test "status repeats a status this protocol never enumerated" {
   # BY CLASS, NOT BY NUMBER. A self-hosted server may refuse for its own
   # reasons with a code nothing here has heard of, and the answer must survive

@@ -3431,6 +3431,26 @@ broken_digest_path() {
   [ ! -d "$TEST_SKILL_DIR/teams/pulled-team" ]
 }
 
+@test "remote pull: a server without name lookup says so and prints the --team-id retry line" {
+  MOCK_LOOKUP_BAD=not_found restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -ne 0 ]
+  printf '%s' "$output" | grep -q 'cannot find teams by name'
+  printf '%s' "$output" | grep -q "pull --endpoint .* --team-id <team-id> 'pulled-team'"
+  printf '%s' "$output" | grep -q 'remote_team_id'
+  refute grep -q 'HTTP 404' <<<"$output"
+  refute grep -q 'could not look up' <<<"$output"
+  [ ! -d "$TEST_SKILL_DIR/teams/pulled-team" ]
+}
+
+@test "remote pull: the --team-id retry line carries the server address only, never a path" {
+  MOCK_LOOKUP_BAD=not_found restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT/t/old_private_marker" pulled-team
+  [ "$status" -ne 0 ]
+  printf '%s' "$output" | grep -q 'cannot find teams by name'
+  refute grep -q 'old_private_marker' <<<"$output"
+}
+
 @test "remote pull: --team-id still resolves a shared name" {
   MOCK_DUPLICATE_NAME=pulled-team restart_mock_server
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" pulled-team
