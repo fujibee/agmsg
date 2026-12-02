@@ -319,6 +319,12 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   [ -f "$skill/scripts/remote.sh" ] || return 0
   mode="$(head -n 1 "$skill/run/sync-mode" 2>/dev/null | tr -d ' \r')" || mode=""
   [ "$mode" = standalone ] || return 0
+  # A standalone that was chosen on purpose (the marker only `remote.sh sync mode standalone`
+  # writes) is kept, and the line says how to change it.
+  if [ -f "$skill/run/sync-mode-chosen" ]; then
+    echo "  ~ sync mode: standalone (kept: you chose it). To let agmsgd run the engines: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode agmsgd"
+    return 0
+  fi
   # agmsgd was restarted just above; give it a moment to report ready, but only when it is turned
   # on (an install that never turned it on has nothing to wait for).
   local tries=1 attempt=1 intent=""

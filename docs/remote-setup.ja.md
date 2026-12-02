@@ -234,7 +234,7 @@ connectとpullが同期エンジンをすでに起動している。数秒待っ
 
 `remote.sh sync mode` で表示します: `agmsgd` または `standalone`。
 
-- 新規インストールは `agmsgd` に設定されます。更新は、`standalone` だったインストールを自分で `agmsgd` に引き継ぎ、そのことを 1 行で表示します。agmsgd がまだ動いていなければ、更新は完了し、モードは `standalone` のままで、残りの手順が表示されます(agmsgd が動いてから `remote.sh sync mode agmsgd`)。それまでは今動いているエンジンがそのまま動きます。
+- 新規インストールは `agmsgd` に設定されます。更新は、`standalone` だったインストールを自分で `agmsgd` に引き継ぎ、そのことを 1 行で表示します。agmsgd がまだ動いていなければ、更新は完了し、モードは `standalone` のままで、残りの手順が表示されます(agmsgd が動いてから `remote.sh sync mode agmsgd`)。それまでは今動いているエンジンがそのまま動きます。`remote.sh sync mode standalone` で自分で選んだ standalone は、更新では維持されます(更新がそう表示し、変え方も示します)。エンジンを自分で動かし続けたい場合は、そのコマンドを一度実行してください。`remote.sh sync mode agmsgd` でその選択は終わります。
 - `remote.sh sync mode agmsgd` でエンジンを agmsgd に引き継ぎます。動いているエンジンを止め、こちらが持つ起動設定を無効にします。順序は安全な順で、終えられない手順があれば残りを表示します。もう一度実行すれば続きを終えます。agmsgd モードでは、ほかの方法で起動したエンジンは終了します。
 - `remote.sh sync mode standalone` で戻せます。agmsgd は自分が起動したエンジンを終了し、あとは `remote.sh sync start <team>` で起動します。引き継ぎで無効にした起動設定は表示されるので、再度有効にできます。
 - agmsgd モードの `remote.sh sync status|start|stop|restart <team>` は、agmsgd の状態を読むか依頼を残すだけで、自分ではエンジンを起動しません。

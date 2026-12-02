@@ -302,7 +302,7 @@ Every connected team is synced by something. When agmsgd is running **and** the 
 
 `remote.sh sync mode` prints it: `agmsgd` or `standalone`.
 
-- A new install is set to `agmsgd`. An update hands an install that was on `standalone` over to `agmsgd` by itself and prints one line saying so. If agmsgd is not running yet, the update still finishes, the mode stays `standalone`, and the line says what is left (`remote.sh sync mode agmsgd` once it is up); the engines that run now keep running until then.
+- A new install is set to `agmsgd`. An update hands an install that was on `standalone` over to `agmsgd` by itself and prints one line saying so. If agmsgd is not running yet, the update still finishes, the mode stays `standalone`, and the line says what is left (`remote.sh sync mode agmsgd` once it is up); the engines that run now keep running until then. A standalone that you chose with `remote.sh sync mode standalone` is kept by updates (the update says so and how to change it); to keep running the engines yourself, run that command once. `remote.sh sync mode agmsgd` ends that choice.
 - `remote.sh sync mode agmsgd` hands the engines over. It stops each running engine and disables a launcher it owns, in a safe order, and prints what is left if a step cannot finish; run it again to finish. Under agmsgd mode an engine started any other way exits.
 - `remote.sh sync mode standalone` goes back: agmsgd ends the engines it started, and you start them with `remote.sh sync start <team>`. The hand-over names any launcher it disabled, so you can re-enable it.
 - `remote.sh sync status|start|stop|restart <team>` under agmsgd mode read agmsgd's state or leave it a request; they never start an engine themselves.

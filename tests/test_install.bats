@@ -1439,6 +1439,29 @@ _connect_testteam_for_handover() {
   grep -Fq 'sync mode agmsgd' <<<"$output"
 }
 
+@test "install --update: a standalone chosen on purpose stays, and the line says how to change it" {
+  _connect_testteam_for_handover
+  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
+  [ "$status" -eq 0 ]
+  [ -f "$SK/run/sync-mode-chosen" ]
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'kept: you chose it' <<<"$output"
+  grep -Fq 'sync mode agmsgd' <<<"$output"
+  refute grep -Fq 'Going back:' <<<"$output"
+}
+
+@test "remote.sh sync mode agmsgd ends an earlier explicit standalone, so the next update does not keep it" {
+  _connect_testteam_for_handover
+  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
+  [ -f "$SK/run/sync-mode-chosen" ]
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
+  [ "$status" -eq 0 ]
+  [ ! -f "$SK/run/sync-mode-chosen" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
 @test "install --update: an install already on agmsgd is left alone, with no hand-over line" {
   _connect_testteam_for_handover
   printf 'agmsgd\n' > "$SK/run/sync-mode"
