@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
@@ -35,10 +35,18 @@ describeDatabase("device limit", () => {
   const post = (url: string, payload: unknown, headers = json) =>
     app.inject({ method: "POST", url, headers, payload: payload as object, remoteAddress: address() });
 
+  const fakeRecipient = () => `age1${randomBytes(40).toString("hex").slice(0, 58)}`;
+  const fakeSignKey = () => {
+    const { publicKey } = generateKeyPairSync("ed25519");
+    const der = publicKey.export({ format: "der", type: "spki" }) as Buffer;
+    return der.subarray(der.length - 32).toString("base64url");
+  };
+
   // Code and approval for one machine; the poll is left to the caller.
   async function approved(name: string) {
     const code = (await post("/v1/device/code", {
       client_id: "agmsg-cli", machine_name: name, team_id: team,
+      device_recipient: fakeRecipient(), device_sign_key: fakeSignKey(),
     })).json();
     const decision = await app.inject({
       method: "POST", url: "/v1/device/approve",
@@ -133,14 +141,6 @@ describeDatabase("device limit", () => {
     const ready = await poll(waiting);
     expect(ready.statusCode, ready.body).toBe(200);
     expect(await live()).toBe(2);
-  });
-
-  it("does not count a provisional device past its activation deadline", async () => {
-    await pool.query(
-      `UPDATE devices SET activated_at = NULL, activate_deadline = now() - interval '1 minute'
-        WHERE name = 'm2'`);
-    const ready = await poll(await approved("m5"));
-    expect(ready.statusCode, ready.body).toBe(200);
   });
 
   it("never passes the limit when machines poll at the same moment", async () => {

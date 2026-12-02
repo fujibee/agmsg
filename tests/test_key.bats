@@ -510,6 +510,9 @@ EOS
   run bash "$SCRIPTS/key.sh" rotate testteam
   [ "$status" -eq 0 ]
   [[ "$output" == *"Generated replacement key"* ]]
+  # From the first key (epoch 1) the replacement is epoch 2, the number the server
+  # records; the journal calls the same transition revision 1.
+  printf '%s\n' "$output" | grep -qF "(epoch=2, revision=1, key_id=epoch-"
   journal="$SCRIPTS/../teams/testteam/roster.jsonl"
   epoch=$(python3 -c "import json; print([json.loads(x) for x in open('$journal') if json.loads(x).get('type') == 'key_rotated'][-1]['epoch'])")
   key_id=$(python3 -c "import json; print([json.loads(x) for x in open('$journal') if json.loads(x).get('type') == 'key_rotated'][-1]['key_id'])")

@@ -4,11 +4,8 @@ import { readFileSync } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { canonicalJson, ageSnapshotDigest, validateAgeConfiguration } from "../../../scripts/internal/remote-sync.mjs";
+import { epochBytes, normaliseAudience, signBytes, tokenBytes } from "./authz.bytes.mjs";
 
-// The body of POST /v1/devices the client sends (scripts/remote.sh, checked against
-// the real client by tests/test_remote_escrow.bats).
-const DEVICE_REGISTRATION_BODY = JSON.parse(readFileSync(new URL("./device-registration-body.json", import.meta.url), "utf8")).body;
-const SECRET = /^agsy_[a-f0-9]{8}_[A-Za-z0-9_-]{43}$/;
 const KEY_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const RECIPIENT = /^age1[0-9a-z]{58}$/;
 const METADATA = ["protocol_version", "server_instance_id", "team_id"];
@@ -17,6 +14,7 @@ function object(value, required, label, optional = []) {
   assert.ok(value && typeof value === "object" && !Array.isArray(value), `${label}: expected an object`);
   assert.ok(required.every(name => Object.hasOwn(value, name)) && Object.keys(value).every(name => required.includes(name) || optional.includes(name)), `${label}: unexpected response fields`);
 }
+const text = (value, label) => nonempty(value, label);
 function nonempty(value, label) {
   assert.ok(typeof value === "string" && value.length > 0, `${label}: expected a nonempty string`);
 }
@@ -25,12 +23,6 @@ function urlOf(value) {
   try { url = new URL(value); } catch { throw new Error("invalid contract URL"); }
   assert.ok(["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash, "contract URL must use HTTP(S) without extra credentials");
   return url;
-}
-function credential(value) {
-  const url = urlOf(value);
-  const match = /\/t\/([^/]+)$/.exec(url.pathname);
-  assert.ok(match && SECRET.test(match[1]), "fixture must provide a capability URL");
-  return { url: url.href, secret: match[1] };
 }
 
 // These validate untrusted HTTP/plaintext values. Keep diagnostics fixed:
@@ -50,37 +42,36 @@ export function assertKeyHandoffHeader(body) {
 }
 
 export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }) {
-  const controlOrigin = urlOf(baseUrl).href.replace(/\/$/, "");
-  for (const name of ["primary", "foreign", "revoked"]) {
-    object(fixture[name], ["capabilityUrl", "teamId", "deviceId"], `fixture.${name}`, ["devicePubkey", "deviceIdentity", "label", "teamName"]);
-    nonempty(fixture[name].teamId, "fixture team ID");
-    nonempty(fixture[name].deviceId, "fixture device ID");
-  }
-  for (const identity of [fixture.primary, fixture.foreign]) {
+  const origin = urlOf(baseUrl).href.replace(/\/$/, "");
+  text(fixture.audience, "fixture.audience");
+  assert.equal(fixture.audience, normaliseAudience(fixture.audience), "fixture.audience must be the normalised origin");
+  // Four approved devices, each with its own Ed25519 signing key and an age recipient bound at approval:
+  // primary and second belong to the primary team, foreign to another owner's team, doomed is revoked mid-run.
+  for (const name of ["primary", "second", "foreign", "doomed"]) {
+    const identity = fixture[name];
+    object(identity, ["deviceId", "teamId", "signPrivateKey", "devicePubkey", "deviceIdentity", "label"], `fixture.${name}`);
+    nonempty(identity.deviceId, "fixture device ID"); nonempty(identity.teamId, "fixture team ID");
     assert.ok(RECIPIENT.test(identity.devicePubkey), "fixture must provide a real device age recipient");
     nonempty(identity.deviceIdentity, "fixture device identity");
-    nonempty(identity.label, "fixture device label");
+    assert.ok(identity.signPrivateKey && typeof identity.signPrivateKey === "object", "fixture must provide the device's Ed25519 private KeyObject");
   }
+  assert.ok(fixture.primary.teamId === fixture.second.teamId && fixture.primary.teamId === fixture.doomed.teamId, "primary, second and doomed belong to the primary team");
   assert.notEqual(fixture.primary.teamId, fixture.foreign.teamId, "fixtures must cross an ownership boundary");
-  assert.ok(fixture.primary.deviceIdentity !== fixture.foreign.deviceIdentity && fixture.primary.devicePubkey !== fixture.foreign.devicePubkey, "fixture devices must use different age keys");
-  for (const name of ["newEpoch", "openSealed", "sealMessage", "revokeDevice", "dispose"]) assert.equal(typeof fixture[name], "function", `fixture.${name} is required`);
-  const primary = credential(fixture.primary.capabilityUrl);
-  const foreign = credential(fixture.foreign.capabilityUrl);
-  const revoked = credential(fixture.revoked.capabilityUrl);
-  const unregistered = credential(fixture.unregistered?.capabilityUrl);
-  const unknownSecret = `agsy_${randomBytes(4).toString("hex")}_${randomBytes(32).toString("base64url")}`;
-  const unknown = { url: primary.url.replace(/\/t\/[^/]+$/, `/t/${unknownSecret}`), secret: unknownSecret };
-  const forbiddenText = new Set([primary.secret, foreign.secret, revoked.secret, unregistered.secret, unknown.secret, fixture.primary.deviceIdentity, fixture.foreign.deviceIdentity]);
+  assert.equal(new Set([fixture.primary, fixture.second, fixture.foreign].map(i => i.devicePubkey)).size, 3, "fixture devices must use different age keys");
+  for (const name of ["newEpoch", "openSealed", "sealMessage", "revokeDevice", "fenceEpoch", "dispose"]) assert.equal(typeof fixture[name], "function", `fixture.${name} is required`);
+  const unknownToken = randomBytes(32).toString("base64url");
+  const forbiddenText = new Set([unknownToken, fixture.primary.deviceIdentity, fixture.second.deviceIdentity, fixture.foreign.deviceIdentity]);
   let serverId;
   let retained = [];
   let fencedMessage;
 
-  async function request(root, path, { method = "GET", headers = {}, body } = {}) {
+  async function request(path, { method = "GET", headers = {}, body, raw: rawBody } = {}) {
     let response, raw;
     try {
-      response = await fetch(`${root}${path}`, {
-        method, headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      const payload = rawBody ?? (body === undefined ? undefined : JSON.stringify(body));
+      response = await fetch(`${origin}${path}`, {
+        method, headers: { ...(payload === undefined ? {} : { "content-type": "application/json" }), ...headers },
+        ...(payload === undefined ? {} : { body: payload }),
         signal: AbortSignal.timeout(requestTimeoutMs), redirect: "error",
       });
       raw = await response.text();
@@ -89,13 +80,45 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
     try { bodyJson = JSON.parse(raw); } catch { throw new Error(`${method} key contract response is not JSON`); }
     return { status: response.status, headers: response.headers, body: bodyJson, raw };
   }
-  const data = (caller, path, teamId, options = {}) => request(caller.url, `/v1${path}`, {
-    ...options,
-    headers: { "agmsg-protocol-version": "1", "agmsg-team-id": teamId, ...options.headers },
-  });
-  const device = (caller, options = {}) => request(controlOrigin, "/v1/devices", {
-    ...options, headers: { authorization: `Bearer ${caller.secret}`, ...options.headers },
-  });
+  // A caller is a fixture device (or the unknown token). Its access token is fetched by the
+  // contract's own nonce + signature exchange, once, and kept for the run (tokens are independent).
+  const tokens = new Map();
+  async function tokenOf(caller) {
+    if (caller === unknown) return unknownToken;
+    if (tokens.has(caller)) return tokens.get(caller);
+    const n = await request("/v1/token/nonce", { method: "POST", body: { device_id: caller.deviceId } });
+    assert.equal(n.status, 200, "nonce request failed");
+    const nonce = n.body.nonce;
+    const sig = signBytes(caller.signPrivateKey, tokenBytes({ audience: fixture.audience, deviceId: caller.deviceId, nonce }));
+    const t = await request("/v1/token", { method: "POST", body: { device_id: caller.deviceId, nonce, audience: fixture.audience, sig } });
+    assert.equal(t.status, 200, "token exchange failed for a fixture device");
+    forbiddenText.add(t.body.access_token);
+    tokens.set(caller, t.body.access_token);
+    return t.body.access_token;
+  }
+  const unknown = { unknown: true, signPrivateKey: null };
+  // POST /v1/keys/epochs carries the snapshot as base64 text (snapshot_b64) so "the bytes as sent" is
+  // exact, and sig is Ed25519 by the device key over agmsg-epoch-v1 bytes with the sha256 of those very
+  // bytes. A fixture epoch has the snapshot as an object; by default it is sent as its canonical JSON text.
+  // Options: omitSig, signer (another device's key), snapshotText (the bytes sent), signedText (the bytes
+  // the signature covers, when different), sig (an explicit signature string).
+  async function data(caller, path, teamId, options = {}) {
+    const { omitSig = false, signer, snapshotText, signedText, sig: sigOverride, ...rest } = options;
+    const headers = { "agmsg-protocol-version": "1", "agmsg-team-id": teamId, authorization: `Bearer ${await tokenOf(caller)}`, ...rest.headers };
+    const body = rest.body;
+    if (path === "/keys/epochs" && rest.method === "POST" && body && typeof body.key_id === "string" && body.snapshot && typeof body.snapshot === "object") {
+      const text = snapshotText ?? canonicalJson(body.snapshot);
+      const { snapshot: _object, ...others } = body;
+      const full = { ...others, snapshot_b64: Buffer.from(text, "utf8").toString("base64") };
+      if (!omitSig) {
+        const key = (signer ?? caller).signPrivateKey ?? fixture.primary.signPrivateKey;
+        full.sig = sigOverride ?? signBytes(key, epochBytes({ teamId, epoch: body.epoch, keyId: body.key_id, snapshotBytes: Buffer.from(signedText ?? text, "utf8") }));
+      }
+      return request(`/v1${path}`, { ...rest, body: full, headers });
+    }
+    return request(`/v1${path}`, { ...rest, headers });
+  }
+  const primary = fixture.primary, foreign = fixture.foreign, second = fixture.second, doomed = fixture.doomed;
   function noStore(response) {
     assert.ok(response.headers.get("cache-control")?.split(/\s*,\s*/).includes("no-store"), "key response must be no-store");
   }
@@ -118,12 +141,6 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
     }
     metadata(response, teamId);
     if (requireNoStore) noStore(response);
-  }
-  function flatError(response, status, code) {
-    noSecretEcho(response);
-    assert.equal(response.status, status);
-    object(response.body, ["error"], "device refusal");
-    assert.ok(response.body.error === code, "device error code differs");
   }
   function validateChain(snapshots) {
     const latest = snapshots.at(-1);
@@ -223,32 +240,23 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
     });
 
     it("advertises configured key escrow on unauthenticated origin health", async () => {
-      const response = await request(controlOrigin, "/v1/health");
+      const response = await request("/v1/health");
       noSecretEcho(response);
       assert.equal(response.status, 200);
       assert.ok(Array.isArray(response.body.features) && response.body.features.every(name => typeof name === "string"), "origin health must expose string feature names");
       assert.ok(response.body.features.includes("key-escrow"), "configured origin must advertise key escrow");
     });
 
-    it("registers device recipients idempotently and pins control-plane refusals", async () => {
-      for (const [identity, caller] of [[fixture.primary, primary], [fixture.foreign, foreign]]) {
-        const body = { team_id: identity.teamId, device_pubkey: identity.devicePubkey, label: identity.label };
-        for (let index = 0; index < 2; index++) {
-          const response = await device(caller, { method: "POST", body });
-          assert.equal(response.status, 201);
-          object(response.body, ["device_id"], "registered device");
-          assert.ok(response.body.device_id === identity.deviceId, "registration must retain the claimant device ID");
-          noStore(response); noSecretEcho(response);
-        }
+    it("shows each device's recipient as bound at approval, and no route lets a caller change it", async () => {
+      for (const identity of [primary, second, foreign]) {
+        const response = await request("/v1/devices", { headers: { authorization: `Bearer ${await tokenOf(identity)}` } });
+        assert.equal(response.status, 200);
+        const own = response.body.devices.find(row => row.id === identity.deviceId);
+        assert.ok(own?.thisMachine === true && own.devicePubkey === identity.devicePubkey, "the recipient must be the one bound at approval");
+        noStore(response); noSecretEcho(response);
       }
-      flatError(await device(primary, { method: "POST", body: {} }), 400, "bad_request");
-      const own = { team_id: fixture.primary.teamId, device_pubkey: fixture.primary.devicePubkey, label: fixture.primary.label };
-      flatError(await device(primary, { method: "POST", body: { ...own, team_id: fixture.foreign.teamId } }), 403, "forbidden");
-      flatError(await device(primary, { method: "POST", body: { ...own, device_pubkey: fixture.foreign.devicePubkey } }), 409, "device_key_mismatch");
-      const a = await device(unknown, { method: "POST", body: {} });
-      const b = await device(revoked, { method: "POST", body: {} });
-      flatError(a, 401, "unauthenticated"); flatError(b, 401, "unauthenticated");
-      assert.ok(a.raw === b.raw, "unknown and revoked control credentials must be indistinguishable");
+      const registration = await request("/v1/devices", { method: "POST", headers: { authorization: `Bearer ${await tokenOf(primary)}` }, body: { team_id: primary.teamId, device_pubkey: foreign.devicePubkey, label: "x" } });
+      assert.equal(registration.status, 404, "recipient registration is gone; binding is part of approval");
     });
 
     it("distinguishes malformed requests from invalid epoch material without retaining it", async () => {
@@ -267,6 +275,33 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
         [await material(2, candidate), "previous_epoch_missing"],
       ]) error(await post(body), 422, code, fixture.primary.teamId);
       error(await data(primary, "/keys/bundle", fixture.primary.teamId), 409, "no_team_key", fixture.primary.teamId);
+    });
+
+    it("requires a valid device signature over the snapshot bytes exactly as sent", async () => {
+      const candidate = await material(1, null);
+      validateChain([candidate.snapshot]);
+      const teamId = fixture.primary.teamId;
+      const post = (options = {}) => data(primary, "/keys/epochs", teamId, { method: "POST", body: candidate, ...options });
+      // missing signature, or one that is not base64url of 64 bytes: the strict body refuses it
+      error(await post({ omitSig: true }), 400, "bad_request", teamId);
+      error(await post({ sig: "not-a-signature" }), 400, "bad_request", teamId);
+      // the old object-valued snapshot field is not accepted; the bytes travel as snapshot_b64
+      const { snapshot, ...others } = candidate;
+      error(await data(primary, "/keys/epochs", teamId, { method: "POST", body: undefined, raw: JSON.stringify({ ...others, snapshot, sig: "x".repeat(86) }) }), 400, "bad_request", teamId);
+      // snapshot_b64 that is not base64, or not JSON once decoded
+      for (const bad of ["***not base64***", Buffer.from("not json").toString("base64")]) {
+        error(await data(primary, "/keys/epochs", teamId, { method: "POST", body: undefined, raw: JSON.stringify({ ...others, snapshot_b64: bad, sig: "x".repeat(86) }) }), 400, "bad_request", teamId);
+      }
+      // another device's key signs the right bytes: it does not verify for this device
+      error(await post({ signer: foreign }), 403, "signature_invalid", teamId);
+      // this device signs different bytes than the ones it sends: re-serialised after signing fails,
+      // even though the content is the same
+      error(await post({ snapshotText: JSON.stringify(candidate.snapshot, null, 2), signedText: canonicalJson(candidate.snapshot) }), 403, "signature_invalid", teamId);
+      // and so does any change of content after signing
+      const altered = { ...candidate.snapshot, writer_generation: "7" };
+      error(await post({ snapshotText: canonicalJson(altered), signedText: canonicalJson(candidate.snapshot) }), 403, "signature_invalid", teamId);
+      // none of the refused candidates registered an epoch
+      error(await data(primary, "/keys/bundle", teamId), 409, "no_team_key", teamId);
     });
 
     it("registers one concurrent winner and returns a sealed complete retained chain", async () => {
@@ -288,15 +323,24 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
       error(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: { ...second, key_id: winner.key_id } }), 422, "key_id_conflict", fixture.primary.teamId);
       epochResponse(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: second }), 201, 2, second);
       epochResponse(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: second }), 200, 2, second);
+      // The bytes that were signed are the bytes that were sent: the same epoch sent again with a
+      // pretty-printed snapshot is accepted (200 exists) when that is what was signed, and refused when
+      // the signature covers other bytes.
+      const teamId = fixture.primary.teamId;
+      const pretty = JSON.stringify(second.snapshot, null, 2);
+      epochResponse(await data(primary, "/keys/epochs", teamId, { method: "POST", body: second, snapshotText: pretty }), 200, 2, second);
+      error(await data(primary, "/keys/epochs", teamId, { method: "POST", body: second, snapshotText: pretty, signedText: canonicalJson(second.snapshot) }), 403, "signature_invalid", teamId);
       await bundle([winner, second]);
       retained = [winner, second];
     });
 
-    it("keeps unknown/revoked secrets and foreign/nonexistent teams indistinguishable", async () => {
+    it("keeps unknown/revoked credentials and foreign/nonexistent teams indistinguishable", async () => {
       const absentTeam = "018f3f7e-ffff-7fff-8fff-ffffffffffff";
+      await tokenOf(doomed); // a live token, then the device is removed
+      await fixture.revokeDevice({ deviceId: doomed.deviceId });
       for (const [path, options] of [["/keys/bundle", {}], ["/keys/epochs", { method: "POST", body: {} }]]) {
         const a = await data(unknown, path, fixture.primary.teamId, options);
-        const b = await data(revoked, path, fixture.primary.teamId, options);
+        const b = await data(doomed, path, fixture.primary.teamId, options);
         error(a, 401, "unauthenticated", fixture.primary.teamId); error(b, 401, "unauthenticated", fixture.primary.teamId);
         assert.ok(a.raw === b.raw, "unknown and revoked key credentials must be indistinguishable");
         const existing = await data(primary, path, fixture.foreign.teamId, options);
@@ -307,17 +351,16 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
       }
     });
 
-    it("requires a registered recipient even for a live authorized capability", async () => {
-      const candidate = await material(1, null);
-      error(await data(unregistered, "/keys/bundle", fixture.primary.teamId), 403, "forbidden", fixture.primary.teamId);
-      error(await data(unregistered, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: candidate }), 403, "forbidden", fixture.primary.teamId);
+    it("seals the bundle only to the approval-bound recipient: the second device gets its own copy", async () => {
+      assert.ok(retained.length === 2, "the complete retained chain must be registered first");
+      await bundle(retained, second, second.deviceIdentity);
     });
 
     it("refuses writes under a controlled epoch fence while other retained keys still write", async () => {
       assert.equal(retained.length, 2, "the complete retained chain must be registered first");
       const previous = retained.at(-1);
       assert.equal((await write(await encryptedMessage(previous))).status, 200, "the current epoch must write before removal");
-      try { await fixture.revokeDevice({ teamId: fixture.primary.teamId, keyId: previous.key_id }); }
+      try { await fixture.fenceEpoch({ teamId: fixture.primary.teamId, keyId: previous.key_id }); }
       catch { throw new Error("fixture could not establish a controlled epoch fence"); }
       const blocked = await encryptedMessage(previous);
       fencedMessage = blocked;
@@ -347,39 +390,6 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
       assert.equal((await write(await encryptedMessage(next))).status, 200, "the new epoch must accept writes");
       await bundle([...retained, next]);
       retained = [...retained, next];
-    });
-
-    it("a second approved device registers its own recipient with the body the client sends and then receives the complete bundle", async () => {
-      // The device that claimed the team registered above. This is another device
-      // of the same team, approved later: it has a live capability and, until it
-      // registers, no recipient (the 403 case above). The core registers it
-      // from the client's own request, and it then reads the same retained chain
-      // sealed to ITS recipient. A server that only knows the claimant refuses
-      // the second device here.
-      const second = fixture.unregistered;
-      assert.ok(second && RECIPIENT.test(second.devicePubkey ?? "") && typeof second.deviceIdentity === "string" && second.deviceIdentity.length > 0,
-        "fixture.unregistered must carry devicePubkey and deviceIdentity (a second approved device of the primary team)");
-      forbiddenText.add(second.deviceIdentity);
-      const body = JSON.parse(JSON.stringify(DEVICE_REGISTRATION_BODY).replaceAll("$TEAM", fixture.primary.teamId)
-        .replaceAll("$RECIPIENT", second.devicePubkey).replaceAll("$MACHINE", second.label));
-      // The client never sends or keeps a device id (it reads only the status of
-      // this call), so a server that assigns the id at registration is as valid as
-      // one whose fixture knew it up front. The id of the first answer is the
-      // device's id: a fixture that did name one must get exactly that, and the
-      // repeat must return the same one, never the claimant's.
-      let registeredId = null;
-      for (let index = 0; index < 2; index++) {
-        const response = await device(unregistered, { method: "POST", body });
-        assert.equal(response.status, 201, "a second approved device of the team must be able to register its recipient");
-        object(response.body, ["device_id"], "registered device");
-        nonempty(response.body.device_id, "registered device id");
-        assert.ok(response.body.device_id !== fixture.primary.deviceId, "registration must name the second device, not the claimant");
-        if (typeof second.deviceId === "string" && second.deviceId.length > 0) assert.ok(response.body.device_id === second.deviceId, "registration must name the fixture's second device");
-        if (registeredId === null) registeredId = response.body.device_id;
-        assert.ok(response.body.device_id === registeredId, "registering again must return the same device id");
-        noStore(response); noSecretEcho(response);
-      }
-      await bundle(retained, unregistered, second.deviceIdentity);
     });
   });
 }

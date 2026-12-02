@@ -6,20 +6,13 @@ import { promisify } from "node:util";
 import { Pool } from "pg";
 import { expect, it } from "vitest";
 import { createApp } from "../src/app.js";
+import { createKeyfileBackend } from "../src/escrow.js";
 import { loadConfig } from "../src/config.js";
 import { migrate } from "../src/db.js";
 import { testConfig } from "./helpers/config.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const execFileAsync = promisify(execFile);
-const configurations = [
-  { name: "unlimited", expectedLimits: {}, environment: {} },
-  {
-    name: "finite",
-    expectedLimits: { teams: "8", live_messages: "1000" },
-    environment: { AGMSG_LIMIT_TEAMS: "8", AGMSG_RETENTION_MAX_LIVE_MESSAGES: "1000" },
-  },
-];
 
 // Reserve a loopback port before registering routes: the approval URLs need
 // the advertised origin during registration. A competing bind fails setup.
@@ -35,7 +28,7 @@ async function unusedPort(): Promise<number> {
   return address.port;
 }
 
-it.skipIf(!databaseUrl).each(configurations)("runs the $name shared accounts contract against the reference HTTP server", async ({ expectedLimits, environment }) => {
+it.skipIf(!databaseUrl)("runs the shared Bearer key contract against the reference HTTP server", async () => {
   const schema = `agmsg_contract_${randomBytes(8).toString("hex")}`;
   const admin = new Pool({ connectionString: databaseUrl });
   const pool = new Pool({ connectionString: databaseUrl, options: `-c search_path=${schema}` });
@@ -50,28 +43,29 @@ it.skipIf(!databaseUrl).each(configurations)("runs the $name shared accounts con
     const config = testConfig(loadConfig({
       DATABASE_URL: databaseUrl,
       AGMSG_PROFILE: "accounts",
+      AGMSG_ESCROW_BACKEND: "keyfile",
+      AGMSG_ESCROW_KEYFILE: "/unused",
       AGMSG_OWNER_SECRET: randomBytes(32).toString("hex"),
       AGMSG_PUBLIC_URL: baseUrl,
       LOG_LEVEL: "silent",
       PORT: String(port),
-      ...environment,
     }));
-    app = createApp(pool, config);
+    app = createApp(pool, config, { escrow: createKeyfileBackend(randomBytes(32)) });
     await app.listen({ host: "127.0.0.1", port });
+    // The shared contract checks the unauthenticated origin feature probe.
     const directory = fileURLToPath(new URL("../", import.meta.url));
     try {
       const result = await execFileAsync(process.execPath, [
-        "--test-reporter=tap", "--import", "tsx", "test/contract/run.mjs", "--base-url", baseUrl,
-        "--fixture-module", "test/contract/reference.fixture.mjs",
+        "--test-reporter=tap", "--import", "tsx", "test/contract/authz-keys.run.mjs", "--base-url", baseUrl,
+        "--fixture-module", "test/contract/authz-keys.reference.fixture.mjs",
       ], {
         cwd: directory,
         env: {
           ...process.env,
           CONTRACT_TEST_DATABASE_URL: databaseUrl,
           CONTRACT_TEST_SCHEMA: schema,
-          CONTRACT_EXPECTED_LIMITS: JSON.stringify(expectedLimits),
         },
-        timeout: 30_000,
+        timeout: 60_000,
         maxBuffer: 1024 * 1024,
       });
       expect(result.stdout).toMatch(/# fail 0\b/);
@@ -80,7 +74,7 @@ it.skipIf(!databaseUrl).each(configurations)("runs the $name shared accounts con
       // Shared assertions sanitize credentials. Do not include execFile's
       // command/environment in errors; only the runner's test report is useful.
       const output = error as { stdout?: string; stderr?: string };
-      throw new Error(`Shared accounts contract failed:\n${output.stdout ?? ""}\n${output.stderr ?? ""}`);
+      throw new Error(`Shared key contract failed:\n${output.stdout ?? ""}\n${output.stderr ?? ""}`);
     }
   } finally {
     await app?.close();
@@ -91,4 +85,4 @@ it.skipIf(!databaseUrl).each(configurations)("runs the $name shared accounts con
     }
     await admin.end();
   }
-}, 45_000);
+}, 90_000);

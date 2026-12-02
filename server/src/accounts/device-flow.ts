@@ -1,20 +1,19 @@
 import type { Pool, PoolClient } from "pg";
 import { v7 as uuidv7 } from "uuid";
 import { inTransaction } from "../db.js";
-import { SECRET_PATTERN, hashSecret, mintSecret } from "./capability.js";
 import { deviceCodeHashOf, generateCodes, type CodeMaterial } from "./codes.js";
+import { issueNonce } from "./token.js";
 
-// Device authorization (RFC 8628 shaped). A machine asks for a code, the owner
-// approves it in a browser, and the machine collects a capability URL. The
-// secret in that URL is provisional until the machine confirms it stored it
-// (activate), so a lost response never leaves a live credential nobody holds.
+// Device authorization (RFC 8628 shaped). A machine asks for a code and sends
+// its keys, the owner approves it in a browser, and the machine polls for a
+// device id and a nonce -- the keys are bound into the device row in the
+// same transaction as the approval, so no device ever exists without both.
 //
 // Every transition is a row-locked compare-and-set, and the target (machine name,
 // team) is fixed at issuance or approval: no later call substitutes it.
 
 const GRANT_TTL_SECONDS = 900;
 const POLL_INTERVAL_SECONDS = 5;
-const ACTIVATE_WINDOW_MINUTES = 10;
 // Resource bound: stop issuing new grants past this many outstanding ones.
 // In-flight approvals and polls are never affected.
 const MAX_OUTSTANDING_GRANTS = 5000;
@@ -31,7 +30,11 @@ export async function issueGrant(
   pool: Pool,
   input: {
     clientId: string; machineName: string; deviceType: string; teamId: string | null;
-    envMarkers: string[];
+    envMarkers: string[]; deviceRecipient: string | null; deviceSignKey: string | null;
+    // Set only for a grant-add request (an already-approved device asking for
+    // more teams): the grant names the existing device up front, so approval
+    // and the next poll bind the team without minting a second device.
+    existingDeviceId?: string | null;
   },
 ): Promise<Issued> {
   return inTransaction(pool, async (client) => {
@@ -50,12 +53,12 @@ export async function issueGrant(
     await client.query(
       `INSERT INTO device_grants
          (grant_id, device_code_hash, user_code_digest, client_id, machine_name,
-          device_type, team_id, expires_at, env_markers)
+          device_type, team_id, expires_at, env_markers, device_recipient, device_sign_key, device_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7,
-               clock_timestamp() + make_interval(secs => $8), $9)`,
+               clock_timestamp() + make_interval(secs => $8), $9, $10, $11, $12)`,
       [uuidv7(), material.deviceCodeHash, material.userCodeDigest, input.clientId,
         input.machineName, input.deviceType, input.teamId, GRANT_TTL_SECONDS,
-        input.envMarkers],
+        input.envMarkers, input.deviceRecipient, input.deviceSignKey, input.existingDeviceId ?? null],
     );
     return { material, expiresIn: GRANT_TTL_SECONDS, interval: POLL_INTERVAL_SECONDS };
   });
@@ -154,7 +157,10 @@ export type PollResult =
   // count device codes that matched no grant at all.
   | { status: "expired_token"; unknown: true }
   | { status: "slow_down"; interval: number }
-  | { status: "ready"; secret: string; machineName: string; teamId: string; teamName: string | null; accountId: string };
+  | {
+      status: "ready"; deviceId: string; nonce: string; nonceExpiresIn: number;
+      machineName: string; teamId: string; teamName: string | null; accountId: string;
+    };
 
 export async function pollToken(
   pool: Pool,
@@ -165,10 +171,12 @@ export async function pollToken(
     const { rows } = await client.query<{
       grant_id: string; state: string; machine_name: string; device_type: string; team_id: string | null;
       env_markers: string[]; expired: boolean; too_soon: boolean;
+      device_recipient: string | null; device_sign_key: string | null; device_id: string | null;
     }>(
       `SELECT grant_id, state, machine_name, device_type, team_id, env_markers,
               expires_at <= clock_timestamp() AS expired,
-              coalesce(last_poll_at > clock_timestamp() - make_interval(secs => $3), false) AS too_soon
+              coalesce(last_poll_at > clock_timestamp() - make_interval(secs => $3), false) AS too_soon,
+              device_recipient, device_sign_key, device_id
          FROM device_grants
         WHERE device_code_hash = $1 AND client_id = $2 FOR UPDATE`,
       [deviceCodeHashOf(input.deviceCode), input.clientId, POLL_INTERVAL_SECONDS],
@@ -185,22 +193,36 @@ export async function pollToken(
         ? { status: "slow_down" as const, interval: POLL_INTERVAL_SECONDS * 2 }
         : { status: "authorization_pending" as const };
     }
-    // approved: mint exactly once.
+    // approved: mint (or, for a grant-add, just bind the grant) exactly once.
     if (grant.team_id === null) return { status: "expired_token" as const };
-    const minted = await mintDevice(client, {
-      grantId: grant.grant_id, teamId: grant.team_id, machineName: grant.machine_name,
-      deviceType: grant.device_type, envMarkers: grant.env_markers,
-    }, deviceLimit);
-    if (minted === "limit") {
-      return { status: "limit_reached" as const, value: deviceLimit ?? 0n };
+    let deviceId: string;
+    if (grant.device_id !== null) {
+      // Grant-add: the device named itself at issuance with its own
+      // signature, so there is nothing to mint -- today every device already
+      // holds every team, so this only consumes the grant.
+      await client.query(`UPDATE device_grants SET state = 'consumed' WHERE grant_id = $1`, [grant.grant_id]);
+      deviceId = grant.device_id;
+    } else {
+      const minted = await mintDevice(client, {
+        grantId: grant.grant_id, teamId: grant.team_id, machineName: grant.machine_name,
+        deviceType: grant.device_type, envMarkers: grant.env_markers,
+        deviceRecipient: grant.device_recipient ?? "", deviceSignKey: grant.device_sign_key ?? "",
+      }, deviceLimit);
+      if (minted === "limit") {
+        return { status: "limit_reached" as const, value: deviceLimit ?? 0n };
+      }
+      if (!minted) return { status: "machine_exists" as const };
+      deviceId = minted.deviceId;
     }
-    if (!minted) return { status: "machine_exists" as const };
     const named = await client.query<{ team_name: string }>(
       `SELECT team_name FROM teams WHERE team_id = $1`, [grant.team_id],
     );
+    const nonce = await issueNonce(client, deviceId);
     return {
       status: "ready" as const,
-      secret: minted.secret,
+      deviceId,
+      nonce: nonce.nonce,
+      nonceExpiresIn: nonce.expiresIn,
       machineName: grant.machine_name,
       teamId: grant.team_id,
       teamName: named.rows[0]?.team_name ?? null,
@@ -209,33 +231,28 @@ export async function pollToken(
   });
 }
 
-// Inserts the device (provisional) and consumes the grant, inside the poll
-// transaction under the grant's row lock. A machine name already held by a live
-// device in the team is refused terminally: the machine starts a fresh login
-// under another name instead of retrying this grant.
+// Inserts the device and consumes the grant, inside the poll transaction
+// under the grant's row lock. The device goes live in the same transaction
+// that binds its keys (the approval already fixed them on the grant): there
+// is no provisional window and no activate step to lose a key in. A machine
+// name already held by a live device in the team is refused terminally: the
+// machine starts a fresh login under another name instead of retrying this grant.
 async function mintDevice(
   client: PoolClient,
   grant: {
     grantId: string; teamId: string; machineName: string; deviceType: string; envMarkers: string[];
+    deviceRecipient: string; deviceSignKey: string;
   },
   deviceLimit: bigint | null,
-): Promise<{ secret: string } | "limit" | null> {
-  // A provisional device that never activated is dead past its deadline and
-  // must not keep holding the name.
-  await client.query(
-    `UPDATE devices SET revoked_at = clock_timestamp()
-      WHERE team_id = $1 AND name = $2 AND revoked_at IS NULL
-        AND activated_at IS NULL AND activate_deadline <= clock_timestamp()`,
-    [grant.teamId, grant.machineName],
-  );
-  // The device limit counts the devices that hold a slot now: not revoked, and
-  // not a provisional one past its deadline. Without a limit nothing is added.
-  // Every limited mint takes the same lock first and decides under it, so no
-  // other mint can land between the checks and the insert; the only changes that
-  // can still happen in that window (a revoke, a deadline passing) lower the
-  // count. A name a live device already holds is not a new device: it skips the
-  // count and falls through to the insert below, which answers machine_exists
-  // (terminal, grant consumed) exactly as it does without a limit.
+): Promise<{ deviceId: string } | "limit" | null> {
+  // The device limit counts the devices that hold a slot now: not revoked.
+  // Without a limit nothing is added. Every limited mint takes the same lock
+  // first and decides under it, so no other mint can land between the checks
+  // and the insert; the only change that can still happen in that window (a
+  // revoke) lowers the count. A name a live device already holds is not a new
+  // device: it skips the count and falls through to the insert below, which
+  // answers machine_exists (terminal, grant consumed) exactly as it does
+  // without a limit.
   if (deviceLimit !== null) {
     await client.query("SELECT pg_advisory_xact_lock($1)", [DEVICES_LIMIT_LOCK]);
     const held = await client.query(
@@ -244,24 +261,20 @@ async function mintDevice(
     );
     if (held.rowCount === 0) {
       const counted = await client.query<{ n: string }>(
-        `SELECT count(*)::text AS n FROM devices
-          WHERE revoked_at IS NULL
-            AND NOT (activated_at IS NULL AND activate_deadline <= clock_timestamp())`,
+        `SELECT count(*)::text AS n FROM devices WHERE revoked_at IS NULL`,
       );
       if (BigInt(counted.rows[0]?.n ?? "0") >= deviceLimit) return "limit";
     }
   }
-  const minted = mintSecret();
   const deviceId = uuidv7();
   await client.query("SAVEPOINT mint");
   try {
     await client.query(
-      `INSERT INTO devices (device_id, team_id, name, device_type, secret_prefix,
-                            secret_hash, activate_deadline, env_markers)
-       VALUES ($1, $2, $3, $4, $5, $6,
-               clock_timestamp() + make_interval(mins => $7), $8)`,
-      [deviceId, grant.teamId, grant.machineName, grant.deviceType, minted.prefix,
-        minted.hash, ACTIVATE_WINDOW_MINUTES, grant.envMarkers],
+      `INSERT INTO devices (device_id, team_id, name, device_type, device_pubkey,
+                            device_sign_key, activated_at, env_markers)
+       VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(), $7)`,
+      [deviceId, grant.teamId, grant.machineName, grant.deviceType,
+        grant.deviceRecipient, grant.deviceSignKey, grant.envMarkers],
     );
   } catch (error) {
     if (typeof error === "object" && error !== null && "code" in error && error.code === "23505") {
@@ -275,34 +288,5 @@ async function mintDevice(
     `UPDATE device_grants SET state = 'consumed', device_id = $2 WHERE grant_id = $1`,
     [grant.grantId, deviceId],
   );
-  return { secret: minted.plaintext };
-}
-
-export type ActivateResult =
-  | { ok: true; machineName: string }
-  | { ok: false; reason: "not_found" | "expired" | "revoked" };
-
-export async function activateSecret(pool: Pool, secret: string): Promise<ActivateResult> {
-  if (!SECRET_PATTERN.test(secret)) return { ok: false, reason: "not_found" };
-  return inTransaction(pool, async (client) => {
-    const { rows } = await client.query<{
-      device_id: string; name: string; activated: boolean; revoked: boolean; past_deadline: boolean;
-    }>(
-      `SELECT device_id, name, activated_at IS NOT NULL AS activated,
-              revoked_at IS NOT NULL AS revoked,
-              coalesce(activate_deadline <= clock_timestamp(), false) AS past_deadline
-         FROM devices WHERE secret_hash = $1 FOR UPDATE`,
-      [hashSecret(secret)],
-    );
-    const device = rows[0];
-    if (!device) return { ok: false as const, reason: "not_found" as const };
-    if (device.revoked) return { ok: false as const, reason: "revoked" as const };
-    // Activation is idempotent: a machine that retries after a lost reply must
-    // get the same answer.
-    if (!device.activated) {
-      if (device.past_deadline) return { ok: false as const, reason: "expired" as const };
-      await client.query(`UPDATE devices SET activated_at = clock_timestamp() WHERE device_id = $1`, [device.device_id]);
-    }
-    return { ok: true as const, machineName: device.name };
-  });
+  return { deviceId };
 }

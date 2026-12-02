@@ -819,7 +819,10 @@ EOF
 
   local fp_short
   fp_short="$(_key_fingerprint "$recipient")"
-  echo "Generated replacement key for team '$team' (epoch=$next_epoch, key_id=$key_id)."
+  # The epoch named here is the one the server records (the first key is epoch 1);
+  # `next_epoch` counts transitions from the first key, so it is one lower, and is
+  # the number the journal and the key snapshots call the revision.
+  echo "Generated replacement key for team '$team' (epoch=$((next_epoch + 1)), revision=$next_epoch, key_id=$key_id)."
   echo "Recipient fingerprint: $fp_short"
   # Whether this install holds an approved device for the team's server.
   local binding_endpoint binding_origin device_doc device_state="plain"

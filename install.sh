@@ -1808,6 +1808,10 @@ $_agmsg_running_team"
   else
     echo "  ~ no sync engine was running before this update; nothing to restart"
   fi
+  # Refresh the Muse runtime hook on an update too (owner-checked; no-op elsewhere).
+  if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
+    bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
+  fi
   agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
   echo "  ✓ Update complete"
@@ -2030,6 +2034,12 @@ agmsg_install_op_phase_end || exit 1
 # Detected once, here, and kept in run/install-terminal; delivery reads it and
 # never re-detects behind it. Nothing is recorded when no terminal marker is found.
 bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
+
+# On a Muse VM the runtime's own hook is what wakes the agent when mail waits.
+# Best effort; a hook someone else wrote is left alone (muse-hook.sh says so).
+if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
+  bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
+fi
 
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
 

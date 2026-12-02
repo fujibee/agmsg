@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
-import { defineAccountsContract } from "./accounts.contract.mjs";
+import { defineAuthzContract } from "./authz.contract.mjs";
 
 const args = process.argv.slice(2);
 if (args.length === 1 && args[0] === "--help") {
-  console.log("Usage: node test/contract/run.mjs --base-url <control-origin> --fixture-module <module.mjs>");
+  console.log("Usage: node test/contract/authz.run.mjs --base-url <origin> --fixture-module <module.mjs>");
 } else {
   const options = {};
   for (let n = 0; n < args.length; n += 2) {
@@ -20,6 +20,6 @@ if (args.length === 1 && args[0] === "--help") {
   if (typeof provider.createFixture !== "function") throw new Error("Fixture module must export createFixture({baseUrl})");
   const baseUrl = options["--base-url"];
   const fixture = await provider.createFixture({ baseUrl });
-  try { defineAccountsContract({ baseUrl, fixture }); }
+  try { defineAuthzContract({ baseUrl, fixture }); }
   catch (error) { await fixture.dispose?.(); throw error; }
 }

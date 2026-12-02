@@ -2,11 +2,10 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Pool } from "pg";
 import { z } from "zod";
 import type { Config } from "../config.js";
-import { resolveSecret } from "./capability.js";
 import { removeDevice } from "./device-removal.js";
 import { userCodeDigestOf } from "./codes.js";
 import {
-  AdmissionError, activateSecret, decideGrant, findPendingGrant, issueGrant,
+  AdmissionError, decideGrant, findPendingGrant, issueGrant,
   listTeams, pollToken,
 } from "./device-flow.js";
 import { DEVICE_LIMITS, FixedWindowCounter } from "./limits.js";
@@ -17,14 +16,20 @@ import {
 import {
   PAGE_HEADERS, codeEntryPage, decisionPage, messagePage, signInPage,
 } from "./page.js";
+import { authenticateBearer, issueNonce, issueToken, verifyGrantAddSignature } from "./token.js";
 
 // Routes that exist only in the accounts profile, at the origin:
-//   POST /v1/device/code, /v1/device/token, /v1/device/activate   (the machine)
+//   POST /v1/device/code, /v1/device/token, /v1/token, /v1/token/nonce  (the machine)
 //   GET  /approve, POST /approve/signin, /approve/decision, /v1/device/approve (the owner)
-//   GET  /v1/devices                                            (a device, by its secret)
+//   GET  /v1/devices                                            (a device, by Bearer)
+// /t/<secret>/..., POST /v1/devices and POST /v1/device/activate are removed:
+// a device is bound with its keys at approval and never gets a path secret.
 // The machine-facing bodies are strict: an unknown field is a 400, never dropped.
 
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu);
+const age1Recipient = /^age1[0-9a-z]{58}$/u;
+// 32 raw bytes, base64url with no padding: 43 characters.
+const ed25519Base64url = /^[A-Za-z0-9_-]{43}$/u;
 
 const codeBody = z.object({
   client_id: z.string().min(1).max(128),
@@ -37,13 +42,33 @@ const codeBody = z.object({
   client_version: z.string().max(64).optional(),
   // What kind of agent this is (claude-code, codex, ...). Shown in the device list.
   device_type: z.string().min(1).max(64).regex(/^[A-Za-z0-9._-]+$/u).optional(),
+  // The age X25519 recipient and the Ed25519 signing public key. Required: a
+  // device row never exists without both (closes the old "empty key slot").
+  device_recipient: z.string().regex(age1Recipient),
+  device_sign_key: z.string().regex(ed25519Base64url),
   // The team the machine wants to join. Fixed here and not changeable at
-  // approval; omitted when the owner should choose.
+  // approval; omitted when the owner should choose. team_ids is the same
+  // thing as a list (the contract's own shape); only its first entry is used
+  // today, since a device's grants are the whole org regardless (the current
+  // re-plan) and this server has nowhere else to put a second one yet.
   team_id: uuid.optional(),
+  team_ids: z.array(uuid).min(1).optional(),
   // Ids of the environment markers that matched on the machine: ids only, never
   // values. At most 8, unique; the server stores them and does not interpret them.
   env_markers: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,31}$/u)).max(8)
     .refine((ids) => new Set(ids).size === ids.length).optional(),
+}).strict();
+
+// Grant-add: an already-approved device asks for (today, a no-op) grants on
+// more teams, proving itself with its own signature instead of sending keys
+// again. Same /v1/device/code endpoint, distinguished by carrying device_id.
+const grantAddBody = z.object({
+  client_id: z.string().min(1).max(128),
+  device_id: z.string().min(1).max(128),
+  nonce: z.string().min(1).max(256),
+  audience: z.string().min(1).max(512),
+  team_ids: z.array(uuid).min(1),
+  sig: z.string().min(1).max(256),
 }).strict();
 
 const tokenBody = z.object({
@@ -51,12 +76,15 @@ const tokenBody = z.object({
   client_id: z.string().min(1).max(128),
 }).strict();
 
-const registerBody = z.object({
-  team_id: uuid,
-  device_pubkey: z.string().regex(/^age1[0-9a-z]{58}$/u),
-  // The device's own name for itself. The name it was approved under stays the
-  // one the owner sees; this is accepted so a client can send one.
-  label: z.string().min(1).max(128),
+const nonceBody = z.object({
+  device_id: z.string().min(1).max(128),
+}).strict();
+
+const tokenIssueBody = z.object({
+  device_id: z.string().min(1).max(128),
+  nonce: z.string().min(1).max(256),
+  audience: z.string().min(1).max(512),
+  sig: z.string().min(1).max(256),
 }).strict();
 
 const approveBody = z.object({
@@ -90,9 +118,13 @@ export async function registerDeviceRoutes(
   const attemptLimiter = new FixedWindowCounter();
   const tokenLimiter = new FixedWindowCounter();
   const unknownCodeLimiter = new FixedWindowCounter();
+  const tokenIssueLimiter = new FixedWindowCounter();
   const sweeper = setInterval(() => {
     const now = Date.now();
-    for (const limiter of [issueLimiter, signInLimiter, actionLimiter, attemptLimiter, tokenLimiter, unknownCodeLimiter]) limiter.sweep(now);
+    for (const limiter of [
+      issueLimiter, signInLimiter, actionLimiter, attemptLimiter, tokenLimiter,
+      unknownCodeLimiter, tokenIssueLimiter,
+    ]) limiter.sweep(now);
   }, 10 * 60 * 1000);
   sweeper.unref();
   app.addHook("onClose", async () => { clearInterval(sweeper); });
@@ -110,6 +142,52 @@ export async function registerDeviceRoutes(
 
   app.post("/v1/device/code", async (request, reply) => {
     noStore(reply);
+    const raw = request.body as Record<string, unknown> | undefined;
+    // A grant-add request (an already-approved device asking for more teams)
+    // carries device_id instead of machine_name/keys: checked first, since it
+    // is a different shape entirely, not a malformed version of the other one.
+    if (raw && typeof raw === "object" && raw.device_id !== undefined) {
+      const grantAdd = grantAddBody.safeParse(raw);
+      if (!grantAdd.success) return reply.status(400).send({ error: "bad_request" });
+      if (!config.deviceClientIds.includes(grantAdd.data.client_id)) {
+        return reply.status(400).send({ error: "invalid_client" });
+      }
+      if (!tokenIssueLimiter.hit(`grant-add:${request.ip}`, DEVICE_LIMITS.tokenIssuesPerAddressPerHour, Date.now())) {
+        return reply.status(429).send({ error: "slow_down" });
+      }
+      const verified = await verifyGrantAddSignature(pool, {
+        deviceId: grantAdd.data.device_id, nonce: grantAdd.data.nonce, sig: grantAdd.data.sig,
+        audience: grantAdd.data.audience, teamIds: grantAdd.data.team_ids, expectedAudience: publicUrl,
+      });
+      if (!verified) return reply.status(401).send({ error: "unauthenticated" });
+      // grantAdd.data.device_id is UUID-shaped once verifyGrantAddSignature
+      // accepted it (the same check gates the devices row lookup above), so
+      // this query cannot repeat the 22P02 crash.
+      const existing = await pool.query<{ name: string; device_type: string }>(
+        `SELECT name, device_type FROM devices WHERE device_id = $1`, [grantAdd.data.device_id],
+      );
+      const device = existing.rows[0];
+      if (!device) return reply.status(401).send({ error: "unauthenticated" });
+      const issued = await issueGrant(pool, {
+        clientId: grantAdd.data.client_id, machineName: device.name, deviceType: device.device_type,
+        teamId: grantAdd.data.team_ids[0] ?? null, envMarkers: [],
+        deviceRecipient: null, deviceSignKey: null, existingDeviceId: grantAdd.data.device_id,
+      });
+      const verificationUri = `${publicUrl}/approve`;
+      return reply.status(200).send({
+        device_code: issued.material.deviceCode, user_code: issued.material.userCode,
+        verification_uri: verificationUri, expires_in: issued.expiresIn, interval: issued.interval,
+      });
+    }
+    // Missing keys get their own named refusal (the contract's
+    // device_keys_required), distinct from a malformed body: an old client
+    // needs the "update agmsg" message, not a bare 400.
+    if (raw && typeof raw === "object" && (raw.device_recipient === undefined || raw.device_sign_key === undefined)) {
+      return reply.status(400).send({
+        error: "device_keys_required",
+        message: "this agmsg needs updating to reach this server: run npx agmsg@latest install --update, then agmsg cloud",
+      });
+    }
     const body = codeBody.safeParse(request.body);
     if (!body.success) return reply.status(400).send({ error: "bad_request" });
     if (!config.deviceClientIds.includes(body.data.client_id)) {
@@ -124,8 +202,10 @@ export async function registerDeviceRoutes(
         clientId: body.data.client_id,
         machineName: body.data.machine_name,
         deviceType: body.data.device_type ?? "unknown",
-        teamId: body.data.team_id ?? null,
+        teamId: body.data.team_id ?? body.data.team_ids?.[0] ?? null,
         envMarkers: body.data.env_markers ?? [],
+        deviceRecipient: body.data.device_recipient,
+        deviceSignKey: body.data.device_sign_key,
       });
     } catch (error) {
       if (error instanceof AdmissionError) {
@@ -134,11 +214,12 @@ export async function registerDeviceRoutes(
       throw error;
     }
     const verificationUri = `${publicUrl}/approve`;
+    // No verification_uri_complete: the Part 2 design drops the shortcut so the
+    // owner always types the code shown on the machine.
     return reply.status(200).send({
       device_code: issued.material.deviceCode,
       user_code: issued.material.userCode,
       verification_uri: verificationUri,
-      verification_uri_complete: `${verificationUri}?user_code=${encodeURIComponent(issued.material.userCode)}`,
       expires_in: issued.expiresIn,
       interval: issued.interval,
     });
@@ -170,45 +251,74 @@ export async function registerDeviceRoutes(
           error: "limit-reached", limit: "devices", value: result.value.toString(),
         });
       case "ready":
-        // The secret's only appearance. The machine stores the URL, then activates.
-        return reply.status(200).send({
-          capability_url: `${publicUrl}/t/${result.secret}`,
-          machine_name: result.machineName,
-          scope: "login",
-          // The approval binds one team, so the machine learns it here and needs
-          // no name lookup under its capability URL. The pair is both or neither:
-          // a team the machine named before this server has a row for it (first
-          // connect) has no name yet, so both are left out rather than invented,
-          // and the machine already holds the id it asked for.
-          ...(result.teamName === null ? {} : { team_id: result.teamId, team_name: result.teamName }),
-          // Opaque. The single owner account stands where a hosted service
-          // names the organisation.
-          org: result.accountId,
-        });
+        // No credential here: the machine takes {device_id, nonce} to POST
+        // /v1/token, signed by the key it already sent at /v1/device/code.
+        return reply.status(200).send({ device_id: result.deviceId, nonce: result.nonce });
       default:
         return reply.status(400).send({ error: result.status });
     }
   });
 
-  app.post("/v1/device/activate", async (request, reply) => {
+  // A cold-start nonce. Answers any device id, known or not, with the same
+  // shape: looking the device up here would be an existence oracle. An unknown
+  // or wrong device simply never produces a verifying signature at /v1/token.
+  app.post("/v1/token/nonce", async (request, reply) => {
     noStore(reply);
-    const secret = bearer(request);
-    if (!secret) return reply.status(401).send({ error: "unauthenticated" });
-    const result = await activateSecret(pool, secret);
-    if (!result.ok) {
-      return reply.status(result.reason === "not_found" ? 401 : 410).send({ error: result.reason });
+    const body = nonceBody.safeParse(request.body);
+    if (!body.success) return reply.status(400).send({ error: "bad_request" });
+    if (!tokenIssueLimiter.hit(`nonce:${request.ip}`, DEVICE_LIMITS.tokenIssuesPerAddressPerHour, Date.now())) {
+      return reply.status(429).send({ error: "slow_down" });
     }
-    return reply.status(200).send({ activated: true, machine_name: result.machineName });
+    const issued = await issueNonce(pool, body.data.device_id);
+    return reply.status(200).send({ nonce: issued.nonce, expires_in: issued.expiresIn });
   });
 
-  // A device lists the live devices of its own team. `devicePubkey` stays null
-  // until a key is registered; `type` and `lastFetchAt` (null when never) extend
-  // the row for the owner's view.
+  app.post("/v1/token", async (request, reply) => {
+    noStore(reply);
+    const body = tokenIssueBody.safeParse(request.body);
+    if (!body.success) return reply.status(400).send({ error: "bad_request" });
+    if (!tokenIssueLimiter.hit(`token:${request.ip}`, DEVICE_LIMITS.tokenIssuesPerAddressPerHour, Date.now())) {
+      return reply.status(429).send({ error: "slow_down" });
+    }
+    const result = await issueToken(pool, {
+      deviceId: body.data.device_id, nonce: body.data.nonce, sig: body.data.sig,
+      audience: body.data.audience, expectedAudience: publicUrl,
+    });
+    if (!result.ok) {
+      // Before the signature verifies, every refusal but audience_mismatch
+      // (which is about the request, not a device) is the one identical
+      // unauthenticated body. Only device_revoked and device_expired, which
+      // can only be reached once the signature itself verifies, say more.
+      if (result.reason === "audience_mismatch") {
+        return reply.status(401).send({ error: result.reason, expected_audience: result.expectedAudience });
+      }
+      return reply.status(401).send({ error: result.reason });
+    }
+    return reply.status(200).send({
+      access_token: result.token, expires_in: result.expiresIn, expires_at: result.expiresAt,
+    });
+  });
+
+  // A device lists the live devices of its own team, by Bearer alone: the
+  // team is the caller's own home team (the one it was approved into), not a
+  // header -- the contract calls this with no Agmsg-Team-ID at all.
   app.get("/v1/devices", async (request, reply) => {
     noStore(reply);
-    const secret = bearer(request);
-    const device = secret ? await resolveSecret(pool, secret) : null;
-    if (!device) return reply.status(401).send({ error: "unauthenticated" });
+    const token = bearer(request);
+    if (!token) return reply.status(401).send({ error: "unauthenticated" });
+    const auth = await authenticateBearer(pool, token);
+    if (!auth.ok) {
+      if (auth.reason === "token_expired") {
+        const nonce = await issueNonce(pool, auth.deviceId);
+        return reply.status(401).send({ error: { code: "token_expired", details: { nonce: nonce.nonce } } });
+      }
+      return reply.status(401).send({ error: "unauthenticated" });
+    }
+    const home = await pool.query<{ team_id: string }>(
+      `SELECT team_id FROM devices WHERE device_id = $1`, [auth.deviceId],
+    );
+    const teamId = home.rows[0]?.team_id;
+    if (!teamId) return reply.status(401).send({ error: "unauthenticated" });
     const { rows } = await pool.query<{
       device_id: string; name: string; device_type: string; created_at: Date; last_fetch_at: Date | null;
       device_pubkey: string | null;
@@ -216,7 +326,7 @@ export async function registerDeviceRoutes(
       `SELECT device_id, name, device_type, created_at, last_fetch_at, device_pubkey FROM devices
         WHERE team_id = $1 AND revoked_at IS NULL AND activated_at IS NOT NULL
         ORDER BY created_at, device_id`,
-      [device.teamId],
+      [teamId],
     );
     return reply.status(200).send({
       devices: rows.map((row) => ({
@@ -224,38 +334,19 @@ export async function registerDeviceRoutes(
         devicePubkey: row.device_pubkey,
         label: row.name,
         createdAt: row.created_at.toISOString(),
-        thisMachine: row.device_id === device.deviceId,
+        thisMachine: row.device_id === auth.deviceId,
         type: row.device_type,
         lastFetchAt: row.last_fetch_at ? row.last_fetch_at.toISOString() : null,
       })),
     });
   });
 
-  // A device registers the age recipient a key handoff is sealed to. Idempotent
-  // for the same key; a different key for a device that already registered one
-  // is refused, never replaced. Flat errors, like the rest of this control plane.
-  app.post("/v1/devices", async (request, reply) => {
-    noStore(reply);
-    const secret = bearer(request);
-    const device = secret ? await resolveSecret(pool, secret) : null;
-    if (!device) return reply.status(401).send({ error: "unauthenticated" });
-    const body = registerBody.safeParse(request.body);
-    if (!body.success) return reply.status(400).send({ error: "bad_request" });
-    if (body.data.team_id !== device.teamId) return reply.status(403).send({ error: "forbidden" });
-    // Only ever fills an empty slot, so two racing registrations cannot swap a key.
-    const set = await pool.query(
-      `UPDATE devices SET device_pubkey = $2 WHERE device_id = $1 AND device_pubkey IS NULL`,
-      [device.deviceId, body.data.device_pubkey],
-    );
-    if (set.rowCount === 0) {
-      const { rows } = await pool.query<{ device_pubkey: string | null }>(
-        `SELECT device_pubkey FROM devices WHERE device_id = $1`, [device.deviceId]);
-      if (rows[0]?.device_pubkey !== body.data.device_pubkey) {
-        return reply.status(409).send({ error: "device_key_mismatch" });
-      }
-    }
-    return reply.status(201).send({ device_id: device.deviceId });
-  });
+  // Removed in the token contract: the activation step, and the slot-filler
+  // for a key that is now bound at approval. Not registered at all (rather
+  // than a stub that answers 404) -- default-deny (auth-class.ts) already
+  // answers 404 for any route with no declared class, and a route that is
+  // both registered and absent from the class table would fail the server's
+  // own startup consistency check.
 
   // ---- the owner ------------------------------------------------------
 

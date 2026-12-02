@@ -52,7 +52,9 @@ function say(state) {
   const parts = [`state ${state.state}`];
   if (state.pid) parts.push(`pid ${state.pid}`);
   if (state.reason) parts.push(state.reason);
-  if (state.next_retry_at) parts.push(`next try ${state.next_retry_at}`);
+  // A retry time is meaningful only while the supervisor waits to start the engine again. While
+  // an engine runs it is a leftover of an earlier wait and would never change as cycles complete.
+  if (state.next_retry_at && state.state !== "running") parts.push(`next try ${state.next_retry_at}`);
   const cycle = lastCycle(state);
   if (cycle) parts.push(`last completed cycle ${cycle}`);
   return parts.join("; ");
