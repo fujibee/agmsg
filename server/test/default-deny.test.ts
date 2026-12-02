@@ -13,7 +13,7 @@ function config(profile: "open" | "accounts") {
 
 describe("default deny", () => {
   it("refuses to start when a route has no auth class", async () => {
-    const app = Fastify({ logger: false });
+    const app = Fastify({ logger: false, exposeHeadRoutes: false });
     enforceDefaultDeny(app, "open");
     app.get("/v1/health", async () => ({}));
     app.get("/v1/surprise", async () => ({}));
@@ -21,7 +21,7 @@ describe("default deny", () => {
   });
 
   it("refuses to start when a classified route is not served", async () => {
-    const app = Fastify({ logger: false });
+    const app = Fastify({ logger: false, exposeHeadRoutes: false });
     enforceDefaultDeny(app, "open");
     app.get("/v1/health", async () => ({}));
     await expect(app.ready()).rejects.toThrow(/classified but not served: GET \/v1\/capabilities/);
@@ -29,7 +29,7 @@ describe("default deny", () => {
 
   for (const method of ["HEAD", "OPTIONS", "PUT"] as const) {
     it(`refuses to start when an explicit ${method} route has no class`, async () => {
-      const app = Fastify({ logger: false });
+      const app = Fastify({ logger: false, exposeHeadRoutes: false });
       enforceDefaultDeny(app, "open");
       app.get("/v1/health", async () => ({}));
       app.route({ method, url: "/unclassified", handler: async () => ({}) });
@@ -37,33 +37,33 @@ describe("default deny", () => {
     });
   }
 
-  it("refuses an independent HEAD handler on a classified GET path, registered before the GET, or after one that opts out of the twin", async () => {
+  it("refuses to be installed on an app that derives HEAD routes", () => {
+    expect(() => enforceDefaultDeny(Fastify({ logger: false }), "open")).toThrow(/exposeHeadRoutes: false/);
+  });
+
+  it("serves no HEAD route unless one is classified, and refuses an explicit HEAD on a classified GET path", async () => {
+    const table = routeClasses("open");
+    const plain = Fastify({ logger: false, exposeHeadRoutes: false });
+    enforceDefaultDeny(plain, "open");
+    for (const key of Object.keys(table)) {
+      const [method, url] = key.split(" ") as ["GET" | "POST", string];
+      plain.route({ method, url, handler: async () => ({}) });
+    }
+    await plain.ready();
+    expect((await plain.inject({ method: "HEAD", url: "/v1/health" })).statusCode).toBe(404);
+    expect((await plain.inject({ method: "OPTIONS", url: "/v1/health" })).statusCode).toBe(404);
+    await plain.close();
     for (const headFirst of [true, false]) {
-      const app = Fastify({ logger: false });
-      const table = routeClasses("open");
+      const app = Fastify({ logger: false, exposeHeadRoutes: false });
       enforceDefaultDeny(app, "open");
       if (headFirst) app.head("/v1/health", async () => ({}));
       for (const key of Object.keys(table)) {
         const [method, url] = key.split(" ") as ["GET" | "POST", string];
-        app.route({ method, url, handler: async () => ({}), ...(!headFirst && key === "GET /v1/health" ? { exposeHeadRoute: false } : {}) });
+        app.route({ method, url, handler: async () => ({}) });
         if (!headFirst && key === "GET /v1/health") app.head("/v1/health", async () => ({}));
       }
       await expect(app.ready()).rejects.toThrow(/no class for: HEAD \/v1\/health/);
     }
-  });
-
-  it("serves the HEAD twin of a classified GET route and answers an OPTIONS request with no route as unknown", async () => {
-    const app = Fastify({ logger: false });
-    const table = routeClasses("open");
-    enforceDefaultDeny(app, "open");
-    for (const key of Object.keys(table)) {
-      const [method, url] = key.split(" ") as ["GET" | "POST", string];
-      app.route({ method, url, handler: async () => ({}) });
-    }
-    await app.ready();
-    expect((await app.inject({ method: "HEAD", url: "/v1/health" })).statusCode).toBe(200);
-    expect((await app.inject({ method: "OPTIONS", url: "/v1/health" })).statusCode).toBe(404);
-    await app.close();
   });
 
   for (const profile of ["open", "accounts"] as const) {

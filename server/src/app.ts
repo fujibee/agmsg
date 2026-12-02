@@ -127,6 +127,8 @@ export function createApp(
       },
     },
     bodyLimit: MAX_REQUEST_BYTES,
+    // Every route is declared, HEAD included (see auth-class.ts); no derived HEAD twins.
+    exposeHeadRoutes: false,
   });
 
   enforceDefaultDeny(app, config.profile);

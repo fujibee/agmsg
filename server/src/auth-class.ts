@@ -54,27 +54,21 @@ export function routeClasses(profile: Profile): Record<string, AuthClass> {
   return profile === "accounts" ? ACCOUNTS : OPEN;
 }
 
-// Fastify answers HEAD for every GET route by registering a HEAD twin that runs the GET's own handler.
-// Only such a twin is served under its GET's class. A HEAD with a handler of its own (registered before or
-// after the GET), and any other method, OPTIONS included, is a route like any other and needs its own entry.
-function classOf(table: Record<string, AuthClass>, method: string, url: string): AuthClass | undefined {
-  // At request time a registered HEAD is either a twin or was classified at startup.
-  return table[`${method} ${url}`] ?? (method === "HEAD" ? table[`GET ${url}`] : undefined);
-}
-
 // Install before any route is registered.
+//
+// Every method is treated alike, HEAD and OPTIONS included: a route exists only if it is registered and
+// named in the table. Fastify's derived HEAD routes are switched off for the app (exposeHeadRoutes: false),
+// so there is no derived route to tell apart from a separate one.
 export function enforceDefaultDeny(app: FastifyInstance, profile: Profile): void {
+  if ((app.initialConfig as { exposeHeadRoutes?: boolean }).exposeHeadRoutes !== false) {
+    throw new Error("default deny needs the app created with exposeHeadRoutes: false");
+  }
   const table = routeClasses(profile);
   const seen = new Set<string>();
   const unclassified: string[] = [];
-  const getHandlers = new Map<string, unknown>();
   app.addHook("onRoute", (route) => {
     for (const method of [route.method].flat()) {
       const key = `${method} ${route.url}`;
-      if (method === "GET") getHandlers.set(route.url, route.handler);
-      const isTwin = method === "HEAD" && table[key] === undefined && table[`GET ${route.url}`] !== undefined &&
-        getHandlers.get(route.url) === route.handler;
-      if (isTwin) continue;
       seen.add(key);
       if (table[key] === undefined) unclassified.push(key);
     }
@@ -92,7 +86,7 @@ export function enforceDefaultDeny(app: FastifyInstance, profile: Profile): void
   app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions?.url;
     if (route === undefined) return;
-    if (classOf(table, request.method, route) === undefined) {
+    if (table[`${request.method} ${route}`] === undefined) {
       void reply.header("Cache-Control", "no-store").status(404).send({ error: { code: "not-found", message: "no such route" } });
       return reply;
     }
