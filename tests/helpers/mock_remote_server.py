@@ -937,7 +937,10 @@ class Handler(BaseHTTPRequestHandler):
             last = DEVICE_STATE.get("last_code_body") or {}
             grant_add = "device_id" in last
             AUTHZ["approved"] = True
-            AUTHZ["device_id"] = last["device_id"] if grant_add else "mock-device"
+            if not grant_add and os.environ.get("MOCK_DEVICE_ID_PER_APPROVAL"):
+                AUTHZ["approvals"] = AUTHZ.get("approvals", 0) + 1
+            AUTHZ["device_id"] = last["device_id"] if grant_add else (
+                "mock-device-%d" % AUTHZ["approvals"] if os.environ.get("MOCK_DEVICE_ID_PER_APPROVAL") else "mock-device")
             if not grant_add:
                 ESCROW["registrations"] += 1
             nonce = "mocknonce" + secrets.token_hex(16)
@@ -1139,6 +1142,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "invalid-request"}})
                 return
             team_id = data.get("team_id", "")
+            # What a device scoped to a widened grant list must send: the header naming the team.
+            DEVICE_STATE.setdefault("connect_team_headers", []).append(
+                [team_id, self.headers.get("Agmsg-Team-ID", "")])
             if team_id in REGISTERED_TEAM_IDS:
                 self._send_json(409, {"protocol_version": 1,
                                       "error": {"code": "team-already-exists"}})

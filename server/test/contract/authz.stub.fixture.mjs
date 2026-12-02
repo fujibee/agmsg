@@ -69,7 +69,11 @@ export async function createFixture({ baseUrl }) {
       g.status = "delivered";
       const id = g.deviceId ?? randomUUID();
       if (!devices.has(id)) devices.set(id, { id, recipient: g.body.device_recipient, signKey: g.body.device_sign_key, teams: g.teams, revoked: false, expired: false, label: g.body.machine_name });
-      return send(res, 200, { device_id: id, nonce: issueNonce(id), ...(MUTATE === "poll_credential" ? { access_token: "x" } : {}) });
+      return send(res, 200, {
+        device_id: id, nonce: issueNonce(id),
+        team_ids: MUTATE === "wrong_team_ids" ? [FOREIGN] : [...g.teams],
+        ...(MUTATE === "poll_credential" ? { access_token: "x" } : {}),
+      });
     }
     if (req.method === "POST" && path === "/v1/token/nonce") {
       if (typeof body.device_id !== "string") return flat(res, 400, "bad_request");
