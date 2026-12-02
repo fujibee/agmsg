@@ -689,7 +689,7 @@ _remote_auth_append() {
   local url="$1" cfg="$2" force="${3:-}" origin path node auth rc=0 out
   case "$url" in *://*) ;; *) return 0 ;; esac
   origin="${url%%://*}://$(printf '%s' "${url#*://}" | cut -d/ -f1)"
-  path="/${url#*://}"; path="/${path#*/}"
+  path="${url#*://}"; case "$path" in */*) path="/${path#*/}" ;; *) path="/" ;; esac
   case "$path" in /v1/health*|/v1/device/*|/v1/token*) return 0 ;; esac
   node="$(agmsg_resolve_node)" || return 0
   auth="$(mktemp "${TMPDIR:-/tmp}/agmsg-auth.XXXXXX")" || return 1
@@ -981,6 +981,66 @@ _remote_escrow_need_age() {
   return 1
 }
 
+# _remote_credential_info <team> -> one JSON object on stdout, or nothing when this install holds
+# no device credential (a self-hosted open server, or a binding made before devices).
+# The object is the shared token module's own `info` answer for the server this team is bound to:
+# {"device_id", "token_valid_until", "state", "origin"}. It never carries the token. A device
+# approved at another server is not shown for this team.
+_remote_credential_info() {
+  local team="$1" mod="${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}" endpoint out
+  [ -f "$mod" ] || return 0
+  endpoint="$(_remote_read_config_field "$(_remote_team_config "$team")" '$.remote_binding.endpoint')"
+  { [ -n "$endpoint" ] && [ "$endpoint" != "null" ]; } || return 0
+  out="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$mod" info "$(_remote_endpoint_display "$endpoint")" 2>/dev/null)" || return 0
+  printf '%s' "$out"
+}
+
+# _remote_credential_say <state> <team> [<origin>] -> the stated line for a refusal code of the
+# token exchange. One sentence, what happened and the one step to take, with no retry advice
+# where a retry cannot help. Used by status, sync status and the commands that need a token.
+_remote_credential_say() {
+  local state="$1" team="$2" origin="${3:-}"
+  case "$state" in
+    device_revoked)
+      echo "this machine was removed from the team on the server; sync stays stopped for good. Messages and keys already here are kept." ;;
+    device_expired)
+      echo "this machine was not used for 90 days and its approval ran out; sync is stopped until it is approved again: remote.sh reapprove $team" ;;
+    grant_missing)
+      echo "this machine is not allowed to use team '$team' on that server; ask the team owner, then run: remote.sh grant-add $team" ;;
+    audience_mismatch)
+      echo "the server answers to ${origin:-a different address} and not to the address this team uses; run: remote.sh set-endpoint --endpoint <address> $team" ;;
+    rate_limited)
+      echo "the server asked this machine to slow down; it will try again on its own." ;;
+    *) return 1 ;;
+  esac
+}
+
+# _remote_credential_rows <team> -> status rows (no leading indent) about the credential, or none.
+_remote_credential_rows() {
+  local team="$1" doc id valid state origin line
+  doc="$(_remote_credential_info "$team")"
+  [ -n "$doc" ] || return 0
+  id="$(_remote_device_field "$doc" '$.device_id')"
+  valid="$(_remote_device_field "$doc" '$.token_valid_until')"
+  state="$(_remote_device_field "$doc" '$.state')"
+  origin="$(_remote_device_field "$doc" '$.origin')"
+  [ -n "$id" ] || return 0
+  if line="$(_remote_credential_say "$state" "$team" "$origin")"; then
+    echo "credential: device $id; $line"
+  elif [ -n "$valid" ]; then
+    echo "credential: device $id, token valid until $(_remote_local_hhmm "$valid")"
+  else
+    echo "credential: device $id, no token fetched yet"
+  fi
+}
+
+# _remote_local_hhmm <iso time> -> HH:MM in local time; the input unchanged if it cannot be read.
+_remote_local_hhmm() {
+  local t="$1" out
+  out="$(date -d "$t" +%H:%M 2>/dev/null)" || out="$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "${t%%.*}Z" +%H:%M 2>/dev/null)" || out=""
+  [ -n "$out" ] && printf '%s' "$out" || printf '%s' "$t"
+}
+
 # _remote_say_server_message <body-json>
 # A limit the server states (the limit, the count, the step to take) is shown
 # exactly as it came, on its own line before the code line, never paraphrased.
@@ -1207,6 +1267,29 @@ _remote_device_team_check() {
   return 1
 }
 
+# _remote_device_machine_label -> prints this machine's label on the server (--machine-name as
+# given, else the host name reduced to a safe alphabet); returns 1 with a stated line when the
+# given label is not one the server accepts.
+_remote_device_machine_label() {
+  local machine
+  if [ -n "$REMOTE_DEVICE_MACHINE_NAME" ]; then
+    machine="$REMOTE_DEVICE_MACHINE_NAME"
+    case "$machine" in
+      *[[:cntrl:]]*) echo "agmsg: --machine-name must not contain control characters; nothing was changed" >&2; return 1 ;;
+    esac
+    if [ "${#machine}" -gt 128 ] || [ "$machine" != "${machine#"${machine%%[![:space:]]*}"}" ] \
+       || [ "$machine" != "${machine%"${machine##*[![:space:]]}"}" ]; then
+      echo "agmsg: --machine-name must be 1 to 128 characters with no space at either end; nothing was changed" >&2
+      return 1
+    fi
+  else
+    machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
+    machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
+    [ -n "$machine" ] || machine="machine"
+  fi
+  printf '%s' "$machine"
+}
+
 # _remote_device_approve <origin> <team> <position> [<team-id>] [<asked-name>] -> sets REMOTE_DEVICE_ADDRESS
 # and REMOTE_DEVICE_POSITION (no subshell: the callers need both)
 #
@@ -1257,21 +1340,7 @@ _remote_device_approve() {
   # (1-128 characters, no control characters, no edge whitespace, NFC) are
   # checked here only so a bad label stops before anything is asked of it.
   # The host name is only the default, and that one is reduced to a safe alphabet.
-  if [ -n "$REMOTE_DEVICE_MACHINE_NAME" ]; then
-    machine="$REMOTE_DEVICE_MACHINE_NAME"
-    case "$machine" in
-      *[[:cntrl:]]*) echo "agmsg: --machine-name must not contain control characters; nothing was changed" >&2; return 1 ;;
-    esac
-    if [ "${#machine}" -gt 128 ] || [ "$machine" != "${machine#"${machine%%[![:space:]]*}"}" ] \
-       || [ "$machine" != "${machine%"${machine##*[![:space:]]}"}" ]; then
-      echo "agmsg: --machine-name must be 1 to 128 characters with no space at either end; nothing was changed" >&2
-      return 1
-    fi
-  else
-    machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
-    machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
-    [ -n "$machine" ] || machine="machine"
-  fi
+  machine="$(_remote_device_machine_label)" || return 1
   machine_json="$(_remote_sql "SELECT json_quote('$(_agmsg_sqlesc "$machine")');")"
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
@@ -4236,6 +4305,10 @@ _remote_status_one() {
   else
     echo "		encryption: none"
   fi
+  local credential_row
+  while IFS= read -r credential_row; do
+    [ -n "$credential_row" ] && echo "		$credential_row"
+  done < <(_remote_credential_rows "$team")
   # What this team was bound to before, and when it was replaced (#849). The
   # archived binding is the only pointer back to that server's local sync rows
   # and keys, so a repair must not depend on the operator remembering the URL.
@@ -4365,7 +4438,9 @@ _remote_status_json_one() {
       runner=standalone
     fi
   fi
-  printf '%s' "$raw" | ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+  local credential_json
+  credential_json="$(_remote_credential_info "$team")"
+  printf '%s' "$raw" | CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, re, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -4438,6 +4513,16 @@ status = {
 }
 if os.environ.get("ENGINE_RUNNER"):
     status["engine_runner"] = os.environ["ENGINE_RUNNER"]
+# The device credential, when this install holds one: the device id, how long the cached token
+# is good, and the last refusal of the token exchange. Never the token itself.
+try:
+    credential = json.loads(os.environ.get("CREDENTIAL_JSON") or "null")
+except ValueError:
+    credential = None
+if isinstance(credential, dict) and credential.get("device_id"):
+    status["device_id"] = credential.get("device_id")
+    status["token_valid_until"] = credential.get("token_valid_until")
+    status["credential_state"] = credential.get("state") or "ok"
 if os.environ.get("FETCH_MODE"):
     status["sync_mode"] = "fetch"
     status["fetch"] = {k: v for k, v in fetch.items() if k != "mode"} if fetch is not None else None
@@ -6050,6 +6135,223 @@ cmd_set_endpoint() {
   fi
 }
 
+# ---- device credential flow (accounts contract: device keys, nonce, signed token) ----
+
+# _remote_device_module <args...> runs the shared token module and prints its answer. The module
+# keeps the device keys, signs, and holds the token cache; nothing here reads those files.
+_remote_device_module() {
+  local mod="${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}"
+  [ -f "$mod" ] || { echo "agmsg: the device credential module is missing from this install (${mod##*/}); update agmsg" >&2; return 1; }
+  AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$mod" "$@"
+}
+
+# _remote_device_flow <origin> <what> <body-file> -> sets REMOTE_DEVICE_ID and REMOTE_DEVICE_NONCE
+#
+# Opens an approval with the body already built (keys for a new device, or a signed grant request
+# for an existing one), shows the address and code, waits, and returns the device id and the
+# first nonce. The server sends no credential here: the token is bought afterwards with the
+# nonce, through the token module. Nothing local changes in this function.
+_remote_device_flow() {
+  local origin="${1%/}" what="$2" body="$3" out code doc err uri user_code device_code interval expires deadline pollbody
+  REMOTE_DEVICE_ID=""
+  REMOTE_DEVICE_NONCE=""
+  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
+  pollbody="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-poll.XXXXXX")"
+  code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
+  if [ "$code" != "200" ]; then
+    err="$(_remote_device_field "$(cat "$out")" '$.error')"
+    _remote_say_server_message "$(cat "$out" 2>/dev/null || true)"
+    rm -f "$out" "$pollbody"
+    case "$err" in
+      device_keys_required) echo "agmsg: this server asks for device keys, which this agmsg does not send; update agmsg and run the command again. Nothing was changed" >&2 ;;
+      *) echo "agmsg: the server did not open an approval (HTTP $code${err:+, $err}); nothing was changed" >&2 ;;
+    esac
+    return 1
+  fi
+  doc="$(cat "$out")"
+  device_code="$(_remote_device_field "$doc" '$.device_code')"
+  user_code="$(_remote_device_field "$doc" '$.user_code')"
+  uri="$(_remote_device_field "$doc" '$.verification_uri')"
+  interval="$(_remote_device_field "$doc" '$.interval')"
+  expires="$(_remote_device_field "$doc" '$.expires_in')"
+  case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
+  case "$expires" in ''|*[!0-9]*) expires=900 ;; esac
+  if [ -z "$device_code" ] || [ -z "$user_code" ] || [ -z "$uri" ]; then
+    rm -f "$out" "$pollbody"
+    echo "agmsg: the server's approval answer was incomplete; nothing was changed" >&2
+    return 1
+  fi
+  # The code is typed into the approval page by the person approving: there is no link that
+  # carries it, so an approval is always made by someone who read this line on this machine.
+  echo "To $what, open this address, sign in as an owner or admin, and enter the code:" >&2
+  echo "  $uri" >&2
+  echo "  code: $user_code" >&2
+  echo "Waiting for approval (up to $((expires / 60)) minutes)..." >&2
+  printf '{"device_code":"%s","client_id":"%s"}' "$device_code" "$_REMOTE_DEVICE_CLIENT_ID" > "$pollbody"
+  deadline=$(( $(date +%s) + expires ))
+  while :; do
+    code="$(_remote_http_json_call POST "$origin/v1/device/token" "$pollbody" "$out")" || code="000"
+    doc="$(cat "$out" 2>/dev/null || true)"
+    if [ "$code" = "200" ]; then break; fi
+    err="$(_remote_device_field "$doc" '$.error')"
+    case "$err" in
+      authorization_pending) : ;;
+      slow_down)
+        interval="$(_remote_device_field "$doc" '$.interval')"
+        case "$interval" in ''|*[!0-9]*) interval=10 ;; esac ;;
+      access_denied)
+        rm -f "$out" "$pollbody"
+        echo "agmsg: the approval was denied; nothing was changed" >&2; return 1 ;;
+      expired_token)
+        rm -f "$out" "$pollbody"
+        echo "agmsg: the approval expired; run the command again for a new code. Nothing was changed" >&2; return 1 ;;
+      *)
+        if [ "$code" != "000" ]; then
+          _remote_say_server_message "$doc"
+          rm -f "$out" "$pollbody"
+          echo "agmsg: the server refused the approval (HTTP $code${err:+, $err}); nothing was changed" >&2
+          return 1
+        fi ;;
+    esac
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      rm -f "$out" "$pollbody"
+      echo "agmsg: no approval before the code expired; run the command again. Nothing was changed" >&2
+      return 1
+    fi
+    sleep "$interval"
+  done
+  REMOTE_DEVICE_ID="$(_remote_device_field "$doc" '$.device_id')"
+  REMOTE_DEVICE_NONCE="$(_remote_device_field "$doc" '$.nonce')"
+  rm -f "$out" "$pollbody"
+  if [ -z "$REMOTE_DEVICE_ID" ] || [ -z "$REMOTE_DEVICE_NONCE" ]; then
+    echo "agmsg: the server approved but sent no device id; nothing was changed" >&2
+    return 1
+  fi
+}
+
+# _remote_device_new_body <team-id> <machine> <body-file> -> the device/code body for a new
+# device: this install's two public device keys, the machine label, the team asked for and the
+# environment markers. Only public keys are in it.
+_remote_device_new_body() {
+  local team_id="$1" machine="$2" body="$3" keys markers
+  keys="$(_remote_device_module keys)" || return 1
+  markers="$(agmsg_env_markers 2>/dev/null || true)"
+  KEYS_JSON="$keys" MACHINE="$machine" TEAM_ID="$team_id" MARKERS="$markers" CLIENT_ID="$_REMOTE_DEVICE_CLIENT_ID" python3 -c '
+import json, os, sys
+keys = json.loads(os.environ["KEYS_JSON"])
+body = {
+    "client_id": os.environ["CLIENT_ID"],
+    "machine_name": os.environ["MACHINE"],
+    "device_recipient": keys["device_recipient"],
+    "device_sign_key": keys["device_sign_key"],
+    "env_markers": [m for m in os.environ["MARKERS"].split() if m],
+}
+if os.environ["TEAM_ID"]:
+    body["team_ids"] = [os.environ["TEAM_ID"]]
+sys.stdout.write(json.dumps(body))
+' > "$body" || return 1
+}
+
+# _remote_device_adopt <origin> -> stores the approved device and buys its first token.
+# The module's answer is a state word; a refusal is stated, never retried here.
+_remote_device_adopt() {
+  local origin="$1" team="$2" state
+  if state="$(_remote_device_module adopt "$origin" "$REMOTE_DEVICE_ID" "$REMOTE_DEVICE_NONCE" 2>/dev/null)"; then
+    return 0
+  fi
+  case "$state" in
+    '') echo "agmsg: the approved device could not be stored; run the command again" >&2 ;;
+    *) echo "agmsg: $(_remote_credential_say "$state" "$team" "$origin" || echo "the server refused the new credential ($state)")" >&2 ;;
+  esac
+  return 1
+}
+
+# remote.sh reapprove <team> [--machine-name <name>]
+#
+# Runs the device approval again and replaces only the credential. The team binding, its
+# cursors, the unsent messages, read state and installed keys stay as they are. The binding
+# keeps the server's address only (no secret path), so an address an older version stored with
+# a path is cut back to the server's own address afterwards.
+cmd_reapprove() {
+  local team="" machine team_id endpoint origin cfg body
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
+      --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team> [--machine-name <name>]" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>]" >&2; exit 1; }; team="$1"; shift ;;
+    esac
+  done
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>]" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  if [ -z "$endpoint" ] || [ "$endpoint" = "null" ] \
+     || [ -z "$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')" ] \
+     || [ "$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')" = "null" ]; then
+    echo "agmsg: team '$team' has no remote binding; there is nothing to approve again. Connect or pull it first." >&2
+    exit 1
+  fi
+  case "$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')" in ''|null) : ;;
+    *) echo "agmsg: team '$team' is disconnected; reapprove replaces the credential of a live binding. Connect it again instead." >&2; exit 1 ;;
+  esac
+  origin="$(_remote_endpoint_display "$endpoint")"
+  team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  [ "$team_id" != "null" ] || team_id=""
+  machine="$(_remote_device_machine_label)" || exit 1
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
+  _remote_device_new_body "$team_id" "$machine" "$body" || { rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; exit 1; }
+  _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body" || { rm -f "$body"; exit 1; }
+  rm -f "$body"
+  _remote_device_adopt "$origin" "$team" || exit 1
+  if [ "$endpoint" != "$origin" ]; then
+    # An address stored with a path is the old form; the server's own address replaces it.
+    bash "$SCRIPT_DIR/remote.sh" set-endpoint --endpoint "$origin" "$team" >/dev/null || {
+      echo "agmsg: the new credential is stored, but the address of team '$team' could not be updated; run: remote.sh set-endpoint --endpoint $origin $team" >&2
+      exit 1
+    }
+  fi
+  echo "Team '$team' is approved again on $origin. Its messages, read state and keys are unchanged."
+}
+
+# remote.sh grant-add <team>
+#
+# Asks the server to let this machine's existing device use one more team, with the same
+# approval page and no new keys: the request is signed with the device key.
+cmd_grant_add() {
+  local team="${1:-}" cfg endpoint origin team_id body
+  [ $# -eq 1 ] && [ -n "$team" ] || { echo "agmsg: usage: remote.sh grant-add <team>" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  if [ -z "$endpoint" ] || [ "$endpoint" = "null" ] || [ -z "$team_id" ] || [ "$team_id" = "null" ]; then
+    echo "agmsg: team '$team' has no remote binding; connect or pull it first." >&2
+    exit 1
+  fi
+  origin="$(_remote_endpoint_display "$endpoint")"
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
+  # The module fetches a nonce, signs the request and prints the whole body (client id, device id,
+  # nonce, audience, team ids, signature). Only a signature is in it.
+  if ! _remote_device_module sign-grant "$origin" "$team_id" > "$body.answer"; then
+    rm -f "$body" "$body.answer"
+    echo "agmsg: this machine has no approved device at that server yet; run: remote.sh reapprove $team" >&2
+    exit 1
+  fi
+  # The module answers {"status":"ok","body":{...}}; the server is sent the body alone.
+  python3 -c '
+import json, sys
+answer = json.load(open(sys.argv[1]))
+open(sys.argv[2], "w").write(json.dumps(answer["body"]))
+' "$body.answer" "$body" || { rm -f "$body" "$body.answer"; echo "agmsg: the device module answered something unreadable; nothing was changed" >&2; exit 1; }
+  rm -f "$body.answer"
+  _remote_device_flow "$origin" "allow this machine to use team '$team'" "$body" || { rm -f "$body"; exit 1; }
+  rm -f "$body"
+  echo "Team '$team' is allowed for this machine on $origin."
+}
+
 # The dispatcher runs only when this file is EXECUTED. Sourcing it defines the
 # functions and stops there, which is what makes the internal lock/trap wiring
 # testable at all: driven through the CLI, a wrapper's trap bookkeeping leaves
@@ -6070,10 +6372,12 @@ case "${1:-}" in
   reprocess) shift; cmd_reprocess "$@" ;;
   disconnect) shift; agmsg_require_python3 "remote disconnect" || exit 1; cmd_disconnect "$@" ;;
   set-endpoint) shift; agmsg_require_python3 "remote set-endpoint" || exit 1; cmd_set_endpoint "$@" ;;
+  reapprove) shift; agmsg_require_python3 "remote reapprove" || exit 1; cmd_reapprove "$@" ;;
+  grant-add) shift; agmsg_require_python3 "remote grant-add" || exit 1; cmd_grant_add "$@" ;;
   forget) shift; agmsg_require_python3 "remote forget" || exit 1; cmd_forget "$@" ;;
   doctor) shift; cmd_doctor "$@" ;;
   *)
-    echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|fetch|reprocess|set-endpoint|disconnect|forget|doctor> ..." >&2
+    echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|fetch|reprocess|set-endpoint|reapprove|grant-add|disconnect|forget|doctor> ..." >&2
     exit 1 ;;
 esac
 fi
