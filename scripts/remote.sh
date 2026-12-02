@@ -537,7 +537,7 @@ _remote_http_post_json_retrying() {
 }
 
 _remote_http_post_json() {
-  local url="$1" body_file="$2" out_file="$3" header_file="$4" cfg http_code \
+  local url="$1" body_file="$2" out_file="$3" header_file="$4" team_header="${5:-}" cfg http_code \
     work_dir header_fifo copier_pid curl_output curl_status=0 curl_err
   # ONE ALLOCATION BEFORE THE TRAP, AND EVERYTHING ELSE INSIDE IT.
   #
@@ -613,6 +613,8 @@ _remote_http_post_json() {
     printf 'header = "Content-Type: application/json"\n'
     printf 'header = "Agmsg-Protocol-Version: 1"\n'
     printf 'header = "Agmsg-Client-Version: %s"\n' "$(_remote_curl_quote "$(_remote_client_version)")"
+    # A device whose grants were widened is scoped by this header, as on every team route.
+    if [ -n "$team_header" ]; then printf 'header = "Agmsg-Team-ID: %s"\n' "$(_remote_curl_quote "$team_header")"; fi
     printf 'dump-header = "%s"\n' "$(_remote_curl_path "$header_fifo")"
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
@@ -3837,7 +3839,7 @@ cmd_connect() {
       "$binding_cipher" "$existing_server_instance" "" report || exit 1
   else
     echo "Connecting team '$team' to $(_remote_endpoint_display "$endpoint") ..." >&2
-    http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file")"
+    http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file" "$team_id")"
     if [ "$http_code" = "409" ]; then
       # The server holds this team_id and we hold no binding for it. That is
       # what a POST which committed but whose response never arrived leaves

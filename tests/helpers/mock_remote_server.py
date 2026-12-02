@@ -1139,6 +1139,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "invalid-request"}})
                 return
             team_id = data.get("team_id", "")
+            # What a device scoped to a widened grant list must send: the header naming the team.
+            DEVICE_STATE.setdefault("connect_team_headers", []).append(
+                [team_id, self.headers.get("Agmsg-Team-ID", "")])
             if team_id in REGISTERED_TEAM_IDS:
                 self._send_json(409, {"protocol_version": 1,
                                       "error": {"code": "team-already-exists"}})

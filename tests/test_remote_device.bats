@@ -718,6 +718,9 @@ STUB
   [ "$(device_state | jq -r '.codes')" = 2 ]
   run grep -c . "$TEST_SKILL_DIR/run/device-grants"
   [ "$output" = 2 ]
+  # the registration names its team in the scoping header, as the server requires of a widened device
+  [ "$(device_state | jq -r '.connect_team_headers | map(select(.[0] != .[1])) | length')" = 0 ]
+  [ "$(device_state | jq -r '.connect_team_headers | length')" = 2 ]
 }
 
 @test "device connect: no missing-file message when the install has no recorded terminal" {
