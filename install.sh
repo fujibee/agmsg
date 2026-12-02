@@ -2082,8 +2082,17 @@ bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
 
 # On a Muse VM the runtime's own hook is what wakes the agent when mail waits.
 # Best effort; a hook someone else wrote is left alone (muse-hook.sh says so).
+# install needs a real delivery destination (AGMSG_MUSE_HOOK_SURFACE/_TO) that
+# this installer has no way to know on its own; without them it states the
+# recovery line and skips the hook rather than attempting (and swallowing) an
+# install that is guaranteed to refuse.
 if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
-  bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
+  if [ -n "${AGMSG_MUSE_HOOK_SURFACE:-}" ] && [ -n "${AGMSG_MUSE_HOOK_TO:-}" ]; then
+    bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
+  else
+    echo "  ~ muse hook not installed automatically (no delivery destination); run:"
+    echo "      bash $SKILL_DIR/scripts/muse-hook.sh install --surface <surface> --to <destination>"
+  fi
 fi
 
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
