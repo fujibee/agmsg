@@ -703,7 +703,9 @@ _remote_has_device() {
   doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$1")" 2>/dev/null)" || return 1
   id="$(_remote_device_field "$doc" '$.device_id')"
   state="$(_remote_device_field "$doc" '$.state')"
-  [ -n "$id" ] && { [ -z "$state" ] || [ "$state" = ok ]; }
+  REMOTE_DEVICE_ID_NOW=""
+  [ -n "$id" ] && { [ -z "$state" ] || [ "$state" = ok ]; } || return 1
+  REMOTE_DEVICE_ID_NOW="$id"
 }
 
 # _remote_auth_append <url> <curl-config> [force] -> 0 sent or not needed, 1 a stated stop
@@ -1348,12 +1350,6 @@ _remote_device_machine_remember() {
 # to THAT device. The device id is part of the line: a machine approved again is a new device, and
 # a grant recorded for the old one says nothing about it.
 _remote_device_grants_file() { printf '%s' "$CONNECTION_ROOT/run/device-grants"; }
-_remote_device_id_now() {   # <origin> -> the id of the device this install holds at that server
-  local node doc
-  node="$(agmsg_resolve_node)" || return 1
-  doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$1")" 2>/dev/null)" || return 1
-  _remote_device_field "$doc" '$.device_id'
-}
 # Succeeds when the grant is recorded for this device. A record that cannot be read is said, and
 # counts as not recorded (the owner may be asked again).
 _remote_device_grant_recorded() {   # <origin> <device-id> <team-id>
@@ -1398,11 +1394,17 @@ _remote_device_approve() {
     # A team this machine is registering for the first time is not in the grants of the approval it
     # already holds: ask for it before the registration (the owner approves, as for any grant).
     if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
-      local device_now; device_now="$(_remote_device_id_now "$origin")" || device_now=""
-      if ! _remote_device_grant_recorded "$origin" "$device_now" "$team_id_arg"; then
+      # The id was read by the check above. An id that is not known is never used as a record key:
+      # the grant is asked for and not recorded, and the line says so.
+      local device_now="$REMOTE_DEVICE_ID_NOW"
+      if [ -z "$device_now" ] || [ "$device_now" = null ] || ! _remote_device_grant_recorded "$origin" "$device_now" "$team_id_arg"; then
         echo "  asking for team '$team' to be allowed for this machine" >&2
         bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$origin" --team-id "$team_id_arg" "$team" >/dev/null || return 1
-        _remote_device_grant_record "$origin" "$device_now" "$team_id_arg"
+        if [ -n "$device_now" ] && [ "$device_now" != null ]; then
+          _remote_device_grant_record "$origin" "$device_now" "$team_id_arg"
+        else
+          echo "agmsg: this machine's device could not be identified, so the allowed team was not recorded; connecting it again may ask the owner again." >&2
+        fi
       fi
     fi
     return 0
@@ -1420,7 +1422,11 @@ _remote_device_approve() {
   _remote_device_adopt "$origin" "$team" || return 1
   _remote_device_machine_remember "$machine"
   if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
-    _remote_device_grant_record "$origin" "$(_remote_device_id_now "$origin" || true)" "$team_id_arg"
+    if [ -n "${REMOTE_DEVICE_ID:-}" ]; then
+      _remote_device_grant_record "$origin" "$REMOTE_DEVICE_ID" "$team_id_arg"
+    else
+      echo "agmsg: this machine's device could not be identified, so the allowed team was not recorded; connecting it again may ask the owner again." >&2
+    fi
   fi
 }
 

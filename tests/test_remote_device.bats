@@ -760,15 +760,25 @@ STUB
 
 @test "device connect: a grant that cannot be recorded is said, and the connect still finishes" {
   start_mock MOCK_FEATURES=device-approval
+  mkdir -p "$TEST_SKILL_DIR/run/device-grants"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
-  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
-  rm -f "$TEST_SKILL_DIR/run/device-grants"
-  mkdir "$TEST_SKILL_DIR/run/device-grants"
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
   [ "$status" -eq 0 ]
   has "$output" "could not be recorded"
   has "$output" "may ask the owner again"
+  [ -d "$TEST_SKILL_DIR/run/device-grants" ]
+}
+
+@test "device connect: a device that cannot be identified is never a record key" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  # a module whose info answer names no device, whatever the install holds
+  printf '%s\n' 'process.stdout.write(JSON.stringify({ device_id: null, state: "ok" }));' > "$BATS_TEST_TMPDIR/info-none.mjs"
+  AGMSG_DEVICE_TOKEN_MODULE="$BATS_TEST_TMPDIR/info-none.mjs" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
+  # no approved device is seen, so this is a full approval and nothing is keyed by an empty id
+  refute grep -q '^[^ ]*  ' "$TEST_SKILL_DIR/run/device-grants"
+  refute grep -q ' null ' "$TEST_SKILL_DIR/run/device-grants"
 }
 
 @test "device connect: no missing-file message when the install has no recorded terminal" {
