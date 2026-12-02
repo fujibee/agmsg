@@ -107,3 +107,21 @@ test("an install with no device for the server sends no credential", async () =>
   });
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("broken device metadata stops the request: nothing is sent to the data route", async () => {
+  let dir;
+  await withServer((req, body, res, seen) => {
+    seen.push(req.url);
+    json(res, 401, { error: { code: "unauthenticated" } });
+  }, async (origin, seen) => {
+    dir = approved(origin);
+    writeFileSync(join(dir, "run", "device", "device.json"), "{broken-metadata", { mode: 0o600 });
+    await assert.rejects(() => request(config(origin), "/v1/members"), (error) => {
+      assert.equal(error.code, "device_key_unusable");
+      assert.doesNotMatch(error.message, /broken-metadata/u);
+      return true;
+    });
+    assert.deepEqual(seen, []);
+  });
+  rmSync(dir, { recursive: true, force: true });
+});

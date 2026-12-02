@@ -161,3 +161,21 @@ test("a refresh uses the nonce from the refusal when there is one, and asks for 
     assert.match(readFileSync(r.file, "utf8"), /tok_cold/u);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("unreadable or malformed device metadata is a local fault, never 'no device'", () => {
+  const dir = install();
+  try {
+    ensureDevice(dir);
+    const meta = join(dir, "run", "device", "device.json");
+    for (const bad of ["{broken-metadata", "[]", '{"devices":{"x":5}}', '{"devices":[]}', '{"last_refusal":"no"}']) {
+      writeFileSync(meta, bad, { mode: 0o600 });
+      assert.throws(() => ensureDevice(dir, "https://sync.example.test"), (error) => {
+        assert.equal(error.code, "EMETA");
+        assert.doesNotMatch(error.message, /broken-metadata/u);
+        return true;
+      });
+    }
+    rmSync(meta);
+    assert.equal(ensureDevice(dir, "https://sync.example.test").device_id, null, "a missing file is simply no device yet");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

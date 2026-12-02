@@ -130,8 +130,31 @@ function writeAtomic(file, contents) {
   renameSync(staged, file);
 }
 
+// Only a missing file means "no metadata yet". A file that is there but cannot
+// be read, is not JSON, or has the wrong shape is a local storage fault: it is
+// reported (without its path or bytes) and never read as "no device".
 function readMeta(p) {
-  try { return JSON.parse(readFileSync(p.meta, "utf8")); } catch { return {}; }
+  let text;
+  try {
+    text = readFileSync(p.meta, "utf8");
+  } catch (cause) {
+    if (cause?.code === "ENOENT") return {};
+    const error = new Error("the device metadata file is unreadable");
+    error.code = typeof cause?.code === "string" ? cause.code : "EMETA";
+    throw error;
+  }
+  let meta;
+  try { meta = JSON.parse(text); } catch { meta = null; }
+  const objectOf = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const ok = objectOf(meta) &&
+    (meta.devices === undefined || (objectOf(meta.devices) && Object.values(meta.devices).every((v) => typeof v === "string"))) &&
+    (meta.last_refusal === undefined || objectOf(meta.last_refusal));
+  if (!ok) {
+    const error = new Error("the device metadata file is not valid");
+    error.code = "EMETA";
+    throw error;
+  }
+  return meta;
 }
 
 function signPublicB64url(p) {

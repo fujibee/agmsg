@@ -134,19 +134,23 @@ def b64url_decode(text):
 
 
 def ed25519_verify(public_key_b64url, message, signature_b64url):
-    """Verifies with Node's own crypto: the same primitive the client signs with."""
+    """Verifies with Node's own crypto: the same primitive the client signs with.
+
+    The key and signature go in the environment, not argv: a base64url key can start with `-`,
+    and node would read that as an option."""
     script = (
-        "const c=require('crypto');const[,pub,sig]=process.argv;"
-        "const spki=Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),Buffer.from(pub,'base64url')]);"
+        "const c=require('crypto');"
+        "const spki=Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),Buffer.from(process.env.MOCK_PUB,'base64url')]);"
         "let m='';process.stdin.on('data',d=>m+=d);process.stdin.on('end',()=>{"
         "process.exit(c.verify(null,Buffer.from(m,'binary'),c.createPublicKey({key:spki,format:'der',type:'spki'}),"
-        "Buffer.from(sig,'base64url'))?0:1)});")
+        "Buffer.from(process.env.MOCK_SIG,'base64url'))?0:1)});")
     try:
-        done = subprocess.run(["node", "-e", script, public_key_b64url, signature_b64url],
-                              input=message, capture_output=True, timeout=20)
+        done = subprocess.run(["node", "-e", script], input=message, capture_output=True, timeout=20,
+                              env={**os.environ, "MOCK_PUB": public_key_b64url, "MOCK_SIG": signature_b64url})
         return done.returncode == 0
     except Exception:
         return False
+
 DEVICE_STATE = {"codes": 0, "polls": 0, "activations": 0, "bad_activations": 0, "failed_activations": 0,
                 "last_code_body": None}
 
