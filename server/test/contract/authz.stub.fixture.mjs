@@ -113,11 +113,13 @@ export async function createFixture({ baseUrl }) {
         const sealed = Buffer.from(await enc.encrypt(plaintext)).toString("base64");
         return send(res, 200, { format: "agmsg_age_v1_handoff", epochs: st.epochs.map(e => e.epoch), snapshot_sha256: ageSnapshotDigest(st.epochs.at(-1).snapshot), bundle: sealed, protocol_version: 1, team_id: team });
       }
-      const keysAllowed = ["epoch", "key_id", "identity", "recipient", "snapshot", "sig"];
+      const keysAllowed = ["epoch", "key_id", "identity", "recipient", "snapshot_b64", "sig"];
       const e = body;
-      if (!Number.isInteger(e.epoch) && e.epoch !== 0 || Object.keys(e).some(k => !keysAllowed.includes(k)) || typeof e.sig !== "string" || !e.snapshot) return nested(res, 400, "bad_request");
-      if (!/^[A-Za-z0-9_-]{86}$/.test(e.sig)) return nested(res, 400, "bad_request");
-      if (MUTATE !== "epoch_unsigned" && !verifyBytes(d.signKey, epochBytes({ teamId: team, epoch: e.epoch, keyId: e.key_id, snapshotBytes: Buffer.from(canonicalJson(e.snapshot)) }), e.sig)) return nested(res, 403, "signature_invalid");
+      if ((!Number.isInteger(e.epoch) && e.epoch !== 0) || Object.keys(e).some(k => !keysAllowed.includes(k)) || typeof e.sig !== "string" || typeof e.snapshot_b64 !== "string") return nested(res, 400, "bad_request");
+      if (!/^[A-Za-z0-9_-]{86}$/.test(e.sig) || !/^[A-Za-z0-9+/]*={0,2}$/.test(e.snapshot_b64)) return nested(res, 400, "bad_request");
+      const snapshotBytes = Buffer.from(e.snapshot_b64, "base64");
+      try { e.snapshot = JSON.parse(snapshotBytes.toString("utf8")); } catch { return nested(res, 400, "bad_request"); }
+      if (MUTATE !== "epoch_unsigned" && !verifyBytes(d.signKey, epochBytes({ teamId: team, epoch: e.epoch, keyId: e.key_id, snapshotBytes: MUTATE === "epoch_canonical_only" ? Buffer.from(canonicalJson(e.snapshot)) : snapshotBytes }), e.sig)) return nested(res, 403, "signature_invalid");
       const bad = code => nested(res, 422, code);
       if (e.epoch < 1) return bad("epoch_invalid");
       if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(e.key_id)) return bad("key_id_invalid");
