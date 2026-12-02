@@ -768,17 +768,31 @@ STUB
   [ -d "$TEST_SKILL_DIR/run/device-grants" ]
 }
 
-@test "device connect: a device that cannot be identified is never a record key" {
+@test "device connect: the record is keyed by the id the approval check read, even when a later info call fails" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
-  # a module whose info answer names no device, whatever the install holds
-  printf '%s\n' 'process.stdout.write(JSON.stringify({ device_id: null, state: "ok" }));' > "$BATS_TEST_TMPDIR/info-none.mjs"
-  AGMSG_DEVICE_TOKEN_MODULE="$BATS_TEST_TMPDIR/info-none.mjs" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
-  # no approved device is seen, so this is a full approval and nothing is keyed by an empty id
-  refute grep -q '^[^ ]*  ' "$TEST_SKILL_DIR/run/device-grants"
-  refute grep -q ' null ' "$TEST_SKILL_DIR/run/device-grants"
+  # Hands every command to the real module, except that only the first info call is answered:
+  # a second helper that asked for the device id again would get an error and an empty id.
+  cat > "$BATS_TEST_TMPDIR/info-once.mjs" <<JS
+import { spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+const marker = '$BATS_TEST_TMPDIR/info-asked';
+const args = process.argv.slice(2);
+if (args[0] === 'info' && existsSync(marker)) { process.stderr.write('info failed'); process.exit(1); }
+if (args[0] === 'info') writeFileSync(marker, '1');
+const r = spawnSync(process.execPath, ['$SCRIPTS/internal/device-token.mjs', ...args], { env: process.env, encoding: 'utf8' });
+process.stdout.write(r.stdout || ''); process.stderr.write(r.stderr || '');
+process.exit(r.status ?? 1);
+JS
+  AGMSG_DEVICE_TOKEN_MODULE="$BATS_TEST_TMPDIR/info-once.mjs" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
+  [ "$status" -eq 0 ]
+  has "$output" "asking for team 'second' to be allowed"
+  lacks "$output" "could not be identified"
+  # the line carries a device id, never an empty one
+  [ "$(grep -c "^$ENDPOINT mock-device " "$TEST_SKILL_DIR/run/device-grants")" = 2 ]
+  refute grep -q "^$ENDPOINT  " "$TEST_SKILL_DIR/run/device-grants"
 }
 
 @test "device connect: no missing-file message when the install has no recorded terminal" {
