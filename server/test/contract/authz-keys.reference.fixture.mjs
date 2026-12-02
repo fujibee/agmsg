@@ -1,9 +1,13 @@
-// Reference-server state adapter for the shared key contract. All protocol
-// assertions stay in the shared file; this only owns database setup and real age
-// key handling.
+// Reference-server state adapter for the shared Bearer key contract (authz-keys.contract.mjs).
+// All protocol assertions stay in the shared file; this only owns database setup, the approved
+// devices (each with its own Ed25519 signing key and age recipient bound at approval), real age
+// key handling, and the controlled epoch fence.
+import { generateKeyPairSync } from "node:crypto";
 import { Decrypter, Encrypter, generateX25519Identity, identityToRecipient } from "age-encryption";
 import { Pool } from "pg";
-import { insertDevice } from "../../src/accounts/capability.ts";
+import { v7 as uuidv7 } from "uuid";
+import { publicKeyB64url } from "./authz.bytes.mjs";
+import { normalizeAudience } from "../../src/accounts/token.ts";
 import { snapshotDigest } from "../../src/canonical.ts";
 import { inTransaction } from "../../src/db.ts";
 import { fenceEpoch } from "../../src/fence.ts";
@@ -30,24 +34,26 @@ export async function createFixture({ baseUrl }) {
       );
     }
     const { rows: [meta] } = await pool.query("SELECT server_instance_id FROM server_metadata");
-    async function device(teamId, label, withKey) {
-      const result = await insertDevice(pool, { teamId, name: label, deviceType: "test", active: true });
-      const entry = { capabilityUrl: `${origin.origin}/t/${result.secret}`, teamId, deviceId: result.deviceId, label };
-      if (withKey) {
-        entry.deviceIdentity = await generateX25519Identity();
-        entry.devicePubkey = await identityToRecipient(entry.deviceIdentity);
-      }
-      return entry;
+    // An approved device, as the approval flow leaves it: both keys bound, live, no secret.
+    async function device(teamId, label) {
+      const { privateKey } = generateKeyPairSync("ed25519");
+      const deviceIdentity = await generateX25519Identity();
+      const devicePubkey = await identityToRecipient(deviceIdentity);
+      const deviceId = uuidv7();
+      await pool.query(
+        `INSERT INTO devices (device_id, team_id, name, device_type, device_pubkey, device_sign_key, activated_at)
+         VALUES ($1, $2, $3, 'test', $4, $5, clock_timestamp())`,
+        [deviceId, teamId, label, devicePubkey, publicKeyB64url(privateKey)],
+      );
+      return { deviceId, teamId, signPrivateKey: privateKey, devicePubkey, deviceIdentity, label };
     }
-    const primary = await device(teams[0], "keys-primary", true);
-    const foreign = await device(teams[1], "keys-foreign", true);
-    const revoked = await device(teams[0], "keys-revoked", false);
-    await pool.query("UPDATE devices SET revoked_at = clock_timestamp() WHERE device_id = $1", [revoked.deviceId]);
-    // A second approved device of the primary team: live capability, a key of its
-    // own, and no registered recipient until the contract registers it.
-    const unregistered = await device(teams[0], "keys-unregistered", true);
+    const primary = await device(teams[0], "keys-primary");
+    const second = await device(teams[0], "keys-second");
+    const doomed = await device(teams[0], "keys-doomed");
+    const foreign = await device(teams[1], "keys-foreign");
     return {
-      primary, foreign, revoked, unregistered,
+      audience: normalizeAudience(baseUrl),
+      primary, second, doomed, foreign,
       async newEpoch({ epoch, teamId, previous }) {
         const identity = await generateX25519Identity();
         const recipient = await identityToRecipient(identity);
@@ -75,11 +81,14 @@ export async function createFixture({ baseUrl }) {
         encrypter.addRecipient(recipient);
         return Buffer.from(await encrypter.encrypt(plaintext)).toString("base64");
       },
-      async revokeDevice({ teamId, keyId }) {
+      async revokeDevice({ deviceId }) {
+        await pool.query("UPDATE devices SET revoked_at = clock_timestamp() WHERE device_id = $1", [deviceId]);
+      },
+      async fenceEpoch({ teamId, keyId }) {
+        // A controlled pause: owner removal and its optional automatic rotation are tested
+        // separately, not raced by this HTTP contract.
         try {
-          if (teamId !== primary.teamId) throw new Error();
-          // A controlled pause: owner removal and its optional automatic
-          // rotation are tested separately, not raced by this HTTP contract.
+          if (teamId !== teams[0]) throw new Error();
           await inTransaction(pool, client => fenceEpoch(client, teamId, keyId));
         } catch { throw new Error("reference fixture could not establish the test epoch fence"); }
       },

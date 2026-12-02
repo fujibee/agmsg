@@ -108,7 +108,7 @@ async function consumeNonce(client: PoolClient, deviceId: string, nonce: string)
   return rowCount === 1;
 }
 
-function verifyEd25519(publicKeyBase64url: string, message: Buffer, signatureBase64url: string): boolean {
+export function verifyEd25519(publicKeyBase64url: string, message: Buffer, signatureBase64url: string): boolean {
   let signature: Buffer;
   try {
     signature = Buffer.from(signatureBase64url, "base64url");

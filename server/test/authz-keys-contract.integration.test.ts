@@ -28,12 +28,7 @@ async function unusedPort(): Promise<number> {
   return address.port;
 }
 
-// Skipped: this runs test/contract/keys.contract.mjs, the capability-URL key
-// contract (register a recipient via POST /v1/devices after a plain mint).
-// The token contract binds the recipient at approval instead and removes
-// that route. Superseded by the authz-keys contract (server/test/contract/
-// AUTHZ.md); re-enable once the Bearer key-escrow PR moves these routes over.
-it.skip("runs the shared key contract against the reference HTTP server", async () => {
+it.skipIf(!databaseUrl)("runs the shared Bearer key contract against the reference HTTP server", async () => {
   const schema = `agmsg_contract_${randomBytes(8).toString("hex")}`;
   const admin = new Pool({ connectionString: databaseUrl });
   const pool = new Pool({ connectionString: databaseUrl, options: `-c search_path=${schema}` });
@@ -61,8 +56,8 @@ it.skip("runs the shared key contract against the reference HTTP server", async 
     const directory = fileURLToPath(new URL("../", import.meta.url));
     try {
       const result = await execFileAsync(process.execPath, [
-        "--test-reporter=tap", "--import", "tsx", "test/contract/keys.run.mjs", "--base-url", baseUrl,
-        "--fixture-module", "test/contract/keys.reference.fixture.mjs",
+        "--test-reporter=tap", "--import", "tsx", "test/contract/authz-keys.run.mjs", "--base-url", baseUrl,
+        "--fixture-module", "test/contract/authz-keys.reference.fixture.mjs",
       ], {
         cwd: directory,
         env: {

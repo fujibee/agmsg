@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import { insertDevice } from "../src/accounts/capability.js";
+import { insertBearerDevice as insertDevice, withBearer } from "./helpers/bearer.js";
 import type { Config } from "../src/config.js";
 import { testConfig } from "./helpers/config.js";
 import { migrate } from "../src/db.js";
@@ -26,7 +26,6 @@ const accountsRoutes: Array<[string, string]> = [
   ["POST", "/v1/device/token"],
   ["POST", "/v1/device/activate"],
   ["GET", "/approve"],
-  ["GET", "/t/agsy_00000000_" + "A".repeat(43) + "/v1/health"],
 ];
 
 describeDatabase("accounts profile", () => {
@@ -79,7 +78,7 @@ describeDatabase("accounts profile", () => {
 
   describe("open profile", () => {
     it("has none of the accounts routes: not in the route table, and 404 when called", async () => {
-      const app = createApp(pool, config("open"));
+      const app = withBearer(createApp(pool, config("open")));
       await app.ready();
       const table = app.printRoutes({ commonPrefix: false });
       expect(table).not.toMatch(/device/u);
@@ -93,7 +92,7 @@ describeDatabase("accounts profile", () => {
     });
 
     it("lists no origin features on health, and only roster-snapshot on capabilities", async () => {
-      const app = createApp(pool, config("open"));
+      const app = withBearer(createApp(pool, config("open")));
       await app.ready();
       expect((await app.inject({ method: "GET", url: "/v1/health" })).json().features).toEqual([]);
       const caps = await app.inject({
@@ -108,7 +107,7 @@ describeDatabase("accounts profile", () => {
   describe("accounts profile", () => {
     let app: ReturnType<typeof createApp>;
     beforeAll(async () => {
-      app = createApp(pool, config("accounts"));
+      app = withBearer(createApp(pool, config("accounts")));
       await app.ready();
     });
     afterAll(async () => { await app.close(); });
@@ -124,7 +123,7 @@ describeDatabase("accounts profile", () => {
     });
 
     it("lists key-escrow at the origin only when a backend is configured", async () => {
-      const escrowed = createApp(pool, { ...config("accounts"), escrowBackend: "keyfile" });
+      const escrowed = withBearer(createApp(pool, { ...config("accounts"), escrowBackend: "keyfile" }));
       await escrowed.ready();
       try {
         const response = await escrowed.inject({ method: "GET", url: "/v1/health" });
@@ -134,13 +133,68 @@ describeDatabase("accounts profile", () => {
       }
     });
 
-    it("has no bare /v1 data route", async () => {
+    it("refuses every data route without a Bearer token, all with the same answer", async () => {
+      const answers = [];
       for (const url of ["/v1/capabilities", "/v1/members", "/v1/messages", "/v1/teams", `/v1/teams/${teamA}`]) {
         const response = await app.inject({ method: "GET", url, headers: { ...wire, "agmsg-team-id": teamA } });
-        expect(response.statusCode, url).toBe(404);
+        expect(response.statusCode, url).toBe(401);
+        answers.push(response.body);
       }
+      expect(new Set(answers).size).toBe(1);
       const connect = await app.inject({ method: "POST", url: "/v1/connect", headers: wire, payload: {} });
-      expect(connect.statusCode).toBe(404);
+      expect(connect.statusCode).toBe(401);
+    });
+
+    it("answers an expired token of a revoked or idle-expired device like an unknown token, with no nonce", async () => {
+      const mint = async (setup: string) => {
+        const made = await insertDevice(pool, { teamId: teamA, name: `exp-${setup}`, deviceType: "codex", active: true });
+        await pool.query(`UPDATE access_tokens SET expires_at = clock_timestamp() - interval '1 second' WHERE device_id = $1`, [made.deviceId]);
+        if (setup === "revoked") await pool.query(`UPDATE devices SET revoked_at = now() WHERE device_id = $1`, [made.deviceId]);
+        if (setup === "idle") await pool.query(`UPDATE devices SET last_token_at = now() - interval '91 days', activated_at = now() - interval '91 days' WHERE device_id = $1`, [made.deviceId]);
+        return made;
+      };
+      const unknown = await at("A".repeat(43), "/v1/capabilities");
+      for (const setup of ["revoked", "idle"]) {
+        const made = await mint(setup);
+        const response = await at(made.secret, "/v1/capabilities");
+        expect(response.statusCode, setup).toBe(401);
+        expect(response.body, setup).toBe(unknown.body);
+      }
+      // a live device whose token ran out still gets the nonce
+      const livingDevice = await mint("live");
+      const expired = await at(livingDevice.secret, "/v1/capabilities");
+      expect(expired.statusCode).toBe(401);
+      expect(expired.json().error.code).toBe("token_expired");
+      expect(typeof expired.json().error.details.nonce).toBe("string");
+    });
+
+    it("allows a request only for a team on the device's live grant list; anything else is a 404 like an unknown team", async () => {
+      const made = await insertDevice(pool, { teamId: teamA, name: "narrowed", deviceType: "codex", active: true });
+      const caps = (team: string) => at(made.secret, "/v1/capabilities", { "agmsg-team-id": team });
+      expect((await caps(teamA)).statusCode).toBe(200);
+      expect((await caps(teamB)).statusCode).toBe(404);
+      const absent = await caps(missing);
+      // an empty list reaches nothing, not even the device's own team
+      await pool.query(`UPDATE devices SET team_grants = '{}' WHERE device_id = $1`, [made.deviceId]);
+      for (const team of [teamA, teamB]) {
+        const refused = await caps(team);
+        expect(refused.statusCode, team).toBe(404);
+        expect(refused.body, team).toBe(absent.body);
+      }
+      expect((await at(made.secret, "/v1/capabilities")).statusCode).toBe(404);
+      // a list naming only another team does not reach the home team
+      await pool.query(`UPDATE devices SET team_grants = ARRAY[$2]::uuid[] WHERE device_id = $1`, [made.deviceId, teamB]);
+      expect((await caps(teamA)).statusCode).toBe(404);
+      expect((await caps(teamB)).statusCode).toBe(200);
+      // a grant added later (as an approved grant-add leaves it) makes the second team reachable too
+      await pool.query(`UPDATE devices SET team_grants = ARRAY[$2, $3]::uuid[] WHERE device_id = $1`, [made.deviceId, teamA, teamB]);
+      expect((await caps(teamA)).statusCode).toBe(200);
+      expect((await caps(teamB)).statusCode).toBe(200);
+      expect((await caps(missing)).statusCode).toBe(404);
+      // the path binds to the same team
+      const path = await at(made.secret, `/v1/teams/${teamB}`, { "agmsg-team-id": teamB });
+      expect(path.statusCode).toBe(200);
+      expect((await at(made.secret, `/v1/teams/${teamB}`, { "agmsg-team-id": teamA })).statusCode).toBe(404);
     });
 
     it("resolves a live secret to its team without any team header, and lists the team features", async () => {
@@ -273,9 +327,9 @@ describeDatabase("accounts profile", () => {
       await pool.query(`CREATE OR REPLACE FUNCTION refuse_fetch_write() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'secret-sounding-detail'; END $$ LANGUAGE plpgsql`);
       await pool.query(`CREATE TRIGGER refuse_fetch_write BEFORE UPDATE OF last_fetch_at ON devices FOR EACH ROW EXECUTE FUNCTION refuse_fetch_write()`);
       const lines: string[] = [];
-      const logged = createApp(pool, { ...config("accounts"), logLevel: "warn" }, {
+      const logged = withBearer(createApp(pool, { ...config("accounts"), logLevel: "warn" }, {
         logStream: { write: (line) => { lines.push(line); } },
-      });
+      }));
       await logged.ready();
       try {
         const response = await logged.inject({ method: "GET", url: `/t/${live.secret}/v1/messages?after=0`, headers: wire });
@@ -292,11 +346,11 @@ describeDatabase("accounts profile", () => {
       expect(text).not.toContain("secret-sounding-detail");
     });
 
-    it("never writes a secret into the request log", async () => {
+    it("never writes a Bearer token into the request log", async () => {
       const lines: string[] = [];
-      const logged = createApp(pool, { ...config("accounts"), logLevel: "info" }, {
+      const logged = withBearer(createApp(pool, { ...config("accounts"), logLevel: "info" }, {
         logStream: { write: (line) => { lines.push(line); } },
-      });
+      }));
       await logged.ready();
       await logged.inject({ method: "GET", url: `/t/${live.secret}/v1/capabilities`, headers: wire });
       await logged.inject({ method: "GET", url: `/t/${revoked.secret}/v1/capabilities`, headers: wire });
@@ -304,12 +358,10 @@ describeDatabase("accounts profile", () => {
       await logged.inject({ method: "GET", url: `/t/${live.secret}/v1/teams/not-a-uuid`, headers: wire });
       await logged.close();
       const text = lines.join("");
-      expect(text).toContain("/t/[REDACTED]/v1/capabilities");
+      expect(text).toContain("/v1/capabilities");
       expect(text).not.toContain(live.secret);
       expect(text).not.toContain(revoked.secret);
-      // the whole 43-character secret body, not a piece of it (the body can itself
-      // contain an underscore, so splitting on "_" would test a fragment)
-      expect(text).not.toContain(live.secret.slice(live.secret.indexOf("_", 5) + 1));
+      expect(text).not.toContain("authorization");
     });
   });
 });

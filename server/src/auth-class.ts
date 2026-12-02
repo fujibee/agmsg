@@ -10,10 +10,9 @@ import type { Profile } from "./config.js";
 //   none         open to anyone by design (the health probe)
 //   open         the open profile: reaching the server is the permission
 //   device-flow  the machine side of device approval (no credential yet)
-//   capability   a device's secret, in the path or as a Bearer secret (being replaced by `bearer`)
 //   bearer       an access token for a live device, checked on every request
 //   owner        an owner's session on the approval and device-removal pages
-export type AuthClass = "none" | "open" | "device-flow" | "capability" | "bearer" | "owner";
+export type AuthClass = "none" | "open" | "device-flow" | "bearer" | "owner";
 
 const DATA = [
   "GET /v1/capabilities", "GET /v1/members", "GET /v1/messages", "POST /v1/messages",
@@ -38,16 +37,8 @@ const ACCOUNTS: Record<string, AuthClass> = {
   "POST /approve/decision": "owner",
   "DELETE /v1/devices/:id": "owner",
   "POST /v1/device/approve": "owner",
-  // The data plane and key routes behind /t/:secret.
-  "GET /t/:secret/v1/health": "capability",
-  ...Object.fromEntries(
-    [...DATA.filter((route) => route !== "GET /v1/teams" && route !== "POST /v1/connect"),
-      "GET /v1/keys/bundle", "POST /v1/keys/epochs", "GET /v1/teams", "POST /v1/connect",
-    ].map((route) => {
-      const [method, path] = route.split(" ");
-      return [`${method} /t/:secret${path}`, "capability" as const];
-    }),
-  ),
+  // The data plane and key routes behind the Bearer scope.
+  ...Object.fromEntries([...DATA, "GET /v1/keys/bundle", "POST /v1/keys/epochs"].map((route) => [route, "bearer" as const])),
 };
 
 export function routeClasses(profile: Profile): Record<string, AuthClass> {
