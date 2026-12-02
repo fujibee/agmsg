@@ -138,3 +138,53 @@ EOF
   HATCH_HOOK_RUNTIME="$runtime" run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
   case "$output" in *'"decision":"wake"'*'"via":"runtime"'*) ;; *) return 1 ;; esac
 }
+
+@test "muse-hook: HATCH_HOOK_RUNTIME set to a missing path is a stated fault, not a normal silent" {
+  bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1
+  HATCH_HOOK_RUNTIME="$BATS_TEST_TMPDIR/does-not-exist.sh" run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$status" -ne 0 ]
+  refute grep -q 'decision' <<<"$output"
+  case "$output" in *"HATCH_HOOK_RUNTIME"*"is set but not readable"*) ;; *) return 1 ;; esac
+}
+
+@test "muse-hook: upgrading an own definition with no created_at_ms (pre-this-fix) still succeeds and gets one" {
+  bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1
+  def="$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+  # Simulate the old shape: no created_at_ms at all, still legitimately ours.
+  python3 -c "
+import json
+d = json.load(open('$def'))
+d.pop('created_at_ms', None)
+json.dump(d, open('$def', 'w'))
+"
+  run bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1
+  [ "$status" -eq 0 ]
+  grep -q '"created_at_ms": [0-9]' "$def"
+  grep -q '"surface": "side_chat"' "$def"
+  grep -q '"to": "chat-1"' "$def"
+}
+
+@test "muse-hook: re-running install with no flags carries the destination forward from our own definition" {
+  bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-99
+  run bash "$SCRIPTS/muse-hook.sh" install
+  [ "$status" -eq 0 ]
+  def="$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+  grep -q '"surface": "side_chat"' "$def"
+  grep -q '"to": "chat-99"' "$def"
+}
+
+@test "muse-hook: quotes, backslashes, and newlines in --surface/--to produce valid JSON" {
+  run bash "$SCRIPTS/muse-hook.sh" install --surface 'side"chat\with\backslash' --to "$(printf 'line1\nline2')"
+  [ "$status" -eq 0 ]
+  def="$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+  python3 -c "import json; json.load(open('$def'))"
+}
+
+@test "muse-hook: a quoted host locale (as macOS/glibc locale(1) prints LANG) is normalized, not left with a stray quote" {
+  LANG='en_US.UTF-8' run bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1
+  [ "$status" -eq 0 ]
+  def="$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+  value=$(python3 -c "import json; d=json.load(open('$def')); print(d.get('presentation_locale',''))")
+  case "$value" in *'"'*) echo "stray quote in locale: [$value]" >&2; return 1 ;; esac
+  [ "$value" = "en-US" ]
+}

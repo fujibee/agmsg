@@ -34,14 +34,26 @@ runtime's own event hook instead.
   the result always matches whatever the host's current runtime expects;
   without it (e.g. run by hand) it prints the same shape itself.
 
-`install.sh` runs it when the recorded terminal is `muse`, best-effort, taking
-`--surface`/`--to`/`--locale` from `AGMSG_MUSE_HOOK_SURFACE`/`AGMSG_MUSE_HOOK_TO`/
-`AGMSG_MUSE_HOOK_LOCALE` in its environment (it has no flags to pass through);
-with neither set, the auto-install step is skipped rather than writing a
-definition with nowhere to deliver to. The script reads the local store only: no
-network, nothing is marked read, and it needs neither agmsgd nor a sync engine
-to notice mail. The promise is "within the hook interval" of the message
-reaching the local store. On a wake, Muse runs `inbox.sh <team> <name>` and acts.
+`install.sh`'s fresh-install step runs it when the recorded terminal is `muse`,
+best-effort, taking `--surface`/`--to`/`--locale` from
+`AGMSG_MUSE_HOOK_SURFACE`/`AGMSG_MUSE_HOOK_TO`/`AGMSG_MUSE_HOOK_LOCALE` in its
+environment (it has no flags to pass through); with neither of the first two
+set, the auto-install step prints a recovery line and is skipped rather than
+writing a definition with nowhere to deliver to. `install.sh`'s update step
+re-runs `install` with no flags, which carries `delivery.surface`/`delivery.to`
+forward from the install's own existing definition rather than needing them
+again. The script reads the local store only: no network, nothing is marked
+read, and it needs neither agmsgd nor a sync engine to notice mail. The promise
+is "within the hook interval" of the message reaching the local store. On a
+wake, Muse runs `inbox.sh <team> <name>` and acts.
+
+A destination-carrying definition is never written half-updated: `install`
+builds and fully validates the whole JSON definition before touching either
+real file, so a build failure (e.g. node missing) leaves both the script and
+the definition exactly as they were. `HATCH_HOOK_RUNTIME` named but unreadable
+is reported as a fault (non-zero exit, a stated line on stderr), never read as
+"no runtime given" — a dead or misconfigured runtime must not look like a
+normal silent tick.
 
 `muse-hook.sh status` shows whether it is installed; `muse-hook.sh remove`
 deletes both files. A file at that path that agmsg did not write is never
