@@ -1058,6 +1058,20 @@ _remote_old_binding() {
   return 0
 }
 
+# _remote_start_hint <team> [sep] -> the "run: sync start" advice for a stopped or stale engine, or
+# the advice that fits when starting cannot help: a removed machine gets none (its stated credential
+# line says it), an expired one is pointed at reapprove.
+_remote_start_hint() {
+  local team="$1" sep="${2:-; }" doc state=""
+  doc="$(_remote_credential_info "$team")"
+  [ -z "$doc" ] || state="$(_remote_device_field "$doc" '$.state')"
+  case "$state" in
+    device_revoked) return 0 ;;
+    device_expired) printf '%srun: bash %s reapprove %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
+    *) printf '%srun: bash %s sync start %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
+  esac
+}
+
 _remote_reapprove_needed_line() {
   echo "this machine must be approved again on that server: remote.sh reapprove $1"
 }
@@ -4171,7 +4185,7 @@ _remote_status_one() {
     unknown)
       echo "$team	connected (engine state unknown under systemd; do not run sync start; inspect systemctl --user status agmsg-remote-sync-$team.service) since $connected_at" ;;
     stopped)
-      echo "$team	connected (engine stopped — run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")) since $connected_at" ;;
+      echo "$team	connected (engine stopped$(_remote_start_hint "$team" " — ")) since $connected_at" ;;
     stale)
       # Names the command, exactly as `stopped` does. The asymmetry mattered:
       # `stopped` is what an operator reaches by stopping the engine themselves,
@@ -4179,9 +4193,9 @@ _remote_status_one() {
       # the one reached by someone who did nothing and has the least idea what
       # to type (#761).
       if [ -n "$engine_pid" ]; then
-        echo "$team	connected (engine stale — pidfile $engine_pid points at a dead or foreign process; run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")) since $connected_at"
+        echo "$team	connected (engine stale — pidfile $engine_pid points at a dead or foreign process$(_remote_start_hint "$team")) since $connected_at"
       else
-        echo "$team	connected (engine stale — pidfile does not contain a valid process id; run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")) since $connected_at"
+        echo "$team	connected (engine stale — pidfile does not contain a valid process id$(_remote_start_hint "$team")) since $connected_at"
       fi
       ;;
   esac
@@ -6282,6 +6296,9 @@ sys.stdout.write(json.dumps(body))
 _remote_device_adopt() {
   local origin="$1" team="$2" state
   if state="$(_remote_device_module adopt "$origin" "$REMOTE_DEVICE_ID" "$REMOTE_DEVICE_NONCE" 2>/dev/null)"; then
+    # A refusal the engine recorded under the old credential says nothing about the new one, and
+    # status would keep printing it until an engine cycle succeeds.
+    rm -f "$(_remote_sync_engine_refusal "$team")"
     return 0
   fi
   case "$state" in
