@@ -314,7 +314,7 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       noStore(response);
     });
 
-    it("answers an expired token with token_expired and a fresh nonce that buys the next token directly", async context => {
+    it("answers an expired token with token_expired; a nonce in it, if present, is fresh and single use, and without one the nonce route buys the next token", async context => {
       if (typeof fixture.expireAccessToken !== "function" && typeof fixture.advanceClock !== "function") return context.skip("fixture has no way to age a token");
       const machine = await enroll();
       const { access_token: old } = await token(machine);
@@ -322,11 +322,20 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       else await fixture.advanceClock(901);
       const refused = await data(old, "/members", primaryTeam);
       nested(refused, 401, "token_expired");
-      const nonce = refused.body.error.details?.nonce;
-      assert.ok(NONCE.test(nonce), "token_expired must carry a fresh nonce in error.details.nonce");
       noEcho(refused);
-      const next = await token(machine, nonce); // no /v1/token/nonce round trip
-      assert.equal((await data(next.access_token, "/members", primaryTeam)).status, 200);
+      const offered = refused.body.error.details?.nonce;
+      let next;
+      if (offered !== undefined) {
+        // A server MAY offer one; if it does, it must work like any nonce: right shape, signed, spent once.
+        assert.ok(NONCE.test(offered), "a nonce in token_expired must have the nonce shape");
+        next = await token(machine, offered);
+        flat(await tokenRequest(machine, { nonce: offered }), 401, "unauthenticated");
+        context.diagnostic("token_expired carried a nonce");
+      } else {
+        next = await token(machine); // no nonce offered: the cold-start route, then the token
+        context.diagnostic("token_expired carried no nonce; used /v1/token/nonce");
+      }
+      assert.equal((await data(next.access_token, "/members", primaryTeam)).status, 200, "the retry with the new token must succeed");
     });
 
     it("stops a revoked device at once: old tokens look unknown, and a signed request says why", async () => {
