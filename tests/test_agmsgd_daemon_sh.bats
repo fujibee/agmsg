@@ -81,6 +81,9 @@ _write_heartbeat() {   # [pid_ns]
 
 setup() {
   setup_test_env
+  # Never the real sudo: a CI runner has passwordless sudo, which would turn every "this user
+  # cannot write the system unit directory" fixture into "can". Tests that need one set their own.
+  export AGMSGD_SUDO="$BATS_TEST_TMPDIR/no-such-sudo"
   DAEMON="$SCRIPTS/daemon.sh"
   AGMSGD_TEST_LAUNCH_STDERR_LOG="$TEST_SKILL_DIR/run/agmsgd.stderr.log"
   export AGMSGD_TEST_LAUNCH_STDERR_LOG
@@ -1519,7 +1522,7 @@ _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM
     _run_with_deadline 40 bash "$DAEMON" enable
   [ "$status" -eq 0 ]
   grep -Fq 'Add this one line to your crontab' <<<"$output"
-  grep -Eq '^  \*/5 \* \* \* \* PATH=.* '"$SKILL_DIR"'/scripts/agmsg daemon start$|^  \*/5 \* \* \* \* PATH=.*/scripts/agmsg daemon start$' <<<"$output"
+  grep -Eq "^  \*/5 \* \* \* \* PATH='.*' '.*/scripts/agmsg' daemon start\$" <<<"$output"
   [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
   bash "$DAEMON" stop >/dev/null 2>&1 || true
 }
