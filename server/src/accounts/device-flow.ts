@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from "pg";
 import { v7 as uuidv7 } from "uuid";
 import { inTransaction } from "../db.js";
 import { deviceCodeHashOf, generateCodes, type CodeMaterial } from "./codes.js";
-import { issueNonce } from "./token.js";
+import { IDLE_EXPIRY_DAYS, issueNonce } from "./token.js";
 
 // Device authorization (RFC 8628 shaped). A machine asks for a code and sends
 // its keys, the owner approves it in a browser, and the machine polls for a
@@ -263,6 +263,16 @@ async function mintDevice(
   // device: it skips the count and falls through to the insert below, which
   // answers machine_exists (terminal, grant consumed) exactly as it does
   // without a limit.
+  // A device that sat idle past the expiry holds a live row it can no longer use. Approving the same
+  // machine name again replaces it: the old row is revoked here, so the name is free, the slot is
+  // free and the team keeps one live device per name. A device that is still in use keeps its name
+  // (machine_exists below).
+  await client.query(
+    `UPDATE devices SET revoked_at = clock_timestamp()
+      WHERE team_id = $1 AND name = $2 AND revoked_at IS NULL
+        AND coalesce(last_token_at, activated_at) < clock_timestamp() - make_interval(days => $3)`,
+    [grant.teamId, grant.machineName, IDLE_EXPIRY_DAYS],
+  );
   if (deviceLimit !== null) {
     await client.query("SELECT pg_advisory_xact_lock($1)", [DEVICES_LIMIT_LOCK]);
     const held = await client.query(
