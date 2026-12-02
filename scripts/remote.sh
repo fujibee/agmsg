@@ -1030,12 +1030,12 @@ _remote_credential_say() {
 # path (the form of an earlier credential scheme) and holds no approved device at that server:
 # the server answers such a binding with 404 until this machine is approved again.
 _remote_old_binding() {
-  local team="$1" endpoint info
+  local team="$1" endpoint
   endpoint="$(_remote_read_config_field "$(_remote_team_config "$team")" '$.remote_binding.endpoint')"
   { [ -n "$endpoint" ] && [ "$endpoint" != "null" ]; } || return 1
   [ "$(_remote_endpoint_display "$endpoint")" != "${endpoint%/}" ] || return 1
-  info="$(_remote_credential_info "$team")" || true
-  case "$info" in *'"state":"ok"'*|*'"state": "ok"'*) return 1 ;; esac
+  # A device recorded for another server does not count: only one approved at this server does.
+  if _remote_has_device "$endpoint"; then return 1; fi
   return 0
 }
 
@@ -2015,7 +2015,7 @@ _remote_resolve_team_id() {
       {
         echo "agmsg: this server cannot find teams by name, so '$name' cannot be looked up."
         echo "Give the team id instead:"
-        echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$endpoint") --team-id <team-id> $(agmsg_shq "$name")"
+        echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$(_remote_endpoint_display "$endpoint")") --team-id <team-id> $(agmsg_shq "$name")"
         echo "The id is the remote_team_id field of 'remote.sh status <team> --json' on a machine that is already connected to this team."
       } >&2
       return 1

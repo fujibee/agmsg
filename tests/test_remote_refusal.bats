@@ -77,6 +77,31 @@ bind_old_scheme() {
   refute grep -q 'oldcapability' <<<"$output"
 }
 
+@test "status: a device approved at another server does not hide the need to approve again here" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  printf '{}\n' > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$TEST_SKILL_DIR/stub-device-token.mjs" <<'JS'
+process.stdout.write(JSON.stringify({ device_id: null, token_valid_until: null, state: 'ok', origin: process.argv[3] }));
+JS
+  AGMSG_DEVICE_TOKEN_MODULE="$TEST_SKILL_DIR/stub-device-token.mjs" run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'remote.sh reapprove testteam'
+}
+
+@test "status: an approved device at this server means the 404 line is left as the server said it" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  printf '{}\n' > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$TEST_SKILL_DIR/stub-device-token.mjs" <<'JS'
+process.stdout.write(JSON.stringify({ device_id: 'dev-1', token_valid_until: null, state: 'ok', origin: process.argv[3] }));
+JS
+  AGMSG_DEVICE_TOKEN_MODULE="$TEST_SKILL_DIR/stub-device-token.mjs" run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  refute grep -q 'must be approved again' <<<"$output"
+}
+
 @test "status: a 404 on a binding that holds only the server address keeps the plain refusal line" {
   write_refusal 404 unknown-error
   run bash "$SCRIPTS/remote.sh" status testteam
