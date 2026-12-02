@@ -60,6 +60,9 @@ ROSTER_SNAPSHOTS: dict = {}
 DEVICE_PENDING = int(os.environ.get("MOCK_DEVICE_PENDING", "0") or 0)
 DEVICE_INTERVAL = int(os.environ.get("MOCK_DEVICE_INTERVAL", "0") or 0)
 DEVICE_ERROR = os.environ.get("MOCK_DEVICE_ERROR", "")
+# MOCK_VERIFICATION_URI_COMPLETE=<url>: sent as-is on /v1/device/code, to test the client's
+# same-origin check against both a matching and a mismatched link.
+VERIFICATION_URI_COMPLETE = os.environ.get("MOCK_VERIFICATION_URI_COMPLETE", "")
 # The team the token answer names, as the reference server does for an approval
 # bound to one team. Either may be left empty to send one without the other.
 # A server that keeps one live device per name: a second token for a name it has
@@ -912,13 +915,16 @@ class Handler(BaseHTTPRequestHandler):
             if "device_id" not in body:
                 ESCROW["device_pubkey"] = body["device_recipient"]
                 AUTHZ["sign_key"] = body["device_sign_key"]
-            self._send_json(200, {
+            response = {
                 "device_code": "mockdevicecode",
                 "user_code": "ABCD-2345",
                 "verification_uri": "http://approve.example/device",
                 "expires_in": 60,
                 "interval": DEVICE_INTERVAL,
-            })
+            }
+            if VERIFICATION_URI_COMPLETE:
+                response["verification_uri_complete"] = VERIFICATION_URI_COMPLETE
+            self._send_json(200, response)
             return
         if self.path == "/v1/device/token":
             DEVICE_STATE["polls"] += 1

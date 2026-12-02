@@ -214,8 +214,8 @@ export async function registerDeviceRoutes(
       throw error;
     }
     const verificationUri = `${publicUrl}/approve`;
-    // No verification_uri_complete: the Part 2 design drops the shortcut so the
-    // owner always types the code shown on the machine.
+    // verification_uri_complete is optional in the shared contract; this profile
+    // does not offer one yet, so the owner always types the code shown on the machine.
     return reply.status(200).send({
       device_code: issued.material.deviceCode,
       user_code: issued.material.userCode,

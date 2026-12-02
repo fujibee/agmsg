@@ -12,7 +12,7 @@ Needs Node 22+, no package dependency. Run only against a disposable deployment.
 
 | Step | Request | Answer |
 |---|---|---|
-| Code | `POST /v1/device/code {client_id, machine_name, device_recipient (age1…), device_sign_key (Ed25519, base64url, 32 bytes), team_ids?, env_markers?}` | `{device_code, user_code, verification_uri, expires_in: 900, interval: 5}`; no `verification_uri_complete`. Missing keys: 400 `device_keys_required` with a `message`; bad key format or unknown field: 400 `bad_request` |
+| Code | `POST /v1/device/code {client_id, machine_name, device_recipient (age1…), device_sign_key (Ed25519, base64url, 32 bytes), team_ids?, env_markers?}` | `{device_code, user_code, verification_uri, expires_in: 900, interval: 5}`, plus an optional `verification_uri_complete`: when present it is an http(s) URL on the same origin as `verification_uri`, carrying `user_code`. A profile may omit it. Missing keys: 400 `device_keys_required` with a `message`; bad key format or unknown field: 400 `bad_request` |
 | Poll | `POST /v1/device/token {device_code, client_id}` | pending/slow_down/denied/expired as before; on approval `{device_id, nonce}` once, plus an optional `team_ids` (the team ids this approval granted: the team the owner chose at issuance, or the added team for a grant-add). A profile may omit `team_ids`; when present it lists exactly the granted teams |
 | Nonce | `POST /v1/token/nonce {device_id}` | `{nonce, expires_in: 60}` for any device id (no existence oracle). Single use |
 | Token | `POST /v1/token {device_id, nonce, audience, sig}` | `{access_token, expires_in: 900, expires_at (ISO 8601 UTC)}`. Many tokens per device; issuing one never revokes another |

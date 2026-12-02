@@ -181,6 +181,34 @@ recorded_endpoint() {
   stop_engine
 }
 
+@test "device connect: a same-origin verification_uri_complete is printed in place of the bare address, and the code line stays" {
+  start_mock MOCK_FEATURES=device-approval MOCK_VERIFICATION_URI_COMPLETE="http://approve.example/device?c=ABCD-2345"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "http://approve.example/device?c=ABCD-2345"
+  has "$output" "code: ABCD-2345"
+  stop_engine
+}
+
+@test "device connect: a verification_uri_complete on another origin is ignored, and the bare address is printed" {
+  start_mock MOCK_FEATURES=device-approval MOCK_VERIFICATION_URI_COMPLETE="http://evil.example/device?c=ABCD-2345"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "http://approve.example/device"
+  lacks "$output" "evil.example"
+  has "$output" "code: ABCD-2345"
+  stop_engine
+}
+
+@test "device connect: with no verification_uri_complete, output is unchanged" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "http://approve.example/device"
+  has "$output" "code: ABCD-2345"
+  stop_engine
+}
+
 # What the client sends to POST /v1/device/code, in each situation, is pinned here: the
 # body must be EXACTLY the expected shape (so a field that is dropped fails as much as one
 # that is added). The two public keys are the install's own and are checked by their format.
