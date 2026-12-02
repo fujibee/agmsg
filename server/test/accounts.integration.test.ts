@@ -168,6 +168,18 @@ describeDatabase("accounts profile", () => {
       expect(typeof expired.json().error.details.nonce).toBe("string");
     });
 
+    it("honours a narrowed grant list: a device whose grants no longer name its team answers 404 like an unknown team", async () => {
+      const made = await insertDevice(pool, { teamId: teamA, name: "narrowed", deviceType: "codex", active: true });
+      expect((await at(made.secret, "/v1/capabilities")).statusCode).toBe(200);
+      await pool.query(`UPDATE devices SET team_grants = ARRAY[$2]::uuid[] WHERE device_id = $1`, [made.deviceId, teamB]);
+      const narrowed = await at(made.secret, "/v1/capabilities", { "agmsg-team-id": teamA });
+      const absent = await at(made.secret, "/v1/capabilities", { "agmsg-team-id": missing });
+      expect(narrowed.statusCode).toBe(404);
+      expect(narrowed.body).toBe(absent.body);
+      await pool.query(`UPDATE devices SET team_grants = ARRAY[$2]::uuid[] WHERE device_id = $1`, [made.deviceId, teamA]);
+      expect((await at(made.secret, "/v1/capabilities")).statusCode).toBe(200);
+    });
+
     it("resolves a live secret to its team without any team header, and lists the team features", async () => {
       const response = await at(live.secret, "/v1/capabilities");
       expect(response.statusCode).toBe(200);
