@@ -57,10 +57,11 @@ function grantAddSigningBytes(audience: string, deviceId: string, nonce: string,
 
 // Bounded lifetime for rows nothing else ever revisits: an unconsumed nonce
 // or an unused expired token would otherwise accumulate forever (there is no
-// worker and no other write path that touches old ones). Both deletes are on
-// an indexed column and run opportunistically on the same request that would
-// otherwise add one more row, so the table never grows past "recently live
-// plus one sweep's worth of expired stragglers".
+// worker and no other write path that touches old ones). Both deletes run
+// opportunistically on the same request that would otherwise add one more
+// row, so each table never grows past "recently live plus one sweep's worth
+// of expired stragglers" -- today a sequential scan of whatever that backlog
+// is, since neither table indexes expires_at yet (follow-up).
 //
 // A nonce has no informative state once expired -- authenticateBearer never
 // distinguishes "this nonce expired" from "never existed" -- so sweeping it
