@@ -356,9 +356,9 @@ If argument starts with "plugin" (e.g. "plugin list", "plugin install owner/repo
 5. Plugins here are agmsg drivers installed from a GitHub repository. They are unrelated to the Claude Code plugin that can distribute agmsg itself.
 
 If argument starts with "remote connect":
-1. Parse the required `--endpoint <url>` and `<team>`, plus optional `--e2ee`.
-2. Run: `bash ~/.agents/skills/agmsg/scripts/remote.sh connect --endpoint <url> [--e2ee] <team>`
-3. Show the output to the user. Plain sync is the default; pass `--e2ee` only when the user explicitly requests end-to-end encryption. The choice is fixed by the first connect.
+1. Parse the required `--endpoint <url>` and `<team>`, plus optional `--e2ee`/`--plain` (at most one).
+2. Run: `bash ~/.agents/skills/agmsg/scripts/remote.sh connect --endpoint <url> [--e2ee|--plain] <team>`
+3. Show the output to the user. A server that keeps a wrapped copy of the team key (key escrow) makes a new team end-to-end encrypted by default; a server without that offers plain sync by default. `--e2ee` always takes the manual path (a hand-carried key, never escrowed) regardless of what the server offers; `--plain` stays unencrypted even when escrow is on offer. Pass neither to take whatever the server defaults to. The choice is fixed by the first connect.
 4. End by showing this copy-paste command for the other machine, with the actual endpoint and team substituted: `bash ~/.agents/skills/agmsg/scripts/remote.sh pull --endpoint <actual-url> <actual-team>`
 
 If argument starts with "remote pull":
