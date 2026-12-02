@@ -476,6 +476,10 @@ class Handler(BaseHTTPRequestHandler):
                 "server_instance_id": CONNECT_SERVER_ID,
                 "team_id": team_id,
             }
+            # The accounts profile keeps its health probe open and says nothing about teams, so a
+            # server listing device-approval does the same (unless a test forces a team).
+            if "device-approval" in FEATURES and not HEALTH_TEAM_ID:
+                del health["team_id"]
             if FEATURES:
                 health["features"] = FEATURES
             self._send_json(200, health)

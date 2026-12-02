@@ -2102,6 +2102,28 @@ export function validateErrorBinding(config, status, body) {
   if (claimsIdentity || (!preResolution && claimsProtocol)) validateBinding(config, body);
 }
 
+// A server that issues device credentials keeps its health probe open and does not say which
+// team exists. For a machine that holds a device there, the team is confirmed by an authenticated
+// team read instead: the answer carries the server's own binding (protocol, instance, team) and
+// send() refuses one that disagrees. A server that says nothing and a machine with no device
+// still end with team_id absent, which every caller treats as a disagreement.
+const TEAM_CONFIRM_TTL_MS = 5 * 60_000;
+const teamConfirmedUntil = new Map();
+
+async function confirmTeamWithCredential(serverUrl, teamId, body) {
+  if (body.team_id !== undefined) return body;
+  const key = `${serverUrl}|${teamId}`;
+  if ((teamConfirmedUntil.get(key) ?? 0) > Date.now()) return { ...body, team_id: teamId };
+  const auth = await bearerFor(serverUrl);
+  if (!auth.Authorization) return body;
+  const capabilities = await send(
+    { server_url: serverUrl, remote_team_id: teamId, server_instance_id: body.server_instance_id },
+    "/v1/capabilities", {});
+  if (capabilities?.team_id !== teamId) return body;
+  teamConfirmedUntil.set(key, Date.now() + TEAM_CONFIRM_TTL_MS);
+  return { ...body, team_id: teamId };
+}
+
 // `teamId` is required, not optional: a health check that does not say which
 // team it is asking about cannot be answered per-team, and an edge that routes
 // by team would have to guess. Same header name as send() — one name for one
@@ -2147,7 +2169,7 @@ async function health(serverUrl, teamId) {
     error.retryable = response.status === 503;
     throw error;
   }
-  return body;
+  return confirmTeamWithCredential(serverUrl, teamId, body);
 }
 
 function validateBinding(config, body) {

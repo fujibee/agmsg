@@ -526,17 +526,17 @@ _remote_curl_path() {
 # Posts <body_file> as the request body via a curl -K config file, so the
 # body (which holds the token) never appears in curl's own argv/ps. The
 # config file is 0600 and removed immediately after the call.
-_remote_http_post_json() {
+_remote_http_post_json_retrying() {
   local code
-  code="$(_remote_http_post_json_once "$@")" || return $?
+  code="$(_remote_http_post_json "$@")" || return $?
   if [ "$code" = "401" ]; then
     # One retry with a fresh token, never a loop.
-    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_post_json_once "$@")" || return $?
+    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_post_json "$@")" || return $?
   fi
   printf '%s' "$code"
 }
 
-_remote_http_post_json_once() {
+_remote_http_post_json() {
   local url="$1" body_file="$2" out_file="$3" header_file="$4" cfg http_code \
     work_dir header_fifo copier_pid curl_output curl_status=0 curl_err
   # ONE ALLOCATION BEFORE THE TRAP, AND EVERYTHING ELSE INSIDE IT.
@@ -700,9 +700,12 @@ _remote_has_device() {
 _remote_auth_append() {
   local url="$1" cfg="$2" force="${3:-}" origin path node auth rc=0 out
   case "$url" in *://*) ;; *) return 0 ;; esac
-  origin="${url%%://*}://$(printf '%s' "${url#*://}" | cut -d/ -f1)"
   path="${url#*://}"; case "$path" in */*) path="/${path#*/}" ;; *) path="/" ;; esac
   case "$path" in /v1/health*|/v1/device/*|/v1/token*) return 0 ;; esac
+  # An install that has never been approved anywhere has no device file: nothing to send, and no
+  # process is started to find that out.
+  [ -f "$CONNECTION_ROOT/run/device/device.json" ] || return 0
+  origin="$(_remote_endpoint_origin "$url")"
   node="$(agmsg_resolve_node)" || { echo "agmsg: node is required to get an access token and was not found; nothing was sent." >&2; return 1; }
   # Inside the caller's own private work directory, so its trap removes this file
   # on a signal as well as on a normal return.
@@ -729,17 +732,17 @@ _remote_auth_append() {
 # The team-scoped read routes take their team from the Agmsg-Team-ID header.
 # Nothing else is sent, because there is nothing else to send: this protocol
 # carries no credential at all (see cmd_connect).
-_remote_http_get_json() {
+_remote_http_get_json_retrying() {
   local code
-  code="$(_remote_http_get_json_once "$@")" || return $?
+  code="$(_remote_http_get_json "$@")" || return $?
   if [ "$code" = "401" ]; then
     # One retry with a fresh token, never a loop.
-    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_get_json_once "$@")" || return $?
+    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_get_json "$@")" || return $?
   fi
   printf '%s' "$code"
 }
 
-_remote_http_get_json_once() {
+_remote_http_get_json() {
   local url="$1" team_id="$2" out_file="$3" cfg curl_output curl_status=0 \
     curl_err work_dir
   # One allocation, then the trap, then everything else inside it -- the same
@@ -808,16 +811,16 @@ REMOTE_DEVICE_MACHINE_NAME=""
 # _remote_http_json_call <method> <url> <body_file|-> <out_body_file> [<bearer>] -> prints http_code
 # One request, no team header (the device routes have no team yet). The bearer,
 # when given, goes in the 0600 curl config file, never in argv.
-_remote_http_json_call() {
+_remote_http_json_call_retrying() {
   local code
-  code="$(_remote_http_json_call_once "$@")" || return $?
+  code="$(_remote_http_json_call "$@")" || return $?
   if [ "$code" = "401" ]; then
-    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_json_call_once "$@")" || return $?
+    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_json_call "$@")" || return $?
   fi
   printf '%s' "$code"
 }
 
-_remote_http_json_call_once() {
+_remote_http_json_call() {
   local method="$1" url="$2" body_file="$3" out_file="$4" team_header="${5:-}" \
     cfg curl_output curl_status=0 curl_err work_dir
   work_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-curl.XXXXXX")"
@@ -1119,7 +1122,7 @@ _remote_escrow_send_epoch() {
     rm -f "$body" "$out"; echo "agmsg: could not read the team key's public half; nothing was sent." >&2; return 1; }
   key_id="$(_remote_device_field "$meta" '$.key_id')"
   recipient="$(_remote_device_field "$meta" '$.recipient')"
-  code="$(_remote_http_json_call POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id")" || code="000"
+  code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id")" || code="000"
   rm -f "$body"
   case "$code" in
     201)
@@ -1158,7 +1161,7 @@ _remote_escrow_send_epoch() {
 _remote_escrow_server_epoch() {
   local resp code last
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
-  code="$(_remote_http_get_json "${1%/}/v1/keys/bundle" "$2" "$resp")" || code="000"
+  code="$(_remote_http_get_json_retrying "${1%/}/v1/keys/bundle" "$2" "$resp")" || code="000"
   if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then rm -f "$resp"; echo 0; return 0; fi
   if [ "$code" != "200" ]; then rm -f "$resp"; return 1; fi
   last="$(_remote_device_field "$(cat "$resp")" '$.epochs[#-1]')"
@@ -1177,7 +1180,7 @@ _remote_escrow_open_bundle() {
   _remote_escrow_ensure_device_key || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
-  code="$(_remote_http_get_json "$address/v1/keys/bundle" "$remote_team_id" "$resp")" || code="000"
+  code="$(_remote_http_get_json_retrying "$address/v1/keys/bundle" "$remote_team_id" "$resp")" || code="000"
   if [ "$code" != "200" ]; then
     if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then
       echo "agmsg: the server holds no key for this team yet; nothing was installed." >&2
@@ -1216,7 +1219,7 @@ _remote_escrow_install_bundle() {
 _remote_pull_team_cipher() {
   local out code cipher doc
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-team-snapshot.XXXXXX")" || return 0
-  code="$(_remote_http_get_json "${1%/}/v1/teams/$2" "$2" "$out" 2>/dev/null)" || code="000"
+  code="$(_remote_http_get_json_retrying "${1%/}/v1/teams/$2" "$2" "$out" 2>/dev/null)" || code="000"
   if [ "$code" = "200" ]; then
     doc="$(LC_ALL=C sed "s/'/''/g" "$out")"
     cipher="$(_remote_sql "SELECT CASE WHEN json_valid('$doc') THEN coalesce(json_extract('$doc','\$.cipher_profile'),'') ELSE '' END;" 2>/dev/null)" || cipher=""
@@ -1623,7 +1626,7 @@ _remote_adopt_registration() {
   members_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-members.XXXXXX")"
   trap 'rm -f "$caps_file" "$members_file"' EXIT INT TERM
 
-  http_code="$(_remote_http_get_json "$endpoint/v1/capabilities" "$team_id" "$caps_file")"
+  http_code="$(_remote_http_get_json_retrying "$endpoint/v1/capabilities" "$team_id" "$caps_file")"
   if [ "$http_code" != "200" ]; then
     echo "agmsg: '$(_remote_endpoint_display "$endpoint")' holds a registration for team '$team' but its capabilities could not be read (HTTP $http_code); cannot confirm the registration is this team's." >&2
     rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
@@ -1678,7 +1681,7 @@ _remote_adopt_registration() {
     echo "agmsg: '$(_remote_endpoint_display "$endpoint")' registered team_id $team_id under the name '$remote_team_name'; this team is '$local_team_name'. The team id matches, so continuing." >&2
   fi
 
-  http_code="$(_remote_http_get_json "$endpoint/v1/members" "$team_id" "$members_file")"
+  http_code="$(_remote_http_get_json_retrying "$endpoint/v1/members" "$team_id" "$members_file")"
   if [ "$http_code" != "200" ]; then
     echo "agmsg: '$(_remote_endpoint_display "$endpoint")' holds a registration for team '$team' but its roster could not be read (HTTP $http_code); cannot confirm the registration is this team's." >&2
     rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
@@ -3689,7 +3692,7 @@ cmd_connect() {
       "$binding_cipher" "$existing_server_instance" "" report || exit 1
   else
     echo "Connecting team '$team' to $(_remote_endpoint_display "$endpoint") ..." >&2
-    http_code="$(_remote_http_post_json "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file")"
+    http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file")"
     if [ "$http_code" = "409" ]; then
       # The server holds this team_id and we hold no binding for it. That is
       # what a POST which committed but whose response never arrived leaves
