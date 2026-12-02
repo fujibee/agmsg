@@ -776,6 +776,21 @@ STUB
   lacks "$output" "refused:"
 }
 
+@test "device reapprove: a refusal record that cannot be removed is said with its path, and the approval still stands" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null 2>&1 || true
+  # a non-empty directory where the file belongs: rm -f cannot remove it
+  mkdir -p "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json/keep"
+  run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "the new credential is stored, but the old refusal record for team 'testteam' could not be removed"
+  has "$output" "remote-sync.testteam.refusal.json"
+  has "$output" "is approved again"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
 @test "device connect: a refusal recorded for the team is cleared once the machine is approved" {
   start_mock MOCK_FEATURES=device-approval
   mkdir -p "$TEST_SKILL_DIR/run"

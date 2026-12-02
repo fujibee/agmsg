@@ -149,11 +149,11 @@ A team already connected somewhere else — say you are trying this server with 
 team you use against the hosted one — can be pointed here with the same
 command. The binding it had is not lost: it is kept under `previous_bindings`
 in the team's `config.json`, and `remote status` lists each replaced server
-(host only, with the time it was replaced — the full endpoint is not printed,
-because for a hosted endpoint the path embeds the access token). The local
-sync state and keys for the old server also stay on disk, so reconnecting to
-the full endpoint stored in the config restores the old binding and picks
-that state back up.
+(host only, with the time it was replaced). 1.10 servers use device approval,
+and the address of a team is the plain server origin. A `previous_bindings`
+entry may hold an old address from before 1.10, which no longer works; it can
+be removed by approving the machine again (`remote.sh reapprove <team>`). The
+local sync state and keys for the old server also stay on disk.
 
 **If you connected with `--e2ee`, export the handoff bundle now**, while you are
 still on the machine that holds the key:
