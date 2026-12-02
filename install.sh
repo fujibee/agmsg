@@ -307,6 +307,44 @@ agmsg_install_pin_sync_mode() {
   return 0
 }
 
+# An install that syncs its teams with engines it starts itself (sync mode standalone) is moved
+# to agmsgd by the update, so the user has nothing to decide or run. This is the same hand-over
+# `remote.sh sync mode agmsgd` does (it stops each standalone engine, disables the launchers it
+# replaces and records them under run/sync-handover so going back can name them), run once
+# agmsgd has been restarted on the new code. One line says what happened. Nothing here may
+# fail the update: when the hand-over cannot finish, the install is complete, the sync mode
+# stays standalone, and the line says what is left.
+agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
+  local skill="$1" mode out rc=0 first rest
+  [ -f "$skill/scripts/remote.sh" ] || return 0
+  mode="$(head -n 1 "$skill/run/sync-mode" 2>/dev/null | tr -d ' \r')" || mode=""
+  [ "$mode" = standalone ] || return 0
+  # agmsgd was restarted just above; give it a moment to report ready, but only when it is turned
+  # on (an install that never turned it on has nothing to wait for).
+  local tries=1 attempt=1 intent=""
+  intent="$(sqlite3 "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r' || true)"
+  [ "$intent" != on ] || tries=8
+  while :; do
+    rc=0
+    out="$(bash "$skill/scripts/remote.sh" sync mode agmsgd 2>&1)" || rc=$?
+    [ "$rc" -ne 0 ] || break
+    case "$out" in *"agmsgd is not running"*) ;; *) break ;; esac
+    [ "$attempt" -lt "$tries" ] || break
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+  if [ "$rc" -eq 0 ]; then
+    echo "  ✓ sync mode: agmsgd. This install used to run its sync engines itself; agmsgd runs them now, and the launchers it replaced are recorded under run/sync-handover. Going back: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode standalone"
+    return 0
+  fi
+  first="$(printf '%s\n' "$out" | sed -n '1p')"
+  rest="$(printf '%s\n' "$out" | sed -n '2,$p' | sed -n '1,6p')"
+  echo "  ! sync mode stays standalone for now (agmsgd does not run the engines yet): ${first:-the hand-over did not finish}" >&2
+  if [ -n "$rest" ]; then printf '%s\n' "$rest" | sed 's/^/    /' >&2; fi
+  echo "    What is left: once agmsgd is running, bash $(printf '%q' "$skill/scripts/remote.sh") sync mode agmsgd. The engines that run now keep running until then." >&2
+  return 0
+}
+
 agmsg_install_restart_daemon() {   # <skill_dir>
   local skill="$1" db="$1/run/install.db" intent op_gen state waited=0
   [ -f "$db" ] || return 0
@@ -1814,6 +1852,7 @@ $_agmsg_running_team"
   fi
   agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
+  agmsg_install_hand_over_to_agmsgd "$SKILL_DIR"
   echo "  ✓ Update complete"
   echo ""
   agmsg_install_update_reading_hint "$SKILL_DIR" "$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || printf '%s' "$INSTALLED_VERSION")"

@@ -296,26 +296,26 @@ Every connected team is synced by something. When agmsgd is running **and** the 
 | same | yes | on demand | agmsgd runs one round trip per team about every minute; send and inbox fetch for themselves |
 | A machine without a service manager (minimal Linux, WSL2 without systemd), or you chose standalone | no | engine | the standalone engine, started with the session |
 | same | no | on demand | `remote.sh fetch`, run by send, inbox and the host's own scheduler if any |
-| Always-on host, as a system service | yes (`agmsg daemon enable --system`, and sync mode `agmsgd`) | on demand | agmsgd's tick; send and inbox |
+| Always-on host, as a system service | yes (`agmsg daemon enable`, and sync mode `agmsgd`) | on demand | agmsgd's tick; send and inbox |
 
 ### The mode
 
 `remote.sh sync mode` prints it: `agmsgd` or `standalone`.
 
-- A new install is set to `agmsgd`. An install that already syncs a team is left on `standalone` when it updates, so nothing moves by itself.
+- A new install is set to `agmsgd`. An update hands an install that was on `standalone` over to `agmsgd` by itself and prints one line saying so. If agmsgd is not running yet, the update still finishes, the mode stays `standalone`, and the line says what is left (`remote.sh sync mode agmsgd` once it is up); the engines that run now keep running until then.
 - `remote.sh sync mode agmsgd` hands the engines over. It stops each running engine and disables a launcher it owns, in a safe order, and prints what is left if a step cannot finish; run it again to finish. Under agmsgd mode an engine started any other way exits.
 - `remote.sh sync mode standalone` goes back: agmsgd ends the engines it started, and you start them with `remote.sh sync start <team>`. The hand-over names any launcher it disabled, so you can re-enable it.
 - `remote.sh sync status|start|stop|restart <team>` under agmsgd mode read agmsgd's state or leave it a request; they never start an engine themselves.
 
 ### A host with no user service manager
 
-On Linux without `systemd --user` (a container, some servers), `agmsg daemon enable --system` registers agmsgd as a system unit that runs as your user. Where you can write system units, it writes and enables the unit. Where you cannot, it records Node and turns agmsgd on for this install, writes the unit it would use under the install's `run/` directory, and prints the commands an administrator runs to install it; the unit is not registered until then. `agmsg daemon disable` turns agmsgd off and removes a unit you can remove. If the unit is root-owned, it changes nothing and prints what an administrator runs to disable and remove the unit; run `agmsg daemon disable` again afterwards.
+`agmsg daemon enable` chooses how agmsgd stays alive on its own: a system unit that runs as your user on Linux with a reachable systemd and root or passwordless sudo; otherwise `systemd --user`, launchd or the Windows task scheduler where they exist; otherwise it turns agmsgd on, starts it now, and prints the one line to put in the host's scheduler (a host with no scheduler either is restarted by the next session start, and the command says so). `--system` and `--user` force the first two and are not needed. Where the unit directory cannot be written even with sudo, it records Node and turns agmsgd on for this install, writes the unit it would use under the install's `run/` directory, and prints the commands an administrator runs to install it; the unit is not registered until then. `agmsg daemon disable` turns agmsgd off and removes a unit you can remove. If the unit is root-owned, it changes nothing and prints what an administrator runs to disable and remove the unit; run `agmsg daemon disable` again afterwards.
 
 ### Keeping agmsgd up on an always-on host
 
 An agent on an always-on host decides by one read-only check, `sudo -n true`:
 
-- It passes on Linux with a reachable systemd system manager: the agent runs `agmsg daemon enable --system`. If the system unit directory is writable it registers the unit directly. If it prints a root line, the agent runs that line, then runs `agmsg daemon enable --system` again to accept the installed unit. agmsgd then runs as a system unit.
+- It passes on Linux with a reachable systemd system manager: the agent runs `agmsg daemon enable`, which registers a system unit through root or that sudo. agmsgd then runs as a system unit.
 - It fails, or the host is not Linux, or there is no reachable systemd system manager (a container with sudo but no systemd): use no sudo and no system unit. The host's own scheduler runs `agmsg daemon start` at least every 5 minutes. It starts agmsgd if it is dead and never reads the inbox.
 - Neither applies and the host has no scheduler that can reach the machine (a container that is rebuilt and has no job runner): the agent runs `agmsg daemon start` first in every session. Messages arrive at once while the container and agmsgd are up, and otherwise at the next session that runs it.
 

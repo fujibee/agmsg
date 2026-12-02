@@ -62,7 +62,6 @@ _usage() {
   cat >&2 <<'EOF'
 usage: agmsg daemon start|stop|status|enable|disable|offer <type>
 status options: --json (machine-readable), --all (include older destinations)
-enable options: --system (Linux without systemd --user: register a system unit running as this user)
 EOF
 }
 
@@ -467,6 +466,18 @@ EOF
 # that names what an administrator would run.
 _system_unit_dir_writable() { [ -d "$AGMSGD_SYSTEM_UNIT_DIR" ] && [ -w "$AGMSGD_SYSTEM_UNIT_DIR" ]; }
 
+# Root, or passwordless sudo, is enough to manage the system unit. `sudo -n` never prompts, so
+# a host that would ask for a password counts as "cannot" here and the command goes on to the
+# next way of keeping agmsgd alive instead of waiting on a prompt. AGMSGD_SUDO exists so tests
+# never run the real sudo.
+AGMSGD_SUDO="${AGMSGD_SUDO:-sudo}"
+AGMSGD_CRONTAB="${AGMSGD_CRONTAB:-crontab}"
+_sudo_passwordless() { command -v "$AGMSGD_SUDO" >/dev/null 2>&1 && "$AGMSGD_SUDO" -n true >/dev/null 2>&1; }
+_system_unit_can_write() { _system_unit_dir_writable || { [ -d "$AGMSGD_SYSTEM_UNIT_DIR" ] && _sudo_passwordless; }; }
+# Runs a command that changes the system unit: as this user where the directory is writable
+# (root), otherwise through passwordless sudo.
+_priv() { if _system_unit_dir_writable; then "$@"; else "$AGMSGD_SUDO" -n "$@"; fi; }
+
 _system_unit_admin_enable_commands() {
   local staged="$1" unit_path unit_name
   unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
@@ -502,34 +513,35 @@ _register_linux_system() {
   _system_unit_undo() {
     undo_note=""
     if [ -n "$previous" ]; then
-      if cp "$previous" "$unit_path.tmp.$$" && mv -f "$unit_path.tmp.$$" "$unit_path"; then
+      if _priv cp "$previous" "$unit_path.tmp.$$" && _priv mv -f "$unit_path.tmp.$$" "$unit_path"; then
         undo_note="the previous unit file was put back as it was"
       else
-        rm -f "$unit_path.tmp.$$"
+        _priv rm -f "$unit_path.tmp.$$"
         undo_note="the previous unit file could NOT be put back; its copy is kept at $previous, and $unit_path now holds the new one. To restore it: sudo cp '$previous' '$unit_path' && sudo systemctl daemon-reload"
         keep_previous=1
       fi
-    elif rm -f "$unit_path" 2>/dev/null && [ ! -e "$unit_path" ]; then
+    elif _priv rm -f "$unit_path" 2>/dev/null && [ ! -e "$unit_path" ]; then
       undo_note="the unit file was removed again"
     else
       undo_note="the unit file this run wrote could NOT be removed; remove it with: sudo rm '$unit_path' && sudo systemctl daemon-reload"
     fi
-    "$AGMSGD_SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+    _priv "$AGMSGD_SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
     rm -f "$staged"
     [ "${keep_previous:-0}" = 1 ] || rm -f "$previous"
   }
   local keep_previous=0
-  if ! { cp "$staged" "$unit_path.tmp.$$" && mv -f "$unit_path.tmp.$$" "$unit_path"; }; then
-    rm -f "$unit_path.tmp.$$" "$staged" "$previous"
+  if ! { _priv cp "$staged" "$unit_path.tmp.$$" && _priv mv -f "$unit_path.tmp.$$" "$unit_path"; }; then
+    _priv rm -f "$unit_path.tmp.$$" 2>/dev/null || true
+    rm -f "$staged" "$previous"
     echo "agmsg daemon enable --system: could not write $unit_path; the registration is as it was" >&2
     return 1
   fi
-  if ! "$AGMSGD_SYSTEMCTL" daemon-reload; then
+  if ! _priv "$AGMSGD_SYSTEMCTL" daemon-reload; then
     _system_unit_undo
     echo "agmsg daemon enable --system: systemctl daemon-reload failed; $undo_note; nothing new is registered" >&2
     return 1
   fi
-  if ! "$AGMSGD_SYSTEMCTL" enable "$unit_name"; then
+  if ! _priv "$AGMSGD_SYSTEMCTL" enable "$unit_name"; then
     _system_unit_undo
     echo "agmsg daemon enable --system: systemctl enable $unit_name failed; $undo_note; nothing new is registered" >&2
     return 1
@@ -541,17 +553,17 @@ _unregister_linux_system() {
   local unit_path unit_name
   unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
   [ -f "$unit_path" ] || return 0
-  if ! _system_unit_dir_writable; then
+  if ! _system_unit_can_write; then
     echo "agmsg daemon: the system unit $unit_name is registered but this user cannot remove it; nothing was changed. An administrator can run:" >&2
     echo "    sudo systemctl disable --now '$unit_name' && sudo rm '$unit_path' && sudo systemctl daemon-reload" >&2
     return 1
   fi
-  if ! "$AGMSGD_SYSTEMCTL" disable --now "$unit_name"; then
+  if ! _priv "$AGMSGD_SYSTEMCTL" disable --now "$unit_name"; then
     echo "agmsg daemon: could not disable the system unit $unit_name (it may need an administrator: sudo systemctl disable --now '$unit_name')" >&2
     return 1
   fi
-  rm -f "$unit_path"
-  "$AGMSGD_SYSTEMCTL" daemon-reload
+  _priv rm -f "$unit_path"
+  _priv "$AGMSGD_SYSTEMCTL" daemon-reload
 }
 
 # A unit registered before this fix (StartLimitBurst=5) can still be sitting
@@ -1303,7 +1315,7 @@ _enable_system_precheck() {
     return 1
   }
   unit_path="$(_systemd_system_unit_path)"
-  if ! _system_unit_dir_writable; then
+  if ! _system_unit_can_write; then
     staged="$SKILL_DIR/run/$(basename "$unit_path")"
     mkdir -p "$SKILL_DIR/run"
     _system_unit_text "$node_path" > "$staged" || { rm -f "$staged"; return 1; }
@@ -1325,15 +1337,69 @@ _enable_system_precheck() {
   fi
 }
 
+# How agmsgd is kept alive on this host, chosen without asking. Prints system, user or
+# scheduler:
+#   - Linux with a reachable systemd and root or passwordless sudo -> a system unit (it
+#     survives logout and reboot with no linger setting);
+#   - an already registered unit of either kind is kept as it is;
+#   - systemd --user, launchd or the Windows task scheduler where they exist -> the
+#     registration those already had (user);
+#   - anywhere else -> scheduler: nothing can be registered, so the one line to put in the
+#     host's scheduler is printed.
+# --system and --user on the command line force the first two; they are overrides, not the
+# documented path.
+_enable_auto_mode() {
+  case "$(_os)" in
+    linux)
+      if [ -f "$(_systemd_unit_path)" ]; then echo user; return 0; fi
+      if _systemd_system_unit_registered; then echo system; return 0; fi
+      if _systemd_system_usable && _system_unit_can_write; then echo system; return 0; fi
+      if _systemd_user_usable; then echo user; return 0; fi
+      echo scheduler ;;
+    darwin|windows) echo user ;;
+    *) echo scheduler ;;
+  esac
+}
+
+# A host with no service manager agmsg can register with: agmsgd is turned on and started now,
+# and the one line that keeps it alive from the host's scheduler is printed. A host with no
+# scheduler either is restarted by the next session start (the self-heal), and says so.
+_enable_scheduler() {
+  local node_path
+  node_path="$(_resolve_node fresh-first)" || {
+    echo "agmsg daemon enable: no usable Node found (need >= 22.13.0 with node:sqlite). Install one and try again." >&2
+    echo 'Install Node from https://nodejs.org/en/download, then run agmsg daemon enable.' >&2
+    _path_hint enable >&2
+    return 1
+  }
+  _with_op_lock "$(_enable_record_sql "$node_path")" : || return 1
+  _codex_shim_sync
+  cmd_start || return 1
+  if command -v "$AGMSGD_CRONTAB" >/dev/null 2>&1; then
+    echo "agmsg daemon enable: this host has no service manager agmsg can register with, so agmsgd is running now but nothing restarts it after a reboot or a crash. Add this one line to your crontab (crontab -e):"
+    echo "  */5 * * * * PATH=$(_systemd_unit_path_dirs "$node_path") $SKILL_DIR/scripts/agmsg daemon start"
+  else
+    echo "agmsg daemon enable: this host has no service manager or scheduler agmsg can use. agmsgd is running now, and the next session start in this install starts it again by itself if it has stopped; nothing else to set up."
+  fi
+}
+
 cmd_enable() {
-  local AGMSGD_ENABLE_SYSTEM=0 option
+  local AGMSGD_ENABLE_SYSTEM=0 option forced="" mode
   for option in "$@"; do
     case "$option" in
-      --system) AGMSGD_ENABLE_SYSTEM=1 ;;
+      --system) AGMSGD_ENABLE_SYSTEM=1; forced=system ;;
+      --user) forced=user ;;
       *) _usage; return 2 ;;
     esac
   done
   _ensure_install_db_schema
+  if [ -z "$forced" ]; then
+    mode="$(_enable_auto_mode)"
+    case "$mode" in
+      system) AGMSGD_ENABLE_SYSTEM=1 ;;
+      scheduler) _enable_scheduler; return $? ;;
+    esac
+  fi
   if [ "$AGMSGD_ENABLE_SYSTEM" = 1 ]; then
     _enable_system_precheck || return 1
   elif [ "$(_os)" = linux ] && _systemd_system_unit_registered; then
@@ -1440,7 +1506,7 @@ _disable_restore_intent() {
 # would already have changed things.
 _disable_system_precheck() {
   [ "$(_os)" = linux ] && _systemd_system_unit_registered || return 0
-  _system_unit_dir_writable && return 0
+  _system_unit_can_write && return 0
   local unit_path unit_name
   unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
   echo "agmsg daemon disable: agmsgd is registered as the system unit $unit_name and this user cannot remove it, so nothing was changed (agmsgd was not stopped and stays on)." >&2

@@ -1390,6 +1390,63 @@ _hold_exclusive_sqlite() {
   [[ "$output" == *"connected (engine running, pid $new_pid)"* ]]
 }
 
+# --- an update hands a standalone install over to agmsgd by itself ---------------------------
+#
+# The hand-over is the one `remote.sh sync mode agmsgd` does. An update runs it once agmsgd has
+# been restarted, says so on one line, and never fails the update when it cannot finish.
+# AGMSG_TEST_DAEMON_HEALTH stands in for a live agmsgd (the same override the hand-over's own
+# tests use), so no daemon is started here.
+
+_connect_testteam_for_handover() {
+  _restore_install
+  bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-handover-proj
+  local cfg="$SK/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "
+    SELECT json_set('$escaped', '\$.remote_binding', json_object(
+      'endpoint', 'https://remote.example',
+      'server_instance_id', '018f0000-0000-7000-8000-000000000001',
+      'remote_team_id', '018f0000-0000-7000-8000-000000000002',
+      'protocol_version', 1,
+      'capabilities', json_object('write_allowed_ciphers', json_array('none')),
+      'connected_at', '2026-07-30T00:00:00Z',
+      'disconnected_at', null
+    ));")"
+  printf '%s\n' "$updated" > "$cfg"
+}
+
+@test "install --update: an install in standalone mode is handed over to agmsgd, with one line saying so" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
+  [[ "$output" == *"Going back:"*"sync mode standalone"* ]]
+  [ -f "$SK/run/sync-handover/testteam.json" ]
+}
+
+@test "install --update: when agmsgd is not running the update still completes and says what is left" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=stopped bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  [[ "$output" == *"Update complete"* ]]
+  [[ "$output" == *"sync mode stays standalone for now"* ]]
+  [[ "$output" == *"What is left:"*"sync mode agmsgd"* ]]
+}
+
+@test "install --update: an install already on agmsgd is left alone, with no hand-over line" {
+  _connect_testteam_for_handover
+  printf 'agmsgd\n' > "$SK/run/sync-mode"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  [[ "$output" != *"Going back:"* ]]
+  [[ "$output" != *"stays standalone for now"* ]]
+}
+
 # #1387: reproduces the exact shape that leaked a real fake-node engine for
 # days on a shared machine -- a pid reparented to init (nohup'd from a
 # subshell that has already exited), so `wait "$pid"` cannot block on it and

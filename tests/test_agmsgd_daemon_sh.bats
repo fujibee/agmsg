@@ -958,7 +958,7 @@ EOF
   [ ! -f "$marker" ]
 }
 
-@test "daemon.sh enable/disable: without a systemd user manager enable explains and changes nothing, disable still works" {
+@test "daemon.sh enable/disable: forcing a user unit without a systemd user manager explains and changes nothing, disable still works" {
   _seed_install_db
   _write_completion_record
   mkdir -p "$TEST_SKILL_DIR/fake-linux"
@@ -968,7 +968,7 @@ EOF
   before="$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT coalesce(desired, '') || '|' || (SELECT node_path FROM meta) FROM daemon_intent;")"
 
   PATH="$TEST_SKILL_DIR/fake-linux:$PATH" AGMSGD_SYSTEMCTL="$TEST_SKILL_DIR/no-such-systemctl" \
-    run bash "$DAEMON" enable
+    run bash "$DAEMON" enable --user
   [ "$status" -eq 1 ]
   echo "$output" | grep -q "systemd user services are not available"
   ! echo "$output" | grep -q "command not found" || false
@@ -1468,15 +1468,75 @@ EOS
 
 _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM_UNIT_DIR="$SYSDIR" "$@"; }
 
-@test "daemon enable (no --system) on a host without systemd --user still refuses, and names --system" {
+@test "daemon enable --user on a host without systemd --user still refuses, and names --system" {
   _seed_install_db
   _write_completion_record
   _system_unit_fixture
-  _sys_env run bash "$DAEMON" enable
+  _sys_env run bash "$DAEMON" enable --user
   [ "$status" -ne 0 ]
   grep -Fq 'systemd user services are not available' <<<"$output"
   grep -Fq 'agmsg daemon enable --system' <<<"$output"
   [ ! -e "$UNIT" ]
+}
+
+@test "daemon enable with no flag picks a system unit by itself where systemd is reachable and the unit directory is writable" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  _sys_env _run_with_deadline 40 bash "$DAEMON" enable
+  [ -f "$UNIT" ]
+  grep -Fxq "User=$(id -un)" "$UNIT"
+  grep -Fq "enable $(basename "$UNIT")" "$SYSLOG"
+  bash "$DAEMON" disable >/dev/null 2>&1 || true
+}
+
+@test "daemon enable with no flag uses passwordless sudo to register the system unit when this user cannot write it" {
+  [ "$(id -u)" != 0 ] || skip "root can write the directory, so sudo is not used"
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  chmod 555 "$SYSDIR"
+  # A stand-in sudo: opens the directory for the one command, runs it, closes it again.
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/sudo.log"\n[ "$1" = -n ] || exit 1\nshift\nif [ "$1" = true ]; then exit 0; fi\nchmod 755 "%s"; "$@"; rc=$?; chmod 555 "%s"; exit $rc\n' \
+    "$TEST_SKILL_DIR" "$SYSDIR" "$SYSDIR" > "$FAKE/sudo"
+  chmod +x "$FAKE/sudo"
+  AGMSGD_SUDO="$FAKE/sudo" _sys_env _run_with_deadline 40 bash "$DAEMON" enable
+  chmod 755 "$SYSDIR"
+  [ -f "$UNIT" ]
+  grep -Fq 'cp ' "$TEST_SKILL_DIR/sudo.log"
+  bash "$DAEMON" disable >/dev/null 2>&1 || true
+}
+
+@test "daemon enable with no flag and no service manager prints the one scheduler line, and agmsgd runs now" {
+  _seed_install_db
+  _write_completion_record
+  mkdir -p "$TEST_SKILL_DIR/fake-linux" "$TEST_SKILL_DIR/fake-sched"
+  printf '#!/usr/bin/env bash\necho Linux\n' > "$TEST_SKILL_DIR/fake-linux/uname"
+  printf '#!/bin/sh\nexit 0\n' > "$TEST_SKILL_DIR/fake-sched/crontab"
+  chmod +x "$TEST_SKILL_DIR/fake-linux/uname" "$TEST_SKILL_DIR/fake-sched/crontab"
+  PATH="$TEST_SKILL_DIR/fake-linux:$TEST_SKILL_DIR/fake-sched:$PATH" AGMSGD_SYSTEMCTL="$TEST_SKILL_DIR/no-such-systemctl" \
+    AGMSGD_SYSTEM_UNIT_DIR="$TEST_SKILL_DIR/no-such-dir" AGMSGD_SUDO="$TEST_SKILL_DIR/no-such-sudo" \
+    _run_with_deadline 40 bash "$DAEMON" enable
+  [ "$status" -eq 0 ]
+  grep -Fq 'Add this one line to your crontab' <<<"$output"
+  grep -Eq '^  \*/5 \* \* \* \* PATH=.* '"$SKILL_DIR"'/scripts/agmsg daemon start$|^  \*/5 \* \* \* \* PATH=.*/scripts/agmsg daemon start$' <<<"$output"
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  bash "$DAEMON" stop >/dev/null 2>&1 || true
+}
+
+@test "daemon enable with no flag on a host with neither a service manager nor a scheduler says the next session start restarts it" {
+  _seed_install_db
+  _write_completion_record
+  mkdir -p "$TEST_SKILL_DIR/fake-linux"
+  printf '#!/usr/bin/env bash\necho Linux\n' > "$TEST_SKILL_DIR/fake-linux/uname"
+  chmod +x "$TEST_SKILL_DIR/fake-linux/uname"
+  PATH="$TEST_SKILL_DIR/fake-linux:$PATH" AGMSGD_SYSTEMCTL="$TEST_SKILL_DIR/no-such-systemctl" AGMSGD_CRONTAB="no-such-crontab" \
+    AGMSGD_SYSTEM_UNIT_DIR="$TEST_SKILL_DIR/no-such-dir" AGMSGD_SUDO="$TEST_SKILL_DIR/no-such-sudo" \
+    _run_with_deadline 40 bash "$DAEMON" enable
+  [ "$status" -eq 0 ]
+  grep -Fq 'next session start' <<<"$output"
+  refute grep -Fq 'crontab' <<<"$output"
+  bash "$DAEMON" stop >/dev/null 2>&1 || true
 }
 
 @test "daemon enable --system writes a system unit running as this user, enables it, and status says so" {
@@ -1521,7 +1581,7 @@ _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM
   [ ! -s "$SYSLOG" ] || refute grep -Fq 'enable' "$SYSLOG"
 }
 
-@test "daemon enable --system refuses when a user unit is already registered, and plain enable refuses when a system unit is" {
+@test "daemon enable --system refuses when a user unit is already registered, and --user refuses when a system unit is" {
   _seed_install_db
   _write_completion_record
   _system_unit_fixture
@@ -1534,7 +1594,7 @@ _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM
   [ ! -e "$UNIT" ]
   rm -f "$user_unit"
   : > "$UNIT"
-  _sys_env run bash "$DAEMON" enable
+  _sys_env run bash "$DAEMON" enable --user
   [ "$status" -ne 0 ]
   grep -Fq 'registered as a system unit' <<<"$output"
 }
