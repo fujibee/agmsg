@@ -35,6 +35,8 @@ source "$SCRIPT_DIR/lib/update-command.sh"
 source "$SCRIPT_DIR/lib/down-notice.sh"
 # shellcheck source=lib/daemon-tools.sh
 source "$SCRIPT_DIR/lib/daemon-tools.sh"
+# shellcheck source=lib/shquote.sh
+source "$SCRIPT_DIR/lib/shquote.sh"
 
 # A scheduler starts this with its own minimal PATH (cron: /usr/bin:/bin), where the user's
 # ~/.local/bin and version-manager directories are missing. Find sqlite3 and node the way the
@@ -1361,6 +1363,15 @@ _enable_auto_mode() {
   esac
 }
 
+# The one crontab line that keeps agmsgd up. The PATH value and the script path are shell-quoted
+# (a tool or install directory may hold a space), and a % is escaped because cron turns an
+# unescaped % into a newline. The line is what the user pastes, so it has to run as printed.
+_scheduler_cron_line() {   # <node_path>
+  local line
+  line="*/5 * * * * PATH=$(agmsg_shq "$(_systemd_unit_path_dirs "$1")") $(agmsg_shq "$SKILL_DIR/scripts/agmsg") daemon start"
+  printf '%s' "${line//%/\\%}"
+}
+
 # A host with no service manager agmsg can register with: agmsgd is turned on and started now,
 # and the one line that keeps it alive from the host's scheduler is printed. A host with no
 # scheduler either is restarted by the next session start (the self-heal), and says so.
@@ -1377,7 +1388,7 @@ _enable_scheduler() {
   cmd_start || return 1
   if command -v "$AGMSGD_CRONTAB" >/dev/null 2>&1; then
     echo "agmsg daemon enable: this host has no service manager agmsg can register with, so agmsgd is running now but nothing restarts it after a reboot or a crash. Add this one line to your crontab (crontab -e):"
-    echo "  */5 * * * * PATH=$(_systemd_unit_path_dirs "$node_path") $SKILL_DIR/scripts/agmsg daemon start"
+    echo "  $(_scheduler_cron_line "$node_path")"
   else
     echo "agmsg daemon enable: this host has no service manager or scheduler agmsg can use. agmsgd is running now, and the next session start in this install starts it again by itself if it has stopped; nothing else to set up."
   fi

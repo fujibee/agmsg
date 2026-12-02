@@ -1524,6 +1524,28 @@ _sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM
   bash "$DAEMON" stop >/dev/null 2>&1 || true
 }
 
+@test "the scheduler line runs as printed when a tool or install directory has a space or a percent sign in it" {
+  local dir="$BATS_TEST_TMPDIR/inst 100%/scripts" tools="$BATS_TEST_TMPDIR/my tools"
+  mkdir -p "$dir" "$tools"
+  # the script the line starts: records its arguments and the PATH it was given
+  printf '#!/bin/sh\nprintf "%%s|%%s\\n" "$*" "$PATH" > "%s/ran"\n' "$BATS_TEST_TMPDIR" > "$dir/agmsg"
+  chmod +x "$dir/agmsg"
+  local line
+  line="$(bash -c '
+    SKILL_DIR="$1"; . "$2/lib/shquote.sh"
+    TOOLS="$3"
+    _systemd_unit_path_dirs() { printf "%s" "$TOOLS:/usr/bin:/bin"; }
+    eval "$(awk "/^_scheduler_cron_line\\(\\)/,/^}/" "$2/daemon.sh")"
+    _scheduler_cron_line /x/node' _ "$BATS_TEST_TMPDIR/inst 100%" "$SCRIPTS" "$tools")"
+  # cron turns \% into % and runs the rest with sh; take the five schedule fields off and do the same
+  local cmd="${line#*\* \* \* \* }"
+  cmd="${cmd//\\%/%}"
+  run sh -c "$cmd"
+  [ "$status" -eq 0 ]
+  [ "$(cut -d'|' -f1 "$BATS_TEST_TMPDIR/ran")" = "daemon start" ]
+  case "$(cut -d'|' -f2 "$BATS_TEST_TMPDIR/ran")" in "$tools":*) ;; *) return 1 ;; esac
+}
+
 @test "daemon enable with no flag on a host with neither a service manager nor a scheduler says the next session start restarts it" {
   _seed_install_db
   _write_completion_record

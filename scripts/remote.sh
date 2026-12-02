@@ -4890,8 +4890,13 @@ cmd_sync_mode() {
       fi
       mkdir -p "$SKILL_DIR/run"
       printf 'agmsgd\n' > "$file.$$" && mv -f "$file.$$" "$file" || { echo "agmsg: could not write the sync mode" >&2; return 1; }
-      # Going to agmsgd ends an earlier explicit choice of standalone.
-      rm -f "$SKILL_DIR/run/sync-mode-chosen" 2>/dev/null || true
+      # Going to agmsgd ends an earlier explicit choice of standalone. A marker that cannot be
+      # removed is said, not hidden: it would make a later `sync mode standalone` look chosen
+      # twice and tells the next reader something that is no longer true.
+      if ! rm -f "$SKILL_DIR/run/sync-mode-chosen" 2>/dev/null || [ -e "$SKILL_DIR/run/sync-mode-chosen" ]; then
+        echo "agmsg: the sync mode is agmsgd, but the record of an earlier explicit standalone ($SKILL_DIR/run/sync-mode-chosen) could not be removed. Remove that file by hand; until then an update treats the install as if standalone had been chosen on purpose, which only matters if the mode is ever standalone again." >&2
+        return 1
+      fi
       echo "Sync mode: agmsgd. agmsgd starts one engine per connected team; an engine started any other way now exits."
       ;;
     standalone)
@@ -4899,7 +4904,10 @@ cmd_sync_mode() {
       printf 'standalone\n' > "$file.$$" && mv -f "$file.$$" "$file" || { echo "agmsg: could not write the sync mode" >&2; return 1; }
       # Written only by this command: an update keeps a standalone that was chosen on purpose
       # and moves one that was only the default for an install that already synced a team.
-      printf 'standalone\n' > "$SKILL_DIR/run/sync-mode-chosen" 2>/dev/null || true
+      if ! printf 'standalone\n' > "$SKILL_DIR/run/sync-mode-chosen" 2>/dev/null; then
+        echo "agmsg: the sync mode is standalone, but the choice could not be recorded ($SKILL_DIR/run/sync-mode-chosen is not writable), so the next update would hand this install over to agmsgd again. Make the run directory writable and run: remote.sh sync mode standalone" >&2
+        return 1
+      fi
       echo "Sync mode: standalone. agmsgd ends the engines it started; start them with: remote.sh sync start <team>"
       # Launchers the hand-over disabled are not brought back by itself; each is named here.
       for record in "$CONNECTION_ROOT"/run/sync-handover/*.json; do

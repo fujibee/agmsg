@@ -345,9 +345,40 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   fi
   first="$(printf '%s\n' "$out" | sed -n '1p')"
   rest="$(printf '%s\n' "$out" | sed -n '2,$p' | sed -n '1,6p')"
-  echo "  ! sync mode stays standalone for now (agmsgd does not run the engines yet): ${first:-the hand-over did not finish}" >&2
+  echo "  ! sync mode stays standalone for now (the hand-over to agmsgd did not finish): ${first:-it did not finish}" >&2
   if [ -n "$rest" ]; then printf '%s\n' "$rest" | sed 's/^/    /' >&2; fi
-  echo "    What is left: once agmsgd is running, bash $(printf '%q' "$skill/scripts/remote.sh") sync mode agmsgd. The engines that run now keep running until then." >&2
+  agmsg_install_hand_over_recover "$skill"
+  echo "    What is left: once that is fixed, bash $(printf '%q' "$skill/scripts/remote.sh") sync mode agmsgd" >&2
+  return 0
+}
+
+# A hand-over that failed part way may already have stopped an engine and disabled the launcher
+# that ran it, and in standalone mode agmsgd runs nothing, so such a team would be left with no
+# sync. Every team the hand-over touched, or that was running before the update, gets its
+# standalone engine started again, and what each one is now is printed. A launcher the
+# hand-over disabled is named with the command that brings it back.
+agmsg_install_hand_over_recover() {   # <skill_dir>
+  local skill="$1" team record unit teams="" seen=" "
+  for team in ${AGMSG_RUNNING_TEAMS:-}; do teams="$teams $team"; done
+  for record in "$skill"/run/sync-handover/*.json; do
+    [ -f "$record" ] || continue
+    case "$(sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' "$record" 2>/dev/null | head -n 1)" in done|pending) teams="$teams $(basename "$record" .json)" ;; esac
+  done
+  for team in $teams; do
+    case "$seen" in *" $team "*) continue ;; esac
+    seen="$seen$team "
+    if bash "$skill/scripts/remote.sh" sync start "$team" >/dev/null 2>&1; then
+      echo "    ~ $team: its sync engine is running (standalone), as before the update" >&2
+    else
+      echo "    ! $team: its sync engine could not be started; run: bash $(printf '%q' "$skill/scripts/remote.sh") sync start $team" >&2
+    fi
+  done
+  for record in "$skill"/run/sync-handover/*.json; do
+    [ -f "$record" ] || continue
+    sed -n 's/.*"unit":"\([^"]*\)","enabled":"yes".*/\1/p' "$record" 2>/dev/null | while IFS= read -r unit; do
+      [ -n "$unit" ] && echo "    ! the launcher $unit was disabled by the hand-over; to bring it back: systemctl --user enable --now $unit" >&2
+    done
+  done
   return 0
 }
 

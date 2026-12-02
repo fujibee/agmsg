@@ -1397,22 +1397,27 @@ _hold_exclusive_sqlite() {
 # AGMSG_TEST_DAEMON_HEALTH stands in for a live agmsgd (the same override the hand-over's own
 # tests use), so no daemon is started here.
 
-_connect_testteam_for_handover() {
-  _restore_install
-  bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-handover-proj
-  local cfg="$SK/teams/testteam/config.json" escaped updated
+_connect_team_for_handover() {   # <team> <agent> <project> <remote-team-id>
+  local team="$1" cfg escaped updated
+  bash "$SK/scripts/join.sh" "$team" "$2" claude-code "$3"
+  cfg="$SK/teams/$team/config.json"
   escaped="$(sed "s/'/''/g" "$cfg")"
   updated="$(sqlite_mem "
     SELECT json_set('$escaped', '\$.remote_binding', json_object(
       'endpoint', 'https://remote.example',
       'server_instance_id', '018f0000-0000-7000-8000-000000000001',
-      'remote_team_id', '018f0000-0000-7000-8000-000000000002',
+      'remote_team_id', '$4',
       'protocol_version', 1,
       'capabilities', json_object('write_allowed_ciphers', json_array('none')),
       'connected_at', '2026-07-30T00:00:00Z',
       'disconnected_at', null
     ));")"
   printf '%s\n' "$updated" > "$cfg"
+}
+
+_connect_testteam_for_handover() {
+  _restore_install
+  _connect_team_for_handover testteam alice /tmp/install-handover-proj 018f0000-0000-7000-8000-000000000002
 }
 
 @test "install --update: an install in standalone mode is handed over to agmsgd, with one line saying so" {
@@ -1459,6 +1464,79 @@ _connect_testteam_for_handover() {
   run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
   [ "$status" -eq 0 ]
   [ ! -f "$SK/run/sync-mode-chosen" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+@test "install --update: a hand-over that fails part way leaves every team synced and says the state of each" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  # a second connected team (it sorts last) whose hand-over record cannot be written: it fails after
+  # the first team has already been stopped and recorded
+  _connect_team_for_handover zteam bob /tmp/install-handover-proj2 018f0000-0000-7000-8000-000000000003
+
+  local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
+    'trap "exit 0" TERM INT' \
+    'while :; do sleep 1; done' > "$fake_node"
+  chmod +x "$fake_node"
+  mkdir -p "$fake_bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'args=0' \
+    'case " $* " in *" -o args= "*) args=1 ;; esac' \
+    '[ "$args" = 1 ] || exec /bin/ps "$@"' \
+    "printf '%s\\n' 'bash $SK/scripts/internal/remote-sync.mjs run --team testteam'" > "$fake_bin/ps"
+  chmod +x "$fake_bin/ps"
+  # a mv that refuses to write one team's hand-over record and is the real mv for everything else
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'for last; do :; done' \
+    'case "$last" in */sync-handover/zteam.json) exit 1 ;; esac' \
+    "exec $(command -v mv) \"\$@\"" > "$fake_bin/mv"
+  chmod +x "$fake_bin/mv"
+  local engine_signature="$SK/scripts/internal/remote-sync.mjs run --team testteam"
+
+  run env PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" bash "$SK/scripts/remote.sh" sync start testteam
+  local old_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && old_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$old_pid" "$engine_signature"
+  [ "$status" -eq 0 ]
+
+  run env HOME="$FAKE_HOME" PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" AGMSG_TEST_DAEMON_HEALTH=ready \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local new_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && new_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$new_pid" "$engine_signature"
+  [ "$status" -eq 0 ]
+  # the hand-over did stop testteam's engine (it was recorded) and failed on otherteam ...
+  [ -f "$SK/run/sync-handover/testteam.json" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'the hand-over to agmsgd did not finish' <<<"$output"
+  # ... so the update started testteam's engine again and said so, rather than leaving it without sync
+  grep -Fq 'testteam: its sync engine is running (standalone)' <<<"$output"
+  [ -f "$SK/run/remote-sync.testteam.pid" ]
+  kill -0 "$(cat "$SK/run/remote-sync.testteam.pid")"
+  refute grep -Fq 'keep running until then' <<<"$output"
+}
+
+@test "remote.sh sync mode standalone says so when the choice could not be recorded, and does not promise it is kept" {
+  _connect_testteam_for_handover
+  # a directory where the marker file would go, so the write fails
+  mkdir "$SK/run/sync-mode-chosen"
+  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
+  [ "$status" -ne 0 ]
+  grep -Fq 'the choice could not be recorded' <<<"$output"
+  grep -Fq 'would hand this install over to agmsgd again' <<<"$output"
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+}
+
+@test "remote.sh sync mode agmsgd says so when the earlier explicit-standalone record cannot be removed" {
+  _connect_testteam_for_handover
+  # a non-empty directory where the marker is expected: rm -f cannot remove it
+  mkdir -p "$SK/run/sync-mode-chosen/inside"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
+  [ "$status" -ne 0 ]
+  grep -Fq 'could not be removed' <<<"$output"
   [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
 }
 
