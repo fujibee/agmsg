@@ -103,6 +103,45 @@ test('reapprove clears the refusal the engine recorded before the approval', asy
   assert.ok(!existsSync(refusal), 'the old refusal is gone once the machine is approved again');
 });
 
+test('reapprove keeps the machine name this install was approved under, and an explicit name replaces it', async (t) => {
+  const server = await approvalServer(t);
+  const box = install(t, server.origin);
+  writeFileSync(path.join(box.root, 'run', 'device-machine-name'), 'work-two\n');
+  const first = await run(box, ['reapprove', 'alpha']);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(server.seen.code[0].machine_name, 'work-two');
+  const second = await run(box, ['reapprove', 'alpha', '--machine-name', 'renamed']);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(server.seen.code[1].machine_name, 'renamed');
+  assert.equal(readFileSync(path.join(box.root, 'run', 'device-machine-name'), 'utf8'), 'renamed\n');
+  const third = await run(box, ['reapprove', 'alpha']);
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(server.seen.code[2].machine_name, 'renamed');
+});
+
+test('grant-add allows a team this machine does not hold yet, from the server address and the team id', async (t) => {
+  const server = await approvalServer(t);
+  const box = install(t, server.origin);
+  const id = '018f3f7e-1111-7000-8000-000000000001';
+  const result = await run(box, ['grant-add', '--endpoint', server.origin, '--team-id', id, 'beta']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(server.seen.code[0].team_ids, [id]);
+  assert.ok(!calls(box).some(c => c[0] === 'keys' || c[0] === 'adopt'));
+  assert.match(result.stdout, /Now pull it: .*pull --endpoint .*--team-id .*beta/);
+  assert.ok(!existsSync(path.join(box.root, 'teams', 'beta')), 'no local team is made by granting');
+});
+
+test('grant-add for a team that is not here and no address says how to name it', async (t) => {
+  const server = await approvalServer(t);
+  const box = install(t, server.origin);
+  const result = await run(box, ['grant-add', 'beta']);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /grant-add --endpoint <url> --team-id <id> beta/);
+  const half = await run(box, ['grant-add', '--endpoint', server.origin, 'beta']);
+  assert.notEqual(half.status, 0);
+  assert.match(half.stderr, /go together/);
+});
+
 test('reapprove omits env_markers when the server does not list the feature', async (t) => {
   const server = await approvalServer(t, { features: ['device-approval'] });
   const box = install(t, server.origin);
