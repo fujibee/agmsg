@@ -1,0 +1,485 @@
+// Device keys and the access-token client for an accounts-profile server.
+//
+// One device per install directory. The device holds two keys made here, once:
+// an Ed25519 signing key and an age X25519 identity. The server learns only the
+// public halves, at /v1/device/code. After a person approves the request the
+// client proves it holds the signing key by signing a single-use nonce, and
+// exchanges that for a short-lived opaque access token. Many tokens may be live
+// at once; issuing one never revokes another.
+//
+// The token is never printed. It lives in a 0600 cache file and is handed to
+// curl through a config file by the caller (see remote.sh).
+//
+// CLI contract (one JSON object on stdout unless stated; the token is never printed)
+//   Environment: AGMSG_INSTALL_DIR = the install directory that owns run/device/
+//                (falls back to AGMSG_HOME). Without it every command exits 2.
+//   info [endpoint]            -> {device_id, token_valid_until, state, origin}
+//       Pass the endpoint to get that server's device_id and state; without it
+//       device_id is null. Exit 0. state: ok|device_revoked|device_expired|
+//       grant_missing|audience_mismatch|rate_limited (the last refusal).
+//   keys                       -> {device_recipient, device_sign_key}; makes the keys. Exit 0.
+//   adopt <endpoint> <device_id> <nonce>
+//       stores device_id for that server and exchanges the nonce for the first
+//       token. Exit 0, nothing on stdout; exit 1 with the refusal code alone on stdout.
+//   sign-grant <endpoint> <team_id>...
+//       -> {status:"ok", body:{client_id, device_id, nonce, audience, team_ids, sig}} exit 0;
+//          {status:<code>, message} exit 1. Send only the `body` object.
+//   token-file <endpoint>      -> {status:"ok", expires_at, file} | {status:<code>, message}
+//   curl-config <endpoint> <out-file> [--force [nonce]]
+//       writes a 0600 curl -K file holding only the Authorization header.
+//       -> {status:"ok"} exit 0 | {status:<code>, message} exit 1.
+//   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
+//       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
+//   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
+  rmSync, writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+const TOKEN_DOMAIN = "agmsg-token-v1\n";
+const REFRESH_MARGIN_MS = 60_000;
+const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const REQUEST_TIMEOUT_MS = 30_000;
+const CLIENT_ID = "agmsg-cli";
+
+export const FAILURE_CODES = [
+  "token_expired", "device_revoked", "device_expired", "grant_missing",
+  "audience_mismatch", "rate_limited", "device_keys_required", "unauthenticated",
+  "access_denied", "expired_token", "unreachable", "bad_response",
+];
+
+// Lowercase scheme and host, port only when not the default, no path, no slash.
+export function audienceOf(endpoint) {
+  const url = new URL(endpoint);
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("endpoint must be http(s)");
+  const host = url.hostname.toLowerCase();
+  const defaultPort = url.protocol === "https:" ? "443" : "80";
+  const port = url.port && url.port !== defaultPort ? `:${url.port}` : "";
+  return `${url.protocol}//${host}${port}`;
+}
+
+const b64url = (buffer) => Buffer.from(buffer).toString("base64url");
+
+function polymod(values) {
+  const generator = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  let chk = 1;
+  for (const value of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ value;
+    for (let i = 0; i < 5; i += 1) if ((top >>> i) & 1) chk ^= generator[i];
+  }
+  return chk >>> 0;
+}
+
+function bech32Encode(hrp, bytes) {
+  const data = [];
+  let acc = 0;
+  let bits = 0;
+  for (const byte of bytes) {
+    acc = (acc << 8) | byte;
+    bits += 8;
+    while (bits >= 5) { bits -= 5; data.push((acc >>> bits) & 31); }
+  }
+  if (bits > 0) data.push((acc << (5 - bits)) & 31);
+  const expand = [...hrp].map((c) => c.charCodeAt(0) >>> 5)
+    .concat([0], [...hrp].map((c) => c.charCodeAt(0) & 31));
+  const mod = polymod(expand.concat(data, [0, 0, 0, 0, 0, 0])) ^ 1;
+  const checksum = Array.from({ length: 6 }, (_, i) => (mod >>> (5 * (5 - i))) & 31);
+  return `${hrp}1${data.concat(checksum).map((n) => BECH32[n]).join("")}`;
+}
+
+function paths(installDir) {
+  const dir = join(installDir, "run", "device");
+  return {
+    dir,
+    sign: join(dir, "sign.key"),
+    age: join(dir, "age.key"),
+    meta: join(dir, "device.json"),
+    tokenFor: (audience) => join(dir, `token.${createHash("sha256").update(audience).digest("hex").slice(0, 16)}.json`),
+  };
+}
+
+function ensurePrivateDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { chmodSync(dir, 0o700); } catch { /* mounts without permission bits */ }
+}
+
+// Stage in a private scratch directory, then link into place without replacing:
+// two callers at once end with ONE key on disk, the winner's.
+function writeOnce(file, contents) {
+  if (existsSync(file)) return;
+  const scratch = mkdtempSync(join(file.replace(/[^/\\]+$/u, ""), ".stage."));
+  try {
+    const staged = join(scratch, "k");
+    writeFileSync(staged, contents, { mode: 0o600 });
+    try { chmodSync(staged, 0o600); } catch { /* see above */ }
+    try { linkSync(staged, file); } catch (error) { if (error.code !== "EEXIST") throw error; }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function writeAtomic(file, contents) {
+  const staged = `${file}.${process.pid}.tmp`;
+  writeFileSync(staged, contents, { mode: 0o600 });
+  try { chmodSync(staged, 0o600); } catch { /* see above */ }
+  renameSync(staged, file);
+}
+
+// Only a missing file means "no metadata yet". A file that is there but cannot
+// be read, is not JSON, or has the wrong shape is a local storage fault: it is
+// reported (without its path or bytes) and never read as "no device".
+function readMeta(p) {
+  let text;
+  try {
+    text = readFileSync(p.meta, "utf8");
+  } catch (cause) {
+    // Absent means nothing at that path at all: a dangling link or a directory is something
+    // that is there and cannot be read, which is a fault.
+    if (cause?.code === "ENOENT") {
+      let present = true;
+      try { lstatSync(p.meta); } catch (inner) { present = inner?.code !== "ENOENT"; }
+      if (!present) return {};
+    }
+    const error = new Error("the device metadata file is unreadable");
+    error.code = typeof cause?.code === "string" ? cause.code : "EMETA";
+    throw error;
+  }
+  let meta;
+  try { meta = JSON.parse(text); } catch { meta = null; }
+  const objectOf = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const ok = objectOf(meta) &&
+    (meta.devices === undefined || (objectOf(meta.devices) && Object.values(meta.devices).every((v) => typeof v === "string"))) &&
+    (meta.last_refusal === undefined || objectOf(meta.last_refusal));
+  if (!ok) {
+    const error = new Error("the device metadata file is not valid");
+    error.code = "EMETA";
+    throw error;
+  }
+  return meta;
+}
+
+function signPublicB64url(p) {
+  const pub = createPublicKey(createPrivateKey(readFileSync(p.sign, "utf8")));
+  return b64url(pub.export({ format: "der", type: "spki" }).subarray(-32));
+}
+
+function ageRecipient(p) {
+  const text = readFileSync(p.age, "utf8");
+  const line = text.split("\n").find((l) => l.startsWith("AGE-SECRET-KEY-1"));
+  if (!line) throw new Error("device age identity is unreadable");
+  const jwk = createPrivateKey({ key: Buffer.concat([
+    Buffer.from("302e020100300506032b656e04220420", "hex"), ageSecretBytes(line.trim()),
+  ]), format: "der", type: "pkcs8" }).export({ format: "jwk" });
+  return bech32Encode("age", Buffer.from(jwk.x, "base64url"));
+}
+
+function ageSecretBytes(line) {
+  const lower = line.toLowerCase();
+  const data = [...lower.slice(lower.lastIndexOf("1") + 1)].map((c) => BECH32.indexOf(c)).slice(0, -6);
+  const out = [];
+  let acc = 0;
+  let bits = 0;
+  for (const v of data) {
+    acc = (acc << 5) | v;
+    bits += 5;
+    if (bits >= 8) { bits -= 8; out.push((acc >>> bits) & 255); }
+  }
+  return Buffer.from(out);
+}
+
+// Makes the device keys when this install has none. Returns the public halves.
+// device_id is per server (audience): null until a person has approved this
+// device at that server.
+export function ensureDevice(installDir, audience = null) {
+  const p = paths(installDir);
+  ensurePrivateDir(p.dir);
+  if (!existsSync(p.sign)) {
+    const { privateKey } = generateKeyPairSync("ed25519");
+    writeOnce(p.sign, privateKey.export({ format: "pem", type: "pkcs8" }));
+  }
+  if (!existsSync(p.age)) {
+    const { privateKey } = generateKeyPairSync("x25519");
+    const raw = Buffer.from(privateKey.export({ format: "jwk" }).d, "base64url");
+    const secret = bech32Encode("age-secret-key-", raw).toUpperCase();
+    writeOnce(p.age, `# created by agmsg\n${secret}\n`);
+  }
+  try {
+    return {
+      device_id: audience ? (readMeta(p).devices?.[audience] ?? null) : null,
+      recipient: ageRecipient(p),
+      sign_pub: signPublicB64url(p),
+      age_identity_file: p.age,
+    };
+  } catch (cause) {
+    // Never carry the file's bytes or path in the message.
+    const error = new Error("the device key files are unreadable");
+    error.code = typeof cause?.code === "string" ? cause.code : "EKEY";
+    throw error;
+  }
+}
+
+function updateMeta(p, change) {
+  const meta = readMeta(p);
+  change(meta);
+  writeAtomic(p.meta, JSON.stringify(meta));
+}
+
+function signBytes(installDir, text) {
+  const p = paths(installDir);
+  return b64url(sign(null, Buffer.from(text, "utf8"), createPrivateKey(readFileSync(p.sign, "utf8"))));
+}
+
+export function signNonce(installDir, audience, deviceId, nonce) {
+  return signBytes(installDir, `${TOKEN_DOMAIN}${audience}\n${deviceId}\n${nonce}`);
+}
+
+export function signGrantAdd(installDir, audience, deviceId, nonce, teamIds) {
+  return signBytes(installDir,
+    `agmsg-grant-add-v1\n${audience}\n${deviceId}\n${nonce}\n${[...teamIds].sort().join(",")}`);
+}
+
+export function signEpoch(installDir, teamId, epoch, keyId, snapshotBytes) {
+  const digest = createHash("sha256").update(snapshotBytes).digest("hex");
+  return signBytes(installDir, `agmsg-epoch-v1\n${teamId}\n${epoch}\n${keyId}\n${digest}`);
+}
+
+function readCache(p, audience, deviceId) {
+  try {
+    const cache = JSON.parse(readFileSync(p.tokenFor(audience), "utf8"));
+    if (cache.device_id === deviceId && typeof cache.access_token === "string" &&
+        Number.isFinite(cache.expires_at)) return cache;
+  } catch { /* none or unreadable: fetch a new one */ }
+  return null;
+}
+
+async function post(url, body, fetchImpl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", "agmsg-protocol-version": "1" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+      redirect: "error",
+    });
+    let json = null;
+    try { json = await response.json(); } catch { /* non-JSON body */ }
+    return { status: response.status, json };
+  } catch {
+    return { status: 0, json: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The control plane answers {error: "<code>"}; a data route answers
+// {error: {code, details}}. Both are read here.
+function errorCodeOf(json) {
+  const e = json?.error;
+  if (typeof e === "string") return e;
+  if (e && typeof e === "object" && typeof e.code === "string") return e.code;
+  return null;
+}
+
+export function nonceFromRefusal(json) {
+  const n = json?.nonce ?? json?.error?.details?.nonce;
+  return typeof n === "string" ? n : null;
+}
+
+function failure(res, fallback) {
+  const code = errorCodeOf(res.json);
+  if (res.status === 0) return { status: "unreachable", message: "could not reach the server" };
+  if (res.status === 429) return { status: "rate_limited", message: "the server asked us to slow down" };
+  if (code === "audience_mismatch") {
+    return { status: code, message: "the server answers to a different origin", expected: res.json?.expected_audience ?? null };
+  }
+  if (code && FAILURE_CODES.includes(code)) {
+    return { status: code, message: res.json?.message ?? code, nonce: nonceFromRefusal(res.json) };
+  }
+  return { status: fallback, message: `unexpected answer (HTTP ${res.status})` };
+}
+
+function recordRefusal(p, audience, state, expected = null) {
+  try {
+    updateMeta(p, (meta) => {
+      meta.last_refusal = meta.last_refusal ?? {};
+      if (state === "ok") delete meta.last_refusal[audience];
+      else meta.last_refusal[audience] = { state, expected };
+    });
+  } catch { /* status only */ }
+}
+
+// Returns {status:'ok', expires_at, file} or {status:<code>, message}.
+// opts.nonce: a fresh nonce already in hand (from /v1/device/token or a 401).
+// opts.force: skip the cache (after a data route said token_expired).
+export async function tokenFor(endpoint, installDir, opts = {}) {
+  const fetchImpl = opts.fetch ?? globalThis.fetch;
+  const now = opts.now ?? Date.now;
+  const audience = audienceOf(endpoint);
+  const p = paths(installDir);
+  const device = ensureDevice(installDir, audience);
+  if (!device.device_id) return { status: "device_unapproved", message: "this machine has not been approved at this server" };
+  if (!opts.force) {
+    const cached = readCache(p, audience, device.device_id);
+    if (cached && cached.expires_at - now() > REFRESH_MARGIN_MS) {
+      return { status: "ok", expires_at: cached.expires_at, file: p.tokenFor(audience) };
+    }
+  }
+  let nonce = opts.nonce ?? null;
+  if (!nonce) {
+    const res = await post(`${audience}/v1/token/nonce`, { device_id: device.device_id }, fetchImpl);
+    if (res.status !== 200 || typeof res.json?.nonce !== "string") return failure(res, "bad_response");
+    nonce = res.json.nonce;
+  }
+  const sig = signNonce(installDir, audience, device.device_id, nonce);
+  const res = await post(`${audience}/v1/token`, { device_id: device.device_id, nonce, audience, sig }, fetchImpl);
+  if (res.status !== 200 || typeof res.json?.access_token !== "string") {
+    const f = failure(res, "bad_response");
+    if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null);
+    return f;
+  }
+  const parsed = typeof res.json.expires_at === "string" ? Date.parse(res.json.expires_at) : NaN;
+  const expiresAt = Number.isFinite(parsed) ? parsed : now() + (Number(res.json.expires_in) || 0) * 1000;
+  writeAtomic(p.tokenFor(audience), JSON.stringify({
+    device_id: device.device_id, access_token: res.json.access_token, expires_at: expiresAt,
+  }));
+  recordRefusal(p, audience, "ok");
+  return { status: "ok", expires_at: expiresAt, file: p.tokenFor(audience) };
+}
+
+// Adopts a device_id the server returned at approval and fetches the first token
+// with the nonce that came with it.
+export async function adopt(endpoint, installDir, deviceId, nonce, opts = {}) {
+  const audience = audienceOf(endpoint);
+  const p = paths(installDir);
+  ensureDevice(installDir, audience);
+  updateMeta(p, (meta) => { meta.devices = { ...meta.devices, [audience]: deviceId }; });
+  return tokenFor(endpoint, installDir, { ...opts, nonce, force: true });
+}
+
+// Body fields for POST /v1/device/code (a first approval: both public keys).
+export function codeBody(installDir, { teamIds = [], machineName = null, envMarkers = null } = {}) {
+  const d = ensureDevice(installDir);
+  const body = { client_id: CLIENT_ID, machine_name: machineName ?? "machine", device_recipient: d.recipient, device_sign_key: d.sign_pub };
+  if (teamIds.length) body.team_ids = teamIds;
+  if (envMarkers) body.env_markers = envMarkers;
+  return body;
+}
+
+// Grant add for an existing device: no keys, a signed single-use nonce.
+export async function grantAddBody(endpoint, installDir, teamIds, opts = {}) {
+  const fetchImpl = opts.fetch ?? globalThis.fetch;
+  const audience = audienceOf(endpoint);
+  const device = ensureDevice(installDir, audience);
+  if (!device.device_id) return { status: "device_unapproved", message: "this machine has not been approved at this server" };
+  const res = await post(`${audience}/v1/token/nonce`, { device_id: device.device_id }, fetchImpl);
+  if (res.status !== 200 || typeof res.json?.nonce !== "string") return failure(res, "bad_response");
+  const nonce = res.json.nonce;
+  return {
+    status: "ok",
+    body: {
+      client_id: CLIENT_ID, device_id: device.device_id, nonce, audience, team_ids: teamIds,
+      sig: signGrantAdd(installDir, audience, device.device_id, nonce, teamIds),
+    },
+  };
+}
+
+// Status for `info <endpoint>`: never the token.
+export function infoFor(installDir, endpoint = null) {
+  const audience = endpoint ? audienceOf(endpoint) : null;
+  const p = paths(installDir);
+  if (!existsSync(p.sign)) return { device_id: null, token_valid_until: null, state: "ok", origin: null };
+  const d = ensureDevice(installDir, audience);
+  const cached = audience && d.device_id ? readCache(p, audience, d.device_id) : null;
+  const refusal = audience ? readMeta(p).last_refusal?.[audience] : null;
+  return {
+    device_id: d.device_id,
+    token_valid_until: cached && cached.expires_at > Date.now() ? new Date(cached.expires_at).toISOString() : null,
+    state: refusal?.state ?? "ok",
+    origin: refusal?.state === "audience_mismatch" ? refusal.expected ?? null : null,
+  };
+}
+
+// Forgets the device approved at one server: its id, the cached token and the last refusal.
+// The keys stay, so approving again needs no new identity.
+export function forgetDevice(installDir, endpoint) {
+  const audience = audienceOf(endpoint);
+  const p = paths(installDir);
+  if (!existsSync(p.meta)) return { status: "ok" };
+  updateMeta(p, (meta) => {
+    if (meta.devices) delete meta.devices[audience];
+    if (meta.last_refusal) delete meta.last_refusal[audience];
+  });
+  rmSync(p.tokenFor(audience), { force: true });
+  return { status: "ok" };
+}
+
+// Writes a curl config file holding only the Authorization header, mode 0600.
+// The caller adds it with a second -K, so the token is in no argv and no shell
+// variable.
+export async function writeCurlConfig(endpoint, installDir, outFile, opts = {}) {
+  const r = await tokenFor(endpoint, installDir, opts);
+  if (r.status !== "ok") return r;
+  const token = JSON.parse(readFileSync(r.file, "utf8")).access_token;
+  if (!/^[A-Za-z0-9._~+/=-]+$/u.test(token)) return { status: "bad_response", message: "the server issued a token with unexpected characters" };
+  writeAtomic(outFile, `header = "Authorization: Bearer ${token}"\n`);
+  return { status: "ok", expires_at: r.expires_at };
+}
+
+function out(value) { process.stdout.write(`${JSON.stringify(value)}\n`); }
+
+async function main(argv) {
+  const [command, ...rest] = argv;
+  const installDir = process.env.AGMSG_INSTALL_DIR ?? process.env.AGMSG_HOME;
+  const need = () => { if (!installDir) { out({ status: "error", message: "AGMSG_INSTALL_DIR is not set" }); process.exit(2); } return installDir; };
+  if (command === "info") {
+    out(infoFor(need(), rest[0] ?? null));
+  } else if (command === "keys") {
+    const b = codeBody(need());
+    out({ device_recipient: b.device_recipient, device_sign_key: b.device_sign_key });
+  } else if (command === "adopt") {
+    const r = await adopt(rest[0], need(), rest[1], rest[2]);
+    if (r.status === "ok") process.exit(0);
+    process.stdout.write(`${r.status}\n`);
+    process.exit(1);
+  } else if (command === "sign-grant") {
+    const r = await grantAddBody(rest[0], need(), rest.slice(1));
+    out(r);
+    process.exit(r.status === "ok" ? 0 : 1);
+  } else if (command === "token-file") {
+    const r = await tokenFor(rest[0], need());
+    out(r);
+    process.exit(r.status === "ok" ? 0 : 1);
+  } else if (command === "curl-config") {
+    const r = await writeCurlConfig(rest[0], need(), rest[1], { force: rest[2] === "--force", nonce: rest[3] });
+    out(r.status === "ok" ? { status: "ok" } : r);
+    process.exit(r.status === "ok" ? 0 : 1);
+  } else if (command === "forget") {
+    out(forgetDevice(need(), rest[0]));
+  } else if (command === "sign-epoch") {
+    // sign-epoch <team_id> <epoch> <key_id> <snapshot-file>
+    process.stdout.write(`${signEpoch(need(), rest[0], rest[1], rest[2], readFileSync(rest[3]))}\n`);
+  } else {
+    out({ status: "error", message: "usage: device-token.mjs info [endpoint]|keys|adopt <endpoint> <device_id> <nonce>|forget <endpoint>|sign-grant <endpoint> <team_id>...|token-file <endpoint>|curl-config <endpoint> <out-file> [--force [nonce]]|sign-epoch <team_id> <epoch> <key_id> <snapshot-file>" });
+    process.exit(2);
+  }
+}
+
+function isMain() {
+  // Through a symlinked path (macOS /var -> /private/var) the two spellings
+  // differ, so compare the real paths.
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+}
+
+if (isMain()) {
+  main(process.argv.slice(2)).catch((error) => {
+    out({ status: "error", message: String(error?.message ?? error) });
+    process.exit(1);
+  });
+}

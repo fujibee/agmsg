@@ -15,6 +15,7 @@ import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { ageExecutableVersion, CipherStateError, decryptConcurrency, openEnvelope,
   openRosterSnapshot, readNativeAgeIdentity, sealRosterSnapshot } from "./sync-cipher.mjs";
+import { nonceFromRefusal, signEpoch, tokenFor } from "./device-token.mjs";
 import { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
 import { MEMBER_JOINED_KIND, STORAGE_ROSTER_KINDS } from "./wire-kinds.mjs";
 export { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
@@ -1911,22 +1912,72 @@ export function requestIdentity(url, init = {}) {
 }
 
 export async function request(config, path, init = {}) {
-  // The data plane no longer authenticates per request — reaching the server is
-  // the permission (docs/design/remote-sync.md and the server's scopedTeamId).
-  // So request() carries no credential; it is now the same as requestPublic,
-  // kept as the name the pre-pull data-plane callers use.
-  return send(config, path, init, {});
+  return send(config, path, init);
 }
 
-// The pull routes carry no credential, for the reason /v1/connect has none:
-// reaching the server is the permission. Everything after the header -- the
-// protocol check, the binding validation, the retryable classification -- is
-// the same, so it is shared rather than written twice.
+// The pull routes take the same credential as every other route on a server
+// that issues one; on a server that does not (the open profile) there is no
+// device for it and nothing is sent.
 export async function requestPublic(config, path, init = {}) {
-  return send(config, path, init, {});
+  return send(config, path, init);
 }
 
-async function send(config, path, init, authHeaders) {
+// Stated stops from the token exchange. A refusal after the signature verified
+// says why, so the engine can tell "approve this machine again" from "removed".
+const AUTH_STOP = {
+  device_revoked: "this machine was removed from the account; it will not sync again until it is approved again",
+  device_expired: "this machine's approval expired from disuse; run `remote.sh reapprove <team>` to approve it again",
+  grant_missing: "this machine is not approved for this team; run `remote.sh reapprove <team>`",
+  audience_mismatch: "the server answers to a different origin than the one this machine signed for",
+  unauthenticated: "the server did not accept this machine's credential; run `remote.sh reapprove <team>`",
+};
+
+async function bearerFor(serverUrl, opts = {}) {
+  const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installDir) return {};
+  let result;
+  try {
+    result = await tokenFor(serverUrl, installDir, opts);
+  } catch (caught) {
+    // A key or storage failure is a stop with its reason. It never falls back
+    // to sending the request without a credential: only an install that holds
+    // no device for this server (device_unapproved) talks to it unauthenticated.
+    const error = new Error(
+      "this machine's device key or token file could not be used" +
+      `${caught && typeof caught.code === "string" ? ` (${caught.code})` : ""}; ` +
+      "nothing was sent. Check the files under run/device, or approve this machine again with `remote.sh reapprove <team>`.");
+    error.code = "device_key_unusable";
+    error.authStop = true;
+    error.retryable = false;
+    throw error;
+  }
+  if (result.status === "device_unapproved") return {};
+  if (result.status !== "ok") {
+    const error = new Error(AUTH_STOP[result.status] ?? `could not get an access token (${result.status})`);
+    error.code = result.status;
+    error.authStop = Object.hasOwn(AUTH_STOP, result.status);
+    error.retryable = !error.authStop;
+    throw error;
+  }
+  const cache = JSON.parse(readFileSync(result.file, "utf8"));
+  return { Authorization: `Bearer ${cache.access_token}` };
+}
+
+async function send(config, path, init) {
+  const authHeaders = await bearerFor(config.server_url);
+  try {
+    return await sendOnce(config, path, init, authHeaders);
+  } catch (error) {
+    if (error.status !== 401 || !authHeaders.Authorization) throw error;
+    // One retry, never a loop: an expired token carries the nonce for the next
+    // one; any other 401 gets one fresh token, and a refusal there is a stop.
+    const nonce = error.code === "token_expired" ? nonceFromRefusal(error.body) : null;
+    const fresh = await bearerFor(config.server_url, { force: true, nonce });
+    return sendOnce(config, path, init, fresh);
+  }
+}
+
+async function sendOnce(config, path, init, authHeaders) {
   const headers = {
     ...init.headers,
     "Agmsg-Protocol-Version": PROTOCOL,
@@ -2070,6 +2121,28 @@ export function validateErrorBinding(config, status, body) {
   if (claimsIdentity || (!preResolution && claimsProtocol)) validateBinding(config, body);
 }
 
+// A server that issues device credentials keeps its health probe open and does not say which
+// team exists. For a machine that holds a device there, the team is confirmed by an authenticated
+// team read instead: the answer carries the server's own binding (protocol, instance, team) and
+// send() refuses one that disagrees. A server that says nothing and a machine with no device
+// still end with team_id absent, which every caller treats as a disagreement.
+const TEAM_CONFIRM_TTL_MS = 5 * 60_000;
+const teamConfirmedUntil = new Map();
+
+export async function confirmTeamWithCredential(serverUrl, teamId, body) {
+  if (body.team_id !== undefined) return body;
+  const key = `${serverUrl}|${teamId}`;
+  if ((teamConfirmedUntil.get(key) ?? 0) > Date.now()) return { ...body, team_id: teamId };
+  const auth = await bearerFor(serverUrl);
+  if (!auth.Authorization) return body;
+  const capabilities = await send(
+    { server_url: serverUrl, remote_team_id: teamId, server_instance_id: body.server_instance_id },
+    "/v1/capabilities", {});
+  if (capabilities?.team_id !== teamId) return body;
+  teamConfirmedUntil.set(key, Date.now() + TEAM_CONFIRM_TTL_MS);
+  return { ...body, team_id: teamId };
+}
+
 // `teamId` is required, not optional: a health check that does not say which
 // team it is asking about cannot be answered per-team, and an edge that routes
 // by team would have to guess. Same header name as send() — one name for one
@@ -2115,7 +2188,7 @@ async function health(serverUrl, teamId) {
     error.retryable = response.status === 503;
     throw error;
   }
-  return body;
+  return confirmTeamWithCredential(serverUrl, teamId, body);
 }
 
 function validateBinding(config, body) {
@@ -5126,9 +5199,8 @@ export async function pullBootstrap(args, dependencies = {}) {
   // There is no connected binding yet, so this one call validates itself
   // rather than going through the checks the rest of the pull relies on.
   const pullStartedAt = Date.now();
-  // THE HOST, NEVER THE ENDPOINT. A hosted endpoint is `https://host/t/<token>`
-  // and that token IS the capability: anyone who reads it off a terminal, a
-  // screen share, or a pasted log can connect as this team. This line is the
+  // THE HOST, NEVER THE ENDPOINT: the host names the destination, and nothing
+  // after it belongs in a line people paste. This line is the
   // one people paste -- it exists because someone sat in front of a silent
   // command for 79 minutes and then wrote an issue about it.
   //
@@ -5377,9 +5449,14 @@ export async function resolveTeam(args) {
 
 async function publicGet(serverUrl, path) {
   let response;
+  const auth = await bearerFor(serverUrl);
+  const teamPath = /^\/v1\/teams\/([^/?]+)/u.exec(path);
   try {
     response = await requestIdentity(endpoint(serverUrl, path), {
-      headers: { "Agmsg-Protocol-Version": PROTOCOL, "Agmsg-Client-Version": clientVersion() },
+      headers: {
+        "Agmsg-Protocol-Version": PROTOCOL, "Agmsg-Client-Version": clientVersion(), ...auth,
+        ...(teamPath && auth.Authorization ? { "Agmsg-Team-ID": decodeURIComponent(teamPath[1]) } : {}),
+      },
       signal: AbortSignal.timeout(15_000),
     });
   } catch (error) {
@@ -5657,9 +5734,19 @@ export async function escrowEpochBody(args) {
     .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
   if (identityLines.length !== 1) throw new Error("the key file does not hold exactly one age identity");
   if (snapshot === undefined) snapshot = parseStrictJson(await readFile(resolve(args.snapshot), "utf8"));
-  process.stdout.write(`${canonicalJson({
-    epoch, key_id: keyId, recipient, identity: identityLines[0], snapshot,
-  })}\n`);
+  // The snapshot travels as base64 text of its canonical JSON so "the bytes as
+  // sent" is one thing: the device signs team id, epoch, key id and the sha256 of
+  // exactly these bytes, and the server hashes the same decoded bytes.
+  const snapshotBytes = Buffer.from(canonicalJson(snapshot), "utf8");
+  const fields = {
+    epoch, key_id: keyId, recipient, identity: identityLines[0], snapshot_b64: snapshotBytes.toString("base64"),
+  };
+  const teamId = args["team-id"];
+  const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (teamId !== undefined && installDir) {
+    fields.sig = signEpoch(installDir, teamId, epoch, keyId, snapshotBytes);
+  }
+  process.stdout.write(`${canonicalJson(fields)}\n`);
 }
 
 // Opens the answer of GET <address>/v1/keys/bundle with this machine's device

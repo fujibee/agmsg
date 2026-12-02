@@ -10,9 +10,11 @@ server is the permission, the same as the real one (docs/design/remote-sync.md).
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer, ThreadingMixIn
 
@@ -112,6 +114,43 @@ LIMIT_ROUTES = {"/v1/device/code": "device-code", "/v1/device/token": "device-to
                 "/v1/device/activate": "device-activate", "/v1/devices": "devices",
                 "/v1/keys/epochs": "key-epochs", "/v1/keys/bundle": "key-bundle"}
 DEVICE_SECRET = "mocksecret0123456789abcdef0123456789abcdef"
+# Accounts credential, as the contract pins it: a device is approved with both
+# public keys; a signed single-use nonce buys a 15-minute opaque access token.
+# Once a device has been approved here, every data route needs a live token.
+# MOCK_AUTHZ_EXPIRE_FIRST=1: the first data request with a token answers
+# token_expired (with a fresh nonce), then the token works again after a new exchange.
+AUTHZ = {"sign_key": "", "device_id": "", "nonces": {}, "tokens": {}, "token_posts": 0, "issued": 0,
+         "expired_answers": 0, "bad_signatures": 0, "last_token_body": None, "approved": False,
+         "expire_next": os.environ.get("MOCK_AUTHZ_EXPIRE_FIRST") == "1", "epoch_sig_ok": 0, "epoch_sig_bad": 0,
+         "last_epoch_sig": ""}
+# MOCK_AUTHZ_TOKEN_REFUSAL=device_revoked|device_expired|grant_missing: /v1/token answers it after verifying.
+AUTHZ_TOKEN_REFUSAL = os.environ.get("MOCK_AUTHZ_TOKEN_REFUSAL", "")
+AUTHZ_AUDIENCE = ""
+
+
+def b64url_decode(text):
+    import base64
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def ed25519_verify(public_key_b64url, message, signature_b64url):
+    """Verifies with Node's own crypto: the same primitive the client signs with.
+
+    The key and signature go in the environment, not argv: a base64url key can start with `-`,
+    and node would read that as an option."""
+    script = (
+        "const c=require('crypto');"
+        "const spki=Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),Buffer.from(process.env.MOCK_PUB,'base64url')]);"
+        "let m='';process.stdin.on('data',d=>m+=d);process.stdin.on('end',()=>{"
+        "process.exit(c.verify(null,Buffer.from(m,'binary'),c.createPublicKey({key:spki,format:'der',type:'spki'}),"
+        "Buffer.from(process.env.MOCK_SIG,'base64url'))?0:1)});")
+    try:
+        done = subprocess.run(["node", "-e", script], input=message, capture_output=True, timeout=20,
+                              env={**os.environ, "MOCK_PUB": public_key_b64url, "MOCK_SIG": signature_b64url})
+        return done.returncode == 0
+    except Exception:
+        return False
+
 DEVICE_STATE = {"codes": 0, "polls": 0, "activations": 0, "bad_activations": 0, "failed_activations": 0,
                 "last_code_body": None}
 
@@ -372,16 +411,40 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _authz_gate(self):
+        """Once a device is approved here, every data route needs a live token."""
+        if not AUTHZ["approved"]:
+            return False
+        path = self.path
+        if not path.startswith("/v1/") or path.startswith(("/v1/health", "/v1/device/", "/v1/token")):
+            return False
+        header = self.headers.get("Authorization", "")
+        token = header[len("Bearer "):] if header.startswith("Bearer ") else ""
+        if AUTHZ["expire_next"] and token in AUTHZ["tokens"]:
+            AUTHZ["expire_next"] = False
+            AUTHZ["tokens"].pop(token, None)
+            AUTHZ["expired_answers"] += 1
+            nonce = "mocknonce" + secrets.token_hex(16)
+            AUTHZ["nonces"][nonce] = time.time() + 60
+            self._send_json(401, {"error": {"code": "token_expired", "message": "token expired", "details": {"nonce": nonce}}})
+            return True
+        if token not in AUTHZ["tokens"] or AUTHZ["tokens"][token] < time.time():
+            self._send_json(401, {"error": {"code": "unauthenticated", "message": "unauthenticated"}})
+            return True
+        return False
+
     def do_GET(self):
         self._strip_capability_prefix()
         if self._limit_refusal():
+            return
+        if self._authz_gate():
             return
         # Declared for the whole method: /_test/health-team assigns it, and
         # Python requires the declaration to precede the first mention anywhere
         # in the function — including the read in the /v1/health branch below.
         global HEALTH_TEAM_ID, CONNECT_SERVER_ID, DROP_NEXT_CONNECT, FAIL_NEXT, LAST_CLIENT_VERSION
         global DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY
-        if DATA_STATUS and self.via_capability:
+        if DATA_STATUS and (self.via_capability or self.headers.get("Authorization", "").startswith("Bearer ")):
             if DATA_BODY == "text":
                 self._send_raw(int(DATA_STATUS), "denied")
             else:
@@ -413,12 +476,19 @@ class Handler(BaseHTTPRequestHandler):
                 "server_instance_id": CONNECT_SERVER_ID,
                 "team_id": team_id,
             }
+            # The accounts profile keeps its health probe open and says nothing about teams, so a
+            # server listing device-approval does the same (unless a test forces a team).
+            if "device-approval" in FEATURES and not HEALTH_TEAM_ID:
+                del health["team_id"]
             if FEATURES:
                 health["features"] = FEATURES
             self._send_json(200, health)
             return
         if self.path == "/_test/device-state":
             self._send_json(200, DEVICE_STATE)
+            return
+        if self.path == "/_test/authz-state":
+            self._send_json(200, {k: v for k, v in AUTHZ.items() if k not in ("tokens", "nonces")})
             return
         if self.path == "/_test/escrow-state":
             self._send_json(200, {k: v for k, v in ESCROW.items() if k != "epochs"} | {
@@ -808,6 +878,8 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         if self._limit_refusal():
             return
+        if self._authz_gate():
+            return
 
         # Before routing, on purpose. A capability endpoint is
         # `https://host/t/<token>`, so every request path arrives with that
@@ -824,15 +896,22 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._send_json(400, {"error": "bad_request"})
                 return
+            body = DEVICE_STATE["last_code_body"]
             # An older server refuses a field it does not know.
-            if "env_markers" in DEVICE_STATE["last_code_body"] and "env-markers" not in FEATURES:
+            if "env_markers" in body and "env-markers" not in FEATURES:
                 self._send_json(400, {"error": "bad_request"})
                 return
+            if "device_id" not in body and (not body.get("device_recipient") or not body.get("device_sign_key")):
+                self._send_json(400, {"error": "device_keys_required",
+                                      "message": "this server needs a newer agmsg: update agmsg and run the command again"})
+                return
+            if "device_id" not in body:
+                ESCROW["device_pubkey"] = body["device_recipient"]
+                AUTHZ["sign_key"] = body["device_sign_key"]
             self._send_json(200, {
                 "device_code": "mockdevicecode",
                 "user_code": "ABCD-2345",
                 "verification_uri": "http://approve.example/device",
-                "verification_uri_complete": "http://approve.example/device?user_code=ABCD-2345",
                 "expires_in": 60,
                 "interval": DEVICE_INTERVAL,
             })
@@ -851,37 +930,60 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "machine_exists"})
                     return
                 DEVICE_MINTED.add(name)
-            host = self.headers.get("Host", "127.0.0.1")
-            answer = {
-                "capability_url": "http://%s/t/%s" % (host, DEVICE_SECRET),
-                "machine_name": "mock",
-                "scope": "login",
-            }
+            last = DEVICE_STATE.get("last_code_body") or {}
+            grant_add = "device_id" in last
+            AUTHZ["approved"] = True
+            AUTHZ["device_id"] = last["device_id"] if grant_add else "mock-device"
+            if not grant_add:
+                ESCROW["registrations"] += 1
+            nonce = "mocknonce" + secrets.token_hex(16)
+            AUTHZ["nonces"][nonce] = time.time() + 60
+            answer = {"device_id": AUTHZ["device_id"], "nonce": nonce}
+            if grant_add:
+                # A grant add changes no keys and hands back the same device.
+                AUTHZ["grant_adds"] = AUTHZ.get("grant_adds", 0) + 1
+                AUTHZ["last_grant_team_ids"] = last.get("team_ids")
+                answer["team_ids"] = last.get("team_ids")
             if DEVICE_TOKEN_TEAM_ID:
                 answer["team_id"] = DEVICE_TOKEN_TEAM_ID
             if DEVICE_TOKEN_TEAM_NAME:
                 answer["team_name"] = DEVICE_TOKEN_TEAM_NAME
             self._send_json(200, answer)
             return
-        if self.path == "/v1/devices":
-            if self.headers.get("Authorization", "") != "Bearer " + DEVICE_SECRET:
-                self._send_json(401, {"error": "unauthenticated"})
-                return
+        if self.path == "/v1/token/nonce":
+            nonce = "mocknonce" + secrets.token_hex(16)
+            AUTHZ["nonces"][nonce] = time.time() + 60
+            self._send_json(200, {"nonce": nonce, "expires_in": 60})
+            return
+        if self.path == "/v1/token":
+            AUTHZ["token_posts"] += 1
             try:
                 body = json.loads(raw)
             except Exception:
                 self._send_json(400, {"error": "bad_request"})
                 return
-            if sorted(body) != ["device_pubkey", "label", "team_id"]:
-                self._send_json(400, {"error": "bad_request"})
+            AUTHZ["last_token_body"] = {k: v for k, v in body.items() if k != "sig"}
+            host = self.headers.get("Host", "127.0.0.1")
+            audience = "http://" + host.lower()
+            nonce = body.get("nonce", "")
+            expiry = AUTHZ["nonces"].pop(nonce, 0)
+            message = ("agmsg-token-v1\n%s\n%s\n%s" % (body.get("audience", ""), body.get("device_id", ""), nonce)).encode()
+            if (not AUTHZ["approved"] or body.get("device_id") != AUTHZ["device_id"] or expiry < time.time()
+                    or not ed25519_verify(AUTHZ["sign_key"], message, body.get("sig", ""))):
+                AUTHZ["bad_signatures"] += 1
+                self._send_json(401, {"error": "unauthenticated"})
                 return
-            ESCROW["registrations"] += 1
-            ESCROW["last_registration"] = body
-            if ESCROW["device_pubkey"] and ESCROW["device_pubkey"] != body["device_pubkey"] and not ESCROW_DEVICE_REPLACE:
-                self._send_json(409, {"error": "device_key_mismatch"})
+            if body.get("audience") != audience:
+                self._send_json(401, {"error": "audience_mismatch", "expected_audience": audience})
                 return
-            ESCROW["device_pubkey"] = body["device_pubkey"]
-            self._send_json(201, {"device_id": "mock-device"})
+            if AUTHZ_TOKEN_REFUSAL:
+                self._send_json(401, {"error": AUTHZ_TOKEN_REFUSAL, "message": "refused by the fixture"})
+                return
+            token = "mocktok" + secrets.token_hex(20)
+            AUTHZ["tokens"][token] = time.time() + 900
+            AUTHZ["issued"] += 1
+            self._send_json(200, {"access_token": token, "expires_in": 900,
+                                  "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 900))})
             return
         if self.path == "/v1/keys/epochs":
             ESCROW["epoch_posts"] += 1
@@ -894,6 +996,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "bad_request"}})
                 return
             ESCROW["last_epoch_body_keys"] = sorted(body)
+            # Strict body, as the contract pins it: the snapshot is base64 text of the
+            # bytes the device signed, and an object-valued `snapshot` is refused.
+            allowed = {"epoch", "key_id", "identity", "recipient", "snapshot_b64", "sig"}
+            if "snapshot" in body or not set(body) <= allowed or not isinstance(body.get("snapshot_b64"), str):
+                self._send_json(400, {"error": {"code": "bad_request"}})
+                return
+            import base64
+            try:
+                snapshot_bytes = base64.b64decode(body["snapshot_b64"], validate=True)
+                body["snapshot"] = json.loads(snapshot_bytes)
+            except Exception:
+                self._send_json(400, {"error": {"code": "bad_request"}})
+                return
+            if AUTHZ["approved"]:
+                signed = ("agmsg-epoch-v1\n%s\n%s\n%s\n%s" % (
+                    self.headers.get("Agmsg-Team-ID", ""), body.get("epoch"), body.get("key_id"),
+                    hashlib.sha256(snapshot_bytes).hexdigest())).encode()
+                if ed25519_verify(AUTHZ["sign_key"], signed, body.get("sig", "")):
+                    AUTHZ["epoch_sig_ok"] += 1
+                else:
+                    AUTHZ["epoch_sig_bad"] += 1
+                    self._send_json(403, {"error": {"code": "signature_invalid"}})
+                    return
             if ESCROW_EXISTS and not ESCROW["epochs"]:
                 ESCROW["epochs"].append(body)
             for existing in ESCROW["epochs"]:
@@ -911,19 +1036,6 @@ class Handler(BaseHTTPRequestHandler):
             ESCROW["epochs"].append(body)
             self._send_json(201, {"status": "registered", "epoch": body["epoch"]})
             return
-        if self.path == "/v1/device/activate":
-            if self.headers.get("Authorization", "") != "Bearer " + DEVICE_SECRET:
-                DEVICE_STATE["bad_activations"] += 1
-                self._send_json(401, {"error": "unauthenticated"})
-                return
-            if DEVICE_ACTIVATE_STATUS:
-                DEVICE_STATE["failed_activations"] += 1
-                self._send_json(int(DEVICE_ACTIVATE_STATUS), {"error": "unavailable"})
-                return
-            DEVICE_STATE["activations"] += 1
-            self._send_json(200, {"status": "active"})
-            return
-
         if self.path == "/v1/messages":
             try:
                 messages = json.loads(raw).get("messages", [])
