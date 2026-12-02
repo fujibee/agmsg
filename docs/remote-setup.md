@@ -217,16 +217,27 @@ address. A server says so in the `features` array of its unauthenticated
 When `device-approval` is listed, `connect` and `pull` do this and the rest of
 the command is unchanged:
 
-1. The client asks the server to open an approval and prints one URL and a
-   short code. Open the URL, check the code, approve.
-2. The server answers with the address this machine uses from then on. It is a
-   capability: whoever holds it can act as this machine. It is saved in a file
-   only you can read, recorded in the team's binding, and never printed.
-3. `connect` registers the team as usual, with its whole roster.
-4. `pull` needs no `--team-id`: when the approval is bound to one team, the
-   server names it (id and name together) in its answer and `pull` uses that id.
-   A server that does not name a team gets the usual look-up by name, and
-   `--team-id` given on the command line always wins.
+1. The client makes this machine's own keys (one for opening what is sealed to it, one for signing) and asks the server to open an approval. It prints a web address and a short code.
+2. Open the address and type the code. The approval page shows what you are about to allow: the machine's name, where the request came from (address and rough location), the time, the environment the machine reported, and the fingerprints of the two keys the machine sent. Check that they are the machine in front of you, then approve. The code is not carried in the address, so approving always means typing it.
+3. The server records the machine together with its keys and hands the client nothing secret. From then on the client proves it is this machine by signing a one-time challenge with its signing key, and gets a short-lived access token (about 15 minutes) for the requests it makes. The token is kept in a file only you can read, renewed on its own, and never printed. A copied token is useless once it expires, and the signing key never leaves the machine.
+4. `connect` registers the team as usual, with its whole roster.
+5. `pull` needs no `--team-id`: when the approval is bound to one team, the server names it (id and name together) in its answer and `pull` uses that id. A server that does not name a team gets the usual look-up by name, and `--team-id` given on the command line always wins.
+
+There is one approved machine per agmsg install (per `--cmd` name), shared by every team that install syncs; a second install on the same computer is a separate machine and is approved on its own. Connecting or pulling another team on an approved machine asks for approval to add that team, and does not make new keys.
+
+### What an approved machine can reach
+
+A machine reaches the teams it was approved for, and only through its access token. Today a server grants all of the account's teams to every approved machine. Its sealed key bundles open only with its own device key. The tokens of one machine do not cancel each other: the sync engine, `send`, `inbox`, `fetch` and `status` can all hold one at the same time.
+
+### Approving again
+
+Machines connected by an earlier release hold a credential this release no longer accepts. After the upgrade each of them stops with a line that says so, and is approved again with `remote.sh reapprove <team>` (the same approval as above). Only the credential is replaced: the team's binding, cursors, queued messages, read state and installed keys stay as they are, and nothing needs to be pulled again.
+
+A machine that has not been used for about 90 days is treated the same way and is approved again; there is no other expiry.
+
+### Removing a machine
+
+An owner removes a machine from the approval page or the server's device list. A removed machine stops for good: its token stops working and it cannot ask for a new one, and the client says so and does not retry. Removing a machine does not rotate the team's key. Keys the machine already fetched stay with it, so whatever it could read before it can still read. If you want later messages to be unreadable to it, rotating the key is your own choice (`key.sh rotate <team>`); nothing rotates it for you.
 
 ### When the server keeps a copy of the team key
 
@@ -239,7 +250,7 @@ A server that lists `key-escrow` in its `features` keeps a wrapped copy of a tea
 
 
 If anything fails after you approved and before the binding is recorded, the
-local team is untouched and still works, the approved address is kept, and
+local team is untouched and still works, the approval is kept, and
 running the same command again does not ask you to approve again. A denied or
 expired approval changes nothing.
 
