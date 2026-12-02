@@ -1026,6 +1026,21 @@ _remote_credential_say() {
   esac
 }
 
+# _remote_default_sync_kind -> fetch on an always-on host (the terminal recorded for this install is
+# a host terminal, host=1 in its manifest), engine everywhere else. --sync overrides it.
+_remote_default_sync_kind() {
+  local t="" conf line
+  IFS= read -r t < "$SKILL_DIR/run/install-terminal" 2>/dev/null || true
+  case "$t" in ''|*[!a-z0-9-]*) echo engine; return 0 ;; esac
+  conf="$SCRIPT_DIR/drivers/terminals/$t/terminal.conf"
+  if [ -f "$conf" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ "$line" = "host=1" ] && { echo fetch; return 0; }
+    done < "$conf"
+  fi
+  echo engine
+}
+
 # _remote_old_binding <team> succeeds when the team is bound by an address that still carries a
 # path (the form of an earlier credential scheme) and holds no approved device at that server:
 # the server answers such a binding with 404 until this machine is approved again.
@@ -2094,7 +2109,7 @@ _remote_resolve_team_id() {
 
 # The other half of connect: this machine takes a team it does not have.
 cmd_pull() {
-  local endpoint="" team_id="" team="" sync_kind="engine" positional=()
+  local endpoint="" team_id="" team="" sync_kind="" positional=() orig_args=("$@")
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
@@ -2108,6 +2123,7 @@ cmd_pull() {
       *) positional+=("$1"); shift ;;
     esac
   done
+  [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
   : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--team-id <uuid>] [--sync fetch|engine] <team>}"
   _remote_validate_endpoint "$endpoint" || exit 1
@@ -2246,6 +2262,14 @@ cmd_pull() {
     local refused_code=""
     if [ -n "$failure_file" ] && [ -s "$failure_file" ]; then IFS= read -r refused_code < "$failure_file" || true; fi
     [ -z "$failure_file" ] || rm -f "$failure_file"
+    if [ "$refused_code" = 404 ] && [ "$device_pulled" -eq 1 ] && [ -z "${AGMSG_PULL_GRANT_TRIED:-}" ]; then
+      # The machine is approved but the team is not allowed for it yet: ask for that now (the
+      # owner approves in the browser), then run this same pull again once.
+      echo "agmsg: this machine is not allowed to use that team yet; asking for it now." >&2
+      if bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$(_remote_endpoint_display "$device_origin")" --team-id "$team_id" "$team" >/dev/null; then
+        AGMSG_PULL_GRANT_TRIED=1 exec bash "$SCRIPT_DIR/remote.sh" pull "${orig_args[@]}"
+      fi
+    fi
     if [ "$refused_code" = 404 ] && [ "$device_pulled" -eq 1 ]; then
       echo "agmsg: this machine is approved at $(_remote_endpoint_display "$device_origin"), but the server has no team with that id for it." >&2
       echo "  If the team exists, it has not been allowed for this machine yet. Allow it, then pull again:" >&2
@@ -3602,7 +3626,7 @@ cmd_connect() {
   # the permission (docs/design/remote-sync.md). The team_id and every
   # member_id were minted locally at team creation; the server records what it
   # is sent and never originates a team.
-  local endpoint="" team="" e2ee=0 with_history="" sync_kind="engine" positional=()
+  local endpoint="" team="" e2ee=0 with_history="" sync_kind="" positional=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
@@ -3616,6 +3640,7 @@ cmd_connect() {
       *) positional+=("$1"); shift ;;
     esac
   done
+  [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
   : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--e2ee] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
   # Decided by the address alone, before any request, for --e2ee too: sealed
