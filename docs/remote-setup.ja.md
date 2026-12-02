@@ -251,6 +251,16 @@ connectとpullが同期エンジンをすでに起動している。数秒待っ
 - 通らない場合、Linux でない場合、または systemd のシステムマネージャーに届かない場合(sudo はあるが systemd のないコンテナなど): sudo もシステムユニットも使いません。ホスト自身のスケジューラが、5 分以内の間隔で `agmsg daemon start` を実行します。agmsgd が止まっていれば起動し、受信箱は読みません。
 - どちらにも当てはまらず、マシンに届くスケジューラもないホスト(作り直されるコンテナで、ジョブ実行の仕組みがない場合): エージェントが毎セッションの最初に `agmsg daemon start` を実行します。メッセージは、コンテナと agmsgd が動いている間はすぐに届き、そうでなければこれを実行する次のセッションで届きます。
 
+スケジューラのジョブは、独自の(多くは最小限の)`PATH` で動きます。cron の既定では `node` や `sqlite3` が見つからないホストが多いので、行の中で `PATH` を設定します。cron の例:
+
+```
+*/5 * * * * PATH=/usr/local/bin:/usr/bin:/bin:$HOME/bin:$HOME/.local/bin ~/.agents/skills/agmsg/scripts/agmsg daemon start
+```
+
+`PATH` の値は、そのホストで `node` と `sqlite3` があるディレクトリに置き換えます(`command -v node sqlite3` で分かります)。
+
+muse の起こす仕組み(wake hook)があるホストでは、フックはそのホストで type `muse` として登録されたメンバーだけを起こします。そのホストのメンバーは type `muse` で join します(`join.sh <team> <名前> muse "$(pwd)"`)。
+
 どちらの場合も、このようなホストで同期エンジンを手で起動しないでください。オンデマンドのチームには不要です。
 
 ## 追補: エンドツーエンド暗号化
