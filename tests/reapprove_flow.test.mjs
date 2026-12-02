@@ -93,6 +93,16 @@ test('reapprove sends the device keys, shows the address and code, adopts the an
   assert.match(result.stdout, /approved again/);
 });
 
+test('reapprove clears the refusal the engine recorded before the approval', async (t) => {
+  const server = await approvalServer(t);
+  const box = install(t, server.origin);
+  const refusal = path.join(box.root, 'run', 'remote-sync.alpha.refusal.json');
+  writeFileSync(refusal, JSON.stringify({ type: 'sync_refusal', status: 404, code: 'unknown-error', at: '2026-12-02T00:00:00Z', endpoint_host: '127.0.0.1' }));
+  const result = await run(box, ['reapprove', 'alpha', '--machine-name', 'laptop']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!existsSync(refusal), 'the old refusal is gone once the machine is approved again');
+});
+
 test('reapprove omits env_markers when the server does not list the feature', async (t) => {
   const server = await approvalServer(t, { features: ['device-approval'] });
   const box = install(t, server.origin);

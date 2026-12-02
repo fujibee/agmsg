@@ -5413,8 +5413,16 @@ export async function resolveTeam(args) {
   if (!serverUrl) throw new Error("endpoint is required");
   const name = args.name ?? "";
   if (!name) throw new Error("name is required");
-  const body = await publicGet(serverUrl,
-    `/v1/teams?name=${encodeURIComponent(name)}`);
+  let body;
+  try {
+    body = await publicGet(serverUrl, `/v1/teams?name=${encodeURIComponent(name)}`);
+  } catch (error) {
+    // A server that has no name lookup answers 404 for the route. That is not
+    // "no such team" (an empty candidate list is a 200) and not weather, so it
+    // gets its own fixed line, which pull turns into the retry instructions.
+    if (error.status === 404) throw new Error("this server cannot look up teams by name");
+    throw error;
+  }
   // Nothing here is trusted. One candidate's team_id becomes this machine's
   // team identity; several are printed for an operator to read. Both happen
   // before a local team exists, so a bad answer has to stop the command rather

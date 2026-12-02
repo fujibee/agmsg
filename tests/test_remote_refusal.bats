@@ -58,6 +58,32 @@ write_refusal() {
   refute grep -qi 'plan' <<<"$output"
 }
 
+# Re-point the binding at an address that carries a path, the form an earlier credential
+# scheme stored.
+bind_old_scheme() {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "SELECT json_set('$escaped', '\$.remote_binding.endpoint', 'https://sync.example.test/t/oldcapability');")"
+  printf '%s\n' "$updated" > "$cfg"
+}
+
+@test "status: a 404 on an old-scheme binding says this machine must be approved again, with the command" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  printf '%s' "$output" | grep -q 'approved again on that server: remote.sh reapprove testteam'
+  refute grep -q 'oldcapability' <<<"$output"
+}
+
+@test "status: a 404 on a binding that holds only the server address keeps the plain refusal line" {
+  write_refusal 404 unknown-error
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  refute grep -q 'reapprove' <<<"$output"
+}
+
 @test "status repeats a status this protocol never enumerated" {
   # BY CLASS, NOT BY NUMBER. A self-hosted server may refuse for its own
   # reasons with a code nothing here has heard of, and the answer must survive

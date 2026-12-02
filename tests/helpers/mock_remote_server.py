@@ -749,6 +749,10 @@ class Handler(BaseHTTPRequestHandler):
             bad = os.environ.get("MOCK_LOOKUP_BAD", "")
             if bad and wanted:
                 poison = "\x1b[2K\rMARKER-INJECTED"
+                if bad == "not_found":
+                    # A server with no name lookup: the route itself is unknown.
+                    self._send_json(404, {"error": {"code": "not-found"}})
+                    return
                 if bad == "http_error":
                     # Not a 200 with a bad body -- a non-2xx answer whose
                     # error.code itself carries the marker. The negative
