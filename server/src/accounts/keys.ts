@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Pool, PoolClient } from "pg";
+import { createHash } from "node:crypto";
 import { v7 as uuidv7 } from "uuid";
 import { z } from "zod";
 import { AGE_IDENTITY, AGE_RECIPIENT, recipientOfIdentity, sealToRecipient } from "../age.js";
@@ -9,14 +10,15 @@ import { listEpochs } from "../escrow-store.js";
 import type { EscrowBackend } from "../escrow.js";
 import { ProtocolError } from "../errors.js";
 import { liftFencesBefore } from "../fence.js";
-import { resolveSecret } from "./capability.js";
+import { callerOf } from "./scope.js";
+import { verifyEd25519 } from "./token.js";
 
-// A device's escrowed team key, over the capability URL:
-//   POST <capability>/v1/keys/epochs   register the epoch a device generated
-//   GET  <capability>/v1/keys/bundle   every retained epoch, sealed to the caller
-// Both need a registered device recipient (POST /v1/devices). A key is only
-// ever released sealed to a recipient the caller registered; the server never
-// returns a private identity in the clear.
+// A device's escrowed team key, with the device's Bearer access token:
+//   POST /v1/keys/epochs   register the epoch a device generated, signed by the device key
+//   GET  /v1/keys/bundle   every retained epoch, sealed to the caller
+// A key is only ever released sealed to the recipient bound when the device was approved; the server
+// never returns a private identity in the clear. The epoch body carries the snapshot as base64 text
+// (snapshot_b64) and a signature over those exact bytes.
 
 const KEY_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const MAX_EPOCH = 2_147_483_647;
@@ -27,15 +29,26 @@ const epochBody = z.object({
   key_id: z.string(),
   identity: z.string(),
   recipient: z.string(),
-  snapshot: z.record(z.string(), z.unknown()),
+  snapshot_b64: z.string(),
+  sig: z.string(),
 }).strict();
+
+const SIG = /^[A-Za-z0-9_-]{86}$/u;
+const STD_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/u;
+
+// What the device signed: fixed bytes naming the team, epoch and key, and the digest of the snapshot
+// bytes exactly as sent.
+function epochSigningBytes(teamId: string, epoch: number, keyId: string, snapshotBytes: Buffer): Buffer {
+  return Buffer.from(
+    `agmsg-epoch-v1\n${teamId}\n${epoch}\n${keyId}\n${createHash("sha256").update(snapshotBytes).digest("hex")}`, "utf8");
+}
 
 function refuse(status: number, code: string, message: string): ProtocolError {
   return new ProtocolError(status, code, message);
 }
 
 const badRequest = () => refuse(400, "bad_request", "request is not valid");
-const forbidden = () => refuse(403, "forbidden", "this device has not registered a key");
+const signatureInvalid = () => refuse(403, "signature_invalid", "the signature does not verify for this device");
 
 function requireProtocol(request: FastifyRequest): void {
   if (request.headers["agmsg-protocol-version"] !== "1") {
@@ -44,7 +57,7 @@ function requireProtocol(request: FastifyRequest): void {
   }
 }
 
-type Caller = { deviceId: string; teamId: string; recipient: string };
+type Caller = { deviceId: string; teamId: string; recipient: string; signKey: string };
 
 export function registerKeyRoutes(
   app: FastifyInstance,
@@ -57,19 +70,20 @@ export function registerKeyRoutes(
     void reply.header("Cache-Control", "no-store");
   });
 
-  // The scope in front of this already resolved the capability and the team.
-  // What is checked here is what only a key route needs: escrow is switched on,
-  // and the device registered a recipient.
+  // The Bearer scope in front of this already resolved the token, the device and the team.
+  // What is checked here is what only a key route needs: escrow is switched on, and the device row
+  // carries the recipient and signing key bound at approval.
   async function caller(request: FastifyRequest): Promise<Caller & { backend: EscrowBackend }> {
     requireProtocol(request);
     if (escrow === null) throw refuse(503, "escrow_unavailable", "key escrow is not configured on this server");
-    const device = await resolveSecret(pool, (request.params as { secret?: string }).secret ?? "");
-    if (!device) throw refuse(401, "unauthenticated", "capability URL is not valid");
-    const { rows } = await pool.query<{ device_pubkey: string | null }>(
-      `SELECT device_pubkey FROM devices WHERE device_id = $1`, [device.deviceId]);
+    const device = callerOf(request);
+    if (!device) throw refuse(401, "unauthenticated", "credential is not valid");
+    const { rows } = await pool.query<{ device_pubkey: string | null; device_sign_key: string | null }>(
+      `SELECT device_pubkey, device_sign_key FROM devices WHERE device_id = $1`, [device.deviceId]);
     const recipient = rows[0]?.device_pubkey ?? null;
-    if (recipient === null) throw forbidden();
-    return { ...device, recipient, backend: escrow };
+    const signKey = rows[0]?.device_sign_key ?? null;
+    if (recipient === null || signKey === null) throw refuse(401, "unauthenticated", "credential is not valid");
+    return { ...device, recipient, signKey, backend: escrow };
   }
 
   // Locks the caller's device row and checks it is still live, inside the
@@ -82,7 +96,7 @@ export function registerKeyRoutes(
       `SELECT 1 FROM devices
         WHERE device_id = $1 AND activated_at IS NOT NULL AND revoked_at IS NULL FOR ${mode}`,
       [deviceId]);
-    if (rowCount === 0) throw refuse(401, "unauthenticated", "capability URL is not valid");
+    if (rowCount === 0) throw refuse(401, "unauthenticated", "credential is not valid");
   }
 
   app.post("/v1/keys/epochs", async (request, reply) => {
@@ -90,13 +104,26 @@ export function registerKeyRoutes(
     const parsed = epochBody.safeParse(request.body);
     if (!parsed.success) throw badRequest();
     const body = parsed.data;
+    if (!SIG.test(body.sig) || !STD_BASE64.test(body.snapshot_b64)) throw badRequest();
+    const snapshotBytes = Buffer.from(body.snapshot_b64, "base64");
+    let snapshot: Record<string, unknown>;
+    try {
+      const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(snapshotBytes)) as unknown;
+      if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("not an object");
+      snapshot = value as Record<string, unknown>;
+    } catch { throw badRequest(); }
+    // The signature covers the snapshot bytes exactly as sent, so a re-serialised or altered snapshot
+    // fails here whatever its content is.
+    if (!verifyEd25519(who.signKey, epochSigningBytes(who.teamId, body.epoch, body.key_id, snapshotBytes), body.sig)) {
+      throw signatureInvalid();
+    }
     if (body.epoch < 1 || body.epoch > MAX_EPOCH) throw refuse(422, "epoch_invalid", "epoch is out of range");
     if (!KEY_ID.test(body.key_id)) throw refuse(422, "key_id_invalid", "key_id is not valid");
     if (!AGE_RECIPIENT.test(body.recipient)) throw refuse(422, "recipient_invalid", "recipient is not an age recipient");
     if (!AGE_IDENTITY.test(body.identity) || (await recipientOfIdentity(body.identity)) !== body.recipient) {
       throw refuse(422, "identity_mismatch", "identity does not belong to the recipient");
     }
-    if (body.snapshot.epoch_revision !== String(body.epoch - 1)) {
+    if (snapshot.epoch_revision !== String(body.epoch - 1)) {
       throw refuse(422, "snapshot_mismatch", "snapshot does not belong to this epoch");
     }
     const epoch = BigInt(body.epoch);
@@ -112,7 +139,7 @@ export function registerKeyRoutes(
       if (existing) return { status: 200 as const, row: existing };
       const previous = rows.find((row) => row.epoch === epoch - 1n);
       if (epoch > 1n && !previous) throw refuse(422, "previous_epoch_missing", "the previous epoch is not registered");
-      if (previous && body.snapshot.previous_snapshot_sha256 !== snapshotDigest(previous.snapshot)) {
+      if (previous && snapshot.previous_snapshot_sha256 !== snapshotDigest(previous.snapshot)) {
         throw refuse(422, "snapshot_mismatch", "snapshot does not extend the previous epoch");
       }
       if (rows.some((row) => row.keyId === body.key_id)) {
@@ -120,10 +147,10 @@ export function registerKeyRoutes(
       }
       await client.query(
         `INSERT INTO team_key_epochs
-           (team_id, epoch, wrap_kind, key_ref, wrapped_key, recipient, key_id, snapshot)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
+           (team_id, epoch, wrap_kind, key_ref, wrapped_key, recipient, key_id, snapshot, snapshot_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)`,
         [who.teamId, epoch.toString(), who.backend.kind, who.backend.keyRef, wrapped,
-          body.recipient, body.key_id, JSON.stringify(body.snapshot)],
+          body.recipient, body.key_id, JSON.stringify(snapshot), snapshotBytes],
       );
       // Publishing the next epoch ends the pause a device removal put on any
       // earlier epoch, in this same transaction.

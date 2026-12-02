@@ -10,7 +10,7 @@ import type { Pool } from "pg";
 import { ZodError, z } from "zod";
 import { originFeatures, teamFeatures } from "./accounts/features.js";
 import { registerDeviceRoutes } from "./accounts/routes.js";
-import { registerCapabilityScope, redactSecretPath } from "./accounts/scope.js";
+import { registerBearerScope } from "./accounts/scope.js";
 import type { Config } from "./config.js";
 import type { EscrowBackend } from "./escrow.js";
 import { limitsFor } from "./limits.js";
@@ -43,8 +43,6 @@ import {
 const emptyQuerySchema = z.object({}).strict();
 const teamParamsSchema = z.object({ teamId: uuidV7Schema }).strict();
 
-// The route params also carry the capability secret when mounted under
-// /t/:secret; only the team id is this route's own.
 function teamParams(request: FastifyRequest): z.infer<typeof teamParamsSchema> {
   return teamParamsSchema.parse({ teamId: (request.params as { teamId?: unknown }).teamId });
 }
@@ -114,12 +112,11 @@ export function createApp(
         censor: "[REDACTED]",
       },
       serializers: {
-        // A device's secret is a path segment (/t/<secret>/v1/...), so the
-        // default request record would write a credential into every line.
+        // No credential rides in the URL; the Authorization header is redacted above.
         req(request: FastifyRequest) {
           return {
             method: request.method,
-            url: redactSecretPath(request.url),
+            url: request.url,
             host: request.host,
             remoteAddress: request.ip,
           };
@@ -134,9 +131,9 @@ export function createApp(
   enforceDefaultDeny(app, config.profile);
 
   if (config.profile === "accounts") {
-    // No bare /v1 data route exists here: a device reaches the data plane only
-    // through its capability URL. Health stays open at the origin, because it is
-    // the probe a client reads before it has any credential.
+    // A device reaches the data plane only with a Bearer access token (the scope in
+    // accounts/scope.ts). Health stays open at the origin, because it is the probe a
+    // client reads before it has any credential.
     app.setErrorHandler(protocolErrorHandler);
     app.addHook("onSend", async (_request, reply, payload) => {
       reply.header("Agmsg-Protocol-Version", "1");
@@ -145,13 +142,12 @@ export function createApp(
     // The origin probe is open, so it must not say which teams exist: it ignores
     // Agmsg-Team-ID entirely, where the open profile uses it as a binding check.
     app.get("/v1/health", healthHandler(pool, originFeatures("accounts", config.escrowBackend), false));
-    // Fastify's default 404 writes the requested URL into the log, and under a
-    // capability URL that is the secret. Answer without logging it.
+    // Fastify's default 404 writes the requested URL into the log. Answer without it.
     app.setNotFoundHandler((_request, reply) => {
       void reply.status(404).send(errorBody(new ProtocolError(404, "not-found", "no such route")));
     });
     void app.register(registerDeviceRoutes, { pool, config });
-    void app.register(registerCapabilityScope, { pool, config, dataPlane, escrow: options.escrow ?? null });
+    void app.register(registerBearerScope, { pool, config, dataPlane, escrow: options.escrow ?? null });
   } else {
     void app.register(dataPlane, { pool, config });
   }
@@ -175,7 +171,7 @@ export function createApp(
 // asynchronously).
 async function dataPlaneRoutes(
   app: FastifyInstance,
-  opts: { pool: Pool; config: Config },
+  opts: { pool: Pool; config: Config; health?: boolean },
 ): Promise<void> {
   const { pool, config } = opts;
   const limits = limitsFor(config);
@@ -214,7 +210,9 @@ async function dataPlaneRoutes(
 
   app.setErrorHandler(protocolErrorHandler);
 
-  app.get("/v1/health", healthHandler(pool, originFeatures(config.profile, config.escrowBackend)));
+  if (opts.health !== false) {
+    app.get("/v1/health", healthHandler(pool, originFeatures(config.profile, config.escrowBackend)));
+  }
 
   app.get("/v1/capabilities", async (request, reply) => {
     emptyQuerySchema.parse(request.query);

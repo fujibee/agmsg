@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import { insertDevice } from "../src/accounts/capability.js";
+import { insertBearerDevice as insertDevice, withBearer } from "./helpers/bearer.js";
 import { removeDevice } from "../src/accounts/device-removal.js";
 import { fenceEpoch, liftEpochFence } from "../src/fence.js";
 import type { Config } from "../src/config.js";
@@ -69,7 +69,7 @@ describeDatabase("owner removal of a device", () => {
        VALUES ($1, 0, 1, ARRAY[1], ARRAY['none', 'age-v1']::TEXT[])`,
       [teamA],
     );
-    app = createApp(pool, config);
+    app = withBearer(createApp(pool, config));
     await app.ready();
     const signedIn = await app.inject({
       method: "POST", url: "/approve/signin",
@@ -219,7 +219,7 @@ describeDatabase("owner removal of a device", () => {
     });
 
     it("holds in the open profile too, where it is part of the data plane", async () => {
-      const open = createApp(pool, { ...config, profile: "open", ownerSecret: null, publicUrl: null });
+      const open = withBearer(createApp(pool, { ...config, profile: "open", ownerSecret: null, publicUrl: null }));
       await open.ready();
       await inTransaction(pool, (client) => fenceEpoch(client, teamA, "epoch-open"));
       const headers = { ...wire, "agmsg-team-id": teamA, "content-type": "application/json" };

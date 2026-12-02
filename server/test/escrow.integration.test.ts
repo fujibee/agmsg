@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { insertDevice } from "../src/accounts/capability.js";
+import { insertBearerDevice as insertDevice, withBearer } from "./helpers/bearer.js";
 import { createApp } from "../src/app.js";
 import type { Config } from "../src/config.js";
 import { testConfig } from "./helpers/config.js";
@@ -129,7 +129,7 @@ describeDatabase("key escrow", () => {
 
   it("lists key-escrow in the team features only when a backend is set", async () => {
     for (const [backend, expected] of [["keyfile", true], ["none", false]] as const) {
-      const app = createApp(pool, config(backend));
+      const app = withBearer(createApp(pool, config(backend)));
       await app.ready();
       const response = await app.inject({
         method: "GET", url: `/t/${secret}/v1/capabilities`, headers: wire,

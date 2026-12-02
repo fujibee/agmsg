@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import { insertDevice } from "../src/accounts/capability.js";
+import { insertBearerDevice as insertDevice, withBearer } from "./helpers/bearer.js";
 import type { Config } from "../src/config.js";
 import { testConfig } from "./helpers/config.js";
 import { migrate } from "../src/db.js";
@@ -26,7 +26,6 @@ const accountsRoutes: Array<[string, string]> = [
   ["POST", "/v1/device/token"],
   ["POST", "/v1/device/activate"],
   ["GET", "/approve"],
-  ["GET", "/t/agsy_00000000_" + "A".repeat(43) + "/v1/health"],
 ];
 
 describeDatabase("accounts profile", () => {
@@ -79,7 +78,7 @@ describeDatabase("accounts profile", () => {
 
   describe("open profile", () => {
     it("has none of the accounts routes: not in the route table, and 404 when called", async () => {
-      const app = createApp(pool, config("open"));
+      const app = withBearer(createApp(pool, config("open")));
       await app.ready();
       const table = app.printRoutes({ commonPrefix: false });
       expect(table).not.toMatch(/device/u);
@@ -93,7 +92,7 @@ describeDatabase("accounts profile", () => {
     });
 
     it("lists no origin features on health, and only roster-snapshot on capabilities", async () => {
-      const app = createApp(pool, config("open"));
+      const app = withBearer(createApp(pool, config("open")));
       await app.ready();
       expect((await app.inject({ method: "GET", url: "/v1/health" })).json().features).toEqual([]);
       const caps = await app.inject({
@@ -108,7 +107,7 @@ describeDatabase("accounts profile", () => {
   describe("accounts profile", () => {
     let app: ReturnType<typeof createApp>;
     beforeAll(async () => {
-      app = createApp(pool, config("accounts"));
+      app = withBearer(createApp(pool, config("accounts")));
       await app.ready();
     });
     afterAll(async () => { await app.close(); });
@@ -124,7 +123,7 @@ describeDatabase("accounts profile", () => {
     });
 
     it("lists key-escrow at the origin only when a backend is configured", async () => {
-      const escrowed = createApp(pool, { ...config("accounts"), escrowBackend: "keyfile" });
+      const escrowed = withBearer(createApp(pool, { ...config("accounts"), escrowBackend: "keyfile" }));
       await escrowed.ready();
       try {
         const response = await escrowed.inject({ method: "GET", url: "/v1/health" });
@@ -134,13 +133,16 @@ describeDatabase("accounts profile", () => {
       }
     });
 
-    it("has no bare /v1 data route", async () => {
+    it("refuses every data route without a Bearer token, all with the same answer", async () => {
+      const answers = [];
       for (const url of ["/v1/capabilities", "/v1/members", "/v1/messages", "/v1/teams", `/v1/teams/${teamA}`]) {
         const response = await app.inject({ method: "GET", url, headers: { ...wire, "agmsg-team-id": teamA } });
-        expect(response.statusCode, url).toBe(404);
+        expect(response.statusCode, url).toBe(401);
+        answers.push(response.body);
       }
+      expect(new Set(answers).size).toBe(1);
       const connect = await app.inject({ method: "POST", url: "/v1/connect", headers: wire, payload: {} });
-      expect(connect.statusCode).toBe(404);
+      expect(connect.statusCode).toBe(401);
     });
 
     it("resolves a live secret to its team without any team header, and lists the team features", async () => {
@@ -273,9 +275,9 @@ describeDatabase("accounts profile", () => {
       await pool.query(`CREATE OR REPLACE FUNCTION refuse_fetch_write() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'secret-sounding-detail'; END $$ LANGUAGE plpgsql`);
       await pool.query(`CREATE TRIGGER refuse_fetch_write BEFORE UPDATE OF last_fetch_at ON devices FOR EACH ROW EXECUTE FUNCTION refuse_fetch_write()`);
       const lines: string[] = [];
-      const logged = createApp(pool, { ...config("accounts"), logLevel: "warn" }, {
+      const logged = withBearer(createApp(pool, { ...config("accounts"), logLevel: "warn" }, {
         logStream: { write: (line) => { lines.push(line); } },
-      });
+      }));
       await logged.ready();
       try {
         const response = await logged.inject({ method: "GET", url: `/t/${live.secret}/v1/messages?after=0`, headers: wire });
@@ -292,11 +294,11 @@ describeDatabase("accounts profile", () => {
       expect(text).not.toContain("secret-sounding-detail");
     });
 
-    it("never writes a secret into the request log", async () => {
+    it("never writes a Bearer token into the request log", async () => {
       const lines: string[] = [];
-      const logged = createApp(pool, { ...config("accounts"), logLevel: "info" }, {
+      const logged = withBearer(createApp(pool, { ...config("accounts"), logLevel: "info" }, {
         logStream: { write: (line) => { lines.push(line); } },
-      });
+      }));
       await logged.ready();
       await logged.inject({ method: "GET", url: `/t/${live.secret}/v1/capabilities`, headers: wire });
       await logged.inject({ method: "GET", url: `/t/${revoked.secret}/v1/capabilities`, headers: wire });
@@ -304,12 +306,10 @@ describeDatabase("accounts profile", () => {
       await logged.inject({ method: "GET", url: `/t/${live.secret}/v1/teams/not-a-uuid`, headers: wire });
       await logged.close();
       const text = lines.join("");
-      expect(text).toContain("/t/[REDACTED]/v1/capabilities");
+      expect(text).toContain("/v1/capabilities");
       expect(text).not.toContain(live.secret);
       expect(text).not.toContain(revoked.secret);
-      // the whole 43-character secret body, not a piece of it (the body can itself
-      // contain an underscore, so splitting on "_" would test a fragment)
-      expect(text).not.toContain(live.secret.slice(live.secret.indexOf("_", 5) + 1));
+      expect(text).not.toContain("authorization");
     });
   });
 });

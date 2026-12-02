@@ -3,7 +3,7 @@ import { Decrypter, generateX25519Identity, identityToRecipient } from "age-encr
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import { insertDevice } from "../src/accounts/capability.js";
+import { insertBearerDevice as insertDevice, signedEpochBody, withBearer } from "./helpers/bearer.js";
 import { removeDevice } from "../src/accounts/device-removal.js";
 import { snapshotDigest } from "../src/canonical.js";
 import { inTransaction, migrate } from "../src/db.js";
@@ -36,12 +36,7 @@ async function epochOf(epoch: number, previous: { snapshot: Record<string, unkno
   return { epoch, key_id: keyId, identity, recipient, snapshot };
 }
 
-// Skipped: this exercises the capability-URL key flow (POST /v1/devices as a
-// key slot-filler after a plain mint), which the token contract removes --
-// a device's recipient is now bound at approval instead. Superseded by the
-// Bearer key-escrow work (the authz-keys contract, server/test/contract/
-// AUTHZ.md); re-enable once that PR moves these routes to Bearer.
-describeDatabase.skip("escrowed team keys over a capability URL", () => {
+describeDatabase("escrowed team keys over a Bearer token", () => {
   const schema = `agmsg_test_${randomBytes(8).toString("hex")}`;
   const backend = createKeyfileBackend(randomBytes(32));
   let admin: Pool;
@@ -51,8 +46,12 @@ describeDatabase.skip("escrowed team keys over a capability URL", () => {
   let device: { secret: string; deviceId: string };
   let deviceIdentity: string;
 
-  const post = (secret: string, url: string, payload: object, target = app) =>
-    target.inject({ method: "POST", url: `/t/${secret}/v1/keys/${url}`, headers: json, payload });
+  const post = (secret: string, url: string, payload: object, target = app) => {
+    const epoch = payload as { epoch: number; key_id: string; identity: string; recipient: string; snapshot: unknown };
+    const body = url === "epochs" && typeof epoch.key_id === "string" && epoch.snapshot !== undefined
+      ? signedEpochBody(secret, epoch) : payload;
+    return target.inject({ method: "POST", url: `/t/${secret}/v1/keys/${url}`, headers: json, payload: body });
+  };
   const bundle = (secret: string, target = app) =>
     target.inject({ method: "GET", url: `/t/${secret}/v1/keys/bundle`, headers: wire });
 
@@ -70,18 +69,14 @@ describeDatabase.skip("escrowed team keys over a capability URL", () => {
       profile: "accounts", ownerSecret: "0123456789abcdef0123456789abcdef",
       publicUrl: origin, databaseUrl: databaseUrl ?? "",
     });
-    app = createApp(pool, config, { escrow: backend });
-    off = createApp(pool, config);
+    app = withBearer(createApp(pool, config, { escrow: backend }));
+    off = withBearer(createApp(pool, config));
     await app.ready();
     await off.ready();
-    device = await insertDevice(pool, { teamId: team, name: "d1", deviceType: "test", active: true });
     deviceIdentity = await generateX25519Identity();
-    const registered = await app.inject({
-      method: "POST", url: "/v1/devices",
-      headers: { authorization: `Bearer ${device.secret}`, "content-type": "application/json" },
-      payload: { team_id: team, device_pubkey: await identityToRecipient(deviceIdentity), label: "d1" },
+    device = await insertDevice(pool, {
+      teamId: team, name: "d1", deviceType: "test", active: true, devicePubkey: await identityToRecipient(deviceIdentity),
     });
-    expect(registered.statusCode).toBe(201);
   });
 
   afterAll(async () => {
@@ -160,21 +155,6 @@ describeDatabase.skip("escrowed team keys over a capability URL", () => {
     }
   });
 
-  it("registers a recipient once: the same key again is fine, another key is refused", async () => {
-    const other = await insertDevice(pool, { teamId: team, name: "d2", deviceType: "test", active: true });
-    const key = await identityToRecipient(await generateX25519Identity());
-    const send = (pubkey: string) => app.inject({
-      method: "POST", url: "/v1/devices",
-      headers: { authorization: `Bearer ${other.secret}`, "content-type": "application/json" },
-      payload: { team_id: team, device_pubkey: pubkey, label: "d2" },
-    });
-    expect((await send(key)).statusCode).toBe(201);
-    expect((await send(key)).statusCode).toBe(201);
-    const changed = await send(await identityToRecipient(await generateX25519Identity()));
-    expect(changed.statusCode).toBe(409);
-    expect(changed.json()).toEqual({ error: "device_key_mismatch" });
-  });
-
   describe("against a removal that commits while a key request is in flight", () => {
     const team2 = "018f3f7e-0000-7000-8000-0000000000d4";
     // A gate holds a backend call open. `entered` settles once a request is
@@ -209,10 +189,10 @@ describeDatabase.skip("escrowed team keys over a capability URL", () => {
 
     beforeAll(async () => {
       await pool.query(`INSERT INTO teams (team_id, team_name) VALUES ($1, 'race-team')`, [team2]);
-      racing = createApp(pool, testConfig({
+      racing = withBearer(createApp(pool, testConfig({
         profile: "accounts", ownerSecret: "0123456789abcdef0123456789abcdef",
         publicUrl: origin, databaseUrl: databaseUrl ?? "",
-      }), { escrow: slow });
+      }), { escrow: slow }));
       await racing.ready();
     });
     afterAll(async () => { await racing.close(); });
