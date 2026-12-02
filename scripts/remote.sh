@@ -1343,19 +1343,37 @@ _remote_device_machine_remember() {
 # server answers with is adopted. The start position is saved BEFORE the approval opens, and kept
 # until the binding holds it, so a message written during a failed first attempt is still sent by
 # the re-run.
-# _remote_device_grants_file -> the teams this install asked a grant for (one "origin team-id" line each),
-# so a connect that is run again does not ask the owner again for a team already allowed.
+# _remote_device_grants_file -> the teams this install asked a grant for, one "origin device-id team-id"
+# line each, so a connect that is run again does not ask the owner again for a team already allowed
+# to THAT device. The device id is part of the line: a machine approved again is a new device, and
+# a grant recorded for the old one says nothing about it.
 _remote_device_grants_file() { printf '%s' "$CONNECTION_ROOT/run/device-grants"; }
-_remote_device_grant_recorded() {
+_remote_device_id_now() {   # <origin> -> the id of the device this install holds at that server
+  local node doc
+  node="$(agmsg_resolve_node)" || return 1
+  doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$1")" 2>/dev/null)" || return 1
+  _remote_device_field "$doc" '$.device_id'
+}
+# Succeeds when the grant is recorded for this device. A record that cannot be read is said, and
+# counts as not recorded (the owner may be asked again).
+_remote_device_grant_recorded() {   # <origin> <device-id> <team-id>
   local file line; file="$(_remote_device_grants_file)"
-  [ -f "$file" ] || return 1
-  while IFS= read -r line || [ -n "$line" ]; do [ "$line" = "$1 $2" ] && return 0; done < "$file"
+  [ -e "$file" ] || [ -L "$file" ] || return 1
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "agmsg: the record of allowed teams ($file) cannot be read; the owner may be asked again. Remove it if it is not a file." >&2
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do [ "$line" = "$1 $2 $3" ] && return 0; done < "$file"
   return 1
 }
-_remote_device_grant_record() {
+_remote_device_grant_record() {   # <origin> <device-id> <team-id>
   local file; file="$(_remote_device_grants_file)"
-  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || return 0
-  printf '%s %s\n' "$1" "$2" >> "$file" 2>/dev/null || true
+  if [ -d "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; } \
+     || ! { [ -d "$CONNECTION_ROOT/run" ] || mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null; } \
+     || ! printf '%s %s %s\n' "$1" "$2" "$3" >> "$file" 2>/dev/null; then
+    echo "agmsg: team $3 is allowed for this machine, but that could not be recorded ($file); connecting it again may ask the owner again. Make the run directory writable, or remove that path if it is not a file." >&2
+  fi
+  return 0
 }
 
 _remote_device_approve() {
@@ -1379,10 +1397,13 @@ _remote_device_approve() {
     echo "  this machine is already approved at that server; using that approval for team '$team'" >&2
     # A team this machine is registering for the first time is not in the grants of the approval it
     # already holds: ask for it before the registration (the owner approves, as for any grant).
-    if [ -n "$new_team" ] && [ -n "$team_id_arg" ] && ! _remote_device_grant_recorded "$origin" "$team_id_arg"; then
-      echo "  asking for team '$team' to be allowed for this machine" >&2
-      bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$origin" --team-id "$team_id_arg" "$team" >/dev/null || return 1
-      _remote_device_grant_record "$origin" "$team_id_arg"
+    if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
+      local device_now; device_now="$(_remote_device_id_now "$origin")" || device_now=""
+      if ! _remote_device_grant_recorded "$origin" "$device_now" "$team_id_arg"; then
+        echo "  asking for team '$team' to be allowed for this machine" >&2
+        bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$origin" --team-id "$team_id_arg" "$team" >/dev/null || return 1
+        _remote_device_grant_record "$origin" "$device_now" "$team_id_arg"
+      fi
     fi
     return 0
   fi
@@ -1398,7 +1419,9 @@ _remote_device_approve() {
   rm -f "$body"
   _remote_device_adopt "$origin" "$team" || return 1
   _remote_device_machine_remember "$machine"
-  if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then _remote_device_grant_record "$origin" "$team_id_arg"; fi
+  if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
+    _remote_device_grant_record "$origin" "$(_remote_device_id_now "$origin" || true)" "$team_id_arg"
+  fi
 }
 
 # _remote_device_failure_file -> prints a fresh temp file for the engine to name a

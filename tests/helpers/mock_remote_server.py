@@ -937,7 +937,10 @@ class Handler(BaseHTTPRequestHandler):
             last = DEVICE_STATE.get("last_code_body") or {}
             grant_add = "device_id" in last
             AUTHZ["approved"] = True
-            AUTHZ["device_id"] = last["device_id"] if grant_add else "mock-device"
+            if not grant_add and os.environ.get("MOCK_DEVICE_ID_PER_APPROVAL"):
+                AUTHZ["approvals"] = AUTHZ.get("approvals", 0) + 1
+            AUTHZ["device_id"] = last["device_id"] if grant_add else (
+                "mock-device-%d" % AUTHZ["approvals"] if os.environ.get("MOCK_DEVICE_ID_PER_APPROVAL") else "mock-device")
             if not grant_add:
                 ESCROW["registrations"] += 1
             nonce = "mocknonce" + secrets.token_hex(16)

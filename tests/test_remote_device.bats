@@ -723,6 +723,54 @@ STUB
   [ "$(device_state | jq -r '.connect_team_headers | length')" = 2 ]
 }
 
+@test "device connect: a re-run after a failed registration does not ask for the same grant again" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  curl -sS "$ENDPOINT/_test/connect-status?value=500" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
+  [ "$status" -ne 0 ]
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  curl -sS "$ENDPOINT/_test/connect-status?value=" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+@test "device connect: a grant recorded for an earlier device is not used for the one approved since" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ID_PER_APPROVAL=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  curl -sS "$ENDPOINT/_test/connect-status?value=500" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
+  [ "$status" -ne 0 ]
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  # the machine is approved again: a new device that holds no grant for the unfinished team
+  run bash "$SCRIPTS/remote.sh" reapprove testteam --machine-name other-name
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 3 ]
+  curl -sS "$ENDPOINT/_test/connect-status?value=" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
+  [ "$status" -eq 0 ]
+  has "$output" "asking for team 'second' to be allowed"
+  [ "$(device_state | jq -r '.codes')" = 4 ]
+}
+
+@test "device connect: a grant that cannot be recorded is said, and the connect still finishes" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  rm -f "$TEST_SKILL_DIR/run/device-grants"
+  mkdir "$TEST_SKILL_DIR/run/device-grants"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
+  [ "$status" -eq 0 ]
+  has "$output" "could not be recorded"
+  has "$output" "may ask the owner again"
+}
+
 @test "device connect: no missing-file message when the install has no recorded terminal" {
   start_mock MOCK_FEATURES=device-approval
   [ ! -e "$TEST_SKILL_DIR/run/install-terminal" ]
