@@ -36,7 +36,12 @@ async function epochOf(epoch: number, previous: { snapshot: Record<string, unkno
   return { epoch, key_id: keyId, identity, recipient, snapshot };
 }
 
-describeDatabase("escrowed team keys over a capability URL", () => {
+// Skipped: this exercises the capability-URL key flow (POST /v1/devices as a
+// key slot-filler after a plain mint), which the token contract removes --
+// a device's recipient is now bound at approval instead. Superseded by the
+// Bearer key-escrow work (the authz-keys contract, server/test/contract/
+// AUTHZ.md); re-enable once that PR moves these routes to Bearer.
+describeDatabase.skip("escrowed team keys over a capability URL", () => {
   const schema = `agmsg_test_${randomBytes(8).toString("hex")}`;
   const backend = createKeyfileBackend(randomBytes(32));
   let admin: Pool;

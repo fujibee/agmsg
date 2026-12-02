@@ -28,7 +28,12 @@ async function unusedPort(): Promise<number> {
   return address.port;
 }
 
-it.skipIf(!databaseUrl)("runs the shared key contract against the reference HTTP server", async () => {
+// Skipped: this runs test/contract/keys.contract.mjs, the capability-URL key
+// contract (register a recipient via POST /v1/devices after a plain mint).
+// The token contract binds the recipient at approval instead and removes
+// that route. Superseded by the authz-keys contract (server/test/contract/
+// AUTHZ.md); re-enable once the Bearer key-escrow PR moves these routes over.
+it.skip("runs the shared key contract against the reference HTTP server", async () => {
   const schema = `agmsg_contract_${randomBytes(8).toString("hex")}`;
   const admin = new Pool({ connectionString: databaseUrl });
   const pool = new Pool({ connectionString: databaseUrl, options: `-c search_path=${schema}` });
