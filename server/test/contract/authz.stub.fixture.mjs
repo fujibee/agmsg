@@ -77,12 +77,13 @@ export async function createFixture({ baseUrl }) {
     }
     if (req.method === "POST" && path === "/v1/token") {
       const { device_id: id, nonce, sig } = body;
-      if (body.audience !== audience && MUTATE !== "no_audience_check") return flat(res, 401, "audience_mismatch", { expected_audience: audience });
       const d = devices.get(id); const n = nonces.get(nonce);
       const fresh = n && n.deviceId === id && now() - n.at <= 60_000;
       const sigOk = d && fresh && verifyBytes(d.signKey, tokenBytes({ audience: body.audience, deviceId: id, nonce }), String(sig));
       if (MUTATE !== "nonce_reuse" && nonce) { if (sigOk) nonces.delete(nonce); }
-      if (!sigOk) return flat(res, 401, MUTATE === "oracle" && !d ? "unknown_device" : "unauthenticated");
+      if (!sigOk) return flat(res, 401, MUTATE === "oracle" && !d ? "unknown_device" : MUTATE === "expired_reason" && n && !fresh ? "unauthenticated" : "unauthenticated", MUTATE === "expired_reason" && n && !fresh ? { reason: "nonce_expired" } : {});
+      // Only a verified signature may learn which origin the server answers to.
+      if (body.audience !== audience && MUTATE !== "no_audience_check") return flat(res, 401, "audience_mismatch", { expected_audience: audience });
       if (d.revoked) return flat(res, 401, "device_revoked");
       if (d.expired) return flat(res, 401, "device_expired");
       if (d.teams.length === 0) return flat(res, 401, "grant_missing");

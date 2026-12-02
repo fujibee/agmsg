@@ -307,6 +307,18 @@ export function defineKeysContract({ baseUrl, fixture, requestTimeoutMs = 5000 }
       error(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: { ...second, key_id: winner.key_id } }), 422, "key_id_conflict", fixture.primary.teamId);
       epochResponse(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: second }), 201, 2, second);
       epochResponse(await data(primary, "/keys/epochs", fixture.primary.teamId, { method: "POST", body: second }), 200, 2, second);
+      // The signature covers the canonical JSON of the snapshot, not the bytes the client happened to
+      // send: the same epoch sent again with the snapshot pretty-printed and its keys reversed is
+      // still the registered epoch (200 exists), and a snapshot whose content differs from what was
+      // signed is refused.
+      const teamId = fixture.primary.teamId;
+      const signed = signBytes(primary.signPrivateKey, epochBytes({ teamId, epoch: 2, keyId: second.key_id, snapshotBytes: Buffer.from(canonicalJson(second.snapshot)) }));
+      const reversed = value => (Array.isArray(value) ? value.map(reversed)
+        : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).reverse().map(([k, v]) => [k, reversed(v)])) : value);
+      const withSnapshot = snapshot => `{"snapshot":${JSON.stringify(snapshot, null, 2)},"sig":"${signed}","recipient":"${second.recipient}","identity":"${second.identity}","key_id":"${second.key_id}","epoch":2}`;
+      epochResponse(await data(primary, "/keys/epochs", teamId, { method: "POST", sign: false, raw: withSnapshot(reversed(second.snapshot)) }), 200, 2, second);
+      const altered = { ...second.snapshot, writer_generation: String(Number(second.snapshot.writer_generation) + 1) };
+      error(await data(primary, "/keys/epochs", teamId, { method: "POST", sign: false, raw: withSnapshot(altered) }), 403, "signature_invalid", teamId);
       await bundle([winner, second]);
       retained = [winner, second];
     });
