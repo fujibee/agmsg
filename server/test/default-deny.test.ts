@@ -37,6 +37,21 @@ describe("default deny", () => {
     });
   }
 
+  it("refuses an independent HEAD handler on a classified GET path, registered before the GET, or after one that opts out of the twin", async () => {
+    for (const headFirst of [true, false]) {
+      const app = Fastify({ logger: false });
+      const table = routeClasses("open");
+      enforceDefaultDeny(app, "open");
+      if (headFirst) app.head("/v1/health", async () => ({}));
+      for (const key of Object.keys(table)) {
+        const [method, url] = key.split(" ") as ["GET" | "POST", string];
+        app.route({ method, url, handler: async () => ({}), ...(!headFirst && key === "GET /v1/health" ? { exposeHeadRoute: false } : {}) });
+        if (!headFirst && key === "GET /v1/health") app.head("/v1/health", async () => ({}));
+      }
+      await expect(app.ready()).rejects.toThrow(/no class for: HEAD \/v1\/health/);
+    }
+  });
+
   it("serves the HEAD twin of a classified GET route and answers an OPTIONS request with no route as unknown", async () => {
     const app = Fastify({ logger: false });
     const table = routeClasses("open");

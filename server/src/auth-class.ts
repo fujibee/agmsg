@@ -54,13 +54,12 @@ export function routeClasses(profile: Profile): Record<string, AuthClass> {
   return profile === "accounts" ? ACCOUNTS : OPEN;
 }
 
-// Fastify answers HEAD for every GET route by registering a HEAD twin. Such a twin is served under the
-// class of its GET route; a HEAD (or any other method, OPTIONS included) that has no entry of its own and
-// no GET entry on the same path is a route like any other and needs a class.
+// Fastify answers HEAD for every GET route by registering a HEAD twin that runs the GET's own handler.
+// Only such a twin is served under its GET's class. A HEAD with a handler of its own (registered before or
+// after the GET), and any other method, OPTIONS included, is a route like any other and needs its own entry.
 function classOf(table: Record<string, AuthClass>, method: string, url: string): AuthClass | undefined {
-  const own = table[`${method} ${url}`];
-  if (own !== undefined) return own;
-  return method === "HEAD" ? table[`GET ${url}`] : undefined;
+  // At request time a registered HEAD is either a twin or was classified at startup.
+  return table[`${method} ${url}`] ?? (method === "HEAD" ? table[`GET ${url}`] : undefined);
 }
 
 // Install before any route is registered.
@@ -68,12 +67,16 @@ export function enforceDefaultDeny(app: FastifyInstance, profile: Profile): void
   const table = routeClasses(profile);
   const seen = new Set<string>();
   const unclassified: string[] = [];
+  const getHandlers = new Map<string, unknown>();
   app.addHook("onRoute", (route) => {
     for (const method of [route.method].flat()) {
       const key = `${method} ${route.url}`;
-      if (method === "HEAD" && table[`GET ${route.url}`] !== undefined && table[key] === undefined) continue;
+      if (method === "GET") getHandlers.set(route.url, route.handler);
+      const isTwin = method === "HEAD" && table[key] === undefined && table[`GET ${route.url}`] !== undefined &&
+        getHandlers.get(route.url) === route.handler;
+      if (isTwin) continue;
       seen.add(key);
-      if (classOf(table, method, route.url) === undefined) unclassified.push(key);
+      if (table[key] === undefined) unclassified.push(key);
     }
   });
   app.addHook("onReady", async () => {
