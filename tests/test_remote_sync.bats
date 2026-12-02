@@ -2419,3 +2419,56 @@ _candidate_count() {
   run storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 ""
   [ "$status" -eq 13 ]
 }
+
+push_fingerprint() {
+  storage_sync_push_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1
+}
+
+# mtime and size of each file, or "absent": on Linux the sqlite3 CLI removes
+# the -wal file when its last connection closes, on macOS it leaves it empty.
+store_file_stats() {
+  local f
+  for f in "$@"; do
+    if [ -e "$f" ]; then
+      stat -f '%m %z' "$f" 2>/dev/null || stat -c '%Y %s' "$f"
+    else
+      echo "$f absent"
+    fi
+  done
+}
+
+@test "sync contract: the push fingerprint stays put across idle prepares and moves on a send and on an ack (#1836)" {
+  local db first again after_send after_ack stats_before stats_after
+  db="$AGMSG_STORAGE_PATH/messages.db"
+  # Before the first prepare there is no binding (nor sync tables): no
+  # fingerprint, which the engine reads as unknown and answers with a prepare.
+  [ -z "$(push_fingerprint 2>/dev/null)" ]
+
+  prepare_push >/dev/null
+  first=$(push_fingerprint | jq -c '.fingerprint')
+  [ -n "$first" ]
+  prepare_push >/dev/null
+  again=$(push_fingerprint | jq -c '.fingerprint')
+  [ "$again" = "$first" ]
+
+  # Reading it writes nothing: the store's files are as they were.
+  stats_before=$(store_file_stats "$db" "$db-wal")
+  push_fingerprint >/dev/null
+  stats_after=$(store_file_stats "$db" "$db-wal")
+  [ "$stats_after" = "$stats_before" ]
+
+  storage_send demo alice bob "new" >/dev/null
+  after_send=$(push_fingerprint | jq -c '.fingerprint')
+  [ "$after_send" != "$first" ]
+
+  local candidates acks
+  candidates=$(prepare_push)
+  acks=$(printf '%s\n' "$candidates" | jq -c 'select(.type=="sync_push_candidate")
+    | {type:"sync_push_ack",local_position,id,server_seq:"1",disposition:"stored"}')
+  [ -n "$acks" ]
+  printf '%s\n' "$acks" | storage_sync_reconcile_push demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  after_ack=$(push_fingerprint | jq -c '.fingerprint')
+  [ "$after_ack" != "$after_send" ]
+  prepare_push >/dev/null
+  [ "$(push_fingerprint | jq -c '.fingerprint')" = "$after_ack" ]
+}
