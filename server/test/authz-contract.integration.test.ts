@@ -56,12 +56,30 @@ it.skipIf(!databaseUrl)("runs the shared token contract against the reference HT
     // The suite covers both halves of the token contract (#604 Part 2): the
     // device-code/approval/token side done here, and the Bearer data/key
     // routes + /t/<secret> removal, which land in a separate PR on top of
-    // this one. Until that lands, 8 cases are expected red (the data-route
-    // reads, the key-route listing's own data check, and the /t/<secret>
-    // removal) -- pinned here, not silenced, so a regression on either half
-    // still fails CI. Update these counts (and drop this comment) once that
-    // PR lands and the full contract is green.
-    const EXPECTED_FAIL = 8;
+    // this one. These specific cases are expected red until that lands --
+    // named individually, and every OTHER case is required to pass with no
+    // skip, so a regression in either half (including one that happens to
+    // turn a different case red while "fixing" one of these, netting the
+    // same total) still fails CI. Delete this set (and the branch below)
+    // once that PR lands and the full contract is green.
+    const KNOWN_RED = new Set([
+      "keeps every issued token alive until its own expiry: tokens are independent",
+      "reads data with Bearer and the team header, on the origin, with no capability path",
+      "answers a missing, malformed or unknown token with one identical 401",
+      "hides a team outside the device's grants exactly as a team that does not exist",
+      "answers an expired token with token_expired and a fresh nonce that buys the next token directly",
+      "stops a revoked device at once: old tokens look unknown, and a signed request says why",
+      "adds a team to an approved device with the device's own signature and no new keys",
+      "no longer serves capability paths, device registration or provisional activation",
+    ]);
+    // Skipped because the reference fixture has no clock control and only one
+    // owned team -- a fixture limitation, not a half-the-split gap. Fixed set,
+    // same drift protection as KNOWN_RED.
+    const KNOWN_SKIP = new Set([
+      "expires a nonce after 60 seconds",
+      "says grant_missing, without a retry hint, when the device holds no team",
+      "lets one device hold grants for several teams",
+    ]);
     let stdout = "";
     try {
       const result = await execFileAsync(process.execPath, [
@@ -83,11 +101,31 @@ it.skipIf(!databaseUrl)("runs the shared token contract against the reference HT
         throw new Error(`Shared token contract failed to run:\n${output.stderr ?? ""}`);
       }
     }
-    const failMatch = /^# fail (\d+)$/mu.exec(stdout);
-    const failCount = failMatch ? Number(failMatch[1]) : NaN;
-    if (failCount !== EXPECTED_FAIL) {
+    // Only the inner (depth-2-indented) subtest lines, not the outer suite
+    // line TAP also prints as "not ok 1 - accounts credential HTTP contract".
+    const cases = [...stdout.matchAll(/^ {4}(ok|not ok) \d+ - (.+?)(?: # SKIP\b.*)?$/gmu)]
+      .map((match) => {
+        const verdict = match[1] ?? "";
+        const name = match[2] ?? "";
+        const skipped = match[0].includes(" # SKIP");
+        return { name, status: (verdict === "ok" ? (skipped ? "skip" : "pass") : "fail") as "pass" | "fail" | "skip" };
+      });
+    if (cases.length === 0) throw new Error(`Shared token contract: no subtest lines parsed from its TAP output:\n${stdout}`);
+    const unexpectedFail = cases.filter((c) => c.status === "fail" && !KNOWN_RED.has(c.name));
+    const unexpectedlyFixed = cases.filter((c) => c.status === "pass" && KNOWN_RED.has(c.name));
+    const unexpectedSkip = cases.filter((c) => c.status === "skip" && !KNOWN_SKIP.has(c.name));
+    const missingKnownRed = [...KNOWN_RED].filter((name) => !cases.some((c) => c.name === name && c.status === "fail"));
+    const missingKnownSkip = [...KNOWN_SKIP].filter((name) => !cases.some((c) => c.name === name && c.status === "skip"));
+    if (unexpectedFail.length > 0 || unexpectedlyFixed.length > 0 || unexpectedSkip.length > 0 ||
+        missingKnownRed.length > 0 || missingKnownSkip.length > 0) {
       throw new Error(
-        `Shared token contract: expected exactly ${EXPECTED_FAIL} known-red cases, got ${Number.isNaN(failCount) ? "no parseable count" : failCount}:\n${stdout}`,
+        "Shared token contract: known-red cases drifted.\n" +
+        (unexpectedFail.length > 0 ? `newly red (not pinned): ${unexpectedFail.map((c) => c.name).join(" | ")}\n` : "") +
+        (unexpectedlyFixed.length > 0 ? `pinned red now passes -- remove from KNOWN_RED: ${unexpectedlyFixed.map((c) => c.name).join(" | ")}\n` : "") +
+        (unexpectedSkip.length > 0 ? `newly skipped (not pinned): ${unexpectedSkip.map((c) => c.name).join(" | ")}\n` : "") +
+        (missingKnownRed.length > 0 ? `pinned red case no longer present/failing: ${missingKnownRed.join(" | ")}\n` : "") +
+        (missingKnownSkip.length > 0 ? `pinned skip case no longer present/skipped: ${missingKnownSkip.join(" | ")}\n` : "") +
+        `\n${stdout}`,
       );
     }
     expect(stdout).toMatch(/# pass [1-9][0-9]*\b/);

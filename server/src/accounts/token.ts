@@ -27,6 +27,15 @@ function sha256(value: Buffer | string): Buffer {
   return createHash("sha256").update(value).digest();
 }
 
+// devices.device_id is a UUID column; a non-UUID-shaped id handed to a query
+// against it raises Postgres error 22P02 (invalid_text_representation), an
+// uncaught exception that would otherwise surface as a 500. Checked up front
+// so a malformed id reads exactly like an unknown one, never a crash.
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+function isUuidShaped(value: string): boolean {
+  return UUID_SHAPE.test(value);
+}
+
 export function normalizeAudience(origin: string): string {
   const url = new URL(origin);
   const defaultPort = url.protocol === "https:" ? "443" : "80";
@@ -46,7 +55,21 @@ function grantAddSigningBytes(audience: string, deviceId: string, nonce: string,
   );
 }
 
+// Bounded lifetime for rows nothing else ever revisits: an unconsumed nonce
+// or an unused expired token would otherwise accumulate forever (there is no
+// worker and no other write path that touches old ones). Both deletes are on
+// an indexed column and run opportunistically on the same request that would
+// otherwise add one more row, so the table never grows past "recently live
+// plus one sweep's worth of expired stragglers".
+async function sweepExpiredNonces(db: Queryable): Promise<void> {
+  await db.query(`DELETE FROM device_nonces WHERE expires_at <= clock_timestamp()`);
+}
+async function sweepExpiredTokens(db: Queryable): Promise<void> {
+  await db.query(`DELETE FROM access_tokens WHERE expires_at <= clock_timestamp()`);
+}
+
 export async function issueNonce(db: Queryable, deviceId: string): Promise<{ nonce: string; expiresIn: number }> {
+  await sweepExpiredNonces(db);
   const nonce = randomBytes(NONCE_BYTES).toString("base64url");
   await db.query(
     `INSERT INTO device_nonces (nonce_hash, device_id, expires_at)
@@ -104,6 +127,7 @@ export async function issueToken(
   input: { deviceId: string; nonce: string; sig: string; audience: string; expectedAudience: string },
 ): Promise<IssueResult> {
   const expected = normalizeAudience(input.expectedAudience);
+  if (!isUuidShaped(input.deviceId)) return { ok: false as const, reason: "unauthenticated" as const };
   return inTransaction(pool, async (client) => {
     const { rows } = await client.query<{
       sign_key: string | null; revoked: boolean; idle_expired: boolean;
@@ -140,6 +164,7 @@ export async function issueToken(
     }
     if (device.revoked) return { ok: false as const, reason: "device_revoked" as const };
     if (device.idle_expired) return { ok: false as const, reason: "device_expired" as const };
+    await sweepExpiredTokens(client);
     const token = randomBytes(TOKEN_BYTES).toString("base64url");
     const { rows: issued } = await client.query<{ expires_at: Date }>(
       `INSERT INTO access_tokens (token_hash, device_id, expires_at)
@@ -164,8 +189,12 @@ export async function issueToken(
 // /v1/token treats everything before a signature verifies.
 export async function verifyGrantAddSignature(
   pool: Pool,
-  input: { deviceId: string; nonce: string; sig: string; audience: string; teamIds: string[] },
+  input: {
+    deviceId: string; nonce: string; sig: string; audience: string; teamIds: string[];
+    expectedAudience: string;
+  },
 ): Promise<boolean> {
+  if (!isUuidShaped(input.deviceId)) return false;
   return inTransaction(pool, async (client) => {
     const { rows } = await client.query<{ sign_key: string | null }>(
       `SELECT device_sign_key AS sign_key FROM devices WHERE device_id = $1 FOR UPDATE`,
@@ -175,7 +204,10 @@ export async function verifyGrantAddSignature(
     if (!signKey) return false;
     const message = grantAddSigningBytes(input.audience, input.deviceId, input.nonce, input.teamIds);
     if (!verifyEd25519(signKey, message, input.sig)) return false;
-    return consumeNonce(client, input.deviceId, input.nonce);
+    if (!(await consumeNonce(client, input.deviceId, input.nonce))) return false;
+    // Only now, with a verified signature, may the claimed audience be
+    // checked against this server's own -- same ordering as /v1/token.
+    return input.audience === normalizeAudience(input.expectedAudience);
   });
 }
 
@@ -209,7 +241,11 @@ export async function authenticateBearer(pool: Pool, token: string): Promise<Aut
   );
   const row = rows[0];
   if (!row) return { ok: false as const, reason: "unauthenticated" as const };
-  if (!row.token_live) return { ok: false as const, reason: "token_expired" as const, deviceId: row.device_id };
+  // Device liveness is checked before the token's own expiry: a revoked or
+  // idle-expired device must answer the one flat unauthenticated regardless
+  // of how old its token is, never the more informative token_expired (which
+  // implies "otherwise fine, just refresh it").
   if (!row.live) return { ok: false as const, reason: "unauthenticated" as const };
+  if (!row.token_live) return { ok: false as const, reason: "token_expired" as const, deviceId: row.device_id };
   return { ok: true as const, deviceId: row.device_id, teamGrants: row.team_grants ?? "all" };
 }

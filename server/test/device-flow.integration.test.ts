@@ -360,6 +360,80 @@ describeDatabase("device flow", () => {
     expect(outside.statusCode).toBe(200);
   });
 
+  it("answers a revoked device's expired token as the one flat unauthenticated, not token_expired", async () => {
+    const { token, deviceId } = await mint("revoked-and-stale");
+    await pool.query(`UPDATE devices SET revoked_at = clock_timestamp() WHERE device_id = $1`, [deviceId]);
+    await pool.query(`UPDATE access_tokens SET expires_at = clock_timestamp() - interval '1 second' WHERE device_id = $1`, [deviceId]);
+    const revokedAndExpired = await app.inject({
+      method: "GET", url: "/v1/devices", headers: { authorization: `Bearer ${token}` },
+    });
+    expect(revokedAndExpired.statusCode).toBe(401);
+    expect(revokedAndExpired.json()).toEqual({ error: "unauthenticated" });
+  });
+
+  it("sweeps expired nonces and tokens on the next issue, bounding the tables' size", async () => {
+    const { deviceId } = await mint("sweeps-expired");
+    await pool.query(
+      `INSERT INTO device_nonces (nonce_hash, device_id, expires_at)
+       VALUES (decode($1, 'hex'), $2, clock_timestamp() - interval '1 second')`,
+      [randomBytes(32).toString("hex"), deviceId],
+    );
+    await pool.query(
+      `INSERT INTO access_tokens (token_hash, device_id, expires_at)
+       VALUES (decode($1, 'hex'), $2, clock_timestamp() - interval '1 second')`,
+      [randomBytes(32).toString("hex"), deviceId],
+    );
+    const before = await pool.query<{ n: string }>(
+      `SELECT (SELECT count(*) FROM device_nonces WHERE expires_at <= clock_timestamp())::text
+        || ',' || (SELECT count(*) FROM access_tokens WHERE expires_at <= clock_timestamp())::text AS n`,
+    );
+    expect(before.rows[0]?.n).not.toBe("0,0");
+    // Any nonce issuance sweeps expired nonces; any token issuance sweeps
+    // expired tokens.
+    await post("/v1/token/nonce", { device_id: deviceId }, address());
+    await mint("sweeps-expired-trigger");
+    const after = await pool.query<{ n: string }>(
+      `SELECT (SELECT count(*) FROM device_nonces WHERE expires_at <= clock_timestamp())::text
+        || ',' || (SELECT count(*) FROM access_tokens WHERE expires_at <= clock_timestamp())::text AS n`,
+    );
+    expect(after.rows[0]?.n).toBe("0,0");
+  });
+
+  it("refuses a non-UUID-shaped device id cleanly, not with a 500 from the devices query", async () => {
+    const keys = deviceKeyPair();
+    const nonce = (await post("/v1/token/nonce", { device_id: "not-a-uuid" }, address())).json().nonce;
+    const sig = signToken(keys.privateKey, origin, "not-a-uuid", nonce);
+    const tokenAnswer = await post("/v1/token", { device_id: "not-a-uuid", nonce, audience: origin, sig }, address());
+    expect(tokenAnswer.statusCode).toBe(401);
+    expect(tokenAnswer.json()).toEqual({ error: "unauthenticated" });
+
+    const grantAddSig = signEd25519(
+      null,
+      Buffer.from(`agmsg-grant-add-v1\n${origin}\nnot-a-uuid\n${nonce}\n${teamA}`, "utf8"),
+      keys.privateKey,
+    ).toString("base64url");
+    const grantAddAnswer = await post("/v1/device/code", {
+      client_id: "agmsg-cli", device_id: "not-a-uuid", nonce, audience: origin, team_ids: [teamA], sig: grantAddSig,
+    }, address());
+    expect(grantAddAnswer.statusCode).toBe(401);
+    expect(grantAddAnswer.json()).toEqual({ error: "unauthenticated" });
+  });
+
+  it("refuses a grant-add signed with the wrong audience, and does not add the team", async () => {
+    const { deviceId, keys } = await mint("grant-add-wrong-audience");
+    const nonce = (await post("/v1/token/nonce", { device_id: deviceId }, address())).json().nonce;
+    const wrongAudience = "https://elsewhere.invalid";
+    const teamIds = [teamB];
+    const grantAddMessage = (audience: string) =>
+      Buffer.from(`agmsg-grant-add-v1\n${audience}\n${deviceId}\n${nonce}\n${[...teamIds].sort().join(",")}`, "utf8");
+    const sig = signEd25519(null, grantAddMessage(wrongAudience), keys.privateKey).toString("base64url");
+    const answer = await post("/v1/device/code", {
+      client_id: "agmsg-cli", device_id: deviceId, nonce, audience: wrongAudience, team_ids: teamIds, sig,
+    }, address());
+    expect(answer.statusCode).toBe(401);
+    expect(answer.json()).toEqual({ error: "unauthenticated" });
+  });
+
   describe("the owner's side", () => {
     it("refuses approval without a session, from another origin, and with no origin", async () => {
       const code = (await requestCode({ machine_name: "guarded", team_id: teamA })).json();

@@ -290,4 +290,3 @@ async function mintDevice(
   );
   return { deviceId };
 }
-

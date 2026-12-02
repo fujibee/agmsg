@@ -157,9 +157,12 @@ export async function registerDeviceRoutes(
       }
       const verified = await verifyGrantAddSignature(pool, {
         deviceId: grantAdd.data.device_id, nonce: grantAdd.data.nonce, sig: grantAdd.data.sig,
-        audience: grantAdd.data.audience, teamIds: grantAdd.data.team_ids,
+        audience: grantAdd.data.audience, teamIds: grantAdd.data.team_ids, expectedAudience: publicUrl,
       });
       if (!verified) return reply.status(401).send({ error: "unauthenticated" });
+      // grantAdd.data.device_id is UUID-shaped once verifyGrantAddSignature
+      // accepted it (the same check gates the devices row lookup above), so
+      // this query cannot repeat the 22P02 crash.
       const existing = await pool.query<{ name: string; device_type: string }>(
         `SELECT name, device_type FROM devices WHERE device_id = $1`, [grantAdd.data.device_id],
       );
