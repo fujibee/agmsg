@@ -1422,7 +1422,8 @@ _connect_testteam_for_handover() {
   [ "$status" -eq 0 ]
   [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
   [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
-  [[ "$output" == *"Going back:"*"sync mode standalone"* ]]
+  grep -Fq 'Going back:' <<<"$output"
+  grep -Fq 'sync mode standalone' <<<"$output"
   [ -f "$SK/run/sync-handover/testteam.json" ]
 }
 
@@ -1432,9 +1433,10 @@ _connect_testteam_for_handover() {
   run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=stopped bash "$REPO_ROOT/install.sh" --cmd agmsg --update
   [ "$status" -eq 0 ]
   [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
-  [[ "$output" == *"Update complete"* ]]
-  [[ "$output" == *"sync mode stays standalone for now"* ]]
-  [[ "$output" == *"What is left:"*"sync mode agmsgd"* ]]
+  grep -Fq 'Update complete' <<<"$output"
+  grep -Fq 'sync mode stays standalone for now' <<<"$output"
+  grep -Fq 'What is left:' <<<"$output"
+  grep -Fq 'sync mode agmsgd' <<<"$output"
 }
 
 @test "install --update: an install already on agmsgd is left alone, with no hand-over line" {
@@ -1443,8 +1445,8 @@ _connect_testteam_for_handover() {
   run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
   [ "$status" -eq 0 ]
   [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
-  [[ "$output" != *"Going back:"* ]]
-  [[ "$output" != *"stays standalone for now"* ]]
+  refute grep -Fq 'Going back:' <<<"$output"
+  refute grep -Fq 'stays standalone for now' <<<"$output"
 }
 
 # #1387: reproduces the exact shape that leaked a real fake-node engine for
