@@ -440,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
         # in the function — including the read in the /v1/health branch below.
         global HEALTH_TEAM_ID, CONNECT_SERVER_ID, DROP_NEXT_CONNECT, FAIL_NEXT, LAST_CLIENT_VERSION
         global DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY
-        if DATA_STATUS and self.via_capability:
+        if DATA_STATUS and (self.via_capability or self.headers.get("Authorization", "").startswith("Bearer ")):
             if DATA_BODY == "text":
                 self._send_raw(int(DATA_STATUS), "denied")
             else:

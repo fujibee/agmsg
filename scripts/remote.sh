@@ -611,6 +611,8 @@ _remote_http_post_json() {
     printf 'max-filesize = "2097152"\n'
     printf 'data = "@%s"\n' "$(_remote_curl_path "$body_file")"
   } > "$cfg"
+  # The device's access token, when this install holds an approved device at that server.
+  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '000'; return 0; }
   # Do not discard curl's stderr. On failure it is the only record of WHY, and
   # the caller only ever sees the HTTP code -- which this function reports as
   # "000" for every kind of failure alike. A Windows run spent a long time on a
@@ -675,13 +677,15 @@ _remote_endpoint_origin() {
   printf '%s://%s' "$scheme" "$rest"
 }
 
-# _remote_has_device <endpoint> -> 0 when this install holds an approved device for that server
+# _remote_has_device <endpoint> -> 0 when this install holds an approved device for that server and
+# the server has not refused it since (a removed or expired device is approved again)
 _remote_has_device() {
-  local node doc id
+  local node doc id state
   node="$(agmsg_resolve_node)" || return 1
   doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$1")" 2>/dev/null)" || return 1
   id="$(_remote_device_field "$doc" '$.device_id')"
-  [ -n "$id" ]
+  state="$(_remote_device_field "$doc" '$.state')"
+  [ -n "$id" ] && { [ -z "$state" ] || [ "$state" = ok ]; }
 }
 
 # _remote_auth_append <url> <curl-config> [force] -> 0 sent or not needed, 1 a stated stop
@@ -914,22 +918,6 @@ _remote_device_pending_write() {
   ( umask 077; printf '%s\n%s\n%s\n%s\n' "$2" "$3" "$4" "${5:-}" > "$tmp" ) || return 1
   chmod 600 "$tmp" 2>/dev/null || true
   mv -f "$tmp" "$file"
-}
-
-# _remote_device_activate <origin> <address> -> 0 when the server activated it
-# Idempotent on the server, so it is safe to repeat after a failure. A refusal
-# that says the address is gone (401, 410) returns 2: the saved copy is dead.
-_remote_device_activate() {
-  local origin="${1%/}" address="$2" out code
-  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
-  code="$(_remote_http_json_call POST "$origin/v1/device/activate" - "$out")" || code="000"
-  case "$code" in 200|204) ;; *) _remote_say_server_message "$(cat "$out" 2>/dev/null || true)" ;; esac
-  rm -f "$out"
-  case "$code" in
-    200|204) return 0 ;;
-    401|410) echo "agmsg: the approved address is no longer valid (HTTP $code); run the command again for a new approval" >&2; return 2 ;;
-    *) echo "agmsg: approved, but the server did not activate the address (HTTP $code); the approval is kept, run the command again" >&2; return 1 ;;
-  esac
 }
 
 # _remote_device_field <doc> <json path> -> value or empty
@@ -1229,44 +1217,6 @@ _remote_pull_team_cipher() {
   return 0
 }
 
-# _remote_device_rerun_command <origin> <team-id> <local-name> [<machine-name>]
-# prints the command that pulls that team. Every argument is quoted as given:
-# the display text of a team name never goes into one.
-_remote_device_rerun_command() {
-  local cmd
-  cmd="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$1") --team-id $(agmsg_shq "$2")"
-  [ -z "${4:-}" ] || cmd="$cmd --machine-name $(agmsg_shq "$4")"
-  printf '%s' "$cmd $(agmsg_shq "$3")"
-}
-
-# _remote_device_team_check <asked-id> <asked-name> <granted-id> <granted-name>
-#   <origin> <local-name> <machine-name>
-# Returns 1, with a stated line, when the approval is for a different team than
-# the one asked for (by id, or by name when no id was given). Nothing is written
-# before this runs, and the server's name is shown only as printable text.
-#
-# The token step has already created a device under <machine-name> on the
-# server, and a server keeps one live device per name per team, so the command
-# offered for recovery carries a fresh machine name: the same name would be
-# refused as already connected.
-_remote_device_team_check() {
-  local asked_id="$1" asked_name="$2" got_id="$3" got_name="$4" origin="$5" local_name="$6" machine="${7:-}" \
-    shown fresh
-  [ -n "$got_id" ] || return 0
-  if [ -n "$asked_id" ] && [ "$asked_id" = "$got_id" ]; then return 0; fi
-  if [ -z "$asked_id" ] && { [ -z "$asked_name" ] || [ "$asked_name" = "$got_name" ]; }; then return 0; fi
-  shown="$(printf '%s' "$got_name" | LC_ALL=C tr -cd '[:print:]' | cut -c1-64)"
-  fresh="${machine:0:100}-r${RANDOM}"
-  if [ -n "$asked_id" ]; then
-    echo "agmsg: you asked for team id $asked_id, but the approval is for team '$shown' ($got_id); nothing was changed." >&2
-  else
-    echo "agmsg: you asked for team '$asked_name', but the approval is for team '$shown' ($got_id); nothing was changed." >&2
-  fi
-  echo "agmsg: to pull that team, run: $(_remote_device_rerun_command "$origin" "$got_id" "$local_name" "$fresh")" >&2
-  echo "agmsg: (a new --machine-name is needed because this attempt already registered '$machine' on the server.)" >&2
-  return 1
-}
-
 # _remote_device_machine_label -> prints this machine's label on the server (--machine-name as
 # given, else the host name reduced to a safe alphabet); returns 1 with a stated line when the
 # given label is not one the server accepts.
@@ -1290,181 +1240,47 @@ _remote_device_machine_label() {
   printf '%s' "$machine"
 }
 
-# _remote_device_approve <origin> <team> <position> [<team-id>] [<asked-name>] -> sets REMOTE_DEVICE_ADDRESS
-# and REMOTE_DEVICE_POSITION (no subshell: the callers need both)
+# _remote_device_approve <origin> <team> <position> [<team-id>] -> sets REMOTE_DEVICE_ADDRESS
+# (the server's own address) and REMOTE_DEVICE_POSITION (no subshell: the callers need both)
 #
-# Runs the approval and activates the address. The address is saved durably,
-# with the start position, BEFORE it is activated or used, and kept until the
-# binding holds it: a failure in between (the registration, a lost response, an
-# activation the server could not take) leaves the saved copy, and the next run
-# retries from there instead of asking the user to approve again.
+# Makes sure this install holds an approved device at that server. A machine that already holds
+# one (an earlier team, or an earlier attempt that failed after the approval) is not asked to
+# approve again. Otherwise the approval runs with this install's device keys and the device the
+# server answers with is adopted. The start position is saved BEFORE the approval opens, and kept
+# until the binding holds it, so a message written during a failed first attempt is still sent by
+# the re-run.
 _remote_device_approve() {
-  local origin="${1%/}" team="$2" position="${3:-}" team_id_arg="${4:-}" asked_name="${5:-}" pending machine machine_json body out code doc err interval deadline \
-    device_code user_code uri uri_complete address expires saved_pos activated rc saved_team granted_team granted_name \
-    markers markers_json marker
-  REMOTE_DEVICE_ADDRESS=""
+  local origin="${1%/}" team="$2" position="${3:-}" team_id_arg="${4:-}" pending machine body saved_pos="" ignored
+  REMOTE_DEVICE_ADDRESS="$origin"
   REMOTE_DEVICE_TEAM_ID=""
   REMOTE_DEVICE_POSITION="$position"
   # The team name becomes part of a file name below.
   agmsg_validate_team_name "$team" || return 1
   pending="$(_remote_device_pending_file "$origin" "$team")"
   if [ -s "$pending" ]; then
-    { IFS= read -r address; IFS= read -r saved_pos; IFS= read -r activated; IFS= read -r saved_team; } < "$pending" || true
-    if [ -n "$address" ]; then
-      echo "  using the approval made earlier for team '$team'" >&2
-      if [ -n "$team_id_arg" ] && [ -n "$saved_team" ] && [ "$team_id_arg" != "$saved_team" ]; then
-        echo "agmsg: you asked for team id $team_id_arg, but the saved approval is for team id $saved_team; nothing was changed." >&2
-        echo "agmsg: to pull that team, run: $(_remote_device_rerun_command "$origin" "$saved_team" "$team")" >&2
-        echo "agmsg: to approve again instead, remove $pending and run the command again." >&2
-        return 1
-      fi
-      if [ "$activated" != "1" ]; then
-        rc=0
-        _remote_device_activate "$origin" "$address" || rc=$?
-        if [ "$rc" -eq 2 ]; then rm -f "$pending"; fi
-        [ "$rc" -eq 0 ] || return 1
-        _remote_device_pending_write "$pending" "$address" "$saved_pos" 1 "$saved_team" || return 1
-      fi
-      REMOTE_DEVICE_ADDRESS="$address"
-      REMOTE_DEVICE_TEAM_ID="$saved_team"
-      # The first attempt's position wins: a message written after it, even in
-      # an earlier failed run, is newer than the command and must be sent.
-      [ -z "$saved_pos" ] || [ -z "$position" ] || REMOTE_DEVICE_POSITION="$saved_pos"
-      return 0
-    fi
-  fi
-  # The machine's own label on the server. A server holds one live device per
-  # name in a team, so two installs on one host (or two hosts that share a
-  # name) need different ones. --machine-name sets it and is sent exactly as
-  # given: it is the user's label, not something to tidy. The server's own rules
-  # (1-128 characters, no control characters, no edge whitespace, NFC) are
-  # checked here only so a bad label stops before anything is asked of it.
-  # The host name is only the default, and that one is reduced to a safe alphabet.
-  machine="$(_remote_device_machine_label)" || return 1
-  machine_json="$(_remote_sql "SELECT json_quote('$(_agmsg_sqlesc "$machine")');")"
-  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
-  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
-  # The ids of the environment markers that matched here, only to a server that
-  # lists "env-markers": an older one refuses a field it does not know. Sent
-  # even when nothing matched (as an empty array) -- the cloud's absent-field
-  # rule (#602) reads a missing field as a pre-1.10 client that is always-on,
-  # so a 1.10 terminal with no marker must still say so explicitly (#2124).
-  markers_json=""
-  if _remote_server_lists_feature "$origin" env-markers; then
-    markers="$(agmsg_env_markers)"
-    if [ -n "$markers" ]; then
-      while IFS= read -r marker; do
-        markers_json="${markers_json:+$markers_json,}\"$marker\""
-      done <<< "$markers"
-    fi
-    markers_json=",\"env_markers\":[$markers_json]"
-  fi
-  # The team the machine joins, when it is already known (connect knows its own
-  # team id; pull knows it only when given --team-id). A grant issued for a team
-  # needs no choice from the owner, which is what lets a first connect succeed
-  # on a server that holds no team yet. Without one the owner chooses.
-  if [ -n "$team_id_arg" ]; then
-    printf '{"client_id":"%s","scope":"login","machine_name":%s,"team_id":"%s"%s}' \
-      "$_REMOTE_DEVICE_CLIENT_ID" "$machine_json" "$team_id_arg" "$markers_json" > "$body"
+    { IFS= read -r ignored; IFS= read -r saved_pos; } < "$pending" || true
+    # The first attempt's position wins: a message written after it, even in an earlier failed
+    # run, is newer than the command and must be sent.
+    [ -z "$saved_pos" ] || [ -z "$position" ] || REMOTE_DEVICE_POSITION="$saved_pos"
   else
-    printf '{"client_id":"%s","scope":"login","machine_name":%s%s}' \
-      "$_REMOTE_DEVICE_CLIENT_ID" "$machine_json" "$markers_json" > "$body"
+    _remote_device_pending_write "$pending" "$origin" "$position" 1 "" || {
+      echo "agmsg: could not save the start position; nothing was changed" >&2; return 1; }
   fi
-  code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
-  if [ "$code" != "200" ]; then
-    err="$(_remote_device_field "$(cat "$out")" '$.error')"
-    _remote_say_server_message "$(cat "$out" 2>/dev/null || true)"
-    rm -f "$body" "$out"
-    echo "agmsg: the server did not open an approval (HTTP $code${err:+, $err}); nothing was changed" >&2
+  if _remote_has_device "$origin"; then
+    echo "  this machine is already approved at that server; using that approval for team '$team'" >&2
+    return 0
+  fi
+  machine="$(_remote_device_machine_label)" || return 1
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
+  _remote_device_new_body "$origin" "$team_id_arg" "$machine" "$body" || {
+    rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; return 1; }
+  if ! _remote_device_flow "$origin" "connect team '$team'" "$body"; then
+    # Nothing was approved: the saved position has nothing to wait for.
+    rm -f "$body" "$pending"
     return 1
   fi
-  doc="$(cat "$out")"
-  device_code="$(_remote_device_field "$doc" '$.device_code')"
-  user_code="$(_remote_device_field "$doc" '$.user_code')"
-  uri="$(_remote_device_field "$doc" '$.verification_uri')"
-  uri_complete="$(_remote_device_field "$doc" '$.verification_uri_complete')"
-  interval="$(_remote_device_field "$doc" '$.interval')"
-  expires="$(_remote_device_field "$doc" '$.expires_in')"
-  case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
-  case "$expires" in ''|*[!0-9]*) expires=900 ;; esac
-  if [ -z "$device_code" ] || [ -z "$user_code" ] || [ -z "${uri_complete:-$uri}" ]; then
-    rm -f "$body" "$out"
-    echo "agmsg: the server's approval answer was incomplete; nothing was changed" >&2
-    return 1
-  fi
-  echo "To connect team '$team', open this address and approve it:" >&2
-  echo "  ${uri_complete:-$uri}" >&2
-  echo "  code: $user_code" >&2
-  echo "Waiting for approval (up to $((expires / 60)) minutes)..." >&2
-
-  printf '{"device_code":"%s","client_id":"%s"}' "$device_code" "$_REMOTE_DEVICE_CLIENT_ID" > "$body"
-  deadline=$(( $(date +%s) + expires ))
-  while :; do
-    code="$(_remote_http_json_call POST "$origin/v1/device/token" "$body" "$out")" || code="000"
-    doc="$(cat "$out" 2>/dev/null || true)"
-    if [ "$code" = "200" ]; then break; fi
-    err="$(_remote_device_field "$doc" '$.error')"
-    case "$err" in
-      authorization_pending) : ;;
-      slow_down)
-        interval="$(_remote_device_field "$doc" '$.interval')"
-        case "$interval" in ''|*[!0-9]*) interval=10 ;; esac ;;
-      access_denied)
-        rm -f "$body" "$out"
-        echo "agmsg: the approval was denied; nothing was changed" >&2; return 1 ;;
-      machine_exists)
-        rm -f "$body" "$out"
-        echo "agmsg: a device named '$machine' is already connected to this team on that server; nothing was changed." >&2
-        echo "agmsg: run the command again with --machine-name <another name> for this machine." >&2
-        return 1 ;;
-      expired_token)
-        rm -f "$body" "$out"
-        echo "agmsg: the approval expired; run the command again for a new code. Nothing was changed" >&2; return 1 ;;
-      *)
-        if [ "$code" = "000" ]; then
-          : # a transient network failure: keep waiting until the deadline
-        else
-          _remote_say_server_message "$doc"
-          rm -f "$body" "$out"
-          echo "agmsg: the server refused the approval (HTTP $code${err:+, $err}); nothing was changed" >&2
-          return 1
-        fi ;;
-    esac
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      rm -f "$body" "$out"
-      echo "agmsg: no approval before the code expired; run the command again. Nothing was changed" >&2
-      return 1
-    fi
-    sleep "$interval"
-  done
   rm -f "$body"
-  address="$(_remote_device_field "$doc" '$.capability_url')"
-  rm -f "$out"
-  if [ -z "$address" ]; then
-    echo "agmsg: the server approved but sent no address; nothing was changed" >&2
-    return 1
-  fi
-  # Durably saved BEFORE it is activated or used: the server shows it once.
-  # The approval's team, when the server names it: the id and the name together
-  # or not at all. One that is not a UUID is ignored, never repaired.
-  granted_team="$(_remote_device_field "$doc" '$.team_id')"
-  granted_name="$(_remote_device_field "$doc" '$.team_name')"
-  case "$granted_team" in
-    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) : ;;
-    *) granted_team="" ;;
-  esac
-  [ -n "$granted_name" ] || granted_team=""
-  # An approval for another team is never joined silently, and nothing is saved.
-  _remote_device_team_check "$team_id_arg" "$asked_name" "$granted_team" "$granted_name" "$origin" "$team" "$machine" || return 1
-  _remote_device_pending_write "$pending" "$address" "$position" 0 "$granted_team" || {
-    echo "agmsg: could not save the approved address; nothing was changed" >&2; return 1; }
-  rc=0
-  _remote_device_activate "$origin" "$address" || rc=$?
-  if [ "$rc" -eq 2 ]; then rm -f "$pending"; fi
-  [ "$rc" -eq 0 ] || return 1
-  _remote_device_pending_write "$pending" "$address" "$position" 1 "$granted_team" || return 1
-  REMOTE_DEVICE_ADDRESS="$address"
-  REMOTE_DEVICE_TEAM_ID="$granted_team"
+  _remote_device_adopt "$origin" "$team" || return 1
 }
 
 # _remote_device_failure_file -> prints a fresh temp file for the engine to name a
@@ -1488,7 +1304,8 @@ _remote_device_drop_if_refused() {
   IFS= read -r code < "$file" || true
   case "$code" in 401|410) ;; *) return 0 ;; esac
   rm -f "$(_remote_device_pending_file "$REMOTE_DEVICE_DROP_ORIGIN" "$REMOTE_DEVICE_DROP_TEAM")"
-  echo "agmsg: the approved address was refused as no longer valid; the saved approval was dropped. Run the command again to approve again." >&2
+  _remote_device_module forget "$REMOTE_DEVICE_DROP_ORIGIN" >/dev/null 2>&1 || true
+  echo "agmsg: the server refused this machine's credential; the saved approval was dropped. Run the command again to approve again." >&2
 }
 
 # --- start from now -----------------------------------------------------------
@@ -2225,15 +2042,8 @@ cmd_pull() {
     device_pulled=1
   fi
 
-  # The name is normally enough. A team_id had to be carried between machines by
-  # hand only because it stood in for authentication, and this server has none
-  # to stand in for. --team-id remains for the case a name cannot settle -- two
-  # teams sharing it -- and for anyone who scripted the old form.
-  if [ -z "$team_id" ] && [ "$device_pulled" = "1" ] && [ -n "${REMOTE_DEVICE_TEAM_ID:-}" ]; then
-    # The approval named its team: no lookup is needed (and a capability-scoped
-    # server may not answer one).
-    team_id="$REMOTE_DEVICE_TEAM_ID"
-  fi
+  # The name is normally enough; --team-id remains for the case a name cannot settle (two teams
+  # sharing it). The approval names no team: the server answers the name lookup for this device.
   if [ -z "$team_id" ]; then
     team_id="$(_remote_resolve_team_id "$endpoint" "$team")" || exit 1
   fi
@@ -3744,7 +3554,7 @@ cmd_connect() {
   # hand-carried key. Only for a team that has no key of its own; one that does
   # keeps its manual key and the manual path.
   local escrow=0
-  if [ "$e2ee" -eq 0 ] && _remote_server_lists_feature "$endpoint" device-approval; then
+  if _remote_server_lists_feature "$endpoint" device-approval; then
     use_device=1
     key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
     if { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && _remote_server_lists_feature "$endpoint" key-escrow; then
@@ -3883,15 +3693,16 @@ cmd_connect() {
       _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" "$binding_cipher" || exit 1
     elif [ "$http_code" != "200" ]; then
       echo "agmsg: connect failed — $(_remote_endpoint_display "$endpoint")/v1/connect returned HTTP $http_code" >&2
-      # An approved address the data side says is gone (401, 410) can never
-      # work again, however many times it is retried, so the saved approval
-      # goes and the next run asks for a new one. Any other failure -- a server
+      # A credential the data side says is gone (401, 410) can never work
+      # again, however many times it is retried, so the saved approval goes
+      # and the next run asks for a new one. Any other failure -- a server
       # error, an unreachable data host -- may pass, so the approval is kept.
       case "$http_code" in
         401|410)
           if [ "$device_approved" -eq 1 ]; then
             rm -f "$(_remote_device_pending_file "$device_origin" "$team")"
-            echo "agmsg: the approved address was refused as no longer valid; the saved approval was dropped. Run the command again to approve again." >&2
+            _remote_device_module forget "$device_origin" >/dev/null 2>&1 || true
+            echo "agmsg: the server refused this machine's credential; the saved approval was dropped. Run the command again to approve again." >&2
           fi ;;
       esac
       exit 1
@@ -6202,6 +6013,11 @@ _remote_device_flow() {
       access_denied)
         rm -f "$out" "$pollbody"
         echo "agmsg: the approval was denied; nothing was changed" >&2; return 1 ;;
+      machine_exists)
+        rm -f "$out" "$pollbody"
+        echo "agmsg: a device with this name is already connected on that server; nothing was changed." >&2
+        echo "agmsg: run the command again with --machine-name <another name> for this machine." >&2
+        return 1 ;;
       expired_token)
         rm -f "$out" "$pollbody"
         echo "agmsg: the approval expired; run the command again for a new code. Nothing was changed" >&2; return 1 ;;
@@ -6229,14 +6045,19 @@ _remote_device_flow() {
   fi
 }
 
-# _remote_device_new_body <team-id> <machine> <body-file> -> the device/code body for a new
-# device: this install's two public device keys, the machine label, the team asked for and the
-# environment markers. Only public keys are in it.
+# _remote_device_new_body <origin> <team-id> <machine> <body-file> -> the device/code body for a
+# new device: this install's two public device keys, the machine label, the team asked for and the
+# environment markers. Only public keys are in it. The markers go only to a server that lists
+# "env-markers" (an older one refuses a field it does not know), and then even when none matched
+# (an empty array): a missing field reads as a pre-1.10 client that is always-on (#2124).
 _remote_device_new_body() {
-  local team_id="$1" machine="$2" body="$3" keys markers
+  local origin="$1" team_id="$2" machine="$3" body="$4" keys markers="" with_markers=0
   keys="$(_remote_device_module keys)" || return 1
-  markers="$(agmsg_env_markers 2>/dev/null || true)"
-  KEYS_JSON="$keys" MACHINE="$machine" TEAM_ID="$team_id" MARKERS="$markers" CLIENT_ID="$_REMOTE_DEVICE_CLIENT_ID" python3 -c '
+  if _remote_server_lists_feature "$origin" env-markers; then
+    with_markers=1
+    markers="$(agmsg_env_markers 2>/dev/null || true)"
+  fi
+  KEYS_JSON="$keys" MACHINE="$machine" TEAM_ID="$team_id" MARKERS="$markers" WITH_MARKERS="$with_markers" CLIENT_ID="$_REMOTE_DEVICE_CLIENT_ID" python3 -c '
 import json, os, sys
 keys = json.loads(os.environ["KEYS_JSON"])
 body = {
@@ -6244,8 +6065,9 @@ body = {
     "machine_name": os.environ["MACHINE"],
     "device_recipient": keys["device_recipient"],
     "device_sign_key": keys["device_sign_key"],
-    "env_markers": [m for m in os.environ["MARKERS"].split() if m],
 }
+if os.environ["WITH_MARKERS"] == "1":
+    body["env_markers"] = [m for m in os.environ["MARKERS"].split() if m]
 if os.environ["TEAM_ID"]:
     body["team_ids"] = [os.environ["TEAM_ID"]]
 sys.stdout.write(json.dumps(body))
@@ -6301,7 +6123,7 @@ cmd_reapprove() {
   [ "$team_id" != "null" ] || team_id=""
   machine="$(_remote_device_machine_label)" || exit 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
-  _remote_device_new_body "$team_id" "$machine" "$body" || { rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; exit 1; }
+  _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; exit 1; }
   _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body" || { rm -f "$body"; exit 1; }
   rm -f "$body"
   _remote_device_adopt "$origin" "$team" || exit 1

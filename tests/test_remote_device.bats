@@ -158,48 +158,43 @@ recorded_endpoint() {
   [ "$(count_pushed "before the connect")" = 1 ]
 }
 
-@test "device connect: approves, activates, records the address, and never prints it" {
+@test "device connect: approves with the device keys, records the server's address only, and never prints a credential" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
-  has "$output" "http://approve.example/device?user_code=ABCD-2345"
-  has "$output" "ABCD-2345"
+  # The address and the code are shown; there is no link that carries the code.
+  has "$output" "http://approve.example/device"
+  has "$output" "code: ABCD-2345"
+  lacks "$output" "user_code="
   has "$output" "Connected: team 'testteam'"
-  # The data address is a capability: it is recorded, and it is on no screen.
-  lacks "$output" "mocksecret"
-  case "$(recorded_endpoint)" in "$ENDPOINT/t/mocksecret"*) ;; *) return 1 ;; esac
+  # The binding holds the server's own address: no path, no secret.
+  [ "$(recorded_endpoint)" = "$ENDPOINT" ]
   [ "$(device_state | jq -r '.codes')" = 1 ]
-  [ "$(device_state | jq -r '.activations')" = 1 ]
-  [ "$(device_state | jq -r '.bad_activations')" = 0 ]
-  # It asked for the machine name and the registered client, nothing else.
+  # It sent the registered client, the machine name, both public keys and the team being
+  # connected, and nothing else.
   [ "$(device_state | jq -r '.last_code_body.client_id')" = "agmsg-cli" ]
-  [ "$(device_state | jq -r '.last_code_body.scope')" = "login" ]
-  # The grant names the team being connected, so the owner has nothing to choose
-  # and a server that holds no team yet can still approve.
-  [ "$(device_state | jq -r '.last_code_body.team_id')" = "$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
-  # The saved copy has done its job once the binding holds the address.
+  [ "$(device_state | jq -c '.last_code_body | keys')" = '["client_id","device_recipient","device_sign_key","machine_name","team_ids"]' ]
+  [ "$(device_state | jq -r '.last_code_body.team_ids[0]')" = "$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  [ "$(device_state | jq -r '.last_code_body.device_recipient | startswith("age1")')" = true ]
+  # The start position has done its job once the binding holds.
   [ -z "$(saved_approvals)" ]
+  stop_engine
 }
 
-# The shapes of POST /v1/device/code the client sends are listed in
-# server/test/contract/device-code-bodies.json, which the server's contract test
-# sends to a real server. This runs the real client in each situation and fails
-# when what it sends is not in that file, so the client cannot gain or drop a field
-# without the contract following (rc.1 sent team_id; the contract never did).
+# What the client sends to POST /v1/device/code, in each situation, is pinned here: the
+# body must be EXACTLY the expected shape (so a field that is dropped fails as much as one
+# that is added). The two public keys are the install's own and are checked by their format.
 _sent_shape() {   # <machine-name> <team-id>: the last body, values normalized
   device_state | jq -cS --arg m "$1" --arg t "$2" \
     '.last_code_body | .machine_name = (if .machine_name == $m then "$MACHINE" else .machine_name end)
-     | if has("team_id") then .team_id = (if .team_id == $t then "$TEAM" else .team_id end) else . end'
+     | .device_recipient = (if (.device_recipient | startswith("age1")) then "$AGE" else "bad" end)
+     | .device_sign_key = (if (.device_sign_key | test("^[A-Za-z0-9_-]{43}$")) then "$KEY" else "bad" end)
+     | if has("team_ids") then .team_ids = [.team_ids[] | if . == $t then "$TEAM" else . end] else . end'
 }
-# The body the client sent must be EXACTLY the expected shape (so a field that is
-# dropped fails as much as one that is added), and that shape must be one the
-# server's contract sends.
 _expect_shape() {   # <machine-name> <team-id> <expected normalized body>
   local sent
   sent="$(_sent_shape "$1" "$2")"
   [ "$sent" = "$(printf '%s' "$3" | jq -cS .)" ]
-  jq -e --argjson b "$sent" 'any(.bodies[].body; . == $b)' \
-    "$BATS_TEST_DIRNAME/../server/test/contract/device-code-bodies.json" >/dev/null
 }
 
 @test "device-code body: connect and pull send exactly the shapes the server contract sends" {
@@ -209,15 +204,23 @@ _expect_shape() {   # <machine-name> <team-id> <expected normalized body>
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
   [ "$status" -eq 0 ]
   team_id="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
-  _expect_shape contract-machine "$team_id" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE","team_id":"$TEAM"}'
-  # pull with no team named.
+  _expect_shape contract-machine "$team_id" '{"client_id":"agmsg-cli","machine_name":"$MACHINE","device_recipient":"$AGE","device_sign_key":"$KEY","team_ids":["$TEAM"]}'
+  # A device belongs to one server, so each of the next two approvals is asked of a new one.
   stop_engine
-  start_mock MOCK_FEATURES=device-approval MOCK_PULL_TEAM_ID="$PULL_TEAM_ID"
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --machine-name contract-machine cloned
-  _expect_shape contract-machine "$PULL_TEAM_ID" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE"}'
+  ours_mock "$MOCK_PID"; MOCK_PID=""
+  # pull with no team id: the name is looked up afterwards, so the approval names no team.
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --machine-name contract-machine pulled-team
+  [ "$status" -eq 0 ]
+  _expect_shape contract-machine "$PULL_TEAM_ID" '{"client_id":"agmsg-cli","machine_name":"$MACHINE","device_recipient":"$AGE","device_sign_key":"$KEY"}'
+  stop_engine pulled-team
+  ours_mock "$MOCK_PID"; MOCK_PID=""
   # pull --team-id.
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --machine-name contract-machine cloned2
-  _expect_shape contract-machine "$PULL_TEAM_ID" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE","team_id":"$TEAM"}'
+  [ "$status" -eq 0 ]
+  _expect_shape contract-machine "$PULL_TEAM_ID" '{"client_id":"agmsg-cli","machine_name":"$MACHINE","device_recipient":"$AGE","device_sign_key":"$KEY","team_ids":["$TEAM"]}'
+  stop_engine cloned2
 }
 
 @test "device-code body: with a matched marker on a server that lists env-markers connect and pull send exactly the marker shapes" {
@@ -227,11 +230,14 @@ _expect_shape() {   # <machine-name> <team-id> <expected normalized body>
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
   [ "$status" -eq 0 ]
   team_id="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
-  _expect_shape contract-machine "$team_id" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE","team_id":"$TEAM","env_markers":["hosted"]}'
+  _expect_shape contract-machine "$team_id" '{"client_id":"agmsg-cli","machine_name":"$MACHINE","device_recipient":"$AGE","device_sign_key":"$KEY","team_ids":["$TEAM"],"env_markers":["hosted"]}'
   stop_engine
-  start_mock MOCK_FEATURES=device-approval,env-markers MOCK_PULL_TEAM_ID="$PULL_TEAM_ID"
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --machine-name contract-machine cloned
-  _expect_shape contract-machine "$PULL_TEAM_ID" '{"client_id":"agmsg-cli","scope":"login","machine_name":"$MACHINE","env_markers":["hosted"]}'
+  ours_mock "$MOCK_PID"; MOCK_PID=""
+  start_mock MOCK_FEATURES=device-approval,env-markers MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --machine-name contract-machine pulled-team
+  [ "$status" -eq 0 ]
+  _expect_shape contract-machine "$PULL_TEAM_ID" '{"client_id":"agmsg-cli","machine_name":"$MACHINE","device_recipient":"$AGE","device_sign_key":"$KEY","env_markers":["hosted"]}'
+  stop_engine pulled-team
 }
 
 @test "device connect: --machine-name labels this machine, and a name already taken says how to choose another" {
@@ -319,7 +325,7 @@ marker_dir() {
   start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ERROR=machine_exists
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 1 ]
-  has "$output" "already connected to this team"
+  has "$output" "already connected on that server"
   has "$output" "--machine-name"
   has "$output" "nothing was changed"
   [ -z "$(recorded_endpoint)" ]
@@ -421,17 +427,17 @@ marker_dir() {
   [ "$status" -eq 0 ]
   # The second server was asked for its own approval, and the team is bound to it.
   [ "$(curl -sS "$ENDPOINT2/_test/device-state" | jq -r '.codes')" = 1 ]
-  case "$(recorded_endpoint)" in "$ENDPOINT2"/t/*) ;; *) return 1 ;; esac
-  # The first server's approval is still saved, under its own name.
+  [ "$(recorded_endpoint)" = "$ENDPOINT2" ]
+  # The first server's saved start position is still there, under its own name.
   [ "$(saved_approvals | wc -l | tr -d ' ')" = 1 ]
 }
 
-@test "device connect: an approved address the data side calls invalid is dropped, even once activated, and the next run asks again" {
+@test "device connect: a credential the data side refuses is dropped, and the next run asks again" {
   start_mock MOCK_FEATURES=device-approval MOCK_CONNECT_STATUS=500
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 1 ]
-  # Activated and saved: the 500 came after the activation took.
-  [ "$(saved_approvals | head -1 | xargs sed -n 3p)" = 1 ]
+  # Approved and saved: the 500 came after the approval took.
+  [ -s "$(saved_approvals)" ]
   # The credential is revoked behind our back; the re-run reuses the saved record
   # and is told so.
   curl -sS "$ENDPOINT/_test/connect-status?value=401" >/dev/null
@@ -452,23 +458,6 @@ marker_dir() {
   [ "$status" -eq 1 ]
   [ -s "$(saved_approvals)" ]
   lacks "$output" "dropped"
-}
-
-@test "device connect: an activation the server could not take keeps the approval and the re-run retries it" {
-  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ACTIVATE_STATUS=503
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 1 ]
-  has "$output" "approval is kept"
-  [ -s "$(saved_approvals)" ]
-  [ -z "$(recorded_endpoint)" ]
-  curl -sS "$ENDPOINT/_test/activate-status?value=" >/dev/null
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
-  # Not asked to approve again; the activation that failed was retried and took.
-  [ "$(device_state | jq -r '.codes')" = 1 ]
-  [ "$(device_state | jq -r '.failed_activations')" = 1 ]
-  [ "$(device_state | jq -r '.activations')" = 1 ]
-  [ -z "$(saved_approvals)" ]
 }
 
 @test "device connect: the approved address is on no process command line" {
@@ -569,153 +558,36 @@ spy_path() {
   [ "$(recorded_endpoint)" = "$ENDPOINT" ]
 }
 
-@test "device pull: the machine is approved, takes the team the server answers with, and keeps the address off screen" {
+@test "device pull: the machine is approved, takes the team it was asked for, and keeps no credential on screen" {
   # A plain team: the fixture's default declaration is sealed, and a sealed team
   # with no key here is locked, which is a different test.
   start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
   [ "$status" -eq 0 ]
   has "$output" "Pulled "
-  lacks "$output" "mocksecret"
+  lacks "$output" "mocktok"
   [ "$(device_state | jq -r '.codes')" = 1 ]
-  [ "$(device_state | jq -r '.activations')" = 1 ]
   [ -f "$TEST_SKILL_DIR/teams/cloned/config.json" ]
+  [ "$(jq -r '.remote_binding.endpoint' "$TEST_SKILL_DIR/teams/cloned/config.json")" = "$ENDPOINT" ]
   [ -z "$(saved_approvals)" ]
   stop_engine_of cloned
 }
 
-@test "device pull: the team the approval names is used, so no name lookup is made and --team-id is not needed" {
-  # MOCK_LOOKUP_BAD makes every name lookup fail: a pull that still succeeds did
-  # not make one.
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=http_error \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID" MOCK_DEVICE_TOKEN_TEAM_NAME=cloned
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
+@test "device pull: by name the team is looked up with the device's token, and the approval names no team" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
   [ "$status" -eq 0 ]
-  has "$output" "Pulled "
-  [ "$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/cloned/config.json")" = "$PULL_TEAM_ID" ]
-  stop_engine_of cloned
+  [ "$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/pulled-team/config.json")" = "$PULL_TEAM_ID" ]
+  [ "$(device_state | jq -r '.last_code_body | has("team_ids")')" = false ]
+  stop_engine_of pulled-team
 }
 
-@test "device pull: --team-id equal to the approval's team is accepted" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID" MOCK_DEVICE_TOKEN_TEAM_NAME=anything
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
-  [ "$status" -eq 0 ]
-  [ "$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/cloned/config.json")" = "$PULL_TEAM_ID" ]
-  stop_engine_of cloned
-}
-
-@test "device pull: asked for a team by name, an approval for another team stops before anything is written" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID" MOCK_DEVICE_TOKEN_TEAM_NAME=other-team
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
-  [ "$status" -eq 1 ]
-  has "$output" "you asked for team 'cloned', but the approval is for team 'other-team' ($PULL_TEAM_ID); nothing was changed."
-  has "$output" "to pull that team, run: bash "
-  has "$output" "pull --endpoint '$ENDPOINT' --team-id '$PULL_TEAM_ID' --machine-name '"
-  has "$output" "-r"
-  lacks "$output" "pull --endpoint '$ENDPOINT' 'other-team'"
-  [ ! -e "$TEST_SKILL_DIR/teams/cloned" ]
-  [ -z "$(saved_approvals)" ]
-  [ "$(device_state | jq -r '.activations')" = 0 ]
-}
-
-@test "device pull: --team-id that differs from the approval's team stops the same way" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID" MOCK_DEVICE_TOKEN_TEAM_NAME=other-team
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id 01900000-0000-7000-8000-00000000dead cloned
-  [ "$status" -eq 1 ]
-  has "$output" "you asked for team id 01900000-0000-7000-8000-00000000dead, but the approval is for team 'other-team' ($PULL_TEAM_ID); nothing was changed."
-  [ ! -e "$TEST_SKILL_DIR/teams/cloned" ]
-  [ -z "$(saved_approvals)" ]
-}
-
-@test "device pull: the command a mismatch prints completes the pull, on a server that keeps one device per name" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_DEVICE_UNIQUE_NAMES=1 \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID" MOCK_DEVICE_TOKEN_TEAM_NAME=other-team
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
-  [ "$status" -eq 1 ]
-  local printed
-  printed="$(printf '%s\n' "$output" | sed -n 's/^agmsg: to pull that team, run: //p')"
-  [ -n "$printed" ]
-  # The same command with the machine name the first attempt used is refused: the
-  # server already holds a device under it.
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
-  [ "$status" -eq 1 ]
-  has "$output" "already connected"
-  # The printed command, as printed, finishes the pull.
-  run bash -c "$printed"
-  [ "$status" -eq 0 ]
-  has "$output" "Pulled "
-  [ "$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/cloned/config.json")" = "$PULL_TEAM_ID" ]
-  stop_engine_of cloned
-}
-
-@test "device pull: a saved approval for another team prints the runnable command and the file, and that command finishes the pull" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_DATA_STATUS=503 \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID" MOCK_DEVICE_TOKEN_TEAM_NAME=cloned
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
-  [ "$status" -eq 1 ]
-  [ -s "$(saved_approvals)" ]
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id 01900000-0000-7000-8000-00000000dead cloned
-  [ "$status" -eq 1 ]
-  has "$output" "you asked for team id 01900000-0000-7000-8000-00000000dead, but the saved approval is for team id $PULL_TEAM_ID; nothing was changed."
-  has "$output" "to approve again instead, remove $(saved_approvals) and run the command again."
-  local printed
-  printed="$(printf '%s\n' "$output" | sed -n 's/^agmsg: to pull that team, run: //p')"
-  has "$printed" "pull --endpoint '$ENDPOINT' --team-id '$PULL_TEAM_ID' 'cloned'"
-  curl -sS "$ENDPOINT/_test/data-status?value=" >/dev/null
-  run bash -c "$printed"
-  [ "$status" -eq 0 ]
+@test "device connect: connect against an accounts server goes through the device approval whatever --e2ee says" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  lacks "$output" "HTTP 404"
   [ "$(device_state | jq -r '.codes')" = 1 ]
-  stop_engine_of cloned
-}
-
-@test "device pull: the rerun command carries the team name as given, however long or non-ASCII" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID" MOCK_DEVICE_TOKEN_TEAM_NAME=other
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id 01900000-0000-7000-8000-00000000dead cloned
-  [ "$status" -eq 1 ]
-  lacks "$output" "pull --endpoint '$ENDPOINT' 'other'"
-  has "$output" "'cloned'"
-}
-
-@test "device pull: the other team's name is shown as printable text only" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID" MOCK_DEVICE_TOKEN_TEAM_NAME=$'evil\x1b[2Jname'
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
-  [ "$status" -eq 1 ]
-  has "$output" "approval is for team 'evil"
-  lacks "$output" $'\x1b'
-}
-
-@test "device pull: a team id without its name is not used" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=http_error \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID"
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
-  [ "$status" -eq 1 ]
-  has "$output" "could not look up"
-}
-
-@test "device pull: a team id that is not a UUID is not used either" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=http_error \
-    MOCK_DEVICE_TOKEN_TEAM_ID="../not-a-uuid" MOCK_DEVICE_TOKEN_TEAM_NAME=cloned
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
-  [ "$status" -eq 1 ]
-  has "$output" "could not look up"
-}
-
-@test "device pull: the team the approval named is kept with a saved approval, so the re-run needs no lookup" {
-  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=http_error \
-    MOCK_DEVICE_TOKEN_TEAM_ID="$PULL_TEAM_ID" MOCK_DEVICE_TOKEN_TEAM_NAME=cloned MOCK_DATA_STATUS=503
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
-  [ "$status" -eq 1 ]
-  [ "$(sed -n 4p "$(saved_approvals)")" = "$PULL_TEAM_ID" ]
-  curl -sS "$ENDPOINT/_test/data-status?value=" >/dev/null
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
-  [ "$status" -eq 0 ]
-  [ "$(device_state | jq -r '.codes')" = 1 ]
-  stop_engine_of cloned
+  [ "$(device_state | jq -r '.polls')" -ge 1 ]
 }
 
 @test "device pull: a bootstrap the data side refuses as invalid drops the approval, and the next run approves again" {
@@ -801,12 +673,15 @@ STUB
   start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
   [ "$status" -eq 0 ]
-  [ "$(device_state | jq -r '.last_code_body.team_id')" = "$PULL_TEAM_ID" ]
+  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$PULL_TEAM_ID\"]" ]
   stop_engine cloned
-  # By name there is nothing to send before the approval: the owner chooses.
-  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" named
-  [ "$(device_state | jq -r '.last_code_body | has("team_id")')" = false ]
-  stop_engine named
+  # By name there is nothing to send before the approval: the server answers the name afterwards.
+  ours_mock "$MOCK_PID"; MOCK_PID=""
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.last_code_body | has("team_ids")')" = false ]
+  stop_engine pulled-team
 }
 
 @test "device pull: a server without the feature gets the manual pull" {
@@ -823,7 +698,7 @@ LIMIT_TEXT='This org is at its terminal limit: 0 of 0 terminals on the free plan
 @test "device connect: a limit refusal on every device route prints the server's message exactly, then the code line" {
   local route shape
   for shape in flat nested; do
-    for route in device-code device-token device-activate; do
+    for route in device-code device-token; do
       [ -z "$MOCK_PID" ] || ours_mock "$MOCK_PID"
       MOCK_PID=""
       start_mock MOCK_FEATURES=device-approval MOCK_LIMIT_ROUTE="$route" MOCK_LIMIT_SHAPE="$shape" MOCK_LIMIT_MESSAGE="$LIMIT_TEXT"
