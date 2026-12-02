@@ -262,6 +262,38 @@ describeDatabase("device flow", () => {
     expect((await poll(code.device_code)).json().error).toBe("machine_exists");
   });
 
+  it("frees a legacy capability device's name on migration, so reapprove under it succeeds", async () => {
+    // insertDevice is the capability-URL mint: no device_sign_key, exactly
+    // the shape a pre-cutover install's devices table still holds.
+    const legacy = await insertDevice(pool, { teamId: teamA, name: "legacy-machine", deviceType: "codex", active: true });
+    const before = await pool.query<{ revoked: boolean }>(
+      `SELECT revoked_at IS NOT NULL AS revoked FROM devices WHERE device_id = $1`, [legacy.deviceId]);
+    expect(before.rows[0]?.revoked).toBe(false);
+
+    // Re-running the migrations is the upgrade: migration 012 finds this row
+    // (device_sign_key IS NULL, revoked_at IS NULL) and revokes it.
+    await migrate(pool);
+    const after = await pool.query<{ revoked: boolean }>(
+      `SELECT revoked_at IS NOT NULL AS revoked FROM devices WHERE device_id = $1`, [legacy.deviceId]);
+    expect(after.rows[0]?.revoked).toBe(true);
+
+    // The name is free: a fresh device-flow approval under the same name,
+    // team and type now succeeds instead of machine_exists.
+    const { deviceId } = await mint("legacy-machine");
+    expect(deviceId).not.toBe(legacy.deviceId);
+
+    // Running the migration again (a later restart) leaves an already-live
+    // device alone -- it is not re-revoked just for having no sign key before
+    // its own approval binds one.
+    const freshDevice = await pool.query<{ revoked: boolean }>(
+      `SELECT revoked_at IS NOT NULL AS revoked FROM devices WHERE device_id = $1`, [deviceId]);
+    expect(freshDevice.rows[0]?.revoked).toBe(false);
+    await migrate(pool);
+    const stillLive = await pool.query<{ revoked: boolean }>(
+      `SELECT revoked_at IS NOT NULL AS revoked FROM devices WHERE device_id = $1`, [deviceId]);
+    expect(stillLive.rows[0]?.revoked).toBe(false);
+  });
+
   it("answers a wrong, foreign-client and expired device code the same way", async () => {
     const code = (await requestCode({ machine_name: "expiring" })).json();
     const wrong = await poll("x".repeat(43));
