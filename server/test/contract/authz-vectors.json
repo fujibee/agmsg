@@ -1,0 +1,44 @@
+{
+  "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+  "sign_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "token": {
+    "audience": "https://sync.example.test",
+    "deviceId": "018f3f7e-0000-7000-8000-0000000000d1",
+    "nonce": "nonce-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "bytes": "agmsg-token-v1\nhttps://sync.example.test\n018f3f7e-0000-7000-8000-0000000000d1\nnonce-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "sig": "dyRtq3r9W51bo_n0XNFwL3u9SloPIxWqM9NUy1nOjja9gYXf4oIfy9QRFsGSChkiKDsrl5t1wsNWO78kwuUbBA"
+  },
+  "epoch": {
+    "teamId": "018f3f7e-0000-7000-8000-0000000000a1",
+    "epoch": 2,
+    "keyId": "epoch-key-2",
+    "snapshot": "{\"epoch_revision\":\"1\"}",
+    "bytes": "agmsg-epoch-v1\n018f3f7e-0000-7000-8000-0000000000a1\n2\nepoch-key-2\n13e8dfbc586a45285f97ac9ed13a73aa8e7e8c00f206825ab308a25df4af7df5",
+    "sig": "3LY0waiAscESrUIuXXUF10EjzYUvPWBKYAZcT4KXHgUy4sqUUX4HF9daE3cr38cieZna2lgYsvIdwtP-h1MMAA"
+  },
+  "grant_add": {
+    "audience": "https://sync.example.test",
+    "deviceId": "018f3f7e-0000-7000-8000-0000000000d1",
+    "nonce": "nonce-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "teamIds": [
+      "018f3f7e-0000-7000-8000-0000000000b2",
+      "018f3f7e-0000-7000-8000-0000000000a1"
+    ],
+    "bytes": "agmsg-grant-add-v1\nhttps://sync.example.test\n018f3f7e-0000-7000-8000-0000000000d1\nnonce-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n018f3f7e-0000-7000-8000-0000000000a1,018f3f7e-0000-7000-8000-0000000000b2",
+    "sig": "GCeHeVlRQtk15UvcU0BP4SA3wBfEJLcRxV2KcuQ5bWBJ_vvzerfPx4CNtHKPj7_LtfWeFsLdqjV1IL-GmiEFDg"
+  },
+  "audience_cases": [
+    {
+      "input": "HTTPS://Sync.Example.test:443/path/",
+      "normalised": "https://sync.example.test"
+    },
+    {
+      "input": "http://127.0.0.1:8788",
+      "normalised": "http://127.0.0.1:8788"
+    },
+    {
+      "input": "http://Host.test:80",
+      "normalised": "http://host.test"
+    }
+  ]
+}
