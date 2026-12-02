@@ -306,7 +306,7 @@ already connected stays as it is.
 
 ## Syncing on demand
 
-By default a connected team runs a resident sync engine: a process that keeps this machine and the server in step all day. A machine that cannot keep one running (a container, a VM that is recycled, a host that sleeps) can sync on demand instead. Nothing runs in the background for that team; the machine does one round trip (send what is queued, pull what the server holds after its cursor) when something asks for it.
+A connected team runs a resident sync engine unless the install's recorded terminal is an always-on host (`host=1`: the muse and claude-code-remote terminals), where `connect` and `pull` choose on-demand sync themselves; `--sync fetch|engine` overrides either. The engine is a process that keeps this machine and the server in step all day. A machine that cannot keep one running (a container, a VM that is recycled, a host that sleeps) can sync on demand instead. Nothing runs in the background for that team; the machine does one round trip (send what is queued, pull what the server holds after its cursor) when something asks for it.
 
 Use it for an always-on or short-lived host. Keep the default engine on a desktop that stays up.
 
@@ -366,14 +366,15 @@ Every connected team is synced by something. When agmsgd is running **and** the 
 
 `agmsg daemon enable` chooses how agmsgd stays alive, in this order:
 
-1. Linux with a reachable systemd system manager and root or passwordless sudo (`sudo -n true`, never a prompt): a system unit.
-2. A unit that is already registered is kept. Otherwise `systemd --user`, launchd or the Windows task scheduler, where they exist.
-3. Anywhere else (a container with no service manager): agmsgd is turned on and started now, and the command prints the one line to put in the host's scheduler. The line runs at least every 5 minutes, starts agmsgd if it is dead and never reads the inbox. A host with no scheduler that can reach the machine (a container that is rebuilt and has no job runner) is told that the next session start restarts it: the agent runs `agmsg daemon start` first in every session. Messages arrive at once while the container and agmsgd are up, and otherwise at the next session that runs it.
+1. A unit that is already registered, of either kind, is kept as it is.
+2. Otherwise, on Linux with a reachable systemd system manager and root or passwordless sudo (`sudo -n true`, never a prompt): a system unit.
+3. Otherwise `systemd --user`, launchd or the Windows task scheduler, where they exist.
+4. Anywhere else (a container with no service manager): agmsgd is turned on and started now, and the command prints the one line to put in the host's scheduler. The line runs at least every 5 minutes, starts agmsgd if it is dead and never reads the inbox. A host with no scheduler that can reach the machine (a container that is rebuilt and has no job runner) is told that the next session start restarts it: the agent runs `agmsg daemon start` first in every session. Messages arrive at once while the container and agmsgd are up, and otherwise at the next session that runs it.
 
-The scheduler job runs with its own, often minimal, `PATH` (cron's default does not find `node` or `sqlite3` on many hosts), so the printed line sets it, with the directories of `node` and `sqlite3`. It looks like this for cron:
+The scheduler job runs with its own, often minimal, `PATH` (cron's default does not find `node` or `sqlite3` on many hosts), so the printed line sets it, with the directories of `node` and `sqlite3`. It looks like this for cron (the paths are quoted, so it runs as printed):
 
 ```
-*/5 * * * * PATH=/usr/local/bin:/usr/bin:/bin:$HOME/bin:$HOME/.local/bin ~/.agents/skills/agmsg/scripts/agmsg daemon start
+*/5 * * * * PATH='/usr/local/bin:/usr/bin:/bin:/home/you/.local/bin' '/home/you/.agents/skills/agmsg/scripts/agmsg' daemon start
 ```
 
 On a host with the muse wake hook, the hook only wakes members registered with type `muse` on that host, so join the host's member with type `muse` (`join.sh <team> <name> muse "$(pwd)"`).
