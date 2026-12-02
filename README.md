@@ -64,7 +64,7 @@ That's it. The slash command prompts you for a team name and an agent name on fi
 
 Prefer to inspect the code first, track the latest `main`, or pick a custom command name? See [Install](#install) below for the `setup.sh` one-liner, `git clone`, and the Claude Code plugin marketplace paths.
 
-To sync a team between two installs through the self-hosted reference server, follow [Remote setup](docs/remote-setup.md).
+To sync a team between two installs through the self-hosted reference server, follow [Remote setup](docs/remote-setup.md). A server that lists `device-approval` lets you join a machine by approving it with a code you type; the page shows the machine's keys, a machine can be removed again, and a machine that was connected by an earlier release is approved once more with `remote.sh reapprove <team>` (see [connecting by device approval](docs/remote-setup.md#extra-connecting-by-device-approval)).
 
 **Always-on agents.** A container or VM that cannot keep a sync engine running can sync on demand instead (`remote.sh pull --sync fetch`), with agmsgd running one round trip a minute where agmsgd runs and the sync mode is `agmsgd`; see [Syncing on demand](docs/remote-setup.md#syncing-on-demand) and [Who runs sync](docs/remote-setup.md#who-runs-sync).
 
