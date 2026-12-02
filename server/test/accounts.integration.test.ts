@@ -145,6 +145,29 @@ describeDatabase("accounts profile", () => {
       expect(connect.statusCode).toBe(401);
     });
 
+    it("answers an expired token of a revoked or idle-expired device like an unknown token, with no nonce", async () => {
+      const mint = async (setup: string) => {
+        const made = await insertDevice(pool, { teamId: teamA, name: `exp-${setup}`, deviceType: "codex", active: true });
+        await pool.query(`UPDATE access_tokens SET expires_at = clock_timestamp() - interval '1 second' WHERE device_id = $1`, [made.deviceId]);
+        if (setup === "revoked") await pool.query(`UPDATE devices SET revoked_at = now() WHERE device_id = $1`, [made.deviceId]);
+        if (setup === "idle") await pool.query(`UPDATE devices SET last_token_at = now() - interval '91 days', activated_at = now() - interval '91 days' WHERE device_id = $1`, [made.deviceId]);
+        return made;
+      };
+      const unknown = await at("A".repeat(43), "/v1/capabilities");
+      for (const setup of ["revoked", "idle"]) {
+        const made = await mint(setup);
+        const response = await at(made.secret, "/v1/capabilities");
+        expect(response.statusCode, setup).toBe(401);
+        expect(response.body, setup).toBe(unknown.body);
+      }
+      // a live device whose token ran out still gets the nonce
+      const livingDevice = await mint("live");
+      const expired = await at(livingDevice.secret, "/v1/capabilities");
+      expect(expired.statusCode).toBe(401);
+      expect(expired.json().error.code).toBe("token_expired");
+      expect(typeof expired.json().error.details.nonce).toBe("string");
+    });
+
     it("resolves a live secret to its team without any team header, and lists the team features", async () => {
       const response = await at(live.secret, "/v1/capabilities");
       expect(response.statusCode).toBe(200);

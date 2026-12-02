@@ -61,6 +61,14 @@ export const registerBearerScope: FastifyPluginAsync<Options> = async (app, opti
       const auth = await authenticateBearer(pool, match[1]);
       if (!auth.ok) {
         if (auth.reason === "token_expired") {
+          // A fresh nonce goes only to a device that is still live: a revoked or idle-expired device's old
+          // token gets the same flat refusal as an unknown one, so it cannot tell it was once valid.
+          const live = await pool.query(
+            `SELECT 1 FROM devices
+              WHERE device_id = $1 AND revoked_at IS NULL
+                AND coalesce(last_token_at, activated_at) > clock_timestamp() - interval '90 days'`,
+            [auth.deviceId]);
+          if (live.rowCount === 0) return refuse(reply, unauthenticated());
           const { nonce } = await issueNonce(pool, auth.deviceId);
           return refuse(reply, new ProtocolError(401, "token_expired", "access token has expired", { nonce }));
         }
