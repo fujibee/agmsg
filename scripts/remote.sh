@@ -3792,7 +3792,11 @@ cmd_connect() {
       echo "Team '$team' is already connected; it stays as it is (a manual end-to-end key is not moved by device approval)." >&2
     else
       device_origin="$endpoint"
-      _remote_device_approve "$endpoint" "$team" "$history_pos" "$team_id" new || exit 1
+      # No eager grant-add here: on agmsg cloud grants are already org-wide (asking
+      # would cost the owner a second approval it does not need), so the registration
+      # below is tried first with the approval this machine already holds; only a
+      # per-team-grants server's own refusal of it asks for the grant.
+      _remote_device_approve "$endpoint" "$team" "$history_pos" "$team_id" || exit 1
       endpoint="${REMOTE_DEVICE_ADDRESS%/}"
       [ "$with_history" -ne 0 ] || history_pos="$REMOTE_DEVICE_POSITION"
       _remote_validate_endpoint "$endpoint" || exit 1
@@ -3893,6 +3897,15 @@ cmd_connect() {
   else
     echo "Connecting team '$team' to $(_remote_endpoint_display "$endpoint") ..." >&2
     http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file" "$team_id")"
+    if [ "$http_code" = "404" ] && [ "$device_approved" -eq 1 ] \
+      && [ "$(_remote_device_field "$(cat "$resp_file" 2>/dev/null || true)" '$.error.code')" = "team-not-found" ]; then
+      # An already-approved device is not yet granted this team (a per-team-grants
+      # server; agmsg cloud's grants are org-wide and never refuse here). Ask for the
+      # grant, once, and retry the registration with it.
+      echo "  asking for team '$team' to be allowed for this machine" >&2
+      bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$device_origin" --team-id "$team_id" "$team" >/dev/null || exit 1
+      http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file" "$team_id")"
+    fi
     if [ "$http_code" = "409" ]; then
       # The server holds this team_id and we hold no binding for it. That is
       # what a POST which committed but whose response never arrived leaves

@@ -175,6 +175,12 @@ LAST_CLIENT_VERSION = None
 REGISTERED_TEAM_IDS = set()
 # team_id -> {"team_name": str, "members": [...]}, what /v1/connect was sent.
 REGISTERED_TEAMS = {}
+# MOCK_PER_TEAM_GRANTS=1: a per-team-grants profile. /v1/connect for a team this
+# device was not approved or grant-added for refuses team-not-found; agmsg cloud's
+# grants are org-wide and never set this (every team this device's org owns is
+# already granted).
+PER_TEAM_GRANTS = os.environ.get("MOCK_PER_TEAM_GRANTS") == "1"
+GRANTED_TEAM_IDS = set()
 # Armed by GET /_test/drop-next-connect, consumed by the next /v1/connect:
 # commit the registration, answer nothing. Armed through a route rather than an
 # env var because the registration has to SURVIVE into the retry, and a restart
@@ -949,6 +955,9 @@ class Handler(BaseHTTPRequestHandler):
                 "mock-device-%d" % AUTHZ["approvals"] if os.environ.get("MOCK_DEVICE_ID_PER_APPROVAL") else "mock-device")
             if not grant_add:
                 ESCROW["registrations"] += 1
+                # The home team(s) sent with this approval are granted by the approval itself,
+                # same as any real device's team_grants at creation.
+                GRANTED_TEAM_IDS.update(last.get("team_ids") or [])
             nonce = "mocknonce" + secrets.token_hex(16)
             AUTHZ["nonces"][nonce] = time.time() + 60
             answer = {"device_id": AUTHZ["device_id"], "nonce": nonce}
@@ -962,6 +971,7 @@ class Handler(BaseHTTPRequestHandler):
                     # The data side refused until the grant arrived: the next data call is answered.
                     globals()["DATA_STATUS"] = ""
                 AUTHZ["last_grant_team_ids"] = last.get("team_ids")
+                GRANTED_TEAM_IDS.update(last.get("team_ids") or [])
                 answer["team_ids"] = last.get("team_ids")
             if DEVICE_TOKEN_TEAM_ID:
                 answer["team_id"] = DEVICE_TOKEN_TEAM_ID
@@ -1154,6 +1164,10 @@ class Handler(BaseHTTPRequestHandler):
             # What a device scoped to a widened grant list must send: the header naming the team.
             DEVICE_STATE.setdefault("connect_team_headers", []).append(
                 [team_id, self.headers.get("Agmsg-Team-ID", "")])
+            if PER_TEAM_GRANTS and team_id not in GRANTED_TEAM_IDS:
+                self._send_json(404, {"protocol_version": 1,
+                                      "error": {"code": "team-not-found", "message": "team is not provisioned"}})
+                return
             if team_id in REGISTERED_TEAM_IDS:
                 self._send_json(409, {"protocol_version": 1,
                                       "error": {"code": "team-already-exists"}})
