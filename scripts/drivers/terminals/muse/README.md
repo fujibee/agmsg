@@ -35,14 +35,18 @@ runtime's own event hook instead.
   without it (e.g. run by hand) it prints the same shape itself.
 
 `install.sh`'s fresh-install step runs it when the recorded terminal is `muse`,
-best-effort, taking `--surface`/`--to`/`--locale` from
+taking `--surface`/`--to`/`--locale` from
 `AGMSG_MUSE_HOOK_SURFACE`/`AGMSG_MUSE_HOOK_TO`/`AGMSG_MUSE_HOOK_LOCALE` in its
-environment (it has no flags to pass through); with neither of the first two
-set, the auto-install step prints a recovery line and is skipped rather than
-writing a definition with nowhere to deliver to. `install.sh`'s update step
-re-runs `install` with no flags, which carries `delivery.surface`/`delivery.to`
-forward from the install's own existing definition rather than needing them
-again. The script reads the local store only: no network, nothing is marked
+environment when they are set. With neither surface nor destination it writes
+`delivery: {"surface":"main"}`, which the runtime accepts without a `to` and
+which wakes the agent; any other surface (for example `side_chat`) needs `--to`
+and is refused with the reason without one. If the hook cannot be written, the
+install goes on and prints one line with the command to run. `install.sh`'s
+update step re-runs `install` with no flags, which carries
+`delivery.surface`/`delivery.to` forward from the install's own existing
+definition, and rewrites an old string-form `delivery` of ours (the runtime
+rejects a string, so it never ran). `status` reports installed only when the
+definition's `delivery` is an object. The script reads the local store only: no network, nothing is marked
 read, and it needs neither agmsgd nor a sync engine to notice mail. The promise
 is "within the hook interval" of the message reaching the local store. On a
 wake, Muse runs `inbox.sh <team> <name>` and acts.

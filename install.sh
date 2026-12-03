@@ -329,6 +329,22 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   # on (an install that never turned it on has nothing to wait for).
   local tries=1 attempt=1 intent=""
   intent="$(sqlite3 "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r' || true)"
+  if [ "$intent" = off ]; then
+    # Turned off by an explicit stop or disable: that choice is kept, and the line says how to undo it.
+    echo "  ~ sync mode: standalone (agmsgd was turned off on purpose; to let it run the engines: bash $(printf '%q' "$skill/scripts/agmsg") daemon start, then bash $(printf '%q' "$skill/scripts/remote.sh") sync mode agmsgd)"
+    return 0
+  fi
+  if [ -z "$intent" ] && [ -x "$skill/scripts/agmsg" ]; then
+    # agmsgd was never turned on here: start it for this hand-over (no service is registered).
+    # AGMSG_TEST_DAEMON_START names a stand-in for that start; with only a simulated health
+    # (AGMSG_TEST_DAEMON_HEALTH) nothing is started.
+    if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
+      bash "$AGMSG_TEST_DAEMON_START" >/dev/null 2>&1 || true
+    elif [ -z "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
+      bash "$skill/scripts/agmsg" daemon start >/dev/null 2>&1 || true
+    fi
+    intent="$(sqlite3 "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r' || true)"
+  fi
   [ "$intent" != on ] || tries=8
   while :; do
     rc=0
@@ -390,6 +406,16 @@ agmsg_install_hand_over_recover() {   # <skill_dir>
     done
   done
   return 0
+}
+
+# Installs the Muse runtime hook; a failure is stated with the recovery line and
+# never stops the install.
+agmsg_install_muse_hook() {   # <skill_dir>
+  local skill_dir="$1"
+  if ! bash "$skill_dir/scripts/muse-hook.sh" install; then
+    echo "  ! the muse hook was not installed, so Muse is not woken by new mail; run:" >&2
+    echo "      bash $skill_dir/scripts/muse-hook.sh install" >&2
+  fi
 }
 
 agmsg_install_restart_daemon() {   # <skill_dir>
@@ -1895,7 +1921,7 @@ $_agmsg_running_team"
   fi
   # Refresh the Muse runtime hook on an update too (owner-checked; no-op elsewhere).
   if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
-    bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
+    agmsg_install_muse_hook "$SKILL_DIR"
   fi
   agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
@@ -2122,18 +2148,10 @@ agmsg_install_op_phase_end || exit 1
 bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
 
 # On a Muse VM the runtime's own hook is what wakes the agent when mail waits.
-# Best effort; a hook someone else wrote is left alone (muse-hook.sh says so).
-# install needs a real delivery destination (AGMSG_MUSE_HOOK_SURFACE/_TO) that
-# this installer has no way to know on its own; without them it states the
-# recovery line and skips the hook rather than attempting (and swallowing) an
-# install that is guaranteed to refuse.
+# A hook someone else wrote is left alone (muse-hook.sh says so). The install
+# goes on if the hook cannot be written, and says what to run.
 if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
-  if [ -n "${AGMSG_MUSE_HOOK_SURFACE:-}" ] && [ -n "${AGMSG_MUSE_HOOK_TO:-}" ]; then
-    bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
-  else
-    echo "  ~ muse hook not installed automatically (no delivery destination); run:"
-    echo "      bash $SKILL_DIR/scripts/muse-hook.sh install --surface <surface> --to <destination>"
-  fi
+  agmsg_install_muse_hook "$SKILL_DIR"
 fi
 
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh

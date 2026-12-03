@@ -28,6 +28,8 @@ no sync choice and no key to carry are part of it: the machine chooses.
 override, listed in [Overrides](#overrides) and described where it belongs
 below.
 
+When you start from an always-on agent (Muse, a Claude Code session on a hosted container, or any agent that runs on a host that stays up), the agent does all of this in the chat: it installs agmsg, picks a team name and a member name, connects, shows you one approval link, waits for your approval, joins, keeps agmsgd up and sends a hello. You make no choices; the approval is your only step. To add another machine or agent, paste the same one line into it.
+
 The longer walkthrough that follows starts the server, connects the team on
 machine A, pulls it on machine B and checks that a message arrives.
 

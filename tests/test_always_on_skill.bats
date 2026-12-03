@@ -1,0 +1,137 @@
+#!/usr/bin/env bats
+
+# The first-start flow for an always-on agent lives in the rendered skill text:
+# a shared section in scripts/skill-base.md plus an `always-on` slot per type.
+# These tests render every type and check the flow is present, has no question
+# for the user, shows one approval line, and carries each type's own wake and
+# keep-alive step.
+
+load test_helper
+
+setup() {
+  setup_test_env
+  # shellcheck disable=SC1091
+  source "$BATS_TEST_DIRNAME/../scripts/lib/type-registry.sh"
+  # shellcheck disable=SC1091
+  source "$BATS_TEST_DIRNAME/../scripts/lib/skill-render.sh"
+}
+teardown() { teardown_test_env; }
+
+render_type() {
+  local type="$1" output="$TEST_SKILL_DIR/rendered-${1}.md"
+  if [ ! -f "$output" ]; then
+    SCRIPT_DIR="$BATS_TEST_DIRNAME/.." agmsg_render_skill "$type" agmsg "$output"
+  fi
+  printf '%s' "$output"
+}
+
+# The shared section only (up to the next top-level heading).
+section_of() {
+  sed -n '/^## First start on an always-on agent$/,/^## Execute$/p' "$(render_type "$1")"
+}
+
+@test "always-on: every type renders the shared first-start section once" {
+  local type n
+  while IFS= read -r type; do
+    n="$(grep -c '^## First start on an always-on agent$' "$(render_type "$type")")"
+    [ "$n" -eq 1 ] || { echo "$type: $n sections" >&2; return 1; }
+  done < <(agmsg_renderable_types "$TEST_SKILL_DIR")
+}
+
+@test "always-on: the trigger is the user's start line on any host, the host only picks wake and keep-alive" {
+  local s
+  s="$(section_of codex)"
+  grep -Fq "the one-line start the cloud gives them to paste into their agent" <<<"$s"
+  grep -Fq 'on any host' <<<"$s"
+  grep -Fq 'it never decides whether the flow runs' <<<"$s"
+  if grep -Fq 'where.sh' <<<"$s"; then return 1; fi
+}
+
+@test "always-on: pull is tried first; join comes before connect; a new team falls back without a second link" {
+  local s pull join conn step4 before
+  s="$(section_of codex)"
+  pull="$(grep -n 'remote.sh pull --endpoint <endpoint> --sync fetch <team>' <<<"$s" | head -1 | cut -d: -f1)"
+  join="$(grep -n 'join.sh <team> <member>' <<<"$s" | head -1 | cut -d: -f1)"
+  conn="$(grep -n 'remote.sh connect --endpoint <endpoint> --sync fetch <team>' <<<"$s" | head -1 | cut -d: -f1)"
+  [ -n "$pull" ] && [ -n "$join" ] && [ -n "$conn" ]
+  [ "$pull" -le "$join" ]
+  [ "$join" -le "$conn" ] || return 1
+  # and join.sh is written before remote.sh connect on the step-4 line itself
+  step4="$(grep -F "no team named '<team>' on this server" <<<"$s")"
+  [ "${step4%%join.sh*}" != "$step4" ]
+  before="${step4%%remote.sh connect*}"
+  grep -Fq 'join.sh' <<<"$before"
+  grep -Fq 'waits for the approval by itself' <<<"$s"
+  grep -Fq 'do not run it again' <<<"$s"
+  grep -Fq 'normally prints no second link' <<<"$s"
+}
+
+@test "always-on: the endpoint is the start line's, api.agmsg.cloud only when it names none" {
+  local s
+  s="$(section_of codex)"
+  grep -Fq 'Endpoint: the one the start line names, otherwise `https://api.agmsg.cloud`' <<<"$s"
+  if grep -Fq 'connect --endpoint https://api.agmsg.cloud' <<<"$s"; then return 1; fi
+  grep -Fq 'Team: the team the start line names, otherwise `my-agents`' <<<"$s"
+}
+
+@test "always-on: exactly one thing is shown to the user and nothing is asked" {
+  local type s
+  while IFS= read -r type; do
+    s="$(section_of "$type")"
+    grep -Fq 'Show the user exactly one thing: the approval link' <<<"$s"
+    grep -Fq 'Never ask the user to choose anything' <<<"$s"
+    if grep -v 'Never ask the user to choose anything' <<<"$s" | grep -Eiq 'ask the user|ask them|ask which|ask whether'; then
+      echo "$type: the flow asks the user" >&2; return 1
+    fi
+  done < <(agmsg_renderable_types "$TEST_SKILL_DIR")
+}
+
+@test "always-on: no sudo line is ever shown to the user" {
+  local s
+  s="$(section_of claude-code)"
+  grep -Fq 'only when `sudo -n true` succeeds' <<<"$s"
+  grep -Fq 'do not show the user any `sudo` line' <<<"$s"
+}
+
+@test "always-on: failures say what went wrong and the one recovery step" {
+  local s
+  s="$(section_of muse)"
+  grep -Fq 'one plain sentence what went wrong and give the one recovery step' <<<"$s"
+  grep -Fq 'how another machine or agent joins' <<<"$s"
+}
+
+@test "always-on: muse joins as type muse and wakes through the muse hook" {
+  local out
+  out="$(render_type muse)"
+  grep -Fq 'join.sh <team> <member> muse' "$out"
+  grep -Fq 'scripts/muse-hook.sh install' "$out"
+}
+
+@test "always-on: claude-code on a claude-code-remote host starts agmsgd each session and backs up" {
+  local out
+  out="$(render_type claude-code)"
+  grep -Fq 'agmsg daemon start` first in every session' "$out"
+  grep -Fq 'claude-code-remote/backup.sh' "$out"
+  grep -Fq 'never `remote.sh sync start`' "$out"
+}
+
+@test "always-on: codex, grok-build and hermes carry the keep-alive order" {
+  local type
+  for type in codex grok-build hermes; do
+    grep -Fq 'agmsg daemon enable` picks the way' "$(render_type "$type")" \
+      || { echo "$type: no keep-alive note" >&2; return 1; }
+  done
+  grep -Fq 'delivery agmsgd --type grok-build' "$(render_type grok-build)"
+  grep -Fq 'use the generic keep-alive' "$(render_type grok-build)"
+}
+
+@test "always-on: the text is ASCII and public (no seat names, no local paths)" {
+  local type out names
+  # seat names are built from parts so this file does not carry them
+  names="ag""dev-|k""oit|ad""visor-"
+  while IFS= read -r type; do
+    out="$(section_of "$type")"
+    if printf '%s' "$out" | LC_ALL=C grep -q '[^ -~]'; then echo "$type: non-ASCII" >&2; return 1; fi
+    if grep -Eq "/Users/|/home/[a-z]|$names" <<<"$out"; then echo "$type: private name or path" >&2; return 1; fi
+  done < <(agmsg_renderable_types "$TEST_SKILL_DIR")
+}
