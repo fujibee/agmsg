@@ -1444,6 +1444,30 @@ _connect_testteam_for_handover() {
   grep -Fq 'sync mode agmsgd' <<<"$output"
 }
 
+@test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ -f "$BATS_TEST_TMPDIR/started" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
+}
+
+@test "install --update: an agmsgd turned off on purpose is not started, and the install stays standalone with one line" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  sqlite3 "$SK/run/install.db" "UPDATE daemon_intent SET desired = 'off';"
+  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ ! -f "$BATS_TEST_TMPDIR/started" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'turned off on purpose' <<<"$output"
+  [ "$(printf '%s\n' "$output" | grep -c 'turned off on purpose')" -eq 1 ]
+}
+
 @test "install --update: a standalone chosen on purpose stays, and the line says how to change it" {
   _connect_testteam_for_handover
   run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone

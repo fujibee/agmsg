@@ -946,6 +946,9 @@ class Handler(BaseHTTPRequestHandler):
             nonce = "mocknonce" + secrets.token_hex(16)
             AUTHZ["nonces"][nonce] = time.time() + 60
             answer = {"device_id": AUTHZ["device_id"], "nonce": nonce}
+            if os.environ.get("MOCK_DEVICE_TEAM_IDS"):
+                # What the reference server names: the team the owner chose.
+                answer["team_ids"] = [t for t in os.environ["MOCK_DEVICE_TEAM_IDS"].split(",") if t]
             if grant_add:
                 # A grant add changes no keys and hands back the same device.
                 AUTHZ["grant_adds"] = AUTHZ.get("grant_adds", 0) + 1

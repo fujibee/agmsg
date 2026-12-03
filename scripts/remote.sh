@@ -1314,8 +1314,15 @@ _remote_device_machine_label() {
     fi
     if [ -z "$machine" ]; then
       machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
-      machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
+      machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-40)"
       [ -n "$machine" ] || machine="machine"
+      # A side install (a non-default install name) is its own device: the install name keeps its
+      # label apart from the default install's on the same host.
+      local install_name="${SKILL_DIR##*/}"
+      if [ -n "$install_name" ] && [ "$install_name" != agmsg ]; then
+        install_name="$(printf '%s' "$install_name" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-23)"
+        [ -z "$install_name" ] || machine="$machine-$install_name"
+      fi
     fi
   fi
   printf '%s' "$machine"
@@ -2206,6 +2213,10 @@ cmd_pull() {
 
   # The name is normally enough; --team-id remains for the case a name cannot settle (two teams
   # sharing it). The approval names no team: the server answers the name lookup for this device.
+  if [ -z "$team_id" ] && [ -n "${REMOTE_DEVICE_TEAM_ID:-}" ]; then
+    # The approval named the team: no lookup by name is needed (or possible, on a server without it).
+    team_id="$REMOTE_DEVICE_TEAM_ID"
+  fi
   if [ -z "$team_id" ]; then
     team_id="$(_remote_resolve_team_id "$endpoint" "$team")" || exit 1
   fi
@@ -6241,6 +6252,15 @@ _remote_device_flow() {
   done
   REMOTE_DEVICE_ID="$(_remote_device_field "$doc" '$.device_id')"
   REMOTE_DEVICE_NONCE="$(_remote_device_field "$doc" '$.nonce')"
+  # The team the owner chose (or allowed), when the server names exactly one: a pull by name then
+  # needs no lookup. Several, or none, leave the lookup / --team-id path as it was.
+  local poll_team poll_second
+  poll_team="$(_remote_device_field "$doc" '$.team_ids[0]')"
+  poll_second="$(_remote_device_field "$doc" '$.team_ids[1]')"
+  REMOTE_DEVICE_TEAM_ID=""
+  if [ -n "$poll_team" ] && [ -z "$poll_second" ] && [ "${#poll_team}" -eq 36 ]; then
+    case "$poll_team" in *[!0-9A-Fa-f-]*) ;; *) REMOTE_DEVICE_TEAM_ID="$poll_team" ;; esac
+  fi
   rm -f "$out" "$pollbody"
   if [ -z "$REMOTE_DEVICE_ID" ] || [ -z "$REMOTE_DEVICE_NONCE" ]; then
     echo "agmsg: the server approved but sent no device id; nothing was changed" >&2

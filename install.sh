@@ -336,7 +336,13 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   fi
   if [ -z "$intent" ] && [ -x "$skill/scripts/agmsg" ]; then
     # agmsgd was never turned on here: start it for this hand-over (no service is registered).
-    bash "$skill/scripts/agmsg" daemon start >/dev/null 2>&1 || true
+    # AGMSG_TEST_DAEMON_START names a stand-in for that start; with only a simulated health
+    # (AGMSG_TEST_DAEMON_HEALTH) nothing is started.
+    if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
+      bash "$AGMSG_TEST_DAEMON_START" >/dev/null 2>&1 || true
+    elif [ -z "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
+      bash "$skill/scripts/agmsg" daemon start >/dev/null 2>&1 || true
+    fi
     intent="$(sqlite3 "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r' || true)"
   fi
   [ "$intent" != on ] || tries=8
