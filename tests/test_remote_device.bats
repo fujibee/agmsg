@@ -96,6 +96,32 @@ start_second_mock() {
   ENDPOINT2="http://127.0.0.1:$(cat "$port_file")"
 }
 
+# start_two_origin_mock [VAR=value ...]: agmsg cloud's api/sync host split -- two
+# independent mock processes standing in for one shared backend (MOCK_SHARED_DEVICE_FILE
+# lets the sync side verify a device it never itself approved). Sets API_ENDPOINT and
+# SYNC_ENDPOINT; ENDPOINT is left at API_ENDPOINT, the address a test passes to --endpoint.
+start_two_origin_mock() {
+  local shared="$TEST_SKILL_DIR/shared-device.json"
+  rm -f "$shared"
+  start_second_mock MOCK_ROLE=sync MOCK_SHARED_DEVICE_FILE="$shared" "$@"
+  SYNC_ENDPOINT="$ENDPOINT2"
+  start_mock MOCK_ROLE=api MOCK_FEATURES=device-approval MOCK_DATA_PLANE_URL="$SYNC_ENDPOINT" \
+    MOCK_SHARED_DEVICE_FILE="$shared" "$@"
+  API_ENDPOINT="$ENDPOINT"
+}
+
+# start_two_origin_mock_with_escrow [VAR=value ...]: the same split, with both hosts
+# listing key-escrow (connect's own escrow check reads the control origin's health).
+start_two_origin_mock_with_escrow() {
+  local shared="$TEST_SKILL_DIR/shared-device.json"
+  rm -f "$shared"
+  start_second_mock MOCK_ROLE=sync MOCK_FEATURES=key-escrow MOCK_SHARED_DEVICE_FILE="$shared" "$@"
+  SYNC_ENDPOINT="$ENDPOINT2"
+  start_mock MOCK_ROLE=api MOCK_FEATURES=device-approval,key-escrow MOCK_DATA_PLANE_URL="$SYNC_ENDPOINT" \
+    MOCK_SHARED_DEVICE_FILE="$shared" "$@"
+  API_ENDPOINT="$ENDPOINT"
+}
+
 # saved_approvals: the saved approval files of the test's install.
 saved_approvals() { ls "$TEST_SKILL_DIR"/run/remote-credentials/device-address.* 2>/dev/null || true; }
 
@@ -131,6 +157,10 @@ count_pushed() {
 
 recorded_endpoint() {
   jq -r '.remote_binding.endpoint // empty' "$TEST_SKILL_DIR/teams/testteam/config.json"
+}
+
+recorded_device_endpoint() {   # [team]
+  jq -r '.remote_binding.device_endpoint // empty' "$TEST_SKILL_DIR/teams/${1:-testteam}/config.json"
 }
 
 @test "device connect: a server that lists no features gets the manual connect, and no device route is called" {
@@ -811,6 +841,97 @@ STUB
   [ "$status" -eq 0 ]
   lacks "$output" "asking for team"
   [ "$(authz_state | jq -r '.grant_adds')" = 1 ]
+}
+
+# Agmsg cloud's api/sync host split: device code/token/approval, grant-add and
+# reapprove go to the address given (the api host); data, registration and key
+# calls move to the data_plane_url the device/token poll names (the sync host).
+# A single-origin server (no data_plane_url) is every other test in this file --
+# unchanged, since MOCK_ROLE/MOCK_DATA_PLANE_URL are both empty there.
+
+@test "device connect: through the api/sync split, device code/token/registration land on the right host and the binding records both" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "Connected: team 'testteam'"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
+  [ "$(recorded_device_endpoint)" = "$API_ENDPOINT" ]
+  stop_engine
+}
+
+@test "device pull: through the api/sync split, device code/token land on the api host and the pulled team on the sync host" {
+  start_two_origin_mock MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$API_ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ "$(jq -r '.remote_binding.endpoint' "$TEST_SKILL_DIR/teams/cloned/config.json")" = "$SYNC_ENDPOINT" ]
+  [ "$(jq -r '.remote_binding.device_endpoint' "$TEST_SKILL_DIR/teams/cloned/config.json")" = "$API_ENDPOINT" ]
+  stop_engine_of cloned
+}
+
+@test "device connect: through the api/sync split, a second team on the already-approved device registers on the sync host with no second approval" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" second
+  [ "$status" -eq 0 ]
+  lacks "$output" "asking for team"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ "$(jq -r '.remote_binding.endpoint' "$TEST_SKILL_DIR/teams/second/config.json")" = "$SYNC_ENDPOINT" ]
+  [ "$(jq -r '.remote_binding.device_endpoint' "$TEST_SKILL_DIR/teams/second/config.json")" = "$API_ENDPOINT" ]
+  stop_engine
+  stop_engine_of second
+}
+
+@test "device connect: through the api/sync split, a per-team-grants #2214 retry asks the api host, not the sync host" {
+  start_two_origin_mock MOCK_PER_TEAM_GRANTS=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" second
+  [ "$status" -eq 0 ]
+  has "$output" "asking for team 'second' to be allowed for this machine"
+  [ "$(curl -sS "$API_ENDPOINT/_test/authz-state" | jq -r '.grant_adds')" = 1 ]
+  [ "$(jq -r '.remote_binding.endpoint' "$TEST_SKILL_DIR/teams/second/config.json")" = "$SYNC_ENDPOINT" ]
+  stop_engine
+  stop_engine_of second
+}
+
+@test "device reapprove: through the api/sync split, reapproves against the api host, not the data origin" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "approved again on $API_ENDPOINT"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
+  [ "$(curl -sS "$SYNC_ENDPOINT/_test/device-state" | jq -r '.codes')" = 0 ]
+  [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
+  [ "$(recorded_device_endpoint)" = "$API_ENDPOINT" ]
+  stop_engine
+}
+
+@test "device connect: through the api/sync split, an escrowed team's epoch publish goes to the sync host" {
+  start_two_origin_mock_with_escrow MOCK_TEAM_CIPHER_PROFILE=age-v1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "wrapped copy of the team key"
+  [ "$(curl -sS "$SYNC_ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 1 ]
+  [ "$(curl -sS "$API_ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
+  stop_engine
+}
+
+@test "device pull: through the api/sync split, an escrowed team's key bundle is read from the sync host" {
+  start_two_origin_mock_with_escrow MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_PRELOAD_KEY_ID=preload-1
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$API_ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  [ "$(curl -sS "$SYNC_ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" -ge 1 ]
+  [ "$(curl -sS "$API_ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" = 0 ]
+  stop_engine_of cloned
 }
 
 # The seed is byte-for-byte what the 50de9a0c engine writes: same file, type, status, code null, ISO instant with

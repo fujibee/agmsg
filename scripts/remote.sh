@@ -682,6 +682,21 @@ _remote_endpoint_origin() {
   printf '%s://%s' "$scheme" "$rest"
 }
 
+# _remote_valid_data_plane_url <url> -> 0 when <url> is exactly an address --endpoint
+# itself would accept (https, or http to a private IP/.ts.net name -- the same
+# validator, reused rather than re-implementing its private-address allowance here)
+# with no userinfo, path, query or fragment. Anything else is refused outright
+# (never partially trusted, never fallen back to piecemeal) -- a server that sends
+# one is pointing this machine's data calls somewhere else, so the whole value has
+# to be exactly what it claims to be or it is not used at all.
+_remote_valid_data_plane_url() {
+  case "$1" in *@*) return 1 ;; esac
+  local rest="${1#*://}"
+  case "$rest" in */*|*\?*|*\#*) return 1 ;; esac
+  [ -n "$rest" ] && [ "$rest" != "$1" ] || return 1
+  _remote_validate_endpoint "$1" >/dev/null 2>&1
+}
+
 # _remote_device_meta_present -> 0 when anything exists at the device metadata path (a file, a
 # directory, a link, even a dangling one). Only an absent path means this install was never
 # approved anywhere; everything else goes to the module, which reads it or stops with a fault.
@@ -692,15 +707,21 @@ _remote_device_meta_present() {
 # _remote_has_device <endpoint> -> 0 when this install holds an approved device for that server and
 # the server has not refused it since (a removed or expired device is approved again)
 _remote_has_device() {
-  local node doc id state
+  local node doc id state dp
   _remote_device_meta_present || return 1
   node="$(agmsg_resolve_node)" || return 1
   doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$1")" 2>/dev/null)" || return 1
   id="$(_remote_device_field "$doc" '$.device_id')"
   state="$(_remote_device_field "$doc" '$.state')"
   REMOTE_DEVICE_ID_NOW=""
+  REMOTE_DEVICE_DATA_PLANE_NOW=""
   [ -n "$id" ] && { [ -z "$state" ] || [ "$state" = ok ]; } || return 1
   REMOTE_DEVICE_ID_NOW="$id"
+  # The data-plane origin recorded for this approval (agmsg cloud's api/sync host
+  # split), from the SAME info call rather than a second node spawn.
+  dp="$(_remote_device_field "$doc" '$.data_plane_url')"
+  [ -n "$dp" ] && _remote_valid_data_plane_url "$dp" && REMOTE_DEVICE_DATA_PLANE_NOW="$dp"
+  return 0
 }
 
 # _remote_auth_append <url> <curl-config> [force] -> 0 sent or not needed, 1 a stated stop
@@ -1394,6 +1415,9 @@ _remote_device_approve() {
   fi
   if _remote_has_device "$origin"; then
     echo "  this machine is already approved at that server; using that approval for team '$team'" >&2
+    # Agmsg cloud's api/sync host split, recorded at the approval that is being reused: data
+    # calls move to that origin without a new device/token poll (there is none here).
+    [ -z "$REMOTE_DEVICE_DATA_PLANE_NOW" ] || REMOTE_DEVICE_ADDRESS="$REMOTE_DEVICE_DATA_PLANE_NOW"
     # A team this machine is registering for the first time is not in the grants of the approval it
     # already holds: ask for it before the registration (the owner approves, as for any grant).
     if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
@@ -1423,6 +1447,22 @@ _remote_device_approve() {
   fi
   rm -f "$body"
   _remote_device_adopt "$origin" "$team" || return 1
+  # Agmsg cloud's api/sync host split: device code/token/approval stay on the
+  # endpoint given; data calls move to the origin the poll named, once a token is
+  # bought there too (the sync host does not know this device until it is asked).
+  if [ -n "$REMOTE_DEVICE_DATA_PLANE_URL" ]; then
+    local data_origin node
+    data_origin="$(_remote_endpoint_origin "$REMOTE_DEVICE_DATA_PLANE_URL")"
+    if [ "$data_origin" != "$origin" ]; then
+      node="$(agmsg_resolve_node)" || return 1
+      if ! AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" adopt "$data_origin" "$REMOTE_DEVICE_ID" "" >/dev/null 2>&1; then
+        echo "agmsg: the device was approved, but a token for the data server ($data_origin) could not be bought; run the command again." >&2
+        return 1
+      fi
+      AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
+      REMOTE_DEVICE_ADDRESS="$data_origin"
+    fi
+  fi
   _remote_device_machine_remember "$machine"
   if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
     if [ -n "${REMOTE_DEVICE_ID:-}" ]; then
@@ -1455,6 +1495,12 @@ _remote_device_drop_if_refused() {
   case "$code" in 401|410) ;; *) return 0 ;; esac
   rm -f "$(_remote_device_pending_file "$REMOTE_DEVICE_DROP_ORIGIN" "$REMOTE_DEVICE_DROP_TEAM")"
   _remote_device_module forget "$REMOTE_DEVICE_DROP_ORIGIN" >/dev/null 2>&1 || true
+  # Agmsg cloud's device/sync host split: the refusal may have come from the data
+  # origin, not the one the owner approved at. Forgetting both is harmless when
+  # they are the same (OSS) or when the data origin never held a device.
+  if [ -n "${REMOTE_DEVICE_DROP_DATA_ORIGIN:-}" ] && [ "$REMOTE_DEVICE_DROP_DATA_ORIGIN" != "$REMOTE_DEVICE_DROP_ORIGIN" ]; then
+    _remote_device_module forget "$REMOTE_DEVICE_DROP_DATA_ORIGIN" >/dev/null 2>&1 || true
+  fi
   echo "agmsg: the server refused this machine's credential; the saved approval was dropped. Run the command again to approve again." >&2
 }
 
@@ -1553,7 +1599,22 @@ _remote_archive_replaced_binding() {
      END FROM cfg;"
 }
 
-# _remote_write_binding <cfg> <endpoint> <binding_cipher> <resp_file>
+# _remote_device_endpoint_json <endpoint> <device_endpoint> -> a SQL-embeddable JSON
+# value: null when <device_endpoint> is empty or the same as <endpoint> (the OSS,
+# single-origin case), else that value quoted. Agmsg cloud's api/sync host split
+# records the two separately: <endpoint> is where data calls go (and stays the
+# source for status/fetch/escrow, unchanged), <device_endpoint> is where device
+# code/token/approval must be repeated (reapprove), kept only when it differs.
+_remote_device_endpoint_json() {
+  local endpoint="$1" device_endpoint="$2"
+  if [ -n "$device_endpoint" ] && [ "$device_endpoint" != "$endpoint" ]; then
+    printf "'%s'" "$(_agmsg_sqlesc "$device_endpoint")"
+  else
+    printf 'null'
+  fi
+}
+
+# _remote_write_binding <cfg> <endpoint> <binding_cipher> <resp_file> [expected_binding_revision] [device_endpoint]
 # Records the binding on the team config from a capability snapshot. No
 # credential is stored: the snapshot holds nothing that cannot be fetched
 # again, and the team_id is a value we minted ourselves.
@@ -1564,7 +1625,7 @@ _remote_archive_replaced_binding() {
 # private step of this function.
 _remote_write_binding() {
   local cfg="$1" endpoint="$2" binding_cipher="$3" resp_file="$4" \
-    expected_binding_revision="${5:-}"
+    expected_binding_revision="${5:-}" device_endpoint="${6:-}"
   local resp_escaped cfg_escaped connected_at updated \
     server_instance_id remote_team_id remote_team_name protocol_version \
     current_binding_revision
@@ -1619,6 +1680,7 @@ _remote_write_binding() {
        'capabilities', json('$resp_escaped'),
        'connected_at', '$(_agmsg_sqlesc "$connected_at")',
        'disconnected_at', null,
+       'device_endpoint', $(_remote_device_endpoint_json "$endpoint" "$device_endpoint"),
        'binding_revision',
          coalesce(json_extract('$cfg_escaped', '\$.remote_binding.binding_revision'), 0) + 1
      ));")
@@ -1756,7 +1818,7 @@ _remote_roster_drift_report() {
 _remote_adopt_registration() {
   local team="$1" cfg="$2" endpoint="$3" team_id="$4" binding_cipher="$5" \
     expected_server_instance="${6:-}" expected_binding_revision="${7:-}" \
-    on_instance_change="${8:-refuse}"
+    on_instance_change="${8:-refuse}" device_endpoint="${9:-}"
   local caps_file members_file http_code remote_team_name local_team_name \
     local_ids remote_ids cfg_escaped members_escaped \
     fetched_server_instance declared_cipher
@@ -1903,7 +1965,7 @@ _remote_adopt_registration() {
 
   echo "Team '$team' is already registered on $(_remote_endpoint_display "$endpoint"); adopting that registration and continuing." >&2
   _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$caps_file" \
-    "$expected_binding_revision" || {
+    "$expected_binding_revision" "$device_endpoint" || {
     rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
     return 1
   }
@@ -2194,7 +2256,11 @@ cmd_pull() {
   # of this team (the guard below refuses otherwise), so there is nothing to
   # start from.
   local device_pulled=0 device_origin=""
-  if _remote_server_lists_feature "$endpoint" device-approval; then
+  # A device already approved for this address is used (Bearer, no health check)
+  # even when a core-only run was launched with --endpoint at the data host
+  # directly (agmsg cloud's api/sync split): the feature check below only gates
+  # STARTING a new approval, which only ever happens at the control host.
+  if _remote_has_device "$endpoint" || _remote_server_lists_feature "$endpoint" device-approval; then
     device_origin="$endpoint"
     REMOTE_DEVICE_DROP_ORIGIN="$endpoint"
     REMOTE_DEVICE_DROP_TEAM="$team"
@@ -2204,6 +2270,7 @@ cmd_pull() {
     _remote_device_approve "$endpoint" "$team" "" "$team_id" "$asked_by_name" || exit 1
     endpoint="${REMOTE_DEVICE_ADDRESS%/}"
     _remote_validate_endpoint "$endpoint" || exit 1
+    REMOTE_DEVICE_DROP_DATA_ORIGIN="$endpoint"
     device_pulled=1
   fi
 
@@ -2403,6 +2470,7 @@ cmd_pull() {
        'capabilities', json('$caps_escaped'),
        'connected_at', '$bind_at',
        'disconnected_at', null,
+       'device_endpoint', $(_remote_device_endpoint_json "$endpoint" "$device_origin"),
        'binding_revision',
          coalesce(json_extract('$escaped', '\$.remote_binding.binding_revision'), 0) + 1));")
   agmsg_write_atomic "$cfg" "$updated"
@@ -3745,7 +3813,11 @@ cmd_connect() {
   # though escrow is on offer. A team that already has its own key keeps that
   # manual key and the manual path regardless of any of these.
   local escrow=0
-  if _remote_server_lists_feature "$endpoint" device-approval; then
+  # A device already approved for this address is used (Bearer, no health check)
+  # even when a core-only run was launched with --endpoint at the data host
+  # directly (agmsg cloud's api/sync split): the feature check below only gates
+  # STARTING a new approval, which only ever happens at the control host.
+  if _remote_has_device "$endpoint" || _remote_server_lists_feature "$endpoint" device-approval; then
     use_device=1
     key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
     if { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && [ "$e2ee" -eq 0 ] && [ "$plain" -eq 0 ] && _remote_server_lists_feature "$endpoint" key-escrow; then
@@ -3875,7 +3947,7 @@ cmd_connect() {
     && [ -n "$existing_server_instance" ] && [ "$existing_server_instance" != "null" ] \
     && { [ -z "$existing_disconnected_at" ] || [ "$existing_disconnected_at" = "null" ]; }; then
     _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" \
-      "$binding_cipher" "$existing_server_instance" "" report || exit 1
+      "$binding_cipher" "$existing_server_instance" "" report "$device_origin" || exit 1
   else
     echo "Connecting team '$team' to $(_remote_endpoint_display "$endpoint") ..." >&2
     http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file" "$team_id")"
@@ -3896,7 +3968,8 @@ cmd_connect() {
       # capability snapshot behind /v1/capabilities is the same object
       # /v1/connect returns on success. _remote_adopt_registration refuses if
       # the team there turns out not to be ours.
-      _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" "$binding_cipher" || exit 1
+      _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" "$binding_cipher" \
+        "" "" refuse "$device_origin" || exit 1
     elif [ "$http_code" != "200" ]; then
       echo "agmsg: connect failed — $(_remote_endpoint_display "$endpoint")/v1/connect returned HTTP $http_code" >&2
       # A credential the data side says is gone (401, 410) can never work
@@ -3908,12 +3981,17 @@ cmd_connect() {
           if [ "$device_approved" -eq 1 ]; then
             rm -f "$(_remote_device_pending_file "$device_origin" "$team")"
             _remote_device_module forget "$device_origin" >/dev/null 2>&1 || true
+            # This POST ran against $endpoint (the data origin on agmsg cloud's split, same as
+            # $device_origin everywhere else), which is what actually answered the refusal.
+            if [ "$endpoint" != "$device_origin" ]; then
+              _remote_device_module forget "$endpoint" >/dev/null 2>&1 || true
+            fi
             echo "agmsg: the server refused this machine's credential; the saved approval was dropped. Run the command again to approve again." >&2
           fi ;;
       esac
       exit 1
     else
-      _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$resp_file" || exit 1
+      _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$resp_file" "" "$device_origin" || exit 1
     fi
   fi
 
@@ -6036,17 +6114,23 @@ _remote_snapshot_binding_for_update() {
 # never meant to be permanent -- a port-forward, a tunnel, a machine that
 # later got a stable name (#718).
 cmd_set_endpoint() {
-  local endpoint="" team="" positional=()
+  local endpoint="" device_endpoint="" team="" positional=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
+      --device-endpoint) device_endpoint="${2:?--device-endpoint requires a value}"; shift 2 ;;
+      --device-endpoint=*) device_endpoint="${1#--device-endpoint=}"; shift ;;
       *) positional+=("$1"); shift ;;
     esac
   done
-  : "${endpoint:?Usage: remote.sh set-endpoint --endpoint <url> <team>}"
+  : "${endpoint:?Usage: remote.sh set-endpoint --endpoint <url> [--device-endpoint <url>] <team>}"
   _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
+  if [ -n "$device_endpoint" ]; then
+    _remote_validate_endpoint "$device_endpoint" || exit 1
+    device_endpoint="${device_endpoint%/}"
+  fi
   team="${positional[0]:-}"
   [ -n "$team" ] || { echo "agmsg: set-endpoint requires a team: remote.sh set-endpoint --endpoint <url> <team>" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
@@ -6123,7 +6207,7 @@ cmd_set_endpoint() {
   # and this write must refuse rather than overwrite that newer state -- the
   # adopt path rewrites the whole binding, disconnected_at:null included.
   _remote_adopt_registration "$team" "$cfg" "$endpoint" "$remote_team_id" \
-    "$binding_cipher" "$server_instance" "$binding_revision" || {
+    "$binding_cipher" "$server_instance" "$binding_revision" refuse "$device_endpoint" || {
     # A refusal writes nothing, so the binding is as it was: put the engine
     # back rather than leave a refused move to stop sync silently (#1512).
     if [ "$was_running" -eq 1 ]; then
@@ -6191,6 +6275,7 @@ _remote_device_flow() {
   local origin="${1%/}" what="$2" body="$3" out code doc err uri user_code device_code interval expires deadline pollbody
   REMOTE_DEVICE_ID=""
   REMOTE_DEVICE_NONCE=""
+  REMOTE_DEVICE_DATA_PLANE_URL=""
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
   pollbody="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-poll.XXXXXX")"
   code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
@@ -6271,6 +6356,15 @@ _remote_device_flow() {
   done
   REMOTE_DEVICE_ID="$(_remote_device_field "$doc" '$.device_id')"
   REMOTE_DEVICE_NONCE="$(_remote_device_field "$doc" '$.nonce')"
+  # Agmsg cloud's api/sync host split: data calls move to this origin when the server
+  # names one and it is exactly an https origin (no path/query/userinfo) -- anything
+  # else is not a partial match, it is not used, and device code/token/approval stay
+  # on the endpoint given.
+  local data_plane_url
+  data_plane_url="$(_remote_device_field "$doc" '$.data_plane_url')"
+  if [ -n "$data_plane_url" ] && _remote_valid_data_plane_url "$data_plane_url"; then
+    REMOTE_DEVICE_DATA_PLANE_URL="$data_plane_url"
+  fi
   # The team the owner chose (or allowed), when the server names exactly one: a pull by name then
   # needs no lookup. Several, or none, leave the lookup / --team-id path as it was.
   local poll_team poll_second
@@ -6345,7 +6439,7 @@ _remote_device_adopt() {
 # keeps the server's address only (no secret path), so an address an older version stored with
 # a path is cut back to the server's own address afterwards.
 cmd_reapprove() {
-  local team="" machine team_id endpoint origin cfg body
+  local team="" machine team_id endpoint device_endpoint origin cfg body
   while [ $# -gt 0 ]; do
     case "$1" in
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
@@ -6368,7 +6462,12 @@ cmd_reapprove() {
   case "$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')" in ''|null) : ;;
     *) echo "agmsg: team '$team' is disconnected; reapprove replaces the credential of a live binding. Connect it again instead." >&2; exit 1 ;;
   esac
-  origin="$(_remote_endpoint_display "$endpoint")"
+  # Agmsg cloud's api/sync host split: device code/token/approval repeat against
+  # the device origin recorded at the last approval, not the data origin that
+  # $endpoint names (they are the same address, unrecorded, on OSS).
+  device_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
+  [ "$device_endpoint" != "null" ] || device_endpoint=""
+  origin="$(_remote_endpoint_display "${device_endpoint:-$endpoint}")"
   team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
   [ "$team_id" != "null" ] || team_id=""
   machine="$(_remote_device_machine_label)" || exit 1
@@ -6378,10 +6477,26 @@ cmd_reapprove() {
   rm -f "$body"
   _remote_device_adopt "$origin" "$team" || exit 1
   _remote_device_machine_remember "$machine"
-  if [ "$endpoint" != "$origin" ]; then
-    # An address stored with a path is the old form; the server's own address replaces it.
-    bash "$SCRIPT_DIR/remote.sh" set-endpoint --endpoint "$origin" "$team" >/dev/null || {
-      echo "agmsg: the new credential is stored, but the address of team '$team' could not be updated; run: remote.sh set-endpoint --endpoint $origin $team" >&2
+  local new_endpoint="$origin" new_device_endpoint=""
+  if [ -n "$REMOTE_DEVICE_DATA_PLANE_URL" ]; then
+    new_endpoint="$(_remote_endpoint_origin "$REMOTE_DEVICE_DATA_PLANE_URL")"
+    if [ "$new_endpoint" != "$origin" ]; then
+      local node
+      node="$(agmsg_resolve_node)" || exit 1
+      if ! AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" adopt "$new_endpoint" "$REMOTE_DEVICE_ID" "" >/dev/null 2>&1; then
+        echo "agmsg: the device was approved again, but a token for the data server ($new_endpoint) could not be bought; run the command again." >&2
+        exit 1
+      fi
+      AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" record-data-plane "$origin" "$new_endpoint" >/dev/null 2>&1 || true
+      new_device_endpoint="$origin"
+    fi
+  fi
+  if [ "$endpoint" != "$new_endpoint" ] || [ "$device_endpoint" != "$new_device_endpoint" ]; then
+    # An address stored with a path is the old form; the server's own address (and,
+    # on a split server, the device origin found above) replaces it.
+    bash "$SCRIPT_DIR/remote.sh" set-endpoint --endpoint "$new_endpoint" \
+      ${new_device_endpoint:+--device-endpoint "$new_device_endpoint"} "$team" >/dev/null || {
+      echo "agmsg: the new credential is stored, but the address of team '$team' could not be updated; run: remote.sh set-endpoint --endpoint $new_endpoint $team" >&2
       exit 1
     }
   fi
@@ -6421,6 +6536,14 @@ cmd_grant_add() {
       echo "agmsg: team '$team' has no remote binding; connect or pull it first." >&2
       exit 1
     fi
+    # Agmsg cloud's api/sync host split: grant-add is a device-flow route, so it
+    # goes to the control origin device/code approval ran against, never to the
+    # data origin -- the sync host does not serve it, however the feature check
+    # on it reads.
+    local device_endpoint
+    device_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
+    [ "$device_endpoint" != "null" ] || device_endpoint=""
+    [ -z "$device_endpoint" ] || endpoint="$device_endpoint"
   fi
   origin="$(_remote_endpoint_display "$endpoint")"
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"

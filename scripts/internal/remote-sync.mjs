@@ -1807,6 +1807,20 @@ export async function validateRetainedAgeCheckpoint(config) {
   }
 }
 
+// An ALB-style fixed response for an unknown path answers JSON 404 but, being
+// fixed at the load balancer, cannot set a per-route header -- so a 404 with
+// no agmsg-protocol-version header at all names an address that does not serve
+// this route, not a server speaking a different protocol back. Any other
+// status with no header, or any status with the wrong header value, is still
+// the real mismatch.
+function notFoundNoProtocolError(url) {
+  const error = new Error(`${url} does not serve this route (HTTP 404, no agmsg-protocol-version header)`);
+  error.httpStatus = 404;
+  error.status = 404;
+  error.notFoundNoProtocol = true;
+  return error;
+}
+
 function endpoint(base, path) {
   const root = new URL(base);
   if (root.username || root.password || root.search || root.hash) {
@@ -2022,6 +2036,7 @@ async function sendOnce(config, path, init, authHeaders) {
       error.status = response.status; error.retryable = true;
       throw error;
     }
+    if (response.status === 404 && protocol === null) throw notFoundNoProtocolError(url);
     const mismatch = new Error("response protocol version mismatch");
     mismatch.httpStatus = response.status;
     throw mismatch;
@@ -5460,8 +5475,9 @@ async function publicGet(serverUrl, path) {
   let response;
   const auth = await bearerFor(serverUrl);
   const teamPath = /^\/v1\/teams\/([^/?]+)/u.exec(path);
+  const url = endpoint(serverUrl, path);
   try {
-    response = await requestIdentity(endpoint(serverUrl, path), {
+    response = await requestIdentity(url, {
       headers: {
         "Agmsg-Protocol-Version": PROTOCOL, "Agmsg-Client-Version": clientVersion(), ...auth,
         ...(teamPath && auth.Authorization ? { "Agmsg-Team-ID": decodeURIComponent(teamPath[1]) } : {}),
@@ -5472,8 +5488,10 @@ async function publicGet(serverUrl, path) {
     error.retryable = true;
     throw error;
   }
-  if (response.headers.get("agmsg-protocol-version") !== PROTOCOL) {
+  const protocol = response.headers.get("agmsg-protocol-version");
+  if (protocol !== PROTOCOL) {
     response.discard();
+    if (response.status === 404 && protocol === null) throw notFoundNoProtocolError(url);
     throw new Error("response protocol version mismatch");
   }
   // Parsed from the raw text and the parse failure collapsed to a fixed
