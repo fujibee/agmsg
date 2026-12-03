@@ -950,6 +950,71 @@ STUB
   stop_engine_of cloned
 }
 
+@test "device connect: through the api/sync split, a CLI-shape run naming the already-adopted sync host directly needs no new approval even though sync's own health never lists device-approval" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  # MOCK_ROLE=sync's own MOCK_FEATURES default is empty (no "device-approval"),
+  # matching a real sync host's health. The device is already adopted there
+  # from testteam's connect, so this still finds the device path.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$SYNC_ENDPOINT" second
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ "$(jq -r '.remote_binding.endpoint' "$TEST_SKILL_DIR/teams/second/config.json")" = "$SYNC_ENDPOINT" ]
+  stop_engine
+  stop_engine_of second
+}
+
+@test "device connect: --device-endpoint records the control origin even when this run's own device flow found none" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  # As agmsg cloud's own CLI would at login: the device is already adopted at
+  # sync, this run names sync directly and supplies the control origin itself.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$SYNC_ENDPOINT" --device-endpoint "$API_ENDPOINT" second
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_binding.endpoint' "$TEST_SKILL_DIR/teams/second/config.json")" = "$SYNC_ENDPOINT" ]
+  [ "$(jq -r '.remote_binding.device_endpoint' "$TEST_SKILL_DIR/teams/second/config.json")" = "$API_ENDPOINT" ]
+  stop_engine
+  stop_engine_of second
+}
+
+@test "device reapprove: a binding with no recorded device_endpoint, on an address that does not serve device routes, says plainly where to approve instead of a blind 404" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  # A CLI-shape connect with no --device-endpoint: the binding's device_endpoint
+  # stays unrecorded, same as a team the cloud CLI itself connected.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$SYNC_ENDPOINT" second
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" reapprove second
+  [ "$status" -eq 1 ]
+  has "$output" "cannot find where to approve"
+  lacks "$output" "HTTP 404"
+  stop_engine
+  stop_engine_of second
+}
+
+@test "device grant-add: a bound team with no recorded device_endpoint, on an address that does not serve device routes, says plainly where to ask instead of a blind 404" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  # Connecting 'second' directly at sync (CLI-shape, org-wide grants): no
+  # device_endpoint is recorded for it.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$SYNC_ENDPOINT" second
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" grant-add second
+  [ "$status" -eq 1 ]
+  has "$output" "cannot find where to ask"
+  lacks "$output" "HTTP 404"
+  stop_engine
+  stop_engine_of second
+}
+
 # The seed is byte-for-byte what the 50de9a0c engine writes: same file, type, status, code null, ISO instant with
 # milliseconds, endpoint_host.
 @test "device reapprove: a refusal the engine recorded is gone from status right after, with no engine cycle" {

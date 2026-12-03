@@ -2229,11 +2229,13 @@ _remote_resolve_team_id() {
 
 # The other half of connect: this machine takes a team it does not have.
 cmd_pull() {
-  local endpoint="" team_id="" team="" sync_kind="" positional=() orig_args=("$@")
+  local endpoint="" team_id="" team="" sync_kind="" device_endpoint_arg="" positional=() orig_args=("$@")
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
+      --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
+      --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
       --team-id) team_id="${2:?--team-id requires a value}"; shift 2 ;;
       --team-id=*) team_id="${1#--team-id=}"; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
@@ -2245,9 +2247,15 @@ cmd_pull() {
   done
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
-  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--team-id <uuid>] [--sync fetch|engine] <team>}"
+  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--device-endpoint <url>] [--team-id <uuid>] [--sync fetch|engine] <team>}"
   _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
+  # See cmd_connect: a caller that already adopted the device itself names the
+  # control origin here, recorded as the binding's device_endpoint unchanged.
+  if [ -n "$device_endpoint_arg" ]; then
+    _remote_validate_endpoint "$device_endpoint_arg" || exit 1
+    device_endpoint_arg="${device_endpoint_arg%/}"
+  fi
   team="${positional[0]:-}"
   [ -n "$team" ] || { echo "agmsg: pull requires a local team name" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
@@ -2262,7 +2270,7 @@ cmd_pull() {
   # directly (agmsg cloud's api/sync split): the feature check below only gates
   # STARTING a new approval, which only ever happens at the control host.
   if _remote_has_device "$endpoint" || _remote_server_lists_feature "$endpoint" device-approval; then
-    device_origin="$endpoint"
+    device_origin="${device_endpoint_arg:-$endpoint}"
     REMOTE_DEVICE_DROP_ORIGIN="$endpoint"
     REMOTE_DEVICE_DROP_TEAM="$team"
     # By name only: with --team-id the local name is just a label.
@@ -3755,11 +3763,13 @@ cmd_connect() {
   # the permission (docs/design/remote-sync.md). The team_id and every
   # member_id were minted locally at team creation; the server records what it
   # is sent and never originates a team.
-  local endpoint="" team="" e2ee=0 plain=0 with_history="" sync_kind="" positional=()
+  local endpoint="" team="" e2ee=0 plain=0 with_history="" sync_kind="" device_endpoint_arg="" positional=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
+      --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
+      --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
       --e2ee) e2ee=1; shift ;;
       --plain) plain=1; shift ;;
       --with-history) with_history=1; shift ;;
@@ -3775,12 +3785,20 @@ cmd_connect() {
   fi
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
-  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
+  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--device-endpoint <url>] [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
   # Decided by the address alone, before any request, for --e2ee too: sealed
   # bodies do not cover the team id, the endpoint path or the sync metadata,
   # which plaintext http to an internet address exposes on the way.
   _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
+  # A caller that already adopted the device itself (agmsg cloud's own CLI, at
+  # login) names the control origin here, since nothing in this run's own device
+  # flow -- there may be none, if the device was pre-adopted -- would otherwise
+  # discover it. Recorded as the binding's device_endpoint unchanged.
+  if [ -n "$device_endpoint_arg" ]; then
+    _remote_validate_endpoint "$device_endpoint_arg" || exit 1
+    device_endpoint_arg="${device_endpoint_arg%/}"
+  fi
   team="${positional[0]:-}"
   [ -n "$team" ] || { echo "agmsg: connect requires a team: remote.sh connect --endpoint <url> [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>" >&2; exit 1; }
 
@@ -3846,7 +3864,7 @@ cmd_connect() {
        && { [ -z "$live_disconnected" ] || [ "$live_disconnected" = "null" ]; }; then
       echo "Team '$team' is already connected; it stays as it is (a manual end-to-end key is not moved by device approval)." >&2
     else
-      device_origin="$endpoint"
+      device_origin="${device_endpoint_arg:-$endpoint}"
       # No eager grant-add here: on agmsg cloud grants are already org-wide (asking
       # would cost the owner a second approval it does not need), so the registration
       # below is tried first with the approval this machine already holds; only a
@@ -6469,6 +6487,14 @@ cmd_reapprove() {
   device_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
   [ "$device_endpoint" != "null" ] || device_endpoint=""
   origin="$(_remote_endpoint_display "${device_endpoint:-$endpoint}")"
+  # No recorded device_endpoint (a binding made by something that adopted the
+  # device itself, such as agmsg cloud's own CLI, without ever telling this
+  # client the control origin) and $endpoint itself does not serve device
+  # routes: trying anyway would just 404. Say plainly where to approve instead.
+  if [ -z "$device_endpoint" ] && ! _remote_server_lists_feature "$endpoint" device-approval; then
+    echo "agmsg: team '$team' has no recorded device approval origin, and $(_remote_endpoint_display "$endpoint") does not serve device approval itself; reapprove cannot find where to approve. If this team was connected by agmsg cloud's own CLI, approve it there (sign in again); otherwise run: remote.sh reapprove $(agmsg_shq "$team") after connecting with --device-endpoint <the server's approval address>." >&2
+    exit 1
+  fi
   team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
   [ "$team_id" != "null" ] || team_id=""
   machine="$(_remote_device_machine_label)" || exit 1
@@ -6544,7 +6570,14 @@ cmd_grant_add() {
     local device_endpoint
     device_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
     [ "$device_endpoint" != "null" ] || device_endpoint=""
-    [ -z "$device_endpoint" ] || endpoint="$device_endpoint"
+    if [ -n "$device_endpoint" ]; then
+      endpoint="$device_endpoint"
+    elif ! _remote_server_lists_feature "$endpoint" device-approval; then
+      # No recorded device_endpoint and $endpoint itself does not serve device
+      # routes: trying anyway would just 404. Say plainly where to approve.
+      echo "agmsg: team '$team' has no recorded device approval origin, and $(_remote_endpoint_display "$endpoint") does not serve device approval itself; grant-add cannot find where to ask. If this team was connected by agmsg cloud's own CLI, approve it there (sign in again); otherwise run: remote.sh grant-add --endpoint <the server's approval address> --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")." >&2
+      exit 1
+    fi
   fi
   origin="$(_remote_endpoint_display "$endpoint")"
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
