@@ -370,8 +370,10 @@ cmd_doctor() {
   # deliberately not reported the same way.
   if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
     echo "  [x] age / age-keygen on PATH  (optional; the bundled age is used when they are not)"
-  else
+  elif agmsg_resolve_node >/dev/null 2>&1; then
     echo "  [x] end-to-end encryption: the bundled age  (age / age-keygen are not on PATH and are not needed)"
+  else
+    echo "  [ ] end-to-end encryption: needs node (or age and age-keygen); neither was found"
   fi
   echo
   # Reported with age, and optional for the same reason: only end-to-end

@@ -21,13 +21,16 @@
 // Failures throw an Error with a stated message; nothing here falls back silently.
 
 import { accessSync, constants, statSync } from "node:fs";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { MessageChannel, Worker, isMainThread, parentPort, receiveMessageOnPort, workerData }
   from "node:worker_threads";
 
+// AGMSG_AGE_VENDOR names another module to load instead of the bundled one (tests).
 let vendored = null;
 async function age() {
-  vendored ??= await import("./vendor/age.mjs");
+  vendored ??= await import(process.env.AGMSG_AGE_VENDOR
+    ? pathToFileURL(resolve(process.env.AGMSG_AGE_VENDOR)).href : "./vendor/age.mjs");
   return vendored;
 }
 
@@ -118,21 +121,39 @@ function helperThread() {
   return helper;
 }
 
+// The caller is blocked here, so the worker's "error" and "exit" events cannot run on it. The wait
+// is bounded instead: a helper that dies or never answers ends in a stated error and the helper
+// is dropped, so the next call starts a fresh one. AGMSG_AGE_HELPER_TIMEOUT_MS overrides the limit.
+const HELPER_TIMEOUT_MS = 20000;
+
 export function jsEncryptSync(recipients, plaintext) {
+  const limit = Number(process.env.AGMSG_AGE_HELPER_TIMEOUT_MS) > 0
+    ? Number(process.env.AGMSG_AGE_HELPER_TIMEOUT_MS) : HELPER_TIMEOUT_MS;
   const shared = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
-  helperThread().postMessage({ shared, port: port2, recipients, plaintext }, [port2]);
-  Atomics.wait(shared, 0, 0);
+  const thread = helperThread();
+  thread.postMessage({ shared, port: port2, recipients, plaintext }, [port2]);
+  const outcome = Atomics.wait(shared, 0, 0, limit);
+  if (outcome === "timed-out") {
+    port1.close();
+    helper = null;
+    thread.terminate().catch(() => {});
+    throw new Error(`the bundled age helper did not answer within ${limit} ms`
+      + " (it failed to start or stopped); nothing was encrypted");
+  }
   const received = receiveMessageOnPort(port1);
   port1.close();
-  if (!received) throw new Error("age encryption helper gave no answer");
+  if (!received) throw new Error("the bundled age helper gave no answer; nothing was encrypted");
   if (received.message.error) throw new Error(received.message.error);
   return Buffer.from(received.message.bytes);
 }
 
 if (!isMainThread && workerData?.agmsgAgeHelper) {
+  let startup = null;
+  try { await age(); } catch (error) { startup = error; }
   parentPort.on("message", async ({ shared, port, recipients, plaintext }) => {
     try {
+      if (startup) throw new Error(`the bundled age could not be loaded: ${startup?.message ?? startup}`);
       const bytes = await jsEncrypt(recipients, plaintext);
       port.postMessage({ bytes: new Uint8Array(bytes) });
     } catch (error) {

@@ -15,5 +15,5 @@ agmsg_age_keygen() {
     echo "agmsg: node was not found, and it is needed to make or read an age key here" >&2
     return 1
   }
-  "$node" "$SCRIPT_DIR/internal/age-tool.mjs" keygen "$@"
+  "$node" "${SCRIPT_DIR:?SCRIPT_DIR is not set}/internal/age-tool.mjs" keygen "$@"
 }

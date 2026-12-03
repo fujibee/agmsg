@@ -143,3 +143,47 @@ test("a message sealed by the bundled age opens through the age program's path, 
     }
   });
 });
+
+// The sealing thread blocks while the helper works, so a helper that cannot start or that stops
+// without answering must end in a stated error, never a hang. Each case runs in its own process.
+const lib = fileURLToPath(new URL("../scripts/internal/age-lib.mjs", import.meta.url));
+
+test("helper thread: a bundled age that cannot be loaded gives a stated error, not a hang", async () => {
+  await scratch(async (dir) => {
+    const broken = join(dir, "broken.mjs");
+    await writeFile(broken, "throw new Error('cannot start');\n");
+    // generateIdentity needs the real bundle in the parent, so only the helper sees the broken one.
+    const code = `import(${JSON.stringify(lib)}).then(async (m) => {
+      const { recipient } = await m.jsGenerateIdentity();
+      process.env.AGMSG_AGE_VENDOR = ${JSON.stringify(broken)};
+      try { m.jsEncryptSync([recipient], Buffer.from("x")); console.log("sealed"); }
+      catch (e) { console.log("error: " + e.message); }
+      process.exit(0);
+    });`;
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", code],
+      { env: { ...process.env, AGMSG_AGE_HELPER_TIMEOUT_MS: "2000" }, encoding: "utf8", timeout: 20000 });
+    assert.equal(r.status, 0, r.stderr);
+    // Either the helper reports the load failure, or (the caller being blocked while it starts) the
+    // bounded wait does; both are stated errors and neither is a hang or a seal.
+    assert.match(r.stdout, /error: the bundled age (could not be loaded: cannot start|helper did not answer within 2000 ms)/u);
+  });
+});
+
+test("helper thread: a helper that stops without answering ends in a stated error within the limit", async () => {
+  await scratch(async (dir) => {
+    const dying = join(dir, "dying.mjs");
+    await writeFile(dying, "process.exit(0);\n");
+    const code = `import(${JSON.stringify(lib)}).then(async (m) => {
+      const { recipient } = await m.jsGenerateIdentity();
+      process.env.AGMSG_AGE_VENDOR = ${JSON.stringify(dying)};
+      const t = Date.now();
+      try { m.jsEncryptSync([recipient], Buffer.from("x")); console.log("sealed"); }
+      catch (e) { console.log("error: " + e.message + " after " + (Date.now() - t < 5000 ? "short" : "long")); }
+      process.exit(0);
+    });`;
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", code],
+      { env: { ...process.env, AGMSG_AGE_HELPER_TIMEOUT_MS: "1500" }, encoding: "utf8", timeout: 20000 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /error: the bundled age helper did not answer within 1500 ms.* after short/u);
+  });
+});

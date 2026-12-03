@@ -21,6 +21,5 @@ mkdir -p "$OUT"
     cat "$WORK/node_modules/$pkg/LICENSE"
   done
 } > "$OUT/LICENSES-age.txt"
-rm -f "$WORK/package.json" "$WORK/package-lock.json" "$WORK/entry.mjs" "$WORK/pq-stub.mjs"
 echo "built $OUT/age.mjs ($(wc -c < "$OUT/age.mjs") bytes)"
-echo "work directory left for you to delete: $WORK"
+echo "scratch files left in $WORK; delete that directory when you are done"

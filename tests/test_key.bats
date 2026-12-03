@@ -128,8 +128,8 @@ EOF
   done
   PATH="$bin" run bash "$SCRIPTS/key.sh" generate testteam
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Generated a new key for team 'testteam'"* ]]
-  [[ "$output" != *"brew install age"* ]]
+  case "$output" in *"Generated a new key for team 'testteam'"*) ;; *) false ;; esac
+  case "$output" in *"brew install age"*) false ;; esac
   local identity recipient
   identity="$(find "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys" -name '*.key' | head -n1)"
   [ -n "$identity" ]
