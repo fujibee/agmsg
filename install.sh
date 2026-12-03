@@ -392,6 +392,16 @@ agmsg_install_hand_over_recover() {   # <skill_dir>
   return 0
 }
 
+# Installs the Muse runtime hook; a failure is stated with the recovery line and
+# never stops the install.
+agmsg_install_muse_hook() {   # <skill_dir>
+  local skill_dir="$1"
+  if ! bash "$skill_dir/scripts/muse-hook.sh" install; then
+    echo "  ! the muse hook was not installed, so Muse is not woken by new mail; run:" >&2
+    echo "      bash $skill_dir/scripts/muse-hook.sh install" >&2
+  fi
+}
+
 agmsg_install_restart_daemon() {   # <skill_dir>
   local skill="$1" db="$1/run/install.db" intent op_gen state waited=0
   [ -f "$db" ] || return 0
@@ -1895,7 +1905,7 @@ $_agmsg_running_team"
   fi
   # Refresh the Muse runtime hook on an update too (owner-checked; no-op elsewhere).
   if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
-    bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
+    agmsg_install_muse_hook "$SKILL_DIR"
   fi
   agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
@@ -2122,18 +2132,10 @@ agmsg_install_op_phase_end || exit 1
 bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
 
 # On a Muse VM the runtime's own hook is what wakes the agent when mail waits.
-# Best effort; a hook someone else wrote is left alone (muse-hook.sh says so).
-# install needs a real delivery destination (AGMSG_MUSE_HOOK_SURFACE/_TO) that
-# this installer has no way to know on its own; without them it states the
-# recovery line and skips the hook rather than attempting (and swallowing) an
-# install that is guaranteed to refuse.
+# A hook someone else wrote is left alone (muse-hook.sh says so). The install
+# goes on if the hook cannot be written, and says what to run.
 if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
-  if [ -n "${AGMSG_MUSE_HOOK_SURFACE:-}" ] && [ -n "${AGMSG_MUSE_HOOK_TO:-}" ]; then
-    bash "$SKILL_DIR/scripts/muse-hook.sh" install || true
-  else
-    echo "  ~ muse hook not installed automatically (no delivery destination); run:"
-    echo "      bash $SKILL_DIR/scripts/muse-hook.sh install --surface <surface> --to <destination>"
-  fi
+  agmsg_install_muse_hook "$SKILL_DIR"
 fi
 
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: muse-hook.sh install --surface <surface> --to <destination> [--interval <secs>] [--timeout <secs>] [--locale <locale>]
+# Usage: muse-hook.sh install [--surface <surface> [--to <destination>]] [--interval <secs>] [--timeout <secs>] [--locale <locale>]
 #        muse-hook.sh remove|status
 #
 # Manages the agmsg-inbox hook of Muse's runtime (Meta's hosted VM). The runtime
@@ -16,13 +16,14 @@ set -euo pipefail
 # below when the flag is not given (install.sh's own best-effort call has no
 # flags to pass, so it relies on these being set in the environment it runs in).
 #
-# install needs --surface and --to (flag, env, or carried forward from our own
-# existing definition on a reinstall/update): the real hook definition's
-# delivery is an object naming where a "wake" result is delivered (e.g.
-# {"surface":"side_chat","to":"<chat id>"}), not a bare string. Without a real
-# destination (first install, nothing to carry forward) install refuses rather
-# than writing a value the host could accept but never actually wake anything
-# with. presentation_locale is taken from the host's own locale when one can be
+# The real hook definition's delivery is an object naming where a "wake" result
+# goes, never a bare string (the runtime rejects a string). With no --surface and
+# no --to, install writes {"surface":"main"}: measured on the runtime, that form
+# is valid with no "to" and wakes the agent, so a fresh install needs nothing
+# from the user. --surface side_chat (or any surface but main) still needs --to,
+# and an explicit pair or our own carried-forward definition wins over the
+# default. An old string-form definition of ours never ran; install rewrites it.
+# presentation_locale is taken from the host's own locale when one can be
 # read; --locale/AGMSG_MUSE_HOOK_LOCALE overrides it, and it is left out of the
 # definition when neither is available (the real host's own default applies).
 
@@ -230,13 +231,15 @@ hook_definition() {
       script_path: env.AGMSG_HOOK_SCRIPT_PATH,
       poll_interval_secs: num(env.AGMSG_HOOK_INTERVAL),
       script_timeout_secs: num(env.AGMSG_HOOK_TIMEOUT),
-      delivery: { surface: env.AGMSG_HOOK_SURFACE, to: env.AGMSG_HOOK_TO },
+      delivery: { surface: env.AGMSG_HOOK_SURFACE },
       created_at_ms: num(env.AGMSG_HOOK_CREATED),
       updated_at_ms: num(env.AGMSG_HOOK_UPDATED),
       prompt: env.AGMSG_HOOK_PROMPT,
     };
+    if (env.AGMSG_HOOK_TO) def.delivery.to = env.AGMSG_HOOK_TO;
     if (env.AGMSG_HOOK_LOCALE) def.presentation_locale = env.AGMSG_HOOK_LOCALE;
-    if (!def.id || !def.script_path || !def.delivery.surface || !def.delivery.to) {
+    if (!def.id || !def.script_path || !def.delivery.surface
+        || (def.delivery.surface !== "main" && !def.delivery.to)) {
       throw new Error("missing a required field");
     }
     const text = JSON.stringify(def, null, 2);
@@ -307,11 +310,34 @@ existing_delivery_field() {
   ' 2>/dev/null || true
 }
 
+# def_delivery_is_object: our definition parses and its delivery is an object with
+# a surface string, the only form the runtime accepts.
+def_delivery_is_object() {
+  local node_bin
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/lib/node.sh"
+  node_bin="$(agmsg_resolve_node)"
+  AGMSG_HOOK_DEF_FILE="$DEF_FILE" "$node_bin" -e '
+    try {
+      const d = JSON.parse(require("fs").readFileSync(process.env.AGMSG_HOOK_DEF_FILE, "utf8"));
+      const v = d && d.delivery;
+      process.exit(v && typeof v === "object" && !Array.isArray(v) && typeof v.surface === "string" && v.surface ? 0 : 1);
+    } catch (e) { process.exit(1); }
+  ' >/dev/null 2>&1
+}
+
 if [ "$ACTION" = install ]; then
-  [ -n "$SURFACE" ] || SURFACE="$(existing_delivery_field surface)"
-  [ -n "$DELIVERY_TO" ] || DELIVERY_TO="$(existing_delivery_field to)"
-  [ -n "$SURFACE" ] || { echo "agmsg: install needs --surface <surface> (where a wake result is delivered); recover with: muse-hook.sh install --surface <surface> --to <destination>" >&2; exit 2; }
-  [ -n "$DELIVERY_TO" ] || { echo "agmsg: install needs --to <destination> (the chat/surface id a wake result is delivered to); recover with: muse-hook.sh install --surface <surface> --to <destination>" >&2; exit 2; }
+  _existing_surface="$(existing_delivery_field surface)"
+  [ -n "$SURFACE" ] || SURFACE="$_existing_surface"
+  # Our own destination is carried forward only for the surface it was written for.
+  if [ -z "$DELIVERY_TO" ] && [ "$SURFACE" = "$_existing_surface" ]; then
+    DELIVERY_TO="$(existing_delivery_field to)"
+  fi
+  if [ -z "$SURFACE" ]; then
+    [ -z "$DELIVERY_TO" ] || { echo "agmsg: --to needs --surface <surface>; with neither, install delivers to the main surface" >&2; exit 2; }
+    SURFACE=main
+  fi
+  [ "$SURFACE" = main ] || [ -n "$DELIVERY_TO" ] || { echo "agmsg: --surface $SURFACE needs --to <destination> (the chat/surface id a wake result is delivered to); only the main surface needs none. Recover with: muse-hook.sh install --surface $SURFACE --to <destination>" >&2; exit 2; }
 fi
 
 case "$ACTION" in
@@ -340,7 +366,9 @@ case "$ACTION" in
     echo "agmsg: muse hook removed"
     ;;
   status)
-    if [ "$(def_state)" = ours ] && [ "$(script_state)" = ours ]; then
+    if [ "$(def_state)" = ours ] && [ "$(script_state)" = ours ] && ! def_delivery_is_object; then
+      echo "muse hook: not installed (the definition has the string-form delivery the runtime rejects; run: bash $SKILL_DIR/scripts/muse-hook.sh install)"
+    elif [ "$(def_state)" = ours ] && [ "$(script_state)" = ours ]; then
       secs=$(grep -o '"poll_interval_secs": *[0-9]*' "$DEF_FILE" | grep -o '[0-9]*$' || true)
       echo "muse hook: installed (every ${secs:-?}s)"
     else
@@ -351,7 +379,7 @@ case "$ACTION" in
     list_members "$MEMBERS_TEAM"
     ;;
   *)
-    echo "Usage: muse-hook.sh install --surface <surface> --to <destination> [--interval <secs>] [--timeout <secs>] [--locale <locale>]" >&2
+    echo "Usage: muse-hook.sh install [--surface <surface> [--to <destination>]] [--interval <secs>] [--timeout <secs>] [--locale <locale>]" >&2
     echo "       muse-hook.sh remove|status" >&2
     exit 2
     ;;
