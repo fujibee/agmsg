@@ -924,6 +924,36 @@ JS
   refute grep -q "^$ENDPOINT  " "$TEST_SKILL_DIR/run/device-grants"
 }
 
+@test "device pull: an approval that names exactly one team makes a pull by name need no lookup" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=not_found MOCK_DEVICE_TEAM_IDS="$PULL_TEAM_ID"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  lacks "$output" "cannot find teams by name"
+  [ -f "$TEST_SKILL_DIR/teams/cloned/config.json" ]
+  stop_engine_of cloned
+}
+
+@test "device pull: an approval that names several teams keeps the lookup path" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=not_found MOCK_DEVICE_TEAM_IDS="$PULL_TEAM_ID,018f3f7e-3333-7000-8000-000000000003"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
+  [ "$status" -ne 0 ]
+  has "$output" "cannot find teams by name"
+  [ ! -d "$TEST_SKILL_DIR/teams/cloned" ]
+}
+
+@test "device connect: an install with its own name labels this machine with the host name and the install name" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  local host install want got
+  host="$(hostname -s 2>/dev/null || hostname)"; host="$(printf '%s' "$host" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-40)"
+  install="$(basename "$TEST_SKILL_DIR" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-23)"
+  want="$host-$install"
+  got="$(device_state | jq -r '.last_code_body.machine_name')"
+  [ "$got" = "$want" ]
+}
+
 @test "device connect: no missing-file message when the install has no recorded terminal" {
   start_mock MOCK_FEATURES=device-approval
   [ ! -e "$TEST_SKILL_DIR/run/install-terminal" ]

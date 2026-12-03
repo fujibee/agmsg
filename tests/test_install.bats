@@ -1336,8 +1336,10 @@ _hold_exclusive_sqlite() {
 # FAKE_HOME, so this never touches a real installed engine.
 @test "install --update: replaces a running sync engine with one on the new code (#963)" {
   _restore_install
-  # A new install runs the sync engines under agmsgd; this is the standalone path.
+  # A new install runs the sync engines under agmsgd; this is the standalone path,
+  # chosen on purpose so the update does not start agmsgd for a hand-over.
   printf 'standalone\n' > "$SK/run/sync-mode"
+  : > "$SK/run/sync-mode-chosen"
   bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-963-proj
 
   local cfg="$SK/teams/testteam/config.json" escaped updated
@@ -1464,6 +1466,30 @@ _connect_testteam_for_handover() {
   grep -Fq 'sync mode stays standalone for now' <<<"$output"
   grep -Fq 'What is left:' <<<"$output"
   grep -Fq 'sync mode agmsgd' <<<"$output"
+}
+
+@test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ -f "$BATS_TEST_TMPDIR/started" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
+}
+
+@test "install --update: an agmsgd turned off on purpose is not started, and the install stays standalone with one line" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  sqlite3 "$SK/run/install.db" "UPDATE daemon_intent SET desired = 'off';"
+  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ ! -f "$BATS_TEST_TMPDIR/started" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'turned off on purpose' <<<"$output"
+  [ "$(printf '%s\n' "$output" | grep -c 'turned off on purpose')" -eq 1 ]
 }
 
 @test "install --update: a standalone chosen on purpose stays, and the line says how to change it" {
