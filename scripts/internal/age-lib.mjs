@@ -113,10 +113,14 @@ export async function jsDecrypt(identityText, ageFile) {
 let helper = null;
 function helperThread() {
   if (!helper) {
-    helper = new Worker(new URL(import.meta.url), { workerData: { agmsgAgeHelper: true } });
-    helper.unref();
-    helper.on("error", () => { helper = null; });
-    helper.on("exit", () => { helper = null; });
+    const thread = new Worker(new URL(import.meta.url), { workerData: { agmsgAgeHelper: true } });
+    helper = thread;
+    thread.unref();
+    // Only clear the reference when it still names the thread the event is about: a thread dropped
+    // after a timeout exits later, and must not clear the replacement made since.
+    const forget = () => { if (helper === thread) helper = null; };
+    thread.on("error", forget);
+    thread.on("exit", forget);
   }
   return helper;
 }
@@ -125,6 +129,9 @@ function helperThread() {
 // is bounded instead: a helper that dies or never answers ends in a stated error and the helper
 // is dropped, so the next call starts a fresh one. AGMSG_AGE_HELPER_TIMEOUT_MS overrides the limit.
 const HELPER_TIMEOUT_MS = 20000;
+
+// Test hook: the helper currently held, or null.
+export const _helperForTest = () => helper;
 
 export function jsEncryptSync(recipients, plaintext) {
   const limit = Number(process.env.AGMSG_AGE_HELPER_TIMEOUT_MS) > 0

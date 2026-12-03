@@ -145,26 +145,28 @@ test("a message sealed by the bundled age opens through the age program's path, 
 });
 
 // The sealing thread blocks while the helper works, so a helper that cannot start or that stops
-// without answering must end in a stated error, never a hang. Each case runs in its own process.
+// without answering must end in a stated error, never a hang, and a replacement made after a
+// timeout must survive the old thread's late exit. Each case runs a script in its own process.
 const lib = fileURLToPath(new URL("../scripts/internal/age-lib.mjs", import.meta.url));
+
+async function runScript(dir, body, env) {
+  const file = join(dir, "case.mjs");
+  await writeFile(file, `const m = await import(${JSON.stringify(lib)});
+const { recipient } = await m.jsGenerateIdentity();
+const seal = (text) => m.jsEncryptSync([recipient], Buffer.from(text));
+${body}
+process.exit(0);\n`);
+  return spawnSync(process.execPath, [file], { env: { ...process.env, ...env }, encoding: "utf8", timeout: 30000 });
+}
 
 test("helper thread: a bundled age that cannot be loaded gives a stated error, not a hang", async () => {
   await scratch(async (dir) => {
     const broken = join(dir, "broken.mjs");
     await writeFile(broken, "throw new Error('cannot start');\n");
-    // generateIdentity needs the real bundle in the parent, so only the helper sees the broken one.
-    const code = `import(${JSON.stringify(lib)}).then(async (m) => {
-      const { recipient } = await m.jsGenerateIdentity();
-      process.env.AGMSG_AGE_VENDOR = ${JSON.stringify(broken)};
-      try { m.jsEncryptSync([recipient], Buffer.from("x")); console.log("sealed"); }
-      catch (e) { console.log("error: " + e.message); }
-      process.exit(0);
-    });`;
-    const r = spawnSync(process.execPath, ["--input-type=module", "-e", code],
-      { env: { ...process.env, AGMSG_AGE_HELPER_TIMEOUT_MS: "2000" }, encoding: "utf8", timeout: 20000 });
+    const r = await runScript(dir, `process.env.AGMSG_AGE_VENDOR = ${JSON.stringify(broken)};
+try { seal("x"); console.log("sealed"); } catch (e) { console.log("error: " + e.message); }`,
+    { AGMSG_AGE_HELPER_TIMEOUT_MS: "2000" });
     assert.equal(r.status, 0, r.stderr);
-    // Either the helper reports the load failure, or (the caller being blocked while it starts) the
-    // bounded wait does; both are stated errors and neither is a hang or a seal.
     assert.match(r.stdout, /error: the bundled age (could not be loaded: cannot start|helper did not answer within 2000 ms)/u);
   });
 });
@@ -173,17 +175,31 @@ test("helper thread: a helper that stops without answering ends in a stated erro
   await scratch(async (dir) => {
     const dying = join(dir, "dying.mjs");
     await writeFile(dying, "process.exit(0);\n");
-    const code = `import(${JSON.stringify(lib)}).then(async (m) => {
-      const { recipient } = await m.jsGenerateIdentity();
-      process.env.AGMSG_AGE_VENDOR = ${JSON.stringify(dying)};
-      const t = Date.now();
-      try { m.jsEncryptSync([recipient], Buffer.from("x")); console.log("sealed"); }
-      catch (e) { console.log("error: " + e.message + " after " + (Date.now() - t < 5000 ? "short" : "long")); }
-      process.exit(0);
-    });`;
-    const r = spawnSync(process.execPath, ["--input-type=module", "-e", code],
-      { env: { ...process.env, AGMSG_AGE_HELPER_TIMEOUT_MS: "1500" }, encoding: "utf8", timeout: 20000 });
+    const r = await runScript(dir, `process.env.AGMSG_AGE_VENDOR = ${JSON.stringify(dying)};
+const t = Date.now();
+try { seal("x"); console.log("sealed"); }
+catch (e) { console.log("error: " + e.message + " after " + (Date.now() - t < 5000 ? "short" : "long")); }`,
+    { AGMSG_AGE_HELPER_TIMEOUT_MS: "1500" });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /error: the bundled age helper did not answer within 1500 ms.* after short/u);
+  });
+});
+
+test("helper thread: after a timeout, a replacement made before the old exit is delivered is kept and reused", async () => {
+  await scratch(async (dir) => {
+    const dying = join(dir, "dying.mjs");
+    await writeFile(dying, "process.exit(0);\n");
+    const r = await runScript(dir, `process.env.AGMSG_AGE_VENDOR = ${JSON.stringify(dying)};
+try { seal("x"); } catch {}
+delete process.env.AGMSG_AGE_VENDOR;
+const out = seal("y");                       // replacement, made before any event has run
+const replacement = m._helperForTest();
+await new Promise((r) => setTimeout(r, 300)); // the old thread's exit is delivered here
+const kept = replacement !== null && m._helperForTest() === replacement;
+seal("z");
+console.log(out.length > 0 && kept && m._helperForTest() === replacement ? "kept" : "lost");`,
+    { AGMSG_AGE_HELPER_TIMEOUT_MS: "1500" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /kept/u);
   });
 });
