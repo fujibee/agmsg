@@ -632,46 +632,59 @@ path_without_age() {
   printf '%s' "$dir"
 }
 
-@test "escrow connect: without age the command stops first, names what is missing and how to install it" {
-  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
-  local nopath; nopath="$(path_without_age)"
-  PATH="$nopath" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 1 ]
-  has "$output" "agmsg: missing: age"
-  has "$output" "agmsg: nothing was sent to the server and nothing was created here."
-  has "$output" "agmsg: install (macOS): brew install age"
-  has "$output" "agmsg: install (Debian/Ubuntu): sudo apt install age"
-  has "$output" "agmsg: install (Fedora): sudo dnf install age"
-  has "$output" "agmsg: install (Windows): winget install FiloSottile.age"
-  has "$output" "agmsg: then run again: bash "
-  has "$output" "connect --endpoint '$ENDPOINT' 'testteam'"
-  # Nothing asked of the server, nothing made here.
-  [ "$(device_state | jq -r '.codes')" = 0 ]
-  [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
-  [ -z "$(saved_approvals)" ]
-}
-
-@test "escrow connect: the rerun line the stop prints is the command that works once age is there" {
+# A new user never installs age: with age and age-keygen missing from PATH the same operations run
+# through the bundled age (scripts/internal/age-lib.mjs), and the files are the same format.
+@test "escrow connect without age on PATH: the bundled age makes the key, epoch 1 is sent, nothing is asked of the user" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   local nopath; nopath="$(path_without_age)"
   PATH="$nopath" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 1 ]
-  local rerun
-  rerun="$(printf '%s\n' "$output" | sed -n 's/^agmsg: then run again: //p')"
-  [ -n "$rerun" ]
-  run bash -c "$rerun"
   [ "$status" -eq 0 ]
+  lacks "$output" "brew install age"
+  lacks "$output" "missing: age"
+  lacks "$output" "AGE-SECRET-KEY"
   [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 1 ]
+  # the key it made is a real age identity: the age program derives the same recipient from it
+  local key_id; key_id="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  [ "$(age-keygen -y "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys/$key_id.key")" = \
+    "$(jq -r '.remote_key.current.recipient' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
   stop_engine testteam
 }
 
-@test "escrow connect: the rerun line keeps --with-history and --machine-name as given" {
-  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+@test "escrow pull without age on PATH: the bundle is opened with the bundled age and the team unlocks" {
+  skip_if_no_age
   local nopath; nopath="$(path_without_age)"
-  PATH="$nopath" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --with-history --machine-name "my laptop" testteam
-  [ "$status" -eq 1 ]
-  has "$output" "connect --endpoint '$ENDPOINT' --with-history --machine-name 'my laptop' 'testteam'"
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1
+  PATH="$nopath" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  PATH="$nopath" run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  has "$output" "The team key came from the server's escrow."
+  [ "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json")" = \
+    "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  stop_engine cloned
+}
+
+@test "escrow pull: a team keyed with the age program opens on a machine without it, to the same identity" {
+  skip_if_no_age
+  local nopath; nopath="$(path_without_age)"
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  PATH="$nopath" run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
+  # the key the bundled age installed is the same identity the age program made
+  local key_id; key_id="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  [ "$(grep '^AGE-SECRET-KEY-' "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys/$key_id.key")" = \
+    "$(grep '^AGE-SECRET-KEY-' "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$key_id.key")" ]
 }
 
 @test "escrow device key: concurrent first creations end with one key on disk and the same public key for all" {

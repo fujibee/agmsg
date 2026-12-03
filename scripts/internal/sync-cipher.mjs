@@ -12,6 +12,7 @@ import process from "node:process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, threadId, workerData } from "node:worker_threads";
+import { JS_AGE_VERSION, ageMode, jsDecrypt, jsEncryptSync } from "./age-lib.mjs";
 import { parseStrictJson } from "./strict-jsonl.mjs";
 import { ROSTER_KINDS } from "./wire-kinds.mjs";
 
@@ -687,6 +688,13 @@ function runAgeAsync(args, input) {
 }
 
 async function runAgeWithIdentity(ageFile, identityBytes) {
+  if (ageMode() === "js") {
+    try {
+      return { status: 0, stdout: await jsDecrypt(identityBytes.toString("utf8"), ageFile), stderr: Buffer.alloc(0) };
+    } catch (error) {
+      return { status: 1, stdout: Buffer.alloc(0), stderr: Buffer.from(String(error?.message ?? error)) };
+    }
+  }
   await decryptSlot();
   let ciphertextPath = null;
   try {
@@ -701,6 +709,7 @@ async function runAgeWithIdentity(ageFile, identityBytes) {
 }
 
 export function ageExecutableVersion() {
+  if (ageMode() === "js") return JS_AGE_VERSION;
   const result = runAge(["--version"], Buffer.alloc(0));
   if (result.status !== 0) throw new CipherStateError("unsupported_cipher", "age executable failed preflight");
   return result.stdout.toString("utf8").trim();
@@ -728,16 +737,24 @@ function sealAge(input) {
     cipher: "age-v1",
     key_id: input.key_id,
   }, input.projection);
-  const args = input.recipients.flatMap((recipient) => ["--recipient", recipient]);
-  const result = runAge(args, frame);
-  if (result.status !== 0) throw new Error(`age encryption failed: ${result.stderr.toString("utf8").trim()}`);
-  if (result.stdout.length > input.max_blob_bytes || result.stdout.length > MAX_BLOB_BYTES) {
+  let sealed;
+  if (ageMode() === "js") {
+    try { sealed = jsEncryptSync(input.recipients, frame); } catch (error) {
+      throw new Error(`age encryption failed: ${error?.message ?? error}`);
+    }
+  } else {
+    const args = input.recipients.flatMap((recipient) => ["--recipient", recipient]);
+    const result = runAge(args, frame);
+    if (result.status !== 0) throw new Error(`age encryption failed: ${result.stderr.toString("utf8").trim()}`);
+    sealed = result.stdout;
+  }
+  if (sealed.length > input.max_blob_bytes || sealed.length > MAX_BLOB_BYTES) {
     throw rowLocal(new CipherStateError("malformed", "encrypted age file exceeds max_blob_bytes"));
   }
-  if (validateAgeHeader(result.stdout).x25519StanzaCount !== input.recipients.length) {
+  if (validateAgeHeader(sealed).x25519StanzaCount !== input.recipients.length) {
     malformed("age recipient stanza count differs from the manifest");
   }
-  return { v: 1, cipher: "age-v1", key_id: input.key_id, blob: result.stdout.toString("base64") };
+  return { v: 1, cipher: "age-v1", key_id: input.key_id, blob: sealed.toString("base64") };
 }
 
 export const cipherProfiles = Object.freeze({

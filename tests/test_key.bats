@@ -113,6 +113,30 @@ EOF
   [[ "$output" == *"losing this device loses"* ]]
 }
 
+# Without the age programs on PATH the bundled age makes the key, and nothing is asked of the user.
+@test "key generate: with age and age-keygen off PATH the bundled age makes a key the age program accepts" {
+  skip_if_no_age
+  local bin="$BATS_TEST_TMPDIR/noage" d f name
+  mkdir -p "$bin"
+  for d in $(printf '%s' "$PATH" | tr ':' ' '); do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      name="${f##*/}"
+      case "$name" in age|age-keygen) continue ;; esac
+      [ -e "$bin/$name" ] || ln -s "$f" "$bin/$name" 2>/dev/null || true
+    done
+  done
+  PATH="$bin" run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Generated a new key for team 'testteam'"* ]]
+  [[ "$output" != *"brew install age"* ]]
+  local identity recipient
+  identity="$(find "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys" -name '*.key' | head -n1)"
+  [ -n "$identity" ]
+  recipient="$(jq -r '.remote_key.current.recipient' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  [ "$(age-keygen -y "$identity")" = "$recipient" ]
+}
+
 @test "key generate: a caller that owns the guidance gets the facts without ours" {
   skip_if_no_age
   # A larger tool runs this with stdio inherited, so whatever it prints lands

@@ -13,6 +13,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync
   rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { ageMode, jsDecrypt } from "./age-lib.mjs";
 import { ageExecutableVersion, CipherStateError, decryptConcurrency, openEnvelope,
   openRosterSnapshot, readNativeAgeIdentity, sealRosterSnapshot } from "./sync-cipher.mjs";
 import { nonceFromRefusal, signEpoch, tokenFor } from "./device-token.mjs";
@@ -5773,14 +5774,23 @@ export async function escrowOpenBundle(args) {
       answer.epochs.length < 1 || answer.epochs.some((epoch, index) => epoch !== index + 1)) {
     throw new Error("the key bundle the server sent is not in the expected form; nothing was installed");
   }
-  const age = process.env.AGMSG_AGE_BIN || "age";
-  const opened = spawnSync(age, ["--decrypt", "--identity", resolve(args.identity)], {
-    input: Buffer.from(answer.bundle, "base64"), maxBuffer: 8 * 1024 * 1024, windowsHide: true,
-  });
-  if (opened.error || opened.status !== 0) {
-    throw new Error("could not open the key bundle with this machine's device key; nothing was installed");
+  let text;
+  if (ageMode() === "js") {
+    try {
+      text = (await jsDecrypt(await readFile(resolve(args.identity), "utf8"), Buffer.from(answer.bundle, "base64"))).toString("utf8");
+    } catch {
+      throw new Error("could not open the key bundle with this machine's device key; nothing was installed");
+    }
+  } else {
+    const age = process.env.AGMSG_AGE_BIN || "age";
+    const opened = spawnSync(age, ["--decrypt", "--identity", resolve(args.identity)], {
+      input: Buffer.from(answer.bundle, "base64"), maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+    });
+    if (opened.error || opened.status !== 0) {
+      throw new Error("could not open the key bundle with this machine's device key; nothing was installed");
+    }
+    text = opened.stdout.toString("utf8");
   }
-  const text = opened.stdout.toString("utf8");
   let bundle;
   try { bundle = parseStrictJson(text); } catch {
     throw new Error("the key bundle is not valid JSON once opened; nothing was installed");

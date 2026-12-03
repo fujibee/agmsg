@@ -64,6 +64,7 @@ source "$SCRIPT_DIR/lib/shquote.sh"
 source "$SCRIPT_DIR/lib/require-python3.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/node.sh"
+source "$SCRIPT_DIR/lib/age.sh"
 # For _agmsg_pid_alive_local — the one piece of watch.sh's daemon plumbing that
 # is already a shared, reusable helper. The LOCAL probe, because every pid this
 # file checks is one it minted itself (#652); see the lifecycle note below. The rest of the sync engine's lifecycle
@@ -368,17 +369,9 @@ cmd_doctor() {
   # and data plane do not run at all. The three are not interchangeable and are
   # deliberately not reported the same way.
   if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
-    echo "  [x] age / age-keygen on PATH  (optional)"
+    echo "  [x] age / age-keygen on PATH  (optional; the bundled age is used when they are not)"
   else
-    echo "  [ ] age / age-keygen on PATH  (optional)"
-    echo
-    echo "'age' enables end-to-end encryption. Remote sync works without it: teams"
-    echo "default to cipher \"none\", where the server stores blobs it does not read"
-    echo "but which are not encrypted end to end. Install it only if you want E2EE:"
-    echo "  macOS (Homebrew):      brew install age"
-    echo "  Debian/Ubuntu:         sudo apt install age"
-    echo "  Windows (winget):      winget install FiloSottile.age"
-    echo "See https://github.com/FiloSottile/age for other install methods."
+    echo "  [x] end-to-end encryption: the bundled age  (age / age-keygen are not on PATH and are not needed)"
   fi
   echo
   # Reported with age, and optional for the same reason: only end-to-end
@@ -971,27 +964,15 @@ _remote_escrow_ensure_device_key() {
     echo "agmsg: could not make this machine's device key" >&2; return 1; }
 }
 
-# _remote_escrow_need_age <endpoint> <team> <with-history> <- 0 when age and
-# age-keygen are here. Otherwise it stops BEFORE anything is asked of the server
-# or created here, on fixed-prefix lines: what is missing, the install command
-# for each OS, and the exact command to run again (every argument quoted).
+# _remote_escrow_need_age <endpoint> <team> <with-history> <- 0 when end-to-end keys can be made
+# here: with the age and age-keygen programs when they are on PATH, otherwise with the vendored age
+# (scripts/internal/age-lib.mjs), which needs only node. It stops BEFORE anything is asked of the
+# server or created here only when neither is possible, on fixed-prefix lines.
 _remote_escrow_need_age() {
-  local missing="" rerun
-  command -v age >/dev/null 2>&1 || missing="age"
-  command -v age-keygen >/dev/null 2>&1 || missing="${missing:+$missing }age-keygen"
-  [ -n "$missing" ] || return 0
-  rerun="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$1")"
-  [ "$3" != "1" ] || rerun="$rerun --with-history"
-  [ -z "$REMOTE_DEVICE_MACHINE_NAME" ] || rerun="$rerun --machine-name $(agmsg_shq "$REMOTE_DEVICE_MACHINE_NAME")"
-  rerun="$rerun $(agmsg_shq "$2")"
-  echo "agmsg: this server keeps a wrapped copy of the team key, which needs age and age-keygen on PATH here." >&2
-  echo "agmsg: missing: $missing" >&2
+  if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then return 0; fi
+  agmsg_resolve_node >/dev/null 2>&1 && return 0
+  echo "agmsg: this server keeps a wrapped copy of the team key, which needs node (or the age and age-keygen programs) here, and neither was found." >&2
   echo "agmsg: nothing was sent to the server and nothing was created here." >&2
-  echo "agmsg: install (macOS): brew install age" >&2
-  echo "agmsg: install (Debian/Ubuntu): sudo apt install age" >&2
-  echo "agmsg: install (Fedora): sudo dnf install age" >&2
-  echo "agmsg: install (Windows): winget install FiloSottile.age   (or: scoop install age)" >&2
-  echo "agmsg: then run again: $rerun" >&2
   return 1
 }
 
@@ -2874,7 +2855,7 @@ EOF
     else
       cat "$identity_file" > "$identity_tmp"
     fi
-    derived_recipient="$(age-keygen -y "$identity_tmp" 2>/dev/null)" || {
+    derived_recipient="$(agmsg_age_keygen -y "$identity_tmp" 2>/dev/null)" || {
       echo "agmsg: handed identity is not a valid age identity" >&2
       exit 1
     }
@@ -3137,8 +3118,7 @@ _remote_holds_current_key() {
   case "$recipient" in ''|null) return 1 ;; esac
   identity="$CONNECTION_ROOT/run/remote-credentials/$team/keys/$key_id.key"
   [ -r "$identity" ] || return 1
-  command -v age-keygen >/dev/null 2>&1 || return 1
-  derived="$(age-keygen -y "$identity" 2>/dev/null)" || return 1
+  derived="$(agmsg_age_keygen -y "$identity" 2>/dev/null)" || return 1
   [ -n "$derived" ] && [ "$derived" = "$recipient" ]
 }
 

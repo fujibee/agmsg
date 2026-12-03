@@ -41,6 +41,7 @@ source "$SCRIPT_DIR/lib/roster-journal.sh"
 source "$SCRIPT_DIR/lib/hash.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/node.sh"
+source "$SCRIPT_DIR/lib/age.sh"
 
 TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
@@ -57,18 +58,17 @@ _key_cred_dir() {
   printf '%s' "$CRED_ROOT/$1/keys"
 }
 
-# Refuse to proceed without a working age/age-keygen — this is the same
-# preflight `remote.sh connect` runs before its own key-bootstrap prompt
-# (see docs/design/remote-sync.md), duplicated here since key.sh can also be invoked directly
-# (e.g. `key.sh import` ahead of ever running `connect`).
+# End-to-end encryption needs age. The age program is used when it is on PATH; when it is not, the
+# vendored age (scripts/internal/age-lib.mjs) does the same work, so nothing is installed or asked.
+# What it does need is node, which the sync engine needs anyway; without it this stops, saying so.
+# Duplicated from `remote.sh connect` because key.sh can also be invoked directly (e.g.
+# `key.sh import` ahead of ever running `connect`).
 _key_require_age() {
-  if ! command -v age >/dev/null 2>&1 || ! command -v age-keygen >/dev/null 2>&1; then
-    echo "agmsg: 'age' is required for end-to-end encryption and was not found on this device." >&2
-    echo "Install it, then retry:" >&2
-    echo "  macOS (Homebrew):      brew install age" >&2
-    echo "  Debian/Ubuntu:         sudo apt install age" >&2
-    echo "  Windows (winget):      winget install FiloSottile.age" >&2
-    echo "See https://github.com/FiloSottile/age for other install methods." >&2
+  if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! agmsg_resolve_node >/dev/null 2>&1; then
+    echo "agmsg: end-to-end encryption needs node (or the age and age-keygen programs), and neither was found on this device." >&2
     return 1
   fi
 }
@@ -327,7 +327,7 @@ cmd_generate() {
   identity_file="$cred_dir/$key_id.key"
 
   keygen_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-keygen-err.XXXXXX")"
-  if ! age-keygen -o "$identity_file" 2>"$keygen_err"; then
+  if ! agmsg_age_keygen -o "$identity_file" 2>"$keygen_err"; then
     agmsg_lock_release
     echo "agmsg: age-keygen failed: $(cat "$keygen_err" 2>/dev/null)" >&2
     rm -f "$keygen_err"
@@ -437,7 +437,7 @@ cmd_show() {
       echo "agmsg: local identity file missing for key_id=$key_id ($identity_file)" >&2
       exit 1
     }
-    recipient="$(age-keygen -y "$identity_file" 2>/dev/null)"
+    recipient="$(agmsg_age_keygen -y "$identity_file" 2>/dev/null)"
   else
     recipient="$(_key_read_config_field "$cfg" '$.remote_key.current.recipient')"
   fi
@@ -545,7 +545,7 @@ cmd_import() {
   _key_require_age || exit 1
 
   local recipient
-  recipient="$(printf '%s\n' "$identity" | age-keygen -y 2>/dev/null)" || true
+  recipient="$(printf '%s\n' "$identity" | agmsg_age_keygen -y 2>/dev/null)" || true
   if [ -z "$recipient" ]; then
     echo "agmsg: failed to derive a recipient from the given identity — not a valid age identity." >&2
     exit 1
@@ -757,7 +757,7 @@ EOF
       exit 1
     fi
     local accepted_recipient
-    accepted_recipient="$(age-keygen -y "$cred_dir/$accepted_key_id.key" 2>/dev/null)" || true
+    accepted_recipient="$(agmsg_age_keygen -y "$cred_dir/$accepted_key_id.key" 2>/dev/null)" || true
     if [ -z "$accepted_recipient" ] ||
        [ "$(_key_fingerprint_sha256 "$accepted_recipient")" != "$accepted_fingerprint" ]; then
       agmsg_lock_release
@@ -778,7 +778,7 @@ EOF
   created_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   identity_file="$cred_dir/$key_id.key"
   keygen_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-keygen-err.XXXXXX")"
-  if ! age-keygen -o "$identity_file" 2>"$keygen_err"; then
+  if ! agmsg_age_keygen -o "$identity_file" 2>"$keygen_err"; then
     agmsg_lock_release
     echo "agmsg: age-keygen failed: $(cat "$keygen_err" 2>/dev/null)" >&2
     rm -f "$keygen_err"
