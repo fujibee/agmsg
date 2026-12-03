@@ -683,7 +683,7 @@ _remote_device_token_module() {
 _remote_endpoint_origin() {
   local url="$1" scheme rest
   scheme="${url%%://*}"; rest="${url#*://}"
-  rest="${rest%%/*}"; rest="${rest##*@}"
+  rest="${rest%%[/?#]*}"; rest="${rest##*@}"
   printf '%s://%s' "$scheme" "$rest"
 }
 

@@ -200,6 +200,26 @@ recorded_endpoint() {
   stop_engine
 }
 
+@test "device connect: a verification_uri_complete whose query hides a fake '@approve.example' authority is not mistaken for the real origin" {
+  start_mock MOCK_FEATURES=device-approval MOCK_VERIFICATION_URI_COMPLETE="http://evil.example?x=@approve.example"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "http://approve.example/device"
+  lacks "$output" "evil.example"
+  has "$output" "code: ABCD-2345"
+  stop_engine
+}
+
+@test "device connect: a verification_uri_complete whose fragment hides a fake '@approve.example' authority is not mistaken for the real origin" {
+  start_mock MOCK_FEATURES=device-approval MOCK_VERIFICATION_URI_COMPLETE="http://evil.example#@approve.example"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "http://approve.example/device"
+  lacks "$output" "evil.example"
+  has "$output" "code: ABCD-2345"
+  stop_engine
+}
+
 @test "device connect: with no verification_uri_complete, output is unchanged" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
