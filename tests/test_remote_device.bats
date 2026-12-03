@@ -100,6 +100,7 @@ start_second_mock() {
 saved_approvals() { ls "$TEST_SKILL_DIR"/run/remote-credentials/device-address.* 2>/dev/null || true; }
 
 device_state() { curl -sS "$ENDPOINT/_test/device-state"; }
+authz_state() { curl -sS "$ENDPOINT/_test/authz-state"; }
 
 # stop_engine [team]: the connect started a background engine; take it down so
 # the test, not the clock, decides when a push happens. Verified before
@@ -754,7 +755,7 @@ STUB
   stop_engine_of cloned
 }
 
-@test "device connect: a second team on an approved machine asks for its grant before registering, once" {
+@test "device connect: a second team on an already-approved device registers directly when the server's grants are org-wide" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
@@ -762,48 +763,54 @@ STUB
   bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
   [ "$status" -eq 0 ]
-  has "$output" "asking for team 'second' to be allowed for this machine"
-  [ "$(device_state | jq -r '.codes')" = 2 ]
-  run grep -c . "$TEST_SKILL_DIR/run/device-grants"
-  [ "$output" = 2 ]
+  # org-wide grants (agmsg cloud): no second approval, no grant-add -- the owner is not asked twice.
+  lacks "$output" "asking for team"
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ "$(authz_state | jq -r '.grant_adds // 0')" = 0 ]
   # the registration names its team in the scoping header, as the server requires of a widened device
   [ "$(device_state | jq -r '.connect_team_headers | map(select(.[0] != .[1])) | length')" = 0 ]
   [ "$(device_state | jq -r '.connect_team_headers | length')" = 2 ]
 }
 
-@test "device connect: a re-run after a failed registration does not ask for the same grant again" {
-  start_mock MOCK_FEATURES=device-approval
+@test "device connect: a second team on an already-approved device asks for its grant only when the server refuses the registration, then retries once" {
+  start_mock MOCK_FEATURES=device-approval MOCK_PER_TEAM_GRANTS=1
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
+  # the home team is granted by the approval itself: no asking for it.
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ "$(authz_state | jq -r '.grant_adds // 0')" = 0 ]
   bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
-  curl -sS "$ENDPOINT/_test/connect-status?value=500" >/dev/null
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
-  [ "$status" -ne 0 ]
-  [ "$(device_state | jq -r '.codes')" = 2 ]
-  curl -sS "$ENDPOINT/_test/connect-status?value=" >/dev/null
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
   [ "$status" -eq 0 ]
+  has "$output" "asking for team 'second' to be allowed for this machine"
   [ "$(device_state | jq -r '.codes')" = 2 ]
+  [ "$(authz_state | jq -r '.grant_adds')" = 1 ]
+  [ "$(device_state | jq -r '.connect_team_headers | map(select(.[0] != .[1])) | length')" = 0 ]
+  # the first team's registration, plus the second team's refused attempt and its retry.
+  [ "$(device_state | jq -r '.connect_team_headers | length')" = 3 ]
 }
 
-@test "device connect: a grant recorded for an earlier device is not used for the one approved since" {
-  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ID_PER_APPROVAL=1
+@test "device connect: a re-run after a failed registration does not ask for the grant again" {
+  start_mock MOCK_FEATURES=device-approval MOCK_PER_TEAM_GRANTS=1
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
   curl -sS "$ENDPOINT/_test/connect-status?value=500" >/dev/null
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
   [ "$status" -ne 0 ]
-  [ "$(device_state | jq -r '.codes')" = 2 ]
-  # the machine is approved again: a new device that holds no grant for the unfinished team
-  run bash "$SCRIPTS/remote.sh" reapprove testteam --machine-name other-name
-  [ "$status" -eq 0 ]
-  [ "$(device_state | jq -r '.codes')" = 3 ]
+  # a forced 500 is not the per-team refusal: no grant-add is asked for it.
+  [ "$(authz_state | jq -r '.grant_adds // 0')" = 0 ]
   curl -sS "$ENDPOINT/_test/connect-status?value=" >/dev/null
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
   [ "$status" -eq 0 ]
   has "$output" "asking for team 'second' to be allowed"
-  [ "$(device_state | jq -r '.codes')" = 4 ]
+  [ "$(authz_state | jq -r '.grant_adds')" = 1 ]
+  # the team is registered and granted now: a re-run takes the already-registered
+  # fast path, with no new /v1/connect POST and so nothing left to ask for.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
+  [ "$status" -eq 0 ]
+  lacks "$output" "asking for team"
+  [ "$(authz_state | jq -r '.grant_adds')" = 1 ]
 }
 
 # The seed is byte-for-byte what the 50de9a0c engine writes: same file, type, status, code null, ISO instant with
@@ -885,43 +892,6 @@ stale_engine_with_refusal() {
   stale_engine_with_refusal ok
   run bash "$SCRIPTS/remote.sh" status testteam
   has "$output" "sync start"
-}
-
-@test "device connect: a grant that cannot be recorded is said, and the connect still finishes" {
-  start_mock MOCK_FEATURES=device-approval
-  mkdir -p "$TEST_SKILL_DIR/run/device-grants"
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
-  has "$output" "could not be recorded"
-  has "$output" "may ask the owner again"
-  [ -d "$TEST_SKILL_DIR/run/device-grants" ]
-}
-
-@test "device connect: the record is keyed by the id the approval check read, even when a later info call fails" {
-  start_mock MOCK_FEATURES=device-approval
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  [ "$status" -eq 0 ]
-  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
-  # Hands every command to the real module, except that only the first info call is answered:
-  # a second helper that asked for the device id again would get an error and an empty id.
-  cat > "$BATS_TEST_TMPDIR/info-once.mjs" <<JS
-import { spawnSync } from 'node:child_process';
-import { existsSync, writeFileSync } from 'node:fs';
-const marker = '$BATS_TEST_TMPDIR/info-asked';
-const args = process.argv.slice(2);
-if (args[0] === 'info' && existsSync(marker)) { process.stderr.write('info failed'); process.exit(1); }
-if (args[0] === 'info') writeFileSync(marker, '1');
-const r = spawnSync(process.execPath, ['$SCRIPTS/internal/device-token.mjs', ...args], { env: process.env, encoding: 'utf8' });
-process.stdout.write(r.stdout || ''); process.stderr.write(r.stderr || '');
-process.exit(r.status ?? 1);
-JS
-  AGMSG_DEVICE_TOKEN_MODULE="$BATS_TEST_TMPDIR/info-once.mjs" run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" second
-  [ "$status" -eq 0 ]
-  has "$output" "asking for team 'second' to be allowed"
-  lacks "$output" "could not be identified"
-  # the line carries a device id, never an empty one
-  [ "$(grep -c "^$ENDPOINT mock-device " "$TEST_SKILL_DIR/run/device-grants")" = 2 ]
-  refute grep -q "^$ENDPOINT  " "$TEST_SKILL_DIR/run/device-grants"
 }
 
 @test "device connect: no missing-file message when the install has no recorded terminal" {
