@@ -981,8 +981,16 @@ STUB
   stop_engine_of second
 }
 
-@test "device reapprove: a binding with no recorded device_endpoint, on an address that does not serve device routes, says plainly where to approve instead of a blind 404" {
-  start_two_origin_mock
+@test "device reapprove: a binding with no recorded device_endpoint says plainly where to approve, even though sync's own health still lists device-approval" {
+  local shared="$TEST_SKILL_DIR/shared-device.json"
+  rm -f "$shared"
+  # Sync's own health lists device-approval, as agmsg cloud's does today for
+  # older clients -- the stated line must not depend on that being honest.
+  start_second_mock MOCK_ROLE=sync MOCK_FEATURES=device-approval MOCK_SHARED_DEVICE_FILE="$shared"
+  SYNC_ENDPOINT="$ENDPOINT2"
+  start_mock MOCK_ROLE=api MOCK_FEATURES=device-approval "MOCK_DATA_PLANE_URL=$SYNC_ENDPOINT" \
+    MOCK_SHARED_DEVICE_FILE="$shared"
+  API_ENDPOINT="$ENDPOINT"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
   [ "$status" -eq 0 ]
   bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
@@ -993,13 +1001,18 @@ STUB
   run bash "$SCRIPTS/remote.sh" reapprove second
   [ "$status" -eq 1 ]
   has "$output" "cannot find where to approve"
-  lacks "$output" "HTTP 404"
   stop_engine
   stop_engine_of second
 }
 
-@test "device grant-add: a bound team with no recorded device_endpoint, on an address that does not serve device routes, says plainly where to ask instead of a blind 404" {
-  start_two_origin_mock
+@test "device grant-add: a bound team with no recorded device_endpoint says plainly where to ask, even though sync's own health still lists device-approval" {
+  local shared="$TEST_SKILL_DIR/shared-device.json"
+  rm -f "$shared"
+  start_second_mock MOCK_ROLE=sync MOCK_FEATURES=device-approval MOCK_SHARED_DEVICE_FILE="$shared"
+  SYNC_ENDPOINT="$ENDPOINT2"
+  start_mock MOCK_ROLE=api MOCK_FEATURES=device-approval "MOCK_DATA_PLANE_URL=$SYNC_ENDPOINT" \
+    MOCK_SHARED_DEVICE_FILE="$shared"
+  API_ENDPOINT="$ENDPOINT"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
   [ "$status" -eq 0 ]
   bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
@@ -1010,9 +1023,28 @@ STUB
   run bash "$SCRIPTS/remote.sh" grant-add second
   [ "$status" -eq 1 ]
   has "$output" "cannot find where to ask"
-  lacks "$output" "HTTP 404"
   stop_engine
   stop_engine_of second
+}
+
+@test "device connect: --device-endpoint approves at the control origin, not the data origin, when the device is not yet adopted there" {
+  local shared="$TEST_SKILL_DIR/shared-device.json"
+  rm -f "$shared"
+  start_second_mock MOCK_ROLE=sync MOCK_FEATURES=device-approval MOCK_SHARED_DEVICE_FILE="$shared"
+  SYNC_ENDPOINT="$ENDPOINT2"
+  start_mock MOCK_ROLE=api MOCK_FEATURES=device-approval "MOCK_DATA_PLANE_URL=$SYNC_ENDPOINT" \
+    MOCK_SHARED_DEVICE_FILE="$shared"
+  API_ENDPOINT="$ENDPOINT"
+  # Nothing adopted anywhere yet: a fresh install's first connect, in the
+  # CLI's own shape (--endpoint at sync, --device-endpoint at api). Approving
+  # at sync (sync's health lies and lists device-approval) would 404.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$SYNC_ENDPOINT" --device-endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ "$(curl -sS "$SYNC_ENDPOINT/_test/device-state" | jq -r '.codes')" = 0 ]
+  [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
+  [ "$(recorded_device_endpoint)" = "$API_ENDPOINT" ]
+  stop_engine
 }
 
 # The seed is byte-for-byte what the 50de9a0c engine writes: same file, type, status, code null, ISO instant with

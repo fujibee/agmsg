@@ -2271,13 +2271,21 @@ cmd_pull() {
   # STARTING a new approval, which only ever happens at the control host.
   if _remote_has_device "$endpoint" || _remote_server_lists_feature "$endpoint" device-approval; then
     device_origin="${device_endpoint_arg:-$endpoint}"
-    REMOTE_DEVICE_DROP_ORIGIN="$endpoint"
+    # With --device-endpoint, the approval runs at the control origin named,
+    # never at the data origin given as --endpoint (see cmd_connect). The
+    # pending-approval file this device flow keeps is keyed by that same
+    # origin, so a later refusal must be dropped by it, not by the data origin.
+    local data_endpoint="$endpoint"
+    REMOTE_DEVICE_DROP_ORIGIN="$device_origin"
     REMOTE_DEVICE_DROP_TEAM="$team"
     # By name only: with --team-id the local name is just a label.
     local asked_by_name=""
     [ -n "$team_id" ] || asked_by_name="$team"
-    _remote_device_approve "$endpoint" "$team" "" "$team_id" "$asked_by_name" || exit 1
+    _remote_device_approve "$device_origin" "$team" "" "$team_id" "$asked_by_name" || exit 1
     endpoint="${REMOTE_DEVICE_ADDRESS%/}"
+    if [ -n "$device_endpoint_arg" ] && [ "$endpoint" = "$device_origin" ]; then
+      endpoint="$data_endpoint"
+    fi
     _remote_validate_endpoint "$endpoint" || exit 1
     REMOTE_DEVICE_DROP_DATA_ORIGIN="$endpoint"
     device_pulled=1
@@ -3865,12 +3873,23 @@ cmd_connect() {
       echo "Team '$team' is already connected; it stays as it is (a manual end-to-end key is not moved by device approval)." >&2
     else
       device_origin="${device_endpoint_arg:-$endpoint}"
+      # With --device-endpoint, the approval (fresh or dropped-and-redone) runs at
+      # the control origin the caller named, never at the data origin given as
+      # --endpoint: a device/code POST there would answer 404 (agmsg cloud's
+      # api/sync split).
+      local data_endpoint="$endpoint"
       # No eager grant-add here: on agmsg cloud grants are already org-wide (asking
       # would cost the owner a second approval it does not need), so the registration
       # below is tried first with the approval this machine already holds; only a
       # per-team-grants server's own refusal of it asks for the grant.
-      _remote_device_approve "$endpoint" "$team" "$history_pos" "$team_id" || exit 1
+      _remote_device_approve "$device_origin" "$team" "$history_pos" "$team_id" || exit 1
       endpoint="${REMOTE_DEVICE_ADDRESS%/}"
+      # No data_plane_url this time (an edge case --device-endpoint should not
+      # depend on): stay on the data origin the caller already named, not on the
+      # control origin _remote_device_approve defaults REMOTE_DEVICE_ADDRESS to.
+      if [ -n "$device_endpoint_arg" ] && [ "$endpoint" = "$device_origin" ]; then
+        endpoint="$data_endpoint"
+      fi
       [ "$with_history" -ne 0 ] || history_pos="$REMOTE_DEVICE_POSITION"
       _remote_validate_endpoint "$endpoint" || exit 1
       device_approved=1
@@ -6295,9 +6314,16 @@ _remote_device_flow() {
   REMOTE_DEVICE_ID=""
   REMOTE_DEVICE_NONCE=""
   REMOTE_DEVICE_DATA_PLANE_URL=""
+  REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS=""
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
   pollbody="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-poll.XXXXXX")"
   code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
+  # Read by a caller (reapprove, grant-add) that wants to tell "this address does
+  # not serve device routes at all" apart from a real refusal on a route it does
+  # serve -- without a second request, and correct whatever a stale health
+  # listing says (agmsg cloud's sync host lists device-approval for older
+  # clients even though it does not serve it).
+  REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS="$code"
   if [ "$code" != "200" ]; then
     err="$(_remote_device_field "$(cat "$out")" '$.error')"
     _remote_say_server_message "$(cat "$out" 2>/dev/null || true)"
@@ -6487,20 +6513,23 @@ cmd_reapprove() {
   device_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
   [ "$device_endpoint" != "null" ] || device_endpoint=""
   origin="$(_remote_endpoint_display "${device_endpoint:-$endpoint}")"
-  # No recorded device_endpoint (a binding made by something that adopted the
-  # device itself, such as agmsg cloud's own CLI, without ever telling this
-  # client the control origin) and $endpoint itself does not serve device
-  # routes: trying anyway would just 404. Say plainly where to approve instead.
-  if [ -z "$device_endpoint" ] && ! _remote_server_lists_feature "$endpoint" device-approval; then
-    echo "agmsg: team '$team' has no recorded device approval origin, and $(_remote_endpoint_display "$endpoint") does not serve device approval itself; reapprove cannot find where to approve. If this team was connected by agmsg cloud's own CLI, approve it there (sign in again); otherwise run: remote.sh reapprove $(agmsg_shq "$team") after connecting with --device-endpoint <the server's approval address>." >&2
-    exit 1
-  fi
   team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
   [ "$team_id" != "null" ] || team_id=""
   machine="$(_remote_device_machine_label)" || exit 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; exit 1; }
-  _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body" || { rm -f "$body"; exit 1; }
+  if ! _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body"; then
+    rm -f "$body"
+    # No recorded device_endpoint (a binding made by something that adopted the
+    # device itself, such as agmsg cloud's own CLI, without ever telling this
+    # client the control origin) and a 404 on the device route itself: this is
+    # the wrong address to approve at, whatever its health answers. Say plainly
+    # where to approve instead, never mind what health lies about.
+    if [ -z "$device_endpoint" ] && [ "$REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS" = "404" ]; then
+      echo "agmsg: team '$team' has no recorded device approval origin, and $origin answered 404 to it; reapprove cannot find where to approve. If this team was connected by agmsg cloud's own CLI, approve it there (sign in again); otherwise run: remote.sh reapprove $(agmsg_shq "$team") after connecting with --device-endpoint <the server's approval address>." >&2
+    fi
+    exit 1
+  fi
   rm -f "$body"
   _remote_device_adopt "$origin" "$team" || exit 1
   _remote_device_machine_remember "$machine"
@@ -6535,7 +6564,7 @@ cmd_reapprove() {
 # Asks the server to let this machine's existing device use one more team, with the same
 # approval page and no new keys: the request is signed with the device key.
 cmd_grant_add() {
-  local team="" cfg endpoint="" origin team_id="" body bound=1
+  local team="" cfg endpoint="" origin team_id="" body bound=1 device_endpoint=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
@@ -6567,17 +6596,9 @@ cmd_grant_add() {
     # goes to the control origin device/code approval ran against, never to the
     # data origin -- the sync host does not serve it, however the feature check
     # on it reads.
-    local device_endpoint
     device_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
     [ "$device_endpoint" != "null" ] || device_endpoint=""
-    if [ -n "$device_endpoint" ]; then
-      endpoint="$device_endpoint"
-    elif ! _remote_server_lists_feature "$endpoint" device-approval; then
-      # No recorded device_endpoint and $endpoint itself does not serve device
-      # routes: trying anyway would just 404. Say plainly where to approve.
-      echo "agmsg: team '$team' has no recorded device approval origin, and $(_remote_endpoint_display "$endpoint") does not serve device approval itself; grant-add cannot find where to ask. If this team was connected by agmsg cloud's own CLI, approve it there (sign in again); otherwise run: remote.sh grant-add --endpoint <the server's approval address> --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")." >&2
-      exit 1
-    fi
+    [ -z "$device_endpoint" ] || endpoint="$device_endpoint"
   fi
   origin="$(_remote_endpoint_display "$endpoint")"
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
@@ -6599,7 +6620,16 @@ answer = json.load(open(sys.argv[1]))
 open(sys.argv[2], "w").write(json.dumps(answer["body"]))
 ' "$body.answer" "$body" || { rm -f "$body" "$body.answer"; echo "agmsg: the device module answered something unreadable; nothing was changed" >&2; exit 1; }
   rm -f "$body.answer"
-  _remote_device_flow "$origin" "allow this machine to use team '$team'" "$body" || { rm -f "$body"; exit 1; }
+  if ! _remote_device_flow "$origin" "allow this machine to use team '$team'" "$body"; then
+    rm -f "$body"
+    # Bound to a local team, no recorded device_endpoint, and a 404 on the
+    # device route itself: this is the wrong address to ask at, whatever its
+    # health answers. Say plainly where to ask instead.
+    if [ "$bound" -eq 1 ] && [ -z "$device_endpoint" ] && [ "$REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS" = "404" ]; then
+      echo "agmsg: team '$team' has no recorded device approval origin, and $origin answered 404 to it; grant-add cannot find where to ask. If this team was connected by agmsg cloud's own CLI, approve it there (sign in again); otherwise run: remote.sh grant-add --endpoint <the server's approval address> --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")." >&2
+    fi
+    exit 1
+  fi
   rm -f "$body"
   echo "Team '$team' is allowed for this machine on $origin."
   if [ "$bound" -eq 0 ]; then
