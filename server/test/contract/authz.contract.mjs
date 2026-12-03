@@ -76,7 +76,7 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       body: { client_id: CLIENT, machine_name: label(), device_recipient: machine.recipient, device_sign_key: machine.signKey, ...extra },
     });
     assert.equal(response.status, 200, "device code must be issued");
-    keys(response.body, CODE_KEYS, "device code");
+    keys(response.body, CODE_KEYS, "device code", ["verification_uri_complete"]);
     assert.ok(USER_CODE.test(response.body.user_code), "user code must use the displayed Crockford form");
     assert.ok(response.body.expires_in === 900 && response.body.interval === 5, "device code timing differs");
     noStore(response);
@@ -139,11 +139,16 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       assert.ok(RECIPIENT.test(machine.recipient), "fixture.newRecipient must return a real age recipient");
     });
 
-    it("issues a code with no one-click verification link and accepts the optional team list", async () => {
+    it("issues a code whose optional one-click link, if any, shares the code's own origin and carries the code", async () => {
       const machine = await newMachine();
       const grant = await issue(machine, { team_ids: [primaryTeam] });
-      assert.ok(!Object.hasOwn(grant, "verification_uri_complete"), "the person must type the code; no pre-filled link");
       assert.ok(new URL(grant.verification_uri).protocol.startsWith("http"));
+      if (Object.hasOwn(grant, "verification_uri_complete")) {
+        const complete = new URL(grant.verification_uri_complete);
+        assert.ok(complete.protocol.startsWith("http"), "verification_uri_complete must be http(s)");
+        assert.equal(complete.origin, new URL(grant.verification_uri).origin, "verification_uri_complete must share verification_uri's origin");
+        assert.ok(complete.href.includes(grant.user_code), "verification_uri_complete must carry the user_code");
+      }
     });
 
     it("answers pending, slow_down, denied and unknown polls, and returns the keys-bound device only after approval", async () => {
@@ -397,7 +402,7 @@ export function defineAuthzContract({ baseUrl, fixture, requestTimeoutMs = 5000 
       flat(await request(other.privateKey, [primaryTeam]), 401, "unauthenticated");
       const response = await request(machine.privateKey, [primaryTeam]);
       assert.equal(response.status, 200, "a signed grant request needs no keys");
-      keys(response.body, CODE_KEYS, "grant request code");
+      keys(response.body, CODE_KEYS, "grant request code", ["verification_uri_complete"]);
       await fixture.approveGrant({ userCode: response.body.user_code, decision: "approve", teamIds: [primaryTeam] });
       const approved = await poll(response.body);
       assert.equal(approved.status, 200);

@@ -58,7 +58,9 @@ export async function createFixture({ baseUrl }) {
       }
       const g = { device_code: rid(32), user_code: `${rid(3).replace(/[^0-9A-HJKMNP-TV-Z]/gi, "K").toUpperCase().slice(0, 4).padEnd(4, "K")}-${randomBytes(2).toString("hex").toUpperCase().replace(/[ILOU]/g, "K").slice(0, 4)}`, body, deviceId, polled: 0, status: "pending" };
       grants.set(g.device_code, g); byUser.set(g.user_code, g);
-      return send(res, 200, { device_code: g.device_code, user_code: g.user_code, verification_uri: `${audience}/approve`, ...(MUTATE === "complete_link" ? { verification_uri_complete: `${audience}/approve?c=${g.user_code}` } : {}), expires_in: 900, interval: 5 });
+      const completeLink = MUTATE === "complete_link" ? { verification_uri_complete: `${audience}/approve?c=${g.user_code}` }
+        : MUTATE === "complete_link_bad_origin" ? { verification_uri_complete: `https://evil.example/approve?c=${g.user_code}` } : {};
+      return send(res, 200, { device_code: g.device_code, user_code: g.user_code, verification_uri: `${audience}/approve`, ...completeLink, expires_in: 900, interval: 5 });
     }
     if (req.method === "POST" && path === "/v1/device/token") {
       const g = grants.get(body.device_code);

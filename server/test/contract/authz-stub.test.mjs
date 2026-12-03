@@ -35,6 +35,9 @@ it("the keys contract passes against the stub", async () => {
 it("the token contract still passes when token_expired offers no nonce", async () => {
   expect(await run("authz.run.mjs", "authz.stub.fixture.mjs", "expired_no_nonce")).toBe(0);
 });
+it("the token contract still passes when the code carries a same-origin one-click link", async () => {
+  expect(await run("authz.run.mjs", "authz.stub.fixture.mjs", "complete_link")).toBe(0);
+});
 it("the token contract skips exactly the per-device narrowing cases, with the stated reason and no todo, when the profile does not narrow", async () => {
   const narrowing = ["says grant_missing, without a retry hint, when the device holds no team", "lets one device hold grants for several teams"];
   const whole = await runTap("authz.run.mjs", "authz.stub.fixture.mjs", "no_narrowing_claim");
@@ -50,7 +53,7 @@ it("the token contract skips exactly the per-device narrowing cases, with the st
   expect(narrowed.out).not.toMatch(/# SKIP profile-specific/);
   for (const name of narrowing) expect(narrowed.out.split("\n").find(l => l.includes(` - ${name}`)) ?? "", name).not.toMatch(/# TODO/);
 });
-it.each(["keys_optional", "nonce_reuse", "oracle", "revoke_others", "no_audience_check", "expired_bad_nonce", "expired_reason", "wrong_team_ids"])("the token contract fails when the stub breaks %s", async mutation => {
+it.each(["keys_optional", "nonce_reuse", "oracle", "revoke_others", "no_audience_check", "expired_bad_nonce", "expired_reason", "wrong_team_ids", "complete_link_bad_origin"])("the token contract fails when the stub breaks %s", async mutation => {
   expect(await run("authz.run.mjs", "authz.stub.fixture.mjs", mutation)).not.toBe(0);
 });
 it.each(["epoch_unsigned", "epoch_canonical_only", "revoked_cached", "team_oracle"])("the keys contract fails when the stub breaks %s", async mutation => {

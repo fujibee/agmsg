@@ -683,7 +683,7 @@ _remote_device_token_module() {
 _remote_endpoint_origin() {
   local url="$1" scheme rest
   scheme="${url%%://*}"; rest="${url#*://}"
-  rest="${rest%%/*}"; rest="${rest##*@}"
+  rest="${rest%%[/?#]*}"; rest="${rest##*@}"
   printf '%s://%s' "$scheme" "$rest"
 }
 
@@ -6202,6 +6202,7 @@ _remote_device_flow() {
   device_code="$(_remote_device_field "$doc" '$.device_code')"
   user_code="$(_remote_device_field "$doc" '$.user_code')"
   uri="$(_remote_device_field "$doc" '$.verification_uri')"
+  complete_uri="$(_remote_device_field "$doc" '$.verification_uri_complete')"
   interval="$(_remote_device_field "$doc" '$.interval')"
   expires="$(_remote_device_field "$doc" '$.expires_in')"
   case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
@@ -6211,10 +6212,17 @@ _remote_device_flow() {
     echo "agmsg: the server's approval answer was incomplete; nothing was changed" >&2
     return 1
   fi
-  # The code is typed into the approval page by the person approving: there is no link that
-  # carries it, so an approval is always made by someone who read this line on this machine.
-  echo "To $what, open this address, sign in as an owner or admin, and enter the code:" >&2
-  echo "  $uri" >&2
+  # The server may prefill the code into a one-click link; use it only when its origin
+  # matches verification_uri's, so a server cannot point us at an address we never asked for.
+  # The code line stays printed either way: the fallback if the link is unusable, and the
+  # value the page shows to compare against, which the walk scripts also read.
+  if [ -n "$complete_uri" ] && [ "$(_remote_endpoint_origin "$complete_uri")" = "$(_remote_endpoint_origin "$uri")" ]; then
+    echo "To $what, open this link and approve (sign in as an owner or admin):" >&2
+    echo "  $complete_uri" >&2
+  else
+    echo "To $what, open this address, sign in as an owner or admin, and enter the code:" >&2
+    echo "  $uri" >&2
+  fi
   echo "  code: $user_code" >&2
   echo "Waiting for approval (up to $((expires / 60)) minutes)..." >&2
   printf '{"device_code":"%s","client_id":"%s"}' "$device_code" "$_REMOTE_DEVICE_CLIENT_ID" > "$pollbody"
