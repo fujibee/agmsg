@@ -142,3 +142,7 @@ If argument is "delivery" (or its alias "mode") with nothing after it, run `~/.a
 
 For `delivery agmsgd|monitor|turn|both|off` (and the same values after the alias `mode`), run `~/.agents/skills/__SKILL_NAME__/scripts/agmsg delivery <value> --type __AGENT_TYPE__ --project "$(pwd)"` and follow its `AGMSG-DIRECTIVE` block. `agmsgd` runs `daemon enable` and records the choice (no Monitor fallback); the other values are exactly `delivery.sh set <value>`. `monitor` is always shown as `monitor (legacy)` on the choice screen, but its value stays `monitor`. Legacy `hook on` maps to `turn`; `hook off` maps to `off`.
 <!-- /agmsg:slot mode -->
+
+<!-- agmsg:slot always-on -->
+Claude Code on a claude-code-remote host (Claude Duet): no hooks and no scheduler run here, so wake and keep-alive are the same step: run `~/.agents/skills/__SKILL_NAME__/scripts/agmsg daemon start` first in every session (never `remote.sh sync start`; this host syncs on demand, which `--sync fetch` already set). The disk is wiped on rebuild: after the join, back up with `scripts/drivers/terminals/claude-code-remote/backup.sh /mnt/project-files/agmsg-backup` (needs `sqlite3`: `apt-get install -y sqlite3`), and after a rebuild restore with `restore.sh` instead of joining again. As root with no systemd there is nothing to enable and no sudo is involved.
+<!-- /agmsg:slot always-on -->

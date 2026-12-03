@@ -10,3 +10,7 @@ hermes is not spawnable: its known prompt-taking modes exit after one turn, so `
 If argument is "mode", run `delivery.sh status __AGENT_TYPE__ "$(pwd)"`.
 Only `off` is supported for Hermes; reject `monitor`, `turn`, and `both`.
 <!-- /agmsg:slot mode -->
+
+<!-- agmsg:slot always-on -->
+Hermes has no automatic delivery: keep delivery off and check the inbox at the start of each turn. Keep-alive: `agmsg daemon enable` picks the way (an existing unit, then a system unit when root with systemd, then the user manager, then a printed scheduler line). Delivery stays as the type allows; do not ask.
+<!-- /agmsg:slot always-on -->
