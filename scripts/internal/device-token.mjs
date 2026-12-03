@@ -394,16 +394,28 @@ export async function grantAddBody(endpoint, installDir, teamIds, opts = {}) {
 export function infoFor(installDir, endpoint = null) {
   const audience = endpoint ? audienceOf(endpoint) : null;
   const p = paths(installDir);
-  if (!existsSync(p.sign)) return { device_id: null, token_valid_until: null, state: "ok", origin: null };
+  if (!existsSync(p.sign)) return { device_id: null, token_valid_until: null, state: "ok", origin: null, data_plane_url: null };
   const d = ensureDevice(installDir, audience);
   const cached = audience && d.device_id ? readCache(p, audience, d.device_id) : null;
   const refusal = audience ? readMeta(p).last_refusal?.[audience] : null;
+  const dataPlane = audience ? readMeta(p).data_plane?.[audience] ?? null : null;
   return {
     device_id: d.device_id,
     token_valid_until: cached && cached.expires_at > Date.now() ? new Date(cached.expires_at).toISOString() : null,
     state: refusal?.state ?? "ok",
     origin: refusal?.state === "audience_mismatch" ? refusal.expected ?? null : null,
+    data_plane_url: dataPlane,
   };
+}
+
+// Records that <apiEndpoint>'s device/approve answers point data-plane calls at
+// <dataPlaneEndpoint> (agmsg cloud's api/sync host split). Read back by `info` so a
+// reused approval (no new device/token poll) can still find the data origin.
+export function recordDataPlane(installDir, apiEndpoint, dataPlaneEndpoint) {
+  const p = paths(installDir);
+  const apiAudience = audienceOf(apiEndpoint);
+  const dataAudience = audienceOf(dataPlaneEndpoint);
+  updateMeta(p, (meta) => { meta.data_plane = { ...meta.data_plane, [apiAudience]: dataAudience }; });
 }
 
 // Forgets the device approved at one server: its id, the cached token and the last refusal.
@@ -415,6 +427,7 @@ export function forgetDevice(installDir, endpoint) {
   updateMeta(p, (meta) => {
     if (meta.devices) delete meta.devices[audience];
     if (meta.last_refusal) delete meta.last_refusal[audience];
+    if (meta.data_plane) delete meta.data_plane[audience];
   });
   rmSync(p.tokenFor(audience), { force: true });
   return { status: "ok" };
@@ -462,11 +475,14 @@ async function main(argv) {
     process.exit(r.status === "ok" ? 0 : 1);
   } else if (command === "forget") {
     out(forgetDevice(need(), rest[0]));
+  } else if (command === "record-data-plane") {
+    recordDataPlane(need(), rest[0], rest[1]);
+    out({ status: "ok" });
   } else if (command === "sign-epoch") {
     // sign-epoch <team_id> <epoch> <key_id> <snapshot-file>
     process.stdout.write(`${signEpoch(need(), rest[0], rest[1], rest[2], readFileSync(rest[3]))}\n`);
   } else {
-    out({ status: "error", message: "usage: device-token.mjs info [endpoint]|keys|adopt <endpoint> <device_id> <nonce>|forget <endpoint>|sign-grant <endpoint> <team_id>...|token-file <endpoint>|curl-config <endpoint> <out-file> [--force [nonce]]|sign-epoch <team_id> <epoch> <key_id> <snapshot-file>" });
+    out({ status: "error", message: "usage: device-token.mjs info [endpoint]|keys|adopt <endpoint> <device_id> <nonce>|forget <endpoint>|sign-grant <endpoint> <team_id>...|token-file <endpoint>|curl-config <endpoint> <out-file> [--force [nonce]]|sign-epoch <team_id> <epoch> <key_id> <snapshot-file>|record-data-plane <api-endpoint> <data-plane-endpoint>" });
     process.exit(2);
   }
 }

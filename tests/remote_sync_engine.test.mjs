@@ -2131,6 +2131,47 @@ test("headerless non-JSON intermediary failures remain retryable", async () => {
   }
 });
 
+test("a 404 with no protocol header names the address instead of a protocol mismatch (ALB fixed response)", async () => {
+  // agmsg cloud's api/sync host split: an ALB fixed response for an unknown path
+  // answers JSON 404 but, being fixed at the load balancer, cannot set a
+  // per-route header. That must read as "this address does not serve this
+  // route", not as a server speaking a different protocol back.
+  const previousResponseStub = responseStub;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async () =>
+        new Response(JSON.stringify({ protocol_version: 1, error: { code: "not_found" } }), { status: 404 });
+      await assert.rejects(request({ ...config, credential_id: credentialId,
+        server_url: "https://sync.example" }, "/v1/messages"),
+      (error) => {
+        assert.equal(error.notFoundNoProtocol, true);
+        assert.equal(error.status, 404);
+        assert.match(error.message, /does not serve this route/);
+        assert.match(error.message, /\/v1\/messages/);
+        return true;
+      });
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
+test("a 404 that does carry a protocol header, with the wrong value, stays a real mismatch", async () => {
+  const previousResponseStub = responseStub;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async () =>
+        new Response(JSON.stringify({ error: { code: "not_found" } }),
+          { status: 404, headers: { "Agmsg-Protocol-Version": "999" } });
+      await assert.rejects(request({ ...config, credential_id: credentialId,
+        server_url: "https://sync.example" }, "/v1/messages"),
+      (error) => /protocol version mismatch/u.test(error.message));
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
 test("request callers cannot override the binding headers, and it sends no Authorization", async () => {
   const previousResponseStub = responseStub;
   let captured;

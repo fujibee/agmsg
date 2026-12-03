@@ -63,6 +63,18 @@ DEVICE_ERROR = os.environ.get("MOCK_DEVICE_ERROR", "")
 # MOCK_VERIFICATION_URI_COMPLETE=<url>: sent as-is on /v1/device/code, to test the client's
 # same-origin check against both a matching and a mismatched link.
 VERIFICATION_URI_COMPLETE = os.environ.get("MOCK_VERIFICATION_URI_COMPLETE", "")
+# MOCK_DATA_PLANE_URL=<url>: sent on /v1/device/code and /v1/device/token
+# (agmsg cloud's api/sync host split). Empty means a single-origin server.
+DATA_PLANE_URL = os.environ.get("MOCK_DATA_PLANE_URL", "")
+# MOCK_ROLE=api|sync: the two-origin split's own host, each answering only its own
+# routes with a bare 404 (no agmsg-protocol-version header, like a real ALB fixed
+# response for an unknown path) on everything else. Empty is the single-origin
+# fixture, answering every route, unchanged.
+ROLE = os.environ.get("MOCK_ROLE", "")
+API_ROLE_PREFIXES = ("/v1/health", "/v1/device/", "/approve", "/v1/token", "/v1/devices", "/_test/")
+SYNC_ROLE_PREFIXES = ("/v1/health", "/v1/connect", "/v1/teams", "/v1/messages", "/v1/members",
+                      "/v1/read-state", "/v1/roster-snapshot", "/v1/token", "/v1/keys",
+                      "/v1/capabilities", "/_test/")
 # The team the token answer names, as the reference server does for an approval
 # bound to one team. Either may be left empty to send one without the other.
 # A server that keeps one live device per name: a second token for a name it has
@@ -129,6 +141,43 @@ AUTHZ = {"sign_key": "", "device_id": "", "nonces": {}, "tokens": {}, "token_pos
 # MOCK_AUTHZ_TOKEN_REFUSAL=device_revoked|device_expired|grant_missing: /v1/token answers it after verifying.
 AUTHZ_TOKEN_REFUSAL = os.environ.get("MOCK_AUTHZ_TOKEN_REFUSAL", "")
 AUTHZ_AUDIENCE = ""
+
+# MOCK_SHARED_DEVICE_FILE=<path>: two independent mock processes (api + sync hosts of
+# one agmsg-cloud org) stand in for ONE backend's devices table. Whichever approves a
+# device first (or sees a grant-add) writes its public key here; the other process
+# reads it in on its next request so a token or grant-add it never saw approved still
+# verifies -- same as the real split, where both hosts read one database.
+SHARED_DEVICE_FILE = os.environ.get("MOCK_SHARED_DEVICE_FILE", "")
+
+
+def sync_shared_device():
+    if not SHARED_DEVICE_FILE:
+        return
+    # Read-merge-write every time, not once: team_ids granted on the OTHER process
+    # since this one last looked must still be seen (team_ids is extended over
+    # several requests -- device/code, then a later grant-add -- unlike the device
+    # identity, which is set once and only ever read by the process that was not
+    # the one approved).
+    try:
+        with open(SHARED_DEVICE_FILE) as fh:
+            shared = json.load(fh)
+    except (OSError, ValueError):
+        shared = {}
+    if not AUTHZ["approved"] and shared.get("sign_key"):
+        AUTHZ["approved"] = True
+        AUTHZ["device_id"] = shared.get("device_id", "")
+        AUTHZ["sign_key"] = shared.get("sign_key", "")
+    if not ESCROW["device_pubkey"] and shared.get("device_pubkey"):
+        ESCROW["device_pubkey"] = shared["device_pubkey"]
+    GRANTED_TEAM_IDS.update(shared.get("granted_team_ids") or [])
+    if AUTHZ["approved"] and AUTHZ["sign_key"]:
+        try:
+            with open(SHARED_DEVICE_FILE, "w") as fh:
+                json.dump({"device_id": AUTHZ["device_id"], "sign_key": AUTHZ["sign_key"],
+                           "device_pubkey": ESCROW["device_pubkey"],
+                           "granted_team_ids": sorted(GRANTED_TEAM_IDS)}, fh)
+        except OSError:
+            pass
 
 
 def b64url_decode(text):
@@ -411,6 +460,17 @@ class Handler(BaseHTTPRequestHandler):
             cut = rest.find("/")
             self.path = rest[cut:] if cut != -1 else "/"
 
+    def _role_gate(self):
+        # Called after _strip_capability_prefix(), so self.path is already the
+        # route beneath any `/t/<token>` prefix.
+        if not ROLE:
+            return False
+        prefixes = API_ROLE_PREFIXES if ROLE == "api" else SYNC_ROLE_PREFIXES
+        if self.path.startswith(prefixes):
+            return False
+        self._send_raw(404, json.dumps({"protocol_version": 1, "error": {"code": "not_found"}}), protocol=None)
+        return True
+
     def _limit_refusal(self):
         if LIMIT_ROUTE and LIMIT_ROUTES.get(self.path) == LIMIT_ROUTE:
             if LIMIT_SHAPE == "flat":
@@ -443,7 +503,10 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self):
+        sync_shared_device()
         self._strip_capability_prefix()
+        if self._role_gate():
+            return
         if self._limit_refusal():
             return
         if self._authz_gate():
@@ -884,7 +947,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        sync_shared_device()
         self._strip_capability_prefix()
+        if self._role_gate():
+            return
         global LAST_CLIENT_VERSION
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
@@ -977,6 +1043,12 @@ class Handler(BaseHTTPRequestHandler):
                 answer["team_id"] = DEVICE_TOKEN_TEAM_ID
             if DEVICE_TOKEN_TEAM_NAME:
                 answer["team_name"] = DEVICE_TOKEN_TEAM_NAME
+            if DATA_PLANE_URL:
+                answer["data_plane_url"] = DATA_PLANE_URL
+            # Flushed now, not left for the next request on this process: the two-origin
+            # split's other mock may be asked (a /v1/connect retry) before this one sees
+            # another request of its own to carry the write.
+            sync_shared_device()
             self._send_json(200, answer)
             return
         if self.path == "/v1/token/nonce":
