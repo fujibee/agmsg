@@ -860,6 +860,22 @@ STUB
   stop_engine
 }
 
+@test "device connect: through the api/sync split, a data_plane_url with exactly one trailing slash still switches to it" {
+  local shared="$TEST_SKILL_DIR/shared-device.json"
+  rm -f "$shared"
+  start_second_mock MOCK_ROLE=sync MOCK_SHARED_DEVICE_FILE="$shared"
+  SYNC_ENDPOINT="$ENDPOINT2"
+  start_mock MOCK_ROLE=api MOCK_FEATURES=device-approval "MOCK_DATA_PLANE_URL=$SYNC_ENDPOINT/" \
+    MOCK_SHARED_DEVICE_FILE="$shared"
+  API_ENDPOINT="$ENDPOINT"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "Connected: team 'testteam'"
+  [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
+  [ "$(recorded_device_endpoint)" = "$API_ENDPOINT" ]
+  stop_engine
+}
+
 @test "device pull: through the api/sync split, device code/token land on the api host and the pulled team on the sync host" {
   start_two_origin_mock MOCK_TEAM_CIPHER_PROFILE=none
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$API_ENDPOINT" --team-id "$PULL_TEAM_ID" cloned

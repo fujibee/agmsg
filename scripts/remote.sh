@@ -690,11 +690,12 @@ _remote_endpoint_origin() {
 # one is pointing this machine's data calls somewhere else, so the whole value has
 # to be exactly what it claims to be or it is not used at all.
 _remote_valid_data_plane_url() {
-  case "$1" in *@*) return 1 ;; esac
-  local rest="${1#*://}"
+  local url="${1%/}"
+  case "$url" in *@*) return 1 ;; esac
+  local rest="${url#*://}"
   case "$rest" in */*|*\?*|*\#*) return 1 ;; esac
-  [ -n "$rest" ] && [ "$rest" != "$1" ] || return 1
-  _remote_validate_endpoint "$1" >/dev/null 2>&1
+  [ -n "$rest" ] && [ "$rest" != "$url" ] || return 1
+  _remote_validate_endpoint "$url" >/dev/null 2>&1
 }
 
 # _remote_device_meta_present -> 0 when anything exists at the device metadata path (a file, a
