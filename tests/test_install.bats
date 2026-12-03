@@ -193,6 +193,28 @@ _restore_install() {   # [--marker <dir>] [install.sh args...]; default args: --
   refute grep -rqF -- "${src##*/}" "$FAKE_HOME"
 }
 
+@test "install: a fresh install on a Muse VM installs the hook with the main surface and no question" {
+  export AGMSG_MUSE_HOOKS_DIR="$FAKE_HOME/muse-hooks"
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=hatch-0001 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq 'muse hook installed' <<<"$output"
+  python3 -c "
+import json
+d = json.load(open('$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json'))
+assert d['delivery'] == {'surface': 'main'}, d['delivery']
+"
+}
+
+@test "install: a Muse hook that cannot be written is stated with the recovery command and the install finishes" {
+  : > "$FAKE_HOME/not-a-dir"
+  export AGMSG_MUSE_HOOKS_DIR="$FAKE_HOME/not-a-dir/hooks"
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=hatch-0001 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq 'the muse hook was not installed' <<<"$output"
+  grep -Fq 'muse-hook.sh install' <<<"$output"
+  [ -f "$SK/scripts/lib/storage.sh" ]
+}
+
 @test "install: fresh install ships scripts/lib and the commands actually run" {
   HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ -f "$SK/scripts/lib/storage.sh" ]

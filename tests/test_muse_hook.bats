@@ -80,11 +80,94 @@ EOF
   [ "$status" -ne 0 ]
 }
 
-@test "muse-hook: install without --surface or --to is refused" {
-  run bash "$SCRIPTS/muse-hook.sh" install --to chat-1
-  [ "$status" -ne 0 ]
+@test "muse-hook: install with no flags delivers to the main surface, an object with no 'to'" {
+  run bash "$SCRIPTS/muse-hook.sh" install
+  [ "$status" -eq 0 ]
+  def="$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+  python3 -c "
+import json
+d = json.load(open('$def'))
+assert d['delivery'] == {'surface': 'main'}, d['delivery']
+"
+  run bash "$SCRIPTS/muse-hook.sh" status
+  case "$output" in *"installed (every 30s)"*) ;; *) return 1 ;; esac
+}
+
+@test "muse-hook: a surface other than main without --to is refused with the reason, and nothing is written" {
   run bash "$SCRIPTS/muse-hook.sh" install --surface side_chat
   [ "$status" -ne 0 ]
+  case "$output" in *"--surface side_chat needs --to"*) ;; *) return 1 ;; esac
+  [ ! -e "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh" ]
+  [ ! -e "$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json" ]
+}
+
+@test "muse-hook: --to without --surface is refused" {
+  run bash "$SCRIPTS/muse-hook.sh" install --to chat-1
+  [ "$status" -ne 0 ]
+  case "$output" in *"--to needs --surface"*) ;; *) return 1 ;; esac
+  [ ! -e "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh" ]
+}
+
+@test "muse-hook: an explicit main surface with a destination keeps both" {
+  run bash "$SCRIPTS/muse-hook.sh" install --surface main --to chat-7
+  [ "$status" -eq 0 ]
+  python3 -c "
+import json
+d = json.load(open('$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json'))
+assert d['delivery'] == {'surface': 'main', 'to': 'chat-7'}, d['delivery']
+"
+}
+
+@test "muse-hook: an old string-form definition of ours is reported not installed and rewritten by install" {
+  bash "$SCRIPTS/muse-hook.sh" install
+  def="$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+  python3 -c "
+import json
+d = json.load(open('$def'))
+d['delivery'] = 'main'
+json.dump(d, open('$def', 'w'), indent=2)
+"
+  run bash "$SCRIPTS/muse-hook.sh" status
+  case "$output" in *"not installed"*"string-form"*) ;; *) return 1 ;; esac
+  run bash "$SCRIPTS/muse-hook.sh" install
+  [ "$status" -eq 0 ]
+  python3 -c "
+import json
+d = json.load(open('$def'))
+assert d['delivery'] == {'surface': 'main'}, d['delivery']
+"
+  run bash "$SCRIPTS/muse-hook.sh" status
+  case "$output" in *"muse hook: installed"*) ;; *) return 1 ;; esac
+}
+
+@test "muse-hook: an own definition on another surface keeps its destination when re-installed with no flags" {
+  bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-5
+  run bash "$SCRIPTS/muse-hook.sh" install
+  [ "$status" -eq 0 ]
+  python3 -c "
+import json
+d = json.load(open('$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json'))
+assert d['delivery'] == {'surface': 'side_chat', 'to': 'chat-5'}, d['delivery']
+"
+}
+
+@test "muse-hook: switching to the main surface does not carry the old destination" {
+  bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-5
+  run bash "$SCRIPTS/muse-hook.sh" install --surface main
+  [ "$status" -eq 0 ]
+  python3 -c "
+import json
+d = json.load(open('$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json'))
+assert d['delivery'] == {'surface': 'main'}, d['delivery']
+"
+}
+
+@test "muse-hook: a foreign definition is left untouched by a no-flag install" {
+  mkdir -p "$AGMSG_MUSE_HOOKS_DIR/definitions"
+  echo '{"id":"agmsg-inbox","by":"someone else"}' > "$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
+  run bash "$SCRIPTS/muse-hook.sh" install
+  [ "$status" -ne 0 ]
+  grep -Fq 'someone else' "$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json"
   [ ! -e "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh" ]
 }
 
