@@ -66,18 +66,33 @@ console revokes its keys' access to the server; it cannot recall what was alread
 copied: team keys already fetched and plaintext already read stay wherever they
 were copied.
 
-Message bodies are not in the bundle: they stay on the server. After a restore,
-older messages are not in the local store; they are on the server. The bundle
-carries what cannot be fetched again: `run/device/` (keys, `anchor-seed`,
-`anchor-user`), the credentials and trust records, `run/install-terminal`, the
-team configs and roster journal, `db/remote-sync/<team>.json`, and the per-team
-fetch records under `run/`.
+The bundle also holds a slim copy of each message store: the body of a message
+that is both read and on the server is blanked (and so is its encrypted
+envelope), while unsent messages, unread ones, every cursor, binding and wire id
+stay. A bundle therefore gives full access to this machine and to the unread and
+unsent mail it holds, which is why the paragraph above is the one that matters.
+After a restore, older messages are listed with an empty body; their text is on
+the server. The bundle carries what cannot be fetched again: `run/device/`
+(keys, `anchor-seed`, `anchor-user`), the credentials and trust records,
+`run/install-terminal`, the team configs and roster journal,
+`db/remote-sync/<team>.json`, the per-team fetch records under `run/`, and the
+slim stores.
 
 ## Delivery and its limits
 
 Messages arrive at the next scheduled check. agmsgd is not started on a Dot.
-A message reported "sent" is on the server. A message reported "queued" may be
-lost if the computer resets before the next check uploads the bundle.
+A message reported "sent" is on the server. A message reported "queued" is in
+the bundle once the next backup is uploaded (a send asks for it at once); a
+reset before that upload loses it.
+
+If two computers of one locator each made a generation (a fork), the larger
+generation, then the larger snapshot id, is kept and one plain line says a
+parallel change was merged. The other bundle is downloaded once
+(`dots-wake.sh --resend <path>`): its unsent messages are copied with their own
+ids, so the normal push sends them and the server de-duplicates; a message whose
+id is already known here is skipped, and one that never got an id is listed
+(`dots-wake.sh --status`). The next backup records the resolved bundle, and only
+after that upload is confirmed is the other bundle named for deletion.
 
 A lost or deleted Library bundle is a key loss: a new machine and a new member
 (the check says so). A reset computer restores the same key set, the same

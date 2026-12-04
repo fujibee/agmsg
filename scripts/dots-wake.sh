@@ -22,7 +22,7 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="${SKILL_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+SKILL_DIR="$(cd "${SKILL_DIR:-$SCRIPT_DIR/..}" && pwd)"
 export SKILL_DIR
 D="$SKILL_DIR/run/dots"
 WAKE="bash $SKILL_DIR/scripts/dots-wake.sh"
@@ -93,13 +93,46 @@ _changed() {
     paths+=("run/${p##*/}")
   done
   [ "${#paths[@]}" -gt 0 ] || return 1
-  [ -n "$(cd "$SKILL_DIR" && find -L "${paths[@]}" -type f -newer "$mark" -print -quit 2>/dev/null)" ]
+  [ -n "$(cd "$SKILL_DIR" && find -L "${paths[@]}" -type f -newer "$mark" -print -quit 2>/dev/null)" ] && return 0
+  # The message stores: a read mark or a new message moves a store file.
+  [ -d "$SKILL_DIR/db" ] || return 1
+  # (A -wal file is not looked at: merely opening a store to copy it touches that file.)
+  [ -n "$(find -L "$SKILL_DIR/db" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -newer "$mark" -print -quit 2>/dev/null)" ]
 }
 
-# Writes the payload directory <dir>: state.tgz and db-config.tgz, the same shape
-# restore.sh reads. No message store is copied.
+# A slim copy of one message store: what a reset must not lose, without the history
+# the server holds. Unsent messages (no server sequence yet) and unread ones keep
+# their bodies; every cursor, binding and wire id stays; the body of a message that
+# is both read and on the server is blanked (events and the legacy copy), and so is
+# the encrypted envelope of such a message. One consistent sqlite file, so a restore
+# is a plain copy.
+_slim_store() {   # <source> <dest>
+  local src="$1" dest="$2" have sql
+  sqlite3 "$src" ".backup '$dest'" || return 1
+  have="$(sqlite3 "$dest" "SELECT group_concat(name) FROM sqlite_master WHERE type='table' AND name IN ('events','read_cursors','sync_messages','messages');")" || return 1
+  case ",$have," in *,events,*) ;; *) return 0 ;; esac
+  sql=""
+  case ",$have," in
+    *,sync_messages,*)
+      sql="$sql
+UPDATE events SET body='' WHERE type='message_sent' AND body IS NOT NULL AND body<>''
+  AND EXISTS(SELECT 1 FROM sync_messages m WHERE m.local_team=events.team AND m.local_position=events.seq AND m.server_seq IS NOT NULL)
+  AND (events.seq <= COALESCE((SELECT local_position FROM read_cursors rc WHERE rc.team=events.team AND rc.agent=events.to_agent),0)
+       OR EXISTS(SELECT 1 FROM events r WHERE r.type='message_read' AND r.team=events.team AND r.agent=events.to_agent AND r.msg_id=events.id));
+UPDATE sync_messages SET blob='' WHERE server_seq IS NOT NULL AND blob<>''
+  AND EXISTS(SELECT 1 FROM events e WHERE e.seq=sync_messages.local_position AND e.type='message_sent' AND e.body='');"
+      case ",$have," in *,messages,*) sql="$sql
+UPDATE messages SET body='' WHERE body<>'' AND id IN (SELECT legacy_id FROM events WHERE type='message_sent' AND body='' AND legacy_id IS NOT NULL);" ;; esac ;;
+  esac
+  [ -n "$sql" ] && { sqlite3 "$dest" "$sql" || return 1; }
+  sqlite3 "$dest" "VACUUM;" || return 1
+  return 0
+}
+
+# Writes the payload directory <dir>: state.tgz, db-config.tgz and db/ (slim copies of
+# the message stores), the same shape restore.sh reads.
 _payload() {   # <dir>
-  local dir="$1" p
+  local dir="$1" p store rel
   local -a paths=()
   for p in teams run/device run/remote-credentials run/remote-trust run/install-terminal \
            run/device-machine-name run/device-grants run/sync-mode run/sync-mode-chosen; do
@@ -117,6 +150,14 @@ _payload() {   # <dir>
   for p in db/remote-sync db/config.yaml; do [ -e "$SKILL_DIR/$p" ] && paths+=("$p"); done
   if [ "${#paths[@]}" -gt 0 ]; then
     ( cd "$SKILL_DIR" && tar -czphf "$dir/db-config.tgz" "${paths[@]}" ) || return 1
+  fi
+  if [ -d "$SKILL_DIR/db" ]; then
+    while IFS= read -r -d '' store; do
+      case "$store" in *-wal|*-shm) continue ;; esac
+      rel="${store#"$SKILL_DIR/db/"}"
+      mkdir -p "$dir/db/$(dirname "$rel")" || return 1
+      _slim_store "$store" "$dir/db/$rel" || { _stop "agmsg: could not copy the message store $rel for the backup"; return 1; }
+    done < <(find -L "$SKILL_DIR/db" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0)
   fi
   return 0
 }
@@ -144,6 +185,7 @@ _snapshot() {
     printf 'parent=%s\n' "${parent:--}"
     printf 'agmsg_version=%s\n' "$(_installed_version)"
     printf 'created=%s\n' "$stamp"
+    printf 'resolved=%s\n' "$([ -f "$D/resolved" ] && tr '\n' ' ' < "$D/resolved" | sed 's/ *$//')"
     printf 'payload_sha256=%s\n' "$(_sha256 "$STAGE/bundle/payload.tgz")"
     while IFS= read -r -d '' f; do
       rel="${f#"$payload"/}"
@@ -189,7 +231,22 @@ _new_machine() {   # [<locator>]  start the first start with this locator
 _next() {   # [quiet]
   local want instr
   want="$(_want_state)"; instr="$(_get instr)"
-  if [ -f "$D/pending" ]; then _say_backup && return 0; command rm -f "$D/pending"; fi
+  if [ -s "$D/resend_todo" ] && [ "${1:-}" != quiet ]; then
+    local rn; IFS= read -r rn < "$D/resend_todo"
+    _say "resend: download $rn from the Library to a path of your choice, then run: $WAKE --locator $(_get locator) --resend <path> (it holds messages the winning computer never sent; they are sent again with their own ids)"
+    return 0
+  fi
+  if [ -f "$D/pending" ]; then
+    # A snapshot not yet confirmed is out of date when state moved after it was built: replace it, so the
+    # file the agent uploads holds what is on this computer now.
+    if _changed; then
+      local oid ogen opath; read -r oid ogen opath < "$D/pending"
+      command rm -f "$D/pending" "$opath"
+    else
+      _say_backup && return 0
+      command rm -f "$D/pending"
+    fi
+  fi
   if [ "$instr" != "$want" ] && [ "$want" != initializing -o -z "$instr" ]; then
     _put wantword "$want"
     _say "locator: put \"agmsg locator: $(_get locator) ($want)\" into your scheduled-check instruction, then run: $WAKE --locator-saved"
@@ -350,9 +407,91 @@ cmd_restore() {   # <loc> <state> <path> <confirmed>
   _put locator "$loc"; _put gen "$BUNDLE_GEN"; _put head "$BUNDLE_ID"; _put uploaded "$BUNDLE_ID"; _put instr "$state"; _put confirmed "$state"
   command rm -f "$D/pending" "$D/wantword"
   printf '%s %s %s\n' "$BUNDLE_GEN" "$BUNDLE_ID" "agmsg-state-$loc-g$BUNDLE_GEN-$BUNDLE_ID.tgz" > "$D/chain"
-  [ -f "$D/dropped_pending" ] && { mv -f "$D/dropped_pending" "$D/dropped" 2>/dev/null; true; }
+  if [ -f "$D/dropped_pending" ]; then
+    tr ' ' '\n' < "$D/dropped_pending" | sed '/^$/d' > "$D/resend_todo"
+    command rm -f "$D/dropped_pending"
+  fi
   : > "$D/mark"
   _say "restored generation $BUNDLE_GEN; this computer is the same machine as before (same device keys, teams, no new approval)"
+  _next
+}
+
+# --- resend after a fork ---------------------------------------------------------
+
+# Copies the unsent messages of a dropped store into the current one, keeping their wire
+# ids, so the normal push sends them and the server de-duplicates. A message whose wire id
+# is already in this store (sent or not) is skipped; a message that never got a wire id in
+# the dropped store cannot be shown to be unsent elsewhere, so it is not copied and is
+# listed. Prints "copied=N skipped=M unlisted=K".
+_resend_store() {   # <dropped store> <local store> -> sets RS_COPIED RS_SKIPPED RS_UNSAFE (text)
+  local dropped="$1" local_db="$2" have n0 n1 sent
+  RS_COPIED=0; RS_SKIPPED=0; RS_UNSAFE=""
+  have="$(sqlite3 "$local_db" "SELECT group_concat(name) FROM sqlite_master WHERE type='table' AND name IN ('events','sync_messages','sync_bindings');")" || return 1
+  local commas="${have//[!,]/}"
+  [ "${#commas}" -ge 2 ] || return 0
+  n0="$(sqlite3 "$local_db" "SELECT COUNT(*) FROM events;")"
+  sqlite3 "$local_db" ".timeout 8000" "ATTACH '$dropped' AS d;
+BEGIN IMMEDIATE;
+INSERT INTO events(type,id,team,from_agent,to_agent,body,msg_id,agent,at)
+  SELECT de.type,de.id,de.team,de.from_agent,de.to_agent,de.body,de.msg_id,de.agent,de.at
+    FROM d.events de JOIN d.sync_messages dm ON dm.local_position=de.seq AND dm.direction='push' AND dm.server_seq IS NULL
+   WHERE de.type='message_sent'
+     AND NOT EXISTS(SELECT 1 FROM events e WHERE e.id=de.id)
+     AND NOT EXISTS(SELECT 1 FROM sync_messages s WHERE s.server_instance_id=dm.server_instance_id AND s.remote_team_id=dm.remote_team_id
+                      AND s.protocol_version=dm.protocol_version AND s.wire_id=dm.wire_id)
+   ORDER BY de.seq;
+INSERT INTO sync_messages(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,local_position,local_id,wire_id,envelope_v,cipher,key_id,blob,server_seq,direction)
+  SELECT b.local_team,b.server_instance_id,b.remote_team_id,b.protocol_version,b.driver_generation,e.seq,dm.local_id,dm.wire_id,dm.envelope_v,dm.cipher,dm.key_id,dm.blob,NULL,'push'
+    FROM d.sync_messages dm
+    JOIN d.events de ON de.seq=dm.local_position
+    JOIN events e ON e.id=de.id AND e.type='message_sent'
+    JOIN sync_bindings b ON b.local_team=dm.local_team AND b.server_instance_id=dm.server_instance_id
+                        AND b.remote_team_id=dm.remote_team_id AND b.protocol_version=dm.protocol_version
+   WHERE dm.direction='push' AND dm.server_seq IS NULL
+     AND NOT EXISTS(SELECT 1 FROM sync_messages s WHERE s.server_instance_id=dm.server_instance_id AND s.remote_team_id=dm.remote_team_id
+                      AND s.protocol_version=dm.protocol_version AND s.wire_id=dm.wire_id)
+     AND NOT EXISTS(SELECT 1 FROM sync_messages s2 WHERE s2.local_team=b.local_team AND s2.server_instance_id=b.server_instance_id
+                      AND s2.remote_team_id=b.remote_team_id AND s2.protocol_version=b.protocol_version
+                      AND s2.driver_generation=b.driver_generation AND s2.local_position=e.seq);
+COMMIT;" || return 1
+  n1="$(sqlite3 "$local_db" "SELECT COUNT(*) FROM events;")"
+  RS_COPIED=$((n1 - n0))
+  sent="$(sqlite3 "$dropped" "SELECT COUNT(*) FROM sync_messages WHERE direction='push' AND server_seq IS NULL;")"
+  RS_SKIPPED=$((sent - RS_COPIED))
+  [ "$RS_SKIPPED" -ge 0 ] || RS_SKIPPED=0
+  # Unsent in the dropped store, with no wire id at all: not copied, listed.
+  RS_UNSAFE="$(sqlite3 "$dropped" "SELECT group_concat(e.id || ' to ' || COALESCE(e.to_agent,'?') || ' at ' || e.at, '; ') FROM events e
+      WHERE e.type='message_sent' AND NOT EXISTS(SELECT 1 FROM sync_messages m WHERE m.local_position=e.seq AND m.direction IN ('push','pull'))
+        AND e.seq > COALESCE((SELECT MAX(push_cursor) FROM sync_bindings),0);" 2>/dev/null)"
+  return 0
+}
+
+cmd_resend() {   # <loc> <path>
+  local loc="$1" path="$2" rc=0 store rel total_c=0 total_s=0 unsafe="" name sid todo
+  [ -n "$loc" ] || { _stop "agmsg: --resend needs --locator <loc>"; return 1; }
+  [ -s "$D/resend_todo" ] || { _say "nothing is waiting to be resent."; return 0; }
+  VWHY=""; BUNDLE_NEWER=""
+  _verify_bundle "$path" "$loc" || rc=$?
+  if [ "$rc" -eq 2 ]; then _stop "agmsg: that bundle was written by agmsg $BUNDLE_NEWER; install that version or newer, then run the check again. Nothing was changed."; return 1
+  elif [ "$rc" -ne 0 ]; then _stop "agmsg: the bundle to resend could not be read: $VWHY. Nothing was changed; this is tried again at the next check."; return 1; fi
+  if [ -d "$STAGE/payload/db" ]; then
+    while IFS= read -r -d '' store; do
+      rel="${store#"$STAGE/payload/db/"}"
+      [ -f "$SKILL_DIR/db/$rel" ] || { unsafe="$unsafe; store $rel is not on this computer"; continue; }
+      _resend_store "$store" "$SKILL_DIR/db/$rel" || { _stop "agmsg: could not copy the unsent messages of $rel; nothing was marked resolved; this is tried again at the next check."; return 1; }
+      total_c=$((total_c + RS_COPIED)); total_s=$((total_s + RS_SKIPPED))
+      [ -z "$RS_UNSAFE" ] || unsafe="$unsafe; $RS_UNSAFE"
+    done < <(find "$STAGE/payload/db" -type f -name '*.db' -print0)
+  fi
+  name="agmsg-state-$loc-g$BUNDLE_GEN-$BUNDLE_ID.tgz"
+  printf '%s\n' "$BUNDLE_ID" >> "$D/resolved"
+  printf '%s\n' "$name" >> "$D/dropped"
+  { IFS= read -r todo < "$D/resend_todo"; } 2>/dev/null
+  tail -n +2 "$D/resend_todo" > "$D/resend_todo.part" && mv -f "$D/resend_todo.part" "$D/resend_todo"
+  printf '%s %s: resent %s message(s) with their own ids, %s already known here%s\n' "$(date -u '+%Y-%m-%dT%H:%MZ')" "$name" "$total_c" "$total_s" "${unsafe:+; NOT resent: ${unsafe#; }}" >> "$D/resend-status"
+  _say "resent $total_c message(s) from the merged bundle with their own ids ($total_s already known here)${unsafe:+; not resent, listed in dots-wake.sh --status: ${unsafe#; }}"
+  # The next backup records the resolved bundle, whether or not anything was copied.
+  command rm -f "$D/mark"
   _next
 }
 
@@ -368,6 +507,8 @@ while [ $# -gt 0 ]; do
     --restore) MODE=restore; ARG_PATH="${2:-}"; shift 2 ;;
     --newest-confirmed) CONFIRMED=1; shift ;;
     --after-change) MODE=after; shift ;;
+    --resend) MODE=resend; ARG_PATH="${2:-}"; shift 2 ;;
+    --status) MODE=status; shift ;;
     --listing-failed) MODE=failed; shift ;;
     --listing) MODE=listing; shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do NAMES+=("$1"); shift; done ;;
     *) _stop "usage: dots-wake.sh [--locator <loc> --state <state>] [--uploaded <id> | --locator-saved | --restore <path> --newest-confirmed | --listing <names...> | --listing-failed | --after-change]"; exit 2 ;;
@@ -392,4 +533,6 @@ case "$MODE" in
   listing) cmd_listing "$ARG_LOC" "${ARG_STATE:-initializing}" "${NAMES[@]+"${NAMES[@]}"}" ;;
   failed) _say "the agmsg backup could not be listed or fetched from the Library; nothing was changed; this is tried again at the next check." ;;
   restore) cmd_restore "$ARG_LOC" "${ARG_STATE:-ready}" "$ARG_PATH" "$CONFIRMED" ;;
+  resend) cmd_resend "${ARG_LOC:-$(_get locator)}" "$ARG_PATH" ;;
+  status) [ -f "$D/resend-status" ] && cat "$D/resend-status" || _say "nothing to report." ;;
 esac

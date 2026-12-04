@@ -160,6 +160,7 @@ agmsg_duet_backup_after() {   # [skill_dir]
   local sd="${1:-${SKILL_DIR:-}}" root script err
   if agmsg_dots_terminal_active "$sd"; then
     [ -z "${AGMSG_DUET_IN_ACTION:-}" ] || return 0
+    sd="$(cd "$sd" 2>/dev/null && pwd)" || return 0
     [ -f "$sd/scripts/dots-wake.sh" ] || return 0
     SKILL_DIR="$sd" bash "$sd/scripts/dots-wake.sh" --after-change 2>&1
     return 0

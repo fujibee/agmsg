@@ -269,3 +269,171 @@ _upload() {
   [ "$status" -eq 1 ]
   grep -q 'not recorded as a Dots install' <<<"$stderr"
 }
+
+# --- the message store in a bundle, and the resend after a fork ---------------------
+
+# A store with the tables the slim copy and the resend read, built from the product's own DDL
+# for events, read_cursors, the legacy table and the sync tables.
+_mk_store() {   # <path>
+  mkdir -p "$(dirname "$1")"
+  sqlite3 "$1" "
+CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, id TEXT NOT NULL, team TEXT, from_agent TEXT, to_agent TEXT, body TEXT, msg_id TEXT, agent TEXT, at TEXT NOT NULL, legacy_id INTEGER);
+CREATE TABLE read_cursors (team TEXT NOT NULL, agent TEXT NOT NULL, local_position INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(team, agent));
+CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT NOT NULL, from_agent TEXT NOT NULL, to_agent TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT 'x', read_at TEXT);
+CREATE TABLE sync_bindings (local_team TEXT NOT NULL, server_instance_id TEXT NOT NULL, remote_team_id TEXT NOT NULL, protocol_version INTEGER NOT NULL, driver_generation TEXT NOT NULL, push_cursor INTEGER NOT NULL DEFAULT 0, transport_cursor TEXT NOT NULL DEFAULT '0', PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation));
+CREATE TABLE sync_messages (local_team TEXT NOT NULL, server_instance_id TEXT NOT NULL, remote_team_id TEXT NOT NULL, protocol_version INTEGER NOT NULL, driver_generation TEXT NOT NULL, local_position INTEGER NOT NULL, local_id TEXT NOT NULL, wire_id TEXT NOT NULL, envelope_v INTEGER NOT NULL, cipher TEXT NOT NULL, key_id TEXT, blob TEXT NOT NULL, server_seq TEXT, direction TEXT NOT NULL CHECK(direction IN ('push','pull')), PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,local_position), UNIQUE(server_instance_id,remote_team_id,protocol_version,wire_id));
+INSERT INTO sync_bindings VALUES ('t','s1','r1',1,'gen-x',0,'4');
+-- 1: read and on the server; 2: unread and on the server; 3: sent by this machine and acknowledged
+INSERT INTO events(type,id,team,from_agent,to_agent,body,at,legacy_id) VALUES ('message_sent','e1','t','bob','alice','read body','2026-01-01T00:00:01Z',1);
+INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_sent','e2','t','bob','alice','unread body','2026-01-01T00:00:02Z');
+INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_sent','e3','t','alice','bob','acked body','2026-01-01T00:00:03Z');
+INSERT INTO messages(team,from_agent,to_agent,body,read_at) VALUES ('t','bob','alice','read body','x');
+INSERT INTO read_cursors VALUES ('t','alice',1);
+INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',1,'e1','w1',1,'none',NULL,'blob-1','10','pull');
+INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',2,'e2','w2',1,'none',NULL,'blob-2','11','pull');
+INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',3,'e3','w3',1,'none',NULL,'blob-3','12','push');
+UPDATE sync_bindings SET push_cursor=3;
+"
+}
+
+_unpack_bundle() {   # <bundle> <dir>
+  mkdir -p "$2"
+  tar -xzf "$1" -C "$2"
+  mkdir -p "$2/p"
+  tar -xzf "$2/payload.tgz" -C "$2/p"
+}
+
+@test "the bundle holds a slim copy of a message store: read and synced bodies and their envelopes are blanked, unread, unsent, cursors, bindings and wire ids stay" {
+  _mk_store "$A/db/teams/t/messages.db"
+  sqlite3 "$A/db/teams/t/messages.db" "INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_sent','e4','t','alice','bob','queued body','2026-01-01T00:00:04Z');"
+  _first_start
+  _unpack_bundle "$LIB"/*.tgz "$BATS_TEST_TMPDIR/u"
+  local s="$BATS_TEST_TMPDIR/u/p/db/teams/t/messages.db"
+  [ -f "$s" ]
+  [ "$(sqlite3 "$s" "select body from events where id='e1'")" = "" ]
+  [ "$(sqlite3 "$s" "select body from events where id='e2'")" = "unread body" ]
+  [ "$(sqlite3 "$s" "select body from events where id='e3'")" = "acked body" ]
+  [ "$(sqlite3 "$s" "select body from events where id='e4'")" = "queued body" ]
+  [ "$(sqlite3 "$s" "select body from messages where id=1")" = "" ]
+  [ "$(sqlite3 "$s" "select blob from sync_messages where wire_id='w1'")" = "" ]
+  [ "$(sqlite3 "$s" "select blob from sync_messages where wire_id='w2'")" = "blob-2" ]
+  [ "$(sqlite3 "$s" "select count(*) from sync_messages")" = 3 ]
+  [ "$(sqlite3 "$s" "select push_cursor||'/'||transport_cursor from sync_bindings")" = "3/4" ]
+  [ "$(sqlite3 "$s" "select local_position from read_cursors")" = 1 ]
+}
+
+@test "a store with no sync tables (nothing is on a server) keeps every body" {
+  sqlite3 "$A/db/local.db" "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, id TEXT NOT NULL, team TEXT, from_agent TEXT, to_agent TEXT, body TEXT, msg_id TEXT, agent TEXT, at TEXT NOT NULL, legacy_id INTEGER); INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_sent','e1','t','a','b','local only','2026-01-01T00:00:01Z');"
+  _first_start
+  _unpack_bundle "$LIB"/*.tgz "$BATS_TEST_TMPDIR/u"
+  [ "$(sqlite3 "$BATS_TEST_TMPDIR/u/p/db/local.db" "select body from events")" = "local only" ]
+}
+
+@test "a restore brings the slim store back and the next wake has nothing to back up" {
+  _mk_store "$A/db/teams/t/messages.db"
+  _first_start
+  _fresh_install
+  run wake --locator "$LOC" --state ready --restore "$LIB"/*.tgz --newest-confirmed
+  [ "$status" -eq 0 ]
+  local s="$SK/db/teams/t/messages.db"
+  [ "$(sqlite3 "$s" "select body from events where id='e2'")" = "unread body" ]
+  run wake
+  [ "$output" = ready ]
+}
+
+# A fork: two computers of one locator each made generation 2. The one with the larger snapshot
+# id wins; the other held a message that was prepared (it has a wire id) but not acknowledged,
+# one with no wire id yet, and one whose wire id the winner already knows.
+_fork() {
+  _mk_store "$A/db/teams/t/messages.db"
+  _first_start
+  cp "$LIB"/*.tgz "$BATS_TEST_TMPDIR/g1.tgz"
+  BASE="$A"
+  # computer X (this install): an unacknowledged message with its wire id, one never prepared, one the winner knows
+  sqlite3 "$A/db/teams/t/messages.db" "
+INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_sent','x1','t','alice','bob','prepared body','2026-01-02T00:00:01Z');
+INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'x1','wx1',1,'none',NULL,'blob-x1',NULL,'push');
+INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_sent','x2','t','alice','bob','never prepared','2026-01-02T00:00:02Z');
+INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_sent','x3','t','alice','bob','known elsewhere','2026-01-02T00:00:03Z');
+INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',6,'x3','wx3',1,'none',NULL,'blob-x3',NULL,'push');"
+  run wake --after-change
+  local nx; nx="$(sed -n 's/.*as \(agmsg-state-[^ ,]*\.tgz\),.*/\1/p' <<<"$output")"
+  [ -n "$nx" ]
+  cp "$TMPDIR/$nx" "$BATS_TEST_TMPDIR/dropped.tgz"
+  # computer Y (a restore of g1 elsewhere) made its own change, and already has wire id wx3 acknowledged
+  SKY="$BATS_TEST_TMPDIR/y"
+  SK="$SKY"
+  mkdir -p "$SKY/scripts" "$SKY/db" "$SKY/teams" "$SKY/run"
+  cp -R "$A/scripts/." "$SKY/scripts/"
+  printf 'dots\n' > "$SKY/run/install-terminal"
+  echo 1.10.0-rc.9 > "$SKY/VERSION"
+  run wake --locator "$LOC" --state ready --restore "$BATS_TEST_TMPDIR/g1.tgz" --newest-confirmed
+  [ "$status" -eq 0 ]
+  sqlite3 "$SKY/db/teams/t/messages.db" "
+INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_sent','y1','t','alice','bob','y own','2026-01-02T00:00:09Z');
+INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',NULL,'blob-y',NULL,'push');"
+  run wake --after-change
+  local ny; ny="$(sed -n 's/.*as \(agmsg-state-[^ ,]*\.tgz\),.*/\1/p' <<<"$output")"
+  cp "$TMPDIR/$ny" "$BATS_TEST_TMPDIR/winner.tgz"
+  SK=""
+}
+
+@test "forks: the dropped bundle's unsent messages are copied with their own wire ids, one whose wire id is known is skipped, one never prepared is listed" {
+  _fork
+  local third="$BATS_TEST_TMPDIR/third"
+  SK="$third"
+  mkdir -p "$third/scripts" "$third/db" "$third/teams" "$third/run"
+  cp -R "$A/scripts/." "$third/scripts/"
+  printf 'dots\n' > "$third/run/install-terminal"
+  echo 1.10.0-rc.9 > "$third/VERSION"
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz"
+  run wake --locator "$LOC" --state ready --listing "agmsg-state-$LOC-g2-00000001.tgz" "agmsg-state-$LOC-g2-ffffffff.tgz"
+  grep -q 'a parallel change was merged: kept agmsg-state-.*-g2-ffffffff.tgz' <<<"$output"
+  run wake --locator "$LOC" --state ready --restore "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz" --newest-confirmed
+  grep -q '^restored generation 2' <<<"$output"
+  grep -q "^resend: download agmsg-state-$LOC-g2-00000001.tgz " <<<"$output"
+  local s="$third/db/teams/t/messages.db"
+  [ "$(sqlite3 "$s" "select count(*) from events where id='x1'")" = 0 ]
+  run wake --locator "$LOC" --resend "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
+  [ "$status" -eq 0 ]
+  grep -q 'resent 1 message(s) from the merged bundle with their own ids' <<<"$output"
+  # x1 is here with its original wire id and no server sequence; x3 (wire id known) and x2 (no wire id) are not
+  [ "$(sqlite3 "$s" "select body from events where id='x1'")" = "prepared body" ]
+  [ "$(sqlite3 "$s" "select wire_id||'/'||ifnull(server_seq,'null')||'/'||direction from sync_messages where local_id='x1'")" = "wx1/null/push" ]
+  [ "$(sqlite3 "$s" "select count(*) from events where id in ('x2','x3')")" = 0 ]
+  [ "$(sqlite3 "$s" "select count(*) from sync_messages where wire_id='wx3'")" = 1 ]
+  # the new row's position is the new event's seq
+  [ "$(sqlite3 "$s" "select count(*) from sync_messages m join events e on e.seq=m.local_position where m.wire_id='wx1' and e.id='x1'")" = 1 ]
+  run wake --status
+  grep -q 'x2 to bob' <<<"$output"
+  grep -q 'NOT resent' <<<"$output"
+  # asking again changes nothing
+  run wake --locator "$LOC" --resend "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
+  grep -q 'nothing is waiting to be resent' <<<"$output"
+  [ "$(sqlite3 "$s" "select count(*) from events where id='x1'")" = 1 ]
+}
+
+@test "forks: after the resend the next backup records the resolved bundle, and only after it is confirmed is the dropped bundle named for deletion" {
+  _fork
+  local third="$BATS_TEST_TMPDIR/third"
+  SK="$third"
+  mkdir -p "$third/scripts" "$third/db" "$third/teams" "$third/run"
+  cp -R "$A/scripts/." "$third/scripts/"
+  printf 'dots\n' > "$third/run/install-terminal"
+  echo 1.10.0-rc.9 > "$third/VERSION"
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz"
+  run wake --locator "$LOC" --state ready --listing "agmsg-state-$LOC-g2-00000001.tgz" "agmsg-state-$LOC-g2-ffffffff.tgz"
+  run wake --locator "$LOC" --state ready --restore "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz" --newest-confirmed
+  run wake --locator "$LOC" --resend "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
+  grep -q '^backup: upload ' <<<"$output"
+  local line; line="$(grep '^backup: upload ' <<<"$output")"
+  local path; path="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$line")"
+  local id; id="$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$line")"
+  _unpack_bundle "$path" "$BATS_TEST_TMPDIR/u"
+  grep -q '^resolved=' "$BATS_TEST_TMPDIR/u/manifest"
+  grep -q '^resolved=.*[0-9a-f]\{8\}' "$BATS_TEST_TMPDIR/u/manifest"
+  run wake --uploaded "$id"
+  grep -q "delete from the Library (older generations): .*agmsg-state-$LOC-g2-[0-9a-f]\{8\}.tgz" <<<"$output"
+}
