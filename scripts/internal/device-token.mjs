@@ -31,12 +31,19 @@
 //   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
 //       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+//   code-body <origin> [--team <team_id>] [--machine <name>] [--features "<f> ..."]
+//       -> the /v1/device/code body for this install at that approval origin, one JSON object.
+//       env_markers and machine_anchor are included only when the server lists the feature
+//       (env-markers, machine-anchor); --features passes a list already read from the server's
+//       /v1/health, otherwise it is read here. Exit 0; exit 1 with {status, message}.
+import { execFileSync } from "node:child_process";
+import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
-  rmSync, writeFileSync,
+  rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -372,6 +379,184 @@ export function codeBody(installDir, { teamIds = [], machineName = null, envMark
   return body;
 }
 
+// ---------------------------------------------------------------------------
+// One builder for the /v1/device/code body (core and the agmsg cloud CLI).
+//
+// Install anchor: a value this install derives for itself, the same after a
+// reinstall or a wipe of the same install, different for another install on
+// the same host (another OS user, a side install). Never the raw host id:
+//   HMAC-SHA256(key = "agmsg-install-anchor-v1|" + realm,
+//               JSON ["agmsg-install-anchor", 1, platform, host id, os user, scope])
+// The realm is chosen by this client only: a fixed string for the agmsg cloud
+// approval origins listed here, the canonical origin for any other server, so a
+// server that claims the cloud's realm still gets a different value.
+
+const TRUSTED_REALMS = new Map([
+  ["https://api.agmsg.cloud", "agmsg.cloud"],
+  ["https://api.stg.agmsg.cloud", "stg.agmsg.cloud"],
+]);
+
+export function anchorRealm(approvalOrigin) {
+  const origin = audienceOf(approvalOrigin);
+  return TRUSTED_REALMS.get(origin) ?? origin;
+}
+
+const SCRIPTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+function readFirstLine(file) {
+  try { return readFileSync(file, "utf8").split(/\r?\n/, 1)[0].trim(); } catch { return ""; }
+}
+
+// The always-on host driver recorded for this install (run/install-terminal,
+// a driver whose terminal.conf says host=1), or null.
+function recordedHostDriver(installDir) {
+  const name = readFirstLine(join(installDir, "run", "install-terminal"));
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) return null;
+  try {
+    const conf = readFileSync(join(SCRIPTS_DIR, "drivers", "terminals", name, "terminal.conf"), "utf8");
+    return /^host=1$/m.test(conf) ? name : null;
+  } catch { return null; }
+}
+
+// Per-agent instance ids a host exposes. A host not listed here has none, and
+// the minted seed is used.
+const HOST_INSTANCE_ENV = { muse: "JARVIS_HATCHLING_ID" };
+
+function inContainer() {
+  return existsSync("/.dockerenv") || existsSync("/run/.containerenv")
+    || (typeof process.env.container === "string" && process.env.container !== "");
+}
+
+function isWsl() {
+  if (process.platform !== "linux") return false;
+  if (process.env.WSL_DISTRO_NAME) return true;
+  return /microsoft/i.test(readFirstLine("/proc/sys/kernel/osrelease"));
+}
+
+const DEGENERATE = /^(|0+|[f]+|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
+function usable(id) {
+  const v = String(id ?? "").trim();
+  return DEGENERATE.test(v) || v.length < 8 ? null : v;
+}
+
+function systemHostId(platform) {
+  try {
+    if (platform === "darwin") {
+      const out = execFileSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 });
+      return usable(/"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(out)?.[1]);
+    }
+    if (platform === "linux" || platform === "wsl") {
+      if (platform === "linux" && inContainer()) return null;
+      return usable(readFirstLine("/etc/machine-id"));
+    }
+    if (platform === "win32") {
+      const out = execFileSync("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, windowsHide: true });
+      return usable(/MachineGuid\s+REG_SZ\s+(\S+)/.exec(out)?.[1]);
+    }
+  } catch { /* no id: the seed is used */ }
+  return null;
+}
+
+function osUser() {
+  if (typeof process.getuid === "function") return `uid:${process.getuid()}`;
+  try { return `user:${userInfo().username}`; } catch { return "user:"; }
+}
+
+function realOrSame(path) {
+  try { return realpathSync(path); } catch { return path; }
+}
+
+function installScope(installDir) {
+  const own = realOrSame(installDir);
+  const standard = realOrSame(join(homedir(), ".agents", "skills", "agmsg"));
+  let scope = own === standard ? "default" : `dir:${own}`;
+  const store = process.env.AGMSG_STORAGE_PATH;
+  if (store) scope += `;store:${realOrSame(store)}`;
+  return scope;
+}
+
+// The seed: minted once when the host offers no usable id; once it exists it is
+// the host id for good, so the anchor never changes under a working machine.
+function seedPath(installDir) { return join(paths(installDir).dir, "anchor-seed"); }
+function readSeed(installDir) {
+  const v = readFirstLine(seedPath(installDir));
+  return /^[0-9a-f]{32}$/.test(v) ? v : null;
+}
+function mintSeed(installDir) {
+  const p = paths(installDir);
+  ensurePrivateDir(p.dir);
+  writeOnce(seedPath(installDir), `${randomBytes(16).toString("hex")}\n`);
+  return readSeed(installDir);
+}
+
+export function anchorPreimage(installDir) {
+  const driver = recordedHostDriver(installDir);
+  const platform = driver ?? (isWsl() ? "wsl" : process.platform);
+  let host = readSeed(installDir);
+  if (!host) {
+    host = driver ? usable(process.env[HOST_INSTANCE_ENV[driver] ?? ""]) : systemHostId(platform);
+    if (!host) host = mintSeed(installDir);
+  }
+  return ["agmsg-install-anchor", 1, platform, host, osUser(), installScope(installDir)];
+}
+
+export function installAnchor(installDir, approvalOrigin, preimage = anchorPreimage(installDir)) {
+  const key = `agmsg-install-anchor-v1|${anchorRealm(approvalOrigin)}`;
+  return createHmac("sha256", key).update(JSON.stringify(preimage)).digest("hex");
+}
+
+// The same rules as lib/env-markers.sh, read from the same drivers/env-markers.conf.
+export function envMarkers() {
+  let conf;
+  try { conf = readFileSync(join(SCRIPTS_DIR, "drivers", "env-markers.conf"), "utf8"); } catch { return []; }
+  const seen = [];
+  for (const line of conf.split(/\r?\n/)) {
+    const parts = line.split(" ");
+    const [id, check, arg] = parts;
+    if (!id || id.startsWith("#") || parts.length > 3) continue;
+    if (!/^[a-z][a-z0-9-]*$/.test(id) || id.length > 32 || seen.includes(id)) continue;
+    if (check !== "dir" || !arg?.startsWith("/")) continue;
+    try { if (!statSync(arg).isDirectory()) continue; } catch { continue; }
+    seen.push(id);
+  }
+  return seen;
+}
+
+async function serverFeatures(origin, fetchImpl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetchImpl(`${origin}/v1/health`, { signal: controller.signal, redirect: "error" });
+    if (res.status !== 200) return null;
+    const json = await res.json();
+    return Array.isArray(json?.features) ? json.features.filter((f) => typeof f === "string") : null;
+  } catch { return null; } finally { clearTimeout(timer); }
+}
+
+// The /v1/device/code body for this install at approvalOrigin. opts.features:
+// the server's feature list when the caller already read it; otherwise it is
+// read from <origin>/v1/health here.
+export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
+  const origin = audienceOf(approvalOrigin);
+  let features = opts.features ?? null;
+  if (!features) features = await serverFeatures(origin, opts.fetch ?? globalThis.fetch);
+  if (!features) return { status: "unreachable", message: "could not read the server's features" };
+  const has = (f) => features.includes(f);
+  const body = codeBody(installDir, {
+    teamIds: opts.teamIds ?? [],
+    machineName: opts.machineName ?? null,
+    envMarkers: has("env-markers") ? envMarkers() : null,
+  });
+  if (has("machine-anchor")) {
+    const preimage = anchorPreimage(installDir);
+    body.machine_anchor = installAnchor(installDir, origin, preimage);
+    body.platform = preimage[2]; // display only: darwin, linux, win32, wsl, or the always-on driver
+  }
+  return { status: "ok", body };
+}
+
 // Grant add for an existing device: no keys, a signed single-use nonce.
 export async function grantAddBody(endpoint, installDir, teamIds, opts = {}) {
   const fetchImpl = opts.fetch ?? globalThis.fetch;
@@ -478,6 +663,18 @@ async function main(argv) {
   } else if (command === "record-data-plane") {
     recordDataPlane(need(), rest[0], rest[1]);
     out({ status: "ok" });
+  } else if (command === "code-body") {
+    const [origin, ...opts] = rest;
+    const pick = (flag) => { const i = opts.indexOf(flag); return i >= 0 ? opts[i + 1] : undefined; };
+    const team = pick("--team");
+    const featuresArg = pick("--features");
+    const r = await fullCodeBody(need(), origin, {
+      teamIds: team ? [team] : [],
+      machineName: pick("--machine") ?? null,
+      features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
+    });
+    if (r.status !== "ok") { out(r); process.exit(1); }
+    out(r.body);
   } else if (command === "sign-epoch") {
     // sign-epoch <team_id> <epoch> <key_id> <snapshot-file>
     process.stdout.write(`${signEpoch(need(), rest[0], rest[1], rest[2], readFileSync(rest[3]))}\n`);
