@@ -687,7 +687,7 @@ async function envMarkersBoth(conf, env) {
   const { mod, root } = await moduleWithMarkers(conf);
   mkdirSync(join(root, "lib"), { recursive: true });
   copyFileSync(join(HERE, "..", "scripts", "lib", "env-markers.sh"), join(root, "lib", "env-markers.sh"));
-  const names = ["CLAUDE_CODE_REMOTE", "AGMSG_T_SET", "AGMSG_T_EMPTY", "AGMSG_T_UNSET", "lower_case"];
+  const names = ["CLAUDE_CODE_REMOTE", "GROK_BOT_CLAIM_PRINCIPAL", "AGMSG_T_SET", "AGMSG_T_EMPTY", "AGMSG_T_UNSET", "lower_case"];
   const shells = ["bash", ...(existsSync("/bin/bash") ? ["/bin/bash"] : [])];
   const sh = shells.map((b) => execFileSync(b, ["-c", `. "${join(root, "lib", "env-markers.sh")}"; agmsg_env_markers`], {
     encoding: "utf8", env: { PATH: process.env.PATH, ...env },
@@ -708,6 +708,19 @@ test("env markers: CLAUDE_CODE_REMOTE set -> claude-code-remote; unset or empty 
   // The shipped list itself, with the variable set, reports it through the real module.
   assert.ok(withEnv({ CLAUDE_CODE_REMOTE: "1" }, () => envMarkers()).includes("claude-code-remote"));
   assert.ok(!withEnv({ CLAUDE_CODE_REMOTE: undefined }, () => envMarkers()).includes("claude-code-remote"));
+});
+
+test("env markers: GROK_BOT_CLAIM_PRINCIPAL set -> grokbot; unset or empty -> not; the shipped conf has the line", { skip: !posix }, async () => {
+  const conf = readFileSync(join(HERE, "..", "scripts", "drivers", "env-markers.conf"), "utf8");
+  assert.match(conf, /^grokbot env GROK_BOT_CLAIM_PRINCIPAL$/m);
+  const c = "grokbot env GROK_BOT_CLAIM_PRINCIPAL\n";
+  for (const [env, want] of [[{ GROK_BOT_CLAIM_PRINCIPAL: "p" }, ["grokbot"]], [{ GROK_BOT_CLAIM_PRINCIPAL: "" }, []], [{}, []]]) {
+    const { node, sh } = await envMarkersBoth(c, env);
+    assert.deepEqual(node, want);
+    for (const one of sh) assert.deepEqual(one, want);
+  }
+  assert.ok(withEnv({ GROK_BOT_CLAIM_PRINCIPAL: "p" }, () => envMarkers()).includes("grokbot"));
+  assert.ok(!withEnv({ GROK_BOT_CLAIM_PRINCIPAL: undefined }, () => envMarkers()).includes("grokbot"));
 });
 
 test("env markers: invalid variable names are skipped by both readers, valid ones need a non-empty value", { skip: !posix }, async () => {
