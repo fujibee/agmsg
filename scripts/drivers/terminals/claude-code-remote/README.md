@@ -19,7 +19,7 @@ python 3.13, age 1.1.1) is **missing sqlite3**. Install it once per container
 lifetime (it does not survive a rebuild — see Persistence):
 
 ```sh
-apt-get install -y sqlite3
+apt-get update && apt-get install -y sqlite3
 ```
 
 `agmsg install`/`restore` below check this before doing anything else.
