@@ -433,10 +433,17 @@ function isWsl() {
   return /microsoft/i.test(readFirstLine("/proc/sys/kernel/osrelease"));
 }
 
-const DEGENERATE = /^(|0+|[f]+|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
-function usable(id) {
+// A system id is a hex id (IOPlatformUUID, /etc/machine-id, MachineGuid):
+// anything else, or one made only of 0s or fs, is a placeholder.
+function usableSystemId(id) {
   const v = String(id ?? "").trim();
-  return DEGENERATE.test(v) || v.length < 8 ? null : v;
+  if (!/^[0-9a-f-]{16,}$/i.test(v)) return null;
+  return /^[0-]+$/.test(v) || /^[f-]+$/i.test(v) ? null : v;
+}
+// A host's instance id: any non-empty value that is not a placeholder word.
+function usableInstanceId(id) {
+  const v = String(id ?? "").trim();
+  return v.length < 4 || /^(null|undefined|unknown|none|0+)$/i.test(v) ? null : v;
 }
 
 function systemHostId(platform) {
@@ -444,16 +451,16 @@ function systemHostId(platform) {
     if (platform === "darwin") {
       const out = execFileSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"],
         { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 });
-      return usable(/"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(out)?.[1]);
+      return usableSystemId(/"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(out)?.[1]);
     }
     if (platform === "linux" || platform === "wsl") {
       if (platform === "linux" && inContainer()) return null;
-      return usable(readFirstLine("/etc/machine-id"));
+      return usableSystemId(readFirstLine("/etc/machine-id"));
     }
     if (platform === "win32") {
       const out = execFileSync("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
         { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, windowsHide: true });
-      return usable(/MachineGuid\s+REG_SZ\s+(\S+)/.exec(out)?.[1]);
+      return usableSystemId(/MachineGuid\s+REG_SZ\s+(\S+)/.exec(out)?.[1]);
     }
   } catch { /* no id: the seed is used */ }
   return null;
@@ -468,10 +475,17 @@ function realOrSame(path) {
   try { return realpathSync(path); } catch { return path; }
 }
 
+// default for the standard install, cmd:<name> for a --cmd side install under
+// ~/.agents/skills (independent of where the home directory lives, so a
+// restored install keeps it), dir:<realpath> for anything else.
 function installScope(installDir) {
   const own = realOrSame(installDir);
-  const standard = realOrSame(join(homedir(), ".agents", "skills", "agmsg"));
-  let scope = own === standard ? "default" : `dir:${own}`;
+  const skills = realOrSame(join(homedir(), ".agents", "skills"));
+  let scope = `dir:${own}`;
+  if (dirname(own) === skills) {
+    const name = own.slice(skills.length + 1);
+    scope = name === "agmsg" ? "default" : `cmd:${name}`;
+  }
   const store = process.env.AGMSG_STORAGE_PATH;
   if (store) scope += `;store:${realOrSame(store)}`;
   return scope;
@@ -484,11 +498,17 @@ function readSeed(installDir) {
   const v = readFirstLine(seedPath(installDir));
   return /^[0-9a-f]{32}$/.test(v) ? v : null;
 }
+// A seed file that is not 32 lowercase hex (truncated, edited) is replaced: it
+// cannot have produced an anchor, so nothing that matched it is lost.
 function mintSeed(installDir) {
   const p = paths(installDir);
   ensurePrivateDir(p.dir);
-  writeOnce(seedPath(installDir), `${randomBytes(16).toString("hex")}\n`);
-  return readSeed(installDir);
+  const seed = randomBytes(16).toString("hex");
+  if (existsSync(seedPath(installDir))) writeAtomic(seedPath(installDir), `${seed}\n`);
+  else writeOnce(seedPath(installDir), `${seed}\n`);
+  const back = readSeed(installDir);
+  if (!back) throw new Error("the install anchor seed could not be stored");
+  return back;
 }
 
 export function anchorPreimage(installDir) {
@@ -496,7 +516,7 @@ export function anchorPreimage(installDir) {
   const platform = driver ?? (isWsl() ? "wsl" : process.platform);
   let host = readSeed(installDir);
   if (!host) {
-    host = driver ? usable(process.env[HOST_INSTANCE_ENV[driver] ?? ""]) : systemHostId(platform);
+    host = driver ? usableInstanceId(process.env[HOST_INSTANCE_ENV[driver] ?? ""]) : systemHostId(platform);
     if (!host) host = mintSeed(installDir);
   }
   return ["agmsg-install-anchor", 1, platform, host, osUser(), installScope(installDir)];
@@ -512,8 +532,10 @@ export function envMarkers() {
   let conf;
   try { conf = readFileSync(join(SCRIPTS_DIR, "drivers", "env-markers.conf"), "utf8"); } catch { return []; }
   const seen = [];
-  for (const line of conf.split(/\r?\n/)) {
-    const parts = line.split(" ");
+  // Read like `IFS=' ' read -r id check arg extra`: spaces trimmed and folded,
+  // a CR kept (so a CRLF line's path does not exist, as in the shell).
+  for (const line of conf.split("\n")) {
+    const parts = line.split(" ").filter((x) => x !== "");
     const [id, check, arg] = parts;
     if (!id || id.startsWith("#") || parts.length > 3) continue;
     if (!/^[a-z][a-z0-9-]*$/.test(id) || id.length > 32 || seen.includes(id)) continue;
@@ -541,8 +563,9 @@ async function serverFeatures(origin, fetchImpl) {
 export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   const origin = audienceOf(approvalOrigin);
   let features = opts.features ?? null;
-  if (!features) features = await serverFeatures(origin, opts.fetch ?? globalThis.fetch);
-  if (!features) return { status: "unreachable", message: "could not read the server's features" };
+  // A server whose features cannot be read gets neither markers nor anchor, as
+  // remote.sh has always done: the code request itself then says what is wrong.
+  if (!features) features = (await serverFeatures(origin, opts.fetch ?? globalThis.fetch)) ?? [];
   const has = (f) => features.includes(f);
   const body = codeBody(installDir, {
     teamIds: opts.teamIds ?? [],
