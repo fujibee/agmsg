@@ -50,8 +50,9 @@ routine exists: at the next run (5 minutes at most).
 - Rebuild or a new VM: everything outside `HOME` is lost; if `HOME` is lost too, the
   device keys are gone and the machine is approved again. There is no backup route for
   this host yet.
-- Two copies of the same agent: each is its own machine with its own device approval and
-  its own routine; they do not share `HOME`.
+- Two copies of the same agent: each one provisioned with its own keys is its own machine
+  with its own device approval and routine. A copied `HOME` (device keys included) is one
+  machine identity, as on other hosts.
 
 Do not run `agmsg remote sync start` here: an always-on host uses fetch mode.
 

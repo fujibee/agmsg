@@ -30,6 +30,12 @@ agmsg_terminal_delivery_modes() {   # <terminal>
   printf '%s\n' "$v"
 }
 
+# A terminal may say, in one sentence (terminal.conf delivery_note=), why it carries the modes it
+# does and what wakes a seat there instead. Appended to the refusal so the answer is one line.
+agmsg_terminal_delivery_note() {   # <terminal>
+  agmsg_terminal_get "$1" delivery_note 2>/dev/null || true
+}
+
 # The modes <type> supports that <terminal> also carries, in the type's order.
 # `off` is always kept: turning delivery off is never something a terminal can
 # fail to do.
@@ -135,9 +141,10 @@ agmsg_delivery_check_terminal_mode() {   # <mode> <type> <project>
   [ -n "$DELIVERY_TERMINAL" ] || return 0
   eff="$(agmsg_delivery_effective_modes "$type" "$DELIVERY_TERMINAL")"
   case " $eff " in *" $mode "*) return 0 ;; esac
-  printf "Error: '%s' mode is not available under the %s terminal for %s (%s here: %s; %s itself supports: %s).\n" \
+  printf "Error: '%s' mode is not available under the %s terminal for %s (%s here: %s; %s itself supports: %s).%s\n" \
     "$mode" "$DELIVERY_TERMINAL" "$type" "$DELIVERY_TERMINAL" "$eff" "$type" \
-    "$(agmsg_type_get "$type" delivery_modes 2>/dev/null || true)" >&2
+    "$(agmsg_type_get "$type" delivery_modes 2>/dev/null || true)" \
+    "$(n="$(agmsg_terminal_delivery_note "$DELIVERY_TERMINAL")"; [ -z "$n" ] || printf ' %s' "$n")" >&2
   return 1
 }
 
@@ -155,8 +162,9 @@ agmsg_delivery_check_terminal_only() {   # <mode> <type> <project>
   [ "$mode" != off ] || return 0
   tmodes="$(agmsg_terminal_delivery_modes "$DELIVERY_TERMINAL")"
   case " $tmodes " in *" $mode "*) return 0 ;; esac
-  printf "Error: '%s' mode is not available under the %s terminal (it carries: %s).\n" \
-    "$mode" "$DELIVERY_TERMINAL" "$tmodes" >&2
+  printf "Error: '%s' mode is not available under the %s terminal (it carries: %s).%s\n" \
+    "$mode" "$DELIVERY_TERMINAL" "$tmodes" \
+    "$(n="$(agmsg_terminal_delivery_note "$DELIVERY_TERMINAL")"; [ -z "$n" ] || printf ' %s' "$n")" >&2
   return 1
 }
 

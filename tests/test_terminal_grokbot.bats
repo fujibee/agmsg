@@ -61,6 +61,17 @@ teardown() { teardown_test_env; }
   grep -Fq "'monitor' mode is not available under the grokbot terminal for grok-build" <<<"$output"
 }
 
+@test "grokbot: agmsg delivery <mode> answers in one line why, and what wakes the agent" {
+  local m
+  for m in agmsgd monitor turn; do
+    run bash "$SCRIPTS/agmsg" delivery "$m" --type grok-build --project "$PROJECT"
+    [ "$status" -eq 1 ]
+    [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 1 ]
+    grep -Fq "not available under the grokbot terminal" <<<"$output"
+    grep -Fq "the 5-minute routine (agmsg daemon start, then inbox.sh) is what wakes this agent" <<<"$output"
+  done
+}
+
 @test "grokbot: join records the terminal once for the install (host=1) and later calls read the record" {
   run bash "$SCRIPTS/join.sh" myteam grokbot grok-build "$PROJECT"
   [ "$status" -eq 0 ]
