@@ -2163,11 +2163,17 @@ export async function confirmTeamWithCredential(serverUrl, teamId, body) {
 // team it is asking about cannot be answered per-team, and an edge that routes
 // by team would have to guess. Same header name as send() — one name for one
 // fact, so a gateway does not have to know two.
+//
+// It carries this machine's access token when it has one. A hosted gateway answers
+// an anonymous health with "up" and its features only: the server instance, the
+// database state and the bound team are for a signed-in device, so without the
+// token this check could never pass there.
 async function health(serverUrl, teamId) {
+  const auth = await bearerFor(serverUrl);
   let response;
   try {
     response = await requestIdentity(endpoint(serverUrl, "/v1/health"), {
-      headers: { "Agmsg-Team-ID": teamId, "Agmsg-Client-Version": clientVersion() },
+      headers: { ...auth, "Agmsg-Team-ID": teamId, "Agmsg-Client-Version": clientVersion() },
       signal: AbortSignal.timeout(15_000),
     });
   } catch (error) {

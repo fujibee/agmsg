@@ -542,6 +542,12 @@ class Handler(BaseHTTPRequestHandler):
             # answers. MOCK_HEALTH_TEAM_ID overrides it so a test can make the
             # server disagree with the local binding.
             team_id = HEALTH_TEAM_ID or self.headers.get("Agmsg-Team-ID", "")
+            # A hosted gateway (device-approval) tells an anonymous caller only that it is up
+            # and what it offers; the instance, the database and the team are for a signed-in
+            # device. A client that forgets its token cannot pass health against it.
+            if "device-approval" in FEATURES and not self.headers.get("Authorization"):
+                self._send_json(200, {"status": "ok", "features": FEATURES})
+                return
             health = {
                 "status": "ok",
                 "database": "ok",
