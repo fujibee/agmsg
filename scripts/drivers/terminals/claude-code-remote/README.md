@@ -69,6 +69,48 @@ one's `/root` or processes) — so, unlike muse, there is no floor shorter than
 
 ## Backup and restore
 
+### Automatic
+
+On this terminal agmsg backs itself up and restores itself; the manual
+scripts below stay as they are.
+
+- **Where.** `/mnt/project-files/.agmsg/<install name>/<locator>/`. The locator is
+  16 random hex characters (not a secret), made at the first backup and kept in
+  `run/duet-locator`; it is printed once, and `remote.sh status` shows it. A
+  rebuilt container may pass it to the install line (`--locator <id>`); without
+  it the install uses the one backup under the mount, and when several exist it
+  lists them (with the time of each one's newest generation) and stops, rather
+  than make a new machine next to a valid backup. With no backup at all it is a
+  new machine with its own locator, so two containers of one project never share
+  a folder. Each
+  backup is a generation: `g<N>.tgz` and `g<N>.manifest` (written last, with a
+  checksum of the archive and of every file in it). The two newest are kept. One
+  lock covers a whole backup, so a command and agmsgd never write at once.
+- **What it holds, plainly.** This machine's device private keys, the team
+  keys and the server credentials. On `/mnt/project-files` every file reads
+  back mode 644: anyone who can read this project's files can read them. agmsg
+  cannot narrow that on the mount; the restored copies under `/root` are made
+  private again.
+- **When it backs up.** At the end of `connect`, `pull`, `join`, `rename`,
+  `leave`, `disconnect`, `escrow-install`, `unlock`, `reapprove`, `grant-add`,
+  `forget`, `set-endpoint` and the key commands `generate`, `import` and
+  `rotate`, and from agmsgd for the message store (read marks), at most every 10 minutes
+  and only when a store file changed. If a backup fails the command still
+  succeeds and prints one line saying so; `remote.sh status` shows the time of
+  the last good backup.
+- **When it restores.** `install --locator <id>` on a fresh `/root` restores the
+  newest generation that verifies (manifest, checksums, the device keys present)
+  before anything else is set up: same device, same slot, no new approval, no
+  join. A damaged newest generation falls back to the one before. A backup that
+  cannot be restored, or that a newer agmsg wrote, stops the install with that said; it does not fall
+  back to a fresh machine, because a fresh install next to a valid backup is a
+  second machine. Messages written after the last backup on the old container
+  are lost.
+- **Start over as a new machine.** Move the `.agmsg/<install name>/` folder
+  aside, then run the install line again.
+
+### By hand
+
 A rebuild wipes `/root`. Back up before any step that might trigger one
 (an update, a long idle period), and after every `connect`/`join`:
 
@@ -121,8 +163,9 @@ What a restore is, and is not:
   replaces only the credential (binding, cursors, unsent messages, read state
   and installed keys stay). The owner approves it, and it takes a slot under
   the plan as it is then; sync or fetch resumes after it. A binding with no
-  recorded approval address (made by the agmsg cloud CLI) is approved again by
-  signing in through that CLI.
+  recorded approval address (an older binding made by the agmsg cloud CLI;
+  bindings it has made since its device-endpoint change record the approval
+  origin) is approved again by signing in through that CLI.
 - **Older than later changes.** A backup holds what was true when it was
   taken. Team keys rotated afterwards come back from the server's copy
   (escrow teams) on the next fetch, or need a key handoff from another member

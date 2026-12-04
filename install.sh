@@ -275,6 +275,83 @@ agmsg_install_stop_daemon() {   # <skill_dir>
   return 0
 }
 
+# Before anything is installed, on a Claude Duet container (CLAUDE_CODE_REMOTE in the
+# environment), a fresh install that would be a second machine beside a valid backup is
+# refused (class B), with nothing written: a locator that matches no backup, or no locator
+# while several backups exist. One backup is used by itself; none means a new machine.
+agmsg_install_duet_preflight() {   # <skill_dir>
+  local skill="$1" lib="$SCRIPT_DIR/scripts/lib/duet-backup.sh" base found n loc t list=""
+  [ -n "${CLAUDE_CODE_REMOTE:-}" ] && [ -z "${AGMSG_DUET_BACKUP_ROOT:-}" ] && [ -f "$lib" ] || return 0
+  [ ! -e "$skill/run/device" ] && [ ! -s "$skill/run/duet-locator" ] || return 0
+  if grep -qs . "$skill"/teams/*/config.json 2>/dev/null; then return 0; fi
+  # shellcheck source=/dev/null
+  source "$lib" || return 0
+  base="${AGMSG_DUET_BACKUP_BASE:-/mnt/project-files/.agmsg}/${skill##*/}"
+  if [ -n "$INSTALL_LOCATOR" ]; then
+    if [ "${#INSTALL_LOCATOR}" -ne 16 ] || [ -n "${INSTALL_LOCATOR//[0123456789abcdef]/}" ]; then
+      echo "  ! --locator must be the 16 hex characters the first backup printed. Nothing was installed." >&2
+      return 1
+    fi
+    if ! agmsg_duet_locators "$skill" | grep -q "^$INSTALL_LOCATOR "; then
+      echo "  ! no backup for locator $INSTALL_LOCATOR was found under $base. Nothing was installed (a fresh install here would be a second machine). Check the locator; to start as a new machine, run the line without --locator." >&2
+      return 1
+    fi
+    return 0
+  fi
+  found="$(agmsg_duet_locators "$skill")"
+  n=0; [ -z "$found" ] || n="$(printf '%s\n' "$found" | wc -l | tr -d ' ')"
+  if [ "$n" -gt 1 ]; then
+    while read -r loc t; do
+      list="$list $loc (newest generation: $(agmsg_duet_when "$t"))"
+    done <<<"$found"
+    echo "  ! $n backups of this install exist under $base:$list. None was restored and nothing was installed (a fresh install here would be a second machine). Run the line again with one of them: install --cmd ${skill##*/} --locator <id>" >&2
+    return 1
+  fi
+  return 0
+}
+
+# On a Claude Duet container /root is wiped on a rebuild, so this install keeps
+# a copy under /mnt/project-files (scripts/lib/duet-backup.sh). A fresh install
+# there, with no teams and no device of its own yet, restores that copy before
+# anything else is set up, so the machine keeps its keys and its slot. A copy
+# that cannot be restored, or that a newer agmsg wrote, is a stated stop: a
+# fresh install beside a valid copy would be a second machine. The stop is
+# kept in AGMSG_INSTALL_RESTORE_STOP and reported once the install is whole.
+agmsg_install_duet_restore() {   # <skill_dir>
+  local skill="$1" root rc out
+  [ -f "$skill/scripts/lib/duet-backup.sh" ] || return 0
+  # shellcheck source=/dev/null
+  source "$skill/scripts/lib/duet-backup.sh" || return 0
+  agmsg_duet_terminal_active "$skill" || return 0
+  # A restore that stopped half way leaves run/duet-restore-incomplete; a rerun retries it.
+  if [ ! -e "$skill/run/duet-restore-incomplete" ]; then
+    [ ! -e "$skill/run/device" ] || return 0
+    if grep -qs . "$skill"/teams/*/config.json 2>/dev/null; then return 0; fi
+  fi
+  # The preflight (before anything was installed) already refused a wrong or missing
+  # locator; here the locator is the one given, or the one backup found.
+  if [ -z "${AGMSG_DUET_BACKUP_ROOT:-}" ] && [ ! -s "$skill/run/duet-locator" ]; then
+    local found loc
+    if [ -n "$INSTALL_LOCATOR" ]; then loc="$INSTALL_LOCATOR"; else
+      found="$(agmsg_duet_locators "$skill")"; loc="${found%% *}"
+    fi
+    [ -n "$loc" ] && { mkdir -p "$skill/run" && printf '%s\n' "$loc" > "$skill/run/duet-locator" || return 0; }
+  fi
+  root="$(agmsg_duet_backup_root "$skill")"
+  [ -d "$root" ] || return 0
+  agmsg_duet_has_generation "$root" || return 0
+  rc=0
+  : > "$skill/run/duet-restore-incomplete" 2>/dev/null
+  out="$(SKILL_DIR="$skill" bash "$skill/scripts/drivers/terminals/claude-code-remote/autobackup.sh" restore "$root" 2>&1)" || rc=$?
+  { [ "$rc" -eq 0 ] || [ "$rc" -eq 11 ]; } && rm -f "$skill/run/duet-restore-incomplete"
+  case "$rc" in
+    0) echo "  ✓ restored this machine from the backup in $root (same device keys, teams and read marks as at the last backup); do not join or connect again" ;;
+    11) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root, but $(printf '%s' "$out" | tail -n 1). Nothing from it was applied. To start over as a new machine instead, move that folder aside and run the line again." ;;
+    *) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root but could not be restored: $(printf '%s' "$out" | tail -n 1). It may be partly applied. Do not join or connect on this install. Fix the cause and run the install line again: it retries the restore (an older generation is tried when the newest does not verify). To start over as a new machine instead, move that folder aside and run the line again." ;;
+  esac
+  return 0
+}
+
 # The sync mode of this install, written once and never changed by an install or update.
 #   - a mode file already exists          -> kept, whatever it says
 #   - a connected team or one of our systemd units exists (an existing install, whether or
@@ -790,6 +867,7 @@ CMD_NAME=""
 UPDATE_ONLY=false
 RECOVER_ID=""
 INTERACTIVE=true
+INSTALL_LOCATOR=""  # --locator <id>: the backup locator a rebuilt Duet container finds its backup by
 AGENT_TYPE=""  # claude-code, codex, gemini, antigravity — passed via --agent-type, or empty for auto/default
 
 # The registry derives this list from eligible manifests with template= keys.
@@ -1458,6 +1536,7 @@ while [[ $# -gt 0 ]]; do
     --cmd)    CMD_NAME="$2"; INTERACTIVE=false; shift 2 ;;
     --recover) RECOVER_ID="$2"; INTERACTIVE=false; shift 2 ;;
     --agent-type) AGENT_TYPE="$2"; shift 2 ;;
+    --locator) INSTALL_LOCATOR="${2:-}"; shift 2 ;;
     --update) UPDATE_ONLY=true; shift ;;
     -h|--help)
       echo "Usage: ./install.sh [options]"
@@ -1471,6 +1550,8 @@ while [[ $# -gt 0 ]]; do
       echo "                    shared SKILL.md's type unchanged (codex on a fresh install);"
       echo "                    they have their own skill file."
       echo "                    (<t> matches the type arg passed to join.sh / whoami.sh)"
+      echo "  --locator <id>    On a Claude Duet container: the backup locator (16 hex) printed by the first backup;"
+      echo "                    a rebuilt container passes it to restore that backup"
       echo "  --update          Update skill scripts only (preserve DB and teams)"
       echo "  --recover <id>    Clear a verified incomplete operation, then continue this install"
       echo ""
@@ -1949,6 +2030,7 @@ if agmsg_state_name_reserved "$CMD_NAME"; then
 fi
 SKILL_DIR="$AGENTS_DIR/skills/$CMD_NAME"
 INSTALLED_VERSION="$(agmsg_source_version)"
+agmsg_install_duet_preflight "$SKILL_DIR" || exit 1
 mkdir -p "$SKILL_DIR" || exit 1
 agmsg_install_move_state "$SKILL_DIR" ""
 agmsg_install_operation_begin || exit 1
@@ -2154,6 +2236,8 @@ if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" 
   agmsg_install_muse_hook "$SKILL_DIR"
 fi
 
+AGMSG_INSTALL_RESTORE_STOP=""
+agmsg_install_duet_restore "$SKILL_DIR"
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
 
 # --- Done ---
@@ -2161,6 +2245,11 @@ agmsg_install_op_phase_begin || exit 1
 configure_codex_sandbox || exit 1
 agmsg_install_op_phase_end || exit 1
 agmsg_install_operation_finish || exit 1
+if [ -n "$AGMSG_INSTALL_RESTORE_STOP" ]; then
+  echo "" >&2
+  echo "  ! Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION), but stopped: $AGMSG_INSTALL_RESTORE_STOP" >&2
+  exit 1
+fi
 echo ""
 echo "  ✓ Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION)"
 echo ""

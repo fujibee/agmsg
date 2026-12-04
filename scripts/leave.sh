@@ -22,6 +22,8 @@ source "$SCRIPT_DIR/lib/storage.sh"
 source "$SCRIPT_DIR/lib/registry-lock.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/roster-journal.sh"
+# shellcheck source=lib/duet-backup.sh
+source "$SCRIPT_DIR/lib/duet-backup.sh"
 agmsg_validate_team_name "$TEAM" || exit 1
 agmsg_validate_agent_name "$AGENT_ID" || exit 1
 
@@ -82,8 +84,10 @@ if agmsg_roster_has_journal "$TEAMS_DIR/$TEAM"; then
   agmsg_lock_release
   if [ "$AGENT_COUNT" -eq 0 ]; then
     echo "Left team $TEAM (team retained — identity history is preserved)"
+    agmsg_duet_backup_after "$SCRIPT_DIR/.."
   else
     echo "Left team $TEAM"
+    agmsg_duet_backup_after "$SCRIPT_DIR/.."
   fi
   exit 0
 fi
@@ -101,8 +105,10 @@ if [ "$AGENT_COUNT" -eq 0 ]; then
   agmsg_lock_release
   rmdir "$TEAMS_DIR/$TEAM" 2>/dev/null || true
   echo "Left team $TEAM (team removed — no members left)"
+  agmsg_duet_backup_after "$SCRIPT_DIR/.."
 else
   agmsg_write_atomic "$TEAM_CONFIG" "$UPDATED"
   agmsg_lock_release
   echo "Left team $TEAM"
+  agmsg_duet_backup_after "$SCRIPT_DIR/.."
 fi

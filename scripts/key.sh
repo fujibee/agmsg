@@ -848,12 +848,14 @@ EOF
   echo "Messages before the acknowledged rotation boundary remain readable with the old key."
 }
 
+# shellcheck source=lib/duet-backup.sh
+source "$SCRIPT_DIR/lib/duet-backup.sh"
 case "${1:-}" in
-  generate) shift; cmd_generate "$@" ;;
+  generate) shift; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_generate "$@" ;;
   show) shift; cmd_show "$@" ;;
   handoff) shift; cmd_handoff "$@" ;;
-  import) shift; cmd_import "$@" ;;
-  rotate) shift; cmd_rotate "$@" ;;
+  import) shift; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_import "$@" ;;
+  rotate) shift; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_rotate "$@" ;;
   *)
     echo "Usage: key.sh <generate|show|handoff|import|rotate> ..." >&2
     exit 1 ;;
