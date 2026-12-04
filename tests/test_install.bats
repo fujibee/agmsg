@@ -1542,8 +1542,19 @@ _duet_backup_under_base() {   # <home-name> <key text>
   grep -q '2 backups of this install exist' <<<"$output"
   grep -q 'nothing was installed' <<<"$output"
   grep -q 'install --cmd agmsg --locator <id>' <<<"$output"
-  grep -q 'newest 20' <<<"$output"
+  grep -q 'newest generation: 20' <<<"$output"
   [ ! -e "$second/.agents/skills/agmsg" ]
+}
+
+@test "install on a Duet container: with no locator, a damaged backup is not mistaken for none: it is restored or refused, never a new machine" {
+  _duet_backup_under_base old1 key-of-one
+  local loc; loc="$(ls "$BATS_TEST_TMPDIR/base/agmsg")"
+  printf 'garbage\n' > "$BATS_TEST_TMPDIR/base/agmsg/$loc/g1.manifest"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 1 ]
+  grep -q 'could not be restored' <<<"$output"
+  [ ! -e "$SK/run/device/age.key" ]
 }
 
 @test "install on a Duet container: a locator that matches no backup is refused with nothing installed; with no backup at all it is a normal first install" {

@@ -87,7 +87,7 @@ _gens() { ls "$ROOT" | grep -c '^g[0-9]*\.manifest$' || true; }
 @test "backup: a lock left by a process that died is taken over, and partial files of an interrupted run are ignored" {
   _on_duet
   mkdir -p "$ROOT/lock.d"
-  printf '999999\n' > "$ROOT/lock.d/pid"
+  printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$ROOT/lock.d/owner"
   printf 'partial\n' > "$ROOT/g7.tgz.part"
   printf 'partial\n' > "$ROOT/g7.manifest.part"
   run bash "$AB" backup
@@ -96,6 +96,54 @@ _gens() { ls "$ROOT" | grep -c '^g[0-9]*\.manifest$' || true; }
   [ ! -e "$ROOT/lock.d" ]
   run bash "$AB" restore
   [ "$status" -eq 0 ]
+}
+
+_host_of() {
+  local boot=""
+  { IFS= read -r boot < /proc/sys/kernel/random/boot_id; } 2>/dev/null || true
+  printf '%s/%s\n' "${HOSTNAME:-host}" "${boot:-noboot}"
+}
+
+@test "backup: two takers of one stale lock never both get it, so two generations come out" {
+  _on_duet
+  mkdir -p "$ROOT/lock.d"
+  printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$ROOT/lock.d/owner"
+  bash "$AB" backup >/dev/null 2>&1 &
+  local p1=$!
+  bash "$AB" backup >/dev/null 2>&1 &
+  local p2=$!
+  wait "$p1"; wait "$p2"
+  [ -f "$ROOT/g1.manifest" ]
+  [ -f "$ROOT/g2.manifest" ]
+  [ ! -e "$ROOT/lock.d" ]
+  [ ! -e "$ROOT/lock.d.takeover" ]
+  run bash "$AB" restore
+  [ "$status" -eq 0 ]
+}
+
+@test "backup: a lock from another host is live until it is older than the stated age, and is never removed by a pid check" {
+  _on_duet
+  mkdir -p "$ROOT/lock.d"
+  printf 'otherhost/otherboot %s 1234 %s\n' "$$" "$(date +%s)" > "$ROOT/lock.d/owner"
+  run env AGMSG_DUET_LOCK_WAIT=2 bash "$AB" backup
+  [ "$status" -ne 0 ]
+  grep -q 'held' <<<"$output"
+  [ -f "$ROOT/lock.d/owner" ]
+  [ "$(_gens)" -eq 0 ]
+  # the same foreign lock, older than the age: taken over
+  printf 'otherhost/otherboot 4242 1234 1000\n' > "$ROOT/lock.d/owner"
+  run env AGMSG_DUET_LOCK_STALE=600 bash "$AB" backup
+  [ "$status" -eq 0 ]
+  [ "$(_gens)" -eq 1 ]
+}
+
+@test "backup: a lock that was replaced while a taker was deciding is not removed" {
+  _on_duet
+  mkdir -p "$ROOT/lock.d"
+  printf '%s %s 1234 %s\n' "$(_host_of)" "$$" "$(date +%s)" > "$ROOT/lock.d/owner"
+  run env AGMSG_DUET_LOCK_WAIT=2 bash "$AB" backup
+  [ "$status" -ne 0 ]
+  [ -f "$ROOT/lock.d/owner" ]
 }
 
 @test "backup: a copy that failed half way publishes nothing and leaves the generations as they were" {
@@ -315,4 +363,39 @@ _gens() { ls "$ROOT" | grep -c '^g[0-9]*\.manifest$' || true; }
   printf 'muse\n' > "$SKILL_DIR/run/install-terminal"
   run bash "$SCRIPTS/remote.sh" status
   refute grep -q '^Backup:' <<<"$output"
+}
+
+@test "locator discovery: a folder is listed whatever its manifest says, with an unknown time when it cannot be read" {
+  source "$SCRIPTS/lib/duet-backup.sh"
+  export AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base"
+  local sk="$BATS_TEST_TMPDIR/home/.agents/skills/agmsg"
+  mkdir -p "$sk" "$AGMSG_DUET_BACKUP_BASE/agmsg"/{aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbb,cccccccccccccccc,dddddddddddddddd,eeeeeeeeeeeeeeee,not-a-locator}
+  local b="$AGMSG_DUET_BACKUP_BASE/agmsg"
+  printf 'format=1\nwritten=1700000000\n' > "$b/aaaaaaaaaaaaaaaa/g1.manifest"            # readable
+  printf 'format=1\nwritten=garbage\n' > "$b/bbbbbbbbbbbbbbbb/g1.manifest"                # bad time
+  : > "$b/cccccccccccccccc/g1.manifest"                                                   # empty manifest
+  printf 'x\n' > "$b/dddddddddddddddd/g1.tgz"                                              # archive only
+  printf 'x\n' > "$b/not-a-locator/g1.tgz"                                                 # not a locator folder
+  run agmsg_duet_locators "$sk"
+  [ "$status" -eq 0 ]
+  grep -q '^aaaaaaaaaaaaaaaa 1700000000$' <<<"$output"
+  grep -q '^bbbbbbbbbbbbbbbb unknown$' <<<"$output"
+  grep -q '^cccccccccccccccc unknown$' <<<"$output"
+  grep -q '^dddddddddddddddd unknown$' <<<"$output"
+  refute grep -q 'eeeeeeeeeeeeeeee' <<<"$output"
+  refute grep -q 'not-a-locator' <<<"$output"
+  [ "$(agmsg_duet_when unknown)" = "unknown time" ]
+}
+
+@test "restore: a folder with only an archive, or an empty manifest, is refused with what is wrong, not treated as no backup" {
+  _on_duet
+  mkdir -p "$ROOT"
+  printf 'x\n' > "$ROOT/g1.tgz"
+  run bash "$AB" restore
+  [ "$status" -eq 12 ]
+  grep -q 'missing a file' <<<"$output"
+  : > "$ROOT/g1.manifest"
+  run bash "$AB" restore
+  [ "$status" -eq 12 ]
+  grep -q 'unreadable manifest' <<<"$output"
 }

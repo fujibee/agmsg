@@ -292,7 +292,7 @@ agmsg_install_duet_preflight() {   # <skill_dir>
       echo "  ! --locator must be the 16 hex characters the first backup printed. Nothing was installed." >&2
       return 1
     fi
-    if ! ls "$base/$INSTALL_LOCATOR"/g*.manifest >/dev/null 2>&1; then
+    if ! agmsg_duet_locators "$skill" | grep -q "^$INSTALL_LOCATOR "; then
       echo "  ! no backup for locator $INSTALL_LOCATOR was found under $base. Nothing was installed (a fresh install here would be a second machine). Check the locator; to start as a new machine, run the line without --locator." >&2
       return 1
     fi
@@ -302,7 +302,7 @@ agmsg_install_duet_preflight() {   # <skill_dir>
   n=0; [ -z "$found" ] || n="$(printf '%s\n' "$found" | wc -l | tr -d ' ')"
   if [ "$n" -gt 1 ]; then
     while read -r loc t; do
-      list="$list $loc (newest $(date -u -d "@$t" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || date -u -r "$t" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || echo "$t"))"
+      list="$list $loc (newest generation: $(agmsg_duet_when "$t"))"
     done <<<"$found"
     echo "  ! $n backups of this install exist under $base:$list. None was restored and nothing was installed (a fresh install here would be a second machine). Run the line again with one of them: install --cmd ${skill##*/} --locator <id>" >&2
     return 1
@@ -339,7 +339,7 @@ agmsg_install_duet_restore() {   # <skill_dir>
   fi
   root="$(agmsg_duet_backup_root "$skill")"
   [ -d "$root" ] || return 0
-  ls "$root"/g*.manifest >/dev/null 2>&1 || return 0
+  ls "$root"/g*.tgz "$root"/g*.manifest >/dev/null 2>&1 || return 0
   rc=0
   : > "$skill/run/duet-restore-incomplete" 2>/dev/null
   out="$(SKILL_DIR="$skill" bash "$skill/scripts/drivers/terminals/claude-code-remote/autobackup.sh" restore "$root" 2>&1)" || rc=$?

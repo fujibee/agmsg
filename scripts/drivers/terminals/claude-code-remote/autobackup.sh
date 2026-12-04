@@ -31,8 +31,11 @@ _cleanup() {
   [ -z "$STAGE" ] || agmsg_scrub_dir "$STAGE"
   STAGE=""
   if [ -n "$LOCK_ROOT" ]; then
-    rm -f "$LOCK_ROOT/lock.d/pid" 2>/dev/null
-    rmdir "$LOCK_ROOT/lock.d" 2>/dev/null
+    local cur=""; { IFS= read -r cur < "$LOCK_ROOT/lock.d/owner"; } 2>/dev/null || true
+    if [ "$cur" = "$MY_TOKEN" ]; then
+      rm -f "$LOCK_ROOT/lock.d/owner" 2>/dev/null
+      rmdir "$LOCK_ROOT/lock.d" 2>/dev/null
+    fi
     LOCK_ROOT=""
   fi
 }
@@ -58,39 +61,71 @@ _sha256() {   # <file> -> hex digest
   fi
 }
 
+# One lock for the whole create-and-publish. <root>/lock.d/owner holds a token:
+#   <host id> <pid> <nonce> <epoch>
+# A lock from this host whose pid is gone is stale. A lock from another host (the
+# mount may be shared) is never judged by kill -0: it is stale only when older than
+# AGMSG_DUET_LOCK_STALE seconds (default 600). Taking a stale lock over is itself
+# serialised by <root>/lock.d.takeover, and the owner token is read again under it:
+# a lock whose token changed is never removed.
+_host_id() {
+  local boot=""
+  { IFS= read -r boot < /proc/sys/kernel/random/boot_id; } 2>/dev/null || true
+  printf '%s/%s\n' "${HOSTNAME:-host}" "${boot:-noboot}"
+}
+
+MY_TOKEN=""
 _lock_take() {   # <root>
-  local root="$1" tries=0 pid=""
-  while [ "$tries" -lt 90 ]; do
+  local root="$1" tries=0 max="${AGMSG_DUET_LOCK_WAIT:-90}" stale="${AGMSG_DUET_LOCK_STALE:-600}"
+  local tok host pid nonce epoch now judged again tn
+  MY_TOKEN="$(_host_id) $$ $RANDOM$RANDOM $(date +%s)"
+  while [ "$tries" -lt "$max" ]; do
     if mkdir "$root/lock.d" 2>/dev/null; then
-      printf '%s\n' "$$" > "$root/lock.d/pid" 2>/dev/null
+      printf '%s\n' "$MY_TOKEN" > "$root/lock.d/owner" 2>/dev/null
       LOCK_ROOT="$root"
       return 0
     fi
-    pid=""
-    { IFS= read -r pid < "$root/lock.d/pid"; } 2>/dev/null || true
-    case "$pid" in
-      ''|*[!0-9]*) ;;
-      *) if ! kill -0 "$pid" 2>/dev/null; then
-           rm -f "$root/lock.d/pid" 2>/dev/null
-           rmdir "$root/lock.d" 2>/dev/null
-           continue
-         fi ;;
-    esac
+    tok=""; { IFS= read -r tok < "$root/lock.d/owner"; } 2>/dev/null || true
+    judged=0
+    if [ -n "$tok" ]; then
+      read -r host pid nonce epoch <<<"$tok"
+      now="$(date +%s)"
+      if [ "$host" = "$(_host_id)" ]; then
+        case "$pid" in ''|*[!0-9]*) ;; *) kill -0 "$pid" 2>/dev/null || judged=1 ;; esac
+      else
+        case "$epoch" in ''|*[!0-9]*) ;; *) [ $((now - epoch)) -gt "$stale" ] && judged=1 ;; esac
+      fi
+    fi
+    if [ "$judged" -eq 1 ] && mkdir "$root/lock.d.takeover" 2>/dev/null; then
+      again=""; { IFS= read -r again < "$root/lock.d/owner"; } 2>/dev/null || true
+      if [ "$again" = "$tok" ]; then
+        rm -f "$root/lock.d/owner" 2>/dev/null
+        rmdir "$root/lock.d" 2>/dev/null
+      fi
+      rmdir "$root/lock.d.takeover" 2>/dev/null
+      continue
+    fi
+    # a takeover directory left by a process that died is cleared after a minute
+    if [ -d "$root/lock.d.takeover" ]; then
+      tn="$(find "$root/lock.d.takeover" -maxdepth 0 -mmin +1 2>/dev/null)"
+      [ -z "$tn" ] || rmdir "$root/lock.d.takeover" 2>/dev/null
+    fi
     tries=$((tries + 1))
     sleep 1
   done
   return 1
 }
 
-# The generations published under <root>, highest first (one number per line).
-_generations() {   # <root>
+# The generation numbers present under <root> (a manifest or an archive; one without
+# the other is still a generation, and verification says what is missing), highest first.
+_generations() {
   local f n
-  for f in "$root_for_gen"/g*.manifest; do
-    [ -f "$f" ] || continue
-    n="${f##*/g}"; n="${n%.manifest}"
+  for f in "$root_for_gen"/g*.manifest "$root_for_gen"/g*.tgz; do
+    [ -e "$f" ] || continue
+    n="${f##*/g}"; n="${n%.manifest}"; n="${n%.tgz}"
     case "$n" in ''|*[!0-9]*) continue ;; esac
     printf '%s\n' "$((10#$n))"
-  done | sort -rn
+  done | sort -rnu
 }
 
 _manifest_get() {   # <file> <key>
@@ -112,7 +147,7 @@ cmd_backup() {
   local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR" create)}" n=0 g payload stamp part f rel
   mkdir -p "$root" 2>/dev/null || { echo "cannot create $root" >&2; return 1; }
   chmod 700 "$root" 2>/dev/null || true
-  _lock_take "$root" || { echo "another backup has held $root for 90 s" >&2; return 1; }
+  _lock_take "$root" || { echo "another backup has held $root for ${AGMSG_DUET_LOCK_WAIT:-90} s" >&2; return 1; }
   root_for_gen="$root"
   g="$(_generations | head -n 1)"
   n=$(( ${g:-0} + 1 ))

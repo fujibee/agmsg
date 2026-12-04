@@ -66,25 +66,36 @@ agmsg_version_newer() {   # <a> <b>
 }
 
 # The locators that have a backup under the mount for this install name, one per
-# line: "<locator> <time of its newest generation (epoch)>". Reads the mount only.
+# line: "<locator> <time of its newest readable generation (epoch) | unknown>". A
+# locator is listed when its folder holds any g*.tgz or g*.manifest, whether or not
+# a manifest can be read: a damaged backup is still a backup, and the restore that
+# follows verifies it or refuses it. Reads the mount only.
 agmsg_duet_locators() {   # <skill_dir>
-  local sd="${1:-${SKILL_DIR:-}}" base d loc m newest t k v
+  local sd="${1:-${SKILL_DIR:-}}" base d loc m newest t k v any
   base="${AGMSG_DUET_BACKUP_BASE:-/mnt/project-files/.agmsg}/${sd##*/}"
   for d in "$base"/*/; do
     [ -d "$d" ] || continue
     loc="${d%/}"; loc="${loc##*/}"
     [ "${#loc}" -eq 16 ] && [ -z "${loc//[0123456789abcdef]/}" ] || continue
-    newest=0
-    for m in "$d"g*.manifest; do
-      [ -f "$m" ] || continue
+    any=0; newest=0
+    for m in "$d"g*.tgz "$d"g*.manifest; do
+      [ -e "$m" ] || continue
+      any=1
+      case "$m" in *.manifest) ;; *) continue ;; esac
       t=""
-      while IFS='=' read -r k v; do [ "$k" = written ] && { t="$v"; break; }; done < "$m"
-      case "$t" in ''|*[!0-9]*) continue ;; esac
+      while IFS='=' read -r k v; do [ "$k" = written ] && { t="$v"; break; }; done < "$m" 2>/dev/null
+      case "$t" in ''|*[!0-9]*|0|00*) continue ;; esac
       [ "$t" -gt "$newest" ] && newest="$t"
     done
-    [ "$newest" -gt 0 ] && printf '%s %s\n' "$loc" "$newest"
+    [ "$any" -eq 1 ] || continue
+    if [ "$newest" -gt 0 ]; then printf '%s %s\n' "$loc" "$newest"; else printf '%s unknown\n' "$loc"; fi
   done
   return 0
+}
+
+# A time for a message: the epoch as UTC text, or "unknown time".
+agmsg_duet_when() {   # <epoch|unknown>
+  case "$1" in ''|*[!0-9]*) printf 'unknown time\n' ;; *) date -u -d "@$1" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || date -u -r "$1" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || printf '%s\n' "$1" ;; esac
 }
 
 # Empties and removes a scratch directory this code made (agmsg-*-stage.XXXXXX under
