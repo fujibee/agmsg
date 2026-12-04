@@ -5917,14 +5917,16 @@ cmd_fetch() {
     while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || reason="$line"; done < "$err"
     reason="${reason#agmsg: }"
     reason="$(printf '%.200s' "$reason")"
-    # A capability address never belongs in a reason: whatever carries one is cut.
-    case "$reason" in *agsy_*) reason="${reason%%agsy_*}(address withheld)" ;; esac
     [ -n "$reason" ] || reason="the round trip failed (exit $rc)"
     # A team with no key yet: say why the key is not here, not only that the
-    # round trip had nothing to work with.
+    # round trip had nothing to work with. agmsgd retries such a team every few
+    # minutes (its unlock retry), not on every fetch tick.
     if [ "$rc" -eq 12 ] && [ -n "$key_reason" ]; then
       reason="no team key on this machine yet ($(printf '%.160s' "$key_reason")); it is tried again at the next fetch"
     fi
+    # A capability address never belongs in a reason: whatever carries one is
+    # cut, after every part of the reason is composed.
+    case "$reason" in *agsy_*) reason="${reason%%agsy_*}(address withheld)" ;; esac
     echo "agmsg: fetch of team '$team' failed: $reason" >&2
     # 14: past --bound. 12: the team has no sync configuration yet (a supervisor reads that as awaiting_unlock).
     if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ]; then exit "$rc"; fi
