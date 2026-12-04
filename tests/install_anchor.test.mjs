@@ -711,14 +711,47 @@ test("windows user: the SID is the OS user, so a renamed account (same SID) keep
 test("windows user: another account (another SID) on the same install path is another anchor", () => {
   const dir = tmp();
   const a = onWindowsHost({ "whoami-user.csv": whoami("alice", SID_A) }, () => installAnchor(dir, "https://api.agmsg.cloud"));
+  // A fresh install at the same path under another account: no stored record yet.
+  rmSync(join(dir, "run", "device", "anchor-user"));
   const b = onWindowsHost({ "whoami-user.csv": whoami("bob", SID_B) }, () => installAnchor(dir, "https://api.agmsg.cloud"));
   assert.notEqual(a, b);
 });
 
-test("windows user: with no whoami answer the user name is the fallback, and the SID never appears in the body", async () => {
+test("windows user: success -> whoami unavailable -> success never changes the anchor (stored once)", () => {
+  const dir = tmp();
+  const first = onWindowsHost({ "whoami-user.csv": whoami("alice", SID_A) }, () => installAnchor(dir, "https://api.agmsg.cloud"));
+  const failing = onWindowsHost({}, () => installAnchor(dir, "https://api.agmsg.cloud"));
+  const again = onWindowsHost({ "whoami-user.csv": whoami("alice", SID_A) }, () => installAnchor(dir, "https://api.agmsg.cloud"));
+  assert.equal(failing, first);
+  assert.equal(again, first);
+  assert.equal(readFileSync(join(dir, "run", "device", "anchor-user"), "utf8").trim(), `sid:${SID_A}`);
+});
+
+test("windows user: whoami unavailable on first use stores a random value, which stays after whoami works", () => {
   const dir = tmp();
   const pre = onWindowsHost({}, () => anchorPreimage(dir));
-  assert.match(pre[4], /^user:/);
+  assert.match(pre[4], /^seed:[0-9a-f]{32}$/);
+  const later = onWindowsHost({ "whoami-user.csv": whoami("alice", SID_A) }, () => anchorPreimage(dir));
+  assert.equal(later[4], pre[4]);
+  const other = tmp();
+  const otherPre = onWindowsHost({}, () => anchorPreimage(other));
+  assert.notEqual(otherPre[4], pre[4]);
+});
+
+test("os user: the stored record is 0600 and a malformed one is replaced, never used", () => {
+  const dir = tmp();
+  const file = join(dir, "run", "device", "anchor-user");
+  const pre = anchorPreimage(dir);
+  assert.equal(readFileSync(file, "utf8").trim(), pre[4]);
+  if (posix) assert.equal(statSync(file).mode & 0o777, 0o600);
+  writeFileSync(file, "user:someone\n");
+  const again = anchorPreimage(dir);
+  assert.match(again[4], /^(uid:[0-9]+|sid:S-1-|seed:)/);
+  assert.notEqual(again[4], "user:someone");
+});
+
+test("windows user: the SID never appears in the body", async () => {
+  const dir = tmp();
   const r = await onWindowsHost({ "whoami-user.csv": whoami("alice", SID_A) },
     () => fullCodeBody(dir, "https://api.agmsg.cloud", { features: ["machine-anchor"] }));
   assert.equal(r.status, "ok");

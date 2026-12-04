@@ -150,6 +150,12 @@ function readJson(path) {
   try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; }
 }
 
+// What a way back changes: the team config (connect, pull) or the device record
+// (reapprove adopts the new approval there).
+function rejoinMarks(root, team) {
+  return `${mtimeOf(join(root, "teams", team, "config.json"))}|${mtimeOf(join(root, "run", "device", "device.json"))}`;
+}
+
 function mtimeOf(path) {
   try { return statSync(path).mtimeMs; } catch { return null; }
 }
@@ -192,6 +198,10 @@ export function classifyRefusal(refusal) {
   const code = safeCode(refusal.code);
   const said = `${status ?? ""}${code ? ` ${code}` : ""}`.trim();
   if (code === "key-import-required") return { state: "fenced_awaiting_bundle", reason: "another machine rotated the team key and this one waits for it" };
+  if (code === "device_replaced") {
+    return { state: "removed", reason: "this machine was signed in again elsewhere or reinstalled; this copy no longer syncs",
+      recovery: "If this copy should be the machine, run remote.sh reapprove <team>" };
+  }
   if (status === 401 || status === 410) return { state: "removed", reason: `the server answered ${said}: this device is no longer accepted` };
   if (status === 402 || status === 413 || status === 429 || /limit|quota/iu.test(code)) {
     return { state: "over_limit", reason: `the server answered ${said}` };
@@ -549,8 +559,8 @@ export function createSyncSupervisor({
       if (named?.state === "removed") {
         // Decision (2026-11-30): a device the server removed stops for good. The
         // engine is ended and no timer starts it again; reconnecting clears this.
-        entry.removed = { configMtime: mtimeOf(join(root, "teams", team, "config.json")) };
-        setState(entry, "removed", `removed by the server: ${named.reason}. Run remote.sh connect or pull to connect this machine again`);
+        entry.removed = { marks: rejoinMarks(root, team) };
+        setState(entry, "removed", `removed by the server: ${named.reason}. ${(named.recovery ?? `Run remote.sh connect or pull to connect this machine again`).replace("<team>", team)}`);
         terminate(entry);
         return;
       }
@@ -567,8 +577,9 @@ export function createSyncSupervisor({
       return;
     }
     if (entry.removed) {
-      // Only a reconnect (it rewrites the team config) puts this team back.
-      if (mtimeOf(join(root, "teams", team, "config.json")) === entry.removed.configMtime) { persist(entry); return; }
+      // A reconnect (it rewrites the team config) or a new approval of this
+      // device (reapprove rewrites run/device/device.json) puts this team back.
+      if (rejoinMarks(root, team) === entry.removed.marks) { persist(entry); return; }
       entry.removed = null; entry.failures = 0;
     }
     if (entry.state === "stopped" && entry.stopRequested) entry.stopRequested = false;
@@ -654,8 +665,8 @@ export function createSyncSupervisor({
     const facts = engineFacts(runDir, entry.team);
     const named = classifyRefusal(facts.refusal);
     if (named?.state === "removed") {
-      entry.removed = { configMtime: mtimeOf(join(root, "teams", entry.team, "config.json")) };
-      setState(entry, "removed", `removed by the server: ${named.reason}. Run remote.sh connect or pull to connect this machine again`);
+      entry.removed = { marks: rejoinMarks(root, entry.team) };
+      setState(entry, "removed", `removed by the server: ${named.reason}. ${(named.recovery ?? `Run remote.sh connect or pull to connect this machine again`).replace("<team>", entry.team)}`);
       return;
     }
     if (named) { entry.failures += 1; setState(entry, named.state, `${named.reason}; tried again at the next tick`); return; }
@@ -707,7 +718,7 @@ export function createSyncSupervisor({
       return;
     }
     if (entry.removed) {
-      if (mtimeOf(join(root, "teams", team, "config.json")) === entry.removed.configMtime) { persist(entry); return; }
+      if (rejoinMarks(root, team) === entry.removed.marks) { persist(entry); return; }
       entry.removed = null; entry.failures = 0;
     }
     if (entry.state === "awaiting_unlock") {

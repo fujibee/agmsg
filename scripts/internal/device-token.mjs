@@ -42,7 +42,7 @@ import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
   rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { homedir, userInfo } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -341,7 +341,13 @@ export async function tokenFor(endpoint, installDir, opts = {}) {
   let nonce = opts.nonce ?? null;
   if (!nonce) {
     const res = await post(`${audience}/v1/token/nonce`, { device_id: device.device_id }, fetchImpl);
-    if (res.status !== 200 || typeof res.json?.nonce !== "string") return failure(res, "bad_response");
+    if (res.status !== 200 || typeof res.json?.nonce !== "string") {
+      // A refusal of the device itself (revoked, replaced, expired) can come here,
+      // before the exchange: record it the same way so status names it.
+      const f = failure(res, "bad_response");
+      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null);
+      return f;
+    }
     nonce = res.json.nonce;
   }
   const sig = signNonce(installDir, audience, device.device_id, nonce);
@@ -481,8 +487,11 @@ function systemHostId(platform) {
 }
 
 // The OS user, by a value that survives a rename: the POSIX uid, or the
-// Windows user SID (`whoami /user`, one process). The SID only ever enters the
-// HMAC. Without one (whoami missing), the user name is the fallback.
+// Windows user SID (`whoami /user`, one process). It is worked out once and
+// stored in run/device/anchor-user; later runs reuse the stored value and never
+// ask again, so a lookup that fails later (whoami timing out, PATH) cannot give
+// the same install another anchor. If the first lookup finds no SID, a random
+// value is stored instead, like the host seed. The value only enters the HMAC.
 function windowsUserSid() {
   let out = "";
   try {
@@ -494,14 +503,27 @@ function windowsUserSid() {
   return /"(S-1-[0-9]+(?:-[0-9]+)+)"\s*$/.exec(out.trim())?.[1] ?? null;
 }
 
-function osUser() {
+const OS_USER_SHAPE = /^(uid:[0-9]+|sid:S-1-[0-9]+(?:-[0-9]+)+|seed:[0-9a-f]{32})$/;
+
+function osUser(installDir) {
+  const file = join(paths(installDir).dir, "anchor-user");
+  const stored = readFirstLine(file);
+  if (OS_USER_SHAPE.test(stored)) return stored;
+  let value;
   if (currentPlatform() === "win32") {
     const sid = windowsUserSid();
-    if (sid) return `sid:${sid}`;
+    value = sid ? `sid:${sid}` : `seed:${randomBytes(16).toString("hex")}`;
   } else if (typeof process.getuid === "function") {
-    return `uid:${process.getuid()}`;
+    value = `uid:${process.getuid()}`;
+  } else {
+    value = `seed:${randomBytes(16).toString("hex")}`;
   }
-  try { return `user:${userInfo().username}`; } catch { return "user:"; }
+  ensurePrivateDir(paths(installDir).dir);
+  // A stored value of the wrong shape (edited, truncated) is replaced.
+  if (existsSync(file)) writeAtomic(file, `${value}\n`); else writeOnce(file, `${value}\n`);
+  const back = readFirstLine(file);
+  if (!OS_USER_SHAPE.test(back)) throw new Error("the install anchor user record could not be stored");
+  return back;
 }
 
 function realOrSame(path) {
@@ -552,7 +574,7 @@ export function anchorPreimage(installDir) {
     host = driver ? usableInstanceId(process.env[HOST_INSTANCE_ENV[driver] ?? ""]) : systemHostId(platform);
     if (!host) host = mintSeed(installDir);
   }
-  return ["agmsg-install-anchor", 1, platform, host, osUser(), installScope(installDir)];
+  return ["agmsg-install-anchor", 1, platform, host, osUser(installDir), installScope(installDir)];
 }
 
 export function installAnchor(installDir, approvalOrigin, preimage = anchorPreimage(installDir)) {
@@ -572,8 +594,12 @@ export function envMarkers() {
     const [id, check, arg] = parts;
     if (!id || id.startsWith("#") || parts.length > 3) continue;
     if (!/^[a-z][a-z0-9-]*$/.test(id) || id.length > 32 || seen.includes(id)) continue;
-    if (check !== "dir" || !arg?.startsWith("/")) continue;
-    try { if (!statSync(arg).isDirectory()) continue; } catch { continue; }
+    if (check === "dir") {
+      if (!arg?.startsWith("/")) continue;
+      try { if (!statSync(arg).isDirectory()) continue; } catch { continue; }
+    } else if (check === "env") {
+      if (!/^[A-Z_][A-Z0-9_]*$/.test(arg ?? "") || !process.env[arg]) continue;
+    } else continue;
     seen.push(id);
   }
   return seen;
@@ -729,7 +755,7 @@ async function main(argv) {
       machineName: pick("--machine") ?? null,
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
     });
-    if (r.status !== "ok") { out(r); process.exit(1); }
+    if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(1); }
     out(r.body);
   } else if (command === "sign-epoch") {
     // sign-epoch <team_id> <epoch> <key_id> <snapshot-file>

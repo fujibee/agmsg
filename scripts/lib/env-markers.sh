@@ -30,6 +30,12 @@ agmsg_env_markers() {
     case "$seen" in *" $id "*) continue ;; esac
     case "$check" in
       dir) case "$arg" in /*) [ -d "$arg" ] || continue ;; *) continue ;; esac ;;
+      env)
+        # A variable name of the plain alphabet only; set and non-empty. The
+        # value is never printed or sent.
+        case "$arg" in [ABCDEFGHIJKLMNOPQRSTUVWXYZ_]*) ;; *) continue ;; esac
+        case "$arg" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*) continue ;; esac
+        [ -n "${!arg:-}" ] || continue ;;
       *) continue ;;
     esac
     seen="$seen$id "
