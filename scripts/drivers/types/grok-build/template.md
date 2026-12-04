@@ -14,5 +14,7 @@ For `mode turn|monitor|off`, run `delivery.sh set <mode> __AGENT_TYPE__ "$(pwd)"
 <!-- /agmsg:slot mode -->
 
 <!-- agmsg:slot always-on -->
-Grok Build on an always-on host (grokbot): wake through agmsgd, whose grok channel delivers into the session (`agmsg delivery agmsgd --type grok-build --project "$(pwd)"`, no question to the user). Keep-alive: `agmsg daemon enable` picks the way (an existing unit, then a system unit when root with systemd, then the user manager, then a printed scheduler line). Delivery stays as the type allows; do not ask.
+On the Grok Bot host (`where.sh` says `terminal=grokbot`): the member name is the agent's own name (`grokbot`), delivery stays `off` (nothing can push into a Grok Bot session), and the host's 5-minute routine is both the wake and the keep-alive: it runs `agmsg daemon start` (agmsgd has no service manager here; it comes back only when the routine or a session start runs this), then `inbox.sh <team> <member>`. No delivery choice is put to the user there.
+
+Grok Build on another always-on host: wake through agmsgd, whose grok channel delivers into the session (`agmsg delivery agmsgd --type grok-build --project "$(pwd)"`, no question to the user). Keep-alive: `agmsg daemon enable` picks the way (an existing unit, then a system unit when root with systemd, then the user manager, then a printed scheduler line). Delivery stays as the type allows; do not ask.
 <!-- /agmsg:slot always-on -->
