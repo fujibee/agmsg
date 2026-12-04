@@ -55,6 +55,16 @@ import { appendFileSync } from 'node:fs';
 const [cmd, ...args] = process.argv.slice(2);
 appendFileSync(process.env.FAKE_LOG, JSON.stringify([cmd, ...args]) + '\\n');
 if (cmd === 'keys') process.stdout.write(JSON.stringify({ device_recipient: '${RECIPIENT}', device_sign_key: '${SIGN_KEY}' }));
+else if (cmd === 'code-body') {
+  // The one device-code body builder (device-token.mjs code-body): keys, machine,
+  // team, and env_markers only when the server lists env-markers.
+  const opt = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : undefined; };
+  const features = (opt('--features') ?? '').split(/\\s+/).filter(Boolean);
+  const body = { client_id: 'agmsg-cli', machine_name: opt('--machine') ?? 'machine', device_recipient: '${RECIPIENT}', device_sign_key: '${SIGN_KEY}' };
+  if (opt('--team')) body.team_ids = [opt('--team')];
+  if (features.includes('env-markers')) body.env_markers = [];
+  process.stdout.write(JSON.stringify(body));
+}
 else if (cmd === 'adopt') { if (process.env.FAKE_ADOPT) { process.stdout.write(process.env.FAKE_ADOPT); process.exit(1); } }
 else if (cmd === 'sign-grant') process.stdout.write(JSON.stringify({ status: 'ok', body: { client_id: 'agmsg-cli', device_id: 'dev-old', nonce: 'n-9', audience: args[0], team_ids: args.slice(1), sig: 'SIG' } }));
 else process.exit(2);
