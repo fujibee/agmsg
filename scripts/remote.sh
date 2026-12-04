@@ -3902,21 +3902,23 @@ cmd_connect() {
   # the team's key reached the server (a failed configure, a dropped upload): the
   # same line finishes it. Without this, the team now holds a key of its own, so the
   # rerun would keep it on the manual key and the server would never get one.
-  # It is finished only toward the same server: the --endpoint given names either the
-  # data endpoint or the control origin the first run used (agmsg cloud's api and sync
-  # entries both name it), and --device-endpoint, when given, names that control
-  # origin. Another address is a different connect and never reaches the first one.
+  # It is finished only toward the same destination: the --endpoint given is exactly
+  # the data endpoint or the control origin the first run used (agmsg cloud's api and
+  # sync entries both name it), and --device-endpoint, when given, is that control
+  # origin. Any other address, another path on the same host included, is a different
+  # connect and never reaches the first one.
   # A binding that exists must be live and at that data endpoint.
   if [ -e "$escrow_pending" ] && [ "$e2ee" -eq 0 ] && [ "$plain" -eq 0 ]; then
     if ! _remote_escrow_pending_read "$escrow_pending"; then
-      echo "agmsg: note: the record of an unfinished connect ($escrow_pending) cannot be read, so it is not used; this connect runs as if there were none." >&2
+      # Stopped, not guessed past: the team chose escrow, and running on without the
+      # record would take the manual-key (or plain) path for a team that already has
+      # its key. Stated stop with cause and recovery (class B, koit 11-04).
+      echo "agmsg: the record of this team's unfinished connect ($escrow_pending) cannot be read; nothing was sent." >&2
+      echo "agmsg: to go on, remove that file and run the line again with --e2ee: the team then keeps its own key, and another machine needs that key by hand (key.sh handoff)." >&2
+      exit 1
     else
-      local given_origin pending_data_origin pending_control_origin
-      given_origin="$(_remote_endpoint_origin "$endpoint")"
-      pending_data_origin="$(_remote_endpoint_origin "$REMOTE_ESCROW_PENDING_DATA")"
-      pending_control_origin="$(_remote_endpoint_origin "$REMOTE_ESCROW_PENDING_CONTROL")"
-      if { [ "$given_origin" = "$pending_data_origin" ] || [ "$given_origin" = "$pending_control_origin" ]; } \
-         && { [ -z "$device_endpoint_arg" ] || [ "$(_remote_endpoint_origin "$device_endpoint_arg")" = "$pending_control_origin" ]; } \
+      if { [ "$endpoint" = "${REMOTE_ESCROW_PENDING_DATA%/}" ] || [ "$endpoint" = "${REMOTE_ESCROW_PENDING_CONTROL%/}" ]; } \
+         && { [ -z "$device_endpoint_arg" ] || [ "$device_endpoint_arg" = "${REMOTE_ESCROW_PENDING_CONTROL%/}" ]; } \
          && { [ -z "$live_endpoint" ] || [ "$live_endpoint" = "null" ] \
               || { [ "${live_endpoint%/}" = "${REMOTE_ESCROW_PENDING_DATA%/}" ] \
                    && { [ -z "$live_disconnected" ] || [ "$live_disconnected" = "null" ]; }; }; } \
