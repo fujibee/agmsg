@@ -190,6 +190,61 @@ ESCROW_FEATURES="device-approval,key-escrow"
   stop_engine testteam
 }
 
+@test "escrow connect: a connect that stopped before its registration is finished by the same line, on the escrow path" {
+  skip_if_no_age
+  # The key is minted, then the registration fails: no binding yet, but the team
+  # already holds a key of its own.
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_CONNECT_STATUS=500
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  [ "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" != "" ]
+  [ "$(jq -r '.remote_binding.endpoint // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "" ]
+  curl -sS "$ENDPOINT/_test/connect-status?value=" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "finishing the connect"
+  lacks "$output" "stays on the manual key"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 1 ]
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam" ]
+  stop_engine testteam
+}
+
+@test "escrow connect: an unfinished connect is not finished toward another address" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  # Same server, another origin string: to the client it is a different address.
+  local other="${ENDPOINT/127.0.0.1/localhost}"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$other" testteam
+  lacks "$output" "finishing the connect"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
+  # the record is kept for the line that names the first address
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam" ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "finishing the connect"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 1 ]
+  stop_engine testteam
+}
+
+@test "escrow connect: an unreadable record of an unfinished connect is said and not used" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  local rec="$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam"
+  [ "$(head -n 1 "$rec")" = "escrow-pending-v1" ]
+  # truncated: the history line is gone, so the start point cannot be known
+  head -n 3 "$rec" > "$rec.cut" && mv "$rec.cut" "$rec"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  has "$output" "cannot be read, so it is not used"
+  lacks "$output" "finishing the connect"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length')" = 0 ]
+}
+
 @test "escrow connect: an expired access token is replaced once by the shell's own requests, and the command still succeeds" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_AUTHZ_EXPIRE_FIRST=1

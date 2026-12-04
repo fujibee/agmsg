@@ -951,13 +951,59 @@ _remote_device_pending_file() {
 }
 
 # _remote_escrow_pending_file <team> -> the record of a connect that chose key escrow
-# and has not yet sent the team's key to the server. Written before the steps that
-# can stop (configure, key upload), removed once the key is on the server. While it
-# is there, the same connect line finishes those steps instead of treating the team
-# as one with its own manual key. One line: the push position the first run took
-# ("" when it sends history).
+# and has not yet sent the team's key to the server. Written right after the
+# approval, before the steps that can stop (key mint, registration, configure, key
+# upload); removed once the key is on the server. While it is there, the same
+# connect line finishes those steps instead of treating the team as one with its
+# own manual key. Four lines:
+#   escrow-pending-v1
+#   <data endpoint>      where the registration and the key go
+#   <control origin>     where this machine was approved
+#   all | from:<pos>     the push start the first run took
 _remote_escrow_pending_file() {
   printf '%s' "$CRED_ROOT/escrow-pending.$1"
+}
+
+# _remote_escrow_pending_write <file> <data endpoint> <control origin> <history pos>
+# A record that cannot be written is said and the connect goes on: the only loss is
+# that a later stop cannot be finished by running the line again.
+_remote_escrow_pending_write() {
+  local file="$1" tmp history
+  if [ -n "$4" ]; then history="from:$4"; else history="all"; fi
+  tmp="$file.tmp.$$"
+  if mkdir -p "$CRED_ROOT" 2>/dev/null \
+     && ( umask 077; printf 'escrow-pending-v1\n%s\n%s\n%s\n' "${2%/}" "${3%/}" "$history" > "$tmp" ) 2>/dev/null \
+     && mv -f "$tmp" "$file" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  echo "agmsg: note: could not record this connect's progress ($file); if it stops before the team key reaches the server, running it again will not finish it." >&2
+  return 0
+}
+
+# _remote_escrow_pending_read <file> -> sets REMOTE_ESCROW_PENDING_DATA,
+# REMOTE_ESCROW_PENDING_CONTROL and REMOTE_ESCROW_PENDING_HISTORY ("all" or the
+# position). Returns 1 when the record is missing, unreadable or not exactly the
+# shape _remote_escrow_pending_write makes; nothing is guessed from a partial one.
+_remote_escrow_pending_read() {
+  local file="$1" magic data control history extra
+  REMOTE_ESCROW_PENDING_DATA="" REMOTE_ESCROW_PENDING_CONTROL="" REMOTE_ESCROW_PENDING_HISTORY=""
+  [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || return 1
+  {
+    IFS= read -r magic && IFS= read -r data && IFS= read -r control && IFS= read -r history || return 1
+    ! IFS= read -r extra || return 1
+  } < "$file" || return 1
+  [ "$magic" = "escrow-pending-v1" ] || return 1
+  case "$data" in http://?*|https://?*) ;; *) return 1 ;; esac
+  case "$control" in http://?*|https://?*) ;; *) return 1 ;; esac
+  case "$history" in
+    all) REMOTE_ESCROW_PENDING_HISTORY="all" ;;
+    from:?*) REMOTE_ESCROW_PENDING_HISTORY="${history#from:}" ;;
+    *) return 1 ;;
+  esac
+  REMOTE_ESCROW_PENDING_DATA="$data"
+  REMOTE_ESCROW_PENDING_CONTROL="$control"
+  return 0
 }
 
 # _remote_device_pending_write <file> <address> <position> <activated>
@@ -3856,11 +3902,28 @@ cmd_connect() {
   # the team's key reached the server (a failed configure, a dropped upload): the
   # same line finishes it. Without this, the team now holds a key of its own, so the
   # rerun would keep it on the manual key and the server would never get one.
-  if [ -f "$escrow_pending" ] && [ "$e2ee" -eq 0 ] && [ "$plain" -eq 0 ] \
-     && [ -n "$live_endpoint" ] && [ "$live_endpoint" != "null" ] \
-     && { [ -z "$live_disconnected" ] || [ "$live_disconnected" = "null" ]; } \
-     && _remote_has_device "$live_endpoint"; then
-    resume_escrow=1
+  # It is finished only toward the same server: the --endpoint given names either the
+  # data endpoint or the control origin the first run used (agmsg cloud's api and sync
+  # entries both name it), and --device-endpoint, when given, names that control
+  # origin. Another address is a different connect and never reaches the first one.
+  # A binding that exists must be live and at that data endpoint.
+  if [ -e "$escrow_pending" ] && [ "$e2ee" -eq 0 ] && [ "$plain" -eq 0 ]; then
+    if ! _remote_escrow_pending_read "$escrow_pending"; then
+      echo "agmsg: note: the record of an unfinished connect ($escrow_pending) cannot be read, so it is not used; this connect runs as if there were none." >&2
+    else
+      local given_origin pending_data_origin pending_control_origin
+      given_origin="$(_remote_endpoint_origin "$endpoint")"
+      pending_data_origin="$(_remote_endpoint_origin "$REMOTE_ESCROW_PENDING_DATA")"
+      pending_control_origin="$(_remote_endpoint_origin "$REMOTE_ESCROW_PENDING_CONTROL")"
+      if { [ "$given_origin" = "$pending_data_origin" ] || [ "$given_origin" = "$pending_control_origin" ]; } \
+         && { [ -z "$device_endpoint_arg" ] || [ "$(_remote_endpoint_origin "$device_endpoint_arg")" = "$pending_control_origin" ]; } \
+         && { [ -z "$live_endpoint" ] || [ "$live_endpoint" = "null" ] \
+              || { [ "${live_endpoint%/}" = "${REMOTE_ESCROW_PENDING_DATA%/}" ] \
+                   && { [ -z "$live_disconnected" ] || [ "$live_disconnected" = "null" ]; }; }; } \
+         && _remote_has_device "$REMOTE_ESCROW_PENDING_DATA"; then
+        resume_escrow=1
+      fi
+    fi
   fi
   # A device already approved for this address is used (Bearer, no health check)
   # even when a core-only run was launched with --endpoint at the data host
@@ -3870,13 +3933,15 @@ cmd_connect() {
     use_device=1
     escrow=1
     device_approved=1
-    endpoint="${live_endpoint%/}"
-    device_origin="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
-    { [ -n "$device_origin" ] && [ "$device_origin" != "null" ]; } || device_origin="$endpoint"
+    endpoint="${REMOTE_ESCROW_PENDING_DATA%/}"
+    device_origin="${REMOTE_ESCROW_PENDING_CONTROL%/}"
     # The push starts where the first run said it would, so a message written since
-    # (a hello after the stop) is still sent.
-    history_pos="$(head -n 1 "$escrow_pending" 2>/dev/null || true)"
-    if [ -n "$history_pos" ]; then with_history=0; else with_history=1; fi
+    # (a hello after the stop) is still sent, and nothing older than that is.
+    if [ "$REMOTE_ESCROW_PENDING_HISTORY" = all ]; then
+      with_history=1 history_pos=""
+    else
+      with_history=0 history_pos="$REMOTE_ESCROW_PENDING_HISTORY"
+    fi
     _remote_escrow_need_age "$endpoint" "$team" "$with_history" || exit 1
     echo "Team '$team' is connected, but its key has not reached the server yet; finishing the connect." >&2
   elif _remote_has_device "$endpoint" || _remote_server_lists_feature "$endpoint" device-approval; then
@@ -3934,8 +3999,7 @@ cmd_connect() {
     e2ee=1
     echo "This server keeps a wrapped copy of the team key, so another machine can join without a hand-carried key." >&2
     if [ "$resume_escrow" -eq 0 ]; then
-      mkdir -p "$CRED_ROOT" && ( umask 077; printf '%s\n' "$history_pos" > "$escrow_pending" ) || {
-        echo "agmsg: could not record that this connect uses key escrow ($escrow_pending); nothing was sent." >&2; exit 1; }
+      _remote_escrow_pending_write "$escrow_pending" "$endpoint" "$device_origin" "$history_pos"
     fi
   fi
   key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
