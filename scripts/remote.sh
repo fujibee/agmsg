@@ -5887,10 +5887,28 @@ cmd_fetch() {
   # shellcheck disable=SC2064
   trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN"); rm -f $(printf '%q' "$out") $(printf '%q' "$err")" EXIT
 
+  local key_reason=""
   if [ "$keys" -eq 1 ]; then
-    # Failure here is not the end: the round trip below fails the same way when
-    # the server cannot be reached, and says so.
-    bash "$SCRIPT_DIR/remote.sh" escrow-sync "$team" --fetch >/dev/null 2>>"$err" || true
+    # A team pulled before any machine had put its key on the server holds no
+    # key here at all. The key is taken from the server's copy as soon as it is
+    # there, so such a team unlocks by itself on a later tick. Checked from the
+    # team config alone (no process), so a team that holds its key pays nothing.
+    local key_id kerr
+    key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
+    if { [ -z "$key_id" ] || [ "$key_id" = "null" ] \
+         || [ ! -r "$CONNECTION_ROOT/run/remote-credentials/$team/keys/$key_id.key" ]; } \
+       && [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ]; then
+      kerr="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-kerr.XXXXXX")"
+      if ! bash "$SCRIPT_DIR/remote.sh" escrow-install "$team" >/dev/null 2>"$kerr"; then
+        while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || key_reason="$line"; done < "$kerr"
+        key_reason="${key_reason#agmsg: }"; key_reason="${key_reason%.}"
+      fi
+      rm -f "$kerr"
+    else
+      # Failure here is not the end: the round trip below fails the same way when
+      # the server cannot be reached, and says so.
+      bash "$SCRIPT_DIR/remote.sh" escrow-sync "$team" --fetch >/dev/null 2>>"$err" || true
+    fi
   fi
   bash "$SCRIPT_DIR/remote-sync.sh" once --team "$team" ${bound:+--max-seconds "$bound"} >"$out" 2>>"$err" || rc=$?
 
@@ -5902,6 +5920,11 @@ cmd_fetch() {
     # A capability address never belongs in a reason: whatever carries one is cut.
     case "$reason" in *agsy_*) reason="${reason%%agsy_*}(address withheld)" ;; esac
     [ -n "$reason" ] || reason="the round trip failed (exit $rc)"
+    # A team with no key yet: say why the key is not here, not only that the
+    # round trip had nothing to work with.
+    if [ "$rc" -eq 12 ] && [ -n "$key_reason" ]; then
+      reason="no team key on this machine yet ($(printf '%.160s' "$key_reason")); it is tried again at the next fetch"
+    fi
     echo "agmsg: fetch of team '$team' failed: $reason" >&2
     # 14: past --bound. 12: the team has no sync configuration yet (a supervisor reads that as awaiting_unlock).
     if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ]; then exit "$rc"; fi
