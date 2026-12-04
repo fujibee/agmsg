@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # A team that syncs on demand (`remote.sh sync-mode <team> fetch`) has no engine:
 # send and inbox run one bounded round trip themselves. This is the shared part.
-# Everything here is a shell builtin except the one `remote.sh fetch` call.
+# Everything here is a shell builtin except the `remote.sh fetch` call (twice at
+# most, when another fetch of the team was running) and a `sleep` a second while
+# waiting for that one.
 
 _AGMSG_FETCH_TEAM_SRC="${BASH_SOURCE[0]:-$0}"
 case "$_AGMSG_FETCH_TEAM_SRC" in */*) _AGMSG_FETCH_TEAM_DIR="${_AGMSG_FETCH_TEAM_SRC%/*}" ;; *) _AGMSG_FETCH_TEAM_DIR=. ;; esac
@@ -14,6 +16,18 @@ agmsg_team_syncs_on_demand() {
   [ "${mode%$'\r'}" = fetch ]
 }
 
+# agmsg_fetch_lock_live <lock-file> -> 0 while the lock names a process that is
+# still running (builtins only: the pid read from the lock's JSON, then kill -0).
+# A lock whose holder is gone is stale; remote.sh fetch replaces it itself.
+agmsg_fetch_lock_live() {
+  local doc="" pid=""
+  [ -f "$1" ] || return 1
+  IFS= read -r doc < "$1" 2>/dev/null || [ -n "$doc" ] || return 1
+  [[ "$doc" =~ \"pid\":([0-9]+) ]] || return 1
+  pid="${BASH_REMATCH[1]}"
+  kill -0 "$pid" 2>/dev/null
+}
+
 # agmsg_fetch_round <team> <seconds>
 # One bounded round trip. Sets AGMSG_FETCH_REASON (one line, no address). Returns 0
 # only when the round trip finished AND the store itself reports nothing left
@@ -22,10 +36,25 @@ agmsg_team_syncs_on_demand() {
 # with the reason.
 agmsg_fetch_round() {
   local team="$1" seconds="$2" remote="$_AGMSG_FETCH_TEAM_DIR/../remote.sh" out="" err_file rc=0 line=""
+  local root="${AGMSG_SYNC_CONNECTION_DIR:-$_AGMSG_FETCH_TEAM_DIR/../..}" started="$SECONDS" left
   AGMSG_FETCH_REASON=""
   [ -f "$remote" ] || { AGMSG_FETCH_REASON="remote.sh is not installed here"; return 1; }
   err_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-round.XXXXXX")" || { AGMSG_FETCH_REASON="no temporary file could be made"; return 1; }
   out="$(bash "$remote" fetch "$team" --bound "$seconds" --no-keys 2>"$err_file")" || rc=$?
+  # Another fetch of this team (agmsgd's tick, another seat) holds the team's
+  # fetch lock: wait, within this call's own bound, for it to finish, then run
+  # this round trip once. One `sleep` a second while waiting, never past the
+  # bound; nothing extra runs when the lock was free.
+  if [ "$rc" -eq 75 ]; then
+    while agmsg_fetch_lock_live "$root/run/remote-fetch.$team.lock" && [ $((SECONDS - started)) -lt "$seconds" ]; do
+      sleep 1
+    done
+    left=$((seconds - (SECONDS - started)))
+    if [ "$left" -ge 1 ]; then
+      rc=0
+      out="$(bash "$remote" fetch "$team" --bound "$left" --no-keys 2>"$err_file")" || rc=$?
+    fi
+  fi
   while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || AGMSG_FETCH_REASON="$line"; done < "$err_file"
   rm -f "$err_file"
   AGMSG_FETCH_REASON="${AGMSG_FETCH_REASON#agmsg: }"

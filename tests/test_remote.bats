@@ -4463,18 +4463,45 @@ pushed_with() {
 @test "send on a fetch team is queued, not sent, while another fetch holds the team" {
   fetch_team
   hold_fetch_lock
-  run bash "$SCRIPTS/send.sh" testteam alice bob "behind a busy fetch"
+  AGMSG_SEND_FETCH_SECONDS=2 run bash "$SCRIPTS/send.sh" testteam alice bob "behind a busy fetch"
   release_holder
   [ "$status" -eq 0 ]
   grep -qF "queued on this machine, not sent yet: another fetch of this team is running" <<<"$output"
   [ "${output#*"(on the server)"}" = "$output" ]
 }
 
+@test "send on a fetch team waits for a running fetch that ends within its bound, then sends" {
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 2\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  AGMSG_SEND_FETCH_SECONDS=8 run bash "$SCRIPTS/send.sh" testteam alice bob "after the other fetch"
+  wait "$HOLDER" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  grep -qF "(on the server)" <<<"$output"
+  [ "$(pushed_with "after the other fetch")" -eq 1 ]
+}
+
+@test "send on a fetch team does not wait on a lock whose holder is gone" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf '{"format":1,"team":"testteam","pid":999999,"token":"stale","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  SECONDS=0
+  AGMSG_SEND_FETCH_SECONDS=8 run bash "$SCRIPTS/send.sh" testteam alice bob "past a stale lock"
+  [ "$status" -eq 0 ]
+  grep -qF "(on the server)" <<<"$output"
+  [ "$SECONDS" -lt 6 ]
+}
+
 @test "inbox on a fetch team behind a busy fetch shows what it has with the stated line" {
   fetch_team
   bash "$SCRIPTS/send.sh" testteam bob alice "already here" >/dev/null
   hold_fetch_lock
-  run bash "$SCRIPTS/inbox.sh" testteam alice
+  AGMSG_INBOX_FETCH_SECONDS=2 run bash "$SCRIPTS/inbox.sh" testteam alice
   release_holder
   [ "$status" -eq 0 ]
   grep -qF "could not reach the server (another fetch of this team is running)" <<<"$output"
@@ -4484,7 +4511,7 @@ pushed_with() {
 @test "inbox on a fetch team with nothing unread still says it could not reach the server" {
   fetch_team
   hold_fetch_lock
-  run bash "$SCRIPTS/inbox.sh" testteam alice
+  AGMSG_INBOX_FETCH_SECONDS=2 run bash "$SCRIPTS/inbox.sh" testteam alice
   release_holder
   [ "$status" -eq 0 ]
   grep -qF "could not reach the server (another fetch of this team is running)" <<<"$output"
