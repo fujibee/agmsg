@@ -5901,7 +5901,7 @@ cmd_fetch() {
       kerr="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-kerr.XXXXXX")"
       if ! bash "$SCRIPT_DIR/remote.sh" escrow-install "$team" >/dev/null 2>"$kerr"; then
         while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || key_reason="$line"; done < "$kerr"
-        key_reason="${key_reason#agmsg: }"
+        key_reason="${key_reason#agmsg: }"; key_reason="${key_reason%.}"
       fi
       rm -f "$kerr"
     else
