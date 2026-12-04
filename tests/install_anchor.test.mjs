@@ -690,3 +690,37 @@ test("env markers: no list file -> none", async () => {
 test("env markers: the real shipped list never reports a path or value, ids only", () => {
   for (const id of envMarkers()) assert.match(id, /^[a-z][a-z0-9-]{0,31}$/);
 });
+
+// -- Windows OS user: the SID, so a renamed account stays the same machine --------------------------
+
+const SID_A = "S-1-5-21-1004336348-1177238915-682003330-1001";
+const SID_B = "S-1-5-21-1004336348-1177238915-682003330-1002";
+const whoami = (name, sid) => `"desktop-1\\\\${name}","${sid}"\r\n`;
+function onWindowsHost(files, fn) {
+  return withEnv({ AGMSG_TEST_HOST_ROOT: hostRoot(files), AGMSG_TEST_PLATFORM: "win32", WSL_DISTRO_NAME: undefined }, fn);
+}
+
+test("windows user: the SID is the OS user, so a renamed account (same SID) keeps its anchor", () => {
+  const dir = tmp();
+  const before = onWindowsHost({ "whoami-user.csv": whoami("alice", SID_A) }, () => anchorPreimage(dir));
+  const after = onWindowsHost({ "whoami-user.csv": whoami("alice-renamed", SID_A) }, () => anchorPreimage(dir));
+  assert.equal(before[4], `sid:${SID_A}`);
+  assert.deepEqual(after, before);
+});
+
+test("windows user: another account (another SID) on the same install path is another anchor", () => {
+  const dir = tmp();
+  const a = onWindowsHost({ "whoami-user.csv": whoami("alice", SID_A) }, () => installAnchor(dir, "https://api.agmsg.cloud"));
+  const b = onWindowsHost({ "whoami-user.csv": whoami("bob", SID_B) }, () => installAnchor(dir, "https://api.agmsg.cloud"));
+  assert.notEqual(a, b);
+});
+
+test("windows user: with no whoami answer the user name is the fallback, and the SID never appears in the body", async () => {
+  const dir = tmp();
+  const pre = onWindowsHost({}, () => anchorPreimage(dir));
+  assert.match(pre[4], /^user:/);
+  const r = await onWindowsHost({ "whoami-user.csv": whoami("alice", SID_A) },
+    () => fullCodeBody(dir, "https://api.agmsg.cloud", { features: ["machine-anchor"] }));
+  assert.equal(r.status, "ok");
+  assert.ok(!JSON.stringify(r.body).includes(SID_A));
+});

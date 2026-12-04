@@ -480,8 +480,27 @@ function systemHostId(platform) {
   return null;
 }
 
+// The OS user, by a value that survives a rename: the POSIX uid, or the
+// Windows user SID (`whoami /user`, one process). The SID only ever enters the
+// HMAC. Without one (whoami missing), the user name is the fallback.
+function windowsUserSid() {
+  let out = "";
+  try {
+    out = process.env.AGMSG_TEST_HOST_ROOT
+      ? readFileSync(hostPath("whoami-user.csv"), "utf8")
+      : execFileSync("whoami", ["/user", "/fo", "csv", "/nh"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, windowsHide: true });
+  } catch { return null; }
+  return /"(S-1-[0-9]+(?:-[0-9]+)+)"\s*$/.exec(out.trim())?.[1] ?? null;
+}
+
 function osUser() {
-  if (typeof process.getuid === "function") return `uid:${process.getuid()}`;
+  if (currentPlatform() === "win32") {
+    const sid = windowsUserSid();
+    if (sid) return `sid:${sid}`;
+  } else if (typeof process.getuid === "function") {
+    return `uid:${process.getuid()}`;
+  }
   try { return `user:${userInfo().username}`; } catch { return "user:"; }
 }
 
