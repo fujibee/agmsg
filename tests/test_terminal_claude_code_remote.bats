@@ -103,9 +103,10 @@ _backup_fixture() {   # a real install's layout: db/teams/run are symlinks
 }
 
 _device_fixture() {   # the 1.10 device records a server's approval binds
-  mkdir -p "$SKILL_DIR/run/device"
-  echo device-age-key > "$SKILL_DIR/run/device/age.key"
-  echo '{"id":"dev"}' > "$SKILL_DIR/run/device/device.json"
+  # Real keys, minted by the same module the approval path uses.
+  AGMSG_INSTALL_DIR="$SKILL_DIR" node "$SCRIPTS/internal/device-token.mjs" keys > "$BATS_TEST_TMPDIR/keys-before.json"
+  echo '{"devices":{"https://api.example":"dev-1"}}' > "$SKILL_DIR/run/device/device.json"
+  echo '{"access_token":"t","expires_at":"2099-01-01T00:00:00Z"}' > "$SKILL_DIR/run/device/token.0123456789abcdef.json"
   echo duet-host > "$SKILL_DIR/run/device-machine-name"
   echo grant > "$SKILL_DIR/run/device-grants"
   echo fetch > "$SKILL_DIR/run/remote-sync.duetteam.mode"
@@ -115,7 +116,10 @@ _device_fixture() {   # the 1.10 device records a server's approval binds
   echo 1234 > "$SKILL_DIR/run/remote-sync.duetteam.pid"
   echo lock > "$SKILL_DIR/run/remote-fetch.duetteam.lock"
   echo session > "$SKILL_DIR/run/actas.a__b.session"
-  chmod -R go-rwx "$SKILL_DIR/run/device"
+  # As if the keys had passed through a mode-644 place: restore must make
+  # them private again, not rely on the archived modes.
+  chmod -R a+rX "$SKILL_DIR/run/device"
+  chmod 644 "$SKILL_DIR/run/device-grants" "$SKILL_DIR/run/remote-sync.duetteam.ca.json"
 }
 
 @test "backup+restore: the device keys and durable run/ records come back on a rebuilt container; per-process records do not" {
@@ -141,8 +145,13 @@ _device_fixture() {   # the 1.10 device records a server's approval binds
   run bash "$SCRIPTS/drivers/terminals/claude-code-remote/restore.sh" "$dest"
   [ "$status" -eq 0 ]
 
-  [ "$(cat "$SKILL_DIR/run/device/age.key")" = "device-age-key" ]
-  [ "$(cat "$SKILL_DIR/run/device/device.json")" = '{"id":"dev"}' ]
+  # Same key set after the rebuild: the module reads back the same public keys.
+  AGMSG_INSTALL_DIR="$SKILL_DIR" node "$SCRIPTS/internal/device-token.mjs" keys > "$BATS_TEST_TMPDIR/keys-after.json"
+  [ -s "$BATS_TEST_TMPDIR/keys-before.json" ]
+  cmp "$BATS_TEST_TMPDIR/keys-before.json" "$BATS_TEST_TMPDIR/keys-after.json"
+  [ -f "$SKILL_DIR/run/device/sign.key" ] && [ -f "$SKILL_DIR/run/device/age.key" ]
+  [ "$(cat "$SKILL_DIR/run/device/device.json")" = '{"devices":{"https://api.example":"dev-1"}}' ]
+  [ -f "$SKILL_DIR/run/device/token.0123456789abcdef.json" ]
   [ "$(cat "$SKILL_DIR/run/device-machine-name")" = "duet-host" ]
   [ "$(cat "$SKILL_DIR/run/device-grants")" = "grant" ]
   [ "$(cat "$SKILL_DIR/run/remote-sync.duetteam.mode")" = "fetch" ]
@@ -152,7 +161,7 @@ _device_fixture() {   # the 1.10 device records a server's approval binds
   [ ! -e "$SKILL_DIR/run/remote-fetch.duetteam.lock" ]
   [ ! -e "$SKILL_DIR/run/actas.a__b.session" ]
   # Keys are private again after the trip through a mode-644 mount.
-  for p in "$SKILL_DIR/run/device" "$SKILL_DIR/run/device/age.key" "$SKILL_DIR/run/device-grants" "$SKILL_DIR/run/remote-sync.duetteam.ca.json"; do
+  for p in "$SKILL_DIR/run/device" "$SKILL_DIR/run/device/age.key" "$SKILL_DIR/run/device/sign.key" "$SKILL_DIR/run/device/token.0123456789abcdef.json" "$SKILL_DIR/run/device-grants" "$SKILL_DIR/run/remote-sync.duetteam.ca.json"; do
     m="$(stat -c '%a' "$p" 2>/dev/null || stat -f '%OLp' "$p" 2>/dev/null)"
     case "$m" in *00) ;; *) echo "$p mode $m"; false ;; esac
   done

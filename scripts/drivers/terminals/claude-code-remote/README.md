@@ -97,7 +97,34 @@ container is the same machine to the server (no new approval, no second
 slot); without them it would be a new one. On `/mnt/project-files` every file
 reads back mode 644, so anyone who can read this project's files can read
 these keys. agmsg cannot narrow that on the mount; `restore.sh` makes the
-restored copies under `/root` private again. `restore.sh` checks `sqlite3` is installed first, copies everything
+restored copies under `/root` private again.
+
+What a restore is, and is not:
+
+- **It brings back this machine, once.** Restore after the old container is
+  gone (a rebuild or a move). The restored install is the same device to the
+  server: same device id, keys, cached token and machine name, same member in
+  each team, the same slot. No new approval.
+- **Not a second machine.** Restoring the same backup into a second container
+  while the first still runs, or into two containers, gives two copies of one
+  device: the server cannot tell them apart, both act as the same member, and
+  their local stores and read marks drift apart. agmsg does not detect this.
+  Keep one running copy. To add a second Duet agent, do not restore: install
+  fresh and approve it; it gets its own device and slot.
+- **Revoked or released since the backup.** If the owner removed this machine
+  in the console, or it went unused for 90 days and was released, the
+  restored keys are refused at their next token exchange (the restore cannot
+  bring back an approval). `remote.sh status` says so; recovery is to connect
+  again, which asks for a new approval and takes a slot under the plan as it
+  is then.
+- **Older than later changes.** A backup holds what was true when it was
+  taken. Team keys rotated afterwards come back from the server's copy
+  (escrow teams) on the next fetch, or need a key handoff from another member
+  (teams with keys held on devices only); a team joined or connected after the
+  backup is missing and needs `pull` again. Back up again after `connect`,
+  `join`, `pull` or a key change.
+- **Nothing else moves.** Other machines (laptops, other agents) and the
+  org's slot counts are untouched by a backup or a restore. `restore.sh` checks `sqlite3` is installed first, copies everything
 back, then `chmod -R go-rwx` the restored state so the credential and trust
 directories are not left group/other-readable the way the FUSE mount would
 otherwise force them to be. Restore is for the SAME member on the SAME
