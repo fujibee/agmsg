@@ -1619,6 +1619,61 @@ _duet_backup_under_base() {   # <home-name> <key text>
   [ ! -e "$SK/run/duet-restore-incomplete" ]
 }
 
+# The dots marker: recorded at install from the start text (--terminal dots), read from
+# run/install-terminal by both readers of drivers/env-markers.conf.
+_markers_of() {   # <skill dir> -> "<bash reader>|<node reader>"
+  local sk="$1" b n
+  b="$(bash -c ". '$sk/scripts/lib/env-markers.sh'; agmsg_env_markers" | tr '\n' ',')"
+  n="$(node -e "import('$sk/scripts/internal/device-token.mjs').then(m => console.log(m.envMarkers().join(',') + (m.envMarkers().length ? ',' : '')))")"
+  printf '%s|%s\n' "$b" "$n"
+}
+
+@test "install --terminal dots: the terminal is recorded and both marker readers say dots; without the flag neither does" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+  # a start text without the line: no record, no marker
+  local plain="$BATS_TEST_TMPDIR/plain"
+  mkdir -p "$plain"
+  run env HOME="$plain" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$plain/.agents/skills/agmsg/run/install-terminal" ]
+  [ "$(_markers_of "$plain/.agents/skills/agmsg")" = "|" ]
+}
+
+@test "install --terminal dots: an update keeps the record; uninstall and a plain reinstall drop it; a reinstall with the flag records it again; a second install is its own" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+  # two copies on one computer: the second one carries no record unless it was installed with the flag
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd side
+  [ "$status" -eq 0 ]
+  [ ! -e "$FAKE_HOME/.agents/skills/side/run/install-terminal" ]
+  [ "$(_markers_of "$FAKE_HOME/.agents/skills/side")" = "|" ]
+  run env HOME="$FAKE_HOME" bash "$SK/uninstall.sh" --yes
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/install-terminal" ]
+  [ "$(_markers_of "$SK")" = "|" ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+}
+
+@test "install --terminal: a name that is not a host terminal driver is said and not recorded" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal nonesuch
+  [ "$status" -eq 0 ]
+  grep -q "could not record 'nonesuch'" <<<"$output"
+  [ ! -e "$SK/run/install-terminal" ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal tmux
+  grep -q "could not record 'tmux'" <<<"$output"
+}
+
 @test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {
   _connect_testteam_for_handover
   printf 'standalone\n' > "$SK/run/sync-mode"

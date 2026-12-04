@@ -86,6 +86,21 @@ agmsg_install_terminal_read() {
   printf '%s\n' "$INSTALL_TERMINAL"
 }
 
+# Record a host terminal by name (install --terminal), replacing any record: the
+# caller named it. Refused (1) for a name that is not an installed host driver.
+agmsg_install_terminal_record_set() {   # <name>
+  local f t="$1" tmp
+  case "$t" in ''|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;; esac
+  agmsg_terminal_dir "$t" >/dev/null 2>&1 || return 1
+  [ "$(agmsg_terminal_get "$t" host 0 2>/dev/null)" = 1 ] || return 1
+  f="$(agmsg_install_terminal_file)"
+  mkdir -p "$(dirname "$f")" 2>/dev/null || return 1
+  tmp="$(mktemp "$f.XXXXXX" 2>/dev/null)" || return 1
+  if { chmod 600 "$tmp" && printf '%s\n' "$t" > "$tmp" && mv -f "$tmp" "$f"; } 2>/dev/null; then return 0; fi
+  rm -f "$tmp" 2>/dev/null || true
+  return 1
+}
+
 # Detect once and record, unless a record exists. Only a terminal that declares
 # itself a host (host=1) is recorded (see the header). Prints the recorded name,
 # or nothing; always 0, because a record that could not be written costs only the

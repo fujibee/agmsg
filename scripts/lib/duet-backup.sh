@@ -128,11 +128,43 @@ agmsg_duet_terminal_active() {   # [skill_dir]
   [ "$t" = claude-code-remote ]
 }
 
+# 0 when run/install-terminal records dots (a Dot on its own cloud computer). There
+# the backup is one bundle file the agent uploads to its Library, so a trigger
+# asks scripts/dots-wake.sh for the line that says so, instead of copying anywhere.
+agmsg_dots_terminal_active() {   # [skill_dir]
+  local sd="${1:-${SKILL_DIR:-}}" t=""
+  [ -n "$sd" ] && [ -f "$sd/run/install-terminal" ] || return 1
+  { IFS= read -r t < "$sd/run/install-terminal"; } 2>/dev/null || true
+  [ "$t" = dots ]
+}
+
+# A Dot may not ask a server for an approval before its first backup is uploaded
+# and the locator is in its instruction: a reset during the wait would leave an
+# approval nothing can resume. 0 = go ahead.
+agmsg_dots_gate() {   # [skill_dir]
+  local sd="${1:-${SKILL_DIR:-}}" up="" want=""
+  agmsg_dots_terminal_active "$sd" || return 0
+  { IFS= read -r up < "$sd/run/dots/uploaded"; } 2>/dev/null || true
+  { IFS= read -r want < "$sd/run/dots/instr"; } 2>/dev/null || true
+  if [ -z "$up" ] || { [ "$want" != active ] && [ "$want" != ready ]; }; then
+    echo "agmsg: this Dot has not uploaded its first backup yet, so it must not ask for an approval: run  bash $sd/scripts/dots-wake.sh  and do what it says first (a reset during the approval wait would otherwise leave a request nothing can resume)." >&2
+    return 1
+  fi
+  return 0
+}
+
 # One backup, at the end of a command that changed what identifies this
 # machine or its teams. A failure is one line on stderr; the caller's own
 # status is never changed.
 agmsg_duet_backup_after() {   # [skill_dir]
   local sd="${1:-${SKILL_DIR:-}}" root script err
+  if agmsg_dots_terminal_active "$sd"; then
+    [ -z "${AGMSG_DUET_IN_ACTION:-}" ] || return 0
+    sd="$(cd "$sd" 2>/dev/null && pwd)" || return 0
+    [ -f "$sd/scripts/dots-wake.sh" ] || return 0
+    SKILL_DIR="$sd" bash "$sd/scripts/dots-wake.sh" --after-change 2>&1
+    return 0
+  fi
   agmsg_duet_terminal_active "$sd" || return 0
   # One backup per top-level action: a command run by another one does not back up again.
   [ -z "${AGMSG_DUET_IN_ACTION:-}" ] || return 0
@@ -155,7 +187,7 @@ agmsg_duet_backup_after() {   # [skill_dir]
 agmsg_duet_run_then_backup() {   # <skill_dir> <command...>
   local sd="$1" rc e=0
   shift
-  if ! agmsg_duet_terminal_active "$sd" || [ -n "${AGMSG_DUET_IN_ACTION:-}" ]; then
+  if { ! agmsg_duet_terminal_active "$sd" && ! agmsg_dots_terminal_active "$sd"; } || [ -n "${AGMSG_DUET_IN_ACTION:-}" ]; then
     "$@"
     return $?
   fi
