@@ -82,6 +82,33 @@ teardown() { teardown_test_env; }
   refute grep -qi 'no destination' <<<"$output"
 }
 
+@test "grokbot: a Codex seat on the grokbot host gets no destination line anywhere" {
+  run bash "$SCRIPTS/join.sh" myteam grokbot codex "$PROJECT"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/install-terminal")" = grokbot ]
+  # The Codex seat report (agmsg daemon status / doctor) is where "no destination record" comes from.
+  run bash -c "export SKILL_DIR='$TEST_SKILL_DIR'; source '$SCRIPTS/lib/storage.sh'; source '$SCRIPTS/lib/daemon-seats.sh'; agmsg_daemon_seat_report status"
+  [ "$status" -eq 0 ]
+  refute grep -qi 'no destination' <<<"$output"
+  grep -Fq "terminal (grokbot) does not use agmsgd delivery" <<<"$output"
+  # The same seat on an install with no host terminal still gets its line (the report is not muted everywhere).
+  rm -f "$TEST_SKILL_DIR/run/install-terminal"
+  unset GROK_BOT_CLAIM_PRINCIPAL
+  echo not-a-pid > "$TEST_SKILL_DIR/run/codex-bridge.myteam.grokbot.pid"   # makes the seat listed
+  run bash -c "export SKILL_DIR='$TEST_SKILL_DIR' AGMSG_DAEMON_ALL=1; source '$SCRIPTS/lib/storage.sh'; source '$SCRIPTS/lib/daemon-seats.sh'; agmsg_daemon_seat_report status"
+  grep -Fq "no destination record" <<<"$output"
+  run bash "$SCRIPTS/doctor.sh"
+  refute grep -qi 'no destination' <<<"$output"
+  run bash "$SCRIPTS/team.sh" myteam
+  refute grep -qi 'no destination' <<<"$output"
+}
+
+@test "grokbot: the placement id is the host name and no process is started to get it" {
+  run bash -c "export HOSTNAME='box 1/x'; source '$SCRIPTS/lib/terminal-registry.sh'; agmsg_terminal_load grokbot >/dev/null 2>&1; source '$SCRIPTS/drivers/terminals/grokbot/ops.sh'; PATH=/nonexistent; terminal_detect"
+  [ "$status" -eq 0 ]
+  [ "$output" = "box_1_x" ]
+}
+
 @test "grokbot: every pane verb is unsupported, naming the hosted VM" {
   run bash -c "source '$SCRIPTS/lib/terminal-registry.sh'; agmsg_terminal_load grokbot >/dev/null 2>&1; source '$SCRIPTS/drivers/terminals/grokbot/ops.sh'; terminal_poke x y"
   [ "$status" -eq 13 ]
@@ -95,4 +122,17 @@ teardown() { teardown_test_env; }
   run bash "$SCRIPTS/terminal-record.sh" show
   [ "$status" -eq 0 ]
   [ "$output" = grokbot ]
+}
+
+@test "grokbot: the Grok Build first-start note tells the agent to register and verify the routine, per team" {
+  local out="$BATS_TEST_TMPDIR/grok-skill.md"
+  run bash -c 'source "$1/scripts/lib/type-registry.sh"; source "$1/scripts/lib/skill-render.sh"; SCRIPT_DIR="$1" agmsg_render_skill grok-build agmsg "$2"' _ "$BATS_TEST_DIRNAME/.." "$out"
+  [ "$status" -eq 0 ]
+  local s; s="$(cat "$out")"
+  grep -Fq 'register yourself with whatever scheduler this host offers, every 5 minutes, one entry per team' <<<"$s"
+  grep -Fq 'agmsg daemon start` first' <<<"$s"
+  grep -Fq 'inbox.sh <team> <member>' <<<"$s"
+  grep -Fq 'check once that it is listed' <<<"$s"
+  grep -Fq 'say plainly in one sentence if the host offers no way to register it' <<<"$s"
+  grep -Fq 'add its line to the same routine' <<<"$s"
 }

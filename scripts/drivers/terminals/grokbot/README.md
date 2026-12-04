@@ -29,15 +29,29 @@ need a hook or a pollable pane. A seat here has no destination record and needs 
 the status lines that say "no destination recorded" are only printed for a Claude Code
 seat on agmsgd, which a Grok Bot seat is not.
 
-The wake is the host's 5-minute routine. It does two things, in this order:
+The wake is a routine the agent registers itself, as part of the first start (the Grok
+Build type note says so), with whatever scheduler the host offers: every 5 minutes, one
+entry per team, doing these in order:
 
 ```sh
-agmsg daemon start   # idempotent: does nothing if agmsgd is already up
-bash ~/.agents/skills/agmsg/scripts/inbox.sh <team> <member>
+~/.agents/skills/agmsg/scripts/agmsg daemon start   # idempotent
+~/.agents/skills/agmsg/scripts/inbox.sh <team> <member>
 ```
 
 The first keeps agmsgd (and with it the fetch tick) alive; the second reads what is
-waiting. Delivery promise: at the next routine run (5 minutes at most).
+waiting. The agent checks once that the routine is listed and says plainly if the host
+offers no way to register one; then messages are read only when the user opens a session.
+Joining another team later adds a line to the same routine. Delivery promise when the
+routine exists: at the next run (5 minutes at most).
+
+## Lifecycle
+
+- Restart: `HOME` survives, so the install, the keys and the routine registration stay.
+- Rebuild or a new VM: everything outside `HOME` is lost; if `HOME` is lost too, the
+  device keys are gone and the machine is approved again. There is no backup route for
+  this host yet.
+- Two copies of the same agent: each is its own machine with its own device approval and
+  its own routine; they do not share `HOME`.
 
 Do not run `agmsg remote sync start` here: an always-on host uses fetch mode.
 

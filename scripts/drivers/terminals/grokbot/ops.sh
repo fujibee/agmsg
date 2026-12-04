@@ -35,11 +35,12 @@ terminal_id_ok() {   # <id>
 }
 
 # The placement id: the host name, kept to characters that are safe in a tab-separated
-# placement record. Empty when the host name is unreadable or has none.
+# placement record. No process is started: bash's own HOSTNAME, else the first line of
+# /etc/hostname. Empty when neither gives a name.
 _grokbot_host_id() {
-  local h
-  h="$(hostname 2>/dev/null || true)"
-  printf '%s' "$h" | tr -c 'A-Za-z0-9._-' '_'
+  local h="${HOSTNAME:-}"
+  if [ -z "$h" ] && [ -r /etc/hostname ]; then IFS= read -r h < /etc/hostname || true; fi
+  printf '%s' "${h//[^A-Za-z0-9._-]/_}"
 }
 
 # Presence is the exit code: 0 iff GROK_BOT_CLAIM_PRINCIPAL is set and not empty (its
