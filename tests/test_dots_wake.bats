@@ -284,7 +284,7 @@ PY
   _upload "$output"
   run wake --uploaded "$ID"
   run wake --locator "$LOC" --state ready --restore "$BATS_TEST_TMPDIR/g1.tgz" --newest-confirmed
-  grep -q 'already holds newer state (generation 2)' <<<"$output"
+  grep -q 'already holds this state (generation 2) or newer' <<<"$output"
   [ "$(cat "$A/run/device-machine-name")" = h ]
 }
 
@@ -702,4 +702,41 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'z1','wz1',1,'none',
   run --separate-stderr wake
   [ "$status" -ne 0 ]
   grep -q 'could not check whether the message store' <<<"$stderr"
+}
+
+@test "a computer that has its own state never has it overwritten: a change not yet uploaded survives an offer of the same generation, and a backup is asked for" {
+  _first_start
+  cp "$LIB"/*.tgz "$BATS_TEST_TMPDIR/g1.tgz"
+  _fresh_install
+  run wake --locator "$LOC" --state ready --restore "$BATS_TEST_TMPDIR/g1.tgz" --newest-confirmed
+  grep -q '^restored generation 1' <<<"$output"
+  # a read / a queued send: local state moves, nothing uploaded yet
+  printf 'queued-here\n' > "$SK/run/device-machine-name"
+  run wake --locator "$LOC" --state ready --restore "$BATS_TEST_TMPDIR/g1.tgz" --newest-confirmed
+  grep -q 'nothing was restored' <<<"$output"
+  grep -q '^backup: upload ' <<<"$output"
+  [ "$(cat "$SK/run/device-machine-name")" = queued-here ]
+}
+
+@test "same generation, a different head: the local state is kept as it is and the offered bundle is merged by resending its unsent messages" {
+  _fork
+  local third="$BATS_TEST_TMPDIR/third"
+  SK="$third"
+  mkdir -p "$third/scripts" "$third/db" "$third/teams" "$third/run"
+  cp -R "$A/scripts/." "$third/scripts/"
+  printf 'dots\n' > "$third/run/install-terminal"
+  echo 1.10.0-rc.9 > "$third/VERSION"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/$NY"
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/$NX"
+  run wake --locator "$LOC" --state ready --restore "$LIB/$NY" --newest-confirmed
+  local s="$third/db/teams/t/messages.db"
+  [ "$(sqlite3 "$s" "select count(*) from events where id='x1'")" = 0 ]
+  # the same computer is now offered the other side of generation 2
+  run wake --locator "$LOC" --state ready --restore "$LIB/$NX" --newest-confirmed
+  grep -q 'already has its own state' <<<"$output"
+  grep -q "^resend: download $NX " <<<"$output"
+  [ "$(sqlite3 "$s" "select count(*) from events where id='y1'")" = 1 ]
+  run wake --locator "$LOC" --resend "$LIB/$NX"
+  grep -q 'resent 1 message(s)' <<<"$output"
+  [ "$(sqlite3 "$s" "select body from events where id='x1'")" = "prepared body" ]
 }

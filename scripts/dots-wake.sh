@@ -130,7 +130,7 @@ _store_fp() {
   while IFS= read -r -d '' store; do
     case "$store" in *-wal|*-shm) continue ;; esac
     rel="${store#"$SKILL_DIR/db/"}"
-    if ! have="$(sqlite3 "$store" "SELECT group_concat(name) FROM sqlite_master WHERE type='table' AND name IN ('events','read_cursors','sync_messages','sync_bindings','messages');" 2>&1)"; then
+    if ! have="$(sqlite3 -cmd ".timeout 5000" "$store" "SELECT group_concat(name) FROM sqlite_master WHERE type='table' AND name IN ('events','read_cursors','sync_messages','sync_bindings','messages');" 2>&1)"; then
       _stop "agmsg: could not check whether the message store $rel changed (${have%%$'\n'*}); so whether the backup is current is not known. This is tried again at the next check."
       return 1
     fi
@@ -142,7 +142,7 @@ _store_fp() {
     case ",$have," in *,messages,*) parts="$parts || '|m' || (SELECT COUNT(*) FROM messages) || '/' || COALESCE((SELECT SUM(read_at IS NOT NULL) FROM messages),0)" ;; esac
     if [ -n "$parts" ]; then
       q="SELECT ''${parts};"
-      if ! out="$(sqlite3 "$store" "$q" 2>&1)"; then
+      if ! out="$(sqlite3 -cmd ".timeout 5000" "$store" "$q" 2>&1)"; then
         _stop "agmsg: could not check whether the message store $rel changed (${out%%$'\n'*}); so whether the backup is current is not known. This is tried again at the next check."
         return 1
       fi
@@ -510,9 +510,28 @@ cmd_restore() {   # <loc> <state> <confirmed> <paths...>
     [ "$k" -eq "$w" ] && continue
     dropped="$dropped agmsg-state-$loc-g${okgen[$k]}-${okid[$k]}.tgz"
   done
+  # A computer that has run before has its own state, confirmed or not (changes since its last upload,
+  # a snapshot waiting): that is never overwritten. A restore is for a computer with no state, which is
+  # what a reset leaves. What is offered is either this computer's own line (nothing to do), older than
+  # it (said), or a parallel line: its unsent messages are resent into this computer's store instead.
   localgen="$(_get gen)"
-  if [ -n "$localgen" ] && [ "$localgen" -gt "$wgen" ] 2>/dev/null; then
-    _say "this computer already holds newer state (generation $localgen) than the bundle offered (generation $wgen); nothing was restored, continuing with the local state."
+  if [ -n "$(_get locator)" ]; then
+    local lhead; lhead="$(_get head)"
+    if [ "$wid" = "$lhead" ] || grep -qs " $wid " "$D/chain"; then
+      _say "this computer already holds this state (generation ${localgen:-0}) or newer; nothing was restored, continuing with the local state."
+    elif [ -n "$localgen" ] && [ "$localgen" -gt "$wgen" ] 2>/dev/null; then
+      _say "this computer already holds newer state (generation $localgen) than the bundle offered (generation $wgen); nothing was restored, continuing with the local state."
+    else
+      local cand
+      for cand in "agmsg-state-$loc-g$wgen-$wid.tgz"${dropped:+ $dropped}; do
+        _parse_name "$cand" "$loc" || continue
+        grep -qsx "$NAME_ID" "$D/resolved" && continue
+        grep -qs " $NAME_ID " "$D/chain" && continue
+        grep -qsx "$cand" "$D/resend_todo" && continue
+        printf '%s\n' "$cand" >> "$D/resend_todo"
+      done
+      _say "this computer already has its own state (generation ${localgen:-0}), so the bundle offered (generation $wgen) was not applied over it; a parallel line is merged by resending its unsent messages."
+    fi
     _next; return $?
   fi
   local out
