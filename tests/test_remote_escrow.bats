@@ -1025,3 +1025,130 @@ limit_refusal_on() {
 @test "escrow: a limit refusal on /v1/keys/bundle prints the server's message exactly" {
   limit_refusal_on key-bundle pull
 }
+
+# -- fetch: a team that holds no key yet takes it from the server -------------------
+
+# A device team pulled in fetch mode before any key is on the server: it is
+# local but locked, and no engine runs.
+pull_fetch_team_before_key() {
+  # the team the key will be published for: testteam's id, so the key fits the pulled team
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_DEVICE_REPLACE=1 \
+    MOCK_PULL_TEAM_ID="$tid" "$@"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" --sync fetch cloned
+  [ "$status" -eq 0 ]
+  [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/cloned/config.json")" = age-v1 ]
+  [ "$(sed -n 1p "$TEST_SKILL_DIR/run/remote-sync.cloned.mode")" = fetch ]
+}
+
+# Another machine of the team puts the key on the server (here: a connect of a
+# team of this install, which publishes epoch 1 sealed to the registered device).
+publish_key_from_elsewhere() {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+}
+
+# A bash that records the remote.sh subcommands it is asked to run, so a test can
+# count what a command started. Everything else runs as usual.
+shim_bash_log() {
+  local real; real="$(command -v bash)"
+  mkdir -p "$BATS_TEST_TMPDIR/shim"
+  : > "$BATS_TEST_TMPDIR/subcommands.log"
+  cat > "$BATS_TEST_TMPDIR/shim/bash" <<SHIM
+#!$real
+case "\$*" in
+  *remote.sh*escrow-install*) echo escrow-install >> "$BATS_TEST_TMPDIR/subcommands.log" ;;
+  *remote.sh*escrow-sync*) echo escrow-sync >> "$BATS_TEST_TMPDIR/subcommands.log" ;;
+esac
+exec $real "\$@"
+SHIM
+  chmod +x "$BATS_TEST_TMPDIR/shim/bash"
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH"
+}
+
+count_subcommand() { grep -cx "$1" "$BATS_TEST_TMPDIR/subcommands.log" || true; }
+
+@test "escrow fetch: a team pulled before any key was on the server unlocks on the next fetch, with no user step" {
+  skip_if_no_age
+  pull_fetch_team_before_key
+  publish_key_from_elsewhere
+  run bash "$SCRIPTS/remote.sh" fetch cloned
+  [ "$status" -eq 0 ]
+  lacks "$output" "no team key on this machine yet"
+  lacks "$output" "AGE-SECRET-KEY"
+  kid="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json")"
+  [ -n "$kid" ]
+  [ "$kid" = "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$kid.key" ]
+  # fetch mode runs no engine: the install started none
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.cloned.pid" ]
+  [ -z "$(ls -d "${TMPDIR:-/tmp}"/agmsg-pull-key.* 2>/dev/null || true)" ]
+}
+
+@test "escrow fetch: with no key on the server it fails with the reason and changes nothing, and the next fetch tries again" {
+  skip_if_no_age
+  pull_fetch_team_before_key
+  before="$(cat "$TEST_SKILL_DIR/teams/cloned/config.json")"
+  run bash "$SCRIPTS/remote.sh" fetch cloned
+  # 12 is "no sync configuration yet": the supervisor reads it as awaiting_unlock
+  [ "$status" -eq 12 ]
+  has "$output" "no team key on this machine yet ("
+  has "$output" "the server holds no key for this team yet"
+  has "$output" "it is tried again at the next fetch"
+  [ "$(cat "$TEST_SKILL_DIR/teams/cloned/config.json")" = "$before" ]
+  [ -z "$(ls "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" 2>/dev/null || true)" ]
+  gets="$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')"
+  run bash "$SCRIPTS/remote.sh" fetch cloned
+  [ "$status" -eq 12 ]
+  has "$output" "no team key on this machine yet ("
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.bundle_gets')" -gt "$gets" ]
+  # and once the key is there, the very next fetch takes it
+  publish_key_from_elsewhere
+  run bash "$SCRIPTS/remote.sh" fetch cloned
+  [ "$status" -eq 0 ]
+  [ -n "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" ]
+}
+
+@test "escrow fetch: a team that holds its key keeps the old path and never runs escrow-install" {
+  skip_if_no_age
+  pull_fetch_team_before_key
+  publish_key_from_elsewhere
+  run bash "$SCRIPTS/remote.sh" fetch cloned
+  [ "$status" -eq 0 ]
+  # the key is held now: from here on fetch only asks for newer epochs
+  shim_bash_log
+  run bash "$SCRIPTS/remote.sh" fetch cloned
+  [ "$status" -eq 0 ]
+  [ "$(count_subcommand escrow-install)" = 0 ]
+  [ "$(count_subcommand escrow-sync)" = 1 ]
+}
+
+@test "escrow fetch: a key id in the config whose key file is gone is fetched again, and --no-keys touches neither path" {
+  skip_if_no_age
+  pull_fetch_team_before_key
+  publish_key_from_elsewhere
+  run bash "$SCRIPTS/remote.sh" fetch cloned
+  [ "$status" -eq 0 ]
+  kid="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/cloned/config.json")"
+  shim_bash_log
+  run bash "$SCRIPTS/remote.sh" fetch cloned --no-keys
+  [ "$(count_subcommand escrow-install)" = 0 ]
+  [ "$(count_subcommand escrow-sync)" = 0 ]
+  rm -f "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$kid.key"
+  run bash "$SCRIPTS/remote.sh" fetch cloned
+  [ "$(count_subcommand escrow-install)" = 1 ]
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys/$kid.key" ]
+  [ "$status" -eq 0 ]
+}
+
+@test "escrow fetch: a team that is not age-v1 never runs escrow-install" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_PULL_TEAM_ID="$PULL_TEAM_ID" MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch plain
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_binding.cipher_profile // "none"' "$TEST_SKILL_DIR/teams/plain/config.json")" != age-v1 ]
+  shim_bash_log
+  run bash "$SCRIPTS/remote.sh" fetch plain
+  [ "$(count_subcommand escrow-install)" = 0 ]
+}
