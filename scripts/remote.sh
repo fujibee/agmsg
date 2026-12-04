@@ -749,6 +749,7 @@ _remote_auth_append() {
       *device_unapproved*) rc=0 ;;
       *device_revoked*) echo "agmsg: this machine was removed from the account; it will not sync again until it is approved again." >&2 ;;
       *device_expired*) echo "agmsg: this machine's approval expired from disuse; approve it again with: remote.sh reapprove <team>" >&2 ;;
+      *device_replaced*) echo "agmsg: this machine was signed in again elsewhere or reinstalled; this copy no longer syncs. If this copy should be the machine, run: remote.sh reapprove <team>" >&2 ;;
       *grant_missing*) echo "agmsg: this machine is not approved for this team; run: remote.sh grant-add <team>" >&2 ;;
       *audience_mismatch*) echo "agmsg: the server answers to a different origin than the one this machine signed for." >&2 ;;
       *rate_limited*) echo "agmsg: the server asked this machine to slow down; try again shortly." >&2 ;;
@@ -1081,6 +1082,8 @@ _remote_credential_say() {
       echo "this machine was removed from the team on the server; sync stays stopped for good. Messages and keys already here are kept." ;;
     device_expired)
       echo "this machine was not used for 90 days and its approval ran out; sync is stopped until it is approved again: remote.sh reapprove $team" ;;
+    device_replaced)
+      echo "this machine was signed in again elsewhere or reinstalled; this copy no longer syncs. If this copy should be the machine, run: remote.sh reapprove $team" ;;
     grant_missing)
       echo "this machine is not allowed to use team '$team' on that server; ask the team owner, then run: remote.sh grant-add $team" ;;
     audience_mismatch)
@@ -1128,7 +1131,7 @@ _remote_start_hint() {
   [ -z "$doc" ] || state="$(_remote_device_field "$doc" '$.state')"
   case "$state" in
     device_revoked) return 0 ;;
-    device_expired) printf '%srun: bash %s reapprove %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
+    device_expired|device_replaced) printf '%srun: bash %s reapprove %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
     *) printf '%srun: bash %s sync start %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
   esac
 }
@@ -6543,27 +6546,18 @@ _remote_device_flow() {
 # "env-markers" (an older one refuses a field it does not know), and then even when none matched
 # (an empty array): a missing field reads as a pre-1.10 client that is always-on (#2124).
 _remote_device_new_body() {
-  local origin="$1" team_id="$2" machine="$3" body="$4" keys markers="" with_markers=0
-  keys="$(_remote_device_module keys)" || return 1
-  if _remote_server_lists_feature "$origin" env-markers; then
-    with_markers=1
-    markers="$(agmsg_env_markers 2>/dev/null || true)"
-  fi
-  KEYS_JSON="$keys" MACHINE="$machine" TEAM_ID="$team_id" MARKERS="$markers" WITH_MARKERS="$with_markers" CLIENT_ID="$_REMOTE_DEVICE_CLIENT_ID" python3 -c '
-import json, os, sys
-keys = json.loads(os.environ["KEYS_JSON"])
-body = {
-    "client_id": os.environ["CLIENT_ID"],
-    "machine_name": os.environ["MACHINE"],
-    "device_recipient": keys["device_recipient"],
-    "device_sign_key": keys["device_sign_key"],
-}
-if os.environ["WITH_MARKERS"] == "1":
-    body["env_markers"] = [m for m in os.environ["MARKERS"].split() if m]
-if os.environ["TEAM_ID"]:
-    body["team_ids"] = [os.environ["TEAM_ID"]]
-sys.stdout.write(json.dumps(body))
-' > "$body" || return 1
+  local origin="$1" team_id="$2" machine="$3" body="$4" args
+  # One builder for this body (device-token.mjs code-body), shared with the agmsg
+  # cloud CLI: env markers and the install anchor are added only when the server
+  # lists env-markers / machine-anchor. The feature list read here (one /v1/health
+  # call, cached per origin) is passed in, so the module does not read it again.
+  # A server whose health cannot be read gets a body with neither, as before.
+  local features=""
+  _remote_server_lists_feature "$origin" env-markers >/dev/null 2>&1 || true
+  [ "$_REMOTE_HEALTH_OK" -eq 1 ] && features="${_REMOTE_HEALTH_FEATURES# }"
+  args=(code-body "$origin" --machine "$machine" --features "$features")
+  [ -n "$team_id" ] && args+=(--team "$team_id")
+  _remote_device_module "${args[@]}" > "$body" || return 1
 }
 
 # _remote_device_adopt <origin> -> stores the approved device and buys its first token.

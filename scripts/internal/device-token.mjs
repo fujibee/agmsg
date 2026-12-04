@@ -16,7 +16,7 @@
 //   info [endpoint]            -> {device_id, token_valid_until, state, origin}
 //       Pass the endpoint to get that server's device_id and state; without it
 //       device_id is null. Exit 0. state: ok|device_revoked|device_expired|
-//       grant_missing|audience_mismatch|rate_limited (the last refusal).
+//       grant_missing|audience_mismatch|rate_limited|device_replaced (the last refusal).
 //   keys                       -> {device_recipient, device_sign_key}; makes the keys. Exit 0.
 //   adopt <endpoint> <device_id> <nonce>
 //       stores device_id for that server and exchanges the nonce for the first
@@ -31,12 +31,19 @@
 //   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
 //       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+//   code-body <origin> [--team <team_id>] [--machine <name>] [--features "<f> ..."]
+//       -> the /v1/device/code body for this install at that approval origin, one JSON object.
+//       env_markers and machine_anchor are included only when the server lists the feature
+//       (env-markers, machine-anchor); --features passes a list already read from the server's
+//       /v1/health, otherwise it is read here. Exit 0; exit 1 with {status, message}.
+import { execFileSync } from "node:child_process";
+import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
-  rmSync, writeFileSync,
+  rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -47,7 +54,7 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const CLIENT_ID = "agmsg-cli";
 
 export const FAILURE_CODES = [
-  "token_expired", "device_revoked", "device_expired", "grant_missing",
+  "token_expired", "device_revoked", "device_expired", "device_replaced", "grant_missing",
   "audience_mismatch", "rate_limited", "device_keys_required", "unauthenticated",
   "access_denied", "expired_token", "unreachable", "bad_response",
 ];
@@ -334,7 +341,13 @@ export async function tokenFor(endpoint, installDir, opts = {}) {
   let nonce = opts.nonce ?? null;
   if (!nonce) {
     const res = await post(`${audience}/v1/token/nonce`, { device_id: device.device_id }, fetchImpl);
-    if (res.status !== 200 || typeof res.json?.nonce !== "string") return failure(res, "bad_response");
+    if (res.status !== 200 || typeof res.json?.nonce !== "string") {
+      // A refusal of the device itself (revoked, replaced, expired) can come here,
+      // before the exchange: record it the same way so status names it.
+      const f = failure(res, "bad_response");
+      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null);
+      return f;
+    }
     nonce = res.json.nonce;
   }
   const sig = signNonce(installDir, audience, device.device_id, nonce);
@@ -370,6 +383,260 @@ export function codeBody(installDir, { teamIds = [], machineName = null, envMark
   if (teamIds.length) body.team_ids = teamIds;
   if (envMarkers) body.env_markers = envMarkers;
   return body;
+}
+
+// ---------------------------------------------------------------------------
+// One builder for the /v1/device/code body (core and the agmsg cloud CLI).
+//
+// Install anchor: a value this install derives for itself, the same after a
+// reinstall or a wipe of the same install, different for another install on
+// the same host (another OS user, a side install). Never the raw host id:
+//   HMAC-SHA256(key = "agmsg-install-anchor-v1|" + realm,
+//               JSON ["agmsg-install-anchor", 1, platform, host id, os user, scope])
+// The realm is chosen by this client only: a fixed string for the agmsg cloud
+// approval origins listed here, the canonical origin for any other server, so a
+// server that claims the cloud's realm still gets a different value.
+
+const TRUSTED_REALMS = new Map([
+  ["https://api.agmsg.cloud", "agmsg.cloud"],
+  ["https://api.stg.agmsg.cloud", "stg.agmsg.cloud"],
+]);
+
+export function anchorRealm(approvalOrigin) {
+  const origin = audienceOf(approvalOrigin);
+  return TRUSTED_REALMS.get(origin) ?? origin;
+}
+
+const SCRIPTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+function readFirstLine(file) {
+  try { return readFileSync(file, "utf8").split(/\r?\n/, 1)[0].trim(); } catch { return ""; }
+}
+
+// The always-on host driver recorded for this install (run/install-terminal,
+// a driver whose terminal.conf says host=1), or null.
+function recordedHostDriver(installDir) {
+  const name = readFirstLine(join(installDir, "run", "install-terminal"));
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) return null;
+  try {
+    const conf = readFileSync(join(SCRIPTS_DIR, "drivers", "terminals", name, "terminal.conf"), "utf8");
+    return /^host=1$/m.test(conf) ? name : null;
+  } catch { return null; }
+}
+
+// Per-agent instance ids a host exposes. A host not listed here has none, and
+// the minted seed is used.
+const HOST_INSTANCE_ENV = { muse: "JARVIS_HATCHLING_ID" };
+
+// Test seam: AGMSG_TEST_HOST_ROOT names a directory that stands in for the host's
+// own files (/.dockerenv, /run/.containerenv, /etc/machine-id,
+// /proc/sys/kernel/osrelease), and with it AGMSG_TEST_PLATFORM can name the
+// platform. Neither is read unless AGMSG_TEST_HOST_ROOT is set.
+function hostPath(path) {
+  const root = process.env.AGMSG_TEST_HOST_ROOT;
+  return root ? join(root, path) : path;
+}
+function currentPlatform() {
+  return process.env.AGMSG_TEST_HOST_ROOT && process.env.AGMSG_TEST_PLATFORM
+    ? process.env.AGMSG_TEST_PLATFORM : process.platform;
+}
+
+function inContainer() {
+  return existsSync(hostPath("/.dockerenv")) || existsSync(hostPath("/run/.containerenv"))
+    || (typeof process.env.container === "string" && process.env.container !== "");
+}
+
+function isWsl() {
+  if (currentPlatform() !== "linux") return false;
+  if (process.env.WSL_DISTRO_NAME) return true;
+  return /microsoft/i.test(readFirstLine(hostPath("/proc/sys/kernel/osrelease")));
+}
+
+// A system id is a hex id (IOPlatformUUID, /etc/machine-id, MachineGuid):
+// anything else, or one made only of 0s or fs, is a placeholder.
+function usableSystemId(id) {
+  const v = String(id ?? "").trim();
+  if (!/^[0-9a-f-]{16,}$/i.test(v)) return null;
+  return /^[0-]+$/.test(v) || /^[f-]+$/i.test(v) ? null : v;
+}
+// A host's instance id: any non-empty value that is not a placeholder word.
+function usableInstanceId(id) {
+  const v = String(id ?? "").trim();
+  if (v.length < 4 || /^[0-]+$/.test(v) || /^[f-]+$/i.test(v)) return null;
+  return /^(null|undefined|unknown|none|not[-_ ]?set|default)\b/i.test(v) ? null : v;
+}
+
+function systemHostId(platform) {
+  try {
+    if (platform === "darwin") {
+      const out = execFileSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 });
+      return usableSystemId(/"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(out)?.[1]);
+    }
+    if (platform === "linux" || platform === "wsl") {
+      if (platform === "linux" && inContainer()) return null;
+      return usableSystemId(readFirstLine(hostPath("/etc/machine-id")));
+    }
+    if (platform === "win32") {
+      const out = execFileSync("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, windowsHide: true });
+      return usableSystemId(/MachineGuid\s+REG_SZ\s+(\S+)/.exec(out)?.[1]);
+    }
+  } catch { /* no id: the seed is used */ }
+  return null;
+}
+
+// The OS user, by a value that survives a rename: the POSIX uid, or the
+// Windows user SID (`whoami /user`, one process). It is worked out once and
+// stored in run/device/anchor-user; later runs reuse the stored value and never
+// ask again, so a lookup that fails later (whoami timing out, PATH) cannot give
+// the same install another anchor. If the first lookup finds no SID, a random
+// value is stored instead, like the host seed. The value only enters the HMAC.
+function windowsUserSid() {
+  let out = "";
+  try {
+    out = process.env.AGMSG_TEST_HOST_ROOT
+      ? readFileSync(hostPath("whoami-user.csv"), "utf8")
+      : execFileSync("whoami", ["/user", "/fo", "csv", "/nh"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, windowsHide: true });
+  } catch { return null; }
+  return /"(S-1-[0-9]+(?:-[0-9]+)+)"\s*$/.exec(out.trim())?.[1] ?? null;
+}
+
+const OS_USER_SHAPE = /^(uid:[0-9]+|sid:S-1-[0-9]+(?:-[0-9]+)+|seed:[0-9a-f]{32})$/;
+
+function osUser(installDir) {
+  const file = join(paths(installDir).dir, "anchor-user");
+  const stored = readFirstLine(file);
+  if (OS_USER_SHAPE.test(stored)) return stored;
+  let value;
+  if (currentPlatform() === "win32") {
+    const sid = windowsUserSid();
+    value = sid ? `sid:${sid}` : `seed:${randomBytes(16).toString("hex")}`;
+  } else if (typeof process.getuid === "function") {
+    value = `uid:${process.getuid()}`;
+  } else {
+    value = `seed:${randomBytes(16).toString("hex")}`;
+  }
+  ensurePrivateDir(paths(installDir).dir);
+  // A stored value of the wrong shape (edited, truncated) is replaced.
+  if (existsSync(file)) writeAtomic(file, `${value}\n`); else writeOnce(file, `${value}\n`);
+  const back = readFirstLine(file);
+  if (!OS_USER_SHAPE.test(back)) throw new Error("the install anchor user record could not be stored");
+  return back;
+}
+
+function realOrSame(path) {
+  try { return realpathSync(path); } catch { return path; }
+}
+
+// default for the standard install, cmd:<name> for a --cmd side install under
+// ~/.agents/skills (independent of where the home directory lives, so a
+// restored install keeps it), dir:<realpath> for anything else.
+function installScope(installDir) {
+  const own = realOrSame(installDir);
+  const skills = realOrSame(join(homedir(), ".agents", "skills"));
+  let scope = `dir:${own}`;
+  if (dirname(own) === skills) {
+    const name = own.slice(skills.length + 1);
+    scope = name === "agmsg" ? "default" : `cmd:${name}`;
+  }
+  const store = process.env.AGMSG_STORAGE_PATH;
+  if (store) scope += `;store:${realOrSame(store)}`;
+  return scope;
+}
+
+// The seed: minted once when the host offers no usable id; once it exists it is
+// the host id for good, so the anchor never changes under a working machine.
+function seedPath(installDir) { return join(paths(installDir).dir, "anchor-seed"); }
+function readSeed(installDir) {
+  const v = readFirstLine(seedPath(installDir));
+  return /^[0-9a-f]{32}$/.test(v) ? v : null;
+}
+// A seed file that is not 32 lowercase hex (truncated, edited) is replaced: it
+// cannot have produced an anchor, so nothing that matched it is lost.
+function mintSeed(installDir) {
+  const p = paths(installDir);
+  ensurePrivateDir(p.dir);
+  const seed = randomBytes(16).toString("hex");
+  if (existsSync(seedPath(installDir))) writeAtomic(seedPath(installDir), `${seed}\n`);
+  else writeOnce(seedPath(installDir), `${seed}\n`);
+  const back = readSeed(installDir);
+  if (!back) throw new Error("the install anchor seed could not be stored");
+  return back;
+}
+
+export function anchorPreimage(installDir) {
+  const driver = recordedHostDriver(installDir);
+  const platform = driver ?? (isWsl() ? "wsl" : currentPlatform());
+  let host = readSeed(installDir);
+  if (!host) {
+    host = driver ? usableInstanceId(process.env[HOST_INSTANCE_ENV[driver] ?? ""]) : systemHostId(platform);
+    if (!host) host = mintSeed(installDir);
+  }
+  return ["agmsg-install-anchor", 1, platform, host, osUser(installDir), installScope(installDir)];
+}
+
+export function installAnchor(installDir, approvalOrigin, preimage = anchorPreimage(installDir)) {
+  const key = `agmsg-install-anchor-v1|${anchorRealm(approvalOrigin)}`;
+  return createHmac("sha256", key).update(JSON.stringify(preimage)).digest("hex");
+}
+
+// The same rules as lib/env-markers.sh, read from the same drivers/env-markers.conf.
+export function envMarkers() {
+  let conf;
+  try { conf = readFileSync(join(SCRIPTS_DIR, "drivers", "env-markers.conf"), "utf8"); } catch { return []; }
+  const seen = [];
+  // Read like `IFS=' ' read -r id check arg extra`: spaces trimmed and folded,
+  // a CR kept (so a CRLF line's path does not exist, as in the shell).
+  for (const line of conf.split("\n")) {
+    const parts = line.split(" ").filter((x) => x !== "");
+    const [id, check, arg] = parts;
+    if (!id || id.startsWith("#") || parts.length > 3) continue;
+    if (!/^[a-z][a-z0-9-]*$/.test(id) || id.length > 32 || seen.includes(id)) continue;
+    if (check === "dir") {
+      if (!arg?.startsWith("/")) continue;
+      try { if (!statSync(arg).isDirectory()) continue; } catch { continue; }
+    } else if (check === "env") {
+      if (!/^[A-Z_][A-Z0-9_]*$/.test(arg ?? "") || !process.env[arg]) continue;
+    } else continue;
+    seen.push(id);
+  }
+  return seen;
+}
+
+async function serverFeatures(origin, fetchImpl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetchImpl(`${origin}/v1/health`, { signal: controller.signal, redirect: "error" });
+    if (res.status !== 200) return null;
+    const json = await res.json();
+    return Array.isArray(json?.features) ? json.features.filter((f) => typeof f === "string") : null;
+  } catch { return null; } finally { clearTimeout(timer); }
+}
+
+// The /v1/device/code body for this install at approvalOrigin. opts.features:
+// the server's feature list when the caller already read it; otherwise it is
+// read from <origin>/v1/health here.
+export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
+  const origin = audienceOf(approvalOrigin);
+  let features = opts.features ?? null;
+  // A server whose features cannot be read gets neither markers nor anchor, as
+  // remote.sh has always done: the code request itself then says what is wrong.
+  if (!features) features = (await serverFeatures(origin, opts.fetch ?? globalThis.fetch)) ?? [];
+  const has = (f) => features.includes(f);
+  const body = codeBody(installDir, {
+    teamIds: opts.teamIds ?? [],
+    machineName: opts.machineName ?? null,
+    envMarkers: has("env-markers") ? envMarkers() : null,
+  });
+  if (has("machine-anchor")) {
+    const preimage = anchorPreimage(installDir);
+    body.machine_anchor = installAnchor(installDir, origin, preimage);
+    body.platform = preimage[2]; // display only: darwin, linux, win32, wsl, or the always-on driver
+  }
+  return { status: "ok", body };
 }
 
 // Grant add for an existing device: no keys, a signed single-use nonce.
@@ -478,6 +745,18 @@ async function main(argv) {
   } else if (command === "record-data-plane") {
     recordDataPlane(need(), rest[0], rest[1]);
     out({ status: "ok" });
+  } else if (command === "code-body") {
+    const [origin, ...opts] = rest;
+    const pick = (flag) => { const i = opts.indexOf(flag); return i >= 0 ? opts[i + 1] : undefined; };
+    const team = pick("--team");
+    const featuresArg = pick("--features");
+    const r = await fullCodeBody(need(), origin, {
+      teamIds: team ? [team] : [],
+      machineName: pick("--machine") ?? null,
+      features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
+    });
+    if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(1); }
+    out(r.body);
   } else if (command === "sign-epoch") {
     // sign-epoch <team_id> <epoch> <key_id> <snapshot-file>
     process.stdout.write(`${signEpoch(need(), rest[0], rest[1], rest[2], readFileSync(rest[3]))}\n`);

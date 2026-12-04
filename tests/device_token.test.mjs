@@ -113,6 +113,20 @@ test("a refusal after the signature is a stated code, recorded for status, and n
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a replaced device is a stated code, not the unexpected-answer fallback", async () => {
+  const dir = install();
+  try {
+    const fetchImpl = async (url) => {
+      if (url.endsWith("/nonce")) return resp(200, { nonce: "n" });
+      return resp(401, { error: "device_replaced", message: "replaced" });
+    };
+    ensureDevice(dir);
+    const first = await adopt("https://sync.example.test", dir, "dev-1", "n0", { fetch: fetchImpl });
+    assert.equal(first.status, "device_replaced");
+    assert.equal(infoFor(dir, "https://sync.example.test").state, "device_replaced");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("grant add signs the sorted team list under a fresh nonce and sends no keys", async () => {
   const dir = install();
   try {

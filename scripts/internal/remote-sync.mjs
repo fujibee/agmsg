@@ -1942,6 +1942,7 @@ export async function requestPublic(config, path, init = {}) {
 const AUTH_STOP = {
   device_revoked: "this machine was removed from the account; it will not sync again until it is approved again",
   device_expired: "this machine's approval expired from disuse; run `remote.sh reapprove <team>` to approve it again",
+  device_replaced: "this machine was signed in again elsewhere or reinstalled; this copy no longer syncs. If this copy should be the machine, run `remote.sh reapprove <team>`",
   grant_missing: "this machine is not approved for this team; run `remote.sh reapprove <team>`",
   audience_mismatch: "the server answers to a different origin than the one this machine signed for",
   unauthenticated: "the server did not accept this machine's credential; run `remote.sh reapprove <team>`",
