@@ -87,6 +87,19 @@ agmsg_duet_locators() {   # <skill_dir>
   return 0
 }
 
+# Empties and removes a scratch directory this code made (agmsg-*-stage.XXXXXX under
+# TMPDIR), one named file at a time: single-file rm, then rmdir, never a recursive remove
+# of a variable path.
+agmsg_scrub_dir() {   # <dir>
+  local d="$1" f
+  case "${d##*/}" in agmsg-*-stage.??*) ;; *) return 1 ;; esac
+  [ -d "$d" ] && [ ! -L "$d" ] || return 0
+  while IFS= read -r -d '' f; do rm -f -- "$f"; done < <(find "$d" -mindepth 1 ! -type d -print0 2>/dev/null)
+  while IFS= read -r -d '' f; do rmdir -- "$f" 2>/dev/null; done < <(find "$d" -mindepth 1 -depth -type d -print0 2>/dev/null)
+  rmdir -- "$d" 2>/dev/null
+  return 0
+}
+
 # 0 when run/install-terminal records claude-code-remote.
 agmsg_duet_terminal_active() {   # [skill_dir]
   local sd="${1:-${SKILL_DIR:-}}" t=""

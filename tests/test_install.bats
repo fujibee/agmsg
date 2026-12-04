@@ -1540,11 +1540,51 @@ _duet_backup_under_base() {   # <home-name> <key text>
     AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ "$status" -eq 1 ]
   grep -q '2 backups of this install exist' <<<"$output"
-  grep -q 'none was restored and no new machine was made' <<<"$output"
+  grep -q 'nothing was installed' <<<"$output"
+  grep -q 'install --cmd agmsg --locator <id>' <<<"$output"
   grep -q 'newest 20' <<<"$output"
-  [ ! -e "$second/.agents/skills/agmsg/run/device/age.key" ]
-  [ ! -e "$second/.agents/skills/agmsg/run/duet-locator" ]
-  [ -f "$second/.agents/skills/agmsg/SKILL.md" ]
+  [ ! -e "$second/.agents/skills/agmsg" ]
+}
+
+@test "install on a Duet container: a locator that matches no backup is refused with nothing installed; with no backup at all it is a normal first install" {
+  _duet_backup_under_base old1 key-of-one
+  local second="$BATS_TEST_TMPDIR/second"
+  mkdir -p "$second"
+  run env HOME="$second" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg --locator 0123456789abcdef
+  [ "$status" -eq 1 ]
+  grep -q 'no backup for locator 0123456789abcdef was found' <<<"$output"
+  [ ! -e "$second/.agents/skills/agmsg" ]
+  run env HOME="$second" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg --locator nothex
+  [ "$status" -eq 1 ]
+  grep -q 'must be the 16 hex characters' <<<"$output"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/empty" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/device/age.key" ]
+}
+
+@test "install on a Duet container: a restore that could not finish leaves a marker, and the next run retries it" {
+  local oldhome="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$oldhome"
+  _duet_install_env "$oldhome"
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  cp "$BATS_TEST_TMPDIR/mnt/g1.tgz" "$BATS_TEST_TMPDIR/g1.good"
+  head -c 60 "$BATS_TEST_TMPDIR/g1.good" > "$BATS_TEST_TMPDIR/mnt/g1.tgz"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 1 ]
+  [ -e "$SK/run/duet-restore-incomplete" ]
+  [ ! -e "$SK/run/device/age.key" ]
+  cp "$BATS_TEST_TMPDIR/g1.good" "$BATS_TEST_TMPDIR/mnt/g1.tgz"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  [ ! -e "$SK/run/duet-restore-incomplete" ]
 }
 
 @test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {

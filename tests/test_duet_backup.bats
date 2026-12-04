@@ -232,6 +232,20 @@ _gens() { ls "$ROOT" | grep -c '^g[0-9]*\.manifest$' || true; }
   [ -f "$SKILL_DIR/run/device/age.key" ]
 }
 
+@test "restore: a generation whose manifest names another locator is refused, and the other ones are tried" {
+  _on_duet
+  mkdir -p "$SKILL_DIR/run"
+  printf '0123456789abcdef\n' > "$SKILL_DIR/run/duet-locator"
+  bash "$AB" backup
+  sed 's/^locator=.*/locator=ffffffffffffffff/' "$ROOT/g1.manifest" > "$ROOT/g1.new"
+  mv "$ROOT/g1.new" "$ROOT/g1.manifest"
+  command rm -f "$SKILL_DIR/run/device/age.key"
+  run bash "$AB" restore
+  [ "$status" -eq 12 ]
+  grep -q 'belongs to another locator' <<<"$output"
+  [ ! -e "$SKILL_DIR/run/device/age.key" ]
+}
+
 @test "restore: nothing to restore is its own answer, and a backup from a newer agmsg is refused" {
   _on_duet
   run bash "$AB" restore

@@ -28,7 +28,7 @@ STAGE=""
 LOCK_ROOT=""
 
 _cleanup() {
-  case "$STAGE" in "$(_tmp_base)"/agmsg-duet-stage.??*) rm -rf -- "$STAGE" ;; esac
+  [ -z "$STAGE" ] || agmsg_scrub_dir "$STAGE"
   STAGE=""
   if [ -n "$LOCK_ROOT" ]; then
     rm -f "$LOCK_ROOT/lock.d/pid" 2>/dev/null
@@ -101,6 +101,13 @@ _manifest_get() {   # <file> <key>
   return 1
 }
 
+# The locator this restore expects: the install's own record, else the folder's name.
+_expected_locator() {   # <root>
+  local l; l="$(agmsg_duet_locator "$SKILL_DIR" 2>/dev/null || true)"
+  [ -n "$l" ] || { l="${1##*/}"; [ "${#l}" -eq 16 ] && [ -z "${l//[0123456789abcdef]/}" ] || l=""; }
+  printf '%s\n' "$l"
+}
+
 cmd_backup() {
   local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR" create)}" n=0 g payload stamp part f rel
   mkdir -p "$root" 2>/dev/null || { echo "cannot create $root" >&2; return 1; }
@@ -151,6 +158,7 @@ cmd_backup() {
 # every inner file's checksum, and the required inventory. Leaves the reason in
 # VERIFY_WHY and the extracted tree in $STAGE/payload-<n>.
 VERIFY_WHY=""
+EXPECTED_LOC=""
 _verify() {   # <root> <n>
   local root="$1" n="$2" m="$1/g$2.manifest" t="$1/g$2.tgz" k v line sum rel dir want got req seen_format=0 files=0
   VERIFY_WHY=""
@@ -158,6 +166,9 @@ _verify() {   # <root> <n>
   [ "$(_manifest_get "$m" format || true)" = 1 ] || { VERIFY_WHY="generation $n has an unreadable manifest"; return 1; }
   [ "$(_manifest_get "$m" generation || true)" = "$n" ] || { VERIFY_WHY="generation $n has a manifest for another generation"; return 1; }
   [ -n "$(_manifest_get "$m" agmsg_version || true)" ] || { VERIFY_WHY="generation $n has no version in its manifest"; return 1; }
+  if [ -n "$EXPECTED_LOC" ] && [ "$(_manifest_get "$m" locator || true)" != "$EXPECTED_LOC" ]; then
+    VERIFY_WHY="generation $n belongs to another locator"; return 1
+  fi
   want="$(_manifest_get "$m" bundle_sha256 || true)"
   case "$want" in ''|*[!0123456789abcdef]*) VERIFY_WHY="generation $n has no archive checksum"; return 1 ;; esac
   got="$(_sha256 "$t")"
@@ -185,6 +196,7 @@ _verify() {   # <root> <n>
 cmd_restore() {
   local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR")}" n bv out reasons="" first=1 seen=0
   root_for_gen="$root"
+  EXPECTED_LOC="$(_expected_locator "$root")"
   _new_stage || { echo "cannot make a scratch directory under $(_tmp_base)" >&2; return 12; }
   for n in $(_generations); do
     seen=1
