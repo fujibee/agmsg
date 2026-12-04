@@ -133,16 +133,68 @@ _upload() {
   grep -q '^backup: upload ' <<<"$output"
 }
 
-@test "old generations: the agent is told which to delete once a newer one is confirmed" {
+@test "old generations: each older generation is named for deletion once, not again at the next upload" {
   _first_start
-  local i
-  for i in 1 2 3; do
+  local i out3 out4
+  for i in 2 3 4; do
     printf 'h%s\n' "$i" > "$A/run/device-machine-name"
     run wake
     _upload "$output"
     run wake --uploaded "$ID"
+    [ "$i" = 3 ] && out3="$output"
+    [ "$i" = 4 ] && out4="$output"
   done
-  grep -q '^delete from the Library (older generations): .*-g1-' <<<"$output"
+  grep -q '^delete from the Library (older generations): .*-g1-' <<<"$out3"
+  grep -q '^delete from the Library (older generations): .*-g2-' <<<"$out4"
+  refute grep -q -- '-g1-' <<<"$out4"
+}
+
+@test "the bundle is private to its user, like the files beside it" {
+  run wake
+  run wake --locator-saved
+  local path; path="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$output")"
+  [ "$(ls -l "$path" | cut -c1-10)" = "-rw-------" ]
+  [ "$(ls -l "$A/run/dots/pending" | cut -c1-10)" = "-rw-------" ]
+}
+
+@test "a change that only sits in a WAL file is seen: an open writer with no checkpoint still makes the next check ask for a backup" {
+  _mk_store "$A/db/teams/t/messages.db"
+  _first_start
+  cat > "$BATS_TEST_TMPDIR/writer.py" <<'PY'
+import os, sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1])
+c.execute("pragma journal_mode=wal")
+c.execute("pragma wal_autocheckpoint=0")
+c.execute("insert into events(type,id,team,from_agent,to_agent,body,at) values('message_sent','w1','t','a','b','wal only','2026-01-03T00:00:00Z')")
+c.commit()
+open(sys.argv[2], "w").write("ok")
+while not os.path.exists(sys.argv[3]):
+    time.sleep(0.05)
+PY
+  python3 -I "$BATS_TEST_TMPDIR/writer.py" "$A/db/teams/t/messages.db" "$BATS_TEST_TMPDIR/written" "$BATS_TEST_TMPDIR/done" &
+  local w=$!
+  local n=0
+  while [ ! -e "$BATS_TEST_TMPDIR/written" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  [ -e "$BATS_TEST_TMPDIR/written" ]
+  run wake
+  : > "$BATS_TEST_TMPDIR/done"
+  wait "$w"
+  grep -q '^backup: upload ' <<<"$output"
+  _unpack_bundle "$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$output")" "$BATS_TEST_TMPDIR/u"
+  [ "$(sqlite3 "$BATS_TEST_TMPDIR/u/p/db/teams/t/messages.db" "select count(*) from events where id='w1'")" = 1 ]
+}
+
+@test "a snapshot that fails leaves the change visible: the next check asks again with nothing written in between" {
+  _first_start
+  printf 'changed\n' > "$A/run/device-machine-name"
+  local f
+  for f in "$A"/run/device/*; do chmod 000 "$f"; done
+  run --separate-stderr wake
+  [ "$status" -ne 0 ]
+  grep -q 'could not collect' <<<"$stderr"
+  for f in "$A"/run/device/*; do chmod 600 "$f"; done
+  run wake
+  grep -q '^backup: upload ' <<<"$output"
 }
 
 @test "restore on a fresh computer: list, pick, confirm, restore; the same keys and the recorded terminal come back and the next wake is ready" {
@@ -250,7 +302,7 @@ _upload() {
   mkdir -p "$A/run/dots-wake.lock"
   sleep 30 &
   local holder=$!
-  printf '%s\n' "$holder" > "$A/run/dots-wake.lock/pid"
+  printf '%s %s 1234 %s\n' "$(_host_of)" "$holder" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
   run wake
   [ "$status" -eq 0 ]
   grep -q 'another check is running' <<<"$output"
@@ -260,6 +312,46 @@ _upload() {
   wait "$holder" 2>/dev/null || true
   run wake
   [ "$output" = ready ]
+  [ ! -e "$A/run/dots-wake.lock" ]
+}
+
+_host_of() {
+  local boot=""
+  { IFS= read -r boot < /proc/sys/kernel/random/boot_id; } 2>/dev/null || true
+  printf '%s/%s\n' "${HOSTNAME:-host}" "${boot:-noboot}"
+}
+
+@test "the lock: a dead holder is taken over, an owner-less lock only once it is a minute old, a foreign host's lock is kept, and many simultaneous checks never run at once" {
+  _first_start
+  mkdir -p "$A/run/dots-wake.lock"
+  printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
+  run wake
+  [ "$output" = ready ]
+  # an owner-less lock is kept while new, recovered once old
+  mkdir -p "$A/run/dots-wake.lock"
+  run wake
+  grep -q 'another check is running' <<<"$output"
+  touch -t 200001010000 "$A/run/dots-wake.lock"
+  run wake
+  [ "$output" = ready ]
+  # a lock from another host is never judged by its pid
+  mkdir -p "$A/run/dots-wake.lock"
+  printf 'otherhost/otherboot %s 1234 %s\n' "$$" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
+  run wake
+  grep -q 'another check is running' <<<"$output"
+  [ -f "$A/run/dots-wake.lock/owner" ]
+  command rm -f "$A/run/dots-wake.lock/owner"
+  rmdir "$A/run/dots-wake.lock"
+  # several checks at once over a stale lock: whoever runs, the lines name one snapshot
+  printf 'm\n' > "$A/run/device-machine-name"
+  mkdir -p "$A/run/dots-wake.lock"
+  printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
+  local i
+  for i in 1 2 3 4 5 6; do ( env SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh" > "$BATS_TEST_TMPDIR/out.$i" 2>&1 ) & done
+  wait
+  local ids; ids="$(cat "$BATS_TEST_TMPDIR"/out.* | sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' | sort -u | wc -l | tr -d ' ')"
+  [ "$ids" -eq 1 ]
+  [ ! -e "$A/run/dots-wake.lock" ]
 }
 
 @test "an install not recorded as dots is refused" {
@@ -469,4 +561,80 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',
   # a later look at the Library does not flag it again
   run wake --library "$NY" "$NX"
   refute grep -q 'parallel change' <<<"$output"
+}
+
+@test "a reset after a confirmed fork resolution does not flag the same bundles again: the lineage and the resolved list come back" {
+  _fork
+  local third="$BATS_TEST_TMPDIR/third"
+  SK="$third"
+  mkdir -p "$third/scripts" "$third/db" "$third/teams" "$third/run"
+  cp -R "$A/scripts/." "$third/scripts/"
+  printf 'dots\n' > "$third/run/install-terminal"
+  echo 1.10.0-rc.9 > "$third/VERSION"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/$NY"
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/$NX"
+  run wake --locator "$LOC" --state ready --restore "$LIB/$NY" --newest-confirmed
+  run wake --library "$NY" "$NX"
+  run wake --locator "$LOC" --resend "$LIB/$NX"
+  local line; line="$(grep '^backup: upload ' <<<"$output")"
+  local path; path="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$line")"
+  local name="${path##*/}"
+  local id; id="$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$line")"
+  cp "$path" "$LIB/$name"
+  run wake --uploaded "$id"
+  # a reset: a fresh computer restores the newest bundle and is shown the same Library listing
+  SK="$BATS_TEST_TMPDIR/fourth"
+  mkdir -p "$SK/scripts" "$SK/db" "$SK/teams" "$SK/run"
+  cp -R "$A/scripts/." "$SK/scripts/"
+  printf 'dots\n' > "$SK/run/install-terminal"
+  echo 1.10.0-rc.9 > "$SK/VERSION"
+  run wake --locator "$LOC" --state ready --restore "$LIB/$name" --newest-confirmed
+  grep -q '^restored generation 3' <<<"$output"
+  run wake --library "$NY" "$NX" "$name"
+  refute grep -q 'parallel change' <<<"$output"
+  refute grep -q '^resend:' <<<"$output"
+  [ "$output" = ready ]
+}
+
+@test "resend takes the bundle that was asked for, by its id, in any order, and refuses one that was not asked for" {
+  _fork
+  # a third computer (Z) made generation 2 as well, later than the others
+  sleep 1
+  local z="$BATS_TEST_TMPDIR/z"
+  SK="$z"
+  mkdir -p "$z/scripts" "$z/db" "$z/teams" "$z/run"
+  cp -R "$A/scripts/." "$z/scripts/"
+  printf 'dots\n' > "$z/run/install-terminal"
+  echo 1.10.0-rc.9 > "$z/VERSION"
+  run wake --locator "$LOC" --state ready --restore "$BATS_TEST_TMPDIR/g1.tgz" --newest-confirmed
+  sqlite3 "$z/db/teams/t/messages.db" "
+INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_sent','z1','t','alice','bob','z body','2026-01-02T00:00:20Z');
+INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'z1','wz1',1,'none',NULL,'blob-z1',NULL,'push');"
+  run wake --after-change
+  local nz; nz="$(sed -n 's/.*as \(agmsg-state-[^ ,]*\.tgz\),.*/\1/p' <<<"$output")"
+  cp "$TMPDIR/$nz" "$LIB/$nz"
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/$NX"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/$NY"
+  # a fourth computer sees all three of one generation: Z is the latest and wins
+  local w="$BATS_TEST_TMPDIR/w"
+  SK="$w"
+  mkdir -p "$w/scripts" "$w/db" "$w/teams" "$w/run"
+  cp -R "$A/scripts/." "$w/scripts/"
+  printf 'dots\n' > "$w/run/install-terminal"
+  echo 1.10.0-rc.9 > "$w/VERSION"
+  run wake --locator "$LOC" --state ready --restore "$LIB/$NX" "$LIB/$NY" "$LIB/$nz" --newest-confirmed
+  grep -q '^restored generation 2' <<<"$output"
+  # two are waiting; the first line names one of them, but the other may be given first
+  run --separate-stderr wake --locator "$LOC" --resend "$LIB/$nz"
+  [ "$status" -ne 0 ]
+  grep -q 'is not one that was asked for' <<<"$stderr"
+  run wake --locator "$LOC" --resend "$LIB/$NY"
+  grep -q 'resent' <<<"$output"
+  run wake --locator "$LOC" --resend "$LIB/$NY"
+  run --separate-stderr wake --locator "$LOC" --resend "$LIB/$NY"
+  [ "$status" -ne 0 ]
+  run wake --locator "$LOC" --resend "$LIB/$NX"
+  grep -q 'resent' <<<"$output"
+  run wake --locator "$LOC" --resend "$LIB/$NX"
+  grep -q 'nothing is waiting to be resent' <<<"$output"
 }

@@ -55,6 +55,18 @@ little as possible. A Dot may not ask a server for an approval before its first
 backup is uploaded and the locator is saved as `active` (`remote.sh connect` and
 `pull` refuse until then).
 
+## Concurrency, plainly
+
+The lock (`run/dots-wake.lock`) covers one `dots-wake.sh` run, not the agent's
+whole check: the Library upload and download between two runs are the agent's,
+and the confirmation step (`--uploaded <id>` names the one snapshot waiting)
+orders them. A lock left by a dead process on this computer is taken over; a
+lock from another host is kept until it is ten minutes old; taking one over is
+serialised and never removes a lock whose owner changed. Two checks that
+overlap across runs make two snapshots of one head, which is a fork: the next
+restore keeps one by the rule above and resends the other's unsent messages.
+Everything this writes, the bundle included, is readable by this user only.
+
 ## What the bundle holds, plainly
 
 The bundle holds this machine's device private keys, the team keys and the

@@ -20,6 +20,9 @@
 # One lock (run/dots-wake.lock) covers a whole run. Bundles are never opened by
 # the agent. Message bodies are not in a bundle: they stay on the server.
 set -u
+# The bundle holds device private keys: every file this writes (the bundle and its .part, run/dots/*,
+# the slim store copies) is private to this user.
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "${SKILL_DIR:-$SCRIPT_DIR/..}" && pwd)"
@@ -36,8 +39,11 @@ _cleanup() {
   [ -z "$STAGE" ] || agmsg_scrub_dir "$STAGE"
   STAGE=""
   if [ -n "$LOCKED" ]; then
-    rm -f "$SKILL_DIR/run/dots-wake.lock/pid" 2>/dev/null
-    rmdir "$SKILL_DIR/run/dots-wake.lock" 2>/dev/null
+    local cur=""; { IFS= read -r cur < "$SKILL_DIR/run/dots-wake.lock/owner"; } 2>/dev/null || true
+    if [ "$cur" = "$MY_TOKEN" ]; then
+      rm -f "$SKILL_DIR/run/dots-wake.lock/owner" 2>/dev/null
+      rmdir "$SKILL_DIR/run/dots-wake.lock" 2>/dev/null
+    fi
     LOCKED=""
   fi
 }
@@ -57,15 +63,53 @@ _installed_version() { local v=""; { IFS= read -r v < "$SKILL_DIR/VERSION"; } 2>
 _say() { printf '%s\n' "$*"; }
 _stop() { printf '%s\n' "$*" >&2; }
 
+# The lock covers one dots-wake.sh run, not the agent's whole check: the Library upload and
+# download between two runs are the agent's, ordered by the confirmation step (--uploaded
+# names the one snapshot waiting). Two checks that overlap across runs make two snapshots of
+# one head: a fork, which the next restore resolves. <run>/dots-wake.lock/owner holds
+#   <host id> <pid> <nonce> <epoch>
+# A lock from this host whose pid is gone is stale; one from another host is stale only when
+# older than AGMSG_DOTS_LOCK_STALE seconds (600); an owner-less lock is stale once the
+# directory is a minute old (a holder that died between mkdir and the write). Taking one over
+# is serialised by dots-wake.lock.takeover, and the owner is read again under it: a lock whose
+# token changed is never removed. A holder removes only a lock that still carries its token.
+_host_id() {
+  local boot=""
+  { IFS= read -r boot < /proc/sys/kernel/random/boot_id; } 2>/dev/null || true
+  printf '%s/%s\n' "${HOSTNAME:-host}" "${boot:-noboot}"
+}
+MY_TOKEN=""
 _lock_take() {
-  local l="$SKILL_DIR/run/dots-wake.lock" pid=""
+  local l="$SKILL_DIR/run/dots-wake.lock" tok="" host pid nonce epoch now judged=0 again tn stale="${AGMSG_DOTS_LOCK_STALE:-600}"
   mkdir -p "$SKILL_DIR/run" 2>/dev/null
-  if mkdir "$l" 2>/dev/null; then printf '%s\n' "$$" > "$l/pid"; LOCKED=1; return 0; fi
-  { IFS= read -r pid < "$l/pid"; } 2>/dev/null || true
-  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-  if kill -0 "$pid" 2>/dev/null; then return 1; fi
-  rm -f "$l/pid" 2>/dev/null; rmdir "$l" 2>/dev/null
-  if mkdir "$l" 2>/dev/null; then printf '%s\n' "$$" > "$l/pid"; LOCKED=1; return 0; fi
+  MY_TOKEN="$(_host_id) $$ $RANDOM$RANDOM $(date +%s)"
+  local attempt
+  for attempt in 1 2; do
+    if mkdir "$l" 2>/dev/null; then printf '%s\n' "$MY_TOKEN" > "$l/owner"; LOCKED=1; return 0; fi
+    tok=""; { IFS= read -r tok < "$l/owner"; } 2>/dev/null || true
+    judged=0
+    if [ -z "$tok" ]; then
+      tn="$(find "$l" -maxdepth 0 -mmin +1 2>/dev/null)"
+      [ -z "$tn" ] || judged=1
+    else
+      read -r host pid nonce epoch <<<"$tok"
+      now="$(date +%s)"
+      if [ "$host" = "$(_host_id)" ]; then
+        case "$pid" in ''|*[!0-9]*) ;; *) kill -0 "$pid" 2>/dev/null || judged=1 ;; esac
+      else
+        case "$epoch" in ''|*[!0-9]*) ;; *) [ $((now - epoch)) -gt "$stale" ] && judged=1 ;; esac
+      fi
+    fi
+    [ "$judged" -eq 1 ] || return 1
+    mkdir "$l.takeover" 2>/dev/null || {
+      tn="$(find "$l.takeover" -maxdepth 0 -mmin +1 2>/dev/null)"
+      [ -z "$tn" ] || rmdir "$l.takeover" 2>/dev/null
+      return 1
+    }
+    again=""; { IFS= read -r again < "$l/owner"; } 2>/dev/null || true
+    if [ "$again" = "$tok" ]; then rm -f "$l/owner" 2>/dev/null; rmdir "$l" 2>/dev/null; fi
+    rmdir "$l.takeover" 2>/dev/null
+  done
   return 1
 }
 
@@ -77,7 +121,28 @@ _recorded_dots() {
 
 # --- what is in a bundle ----------------------------------------------------
 
-# Local state newer than the last snapshot? One find, over what a bundle carries.
+# A logical fingerprint of every message store: the newest event, the number of events (a read
+# is an event), the read cursors, what is acknowledged, and the sync cursors. It is read through
+# sqlite, so a commit that sits only in a WAL file is seen; file times are not used for stores.
+_store_fp() {
+  local store have q parts
+  [ -d "$SKILL_DIR/db" ] || return 0
+  while IFS= read -r -d '' store; do
+    case "$store" in *-wal|*-shm) continue ;; esac
+    have="$(sqlite3 "$store" "SELECT group_concat(name) FROM sqlite_master WHERE type='table' AND name IN ('events','read_cursors','sync_messages','sync_bindings','messages');" 2>/dev/null)" || have=""
+    parts=""
+    case ",$have," in *,events,*) parts="$parts || '|e' || COALESCE((SELECT MAX(seq) FROM events),0) || '/' || (SELECT COUNT(*) FROM events)" ;; esac
+    case ",$have," in *,read_cursors,*) parts="$parts || '|r' || COALESCE((SELECT SUM(local_position) FROM read_cursors),0)" ;; esac
+    case ",$have," in *,sync_messages,*) parts="$parts || '|s' || (SELECT COUNT(*) FROM sync_messages) || '/' || COALESCE((SELECT SUM(server_seq IS NOT NULL) FROM sync_messages),0)" ;; esac
+    case ",$have," in *,sync_bindings,*) parts="$parts || '|b' || COALESCE((SELECT group_concat(push_cursor || ':' || transport_cursor) FROM sync_bindings),'')" ;; esac
+    case ",$have," in *,messages,*) parts="$parts || '|m' || (SELECT COUNT(*) FROM messages) || '/' || COALESCE((SELECT SUM(read_at IS NOT NULL) FROM messages),0)" ;; esac
+    if [ -n "$parts" ]; then q="SELECT ''${parts};"; printf '%s %s\n' "${store#"$SKILL_DIR/db/"}" "$(sqlite3 "$store" "$q" 2>/dev/null)"
+    else printf '%s -\n' "${store#"$SKILL_DIR/db/"}"; fi
+  done < <(find -L "$SKILL_DIR/db" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0 | LC_ALL=C sort -z)
+}
+
+# Local state newer than the last snapshot? Files by one find against the last good snapshot's
+# mark, stores by their logical fingerprint.
 _changed() {
   local mark="$D/mark" p
   [ -f "$mark" ] || return 0
@@ -92,12 +157,9 @@ _changed() {
     case "$p" in *.lock|*.pid) continue ;; esac
     paths+=("run/${p##*/}")
   done
-  [ "${#paths[@]}" -gt 0 ] || return 1
-  [ -n "$(cd "$SKILL_DIR" && find -L "${paths[@]}" -type f -newer "$mark" -print -quit 2>/dev/null)" ] && return 0
-  # The message stores: a read mark or a new message moves a store file.
-  [ -d "$SKILL_DIR/db" ] || return 1
-  # (A -wal file is not looked at: merely opening a store to copy it touches that file.)
-  [ -n "$(find -L "$SKILL_DIR/db" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -newer "$mark" -print -quit 2>/dev/null)" ]
+  if [ "${#paths[@]}" -gt 0 ] && [ -n "$(cd "$SKILL_DIR" && find -L "${paths[@]}" -type f -newer "$mark" -print -quit 2>/dev/null)" ]; then return 0; fi
+  [ "$(_store_fp)" = "$(cat "$D/fp" 2>/dev/null)" ] || return 0
+  return 1
 }
 
 # A slim copy of one message store: what a reset must not lose, without the history
@@ -172,7 +234,10 @@ _snapshot() {
   STAGE="$(mktemp -d "$(_tmp_base)/agmsg-dots-stage.XXXXXX")" || { STAGE=""; return 1; }
   payload="$STAGE/payload"
   mkdir "$payload" || return 1
-  : > "$D/mark.part" && mv -f "$D/mark.part" "$D/mark" || return 1
+  # The attempt gets its own mark and fingerprint; they replace the last good ones only once the
+  # snapshot is published, so a failure leaves the change visible and the next check tries again.
+  : > "$D/mark.new" || return 1
+  _store_fp > "$D/fp.new" || return 1
   _payload "$payload" || { _stop "agmsg: could not collect this install's state for the backup"; return 1; }
   mkdir "$STAGE/bundle" || return 1
   tar -czf "$STAGE/bundle/payload.tgz" -C "$payload" . || return 1
@@ -186,6 +251,7 @@ _snapshot() {
     printf 'agmsg_version=%s\n' "$(_installed_version)"
     printf 'created=%s\n' "$stamp"
     printf 'resolved=%s\n' "$([ -f "$D/resolved" ] && tr '\n' ' ' < "$D/resolved" | sed 's/ *$//')"
+    printf 'ancestors=%s\n' "$([ -f "$D/chain" ] && tail -n 16 "$D/chain" | { while read -r cg ci _; do printf '%s:%s ' "$cg" "$ci"; done; } | sed 's/ *$//')"
     printf 'payload_sha256=%s\n' "$(_sha256 "$STAGE/bundle/payload.tgz")"
     while IFS= read -r -d '' f; do
       rel="${f#"$payload"/}"
@@ -200,6 +266,7 @@ _snapshot() {
   # The word the instruction carries once this snapshot is confirmed: ready when it already holds a joined team.
   if ls "$SKILL_DIR"/teams/*/config.json >/dev/null 2>&1; then _put snapword ready; else _put snapword active; fi
   _put pending "$id $gen $SNAP_PATH"
+  mv -f "$D/mark.new" "$D/mark" && mv -f "$D/fp.new" "$D/fp" || return 1
   return 0
 }
 
@@ -221,7 +288,7 @@ _new_machine() {   # [<locator>]  start the first start with this locator
   [ "${#loc}" -eq 16 ] || { _stop "agmsg: could not make a locator"; return 1; }
   mkdir -p "$D" || return 1
   _put locator "$loc" && _put gen 0 && _put head "" && _put uploaded "" && _put instr "" && _put confirmed "" || return 1
-  command rm -f "$D/pending" "$D/dropped" "$D/chain" "$D/mark" 2>/dev/null
+  command rm -f "$D/pending" "$D/dropped" "$D/chain" "$D/mark" "$D/fp" "$D/resolved" "$D/resend_todo" 2>/dev/null
   # The key set is made now, so the first backup holds it and no approval exists before it is uploaded.
   AGMSG_INSTALL_DIR="$SKILL_DIR" node "$SCRIPT_DIR/internal/device-token.mjs" keys >/dev/null 2>&1 || { _stop "agmsg: could not create this machine's key set (is node installed?)"; return 1; }
   return 0
@@ -292,15 +359,20 @@ cmd_uploaded() {
   printf '%s %s %s\n' "$gen" "$id" "${path##*/}" >> "$D/chain"
   command rm -f "$D/pending" "$path"
   # Ancestors more than one behind the head, and bundles dropped by a fork, may be deleted from the Library.
-  while read -r n old _; do
-    [ "$n" -le $((gen - 2)) ] && names="$names ${old:+}$(_name_of "$n" "$old")"
+  # Older generations (more than one behind the head) are named once; the chain keeps them so a
+  # late listing does not mistake them for something new.
+  local cg ci cn
+  while read -r cg ci cn; do
+    [ "$cg" -le $((gen - 2)) ] || continue
+    grep -qsx "$ci" "$D/named" && continue
+    names="$names $cn"
+    printf '%s\n' "$ci" >> "$D/named"
   done < "$D/chain"
   if [ -f "$D/dropped" ]; then names="$names $(tr '\n' ' ' < "$D/dropped")"; command rm -f "$D/dropped"; fi
   names="${names# }"
   if [ -n "${names// /}" ]; then _say "delete from the Library (older generations): $names"; fi
   _next
 }
-_name_of() { local f g i n; while read -r g i n; do [ "$g" = "$1" ] && [ "$i" = "$2" ] && { printf '%s\n' "$n"; return; }; done < "$D/chain"; }
 
 # --- restore -----------------------------------------------------------------
 
@@ -432,12 +504,34 @@ cmd_restore() {   # <loc> <state> <confirmed> <paths...>
   fi
   _put locator "$loc"; _put gen "$wgen"; _put head "$wid"; _put uploaded "$wid"; _put instr "$state"; _put confirmed "$state"
   command rm -f "$D/pending" "$D/wantword" "$D/resend_todo"
-  printf '%s %s %s\n' "$wgen" "$wid" "agmsg-state-$loc-g$wgen-$wid.tgz" > "$D/chain"
+  # The winner's own lineage and resolved list come back with it, so a reset after a resolved fork
+  # does not make the same bundles look new again.
+  local man="$STAGE/$wslot/ok/manifest" line anc="" res="" ag ai rid
+  while IFS= read -r line; do
+    case "$line" in ancestors=*) anc="${line#ancestors=}" ;; resolved=*) res="${line#resolved=}" ;; esac
+  done < "$man"
+  : > "$D/chain.new"
+  for rid in $anc; do
+    ag="${rid%%:*}"; ai="${rid#*:}"
+    case "$ag" in ''|*[!0-9]*) continue ;; esac
+    case "$ai" in ''|*[!0123456789abcdef]*) continue ;; esac
+    printf '%s %s %s\n' "$ag" "$ai" "agmsg-state-$loc-g$ag-$ai.tgz" >> "$D/chain.new"
+  done
+  grep -qs " $wid " "$D/chain.new" || printf '%s %s %s\n' "$wgen" "$wid" "agmsg-state-$loc-g$wgen-$wid.tgz" >> "$D/chain.new"
+  mv -f "$D/chain.new" "$D/chain"
+  : > "$D/resolved.new"
+  for rid in $res; do
+    case "$rid" in ''|*[!0123456789abcdef]*) continue ;; esac
+    printf '%s\n' "$rid" >> "$D/resolved.new"
+  done
+  [ -f "$D/resolved" ] && cat "$D/resolved" >> "$D/resolved.new"
+  LC_ALL=C sort -u "$D/resolved.new" > "$D/resolved" && command rm -f "$D/resolved.new"
   if [ -n "${dropped// /}" ]; then
     tr ' ' '\n' <<<"${dropped# }" | sed '/^$/d' > "$D/resend_todo"
     _say "a parallel change was merged: kept agmsg-state-$loc-g$wgen-$wid.tgz (the later one, or on a tie the larger snapshot id)."
   fi
   : > "$D/mark"
+  _store_fp > "$D/fp"
   _say "restored generation $wgen; this computer is the same machine as before (same device keys, teams, no new approval)"
   _next
 }
@@ -516,13 +610,23 @@ COMMIT;" || return 1
 }
 
 cmd_resend() {   # <loc> <path>
-  local loc="$1" path="$2" rc=0 store rel total_c=0 total_s=0 unsafe="" name sid todo
+  local loc="$1" path="$2" rc=0 store rel total_c=0 total_s=0 unsafe="" libname="" t tid asked=""
   [ -n "$loc" ] || { _stop "agmsg: --resend needs --locator <loc>"; return 1; }
   [ -s "$D/resend_todo" ] || { _say "nothing is waiting to be resent."; return 0; }
   VWHY=""; BUNDLE_NEWER=""
   _verify_bundle "$path" "$loc" r || rc=$?
   if [ "$rc" -eq 2 ]; then _stop "agmsg: that bundle was written by agmsg $BUNDLE_NEWER; install that version or newer, then run the check again. Nothing was changed."; return 1
   elif [ "$rc" -ne 0 ]; then _stop "agmsg: the bundle to resend could not be read: $VWHY. Nothing was changed; this is tried again at the next check."; return 1; fi
+  # Only a bundle that was asked for, by its snapshot id, is taken; the others stay waiting.
+  while IFS= read -r t; do
+    asked="$asked $t"
+    _parse_name "$t" "$loc" || continue
+    [ "$NAME_ID" = "$BUNDLE_ID" ] && libname="$t"
+  done < "$D/resend_todo"
+  if [ -z "$libname" ]; then
+    _stop "agmsg: that bundle (snapshot $BUNDLE_ID) is not one that was asked for. Waiting:${asked}. Nothing was changed."
+    return 1
+  fi
   if [ -d "$STAGE/r/payload/db" ]; then
     while IFS= read -r -d '' store; do
       rel="${store#"$STAGE/r/payload/db/"}"
@@ -532,12 +636,10 @@ cmd_resend() {   # <loc> <path>
       [ -z "$RS_UNSAFE" ] || unsafe="$unsafe; $RS_UNSAFE"
     done < <(find "$STAGE/r/payload/db" -type f -name '*.db' -print0)
   fi
-  name="agmsg-state-$loc-g$BUNDLE_GEN-$BUNDLE_ID.tgz"
   printf '%s\n' "$BUNDLE_ID" >> "$D/resolved"
-  printf '%s\n' "$name" >> "$D/dropped"
-  { IFS= read -r todo < "$D/resend_todo"; } 2>/dev/null
-  tail -n +2 "$D/resend_todo" > "$D/resend_todo.part" && mv -f "$D/resend_todo.part" "$D/resend_todo"
-  printf '%s %s: resent %s message(s) with their own ids, %s already known here%s\n' "$(date -u '+%Y-%m-%dT%H:%MZ')" "$name" "$total_c" "$total_s" "${unsafe:+; NOT resent: ${unsafe#; }}" >> "$D/resend-status"
+  printf '%s\n' "$libname" >> "$D/dropped"
+  grep -vxF "$libname" "$D/resend_todo" > "$D/resend_todo.part"; mv -f "$D/resend_todo.part" "$D/resend_todo"
+  printf '%s %s: resent %s message(s) with their own ids, %s already known here%s\n' "$(date -u '+%Y-%m-%dT%H:%MZ')" "$libname" "$total_c" "$total_s" "${unsafe:+; NOT resent: ${unsafe#; }}" >> "$D/resend-status"
   _say "resent $total_c message(s) from the merged bundle with their own ids ($total_s already known here)${unsafe:+; not resent, listed in dots-wake.sh --status: ${unsafe#; }}"
   # The next backup records the resolved bundle, whether or not anything was copied.
   command rm -f "$D/mark"
