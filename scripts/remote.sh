@@ -950,6 +950,16 @@ _remote_device_pending_file() {
   printf '%s' "$CRED_ROOT/device-address.$2.${key:0:16}"
 }
 
+# _remote_escrow_pending_file <team> -> the record of a connect that chose key escrow
+# and has not yet sent the team's key to the server. Written before the steps that
+# can stop (configure, key upload), removed once the key is on the server. While it
+# is there, the same connect line finishes those steps instead of treating the team
+# as one with its own manual key. One line: the push position the first run took
+# ("" when it sends history).
+_remote_escrow_pending_file() {
+  printf '%s' "$CRED_ROOT/escrow-pending.$1"
+}
+
 # _remote_device_pending_write <file> <address> <position> <activated>
 # Three lines: the address, the position the push starts after (empty when the
 # caller did not ask for "from now"), and 1 once the server has activated the
@@ -2676,6 +2686,7 @@ cmd_escrow_publish() {
   _remote_has_device "$endpoint" || { echo "agmsg: team '$team' was not connected by device approval; there is no key to send." >&2; exit 1; }
   _remote_validate_endpoint "$endpoint" || exit 1
   _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || exit 1
+  rm -f "$(_remote_escrow_pending_file "$team")"
   echo "The team key is on the server."
   _remote_sync_engine_start "$team" || { echo "agmsg: the sync engine did not start; see remote.sh status $team" >&2; exit 1; }
   echo "Sync engine start requested (remote.sh status $team confirms)."
@@ -3839,12 +3850,36 @@ cmd_connect() {
   # (a hand-carried key, never escrowed), and --plain stays unencrypted even
   # though escrow is on offer. A team that already has its own key keeps that
   # manual key and the manual path regardless of any of these.
-  local escrow=0
+  local escrow=0 resume_escrow=0 escrow_pending
+  escrow_pending="$(_remote_escrow_pending_file "$team")"
+  # A connect that chose escrow and stopped after the binding was recorded but before
+  # the team's key reached the server (a failed configure, a dropped upload): the
+  # same line finishes it. Without this, the team now holds a key of its own, so the
+  # rerun would keep it on the manual key and the server would never get one.
+  if [ -f "$escrow_pending" ] && [ "$e2ee" -eq 0 ] && [ "$plain" -eq 0 ] \
+     && [ -n "$live_endpoint" ] && [ "$live_endpoint" != "null" ] \
+     && { [ -z "$live_disconnected" ] || [ "$live_disconnected" = "null" ]; } \
+     && _remote_has_device "$live_endpoint"; then
+    resume_escrow=1
+  fi
   # A device already approved for this address is used (Bearer, no health check)
   # even when a core-only run was launched with --endpoint at the data host
   # directly (agmsg cloud's api/sync split): the feature check below only gates
   # STARTING a new approval, which only ever happens at the control host.
-  if _remote_has_device "$endpoint" || _remote_server_lists_feature "$endpoint" device-approval; then
+  if [ "$resume_escrow" -eq 1 ]; then
+    use_device=1
+    escrow=1
+    device_approved=1
+    endpoint="${live_endpoint%/}"
+    device_origin="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
+    { [ -n "$device_origin" ] && [ "$device_origin" != "null" ]; } || device_origin="$endpoint"
+    # The push starts where the first run said it would, so a message written since
+    # (a hello after the stop) is still sent.
+    history_pos="$(head -n 1 "$escrow_pending" 2>/dev/null || true)"
+    if [ -n "$history_pos" ]; then with_history=0; else with_history=1; fi
+    _remote_escrow_need_age "$endpoint" "$team" "$with_history" || exit 1
+    echo "Team '$team' is connected, but its key has not reached the server yet; finishing the connect." >&2
+  elif _remote_has_device "$endpoint" || _remote_server_lists_feature "$endpoint" device-approval; then
     use_device=1
     key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
     if { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && [ "$e2ee" -eq 0 ] && [ "$plain" -eq 0 ] && _remote_server_lists_feature "$endpoint" key-escrow; then
@@ -3863,11 +3898,11 @@ cmd_connect() {
   # Taken before the approval, so a message written while the user is still
   # approving is newer than the command and is sent. When the driver cannot
   # answer, stop here, before anything is asked of the server.
-  if [ "$with_history" -eq 0 ]; then
+  if [ "$with_history" -eq 0 ] && [ "$resume_escrow" -eq 0 ]; then
     history_pos="$(_remote_history_mark "$team")" || {
       _remote_history_cannot_start_from_now; exit 1; }
   fi
-  if [ "$use_device" -eq 1 ]; then
+  if [ "$use_device" -eq 1 ] && [ "$resume_escrow" -eq 0 ]; then
     if [ -n "$live_endpoint" ] && [ "$live_endpoint" != "null" ] \
        && { [ -z "$live_disconnected" ] || [ "$live_disconnected" = "null" ]; }; then
       echo "Team '$team' is already connected; it stays as it is (a manual end-to-end key is not moved by device approval)." >&2
@@ -3898,6 +3933,10 @@ cmd_connect() {
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then
     e2ee=1
     echo "This server keeps a wrapped copy of the team key, so another machine can join without a hand-carried key." >&2
+    if [ "$resume_escrow" -eq 0 ]; then
+      mkdir -p "$CRED_ROOT" && ( umask 077; printf '%s\n' "$history_pos" > "$escrow_pending" ) || {
+        echo "agmsg: could not record that this connect uses key escrow ($escrow_pending); nothing was sent." >&2; exit 1; }
+    fi
   fi
   key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
   # Asked HERE: before the key is minted and before the registration POST.
@@ -4107,6 +4146,7 @@ cmd_connect() {
       echo "agmsg: run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-publish $(agmsg_shq "$team")" >&2
       exit 1
     fi
+    rm -f "$escrow_pending"
   fi
 
   # How this team syncs, recorded before the engine is asked to start.
@@ -4428,7 +4468,11 @@ _remote_status_one() {
     if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
       # A key on disk is not a readable team: until the engine has configured
       # this team's sealed sync, it reads nothing.
-      if [[ "$(_remote_last_fatal_message "$team")" == *"authenticated sync configuration is missing"* ]]; then
+      if [ -f "$(_remote_escrow_pending_file "$team")" ]; then
+        # This machine's own connect stopped before the key reached the server, so
+        # there is nothing to fetch: the same connect line finishes it.
+        echo "		encryption: age-v1, key present but not yet sent to the server (nothing is read; to finish: remote.sh connect --endpoint <the same endpoint> $team)"
+      elif [[ "$(_remote_last_fatal_message "$team")" == *"authenticated sync configuration is missing"* ]]; then
         echo "		encryption: age-v1, key present but the sealed sync is not configured (nothing is read; to try again: remote.sh escrow-install $team)"
       else
         echo "		encryption: age-v1, key present"
@@ -5893,6 +5937,7 @@ cmd_disconnect() {
     exit 1
   fi
 
+  rm -f "$(_remote_escrow_pending_file "$team")"
   echo "Disconnected '$team'. Local sync state cleared; sends/reads continue locally."
 }
 

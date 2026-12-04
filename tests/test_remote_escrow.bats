@@ -162,6 +162,34 @@ ESCROW_FEATURES="device-approval,key-escrow"
   stop_engine testteam
 }
 
+@test "escrow connect: a connect that stopped before the key reached the server is finished by the same line" {
+  skip_if_no_age
+  # The first configure's health check fails, the way a short outage (or a missing
+  # credential) stops it: the binding and the local key are already written, the
+  # server holds no key yet.
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
+  [ "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" != "" ]
+  # status names the line that finishes it, not the second-machine fetch
+  run bash "$SCRIPTS/remote.sh" status testteam
+  has "$output" "not yet sent to the server"
+  lacks "$output" "escrow-install"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "finishing the connect"
+  lacks "$output" "stays on the manual key"
+  state="$(curl -sS "$ENDPOINT/_test/escrow-state")"
+  [ "$(printf '%s' "$state" | jq -r '.epoch_count')" = 1 ]
+  [ "$(printf '%s' "$state" | jq -r '.first_epoch.key_id')" = "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam" ]
+  # one approval only: the rerun used the machine's existing approval
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  stop_engine testteam
+}
+
 @test "escrow connect: an expired access token is replaced once by the shell's own requests, and the command still succeeds" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_AUTHZ_EXPIRE_FIRST=1
