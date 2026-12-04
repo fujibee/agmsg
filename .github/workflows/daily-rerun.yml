@@ -1,0 +1,73 @@
+# Re-run the daily full run once when GitHub never gave a job a runner.
+#
+# macOS arm64 runners are short on capacity. The daily runs of 2026-12-02 and
+# 12-03 went red because one macOS job sat in the queue for about 30 minutes
+# and was then dropped with "The job was not acquired by Runner of type hosted
+# even after multiple attempts": no runner, no steps, no test ever ran. That
+# red says nothing about main, and on 12-03 the `daily full run result` job
+# was itself skipped, so nobody was told.
+#
+# This workflow runs after each daily `tests` run that did not succeed. A job
+# that ended failed or cancelled with no runner and no steps never ran. If the
+# first attempt has one, the failed and cancelled jobs are re-run once (GitHub's
+# "re-run failed jobs"; a real failure in the same run is re-run too and fails
+# again, which the daily-failure issue then reports as usual). If a later
+# attempt still has one, the daily-failure issue gets a comment that says so,
+# instead of the red going unreported.
+#
+# Cost: one ubuntu job per non-green daily run, a few API calls, nothing on
+# pull requests or pushes.
+name: daily rerun
+
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+jobs:
+  rerun-unacquired:
+    name: re-run jobs that never got a runner
+    if: ${{ github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Re-run once, or report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          jobs="$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100")"
+          unacquired="$(printf '%s\n' "$jobs" | bash .github/scripts/unacquired-jobs.sh)"
+          if [ -z "$unacquired" ]; then
+            echo "Attempt $ATTEMPT: every job that did not succeed got a runner; nothing to re-run."
+            exit 0
+          fi
+          echo "Attempt $ATTEMPT: jobs that never got a runner:"
+          printf '  %s\n' "$unacquired"
+          if [ "$ATTEMPT" = "1" ]; then
+            gh run rerun "$RUN_ID" -R "$REPO" --failed
+            echo "Re-ran the failed and cancelled jobs of $RUN_URL once."
+            exit 0
+          fi
+          title="Daily full CI run failed"
+          body="$(printf 'The daily full run on main (commit %s) is still red after a re-run: %s\n\nThese jobs never got a runner (no runner assigned, no steps ran), so they say nothing about the code:\n\n%s\n\nRe-run the failed jobs when macOS runners are available.' \
+            "$RUN_SHA" "$RUN_URL" "$(printf '%s\n' "$unacquired" | sed 's/^/- /')")"
+          num="$(gh issue list -R "$REPO" --state open --search "\"$title\" in:title" --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")"
+          if [ -n "$num" ]; then
+            gh issue comment "$num" -R "$REPO" --body "$body"
+          else
+            gh issue create -R "$REPO" --title "$title" --body "$body"
+          fi
