@@ -443,7 +443,8 @@ function usableSystemId(id) {
 // A host's instance id: any non-empty value that is not a placeholder word.
 function usableInstanceId(id) {
   const v = String(id ?? "").trim();
-  return v.length < 4 || /^(null|undefined|unknown|none|0+)$/i.test(v) ? null : v;
+  if (v.length < 4 || /^[0-]+$/.test(v) || /^[f-]+$/i.test(v)) return null;
+  return /^(null|undefined|unknown|none|not[-_ ]?set|default)\b/i.test(v) ? null : v;
 }
 
 function systemHostId(platform) {
