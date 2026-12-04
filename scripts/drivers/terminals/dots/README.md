@@ -93,8 +93,9 @@ once (`dots-wake.sh --resend <path>`): its unsent messages are copied with their
 own ids, so the normal push sends them and the server de-duplicates; a message
 whose id is already known here is skipped, and one that never got an id is
 listed (`dots-wake.sh --status`). A bundle that turns up in the Library later,
-off this computer's line, is a fork too: the agent passes the Library listing
-now and then (`dots-wake.sh --library <names>`) and the same steps follow. The
+off this computer's line, is a fork too: at every check the agent passes the
+Library listing (`dots-wake.sh --library <names>`; nothing else runs between
+checks) and the same steps follow. The
 next backup records the resolved bundle, and only after that upload is
 confirmed is the other bundle named for deletion.
 
