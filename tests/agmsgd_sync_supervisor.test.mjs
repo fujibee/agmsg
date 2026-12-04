@@ -215,6 +215,77 @@ test('a removed device is not started again by any timer, and only a reconnect p
   assert.equal(h.state().state, 'running');
 });
 
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function writeDeviceRecord(root, body) {
+  mkdirSync(path.join(root, 'run', 'device'), { recursive: true });
+  writeFileSync(path.join(root, 'run', 'device', 'device.json'), body);
+}
+
+test('device_replaced is a removed state whose recovery names remote.sh reapprove and the team', async (t) => {
+  const named = classifyRefusal({ status: 401, code: 'device_replaced' });
+  assert.equal(named.state, 'removed');
+  assert.match(named.recovery, /remote\.sh reapprove <team>/);
+  const h = harness(t, { teams: ['alpha', 'beta'] });
+  await h.supervisor.pollOnce();
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.beta.refusal.json'), `${JSON.stringify({ status: 401, code: 'device_replaced', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.advance(1000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state('beta').state, 'removed');
+  assert.match(h.state('beta').reason, /remote\.sh reapprove beta\b/);
+  assert.doesNotMatch(h.state('beta').reason, /<team>/);
+  assert.doesNotMatch(h.state('beta').reason, /connect or pull/);
+  assert.notEqual(h.state('alpha').state, 'removed');
+  // Another removal keeps the connect-or-pull recovery.
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'unauthenticated', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.advance(1000);
+  await h.supervisor.pollOnce();
+  assert.match(h.state('alpha').reason, /remote\.sh connect or pull/);
+});
+
+test('a removed team resumes when the device record changes (reapprove), with the team config untouched', async (t) => {
+  const h = harness(t);
+  writeDeviceRecord(h.root, '{"v":1}\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.autoExit = true;
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'device_replaced', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.advance(1000);
+  await h.supervisor.pollOnce();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.state().state, 'removed');
+  const configBefore = statSync(path.join(h.root, 'teams', 'alpha', 'config.json')).mtimeMs;
+  // Nothing changed: it stays removed however long it waits.
+  for (let n = 0; n < 3; n += 1) { h.advance(24 * 60 * 60_000); await h.supervisor.pollOnce(); }
+  assert.equal(h.spawned.length, 1);
+  assert.equal(h.state().state, 'removed');
+  // reapprove rewrites the device record only.
+  await wait(15);
+  writeDeviceRecord(h.root, '{"v":2}\n');
+  rmSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), { force: true });
+  assert.equal(statSync(path.join(h.root, 'teams', 'alpha', 'config.json')).mtimeMs, configBefore, 'the team config was not touched');
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'the engine is started again');
+  assert.equal(h.state().state, 'running');
+});
+
+test('a removed fetch team resumes when the device record changes, with the team config untouched', async (t) => {
+  const h = fetchHarness(t);
+  writeDeviceRecord(h.root, '{"v":1}\n');
+  await h.supervisor.pollOnce();
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'), `${JSON.stringify({ status: 401, code: 'device_replaced', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.spawned[0].child.die(1);
+  assert.equal(h.state('od').state, 'removed');
+  assert.match(h.state('od').reason, /remote\.sh reapprove od\b/);
+  h.advance(FETCH_TICK_MS * 3);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'not asked again while nothing changed');
+  await wait(15);
+  writeDeviceRecord(h.root, '{"v":2}\n');
+  rmSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'), { force: true });
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'asked again after reapprove');
+});
+
 test('a team with no sync configuration is awaiting_unlock: asked again when its config changes, not on every backoff', async (t) => {
   const h = harness(t, { supervisor: { limits: { UNLOCK_RETRY_MS: 10 * 60_000 } } });
   await h.supervisor.pollOnce();

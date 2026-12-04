@@ -681,6 +681,45 @@ test("env markers: the module and lib/env-markers.sh agree on whitespace (traili
   assert.deepEqual(mod.envMarkers(), sh);
 });
 
+// The "env" check: a variable that is set and not empty. Both readers see the same
+// environment; bash is run as the system bash too (3.2 on macOS).
+async function envMarkersBoth(conf, env) {
+  const { mod, root } = await moduleWithMarkers(conf);
+  mkdirSync(join(root, "lib"), { recursive: true });
+  copyFileSync(join(HERE, "..", "scripts", "lib", "env-markers.sh"), join(root, "lib", "env-markers.sh"));
+  const names = ["CLAUDE_CODE_REMOTE", "AGMSG_T_SET", "AGMSG_T_EMPTY", "AGMSG_T_UNSET", "lower_case"];
+  const shells = ["bash", ...(existsSync("/bin/bash") ? ["/bin/bash"] : [])];
+  const sh = shells.map((b) => execFileSync(b, ["-c", `. "${join(root, "lib", "env-markers.sh")}"; agmsg_env_markers`], {
+    encoding: "utf8", env: { PATH: process.env.PATH, ...env },
+  }).split("\n").filter(Boolean));
+  const node = withEnv({ ...Object.fromEntries(names.map((n) => [n, undefined])), ...env }, () => mod.envMarkers());
+  return { node, sh };
+}
+
+test("env markers: CLAUDE_CODE_REMOTE set -> claude-code-remote; unset or empty -> not; the shipped conf has the line", { skip: !posix }, async () => {
+  const conf = readFileSync(join(HERE, "..", "scripts", "drivers", "env-markers.conf"), "utf8");
+  assert.match(conf, /^claude-code-remote env CLAUDE_CODE_REMOTE$/m);
+  const c = "claude-code-remote env CLAUDE_CODE_REMOTE\n";
+  for (const [env, want] of [[{ CLAUDE_CODE_REMOTE: "true" }, ["claude-code-remote"]], [{ CLAUDE_CODE_REMOTE: "" }, []], [{}, []]]) {
+    const { node, sh } = await envMarkersBoth(c, env);
+    assert.deepEqual(node, want);
+    for (const one of sh) assert.deepEqual(one, want);
+  }
+  // The shipped list itself, with the variable set, reports it through the real module.
+  assert.ok(withEnv({ CLAUDE_CODE_REMOTE: "1" }, () => envMarkers()).includes("claude-code-remote"));
+  assert.ok(!withEnv({ CLAUDE_CODE_REMOTE: undefined }, () => envMarkers()).includes("claude-code-remote"));
+});
+
+test("env markers: invalid variable names are skipped by both readers, valid ones need a non-empty value", { skip: !posix }, async () => {
+  const conf = [
+    "good env AGMSG_T_SET", "empty env AGMSG_T_EMPTY", "unset env AGMSG_T_UNSET", "lower env lower_case",
+    "digit env 1BAD", "dash env BAD-NAME", "noarg env", "dupe env AGMSG_T_SET", "good env AGMSG_T_SET",
+  ].join("\n") + "\n";
+  const { node, sh } = await envMarkersBoth(conf, { AGMSG_T_SET: "x", AGMSG_T_EMPTY: "", lower_case: "x", "1BAD": "x" });
+  assert.deepEqual(node, ["good", "dupe"]);
+  for (const one of sh) assert.deepEqual(one, node);
+});
+
 test("env markers: no list file -> none", async () => {
   const { mod, root } = await moduleWithMarkers("");
   rmSync(join(root, "drivers", "env-markers.conf"));
