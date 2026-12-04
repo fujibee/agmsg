@@ -125,19 +125,29 @@ _recorded_dots() {
 # is an event), the read cursors, what is acknowledged, and the sync cursors. It is read through
 # sqlite, so a commit that sits only in a WAL file is seen; file times are not used for stores.
 _store_fp() {
-  local store have q parts
+  local store have q parts rel out
   [ -d "$SKILL_DIR/db" ] || return 0
   while IFS= read -r -d '' store; do
     case "$store" in *-wal|*-shm) continue ;; esac
-    have="$(sqlite3 "$store" "SELECT group_concat(name) FROM sqlite_master WHERE type='table' AND name IN ('events','read_cursors','sync_messages','sync_bindings','messages');" 2>/dev/null)" || have=""
+    rel="${store#"$SKILL_DIR/db/"}"
+    if ! have="$(sqlite3 "$store" "SELECT group_concat(name) FROM sqlite_master WHERE type='table' AND name IN ('events','read_cursors','sync_messages','sync_bindings','messages');" 2>&1)"; then
+      _stop "agmsg: could not check whether the message store $rel changed (${have%%$'\n'*}); so whether the backup is current is not known. This is tried again at the next check."
+      return 1
+    fi
     parts=""
     case ",$have," in *,events,*) parts="$parts || '|e' || COALESCE((SELECT MAX(seq) FROM events),0) || '/' || (SELECT COUNT(*) FROM events)" ;; esac
     case ",$have," in *,read_cursors,*) parts="$parts || '|r' || COALESCE((SELECT SUM(local_position) FROM read_cursors),0)" ;; esac
     case ",$have," in *,sync_messages,*) parts="$parts || '|s' || (SELECT COUNT(*) FROM sync_messages) || '/' || COALESCE((SELECT SUM(server_seq IS NOT NULL) FROM sync_messages),0)" ;; esac
     case ",$have," in *,sync_bindings,*) parts="$parts || '|b' || COALESCE((SELECT group_concat(push_cursor || ':' || transport_cursor) FROM sync_bindings),'')" ;; esac
     case ",$have," in *,messages,*) parts="$parts || '|m' || (SELECT COUNT(*) FROM messages) || '/' || COALESCE((SELECT SUM(read_at IS NOT NULL) FROM messages),0)" ;; esac
-    if [ -n "$parts" ]; then q="SELECT ''${parts};"; printf '%s %s\n' "${store#"$SKILL_DIR/db/"}" "$(sqlite3 "$store" "$q" 2>/dev/null)"
-    else printf '%s -\n' "${store#"$SKILL_DIR/db/"}"; fi
+    if [ -n "$parts" ]; then
+      q="SELECT ''${parts};"
+      if ! out="$(sqlite3 "$store" "$q" 2>&1)"; then
+        _stop "agmsg: could not check whether the message store $rel changed (${out%%$'\n'*}); so whether the backup is current is not known. This is tried again at the next check."
+        return 1
+      fi
+      printf '%s %s\n' "$rel" "$out"
+    else printf '%s -\n' "$rel"; fi
   done < <(find -L "$SKILL_DIR/db" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0 | LC_ALL=C sort -z)
 }
 
@@ -149,7 +159,7 @@ _changed() {
   local -a paths=()
   for p in teams run/device run/remote-credentials run/remote-trust run/install-terminal \
            run/device-machine-name run/device-grants run/sync-mode run/sync-mode-chosen \
-           db/remote-sync db/config.yaml; do
+           run/dots/resend-status db/remote-sync db/config.yaml; do
     [ -e "$SKILL_DIR/$p" ] && paths+=("$p")
   done
   for p in "$SKILL_DIR"/run/remote-sync.*.mode "$SKILL_DIR"/run/remote-sync.*.ca.json "$SKILL_DIR"/run/remote-fetch.*; do
@@ -158,7 +168,9 @@ _changed() {
     paths+=("run/${p##*/}")
   done
   if [ "${#paths[@]}" -gt 0 ] && [ -n "$(cd "$SKILL_DIR" && find -L "${paths[@]}" -type f -newer "$mark" -print -quit 2>/dev/null)" ]; then return 0; fi
-  [ "$(_store_fp)" = "$(cat "$D/fp" 2>/dev/null)" ] || return 0
+  local fp
+  fp="$(_store_fp)" || return 2
+  [ "$fp" = "$(cat "$D/fp" 2>/dev/null)" ] || return 0
   return 1
 }
 
@@ -197,7 +209,8 @@ _payload() {   # <dir>
   local dir="$1" p store rel
   local -a paths=()
   for p in teams run/device run/remote-credentials run/remote-trust run/install-terminal \
-           run/device-machine-name run/device-grants run/sync-mode run/sync-mode-chosen; do
+           run/device-machine-name run/device-grants run/sync-mode run/sync-mode-chosen \
+           run/dots/resend-status; do
     [ -e "$SKILL_DIR/$p" ] && paths+=("$p")
   done
   for p in "$SKILL_DIR"/run/remote-sync.*.mode "$SKILL_DIR"/run/remote-sync.*.ca.json "$SKILL_DIR"/run/remote-fetch.*; do
@@ -306,7 +319,9 @@ _next() {   # [quiet]
   if [ -f "$D/pending" ]; then
     # A snapshot not yet confirmed is out of date when state moved after it was built: replace it, so the
     # file the agent uploads holds what is on this computer now.
-    if _changed; then
+    local crc=0; _changed || crc=$?
+    if [ "$crc" -eq 2 ]; then return 1
+    elif [ "$crc" -eq 0 ]; then
       local oid ogen opath; read -r oid ogen opath < "$D/pending"
       command rm -f "$D/pending" "$opath"
     else
@@ -319,7 +334,10 @@ _next() {   # [quiet]
     _say "locator: put \"agmsg locator: $(_get locator) ($want)\" into your scheduled-check instruction, then run: $WAKE --locator-saved"
     return 0
   fi
-  if [ -z "$(_get head)" ] || _changed; then
+  local crc2=0
+  if [ -n "$(_get head)" ]; then _changed || crc2=$?; fi
+  [ "$crc2" -ne 2 ] || return 1
+  if [ -z "$(_get head)" ] || [ "$crc2" -eq 0 ]; then
     _snapshot || return 1
     _say_backup
     return 0

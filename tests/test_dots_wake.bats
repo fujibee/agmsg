@@ -638,3 +638,68 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'z1','wz1',1,'none',
   run wake --locator "$LOC" --resend "$LIB/$NX"
   grep -q 'nothing is waiting to be resent' <<<"$output"
 }
+
+@test "the report of what was not resent is part of the bundle: after the dropped bundle is collected and the computer is reset, --status still lists it" {
+  _fork
+  local third="$BATS_TEST_TMPDIR/third"
+  SK="$third"
+  mkdir -p "$third/scripts" "$third/db" "$third/teams" "$third/run"
+  cp -R "$A/scripts/." "$third/scripts/"
+  printf 'dots\n' > "$third/run/install-terminal"
+  echo 1.10.0-rc.9 > "$third/VERSION"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/$NY"
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/$NX"
+  run wake --locator "$LOC" --state ready --restore "$LIB/$NY" "$LIB/$NX" --newest-confirmed
+  run wake --locator "$LOC" --resend "$LIB/$NX"
+  local line; line="$(grep '^backup: upload ' <<<"$output")"
+  local path; path="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$line")"
+  local id; id="$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$line")"
+  cp "$path" "$LIB/${path##*/}"
+  run wake --uploaded "$id"
+  grep -q '^delete from the Library' <<<"$output"
+  command rm -f "$LIB/$NX"
+  SK="$BATS_TEST_TMPDIR/fifth"
+  mkdir -p "$SK/scripts" "$SK/db" "$SK/teams" "$SK/run"
+  cp -R "$A/scripts/." "$SK/scripts/"
+  printf 'dots\n' > "$SK/run/install-terminal"
+  echo 1.10.0-rc.9 > "$SK/VERSION"
+  run wake --locator "$LOC" --state ready --restore "$LIB/${path##*/}" --newest-confirmed
+  run wake --status
+  grep -q 'x2 to bob' <<<"$output"
+  grep -q 'NOT resent' <<<"$output"
+}
+
+@test "a store that cannot be read is said, never taken for unchanged: not ready, the previous fingerprint is kept, and the next readable check goes on" {
+  _mk_store "$A/db/teams/t/messages.db"
+  _first_start
+  cp "$A/db/teams/t/messages.db" "$BATS_TEST_TMPDIR/good.db"
+  printf 'this is not a database\n' > "$A/db/teams/t/messages.db"
+  run --separate-stderr wake
+  [ "$status" -ne 0 ]
+  grep -q 'could not check whether the message store teams/t/messages.db changed' <<<"$stderr"
+  refute grep -q '^ready$' <<<"$output"
+  run --separate-stderr wake
+  [ "$status" -ne 0 ]
+  # a query that fails inside a readable store (a column is gone)
+  sqlite3 "$BATS_TEST_TMPDIR/good.db" "ALTER TABLE events RENAME COLUMN seq TO seq_gone;"
+  cp "$BATS_TEST_TMPDIR/good.db" "$A/db/teams/t/messages.db"
+  run --separate-stderr wake
+  [ "$status" -ne 0 ]
+  grep -q 'could not check whether the message store' <<<"$stderr"
+  # readable again: the same store as when the last backup was confirmed is ready
+  _mk_store "$BATS_TEST_TMPDIR/orig.db"
+  cp "$BATS_TEST_TMPDIR/orig.db" "$A/db/teams/t/messages.db"
+  run wake
+  [ "$output" = ready ]
+}
+
+@test "a store that cannot be read is said on the pending path too" {
+  _mk_store "$A/db/teams/t/messages.db"
+  run wake
+  run wake --locator-saved
+  grep -q '^backup: upload ' <<<"$output"
+  printf 'garbage\n' > "$A/db/teams/t/messages.db"
+  run --separate-stderr wake
+  [ "$status" -ne 0 ]
+  grep -q 'could not check whether the message store' <<<"$stderr"
+}
