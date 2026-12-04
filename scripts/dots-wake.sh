@@ -155,6 +155,8 @@ _snapshot() {
   SNAP_PATH="$(_tmp_base)/$SNAP_NAME"
   tar -czf "$SNAP_PATH.part" -C "$STAGE/bundle" manifest payload.tgz || return 1
   mv -f "$SNAP_PATH.part" "$SNAP_PATH" || return 1
+  # The word the instruction carries once this snapshot is confirmed: ready when it already holds a joined team.
+  if ls "$SKILL_DIR"/teams/*/config.json >/dev/null 2>&1; then _put snapword ready; else _put snapword active; fi
   _put pending "$id $gen $SNAP_PATH"
   return 0
 }
@@ -168,17 +170,15 @@ _say_backup() {   # prints the backup line for the pending snapshot
 
 # The word the scheduled-check instruction should carry now.
 _want_state() {
-  if [ -z "$(_get uploaded)" ]; then echo initializing
-  elif ! ls "$SKILL_DIR"/teams/*/config.json >/dev/null 2>&1; then echo active
-  else echo ready
-  fi
+  local c; c="$(_get confirmed)"
+  echo "${c:-initializing}"
 }
 
 _new_machine() {   # [<locator>]  start the first start with this locator
   local loc="${1:-$(_hex 8)}"
   [ "${#loc}" -eq 16 ] || { _stop "agmsg: could not make a locator"; return 1; }
   mkdir -p "$D" || return 1
-  _put locator "$loc" && _put gen 0 && _put head "" && _put uploaded "" && _put instr "" || return 1
+  _put locator "$loc" && _put gen 0 && _put head "" && _put uploaded "" && _put instr "" && _put confirmed "" || return 1
   command rm -f "$D/pending" "$D/dropped" "$D/chain" "$D/mark" 2>/dev/null
   # The key set is made now, so the first backup holds it and no approval exists before it is uploaded.
   AGMSG_INSTALL_DIR="$SKILL_DIR" node "$SCRIPT_DIR/internal/device-token.mjs" keys >/dev/null 2>&1 || { _stop "agmsg: could not create this machine's key set (is node installed?)"; return 1; }
@@ -231,7 +231,7 @@ cmd_uploaded() {
   local id="$1" pid gen path n old names=""
   read -r pid gen path < "$D/pending" 2>/dev/null || { _stop "agmsg: no upload is waiting to be confirmed"; return 1; }
   [ "$id" = "$pid" ] || { _stop "agmsg: the upload waiting is $pid, not $id; upload that one first"; return 1; }
-  _put head "$id"; _put gen "$gen"; _put uploaded "$id"
+  _put head "$id"; _put gen "$gen"; _put uploaded "$id"; _put confirmed "$(_get snapword)"
   printf '%s %s %s\n' "$gen" "$id" "${path##*/}" >> "$D/chain"
   command rm -f "$D/pending" "$path"
   # Ancestors more than one behind the head, and bundles dropped by a fork, may be deleted from the Library.
@@ -347,7 +347,7 @@ cmd_restore() {   # <loc> <state> <path> <confirmed>
     _stop "agmsg: the agmsg backup could not be restored: $(printf '%s' "$out" | tail -n 1). Part of it may have been applied; do not join or connect. This is tried again at the next check."
     return 1
   fi
-  _put locator "$loc"; _put gen "$BUNDLE_GEN"; _put head "$BUNDLE_ID"; _put uploaded "$BUNDLE_ID"; _put instr "$state"
+  _put locator "$loc"; _put gen "$BUNDLE_GEN"; _put head "$BUNDLE_ID"; _put uploaded "$BUNDLE_ID"; _put instr "$state"; _put confirmed "$state"
   command rm -f "$D/pending" "$D/wantword"
   printf '%s %s %s\n' "$BUNDLE_GEN" "$BUNDLE_ID" "agmsg-state-$loc-g$BUNDLE_GEN-$BUNDLE_ID.tgz" > "$D/chain"
   [ -f "$D/dropped_pending" ] && { mv -f "$D/dropped_pending" "$D/dropped" 2>/dev/null; true; }

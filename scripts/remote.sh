@@ -6791,10 +6791,10 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 # or its teams is followed by one backup (scripts/lib/duet-backup.sh); on any
 # other terminal this runs the command as it is.
 # shellcheck source=lib/duet-backup.sh
-source "$SCRIPT_DIR/lib/duet-backup.sh" 2>/dev/null || agmsg_duet_run_then_backup() { shift; "$@"; }
+source "$SCRIPT_DIR/lib/duet-backup.sh" 2>/dev/null || { agmsg_duet_run_then_backup() { shift; "$@"; }; agmsg_dots_gate() { return 0; }; }
 case "${1:-}" in
-  connect) shift; agmsg_require_python3 "remote connect" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
-  pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;
+  connect) shift; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
+  pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;
   unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_unlock "$@" ;;
   escrow-publish) shift; cmd_escrow_publish "$@" ;;
   escrow-sync) shift; cmd_escrow_sync "$@" ;;

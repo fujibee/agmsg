@@ -182,6 +182,12 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
   else
     [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"
     echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON"
+    # On a Dot the queued message is local until the next backup is uploaded: ask for it now.
+    if [ -r "$SCRIPT_DIR/lib/duet-backup.sh" ]; then
+      # shellcheck source=lib/duet-backup.sh
+      . "$SCRIPT_DIR/lib/duet-backup.sh"
+      agmsg_dots_terminal_active "$SCRIPT_DIR/.." && agmsg_duet_backup_after "$SCRIPT_DIR/.."
+    fi
   fi
 else
   echo "Sent to $TO in team $TEAM"
