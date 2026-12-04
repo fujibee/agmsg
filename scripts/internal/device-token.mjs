@@ -16,7 +16,7 @@
 //   info [endpoint]            -> {device_id, token_valid_until, state, origin}
 //       Pass the endpoint to get that server's device_id and state; without it
 //       device_id is null. Exit 0. state: ok|device_revoked|device_expired|
-//       grant_missing|audience_mismatch|rate_limited (the last refusal).
+//       grant_missing|audience_mismatch|rate_limited|device_replaced (the last refusal).
 //   keys                       -> {device_recipient, device_sign_key}; makes the keys. Exit 0.
 //   adopt <endpoint> <device_id> <nonce>
 //       stores device_id for that server and exchanges the nonce for the first
@@ -54,7 +54,7 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const CLIENT_ID = "agmsg-cli";
 
 export const FAILURE_CODES = [
-  "token_expired", "device_revoked", "device_expired", "grant_missing",
+  "token_expired", "device_revoked", "device_expired", "device_replaced", "grant_missing",
   "audience_mismatch", "rate_limited", "device_keys_required", "unauthenticated",
   "access_denied", "expired_token", "unreachable", "bad_response",
 ];

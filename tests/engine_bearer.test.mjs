@@ -108,6 +108,31 @@ test("an install with no device for the server sends no credential", async () =>
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("a replaced device is a non-retryable stop: nothing is sent to the data route", async () => {
+  let dir;
+  await withServer((req, body, res, seen) => {
+    if (req.url === "/v1/token/nonce") return json(res, 200, { nonce: "n0" });
+    if (req.url === "/v1/token") return json(res, 401, { error: { code: "device_replaced" } });
+    seen.push(req.url);
+    json(res, 200, { protocol_version: 1, server_instance_id: SERVER_ID, team_id: TEAM_ID, ok: true });
+  }, async (origin, seen) => {
+    dir = approved(origin);
+    // A device already on record for this origin, with no cached token: the
+    // first /v1/members read must buy one, so the refusal is hit directly.
+    writeFileSync(join(dir, "run", "device", "device.json"),
+      JSON.stringify({ devices: { [origin]: "dev-1" } }), { mode: 0o600 });
+    await assert.rejects(() => request(config(origin), "/v1/members"), (error) => {
+      assert.equal(error.code, "device_replaced");
+      assert.equal(error.authStop, true);
+      assert.equal(error.retryable, false);
+      assert.match(error.message, /signed in again elsewhere or reinstalled/u);
+      return true;
+    });
+    assert.deepEqual(seen, [], "no request reached the data route");
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("broken device metadata stops the request: nothing is sent to the data route", async () => {
   let dir;
   await withServer((req, body, res, seen) => {

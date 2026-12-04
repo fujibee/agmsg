@@ -60,6 +60,7 @@ test('a refused exchange is stated with the one step to take', (t) => {
   assert.match(say('device_revoked'), /removed from the team.*stays stopped for good/);
   assert.doesNotMatch(say('device_revoked'), /reapprove/);
   assert.match(say('device_expired'), /remote\.sh reapprove alpha/);
+  assert.match(say('device_replaced'), /signed in again elsewhere or reinstalled.*remote\.sh reapprove alpha/);
   assert.match(say('grant_missing'), /remote\.sh grant-add alpha/);
   assert.match(say('audience_mismatch'), /answers to https:\/\/other\.example/);
 });
