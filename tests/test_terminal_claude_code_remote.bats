@@ -60,6 +60,72 @@ teardown() { teardown_test_env; }
   grep -q '^claude-code-remote:duet-sid-9	/proj/DUET	claude-code$' "$rec"
 }
 
+@test "self-identity: one session seated in two teams under different names records both, with no placement-guard line" {
+  # A host terminal's placement names the host (here: this session id), not a
+  # pane another seat could be sitting in. One CCR session that is a seat in two
+  # teams under two names resolves the same placement for both; the second seat
+  # must be recorded too, and must not print the #1114 line on every command.
+  export CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=duet-sid-9
+  unset CLAUDE_CODE_HOST_SESSION_ID TMUX TMUX_PANE AGMSG_TERMINAL_DRIVER AGMSG_SELF_NAME
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  source "$SKILL_DIR/scripts/lib/terminal-registry.sh"
+  mkdir -p "$SKILL_DIR/teams/teamone" "$SKILL_DIR/teams/teamtwo"
+
+  local first second
+  first="$(agmsg_spawn_path teamone duet)"
+  second="$(agmsg_spawn_path teamtwo helper)"
+  run agmsg_terminal_name_self "" teamone duet /proj/DUET claude-code record
+  [ "$status" -eq 0 ]
+  grep -q '^claude-code-remote:duet-sid-9	/proj/DUET	claude-code$' "$first"
+
+  run agmsg_terminal_name_self "" teamtwo helper /proj/DUET claude-code record
+  [ "$status" -eq 0 ]
+  refute grep -q 'placement guard\|did not name or record\|dropped the older placement' <<<"$output"
+  grep -q '^claude-code-remote:duet-sid-9	/proj/DUET	claude-code$' "$second"
+  # The first seat's record is left as it was.
+  grep -q '^claude-code-remote:duet-sid-9	/proj/DUET	claude-code$' "$first"
+
+  # Acting again (every send/inbox does) stays quiet for both.
+  run agmsg_terminal_name_self "" teamone duet /proj/DUET claude-code record
+  [ "$status" -eq 0 ]
+  refute grep -q 'placement guard' <<<"$output"
+  run agmsg_terminal_name_self "" teamtwo helper /proj/DUET claude-code record
+  [ "$status" -eq 0 ]
+  refute grep -q 'placement guard' <<<"$output"
+}
+
+@test "send/inbox: a session seated in two teams prints no placement-guard line on either seat's commands" {
+  export CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=duet-sid-9
+  unset CLAUDE_CODE_HOST_SESSION_ID TMUX TMUX_PANE AGMSG_TERMINAL_DRIVER AGMSG_SELF_NAME
+  local proj="$BATS_TEST_TMPDIR/duet"
+  mkdir -p "$proj"
+  run bash "$SCRIPTS/join.sh" teamone duet claude-code "$proj"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/join.sh" teamtwo helper claude-code "$proj"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/join.sh" teamtwo peer claude-code "$BATS_TEST_TMPDIR/peer"
+  local pass
+  for pass in 1 2; do
+    run bash "$SCRIPTS/send.sh" teamtwo helper peer "hello $pass"
+    [ "$status" -eq 0 ]
+    refute grep -q 'placement guard' <<<"$output"
+    run bash "$SCRIPTS/inbox.sh" teamtwo helper
+    [ "$status" -eq 0 ]
+    refute grep -q 'placement guard' <<<"$output"
+    run bash "$SCRIPTS/inbox.sh" teamone duet
+    [ "$status" -eq 0 ]
+    refute grep -q 'placement guard' <<<"$output"
+  done
+}
+
+@test "self-identity: the two-team exemption is keyed on host=1, which pane terminals do not carry" {
+  # Pane terminals keep the #1114 guard for two different seats on one pane
+  # (test_terminal_registry.bats pins that refusal on tmux).
+  source "$SKILL_DIR/scripts/lib/terminal-registry.sh"
+  [ "$(agmsg_terminal_get tmux host 0)" = "0" ]
+  [ "$(agmsg_terminal_get claude-desktop host 0)" = "0" ]
+}
+
 @test "ops: spawn/despawn/peek/poke/arrange/name are all refused, unsupported (exit 13)" {
   source "$SKILL_DIR/scripts/lib/terminal-registry.sh"
   agmsg_terminal_load claude-code-remote

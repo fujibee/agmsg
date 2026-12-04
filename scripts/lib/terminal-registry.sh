@@ -939,6 +939,10 @@ agmsg_terminal_ref_id() {
 # this seat (fail-closed). The refusal message says so and names the file to
 # remove; a team that is dropped with its run/ records left behind is that state.
 #
+# A host terminal (terminal.conf host=1) is exempt in agmsg_terminal_name_self:
+# its placement names the host, not a pane, so two seats of one session that
+# resolve it are not rivals (one always-on session seated in two teams).
+#
 # Since #1111 a seat records its own placement when it acts, resolving the pane
 # from its OWN environment. For codex that environment is not its own: those
 # seats arrive through one shared app-server daemon, so every seat under it
@@ -1635,6 +1639,16 @@ agmsg_terminal_name_self() {
     if [ "$_claim_rc" -ne 0 ]; then
       echo "agmsg: did not name or record this pane: this seat's own reference ('$_claim_ref') cannot be read as a pane, so whether another seat holds it cannot be decided. (#1114 placement guard, kept alongside #1112's label-first resolution.)" >&2
       return 0
+    fi
+    # A HOST terminal (terminal.conf host=1: the whole container or machine is
+    # the terminal) has no pane for two seats to contend over. Its placement
+    # names the host itself -- for claude-code-remote the session id, so a
+    # record claiming the same reference is this same session -- and one
+    # session seated in two teams under two names resolves that one placement
+    # for both. Each seat keeps its own record; neither is a rival, and the
+    # #1114 line would otherwise print on every command the second seat runs.
+    if [ -n "$_claimed_by" ] && [ "$(agmsg_terminal_get "$terminal" host 0 2>/dev/null)" = 1 ]; then
+      _claimed_by=""
     fi
     # replace_claim_session: the caller has no proof of its own but its session id;
     # the pane is replaceable only when the terminal says that session is live in
