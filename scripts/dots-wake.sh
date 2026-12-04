@@ -33,7 +33,7 @@ STAGE=""
 LOCKED=""
 _tmp_base() { local b="${TMPDIR:-/tmp}"; printf '%s\n' "${b%/}"; }
 _cleanup() {
-  case "$STAGE" in "$(_tmp_base)"/agmsg-dots-stage.??*) rm -rf -- "$STAGE" ;; esac
+  [ -z "$STAGE" ] || agmsg_scrub_dir "$STAGE"
   STAGE=""
   if [ -n "$LOCKED" ]; then
     rm -f "$SKILL_DIR/run/dots-wake.lock/pid" 2>/dev/null
