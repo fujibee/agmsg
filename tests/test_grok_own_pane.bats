@@ -104,6 +104,29 @@ _tool_shell() {   # the leader's environment: the starter's pane
   [[ "$output" != *Codex* ]]
 }
 
+@test "a clock-tick pid_start equal to /proc starttime is the same process" {
+  [ "$(uname -s)" = Linux ] || skip "linux /proc starttime"
+  [ -r /proc/self/stat ] || skip "no /proc"
+  command sleep 60 >/dev/null 2>&1 &
+  local pid=$!
+  local stat rest ticks
+  local -a a
+  stat="$(cat "/proc/$pid/stat")"
+  rest="${stat##*)}"
+  read -ra a <<< "$rest"
+  ticks="${a[19]}"
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/grok-own-pane.sh"
+  run _agmsg_gop_same_process "$pid" "$ticks"
+  local rc="$status"
+  run _agmsg_gop_same_process "$pid" "$((ticks + 1))"
+  local mismatch="$status"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  [ "$rc" -eq 0 ]
+  [ "$mismatch" -ne 0 ]
+}
+
 @test "an age with days (dd-hh:mm:ss) is read, and a start time that cannot be read is unverifiable" {
   _under_leader
   local start_us=$(( ($(date +%s) - 283116) * 1000000 + 1420 ))
