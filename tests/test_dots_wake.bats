@@ -236,14 +236,13 @@ _upload() {
   [ "$(cat "$A/run/device-machine-name")" = h ]
 }
 
-@test "forks: of two bundles of one generation the larger snapshot id is kept and the other listed for deletion; one plain line says so" {
+@test "forks: two bundles of one generation are both asked for, so the manifest decides, not the name" {
   _first_start
   local n; n="$(ls "$LIB")"
   local base="${n%-*}"
   _fresh_install
   run wake --locator "$LOC" --state ready --listing "$n" "$base-ffffffff.tgz" "$base-00000001.tgz"
-  grep -q 'a parallel change was merged: kept .*-ffffffff.tgz' <<<"$output"
-  grep -q '^restore: download .*-ffffffff.tgz' <<<"$output"
+  grep -q 'two or more computers made generation 1. Download every one of: ' <<<"$output"
 }
 
 @test "a second check while one runs does nothing, and says so; after-change stays silent" {
@@ -359,8 +358,10 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',6,'x3','wx3',1,'none',
   run wake --after-change
   local nx; nx="$(sed -n 's/.*as \(agmsg-state-[^ ,]*\.tgz\),.*/\1/p' <<<"$output")"
   [ -n "$nx" ]
+  NX="$nx"
   cp "$TMPDIR/$nx" "$BATS_TEST_TMPDIR/dropped.tgz"
-  # computer Y (a restore of g1 elsewhere) made its own change, and already has wire id wx3 acknowledged
+  # computer Y (a restore of g1 elsewhere) made its own change a second later, and already has wire id wx3 acknowledged
+  sleep 1
   SKY="$BATS_TEST_TMPDIR/y"
   SK="$SKY"
   mkdir -p "$SKY/scripts" "$SKY/db" "$SKY/teams" "$SKY/run"
@@ -374,6 +375,7 @@ INSERT INTO events(type,id,team,from_agent,to_agent,body,at) VALUES ('message_se
 INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',NULL,'blob-y',NULL,'push');"
   run wake --after-change
   local ny; ny="$(sed -n 's/.*as \(agmsg-state-[^ ,]*\.tgz\),.*/\1/p' <<<"$output")"
+  NY="$ny"
   cp "$TMPDIR/$ny" "$BATS_TEST_TMPDIR/winner.tgz"
   SK=""
 }
@@ -386,16 +388,18 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',
   cp -R "$A/scripts/." "$third/scripts/"
   printf 'dots\n' > "$third/run/install-terminal"
   echo 1.10.0-rc.9 > "$third/VERSION"
-  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
-  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz"
-  run wake --locator "$LOC" --state ready --listing "agmsg-state-$LOC-g2-00000001.tgz" "agmsg-state-$LOC-g2-ffffffff.tgz"
-  grep -q 'a parallel change was merged: kept agmsg-state-.*-g2-ffffffff.tgz' <<<"$output"
-  run wake --locator "$LOC" --state ready --restore "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz" --newest-confirmed
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
+  run wake --locator "$LOC" --state ready --listing "agmsg-state-$LOC-g2-ffffffff.tgz" "agmsg-state-$LOC-g2-00000001.tgz"
+  grep -q 'two or more computers made generation 2. Download every one of: ' <<<"$output"
+  # the winner is the later one by its manifest, whatever the names say (here the larger id is on the loser)
+  run wake --locator "$LOC" --state ready --restore "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz" "$LIB/agmsg-state-$LOC-g2-00000001.tgz" --newest-confirmed
+  grep -q 'a parallel change was merged: kept agmsg-state-' <<<"$output"
   grep -q '^restored generation 2' <<<"$output"
-  grep -q "^resend: download agmsg-state-$LOC-g2-00000001.tgz " <<<"$output"
+  grep -q "^resend: download agmsg-state-$LOC-g2-" <<<"$output"
   local s="$third/db/teams/t/messages.db"
   [ "$(sqlite3 "$s" "select count(*) from events where id='x1'")" = 0 ]
-  run wake --locator "$LOC" --resend "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
+  run wake --locator "$LOC" --resend "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz"
   [ "$status" -eq 0 ]
   grep -q 'resent 1 message(s) from the merged bundle with their own ids' <<<"$output"
   # x1 is here with its original wire id and no server sequence; x3 (wire id known) and x2 (no wire id) are not
@@ -409,7 +413,7 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',
   grep -q 'x2 to bob' <<<"$output"
   grep -q 'NOT resent' <<<"$output"
   # asking again changes nothing
-  run wake --locator "$LOC" --resend "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
+  run wake --locator "$LOC" --resend "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz"
   grep -q 'nothing is waiting to be resent' <<<"$output"
   [ "$(sqlite3 "$s" "select count(*) from events where id='x1'")" = 1 ]
 }
@@ -422,11 +426,11 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',
   cp -R "$A/scripts/." "$third/scripts/"
   printf 'dots\n' > "$third/run/install-terminal"
   echo 1.10.0-rc.9 > "$third/VERSION"
-  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
-  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz"
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
   run wake --locator "$LOC" --state ready --listing "agmsg-state-$LOC-g2-00000001.tgz" "agmsg-state-$LOC-g2-ffffffff.tgz"
-  run wake --locator "$LOC" --state ready --restore "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz" --newest-confirmed
-  run wake --locator "$LOC" --resend "$LIB/agmsg-state-$LOC-g2-00000001.tgz"
+  run wake --locator "$LOC" --state ready --restore "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz" "$LIB/agmsg-state-$LOC-g2-00000001.tgz" --newest-confirmed
+  run wake --locator "$LOC" --resend "$LIB/agmsg-state-$LOC-g2-ffffffff.tgz"
   grep -q '^backup: upload ' <<<"$output"
   local line; line="$(grep '^backup: upload ' <<<"$output")"
   local path; path="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$line")"
@@ -436,4 +440,33 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',
   grep -q '^resolved=.*[0-9a-f]\{8\}' "$BATS_TEST_TMPDIR/u/manifest"
   run wake --uploaded "$id"
   grep -q "delete from the Library (older generations): .*agmsg-state-$LOC-g2-[0-9a-f]\{8\}.tgz" <<<"$output"
+}
+
+@test "a late arrival: a bundle off this computer's line, found later in the Library, is a fork too: resent, resolved, collected after the next confirmed upload, and not flagged again" {
+  _fork
+  local third="$BATS_TEST_TMPDIR/third"
+  SK="$third"
+  mkdir -p "$third/scripts" "$third/db" "$third/teams" "$third/run"
+  cp -R "$A/scripts/." "$third/scripts/"
+  printf 'dots\n' > "$third/run/install-terminal"
+  echo 1.10.0-rc.9 > "$third/VERSION"
+  # the computer restores the winner alone (the other had not reached the Library yet)
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/$NY"
+  run wake --locator "$LOC" --state ready --restore "$LIB/$NY" --newest-confirmed
+  grep -q '^restored generation 2' <<<"$output"
+  refute grep -q '^resend:' <<<"$output"
+  # later the other arrives
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/$NX"
+  run wake --library "$NY" "$NX"
+  grep -q 'a parallel change was merged: 1 bundle(s) in the Library are not on this computer' <<<"$output"
+  grep -q "^resend: download $NX " <<<"$output"
+  run wake --locator "$LOC" --resend "$LIB/$NX"
+  grep -q 'resent 1 message(s)' <<<"$output"
+  local line; line="$(grep '^backup: upload ' <<<"$output")"
+  local id; id="$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$line")"
+  run wake --uploaded "$id"
+  grep -q '^delete from the Library' <<<"$output"
+  # a later look at the Library does not flag it again
+  run wake --library "$NY" "$NX"
+  refute grep -q 'parallel change' <<<"$output"
 }

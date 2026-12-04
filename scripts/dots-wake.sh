@@ -315,18 +315,13 @@ _parse_name() {   # <name> -> NAME_GEN NAME_ID, 0 when it is agmsg-state-<loc>-g
 }
 
 cmd_listing() {   # <loc> <state> <names...>
-  local loc="$1" state="$2" best="" bgen=-1 bid="" n dropped="" others=0
+  local loc="$1" state="$2" bgen=-1 n tops=""
   shift 2
   for n in "$@"; do
     _parse_name "$n" "$loc" || continue
-    if [ "$NAME_GEN" -gt "$bgen" ] || { [ "$NAME_GEN" -eq "$bgen" ] && [[ "$NAME_ID" > "$bid" ]]; }; then
-      [ -n "$best" ] && [ "$NAME_GEN" -eq "$bgen" ] && dropped="$dropped $best"
-      best="$n"; bgen="$NAME_GEN"; bid="$NAME_ID"
-    elif [ "$NAME_GEN" -eq "$bgen" ]; then
-      dropped="$dropped $n"
-    fi
+    [ "$NAME_GEN" -gt "$bgen" ] && bgen="$NAME_GEN"
   done
-  if [ -z "$best" ]; then
+  if [ "$bgen" -lt 0 ]; then
     case "$state" in
       initializing)
         # The first start did not complete before the reset: no approval was made, so start again with this locator.
@@ -340,79 +335,133 @@ cmd_listing() {   # <loc> <state> <names...>
     esac
     return 0
   fi
-  _put picked "$best"
-  [ -z "${dropped// /}" ] || { _put dropped_pending "${dropped# }"; _say "a parallel change was merged: kept $best; the other bundle(s) are listed for deletion once the next backup is confirmed."; }
-  _say "restore: download $best from the Library to a path of your choice, then run: $WAKE --locator $loc --state $state --restore <path> --newest-confirmed (first confirm that no file for this locator has a generation above g$bgen in the Library)"
+  for n in "$@"; do
+    _parse_name "$n" "$loc" || continue
+    [ "$NAME_GEN" -eq "$bgen" ] && tops="$tops $n"
+  done
+  tops="${tops# }"
+  if [ "$(wc -w <<<"$tops" | tr -d ' ')" -gt 1 ]; then
+    _say "restore: two or more computers made generation $bgen. Download every one of: $tops (each to a path of your choice), then run: $WAKE --locator $loc --state $state --restore <path> <path> ... --newest-confirmed (first confirm that no file for this locator has a generation above g$bgen in the Library)"
+  else
+    _say "restore: download $tops from the Library to a path of your choice, then run: $WAKE --locator $loc --state $state --restore <path> --newest-confirmed (first confirm that no file for this locator has a generation above g$bgen in the Library)"
+  fi
 }
 
-# Verifies a bundle into $STAGE/ok; prints the stated reason and returns 1 when it does not hold.
-_verify_bundle() {   # <file> <locator>
-  local f="$1" loc="$2" m k v want got line sum rel items=0 gen bver
+# Verifies a bundle into $STAGE/<slot>/ (ok = the unpacked bundle, payload = its payload); prints the stated reason and returns 1 when it does not hold.
+_verify_bundle() {   # <file> <locator> [slot]
+  local f="$1" loc="$2" slot="${3:-s0}" m k v want got line sum rel items=0 gen bver
   STAGE="${STAGE:-$(mktemp -d "$(_tmp_base)/agmsg-dots-stage.XXXXXX")}" || return 1
-  mkdir -p "$STAGE/ok" || return 1
+  mkdir -p "$STAGE/$slot/ok" || return 1
   [ -f "$f" ] || { VWHY="the file $f does not exist"; return 1; }
-  tar -xzf "$f" -C "$STAGE/ok" 2>/dev/null || { VWHY="the bundle cannot be unpacked"; return 1; }
-  m="$STAGE/ok/manifest"
-  [ -f "$m" ] && [ -f "$STAGE/ok/payload.tgz" ] || { VWHY="the bundle is missing its manifest or payload"; return 1; }
+  tar -xzf "$f" -C "$STAGE/$slot/ok" 2>/dev/null || { VWHY="the bundle cannot be unpacked"; return 1; }
+  m="$STAGE/$slot/ok/manifest"
+  [ -f "$m" ] && [ -f "$STAGE/$slot/ok/payload.tgz" ] || { VWHY="the bundle is missing its manifest or payload"; return 1; }
   _mf() { local kk vv; while IFS='=' read -r kk vv; do [ "$kk" = "$1" ] && { printf '%s\n' "$vv"; return 0; }; done < "$m"; return 1; }
   [ "$(_mf format || true)" = 1 ] || { VWHY="the manifest is unreadable"; return 1; }
   [ "$(_mf locator || true)" = "$loc" ] || { VWHY="the bundle belongs to another locator"; return 1; }
   gen="$(_mf generation || true)"; case "$gen" in ''|*[!0-9]*) VWHY="the manifest has no generation"; return 1 ;; esac
-  BUNDLE_GEN="$gen"; BUNDLE_ID="$(_mf snapshot || true)"; BUNDLE_PARENT="$(_mf parent || true)"
+  BUNDLE_GEN="$gen"; BUNDLE_ID="$(_mf snapshot || true)"; BUNDLE_PARENT="$(_mf parent || true)"; BUNDLE_CREATED="$(_mf created || true)"
   bver="$(_mf agmsg_version || true)"
   if [ -n "$bver" ] && agmsg_version_newer "$bver" "$(_installed_version)"; then BUNDLE_NEWER="$bver"; return 2; fi
-  want="$(_mf payload_sha256 || true)"; got="$(_sha256 "$STAGE/ok/payload.tgz")"
+  want="$(_mf payload_sha256 || true)"; got="$(_sha256 "$STAGE/$slot/ok/payload.tgz")"
   [ -n "$want" ] && [ "$want" = "$got" ] || { VWHY="the bundle is damaged (checksum differs)"; return 1; }
-  mkdir -p "$STAGE/payload" && tar -xzf "$STAGE/ok/payload.tgz" -C "$STAGE/payload" 2>/dev/null || { VWHY="the payload cannot be unpacked"; return 1; }
+  mkdir -p "$STAGE/$slot/payload" && tar -xzf "$STAGE/$slot/ok/payload.tgz" -C "$STAGE/$slot/payload" 2>/dev/null || { VWHY="the payload cannot be unpacked"; return 1; }
   while IFS= read -r line; do
     case "$line" in
       item=*)
         line="${line#item=}"; sum="${line%% *}"; rel="${line#* }"
         case "$rel" in ''|/*|*..*) VWHY="the manifest lists a bad path"; return 1 ;; esac
-        [ -f "$STAGE/payload/$rel" ] && [ "$(_sha256 "$STAGE/payload/$rel")" = "$sum" ] || { VWHY="the bundle is damaged ($rel)"; return 1; }
+        [ -f "$STAGE/$slot/payload/$rel" ] && [ "$(_sha256 "$STAGE/$slot/payload/$rel")" = "$sum" ] || { VWHY="the bundle is damaged ($rel)"; return 1; }
         items=$((items + 1)) ;;
     esac
   done < "$m"
   [ "$items" -gt 0 ] || { VWHY="the bundle lists no items"; return 1; }
-  tar -tzf "$STAGE/payload/state.tgz" 2>/dev/null | grep -q '^run/device/' || { VWHY="the bundle holds no device keys"; return 1; }
+  tar -tzf "$STAGE/$slot/payload/state.tgz" 2>/dev/null | grep -q '^run/device/' || { VWHY="the bundle holds no device keys"; return 1; }
   return 0
 }
 
-cmd_restore() {   # <loc> <state> <path> <confirmed>
-  local loc="$1" state="$2" path="$3" confirmed="$4" rc=0 localgen
+cmd_restore() {   # <loc> <state> <confirmed> <paths...>
+  local loc="$1" state="$2" confirmed="$3" rc=0 localgen i=0 p
+  shift 3
   [ -n "$loc" ] || { _stop "agmsg: --restore needs --locator <loc>"; return 1; }
   if [ "$confirmed" != 1 ]; then
     _say "restore: confirm that no file for locator $loc has a generation above this one in the Library, then run again with --newest-confirmed. Nothing was changed."
     return 0
   fi
-  VWHY=""; BUNDLE_NEWER=""
-  _verify_bundle "$path" "$loc" || rc=$?
-  if [ "$rc" -eq 2 ]; then
-    _stop "agmsg: this backup was written by agmsg $BUNDLE_NEWER; install that version or newer, then run the check again. Nothing was changed."
-    return 1
-  elif [ "$rc" -ne 0 ]; then
-    _stop "agmsg: the agmsg backup could not be restored: $VWHY. Nothing was changed; this is tried again at the next check."
+  [ "$#" -gt 0 ] || { _stop "agmsg: --restore needs the path of the downloaded bundle"; return 1; }
+  # Every candidate is verified in its own slot; the winner is the highest generation, then the
+  # later creation time, then the larger snapshot id (the same on every computer).
+  local -a okslots=() okgen=() okcreated=() okid=() okpath=()
+  local newer=""
+  for p in "$@"; do
+    VWHY=""; BUNDLE_NEWER=""; BUNDLE_CREATED=""; rc=0
+    _verify_bundle "$p" "$loc" "c$i" || rc=$?
+    if [ "$rc" -eq 2 ]; then newer="$BUNDLE_NEWER"
+    elif [ "$rc" -eq 0 ]; then okslots+=("c$i"); okgen+=("$BUNDLE_GEN"); okcreated+=("${BUNDLE_CREATED:-0}"); okid+=("$BUNDLE_ID"); okpath+=("$p")
+    else LASTWHY="$VWHY"; fi
+    i=$((i + 1))
+  done
+  if [ -n "$newer" ]; then
+    _stop "agmsg: this backup was written by agmsg $newer; install that version or newer, then run the check again. Nothing was changed."
     return 1
   fi
+  if [ "${#okslots[@]}" -eq 0 ]; then
+    _stop "agmsg: the agmsg backup could not be restored: ${LASTWHY:-no bundle was given}. Nothing was changed; this is tried again at the next check."
+    return 1
+  fi
+  local w=0 k
+  for ((k = 1; k < ${#okslots[@]}; k++)); do
+    if [ "${okgen[$k]}" -gt "${okgen[$w]}" ] ||
+       { [ "${okgen[$k]}" -eq "${okgen[$w]}" ] && { [ "${okcreated[$k]}" -gt "${okcreated[$w]}" ] ||
+         { [ "${okcreated[$k]}" -eq "${okcreated[$w]}" ] && [[ "${okid[$k]}" > "${okid[$w]}" ]]; }; }; }; then w=$k; fi
+  done
+  local wslot="${okslots[$w]}" wgen="${okgen[$w]}" wid="${okid[$w]}" dropped=""
+  for ((k = 0; k < ${#okslots[@]}; k++)); do
+    [ "$k" -eq "$w" ] && continue
+    dropped="$dropped agmsg-state-$loc-g${okgen[$k]}-${okid[$k]}.tgz"
+  done
   localgen="$(_get gen)"
-  if [ -n "$localgen" ] && [ "$localgen" -gt "$BUNDLE_GEN" ] 2>/dev/null; then
-    _say "this computer already holds newer state (generation $localgen) than the bundle offered (generation $BUNDLE_GEN); nothing was restored, continuing with the local state."
+  if [ -n "$localgen" ] && [ "$localgen" -gt "$wgen" ] 2>/dev/null; then
+    _say "this computer already holds newer state (generation $localgen) than the bundle offered (generation $wgen); nothing was restored, continuing with the local state."
     _next; return $?
   fi
   local out
-  if ! out="$(bash "$SCRIPT_DIR/drivers/terminals/claude-code-remote/restore.sh" "$STAGE/payload" 2>&1 >/dev/null)"; then
+  if ! out="$(bash "$SCRIPT_DIR/drivers/terminals/claude-code-remote/restore.sh" "$STAGE/$wslot/payload" 2>&1 >/dev/null)"; then
     _stop "agmsg: the agmsg backup could not be restored: $(printf '%s' "$out" | tail -n 1). Part of it may have been applied; do not join or connect. This is tried again at the next check."
     return 1
   fi
-  _put locator "$loc"; _put gen "$BUNDLE_GEN"; _put head "$BUNDLE_ID"; _put uploaded "$BUNDLE_ID"; _put instr "$state"; _put confirmed "$state"
-  command rm -f "$D/pending" "$D/wantword"
-  printf '%s %s %s\n' "$BUNDLE_GEN" "$BUNDLE_ID" "agmsg-state-$loc-g$BUNDLE_GEN-$BUNDLE_ID.tgz" > "$D/chain"
-  if [ -f "$D/dropped_pending" ]; then
-    tr ' ' '\n' < "$D/dropped_pending" | sed '/^$/d' > "$D/resend_todo"
-    command rm -f "$D/dropped_pending"
+  _put locator "$loc"; _put gen "$wgen"; _put head "$wid"; _put uploaded "$wid"; _put instr "$state"; _put confirmed "$state"
+  command rm -f "$D/pending" "$D/wantword" "$D/resend_todo"
+  printf '%s %s %s\n' "$wgen" "$wid" "agmsg-state-$loc-g$wgen-$wid.tgz" > "$D/chain"
+  if [ -n "${dropped// /}" ]; then
+    tr ' ' '\n' <<<"${dropped# }" | sed '/^$/d' > "$D/resend_todo"
+    _say "a parallel change was merged: kept agmsg-state-$loc-g$wgen-$wid.tgz (the later one, or on a tie the larger snapshot id)."
   fi
   : > "$D/mark"
-  _say "restored generation $BUNDLE_GEN; this computer is the same machine as before (same device keys, teams, no new approval)"
+  _say "restored generation $wgen; this computer is the same machine as before (same device keys, teams, no new approval)"
+  _next
+}
+
+# The agent lists the Library now and then and passes the names. A bundle that is not on this
+# computer's line (not an ancestor already seen, not the head, not resolved) and is not newer than
+# it is a late arrival from a parallel computer: a fork like any other. Its unsent messages are
+# resent, it is recorded as resolved, and it is collected after the next confirmed upload.
+cmd_library() {   # <names...>
+  local loc head gen n added=0 id g
+  loc="$(_get locator)"; head="$(_get head)"; gen="$(_get gen)"
+  [ -n "$loc" ] || { _stop "agmsg: nothing to compare with: this computer has no locator yet"; return 1; }
+  for n in "$@"; do
+    _parse_name "$n" "$loc" || continue
+    g="$NAME_GEN"; id="$NAME_ID"
+    [ "$id" = "$head" ] && continue
+    grep -qs " $id " "$D/chain" && continue
+    grep -qsx "$id" "$D/resolved" && continue
+    grep -qsx "$n" "$D/resend_todo" && continue
+    [ "${g:-0}" -le "${gen:-0}" ] || continue
+    printf '%s\n' "$n" >> "$D/resend_todo"
+    added=$((added + 1))
+  done
+  [ "$added" -eq 0 ] || _say "a parallel change was merged: $added bundle(s) in the Library are not on this computer's line (a late arrival)."
   _next
 }
 
@@ -471,17 +520,17 @@ cmd_resend() {   # <loc> <path>
   [ -n "$loc" ] || { _stop "agmsg: --resend needs --locator <loc>"; return 1; }
   [ -s "$D/resend_todo" ] || { _say "nothing is waiting to be resent."; return 0; }
   VWHY=""; BUNDLE_NEWER=""
-  _verify_bundle "$path" "$loc" || rc=$?
+  _verify_bundle "$path" "$loc" r || rc=$?
   if [ "$rc" -eq 2 ]; then _stop "agmsg: that bundle was written by agmsg $BUNDLE_NEWER; install that version or newer, then run the check again. Nothing was changed."; return 1
   elif [ "$rc" -ne 0 ]; then _stop "agmsg: the bundle to resend could not be read: $VWHY. Nothing was changed; this is tried again at the next check."; return 1; fi
-  if [ -d "$STAGE/payload/db" ]; then
+  if [ -d "$STAGE/r/payload/db" ]; then
     while IFS= read -r -d '' store; do
-      rel="${store#"$STAGE/payload/db/"}"
+      rel="${store#"$STAGE/r/payload/db/"}"
       [ -f "$SKILL_DIR/db/$rel" ] || { unsafe="$unsafe; store $rel is not on this computer"; continue; }
       _resend_store "$store" "$SKILL_DIR/db/$rel" || { _stop "agmsg: could not copy the unsent messages of $rel; nothing was marked resolved; this is tried again at the next check."; return 1; }
       total_c=$((total_c + RS_COPIED)); total_s=$((total_s + RS_SKIPPED))
       [ -z "$RS_UNSAFE" ] || unsafe="$unsafe; $RS_UNSAFE"
-    done < <(find "$STAGE/payload/db" -type f -name '*.db' -print0)
+    done < <(find "$STAGE/r/payload/db" -type f -name '*.db' -print0)
   fi
   name="agmsg-state-$loc-g$BUNDLE_GEN-$BUNDLE_ID.tgz"
   printf '%s\n' "$BUNDLE_ID" >> "$D/resolved"
@@ -497,14 +546,15 @@ cmd_resend() {   # <loc> <path>
 
 # --- entry -------------------------------------------------------------------
 
-MODE=wake; ARG_LOC=""; ARG_STATE=""; ARG_ID=""; ARG_PATH=""; CONFIRMED=0; NAMES=()
+MODE=wake; ARG_LOC=""; ARG_STATE=""; ARG_ID=""; ARG_PATH=""; CONFIRMED=0; NAMES=(); PATHS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --locator) ARG_LOC="${2:-}"; shift 2 ;;
     --state) ARG_STATE="${2:-}"; shift 2 ;;
     --uploaded) MODE=uploaded; ARG_ID="${2:-}"; shift 2 ;;
     --locator-saved) MODE=saved; shift ;;
-    --restore) MODE=restore; ARG_PATH="${2:-}"; shift 2 ;;
+    --restore) MODE=restore; shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do PATHS+=("$1"); shift; done ;;
+    --library) MODE=library; shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do NAMES+=("$1"); shift; done ;;
     --newest-confirmed) CONFIRMED=1; shift ;;
     --after-change) MODE=after; shift ;;
     --resend) MODE=resend; ARG_PATH="${2:-}"; shift 2 ;;
@@ -532,7 +582,8 @@ case "$MODE" in
   uploaded) cmd_uploaded "$ARG_ID" ;;
   listing) cmd_listing "$ARG_LOC" "${ARG_STATE:-initializing}" "${NAMES[@]+"${NAMES[@]}"}" ;;
   failed) _say "the agmsg backup could not be listed or fetched from the Library; nothing was changed; this is tried again at the next check." ;;
-  restore) cmd_restore "$ARG_LOC" "${ARG_STATE:-ready}" "$ARG_PATH" "$CONFIRMED" ;;
+  restore) cmd_restore "$ARG_LOC" "${ARG_STATE:-ready}" "$CONFIRMED" "${PATHS[@]+"${PATHS[@]}"}" ;;
+  library) cmd_library "${NAMES[@]+"${NAMES[@]}"}" ;;
   resend) cmd_resend "${ARG_LOC:-$(_get locator)}" "$ARG_PATH" ;;
   status) [ -f "$D/resend-status" ] && cat "$D/resend-status" || _say "nothing to report." ;;
 esac
