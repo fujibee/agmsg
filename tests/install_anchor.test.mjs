@@ -204,9 +204,8 @@ test("body: features read from the server's /v1/health when the caller gives non
   assert.ok(Array.isArray(r.body.env_markers));
 });
 
-// Expected: a health that cannot be read gives a body with neither field and no stop,
-// the way remote.sh has always behaved (an empty feature list). Run through the module without a
-// feature list, the builder answers "unreachable" instead.
+// A health that cannot be read gives a body with neither field and no stop, the way remote.sh
+// behaves (an empty feature list), also when the module reads the health itself.
 for (const [name, fetch] of [
   ["a refused connection", async () => { throw new Error("ECONNREFUSED"); }],
   ["a 503", async () => ({ status: 503, json: async () => ({}) })],
@@ -214,7 +213,7 @@ for (const [name, fetch] of [
   ["a body that is not JSON", async () => ({ status: 200, json: async () => { throw new Error("bad json"); } })],
   ["a body with no features array", async () => ({ status: 200, json: async () => ({ status: "ok" }) })],
 ]) {
-  test(`body: unreadable health (${name}) -> a body with neither field, and no stop`, { todo: "builder returns {status:'unreachable'} instead of a body" }, async () => {
+  test(`body: unreadable health (${name}) -> a body with neither field, and no stop`, async () => {
     const dir = seededInstall();
     const r = await fullCodeBody(dir, "https://sync.example.org", { fetch });
     assert.equal(r.status, "ok");
@@ -264,7 +263,7 @@ test("seed: a degenerate host id (empty, all zero, all f, the nil uuid, too shor
   }
 });
 
-test("seed: a placeholder that is not all one digit is still taken as a real id", { todo: "usable() only knows 0+, f+ and the nil/max uuid" }, () => {
+test("seed: a placeholder id that is not all one digit or letter is treated as missing too", () => {
   for (const bad of ["0000-0000-0000", "unknown-host", "undefined", "not-set-yet", "default-string", "null-null"]) {
     const dir = tmp();
     recordTerminal(dir, "muse");
@@ -300,15 +299,56 @@ test("seed: a usable host id writes no seed file", () => {
   });
 });
 
-test("seed: a seed file that is not 32 lower-case hex digits still gives a real host id, never null", () => {
+test("seed: a seed file that is not 32 lower-case hex digits is replaced atomically, never read as a null host id", () => {
   // No usable host id and an unreadable seed: the anchor must not collapse to a value shared by every such install.
-  for (const junk of ["garbage", "", "0123456789ABCDEF0123456789ABCDEF", "0123"]) {
+  for (const junk of ["garbage", "", "0123456789ABCDEF0123456789ABCDEF", "0123", "0123456789abcdef0123456789abcdef0"]) {
     const dir = seededInstall(tmp(), junk);
     recordTerminal(dir, "muse");
     withEnv({ JARVIS_HATCHLING_ID: undefined }, () => {
       const pre = anchorPreimage(dir);
-      assert.equal(typeof pre[3], "string", `host id for seed ${JSON.stringify(junk)}`);
-      assert.ok(pre[3].length >= 8, `host id for seed ${JSON.stringify(junk)}`);
+      const file = join(dir, "run", "device", "anchor-seed");
+      assert.match(pre[3], /^[0-9a-f]{32}$/, `host id for seed ${JSON.stringify(junk)}`);
+      assert.notEqual(pre[3], junk);
+      assert.equal(readFileSync(file, "utf8"), `${pre[3]}\n`);
+      if (posix) assert.equal(statSync(file).mode & 0o777, 0o600);
+      // The replacement is the seed from then on.
+      assert.equal(anchorPreimage(dir)[3], pre[3]);
+    });
+  }
+});
+
+test("seed: two installs with the same broken seed file get different seeds", () => {
+  const seeds = [];
+  for (let i = 0; i < 2; i += 1) {
+    const dir = seededInstall(tmp(), "garbage");
+    recordTerminal(dir, "muse");
+    withEnv({ JARVIS_HATCHLING_ID: undefined }, () => seeds.push(anchorPreimage(dir)[3]));
+  }
+  assert.notEqual(seeds[0], seeds[1]);
+});
+
+test("seed: a seed that cannot be stored is an error, never a null host id", () => {
+  const dir = tmp();
+  recordTerminal(dir, "muse");
+  // A directory where the seed file belongs: it cannot be read as a seed and cannot be replaced.
+  mkdirSync(join(dir, "run", "device", "anchor-seed", "x"), { recursive: true });
+  withEnv({ JARVIS_HATCHLING_ID: undefined }, () => assert.throws(() => anchorPreimage(dir)));
+});
+
+test("seed: instance ids that are real are kept (short words that only start like a placeholder are not placeholders)", () => {
+  for (const good of ["hatch-0123456789ab", "defaults-7f3a", "nonexistent-12ab", "unknownish123", "abcd", "n0ne-1234"]) {
+    const dir = tmp();
+    recordTerminal(dir, "muse");
+    withEnv({ JARVIS_HATCHLING_ID: good }, () => assert.equal(anchorPreimage(dir)[3], good, good));
+  }
+});
+
+test("seed: instance placeholders are missing (short, all 0, all f, dashes only, null/undefined/unknown/none/not-set/default words)", () => {
+  for (const bad of ["abc", "0000", "ffff", "----", "0-0-0-0", "null", "NULL", "undefined", "unknown", "none", "not-set", "not_set", "not set", "default", "default-id", "unknown-host"]) {
+    const dir = tmp();
+    recordTerminal(dir, "muse");
+    withEnv({ JARVIS_HATCHLING_ID: bad }, () => {
+      assert.match(anchorPreimage(dir)[3], /^[0-9a-f]{32}$/, bad);
     });
   }
 });
@@ -340,6 +380,141 @@ test("seed: two containers from one image never share an anchor", { skip: proces
     withEnv({ container: "docker", WSL_DISTRO_NAME: undefined }, () => out.push(installAnchor(dir, CLOUD)));
   }
   assert.equal(new Set(out).size, 3);
+});
+
+// -- Linux host files, through the test seam (AGMSG_TEST_HOST_ROOT / AGMSG_TEST_PLATFORM) ----------
+
+const MACHINE_ID = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+// A directory standing in for the host's own files: { "/etc/machine-id": "...", "/.dockerenv": "" }.
+function hostRoot(files) {
+  const root = tmp("agmsg-host-");
+  for (const [path, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), body);
+  }
+  return root;
+}
+
+function onLinuxHost(files, vars, fn) {
+  return withEnv({
+    AGMSG_TEST_HOST_ROOT: hostRoot(files), AGMSG_TEST_PLATFORM: "linux", container: undefined, WSL_DISTRO_NAME: undefined, ...vars,
+  }, fn);
+}
+
+test("linux host: /etc/machine-id is the host id, with no seed file written", () => {
+  const dir = tmp();
+  onLinuxHost({ "/etc/machine-id": `${MACHINE_ID}\n` }, {}, () => {
+    const pre = anchorPreimage(dir);
+    assert.equal(pre[2], "linux");
+    assert.equal(pre[3], MACHINE_ID);
+    assert.equal(existsSync(join(dir, "run", "device", "anchor-seed")), false);
+  });
+});
+
+test("linux host: a uuid-shaped or upper-case machine id is a real id", () => {
+  for (const id of ["0F1E2D3C4B5A69788796A5B4C3D2E1F0", "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"]) {
+    const dir = tmp();
+    onLinuxHost({ "/etc/machine-id": id }, {}, () => assert.equal(anchorPreimage(dir)[3], id));
+  }
+});
+
+test("linux host: a machine id that is a placeholder (empty, all 0, all f, short, not hex, missing) means the seed", () => {
+  for (const [name, files] of [
+    ["empty", { "/etc/machine-id": "\n" }],
+    ["all zero", { "/etc/machine-id": "0".repeat(32) }],
+    ["nil uuid", { "/etc/machine-id": "00000000-0000-0000-0000-000000000000" }],
+    ["all f", { "/etc/machine-id": "f".repeat(32) }],
+    ["short", { "/etc/machine-id": "abcdef0123" }],
+    ["not hex", { "/etc/machine-id": "uninitialized-machine-id-value" }],
+    ["unknown", { "/etc/machine-id": "unknown" }],
+    ["missing", {}],
+  ]) {
+    const dir = tmp();
+    onLinuxHost(files, {}, () => {
+      const pre = anchorPreimage(dir);
+      assert.match(pre[3], /^[0-9a-f]{32}$/, name);
+      assert.equal(readFileSync(join(dir, "run", "device", "anchor-seed"), "utf8").trim(), pre[3], name);
+      assert.notEqual(pre[3], MACHINE_ID, name);
+    });
+  }
+});
+
+test("linux container: /.dockerenv, /run/.containerenv or the container variable make the machine id missing, so the seed is used", () => {
+  for (const [name, files, vars] of [
+    ["/.dockerenv", { "/etc/machine-id": MACHINE_ID, "/.dockerenv": "" }, {}],
+    ["/run/.containerenv", { "/etc/machine-id": MACHINE_ID, "/run/.containerenv": "" }, {}],
+    ["container=podman", { "/etc/machine-id": MACHINE_ID }, { container: "podman" }],
+  ]) {
+    const dir = tmp();
+    onLinuxHost(files, vars, () => {
+      const pre = anchorPreimage(dir);
+      assert.notEqual(pre[3], MACHINE_ID, name);
+      assert.equal(readFileSync(join(dir, "run", "device", "anchor-seed"), "utf8").trim(), pre[3], name);
+    });
+  }
+});
+
+test("linux container: containers from one image (the same machine id) never share an anchor", () => {
+  const files = { "/etc/machine-id": MACHINE_ID, "/.dockerenv": "" };
+  const anchors = new Set();
+  for (let i = 0; i < 3; i += 1) onLinuxHost(files, {}, () => anchors.add(installAnchor(tmp(), CLOUD)));
+  assert.equal(anchors.size, 3);
+});
+
+test("linux container: one that keeps run/device keeps its anchor across a restart, and a real id appearing later does not change it", () => {
+  const dir = tmp();
+  const first = onLinuxHost({ "/etc/machine-id": MACHINE_ID, "/.dockerenv": "" }, {}, () => installAnchor(dir, CLOUD));
+  const again = onLinuxHost({ "/etc/machine-id": MACHINE_ID, "/.dockerenv": "" }, {}, () => installAnchor(dir, CLOUD));
+  assert.equal(again, first);
+  // The container check stops matching (or the id is repaired): the seed still wins.
+  const later = onLinuxHost({ "/etc/machine-id": MACHINE_ID }, {}, () => installAnchor(dir, CLOUD));
+  assert.equal(later, first);
+});
+
+test("linux host: a seed copied into another container makes that container the same machine (a copied install)", () => {
+  const a = tmp();
+  onLinuxHost({ "/etc/machine-id": MACHINE_ID, "/.dockerenv": "" }, {}, () => anchorPreimage(a));
+  const b = seededInstall(tmp(), readFileSync(join(a, "run", "device", "anchor-seed"), "utf8").trim());
+  const pa = onLinuxHost({ "/etc/machine-id": MACHINE_ID, "/.dockerenv": "" }, {}, () => anchorPreimage(a));
+  const pb = onLinuxHost({ "/etc/machine-id": MACHINE_ID, "/.dockerenv": "" }, {}, () => anchorPreimage(b));
+  assert.equal(pa[3], pb[3]);
+});
+
+test("wsl: the osrelease or WSL_DISTRO_NAME says wsl, the distro's own machine-id is used, and a container check does not apply", () => {
+  for (const [name, files, vars] of [
+    ["osrelease", { "/etc/machine-id": MACHINE_ID, "/proc/sys/kernel/osrelease": "5.15.153.1-microsoft-standard-WSL2\n" }, {}],
+    ["WSL_DISTRO_NAME", { "/etc/machine-id": MACHINE_ID }, { WSL_DISTRO_NAME: "Ubuntu" }],
+  ]) {
+    const dir = tmp();
+    onLinuxHost(files, vars, () => {
+      const pre = anchorPreimage(dir);
+      assert.equal(pre[2], "wsl", name);
+      assert.equal(pre[3], MACHINE_ID, name);
+    });
+  }
+  const dir = tmp();
+  onLinuxHost({ "/etc/machine-id": MACHINE_ID, "/proc/sys/kernel/osrelease": "6.8.0-generic\n" }, {}, () => assert.equal(anchorPreimage(dir)[2], "linux"));
+});
+
+test("wsl and native linux on one machine id are different machines (the platform is in the pre-image)", () => {
+  const wsl = onLinuxHost({ "/etc/machine-id": MACHINE_ID }, { WSL_DISTRO_NAME: "Ubuntu" }, () => installAnchor(seededInstall(tmp(), MACHINE_ID), CLOUD));
+  const lin = onLinuxHost({ "/etc/machine-id": MACHINE_ID }, {}, () => installAnchor(seededInstall(tmp(), MACHINE_ID), CLOUD));
+  assert.notEqual(wsl, lin);
+});
+
+test("seam: AGMSG_TEST_PLATFORM alone changes nothing", () => {
+  const dir = seededInstall();
+  const real = withEnv({ AGMSG_TEST_HOST_ROOT: undefined, AGMSG_TEST_PLATFORM: undefined, WSL_DISTRO_NAME: undefined }, () => anchorPreimage(dir)[2]);
+  const named = withEnv({ AGMSG_TEST_HOST_ROOT: undefined, AGMSG_TEST_PLATFORM: "win32", WSL_DISTRO_NAME: undefined }, () => anchorPreimage(dir)[2]);
+  assert.equal(named, real);
+});
+
+test("body: the platform sent is the host kind (linux, wsl) the anchor was derived for", async () => {
+  const dir = tmp();
+  const r = await onLinuxHost({ "/etc/machine-id": MACHINE_ID, "/proc/sys/kernel/osrelease": "x-microsoft-y" }, {},
+    () => fullCodeBody(dir, CLOUD, { features: ["machine-anchor"] }));
+  assert.equal(r.body.platform, "wsl");
 });
 
 // -- scope -------------------------------------------------------------------------
@@ -377,7 +552,7 @@ test("scope: two side installs with different --cmd names differ", { skip: !posi
   });
 });
 
-test("scope: a side install is named by its --cmd name (cmd:<name>), so the same install restored at another path is the same machine", { skip: !posix, todo: "scope is dir:<realpath>, not cmd:<name>" }, () => {
+test("scope: a side install is named by its --cmd name (cmd:<name>), so the same install restored at another path is the same machine", { skip: !posix }, () => {
   const home = realpathSync(tmp("agmsg-home-"));
   withEnv({ HOME: home, AGMSG_STORAGE_PATH: undefined }, () => {
     const side = seededInstall(join(home, ".agents", "skills", "alpha"));
@@ -500,7 +675,7 @@ test("env markers: the module and lib/env-markers.sh agree on odd lines", { skip
   assert.deepEqual(mod.envMarkers(), sh);
 });
 
-test("env markers: the module and lib/env-markers.sh agree on whitespace (trailing blank, leading blank, CRLF)", { skip: !posix, todo: "the module skips a trailing-blank and a leading-blank line and strips CR; the shell lib reads them" }, async () => {
+test("env markers: the module and lib/env-markers.sh agree on whitespace (trailing blank, leading blank, CRLF)", { skip: !posix }, async () => {
   const d = tmp("agmsg-marker-");
   const { mod, sh } = await bothMarkerReaders(`trailing dir ${d} \n  leading dir ${d}\ncrlf dir ${d}\r\n`);
   assert.deepEqual(mod.envMarkers(), sh);

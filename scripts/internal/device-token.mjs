@@ -422,15 +422,28 @@ function recordedHostDriver(installDir) {
 // the minted seed is used.
 const HOST_INSTANCE_ENV = { muse: "JARVIS_HATCHLING_ID" };
 
+// Test seam: AGMSG_TEST_HOST_ROOT names a directory that stands in for the host's
+// own files (/.dockerenv, /run/.containerenv, /etc/machine-id,
+// /proc/sys/kernel/osrelease), and with it AGMSG_TEST_PLATFORM can name the
+// platform. Neither is read unless AGMSG_TEST_HOST_ROOT is set.
+function hostPath(path) {
+  const root = process.env.AGMSG_TEST_HOST_ROOT;
+  return root ? join(root, path) : path;
+}
+function currentPlatform() {
+  return process.env.AGMSG_TEST_HOST_ROOT && process.env.AGMSG_TEST_PLATFORM
+    ? process.env.AGMSG_TEST_PLATFORM : process.platform;
+}
+
 function inContainer() {
-  return existsSync("/.dockerenv") || existsSync("/run/.containerenv")
+  return existsSync(hostPath("/.dockerenv")) || existsSync(hostPath("/run/.containerenv"))
     || (typeof process.env.container === "string" && process.env.container !== "");
 }
 
 function isWsl() {
-  if (process.platform !== "linux") return false;
+  if (currentPlatform() !== "linux") return false;
   if (process.env.WSL_DISTRO_NAME) return true;
-  return /microsoft/i.test(readFirstLine("/proc/sys/kernel/osrelease"));
+  return /microsoft/i.test(readFirstLine(hostPath("/proc/sys/kernel/osrelease")));
 }
 
 // A system id is a hex id (IOPlatformUUID, /etc/machine-id, MachineGuid):
@@ -456,7 +469,7 @@ function systemHostId(platform) {
     }
     if (platform === "linux" || platform === "wsl") {
       if (platform === "linux" && inContainer()) return null;
-      return usableSystemId(readFirstLine("/etc/machine-id"));
+      return usableSystemId(readFirstLine(hostPath("/etc/machine-id")));
     }
     if (platform === "win32") {
       const out = execFileSync("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
@@ -514,7 +527,7 @@ function mintSeed(installDir) {
 
 export function anchorPreimage(installDir) {
   const driver = recordedHostDriver(installDir);
-  const platform = driver ?? (isWsl() ? "wsl" : process.platform);
+  const platform = driver ?? (isWsl() ? "wsl" : currentPlatform());
   let host = readSeed(installDir);
   if (!host) {
     host = driver ? usableInstanceId(process.env[HOST_INSTANCE_ENV[driver] ?? ""]) : systemHostId(platform);
