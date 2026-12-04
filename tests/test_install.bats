@@ -1512,6 +1512,41 @@ _duet_install_env() {   # <home>  (prints nothing; runs the fresh install)
   [ -f "$SK/SKILL.md" ]
 }
 
+# The same, finding the backup by the locator folders under the mount (no --locator given).
+_duet_backup_under_base() {   # <home-name> <key text>
+  local h="$BATS_TEST_TMPDIR/$1"
+  mkdir -p "$h"
+  run env HOME="$h" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/none" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  local sk="$h/.agents/skills/agmsg"
+  mkdir -p "$sk/run/device"
+  printf '%s\n' "$2" > "$sk/run/device/age.key"
+  run env HOME="$h" SKILL_DIR="$sk" AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$sk/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup
+  [ "$status" -eq 0 ]
+}
+
+@test "install on a Duet container: with no locator given, the one backup under the mount is restored; several are listed and none is restored, no new machine" {
+  _duet_backup_under_base old1 key-of-one
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -q 'restored this machine from the backup' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = key-of-one ]
+  _duet_backup_under_base old2 key-of-two
+  local second="$BATS_TEST_TMPDIR/second"
+  mkdir -p "$second"
+  run env HOME="$second" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 1 ]
+  grep -q '2 backups of this install exist' <<<"$output"
+  grep -q 'none was restored and no new machine was made' <<<"$output"
+  grep -q 'newest 20' <<<"$output"
+  [ ! -e "$second/.agents/skills/agmsg/run/device/age.key" ]
+  [ ! -e "$second/.agents/skills/agmsg/run/duet-locator" ]
+  [ -f "$second/.agents/skills/agmsg/SKILL.md" ]
+}
+
 @test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {
   _connect_testteam_for_handover
   printf 'standalone\n' > "$SK/run/sync-mode"

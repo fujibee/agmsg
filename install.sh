@@ -298,6 +298,19 @@ agmsg_install_duet_restore() {   # <skill_dir>
       return 0
     fi
     mkdir -p "$skill/run" && printf '%s\n' "$INSTALL_LOCATOR" > "$skill/run/duet-locator" || return 0
+  elif [ -z "${AGMSG_DUET_BACKUP_ROOT:-}" ]; then
+    # No locator in the start line. One backup under the mount is this install's; several are not
+    # guessed between: a silent new machine next to a valid backup is the original problem.
+    local found nfound loc
+    found="$(agmsg_duet_locators "$skill")"
+    nfound=0; [ -z "$found" ] || nfound="$(printf '%s\n' "$found" | wc -l | tr -d ' ')"
+    if [ "$nfound" -eq 1 ]; then
+      loc="${found%% *}"
+      mkdir -p "$skill/run" && printf '%s\n' "$loc" > "$skill/run/duet-locator" || return 0
+    elif [ "$nfound" -gt 1 ]; then
+      AGMSG_INSTALL_RESTORE_STOP="$nfound backups of this install exist under the project mount and none was named, so none was restored and no new machine was made: $(printf '%s\n' "$found" | while read -r l t; do printf '%s (newest %s) ' "$l" "$(date -u -d "@$t" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || date -u -r "$t" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || echo "$t")"; done). Run the install line again with --locator <one of them>; to start over as a new machine, move every folder aside"
+      return 0
+    fi
   fi
   root="$(agmsg_duet_backup_root "$skill")"
   [ -d "$root" ] || return 0

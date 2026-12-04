@@ -77,9 +77,12 @@ scripts below stay as they are.
 - **Where.** `/mnt/project-files/.agmsg/<install name>/<locator>/`. The locator is
   16 random hex characters (not a secret), made at the first backup and kept in
   `run/duet-locator`; it is printed once, and `remote.sh status` shows it. A
-  rebuilt container passes it to the install line (`--locator <id>`), because
-  nothing else survives a rebuild; without it the install is a new machine with
-  its own locator, so two containers of one project never share a folder. Each
+  rebuilt container may pass it to the install line (`--locator <id>`); without
+  it the install uses the one backup under the mount, and when several exist it
+  lists them (with the time of each one's newest generation) and stops, rather
+  than make a new machine next to a valid backup. With no backup at all it is a
+  new machine with its own locator, so two containers of one project never share
+  a folder. Each
   backup is a generation: `g<N>.tgz` and `g<N>.manifest` (written last, with a
   checksum of the archive and of every file in it). The two newest are kept. One
   lock covers a whole backup, so a command and agmsgd never write at once.

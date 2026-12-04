@@ -37,8 +37,8 @@ agmsg_duet_backup_root() {   # [skill_dir] [create]
     printf '%s\n' "$AGMSG_DUET_BACKUP_ROOT"
     return 0
   fi
-  loc="$(agmsg_duet_locator "$sd" "${2:-}")" || { printf '/mnt/project-files/.agmsg/%s/(no locator yet)\n' "${sd##*/}"; return 0; }
-  printf '/mnt/project-files/.agmsg/%s/%s\n' "${sd##*/}" "$loc"
+  loc="$(agmsg_duet_locator "$sd" "${2:-}")" || { printf '%s/%s/(no locator yet)\n' "${AGMSG_DUET_BACKUP_BASE:-/mnt/project-files/.agmsg}" "${sd##*/}"; return 0; }
+  printf '%s/%s/%s\n' "${AGMSG_DUET_BACKUP_BASE:-/mnt/project-files/.agmsg}" "${sd##*/}" "$loc"
 }
 
 # 0 when <a> is a newer agmsg than <b>. Unreadable versions are never newer.
@@ -63,6 +63,28 @@ agmsg_version_newer() {   # <a> <b>
   [ -z "$pa" ] && return 0
   [ -z "$pb" ] && return 1
   [ "$(printf '%s\n%s\n' "$pa" "$pb" | sort -V | tail -n 1)" = "$pa" ]
+}
+
+# The locators that have a backup under the mount for this install name, one per
+# line: "<locator> <time of its newest generation (epoch)>". Reads the mount only.
+agmsg_duet_locators() {   # <skill_dir>
+  local sd="${1:-${SKILL_DIR:-}}" base d loc m newest t k v
+  base="${AGMSG_DUET_BACKUP_BASE:-/mnt/project-files/.agmsg}/${sd##*/}"
+  for d in "$base"/*/; do
+    [ -d "$d" ] || continue
+    loc="${d%/}"; loc="${loc##*/}"
+    [ "${#loc}" -eq 16 ] && [ -z "${loc//[0123456789abcdef]/}" ] || continue
+    newest=0
+    for m in "$d"g*.manifest; do
+      [ -f "$m" ] || continue
+      t=""
+      while IFS='=' read -r k v; do [ "$k" = written ] && { t="$v"; break; }; done < "$m"
+      case "$t" in ''|*[!0-9]*) continue ;; esac
+      [ "$t" -gt "$newest" ] && newest="$t"
+    done
+    [ "$newest" -gt 0 ] && printf '%s %s\n' "$loc" "$newest"
+  done
+  return 0
 }
 
 # 0 when run/install-terminal records claude-code-remote.
