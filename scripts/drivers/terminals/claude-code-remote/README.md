@@ -85,8 +85,19 @@ and restore after a fresh `agmsg install` on a rebuilt container:
 Both scripts live beside this README (`scripts/drivers/terminals/claude-code-remote/`).
 `backup.sh` uses `sqlite3 <db> ".backup <dest>"` (never `cp` on a live WAL
 database — a plain copy can be torn mid-write) for every `db/*.sqlite*` file,
-and `tar` for `teams/`, `run/remote-credentials/`, `run/remote-trust/` — kept
-intact. `restore.sh` checks `sqlite3` is installed first, copies everything
+and `tar` for `teams/`, `run/remote-credentials/`, `run/remote-trust/`, the
+device keys under `run/device/` and the other durable `run/` records (device
+name and grants, sync mode, each team's connection mode and pinned server
+certificate) — kept intact. Per-process records under `run/` (locks, pids,
+session and pane records) are left out: they belong to the old container.
+
+**What the backup holds, plainly:** this machine's device private keys, the
+team keys and the server credentials. With the device keys, a restored
+container is the same machine to the server (no new approval, no second
+slot); without them it would be a new one. On `/mnt/project-files` every file
+reads back mode 644, so anyone who can read this project's files can read
+these keys. agmsg cannot narrow that on the mount; `restore.sh` makes the
+restored copies under `/root` private again. `restore.sh` checks `sqlite3` is installed first, copies everything
 back, then `chmod -R go-rwx` the restored state so the credential and trust
 directories are not left group/other-readable the way the FUSE mount would
 otherwise force them to be. Restore is for the SAME member on the SAME

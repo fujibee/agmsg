@@ -9,7 +9,8 @@
 #     the authenticated connection config remote-sync.mjs's configPath()
 #     requires -- and anything else living there), via tar, excluding the
 #     sqlite files already captured above;
-#   - teams/, run/remote-credentials/ and run/remote-trust/, via tar.
+#   - teams/, run/remote-credentials/, run/remote-trust/, the device keys
+#     (run/device/) and the other durable run/ records listed below, via tar.
 #
 # A real install's db/, teams/ and run/ are themselves SYMLINKS into the
 # state root (e.g. ~/.agmsg/agmsg/db -> ~/.agmsg/agmsg/db, under a side
@@ -75,9 +76,21 @@ if [ -d "$SKILL_DIR/db" ]; then
   echo "claude-code-remote backup: wrote $DEST/db-config.tgz"
 fi
 
+# What identifies this machine to a server and binds it to its teams. The
+# device keys under run/device/ are the key set a server's device approval
+# binds: without them a restored install is a NEW key set (a new approval,
+# and the old machine keeps its slot until it idles out). Only durable state
+# is listed: run/ also holds per-process records (locks, pids, sockets,
+# session and pane records) that must not come back on another container.
 tar_args=()
-for d in teams run/remote-credentials run/remote-trust run/install-terminal; do
+for d in teams run/remote-credentials run/remote-trust run/install-terminal \
+         run/device run/device-machine-name run/device-grants \
+         run/sync-mode run/sync-mode-chosen run/delivery-choice; do
   [ -e "$SKILL_DIR/$d" ] && tar_args+=("$d")
+done
+# Per-team connection mode and pinned server CA.
+for f in "$SKILL_DIR"/run/remote-sync.*.mode "$SKILL_DIR"/run/remote-sync.*.ca.json; do
+  [ -f "$f" ] && tar_args+=("run/${f##*/}")
 done
 if [ "${#tar_args[@]}" -gt 0 ]; then
   ( cd "$SKILL_DIR" && tar -czphf "$DEST/state.tgz" "${tar_args[@]}" ) \

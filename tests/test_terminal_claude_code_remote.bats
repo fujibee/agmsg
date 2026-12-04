@@ -102,6 +102,62 @@ _backup_fixture() {   # a real install's layout: db/teams/run are symlinks
   chmod -R go-rwx "$STATE/run"
 }
 
+_device_fixture() {   # the 1.10 device records a server's approval binds
+  mkdir -p "$SKILL_DIR/run/device"
+  echo device-age-key > "$SKILL_DIR/run/device/age.key"
+  echo '{"id":"dev"}' > "$SKILL_DIR/run/device/device.json"
+  echo duet-host > "$SKILL_DIR/run/device-machine-name"
+  echo grant > "$SKILL_DIR/run/device-grants"
+  echo fetch > "$SKILL_DIR/run/remote-sync.duetteam.mode"
+  echo '{"ca":"pin"}' > "$SKILL_DIR/run/remote-sync.duetteam.ca.json"
+  echo fetch > "$SKILL_DIR/run/sync-mode"
+  # per-process records that must NOT travel to another container
+  echo 1234 > "$SKILL_DIR/run/remote-sync.duetteam.pid"
+  echo lock > "$SKILL_DIR/run/remote-fetch.duetteam.lock"
+  echo session > "$SKILL_DIR/run/actas.a__b.session"
+  chmod -R go-rwx "$SKILL_DIR/run/device"
+}
+
+@test "backup+restore: the device keys and durable run/ records come back on a rebuilt container; per-process records do not" {
+  command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+  export STATE="$BATS_TEST_TMPDIR/state"
+  _backup_fixture
+  _device_fixture
+  local dest="$BATS_TEST_TMPDIR/backup"
+  run bash "$SCRIPTS/drivers/terminals/claude-code-remote/backup.sh" "$dest"
+  [ "$status" -eq 0 ]
+
+  # Rebuild: the whole run/ is gone; the fresh install has only its links.
+  local fresh_state="$BATS_TEST_TMPDIR/fresh-state"
+  mkdir -p "$fresh_state/db" "$fresh_state/teams" "$fresh_state/run/remote-credentials" "$fresh_state/run/remote-trust"
+  rm -rf "$SKILL_DIR/run"
+  rm "$SKILL_DIR/db" "$SKILL_DIR/teams"
+  mkdir -p "$SKILL_DIR/run"
+  ln -s "$fresh_state/db" "$SKILL_DIR/db"
+  ln -s "$fresh_state/teams" "$SKILL_DIR/teams"
+  ln -s "$fresh_state/run/remote-credentials" "$SKILL_DIR/run/remote-credentials"
+  ln -s "$fresh_state/run/remote-trust" "$SKILL_DIR/run/remote-trust"
+
+  run bash "$SCRIPTS/drivers/terminals/claude-code-remote/restore.sh" "$dest"
+  [ "$status" -eq 0 ]
+
+  [ "$(cat "$SKILL_DIR/run/device/age.key")" = "device-age-key" ]
+  [ "$(cat "$SKILL_DIR/run/device/device.json")" = '{"id":"dev"}' ]
+  [ "$(cat "$SKILL_DIR/run/device-machine-name")" = "duet-host" ]
+  [ "$(cat "$SKILL_DIR/run/device-grants")" = "grant" ]
+  [ "$(cat "$SKILL_DIR/run/remote-sync.duetteam.mode")" = "fetch" ]
+  [ "$(cat "$SKILL_DIR/run/remote-sync.duetteam.ca.json")" = '{"ca":"pin"}' ]
+  [ "$(cat "$SKILL_DIR/run/sync-mode")" = "fetch" ]
+  [ ! -e "$SKILL_DIR/run/remote-sync.duetteam.pid" ]
+  [ ! -e "$SKILL_DIR/run/remote-fetch.duetteam.lock" ]
+  [ ! -e "$SKILL_DIR/run/actas.a__b.session" ]
+  # Keys are private again after the trip through a mode-644 mount.
+  for p in "$SKILL_DIR/run/device" "$SKILL_DIR/run/device/age.key" "$SKILL_DIR/run/device-grants" "$SKILL_DIR/run/remote-sync.duetteam.ca.json"; do
+    m="$(stat -c '%a' "$p" 2>/dev/null || stat -f '%OLp' "$p" 2>/dev/null)"
+    case "$m" in *00) ;; *) echo "$p mode $m"; false ;; esac
+  done
+}
+
 @test "backup+restore: a round trip through a fresh install recovers the store, non-sqlite db config, teams and credentials, dereferencing the real install's db/teams/run symlinks on BOTH ends" {
   command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
   export STATE="$BATS_TEST_TMPDIR/state"

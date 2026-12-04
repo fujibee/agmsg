@@ -92,8 +92,11 @@ _real_dir() {   # <path> -> its physical directory, dereferencing one symlink
   printf '%s\n' "$1"
 }
 chmod go-rwx "$SKILL_DIR/run" 2>/dev/null || true
-for d in "$SKILL_DIR/run/remote-credentials" "$SKILL_DIR/run/remote-trust" "$SKILL_DIR/db/remote-sync"; do
+for d in "$SKILL_DIR/run/remote-credentials" "$SKILL_DIR/run/remote-trust" "$SKILL_DIR/run/device" "$SKILL_DIR/db/remote-sync"; do
   [ -d "$d" ] && chmod -R go-rwx "$(_real_dir "$d")" 2>/dev/null || true
+done
+for f in "$SKILL_DIR/run/device-machine-name" "$SKILL_DIR/run/device-grants" "$SKILL_DIR"/run/remote-sync.*.ca.json; do
+  [ -f "$f" ] && chmod go-rwx "$f" 2>/dev/null || true
 done
 [ -d "$HOME/.agmsg-cloud" ] && chmod -R go-rwx "$HOME/.agmsg-cloud" 2>/dev/null || true
 
