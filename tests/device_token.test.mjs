@@ -176,6 +176,33 @@ test("a refresh uses the nonce from the refusal when there is one, and asks for 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a refusal of the device at the nonce step is recorded, so info names it; an unreachable server is not", async () => {
+  const dir = install();
+  const origin = "https://sync.example.test";
+  try {
+    ensureDevice(dir);
+    // An approved device first, so the nonce step is what runs next.
+    const ok = async (url, init) => url.endsWith("/nonce") ? resp(200, { nonce: "n" })
+      : resp(200, { access_token: "t", expires_in: 900, expires_at: new Date(Date.now() + 900_000).toISOString() });
+    await adopt(origin, dir, "dev-1", "first", { fetch: ok });
+    for (const code of ["device_replaced", "device_revoked", "device_expired"]) {
+      const refused = async () => resp(401, { error: code, message: "no" });
+      const r = await tokenFor(origin, dir, { force: true, fetch: refused });
+      assert.equal(r.status, code);
+      assert.equal(infoFor(dir, origin).state, code);
+    }
+    // Neither a dead server nor an unreadable answer is a refusal of the device.
+    await tokenFor(origin, dir, { force: true, fetch: async () => resp(401, { error: "device_replaced" }) });
+    await tokenFor(origin, dir, { force: true, fetch: async () => resp(0, null) });
+    assert.equal(infoFor(dir, origin).state, "device_replaced", "unreachable leaves the last refusal as it was");
+    await tokenFor(origin, dir, { force: true, fetch: async () => resp(500, {}) });
+    assert.equal(infoFor(dir, origin).state, "device_replaced", "an unreadable answer is not recorded as a refusal");
+    // A good exchange clears it.
+    assert.equal((await tokenFor(origin, dir, { force: true, fetch: ok })).status, "ok");
+    assert.equal(infoFor(dir, origin).state, "ok");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("unreadable or malformed device metadata is a local fault, never 'no device'", () => {
   const dir = install();
   try {
