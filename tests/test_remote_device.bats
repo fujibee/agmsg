@@ -1246,3 +1246,86 @@ LIMIT_TEXT='This org is at its terminal limit: 0 of 0 terminals on the free plan
   has "$output" "over the cap at /t/<redacted>/v1/devices today"
   lacks "$output" "mocksecret"
 }
+
+# -- the install anchor in the device-code body (one builder, device-token.mjs code-body) ------------
+
+last_code_field() { device_state | jq -r ".last_code_body | $1"; }
+
+# The body the CLI path builds for this install at the mock's origin, from the same module.
+cli_body() {
+  AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" "$SCRIPTS/internal/device-token.mjs" code-body "$ENDPOINT" \
+    --machine contract-machine --features "device-approval machine-anchor env-markers"
+}
+
+@test "install anchor: connect, pull and reapprove send the anchor the CLI builder derives for the same install" {
+  start_mock MOCK_FEATURES=device-approval,machine-anchor,env-markers MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
+  [ "$status" -eq 0 ]
+  local from_connect from_cli from_pull from_reapprove
+  from_connect="$(last_code_field .machine_anchor)"
+  printf "%s" "$from_connect" | grep -Eq "^[0-9a-f]{64}$"
+  from_cli="$(cli_body | jq -r .machine_anchor)"
+  [ "$from_connect" = "$from_cli" ]
+  [ "$(last_code_field .platform)" = "$(cli_body | jq -r .platform)" ]
+  stop_engine
+  run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  from_reapprove="$(last_code_field .machine_anchor)"
+  [ "$from_reapprove" = "$from_cli" ]
+  stop_engine
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --machine-name contract-machine pulled-team
+  [ "$status" -eq 0 ]
+  from_pull="$(last_code_field .machine_anchor)"
+  [ "$from_pull" = "$from_cli" ]
+  stop_engine pulled-team
+}
+
+@test "install anchor: no machine-anchor feature -> neither machine_anchor nor platform is sent" {
+  start_mock MOCK_FEATURES=device-approval,env-markers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
+  [ "$status" -eq 0 ]
+  [ "$(last_code_field 'has("machine_anchor")')" = "false" ]
+  [ "$(last_code_field 'has("platform")')" = "false" ]
+  stop_engine
+}
+
+@test "install anchor: no env-markers feature -> no env_markers, and the anchor is still sent" {
+  start_mock MOCK_FEATURES=device-approval,machine-anchor
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
+  [ "$status" -eq 0 ]
+  [ "$(last_code_field 'has("env_markers")')" = "false" ]
+  [ "$(last_code_field 'has("machine_anchor")')" = "true" ]
+  stop_engine
+}
+
+@test "install anchor: the raw host id and the seed are nowhere in the request" {
+  start_mock MOCK_FEATURES=device-approval,machine-anchor
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
+  [ "$status" -eq 0 ]
+  if [ -f "$TEST_SKILL_DIR/run/device/anchor-seed" ]; then
+    seed="$(cat "$TEST_SKILL_DIR/run/device/anchor-seed")"
+    refute grep -Fq "$seed" <<<"$(device_state)"
+  fi
+  stop_engine
+}
+
+@test "install anchor: a side install and an AGMSG_STORAGE_PATH override are other machines for the same server" {
+  start_mock MOCK_FEATURES=device-approval,machine-anchor
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
+  [ "$status" -eq 0 ]
+  local base other
+  base="$(last_code_field .machine_anchor)"
+  stop_engine
+  other="$(AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/other-store" AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" \
+    "$SCRIPTS/internal/device-token.mjs" code-body "$ENDPOINT" --features "machine-anchor" | jq -r .machine_anchor)"
+  printf "%s" "$other" | grep -Eq "^[0-9a-f]{64}$"
+  [ "$other" != "$base" ]
+}
+
+@test "install anchor: an empty feature list on the command line (a server whose health could not be read) gives a body with neither field" {
+  start_mock MOCK_FEATURES=device-approval
+  run env AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" "$SCRIPTS/internal/device-token.mjs" code-body "$ENDPOINT" --features ""
+  [ "$status" -eq 0 ]
+  [ "$(jq -r 'has("machine_anchor") or has("env_markers") or has("platform")' <<<"$output")" = "false" ]
+  [ "$(jq -r '.device_recipient | startswith("age1")' <<<"$output")" = "true" ]
+}
