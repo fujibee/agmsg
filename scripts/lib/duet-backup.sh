@@ -93,6 +93,15 @@ agmsg_duet_locators() {   # <skill_dir>
   return 0
 }
 
+# 0 when <root> holds any generation file, a manifest or an archive: one alone counts.
+agmsg_duet_has_generation() {   # <root>
+  local f
+  for f in "$1"/g*.tgz "$1"/g*.manifest; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
+
 # A time for a message: the epoch as UTC text, or "unknown time".
 agmsg_duet_when() {   # <epoch|unknown>
   case "$1" in ''|*[!0-9]*) printf 'unknown time\n' ;; *) date -u -d "@$1" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || date -u -r "$1" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || printf '%s\n' "$1" ;; esac

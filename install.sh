@@ -339,7 +339,7 @@ agmsg_install_duet_restore() {   # <skill_dir>
   fi
   root="$(agmsg_duet_backup_root "$skill")"
   [ -d "$root" ] || return 0
-  ls "$root"/g*.tgz "$root"/g*.manifest >/dev/null 2>&1 || return 0
+  agmsg_duet_has_generation "$root" || return 0
   rc=0
   : > "$skill/run/duet-restore-incomplete" 2>/dev/null
   out="$(SKILL_DIR="$skill" bash "$skill/scripts/drivers/terminals/claude-code-remote/autobackup.sh" restore "$root" 2>&1)" || rc=$?

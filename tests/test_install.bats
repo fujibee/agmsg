@@ -1557,6 +1557,27 @@ _duet_backup_under_base() {   # <home-name> <key text>
   [ ! -e "$SK/run/device/age.key" ]
 }
 
+@test "install on a Duet container: with one backup that is only an archive, or only a manifest, the install stops saying it could not be restored" {
+  local shape
+  for shape in tgz-only manifest-only; do
+    _duet_backup_under_base "old-$shape" key-of-one
+    local base="$BATS_TEST_TMPDIR/base-$shape"
+    local newest; newest="$(ls -t "$BATS_TEST_TMPDIR/base/agmsg" | head -n 1)"
+    mkdir -p "$base/agmsg"
+    cp -R "$BATS_TEST_TMPDIR/base/agmsg/$newest" "$base/agmsg/$newest"
+    local loc="$newest"
+    local dir="$base/agmsg/$loc"
+    if [ "$shape" = tgz-only ]; then command rm -f "$dir/g1.manifest"; else command rm -f "$dir/g1.tgz"; fi
+    local home="$BATS_TEST_TMPDIR/new-$shape"
+    mkdir -p "$home"
+    run env HOME="$home" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+      AGMSG_DUET_BACKUP_BASE="$base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+    [ "$status" -eq 1 ]
+    grep -q 'could not be restored' <<<"$output"
+    [ ! -e "$home/.agents/skills/agmsg/run/device/age.key" ]
+  done
+}
+
 @test "install on a Duet container: a locator that matches no backup is refused with nothing installed; with no backup at all it is a normal first install" {
   _duet_backup_under_base old1 key-of-one
   local second="$BATS_TEST_TMPDIR/second"

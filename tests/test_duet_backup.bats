@@ -137,6 +137,19 @@ _host_of() {
   [ "$(_gens)" -eq 1 ]
 }
 
+@test "backup: a lock whose holder died before writing its token is recovered once it is a minute old, and kept while it is new" {
+  _on_duet
+  mkdir -p "$ROOT/lock.d"
+  run env AGMSG_DUET_LOCK_WAIT=2 bash "$AB" backup
+  [ "$status" -ne 0 ]
+  [ -d "$ROOT/lock.d" ]
+  touch -t 200001010000 "$ROOT/lock.d"
+  run bash "$AB" backup
+  [ "$status" -eq 0 ]
+  [ "$(_gens)" -eq 1 ]
+  [ ! -e "$ROOT/lock.d" ]
+}
+
 @test "backup: a lock that was replaced while a taker was deciding is not removed" {
   _on_duet
   mkdir -p "$ROOT/lock.d"

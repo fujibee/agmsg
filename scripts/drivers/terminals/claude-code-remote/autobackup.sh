@@ -87,7 +87,12 @@ _lock_take() {   # <root>
     fi
     tok=""; { IFS= read -r tok < "$root/lock.d/owner"; } 2>/dev/null || true
     judged=0
-    if [ -n "$tok" ]; then
+    if [ -z "$tok" ]; then
+      # A holder that died between mkdir and writing its token leaves an empty lock:
+      # judged stale once the directory is older than a minute (the write takes microseconds).
+      tn="$(find "$root/lock.d" -maxdepth 0 -mmin +1 2>/dev/null)"
+      [ -z "$tn" ] || judged=1
+    else
       read -r host pid nonce epoch <<<"$tok"
       now="$(date +%s)"
       if [ "$host" = "$(_host_id)" ]; then
