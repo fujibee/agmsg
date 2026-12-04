@@ -5,6 +5,8 @@ set -euo pipefail
 #
 #   terminal-record.sh once   detect and record, unless a record exists
 #   terminal-record.sh show   print the recorded terminal (exit 1 when none)
+#   terminal-record.sh set <name>  record a host terminal by name (install --terminal), for an
+#                             environment that shows no marker; refused for a driver that is not a host
 #
 # install.sh runs `once` at the end of an install; join.sh runs it on the first
 # join if install found nothing. See lib/delivery-terminal.sh for what is and is
@@ -21,5 +23,6 @@ export SKILL_DIR
 case "${1:-}" in
   once) agmsg_install_terminal_record_once ;;
   show) agmsg_install_terminal_read ;;
-  *) echo "usage: terminal-record.sh once|show" >&2; exit 2 ;;
+  set) agmsg_install_terminal_record_set "${2:-}" ;;
+  *) echo "usage: terminal-record.sh once|show|set <name>" >&2; exit 2 ;;
 esac

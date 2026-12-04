@@ -15,7 +15,7 @@ unset _agmsg_env_markers_src
 # is absent. Never prints a path or a value.
 agmsg_env_markers() {
   local conf="$_AGMSG_ENV_MARKERS_LIB_DIR/../drivers/env-markers.conf" \
-    id check arg extra seen=" "
+    id check arg extra rec seen=" "
   [ -r "$conf" ] || return 0
   while IFS=' ' read -r id check arg extra || [ -n "$id" ]; do
     case "$id" in ''|'#'*) continue ;; esac
@@ -36,6 +36,15 @@ agmsg_env_markers() {
         case "$arg" in [ABCDEFGHIJKLMNOPQRSTUVWXYZ_]*) ;; *) continue ;; esac
         case "$arg" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*) continue ;; esac
         [ -n "${!arg:-}" ] || continue ;;
+      record)
+        # The install's own record of its terminal (run/install-terminal) names this
+        # marker. For an environment that shows nothing of itself: the start text
+        # records it at install. Read with `read`, no process.
+        case "$arg" in [abcdefghijklmnopqrstuvwxyz]*) ;; *) continue ;; esac
+        case "$arg" in *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) continue ;; esac
+        rec=""
+        { IFS= read -r rec < "$_AGMSG_ENV_MARKERS_LIB_DIR/../../run/install-terminal"; } 2>/dev/null || true
+        [ "$rec" = "$arg" ] || continue ;;
       *) continue ;;
     esac
     seen="$seen$id "

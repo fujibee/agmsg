@@ -599,6 +599,12 @@ export function envMarkers() {
       try { if (!statSync(arg).isDirectory()) continue; } catch { continue; }
     } else if (check === "env") {
       if (!/^[A-Z_][A-Z0-9_]*$/.test(arg ?? "") || !process.env[arg]) continue;
+    } else if (check === "record") {
+      // The install's own record of its terminal names this marker (see lib/env-markers.sh).
+      if (!/^[a-z][a-z0-9-]*$/.test(arg ?? "")) continue;
+      let rec = "";
+      try { rec = readFileSync(join(SCRIPTS_DIR, "..", "run", "install-terminal"), "utf8").split("\n", 1)[0]; } catch { continue; }
+      if (rec !== arg) continue;
     } else continue;
     seen.push(id);
   }

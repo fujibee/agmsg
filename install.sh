@@ -868,6 +868,7 @@ UPDATE_ONLY=false
 RECOVER_ID=""
 INTERACTIVE=true
 INSTALL_LOCATOR=""  # --locator <id>: the backup locator a rebuilt Duet container finds its backup by
+INSTALL_TERMINAL_NAME=""  # --terminal <name>: record this install as running on that host terminal
 AGENT_TYPE=""  # claude-code, codex, gemini, antigravity — passed via --agent-type, or empty for auto/default
 
 # The registry derives this list from eligible manifests with template= keys.
@@ -1537,6 +1538,7 @@ while [[ $# -gt 0 ]]; do
     --recover) RECOVER_ID="$2"; INTERACTIVE=false; shift 2 ;;
     --agent-type) AGENT_TYPE="$2"; shift 2 ;;
     --locator) INSTALL_LOCATOR="${2:-}"; shift 2 ;;
+    --terminal) INSTALL_TERMINAL_NAME="${2:-}"; shift 2 ;;
     --update) UPDATE_ONLY=true; shift ;;
     -h|--help)
       echo "Usage: ./install.sh [options]"
@@ -1552,6 +1554,8 @@ while [[ $# -gt 0 ]]; do
       echo "                    (<t> matches the type arg passed to join.sh / whoami.sh)"
       echo "  --locator <id>    On a Claude Duet container: the backup locator (16 hex) printed by the first backup;"
       echo "                    a rebuilt container passes it to restore that backup"
+      echo "  --terminal <name> Record the host terminal this install runs on (a host driver such as dots),"
+      echo "                    for an environment that shows no marker of its own"
       echo "  --update          Update skill scripts only (preserve DB and teams)"
       echo "  --recover <id>    Clear a verified incomplete operation, then continue this install"
       echo ""
@@ -2227,7 +2231,13 @@ agmsg_install_op_phase_end || exit 1
 # --- Record the terminal this install runs under (best effort) ---
 # Detected once, here, and kept in run/install-terminal; delivery reads it and
 # never re-detects behind it. Nothing is recorded when no terminal marker is found.
-bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
+if [ -n "$INSTALL_TERMINAL_NAME" ]; then
+  if ! bash "$SKILL_DIR/scripts/terminal-record.sh" set "$INSTALL_TERMINAL_NAME" >/dev/null 2>&1; then
+    echo "  ! could not record '$INSTALL_TERMINAL_NAME' as this install's terminal (no host terminal driver of that name); the terminal stays detected from the environment" >&2
+  fi
+else
+  bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
+fi
 
 # On a Muse VM the runtime's own hook is what wakes the agent when mail waits.
 # A hook someone else wrote is left alone (muse-hook.sh says so). The install
