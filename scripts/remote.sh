@@ -749,6 +749,7 @@ _remote_auth_append() {
       *device_unapproved*) rc=0 ;;
       *device_revoked*) echo "agmsg: this machine was removed from the account; it will not sync again until it is approved again." >&2 ;;
       *device_expired*) echo "agmsg: this machine's approval expired from disuse; approve it again with: remote.sh reapprove <team>" >&2 ;;
+      *device_replaced*) echo "agmsg: this machine was signed in again elsewhere or reinstalled; this copy no longer syncs. If this copy should be the machine, run: remote.sh reapprove <team>" >&2 ;;
       *grant_missing*) echo "agmsg: this machine is not approved for this team; run: remote.sh grant-add <team>" >&2 ;;
       *audience_mismatch*) echo "agmsg: the server answers to a different origin than the one this machine signed for." >&2 ;;
       *rate_limited*) echo "agmsg: the server asked this machine to slow down; try again shortly." >&2 ;;
@@ -1081,6 +1082,8 @@ _remote_credential_say() {
       echo "this machine was removed from the team on the server; sync stays stopped for good. Messages and keys already here are kept." ;;
     device_expired)
       echo "this machine was not used for 90 days and its approval ran out; sync is stopped until it is approved again: remote.sh reapprove $team" ;;
+    device_replaced)
+      echo "this machine was signed in again elsewhere or reinstalled; this copy no longer syncs. If this copy should be the machine, run: remote.sh reapprove $team" ;;
     grant_missing)
       echo "this machine is not allowed to use team '$team' on that server; ask the team owner, then run: remote.sh grant-add $team" ;;
     audience_mismatch)
@@ -1128,7 +1131,7 @@ _remote_start_hint() {
   [ -z "$doc" ] || state="$(_remote_device_field "$doc" '$.state')"
   case "$state" in
     device_revoked) return 0 ;;
-    device_expired) printf '%srun: bash %s reapprove %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
+    device_expired|device_replaced) printf '%srun: bash %s reapprove %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
     *) printf '%srun: bash %s sync start %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
   esac
 }

@@ -1121,6 +1121,17 @@ stale_engine_with_refusal() {
   lacks "$output" "sync start"
 }
 
+@test "device status: a replaced machine's stale engine says the replaced line and points at reapprove, not sync start" {
+  start_mock MOCK_FEATURES=device-approval
+  stale_engine_with_refusal device_replaced
+  run bash "$SCRIPTS/remote.sh" status testteam
+  has "$output" "signed in again elsewhere or reinstalled"
+  has "$output" "this copy no longer syncs"
+  has "$output" "reapprove testteam"
+  has "$output" "engine stale"
+  lacks "$output" "sync start"
+}
+
 @test "device status: a stale engine on a healthy credential still offers sync start" {
   start_mock MOCK_FEATURES=device-approval
   stale_engine_with_refusal ok
