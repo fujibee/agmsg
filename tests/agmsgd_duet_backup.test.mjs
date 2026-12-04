@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createDuetBackupChannel, newestStoreChange, recordedTerminal } from '../scripts/daemon/channels/duet-backup.mjs';
+import { createDuetBackupChannel, newestStoreChange, recordedTerminal, runBackup } from '../scripts/daemon/channels/duet-backup.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'agmsgd-duet-backup-'));
@@ -106,4 +106,20 @@ test('a stopped channel does nothing', async (t) => {
   await ch.stop();
   await ch.pollOnce({});
   assert.equal(calls.length, 0);
+});
+
+test('a backup that times out stops the whole process group, not only the shell', async (t) => {
+  const root = fixture(t);
+  const script = path.join(root, 'slow.sh');
+  const pidFile = path.join(root, 'child.pid');
+  writeFileSync(script, `#!/bin/bash\nsleep 30 &\necho $! > '${pidFile}'\nwait\n`);
+  const result = await runBackup({ scriptPath: script, installRoot: root, timeoutMs: 300 });
+  assert.equal(result.ok, false);
+  assert.ok(existsSync(pidFile));
+  const pid = Number(readFileSync(pidFile, 'utf8').trim());
+  let alive = true;
+  for (let i = 0; i < 20 && alive; i += 1) {
+    try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 50)); } catch { alive = false; }
+  }
+  assert.equal(alive, false, 'the child of the backup script is gone');
 });

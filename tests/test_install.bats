@@ -1502,7 +1502,8 @@ _duet_install_env() {   # <home>  (prints nothing; runs the fresh install)
   printf 'the-device-key\n' > "$old/run/device/age.key"
   run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
   [ "$status" -eq 0 ]
-  printf 'format=1\nagmsg_version=99.0.0\nwritten=1\n' > "$BATS_TEST_TMPDIR/mnt/current/manifest"
+  sed 's/^agmsg_version=.*/agmsg_version=99.0.0/' "$BATS_TEST_TMPDIR/mnt/g1.manifest" > "$BATS_TEST_TMPDIR/mnt/g1.new"
+  mv "$BATS_TEST_TMPDIR/mnt/g1.new" "$BATS_TEST_TMPDIR/mnt/g1.manifest"
   _duet_install_env "$FAKE_HOME"
   [ "$status" -eq 1 ]
   grep -q 'written by agmsg 99.0.0; install that version or newer' <<<"$output"

@@ -2,17 +2,20 @@
 # claude-code-remote automatic backup and restore of this install.
 #
 #   autobackup.sh backup  [<root>]   write a new generation under <root>
-#   autobackup.sh restore [<root>]   restore the newest complete generation
+#   autobackup.sh restore [<root>]   restore the newest verified generation
 #
 # <root> defaults to the one function that names it (scripts/lib/duet-backup.sh).
-# Two generations live under it: current/ and previous/. A backup writes next/
-# (backup.sh does the copying), writes `manifest` last, then rotates
-#   previous -> spare, current -> previous, next -> current, spare -> next
-# so an interrupted run leaves the older generation whole, and a generation
-# without a manifest is never restored. Nothing here removes a directory.
+# A generation is two files in <root>:
+#   g<N>.tgz       one archive of what backup.sh copied, built in a fresh unique
+#                  scratch directory, so nothing of an earlier generation can
+#                  survive into it;
+#   g<N>.manifest  written last: format, version, locator, generation, the
+#                  archive's sha256 and a sha256 for every file inside it.
+# One lock (<root>/lock.d) covers the whole create-and-publish, so a hook and
+# agmsgd never write at once. The two newest generations are kept.
 #
-# restore exit codes: 0 restored, 10 nothing to restore, 11 the backup was
-# written by a newer agmsg, 12 it could not be restored.
+# restore exit codes: 0 restored, 10 nothing to restore, 11 the newest backup was
+# written by a newer agmsg, 12 no generation could be verified and restored.
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,98 +24,187 @@ export SKILL_DIR
 # shellcheck source=../../../lib/duet-backup.sh
 source "$SKILL_DIR/scripts/lib/duet-backup.sh"
 
+STAGE=""
+LOCK_ROOT=""
+
+_cleanup() {
+  case "$STAGE" in "$(_tmp_base)"/agmsg-duet-stage.??*) rm -rf -- "$STAGE" ;; esac
+  STAGE=""
+  if [ -n "$LOCK_ROOT" ]; then
+    rm -f "$LOCK_ROOT/lock.d/pid" 2>/dev/null
+    rmdir "$LOCK_ROOT/lock.d" 2>/dev/null
+    LOCK_ROOT=""
+  fi
+}
+trap '_cleanup' EXIT
+trap '_cleanup; exit 143' INT TERM
+
+_tmp_base() { local b="${TMPDIR:-/tmp}"; printf '%s\n' "${b%/}"; }
+
+_new_stage() {
+  STAGE="$(mktemp -d "$(_tmp_base)/agmsg-duet-stage.XXXXXX")" || { STAGE=""; return 1; }
+}
+
 _installed_version() {
   local v=""
   { IFS= read -r v < "$SKILL_DIR/VERSION"; } 2>/dev/null || true
   printf '%s\n' "${v:-unknown}"
 }
 
-# 0 when <a> is a newer agmsg than <b>. Unreadable versions are never newer.
-_version_newer() {   # <a> <b>
-  local a="${1#v}" b="${2#v}" ca cb pa pb
-  ca="${a%%-*}"; cb="${b%%-*}"
-  pa=""; pb=""
-  case "$a" in *-*) pa="${a#*-}" ;; esac
-  case "$b" in *-*) pb="${b#*-}" ;; esac
-  local -a xa xb
-  IFS=. read -r -a xa <<<"$ca"
-  IFS=. read -r -a xb <<<"$cb"
-  local i x y
-  for i in 0 1 2; do
-    x="${xa[$i]:-}"; y="${xb[$i]:-}"
-    case "$x$y" in ''|*[!0-9]*) return 1 ;; esac
-    [ -n "$x" ] && [ -n "$y" ] || return 1
-    [ "$((10#$x))" -gt "$((10#$y))" ] && return 0
-    [ "$((10#$x))" -lt "$((10#$y))" ] && return 1
-  done
-  [ "$pa" = "$pb" ] && return 1
-  [ -z "$pa" ] && return 0
-  [ -z "$pb" ] && return 1
-  [ "$(printf '%s\n%s\n' "$pa" "$pb" | sort -V | tail -n 1)" = "$pa" ]
+_sha256() {   # <file> -> hex digest
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | { read -r h _; printf '%s\n' "$h"; }
+  elif command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | { read -r h _; printf '%s\n' "$h"; }
+  else openssl dgst -sha256 "$1" | { read -r _ h; printf '%s\n' "${h:-$_}"; }
+  fi
 }
 
-_manifest_get() {   # <dir> <key>
+_lock_take() {   # <root>
+  local root="$1" tries=0 pid=""
+  while [ "$tries" -lt 90 ]; do
+    if mkdir "$root/lock.d" 2>/dev/null; then
+      printf '%s\n' "$$" > "$root/lock.d/pid" 2>/dev/null
+      LOCK_ROOT="$root"
+      return 0
+    fi
+    pid=""
+    { IFS= read -r pid < "$root/lock.d/pid"; } 2>/dev/null || true
+    case "$pid" in
+      ''|*[!0-9]*) ;;
+      *) if ! kill -0 "$pid" 2>/dev/null; then
+           rm -f "$root/lock.d/pid" 2>/dev/null
+           rmdir "$root/lock.d" 2>/dev/null
+           continue
+         fi ;;
+    esac
+    tries=$((tries + 1))
+    sleep 1
+  done
+  return 1
+}
+
+# The generations published under <root>, highest first (one number per line).
+_generations() {   # <root>
+  local f n
+  for f in "$root_for_gen"/g*.manifest; do
+    [ -f "$f" ] || continue
+    n="${f##*/g}"; n="${n%.manifest}"
+    case "$n" in ''|*[!0-9]*) continue ;; esac
+    printf '%s\n' "$((10#$n))"
+  done | sort -rn
+}
+
+_manifest_get() {   # <file> <key>
   local k v
   while IFS='=' read -r k v; do
     [ "$k" = "$2" ] && { printf '%s\n' "$v"; return 0; }
-  done < "$1/manifest" 2>/dev/null
+  done < "$1" 2>/dev/null
   return 1
 }
 
 cmd_backup() {
-  local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR")}" next stamp tmp
-  next="$root/next"
+  local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR" create)}" n=0 g payload stamp part f rel
   mkdir -p "$root" 2>/dev/null || { echo "cannot create $root" >&2; return 1; }
   chmod 700 "$root" 2>/dev/null || true
-  # A run that stopped between the last two renames leaves its spare behind.
-  if [ -d "$root/spare" ] && [ ! -d "$next" ]; then
-    mv "$root/spare" "$next" || { echo "cannot reuse $root/spare" >&2; return 1; }
-  fi
-  mkdir -p "$next" 2>/dev/null || { echo "cannot create $next" >&2; return 1; }
-  # The manifest is what says a generation is whole: take it away first, put it back last.
-  rm -f "$next/manifest" 2>/dev/null
-  if [ -e "$next/manifest" ]; then echo "cannot clear the old manifest in $next" >&2; return 1; fi
+  _lock_take "$root" || { echo "another backup has held $root for 90 s" >&2; return 1; }
+  root_for_gen="$root"
+  g="$(_generations | head -n 1)"
+  n=$(( ${g:-0} + 1 ))
+  _new_stage || { echo "cannot make a scratch directory under $(_tmp_base)" >&2; return 1; }
+  payload="$STAGE/payload"
+  mkdir "$payload" || return 1
   local out
-  if ! out="$(bash "$HERE/backup.sh" "$next" 2>&1 >/dev/null)"; then
+  if ! out="$(bash "$HERE/backup.sh" "$payload" 2>&1 >/dev/null)"; then
     echo "$(printf '%s' "$out" | tail -n 1)" >&2
     return 1
   fi
   stamp="$(date +%s)"
-  tmp="$next/manifest.part"
-  if ! printf 'format=1\nagmsg_version=%s\nwritten=%s\n' "$(_installed_version)" "$stamp" > "$tmp" 2>/dev/null \
-     || ! mv -f "$tmp" "$next/manifest" 2>/dev/null; then
-    echo "cannot write the manifest in $next" >&2
-    return 1
-  fi
-  if [ -d "$root/spare" ]; then
-    echo "a leftover $root/spare is in the way; move it aside" >&2
-    return 1
-  fi
-  if [ -d "$root/previous" ]; then mv "$root/previous" "$root/spare" || { echo "cannot rotate $root/previous" >&2; return 1; }; fi
-  if [ -d "$root/current" ]; then mv "$root/current" "$root/previous" || { echo "cannot rotate $root/current" >&2; return 1; }; fi
-  mv "$next" "$root/current" || { echo "cannot publish $next" >&2; return 1; }
-  if [ -d "$root/spare" ]; then mv "$root/spare" "$next" 2>/dev/null || true; fi
-  # The time of the last good backup, for `remote.sh status`.
+  part="$root/g$n.tgz.part"
+  tar -czf "$part" -C "$payload" . 2>/dev/null || { echo "cannot write $part" >&2; return 1; }
+  {
+    printf 'format=1\n'
+    printf 'agmsg_version=%s\n' "$(_installed_version)"
+    printf 'locator=%s\n' "$(agmsg_duet_locator "$SKILL_DIR")"
+    printf 'generation=%s\n' "$n"
+    printf 'written=%s\n' "$stamp"
+    printf 'bundle_sha256=%s\n' "$(_sha256 "$part")"
+    # Every file inside, with its checksum: a restore verifies all of them.
+    while IFS= read -r -d '' f; do
+      rel="${f#"$payload"/}"
+      printf 'file=%s %s\n' "$(_sha256 "$f")" "$rel"
+    done < <(find "$payload" -type f -print0 | LC_ALL=C sort -z)
+    if [ -f "$payload/state.tgz" ] && tar -tzf "$payload/state.tgz" 2>/dev/null | grep -q '^run/device/'; then
+      printf 'requires=state.tgz:run/device/\n'
+    fi
+  } > "$root/g$n.manifest.part" 2>/dev/null || { echo "cannot write the manifest for generation $n" >&2; return 1; }
+  mv -f "$part" "$root/g$n.tgz" || { echo "cannot publish generation $n" >&2; return 1; }
+  mv -f "$root/g$n.manifest.part" "$root/g$n.manifest" || { echo "cannot publish the manifest for generation $n" >&2; return 1; }
+  # Keep the two newest; older ones are single files, removed by name.
+  local old
+  for old in $(_generations | tail -n +3); do
+    rm -f "$root/g$old.manifest" "$root/g$old.tgz"
+  done
   { printf '%s\n' "$stamp" > "$SKILL_DIR/run/duet-backup-last"; } 2>/dev/null || true
   return 0
 }
 
-cmd_restore() {
-  local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR")}" gen="" g bv out
-  for g in current previous; do
-    if [ -f "$root/$g/manifest" ]; then gen="$root/$g"; break; fi
-  done
-  if [ -z "$gen" ]; then return 10; fi
-  bv="$(_manifest_get "$gen" agmsg_version || true)"
-  if [ -n "$bv" ] && _version_newer "$bv" "$(_installed_version)"; then
-    echo "this backup was written by agmsg $bv; install that version or newer" >&2
-    return 11
-  fi
-  if ! out="$(bash "$HERE/restore.sh" "$gen" 2>&1 >/dev/null)"; then
-    echo "$(printf '%s' "$out" | tail -n 1)" >&2
-    return 12
-  fi
+# 0 when generation <n> under <root> verifies: manifest schema, archive checksum,
+# every inner file's checksum, and the required inventory. Leaves the reason in
+# VERIFY_WHY and the extracted tree in $STAGE/payload-<n>.
+VERIFY_WHY=""
+_verify() {   # <root> <n>
+  local root="$1" n="$2" m="$1/g$2.manifest" t="$1/g$2.tgz" k v line sum rel dir want got req seen_format=0 files=0
+  VERIFY_WHY=""
+  [ -f "$m" ] && [ -f "$t" ] || { VERIFY_WHY="generation $n is missing a file"; return 1; }
+  [ "$(_manifest_get "$m" format || true)" = 1 ] || { VERIFY_WHY="generation $n has an unreadable manifest"; return 1; }
+  [ "$(_manifest_get "$m" generation || true)" = "$n" ] || { VERIFY_WHY="generation $n has a manifest for another generation"; return 1; }
+  [ -n "$(_manifest_get "$m" agmsg_version || true)" ] || { VERIFY_WHY="generation $n has no version in its manifest"; return 1; }
+  want="$(_manifest_get "$m" bundle_sha256 || true)"
+  case "$want" in ''|*[!0123456789abcdef]*) VERIFY_WHY="generation $n has no archive checksum"; return 1 ;; esac
+  got="$(_sha256 "$t")"
+  [ "$got" = "$want" ] || { VERIFY_WHY="generation $n is damaged (checksum differs)"; return 1; }
+  dir="$STAGE/payload-$n"
+  mkdir "$dir" && tar -xzf "$t" -C "$dir" 2>/dev/null || { VERIFY_WHY="generation $n cannot be unpacked"; return 1; }
+  while IFS= read -r line; do
+    case "$line" in
+      file=*)
+        line="${line#file=}"; sum="${line%% *}"; rel="${line#* }"
+        case "$sum" in ''|*[!0123456789abcdef]*) VERIFY_WHY="generation $n lists a bad checksum"; return 1 ;; esac
+        case "$rel" in ''|/*|*..*) VERIFY_WHY="generation $n lists a bad path"; return 1 ;; esac
+        [ -f "$dir/$rel" ] || { VERIFY_WHY="generation $n is missing $rel"; return 1; }
+        [ "$(_sha256 "$dir/$rel")" = "$sum" ] || { VERIFY_WHY="generation $n has a damaged $rel"; return 1; }
+        files=$((files + 1)) ;;
+      requires=*)
+        req="${line#requires=}"
+        tar -tzf "$dir/${req%%:*}" 2>/dev/null | grep -q "^${req#*:}" || { VERIFY_WHY="generation $n is missing ${req#*:} in ${req%%:*}"; return 1; } ;;
+    esac
+  done < "$m"
+  [ "$files" -gt 0 ] || { VERIFY_WHY="generation $n lists no files"; return 1; }
   return 0
+}
+
+cmd_restore() {
+  local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR")}" n bv out reasons="" first=1 seen=0
+  root_for_gen="$root"
+  _new_stage || { echo "cannot make a scratch directory under $(_tmp_base)" >&2; return 12; }
+  for n in $(_generations); do
+    seen=1
+    bv="$(_manifest_get "$root/g$n.manifest" agmsg_version || true)"
+    if [ -n "$bv" ] && agmsg_version_newer "$bv" "$(_installed_version)"; then
+      echo "this backup was written by agmsg $bv; install that version or newer" >&2
+      return 11
+    fi
+    if _verify "$root" "$n"; then
+      if ! out="$(bash "$HERE/restore.sh" "$STAGE/payload-$n" 2>&1 >/dev/null)"; then
+        echo "$(printf '%s' "$out" | tail -n 1)" >&2
+        return 12
+      fi
+      return 0
+    fi
+    reasons="${reasons:+$reasons; }$VERIFY_WHY"
+  done
+  if [ "$seen" -eq 0 ]; then return 10; fi
+  echo "no generation under $root could be verified: $reasons" >&2
+  return 12
 }
 
 case "${1:-}" in

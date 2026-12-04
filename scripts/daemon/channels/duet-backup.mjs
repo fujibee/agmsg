@@ -46,6 +46,15 @@ export function newestStoreChange(installRoot, { readdir = readdirSync, stat = s
   return newest;
 }
 
+// The backup script starts tar, sqlite3 and find: a timeout or an abort must stop that
+// whole process group, not only the bash at its head.
+function killGroup(child, signal) {
+  if (process.platform !== "win32" && Number.isInteger(child.pid) && child.pid > 1) {
+    try { process.kill(-child.pid, signal); return; } catch { /* fall through */ }
+  }
+  try { child.kill(signal); } catch { /* close decides */ }
+}
+
 export function runBackup({ scriptPath, installRoot, env = process.env, timeoutMs = BACKUP_TIMEOUT_MS, signal, spawnProcess = spawn }) {
   return new Promise((resolve) => {
     let child;
@@ -54,6 +63,7 @@ export function runBackup({ scriptPath, installRoot, env = process.env, timeoutM
         env: { ...env, SKILL_DIR: installRoot },
         stdio: ["ignore", "ignore", "pipe"],
         windowsHide: true,
+        detached: process.platform !== "win32",
       });
     } catch (error) {
       resolve({ ok: false, reason: `spawn_failed:${error.code ?? error.message}` });
@@ -69,10 +79,10 @@ export function runBackup({ scriptPath, installRoot, env = process.env, timeoutM
       resolve(value);
     };
     child.stderr?.on("data", (chunk) => { tail = (tail + chunk.toString("utf8")).slice(-512); });
-    const onAbort = () => { try { child.kill("SIGTERM"); } catch { /* close decides */ } };
+    const onAbort = () => killGroup(child, "SIGTERM");
     signal?.addEventListener?.("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
-      try { child.kill("SIGKILL"); } catch { /* close decides */ }
+      killGroup(child, "SIGKILL");
       finish({ ok: false, reason: `no answer in ${timeoutMs} ms` });
     }, timeoutMs);
     child.once("error", (error) => finish({ ok: false, reason: `spawn_failed:${error.code ?? error.message}` }));

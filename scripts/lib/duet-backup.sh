@@ -5,15 +5,64 @@
 #
 # Sourced. Needs SKILL_DIR or an explicit <skill_dir> argument.
 
-# The one place that says where the copy lives. A per-agent layout, if one is
-# needed, changes only this function.
-agmsg_duet_backup_root() {   # [skill_dir]
-  local sd="${1:-${SKILL_DIR:-}}"
+# This install's backup locator: 16 hex characters, not a secret, kept in
+# run/duet-locator. It keys the folder, so two Duet containers of one project
+# never share a root even if the mount is shared. A fresh container learns it
+# from the start line (install --locator <id>), because nothing else survives a
+# rebuild. Prints it; with "create" makes one when there is none.
+agmsg_duet_locator() {   # <skill_dir> [create]
+  local sd="${1:-${SKILL_DIR:-}}" loc=""
+  { IFS= read -r loc < "$sd/run/duet-locator"; } 2>/dev/null || true
+  case "$loc" in
+    ''|*[!0123456789abcdef]*) loc="" ;;
+  esac
+  [ "${#loc}" -eq 16 ] || loc=""
+  if [ -z "$loc" ] && [ "${2:-}" = create ]; then
+    loc="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [ "${#loc}" -eq 16 ] || return 1
+    mkdir -p "$sd/run" 2>/dev/null && printf '%s\n' "$loc" > "$sd/run/duet-locator" 2>/dev/null || return 1
+    printf 'agmsg backup locator: %s (put it in the start line as --locator %s, so a rebuilt container finds this backup)\n' "$loc" "$loc" >&2
+  fi
+  [ -n "$loc" ] || return 1
+  printf '%s\n' "$loc"
+}
+
+# The one place that says where the copy lives:
+#   /mnt/project-files/.agmsg/<install name>/<locator>
+# A per-agent layout, if one is needed, changes only this function. With
+# AGMSG_DUET_BACKUP_ROOT set, that is the root as it stands (tests).
+agmsg_duet_backup_root() {   # [skill_dir] [create]
+  local sd="${1:-${SKILL_DIR:-}}" loc
   if [ -n "${AGMSG_DUET_BACKUP_ROOT:-}" ]; then
     printf '%s\n' "$AGMSG_DUET_BACKUP_ROOT"
     return 0
   fi
-  printf '/mnt/project-files/.agmsg/%s\n' "${sd##*/}"
+  loc="$(agmsg_duet_locator "$sd" "${2:-}")" || { printf '/mnt/project-files/.agmsg/%s/(no locator yet)\n' "${sd##*/}"; return 0; }
+  printf '/mnt/project-files/.agmsg/%s/%s\n' "${sd##*/}" "$loc"
+}
+
+# 0 when <a> is a newer agmsg than <b>. Unreadable versions are never newer.
+agmsg_version_newer() {   # <a> <b>
+  local a="${1#v}" b="${2#v}" ca cb pa pb
+  ca="${a%%-*}"; cb="${b%%-*}"
+  pa=""; pb=""
+  case "$a" in *-*) pa="${a#*-}" ;; esac
+  case "$b" in *-*) pb="${b#*-}" ;; esac
+  local -a xa xb
+  IFS=. read -r -a xa <<<"$ca"
+  IFS=. read -r -a xb <<<"$cb"
+  local i x y
+  for i in 0 1 2; do
+    x="${xa[$i]:-}"; y="${xb[$i]:-}"
+    case "$x$y" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$x" ] && [ -n "$y" ] || return 1
+    [ "$((10#$x))" -gt "$((10#$y))" ] && return 0
+    [ "$((10#$x))" -lt "$((10#$y))" ] && return 1
+  done
+  [ "$pa" = "$pb" ] && return 1
+  [ -z "$pa" ] && return 0
+  [ -z "$pb" ] && return 1
+  [ "$(printf '%s\n%s\n' "$pa" "$pb" | sort -V | tail -n 1)" = "$pa" ]
 }
 
 # 0 when run/install-terminal records claude-code-remote.
@@ -30,11 +79,15 @@ agmsg_duet_terminal_active() {   # [skill_dir]
 agmsg_duet_backup_after() {   # [skill_dir]
   local sd="${1:-${SKILL_DIR:-}}" root script err
   agmsg_duet_terminal_active "$sd" || return 0
+  # One backup per top-level action: a command run by another one does not back up again.
+  [ -z "${AGMSG_DUET_IN_ACTION:-}" ] || return 0
   sd="$(cd "$sd" 2>/dev/null && pwd)" || return 0   # a path with .. in it names no install
   script="$sd/scripts/drivers/terminals/claude-code-remote/autobackup.sh"
   [ -f "$script" ] || return 0
-  root="$(agmsg_duet_backup_root "$sd")"
-  if ! err="$(SKILL_DIR="$sd" bash "$script" backup "$root" 2>&1 >/dev/null)"; then
+  if err="$(SKILL_DIR="$sd" bash "$script" backup 2>&1 >/dev/null)"; then
+    [ -z "$err" ] || printf '%s\n' "$err" >&2
+  else
+    root="$(agmsg_duet_backup_root "$sd")"
     printf 'agmsg: could not back up this install to %s: %s; a rebuild now would lose what changed since the last backup\n' \
       "$root" "$(printf '%s' "$err" | tail -n 1)" >&2
   fi
@@ -47,13 +100,13 @@ agmsg_duet_backup_after() {   # [skill_dir]
 agmsg_duet_run_then_backup() {   # <skill_dir> <command...>
   local sd="$1" rc e=0
   shift
-  if ! agmsg_duet_terminal_active "$sd"; then
+  if ! agmsg_duet_terminal_active "$sd" || [ -n "${AGMSG_DUET_IN_ACTION:-}" ]; then
     "$@"
     return $?
   fi
   case $- in *e*) e=1 ;; esac
   set +e
-  ( [ "$e" = 1 ] && set -e; "$@" )
+  ( export AGMSG_DUET_IN_ACTION=1; [ "$e" = 1 ] && set -e; "$@" )
   rc=$?
   [ "$e" = 1 ] && set -e
   [ "$rc" -eq 0 ] && agmsg_duet_backup_after "$sd"

@@ -290,14 +290,24 @@ agmsg_install_duet_restore() {   # <skill_dir>
   agmsg_duet_terminal_active "$skill" || return 0
   [ ! -e "$skill/run/device" ] || return 0
   if grep -qs . "$skill"/teams/*/config.json 2>/dev/null; then return 0; fi
+  # A rebuilt container names its backup by the locator in the start line; without
+  # one this is a new machine (it makes its own locator at its first backup).
+  if [ -n "$INSTALL_LOCATOR" ]; then
+    if [ "${#INSTALL_LOCATOR}" -ne 16 ] || [ -n "${INSTALL_LOCATOR//[0123456789abcdef]/}" ]; then
+      AGMSG_INSTALL_RESTORE_STOP="--locator must be the 16 hex characters the first backup printed"
+      return 0
+    fi
+    mkdir -p "$skill/run" && printf '%s\n' "$INSTALL_LOCATOR" > "$skill/run/duet-locator" || return 0
+  fi
   root="$(agmsg_duet_backup_root "$skill")"
-  [ -f "$root/current/manifest" ] || [ -f "$root/previous/manifest" ] || return 0
+  [ -d "$root" ] || return 0
+  ls "$root"/g*.manifest >/dev/null 2>&1 || return 0
   rc=0
   out="$(SKILL_DIR="$skill" bash "$skill/scripts/drivers/terminals/claude-code-remote/autobackup.sh" restore "$root" 2>&1)" || rc=$?
   case "$rc" in
     0) echo "  ✓ restored this machine from the backup in $root (same device keys, teams and read marks as at the last backup); do not join or connect again" ;;
     11) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root, but $(printf '%s' "$out" | tail -n 1). Nothing from it was applied. To start over as a new machine instead, move that folder aside and run the line again." ;;
-    *) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root but could not be restored: $(printf '%s' "$out" | tail -n 1). It may be partly applied. Do not join or connect on this install. Fix the cause and run: bash $skill/scripts/drivers/terminals/claude-code-remote/restore.sh $root/current . To start over as a new machine instead, move that folder aside and run the line again." ;;
+    *) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root but could not be restored: $(printf '%s' "$out" | tail -n 1). It may be partly applied. Do not join or connect on this install. Fix the cause and run the install line again (an older generation is tried when the newest does not verify). To start over as a new machine instead, move that folder aside and run the line again." ;;
   esac
   return 0
 }
@@ -817,6 +827,7 @@ CMD_NAME=""
 UPDATE_ONLY=false
 RECOVER_ID=""
 INTERACTIVE=true
+INSTALL_LOCATOR=""  # --locator <id>: the backup locator a rebuilt Duet container finds its backup by
 AGENT_TYPE=""  # claude-code, codex, gemini, antigravity — passed via --agent-type, or empty for auto/default
 
 # The registry derives this list from eligible manifests with template= keys.
@@ -1485,6 +1496,7 @@ while [[ $# -gt 0 ]]; do
     --cmd)    CMD_NAME="$2"; INTERACTIVE=false; shift 2 ;;
     --recover) RECOVER_ID="$2"; INTERACTIVE=false; shift 2 ;;
     --agent-type) AGENT_TYPE="$2"; shift 2 ;;
+    --locator) INSTALL_LOCATOR="${2:-}"; shift 2 ;;
     --update) UPDATE_ONLY=true; shift ;;
     -h|--help)
       echo "Usage: ./install.sh [options]"
@@ -1498,6 +1510,8 @@ while [[ $# -gt 0 ]]; do
       echo "                    shared SKILL.md's type unchanged (codex on a fresh install);"
       echo "                    they have their own skill file."
       echo "                    (<t> matches the type arg passed to join.sh / whoami.sh)"
+      echo "  --locator <id>    On a Claude Duet container: the backup locator (16 hex) printed by the first backup;"
+      echo "                    a rebuilt container passes it to restore that backup"
       echo "  --update          Update skill scripts only (preserve DB and teams)"
       echo "  --recover <id>    Clear a verified incomplete operation, then continue this install"
       echo ""

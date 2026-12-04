@@ -25,49 +25,102 @@ _on_duet() {
   echo 1.10.0-rc.2 > "$SKILL_DIR/VERSION"
 }
 
-@test "backup: writes current with the manifest last, then rotates current to previous and reuses the old previous as next" {
+_reset_gens() { command rm -f "$ROOT"/g*.manifest "$ROOT"/g*.tgz; }
+_gens() { ls "$ROOT" | grep -c '^g[0-9]*\.manifest$' || true; }
+
+@test "backup: each generation is an archive plus a manifest written last; the two newest are kept" {
   _on_duet
   run bash "$AB" backup
   [ "$status" -eq 0 ]
-  [ -f "$ROOT/current/manifest" ]
-  [ -f "$ROOT/current/state.tgz" ]
-  [ -f "$ROOT/current/db/messages.db" ]
-  [ ! -e "$ROOT/previous" ]
-  grep -q '^agmsg_version=1.10.0-rc.2$' "$ROOT/current/manifest"
-  run bash "$AB" backup
-  [ "$status" -eq 0 ]
-  [ -f "$ROOT/previous/manifest" ]
-  [ -f "$ROOT/current/manifest" ]
-  run bash "$AB" backup
-  [ "$status" -eq 0 ]
-  [ -f "$ROOT/previous/manifest" ]
-  [ -f "$ROOT/current/manifest" ]
-  [ -d "$ROOT/next" ]
-  [ ! -e "$ROOT/spare" ]
+  [ -f "$ROOT/g1.tgz" ]
+  [ -f "$ROOT/g1.manifest" ]
+  grep -q '^format=1$' "$ROOT/g1.manifest"
+  grep -q '^agmsg_version=1.10.0-rc.2$' "$ROOT/g1.manifest"
+  grep -q '^generation=1$' "$ROOT/g1.manifest"
+  grep -q '^requires=state.tgz:run/device/$' "$ROOT/g1.manifest"
+  grep -q '^file=[0-9a-f]\{64\} state.tgz$' "$ROOT/g1.manifest"
+  bash "$AB" backup
+  bash "$AB" backup
+  bash "$AB" backup
+  [ ! -e "$ROOT/g1.tgz" ]
+  [ ! -e "$ROOT/g2.manifest" ]
+  [ -f "$ROOT/g3.manifest" ]
+  [ -f "$ROOT/g4.manifest" ]
+  [ "$(_gens)" -eq 2 ]
+  [ ! -e "$ROOT/lock.d" ]
   [ -s "$SKILL_DIR/run/duet-backup-last" ]
 }
 
-@test "backup: a copy that failed half way leaves current as it was" {
+@test "backup: a generation is built fresh, so a store or an archive that is gone does not come back from an earlier one" {
+  _on_duet
+  sqlite3 "$SKILL_DIR/db/other.db" "create table o(x int);"
+  printf 'x\n' > "$SKILL_DIR/run/remote-trust.keep"
+  mkdir -p "$HOME/.agmsg-cloud" && printf 'c\n' > "$HOME/.agmsg-cloud/f"
+  bash "$AB" backup
+  tar -tzf "$ROOT/g1.tgz" | grep -q 'db/other.db'
+  tar -tzf "$ROOT/g1.tgz" | grep -q 'agmsg-cloud.tgz'
+  command rm -f "$SKILL_DIR/db/other.db" "$HOME/.agmsg-cloud/f"
+  rmdir "$HOME/.agmsg-cloud"
+  local i
+  for i in 1 2 3; do bash "$AB" backup; done
+  tar -tzf "$ROOT/g4.tgz" > "$BATS_TEST_TMPDIR/g4.list"
+  tar -tzf "$ROOT/g3.tgz" > "$BATS_TEST_TMPDIR/g3.list"
+  refute grep -q 'db/other.db' "$BATS_TEST_TMPDIR/g4.list"
+  refute grep -q 'agmsg-cloud.tgz' "$BATS_TEST_TMPDIR/g4.list"
+  refute grep -q 'db/other.db' "$BATS_TEST_TMPDIR/g3.list"
+}
+
+@test "backup: two writers at once publish two whole generations, in order, and leave no lock" {
+  _on_duet
+  bash "$AB" backup >/dev/null 2>&1 &
+  local p1=$!
+  bash "$AB" backup >/dev/null 2>&1 &
+  local p2=$!
+  wait "$p1"; wait "$p2"
+  [ -f "$ROOT/g1.manifest" ]
+  [ -f "$ROOT/g2.manifest" ]
+  [ ! -e "$ROOT/lock.d" ]
+  run bash "$AB" restore
+  [ "$status" -eq 0 ]
+}
+
+@test "backup: a lock left by a process that died is taken over, and partial files of an interrupted run are ignored" {
+  _on_duet
+  mkdir -p "$ROOT/lock.d"
+  printf '999999\n' > "$ROOT/lock.d/pid"
+  printf 'partial\n' > "$ROOT/g7.tgz.part"
+  printf 'partial\n' > "$ROOT/g7.manifest.part"
+  run bash "$AB" backup
+  [ "$status" -eq 0 ]
+  [ -f "$ROOT/g1.manifest" ]
+  [ ! -e "$ROOT/lock.d" ]
+  run bash "$AB" restore
+  [ "$status" -eq 0 ]
+}
+
+@test "backup: a copy that failed half way publishes nothing and leaves the generations as they were" {
   _on_duet
   bash "$AB" backup
-  local before; before="$(cat "$ROOT/current/manifest")"
-  # a file where the copy needs a directory makes backup.sh stop before the swap
-  mkdir -p "$ROOT/next"
-  : > "$ROOT/next/db"
+  local before; before="$(cat "$ROOT/g1.manifest")"
+  # a directory where the manifest is to be written makes the publish fail after the copy was built
+  mkdir "$ROOT/g2.manifest.part"
   run bash "$AB" backup
   [ "$status" -ne 0 ]
-  [ "$(cat "$ROOT/current/manifest")" = "$before" ]
+  [ "$(cat "$ROOT/g1.manifest")" = "$before" ]
+  [ ! -e "$ROOT/g2.manifest" ]
+  [ ! -e "$ROOT/g2.tgz" ]
+  [ ! -e "$ROOT/lock.d" ]
 }
 
 @test "trigger helper: a command that succeeds is followed by one backup, only on claude-code-remote" {
   _on_duet
   source "$SCRIPTS/lib/duet-backup.sh"
   agmsg_duet_run_then_backup "$SKILL_DIR" true
-  [ -f "$ROOT/current/manifest" ]
+  [ "$(_gens)" -ge 1 ]
   printf 'muse\n' > "$SKILL_DIR/run/install-terminal"
-  command rm -f "$ROOT/current/manifest"
+  _reset_gens
   agmsg_duet_run_then_backup "$SKILL_DIR" true
-  [ ! -e "$ROOT/current/manifest" ]
+  [ "$(_gens)" -eq 0 ]
 }
 
 @test "trigger helper: a failing command keeps its status, an exit inside it stays inside, and nothing is backed up" {
@@ -75,11 +128,11 @@ _on_duet() {
   source "$SCRIPTS/lib/duet-backup.sh"
   run agmsg_duet_run_then_backup "$SKILL_DIR" bash -c 'exit 7'
   [ "$status" -eq 7 ]
-  [ ! -e "$ROOT/current/manifest" ]
+  [ "$(_gens)" -eq 0 ]
   _quits() { exit 5; }
   run agmsg_duet_run_then_backup "$SKILL_DIR" _quits
   [ "$status" -eq 5 ]
-  [ ! -e "$ROOT/current/manifest" ]
+  [ "$(_gens)" -eq 0 ]
 }
 
 @test "trigger helper: a backup that fails is one stderr line and the command still succeeds" {
@@ -98,37 +151,85 @@ _on_duet() {
   _on_duet
   run bash "$SCRIPTS/join.sh" duet alice claude-code "$BATS_TEST_TMPDIR/proj"
   [ "$status" -eq 0 ]
-  [ -f "$ROOT/current/manifest" ]
-  command rm -f "$ROOT/current/manifest"
+  [ "$(_gens)" -ge 1 ]
+  _reset_gens
   run bash "$SCRIPTS/join.sh" duet bob claude-code "$BATS_TEST_TMPDIR/proj2"
   [ "$status" -eq 0 ]
-  command rm -f "$ROOT/current/manifest"
+  _reset_gens
   run bash "$SCRIPTS/rename.sh" duet bob robert
   [ "$status" -eq 0 ]
-  [ -f "$ROOT/current/manifest" ]
-  command rm -f "$ROOT/current/manifest"
+  [ "$(_gens)" -ge 1 ]
+  _reset_gens
   run bash "$SCRIPTS/leave.sh" duet robert
   [ "$status" -eq 0 ]
-  [ -f "$ROOT/current/manifest" ]
-  command rm -f "$ROOT/current/manifest"
+  [ "$(_gens)" -ge 1 ]
+  _reset_gens
   printf 'muse\n' > "$SKILL_DIR/run/install-terminal"
   run bash "$SCRIPTS/join.sh" duet carol claude-code "$BATS_TEST_TMPDIR/proj3"
   [ "$status" -eq 0 ]
-  [ ! -e "$ROOT/current/manifest" ]
+  [ "$(_gens)" -eq 0 ]
 }
 
-@test "restore: the newest complete generation comes back, device keys included; a generation without a manifest is skipped" {
+@test "restore: the newest verified generation comes back, device keys included; a damaged newest falls back to the one before" {
   _on_duet
   bash "$AB" backup
   printf 'key-two\n' > "$SKILL_DIR/run/device/age.key"
   bash "$AB" backup
-  command rm -f "$ROOT/current/manifest"          # a torn swap: current is not whole
+  command rm -f "$SKILL_DIR/run/device/age.key" "$SKILL_DIR/db/messages.db"
+  run bash "$AB" restore
+  [ "$status" -eq 0 ]
+  [ "$(cat "$SKILL_DIR/run/device/age.key")" = key-two ]
+  [ "$(sqlite3 "$SKILL_DIR/db/messages.db" 'select x from t')" = 1 ]
+  # the newest is cut short: the one before is used, and nothing else is said to be wrong
+  head -c 100 "$ROOT/g2.tgz" > "$ROOT/g2.cut"
+  mv "$ROOT/g2.cut" "$ROOT/g2.tgz"
   command rm -f "$SKILL_DIR/run/device/age.key"
-  command rm -f "$SKILL_DIR/db/messages.db"
   run bash "$AB" restore
   [ "$status" -eq 0 ]
   [ "$(cat "$SKILL_DIR/run/device/age.key")" = key-one ]
-  [ "$(sqlite3 "$SKILL_DIR/db/messages.db" 'select x from t')" = 1 ]
+}
+
+@test "restore: a missing or truncated archive, a malformed manifest and a missing inventory entry are each refused, never half restored" {
+  _on_duet
+  bash "$AB" backup
+  cp "$ROOT/g1.manifest" "$BATS_TEST_TMPDIR/good.manifest"
+  cp "$ROOT/g1.tgz" "$BATS_TEST_TMPDIR/good.tgz"
+  command rm -f "$SKILL_DIR/run/device/age.key"
+  # missing archive
+  command rm -f "$ROOT/g1.tgz"
+  run bash "$AB" restore
+  [ "$status" -eq 12 ]
+  grep -q 'missing a file' <<<"$output"
+  [ ! -e "$SKILL_DIR/run/device/age.key" ]
+  # truncated archive
+  head -c 50 "$BATS_TEST_TMPDIR/good.tgz" > "$ROOT/g1.tgz"
+  run bash "$AB" restore
+  [ "$status" -eq 12 ]
+  grep -q 'damaged' <<<"$output"
+  cp "$BATS_TEST_TMPDIR/good.tgz" "$ROOT/g1.tgz"
+  # malformed manifests
+  printf 'garbage\n' > "$ROOT/g1.manifest"
+  run bash "$AB" restore
+  [ "$status" -eq 12 ]
+  grep -q 'unreadable manifest' <<<"$output"
+  sed 's/^generation=1$/generation=9/' "$BATS_TEST_TMPDIR/good.manifest" > "$ROOT/g1.manifest"
+  run bash "$AB" restore
+  [ "$status" -eq 12 ]
+  grep -q 'another generation' <<<"$output"
+  grep -v '^file=' "$BATS_TEST_TMPDIR/good.manifest" > "$ROOT/g1.manifest"
+  run bash "$AB" restore
+  [ "$status" -eq 12 ]
+  grep -q 'lists no files' <<<"$output"
+  # a recorded checksum that does not match the file
+  sed 's/^\(file=\)[0-9a-f]\{64\}/\1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/' "$BATS_TEST_TMPDIR/good.manifest" > "$ROOT/g1.manifest"
+  run bash "$AB" restore
+  [ "$status" -eq 12 ]
+  grep -q 'damaged' <<<"$output"
+  [ ! -e "$SKILL_DIR/run/device/age.key" ]
+  cp "$BATS_TEST_TMPDIR/good.manifest" "$ROOT/g1.manifest"
+  run bash "$AB" restore
+  [ "$status" -eq 0 ]
+  [ -f "$SKILL_DIR/run/device/age.key" ]
 }
 
 @test "restore: nothing to restore is its own answer, and a backup from a newer agmsg is refused" {
@@ -136,27 +237,50 @@ _on_duet() {
   run bash "$AB" restore
   [ "$status" -eq 10 ]
   bash "$AB" backup
-  printf 'format=1\nagmsg_version=1.10.0\nwritten=1\n' > "$ROOT/current/manifest"
+  sed 's/^agmsg_version=.*/agmsg_version=1.10.0/' "$ROOT/g1.manifest" > "$ROOT/g1.new"
+  cp "$ROOT/g1.manifest" "$BATS_TEST_TMPDIR/orig.manifest"
+  mv "$ROOT/g1.new" "$ROOT/g1.manifest"
   run bash "$AB" restore
   [ "$status" -eq 11 ]
   grep -q 'written by agmsg 1.10.0; install that version or newer' <<<"$output"
-  printf 'format=1\nagmsg_version=1.9.9\nwritten=1\n' > "$ROOT/current/manifest"
+  sed 's/^agmsg_version=.*/agmsg_version=1.9.9/' "$BATS_TEST_TMPDIR/orig.manifest" > "$ROOT/g1.manifest"
   run bash "$AB" restore
   [ "$status" -eq 0 ]
 }
 
-@test "backup root: one function names it, and the environment overrides it" {
+@test "nested actions: escrow-install running unlock backs up once, at the top-level action" {
+  _on_duet
+  source "$SCRIPTS/lib/duet-backup.sh"
+  _inner() { agmsg_duet_run_then_backup "$SKILL_DIR" true; agmsg_duet_backup_after "$SKILL_DIR"; }
+  agmsg_duet_run_then_backup "$SKILL_DIR" _inner
+  [ "$(_gens)" -eq 1 ]
+  # a child process of the action inherits the marker too
+  agmsg_duet_run_then_backup "$SKILL_DIR" bash -c "source '$SCRIPTS/lib/duet-backup.sh'; agmsg_duet_run_then_backup '$SKILL_DIR' true"
+  [ "$(_gens)" -eq 2 ]
+}
+
+@test "backup root: keyed by a per-install locator, so two installs never share a root" {
   source "$SCRIPTS/lib/duet-backup.sh"
   unset AGMSG_DUET_BACKUP_ROOT
-  [ "$(agmsg_duet_backup_root /x/.agents/skills/agmsg)" = /mnt/project-files/.agmsg/agmsg ]
-  [ "$(agmsg_duet_backup_root /x/.agents/skills/side)" = /mnt/project-files/.agmsg/side ]
+  local a="$BATS_TEST_TMPDIR/a/.agents/skills/agmsg" b="$BATS_TEST_TMPDIR/b/.agents/skills/agmsg"
+  mkdir -p "$a/run" "$b/run"
+  local ra rb
+  ra="$(agmsg_duet_backup_root "$a" create 2>/dev/null)"
+  rb="$(agmsg_duet_backup_root "$b" create 2>/dev/null)"
+  [ "$ra" != "$rb" ]
+  printf '%s\n' "$ra" | grep -Eq '^/mnt/project-files/\.agmsg/agmsg/[0-9a-f]{16}$' 
+  [ "$(agmsg_duet_backup_root "$a")" = "$ra" ]
+  [ "$(agmsg_duet_locator "$a")" = "${ra##*/}" ]
+  # before a first backup there is no root to restore from
+  mkdir -p "$BATS_TEST_TMPDIR/c/.agents/skills/agmsg/run"
+  grep -q 'no locator yet' <<<"$(agmsg_duet_backup_root "$BATS_TEST_TMPDIR/c/.agents/skills/agmsg")"
 }
 
 @test "remote.sh: a command that fails keeps its status and is not backed up; every identity-changing subcommand goes through the helper" {
   _on_duet
   run bash "$SCRIPTS/remote.sh" forget nosuchteam
   [ "$status" -eq 1 ]
-  [ ! -e "$ROOT/current/manifest" ]
+  [ "$(_gens)" -eq 0 ]
   local c
   for c in connect pull unlock escrow-install disconnect set-endpoint reapprove grant-add forget; do
     grep -qE "^  $c\) .*agmsg_duet_run_then_backup \"\\\$SKILL_DIR\" cmd_" "$SCRIPTS/remote.sh"

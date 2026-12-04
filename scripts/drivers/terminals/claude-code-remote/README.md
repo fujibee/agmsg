@@ -74,10 +74,15 @@ one's `/root` or processes) — so, unlike muse, there is no floor shorter than
 On this terminal agmsg backs itself up and restores itself; the manual
 scripts below stay as they are.
 
-- **Where.** `/mnt/project-files/.agmsg/<install name>/` (`agmsg` for the
-  default install): `current/` and `previous/`, each complete when its
-  `manifest` file is there. A backup writes `next/` and swaps it in, so an
-  interrupted one leaves the older copy whole.
+- **Where.** `/mnt/project-files/.agmsg/<install name>/<locator>/`. The locator is
+  16 random hex characters (not a secret), made at the first backup and kept in
+  `run/duet-locator`; it is printed once, and `remote.sh status` shows it. A
+  rebuilt container passes it to the install line (`--locator <id>`), because
+  nothing else survives a rebuild; without it the install is a new machine with
+  its own locator, so two containers of one project never share a folder. Each
+  backup is a generation: `g<N>.tgz` and `g<N>.manifest` (written last, with a
+  checksum of the archive and of every file in it). The two newest are kept. One
+  lock covers a whole backup, so a command and agmsgd never write at once.
 - **What it holds, plainly.** This machine's device private keys, the team
   keys and the server credentials. On `/mnt/project-files` every file reads
   back mode 644: anyone who can read this project's files can read them. agmsg
@@ -90,10 +95,11 @@ scripts below stay as they are.
   and only when a store file changed. If a backup fails the command still
   succeeds and prints one line saying so; `remote.sh status` shows the time of
   the last good backup.
-- **When it restores.** `install` on a fresh `/root` that finds
-  `current/manifest` restores it before anything else is set up: same device,
-  same slot, no new approval, no join. A backup that cannot be restored, or
-  that a newer agmsg wrote, stops the install with that said; it does not fall
+- **When it restores.** `install --locator <id>` on a fresh `/root` restores the
+  newest generation that verifies (manifest, checksums, the device keys present)
+  before anything else is set up: same device, same slot, no new approval, no
+  join. A damaged newest generation falls back to the one before. A backup that
+  cannot be restored, or that a newer agmsg wrote, stops the install with that said; it does not fall
   back to a fresh machine, because a fresh install next to a valid backup is a
   second machine. Messages written after the last backup on the old container
   are lost.
