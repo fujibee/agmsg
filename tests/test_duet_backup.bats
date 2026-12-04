@@ -343,7 +343,7 @@ _host_of() {
   ra="$(agmsg_duet_backup_root "$a" create 2>/dev/null)"
   rb="$(agmsg_duet_backup_root "$b" create 2>/dev/null)"
   [ "$ra" != "$rb" ]
-  printf '%s\n' "$ra" | grep -Eq '^/mnt/project-files/\.agmsg/agmsg/[0-9a-f]{16}$' 
+  printf '%s\n' "$ra" | grep -Eq '^/mnt/project-files/\.agmsg/agmsg/[0-9a-f]{16}$'
   [ "$(agmsg_duet_backup_root "$a")" = "$ra" ]
   [ "$(agmsg_duet_locator "$a")" = "${ra##*/}" ]
   # before a first backup there is no root to restore from

@@ -81,9 +81,11 @@ scripts below stay as they are.
   it the install uses the one backup under the mount, and when several exist it
   lists them (with the time of each one's newest generation) and stops, rather
   than make a new machine next to a valid backup. With no backup at all it is a
-  new machine with its own locator, so two containers of one project never share
-  a folder. Each
-  backup is a generation: `g<N>.tgz` and `g<N>.manifest` (written last, with a
+  new machine with its own locator. Where exactly one backup exists, a fresh
+  container deliberately takes it over and reuses its locator (that is how a
+  rebuild keeps its machine); a second container that should be its own machine
+  is installed while no backup of that name exists, or from a different install
+  name. Each backup is a generation: `g<N>.tgz` and `g<N>.manifest` (written last, with a
   checksum of the archive and of every file in it). The two newest are kept. One
   lock covers a whole backup, so a command and agmsgd never write at once.
 - **What it holds, plainly.** This machine's device private keys, the team
