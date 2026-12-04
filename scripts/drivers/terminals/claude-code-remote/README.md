@@ -114,9 +114,15 @@ What a restore is, and is not:
 - **Revoked or released since the backup.** If the owner removed this machine
   in the console, or it went unused for 90 days and was released, the
   restored keys are refused at their next token exchange (the restore cannot
-  bring back an approval). `remote.sh status` says so; recovery is to connect
-  again, which asks for a new approval and takes a slot under the plan as it
-  is then.
+  bring back an approval). `remote.sh status` says so. A plain `connect` does
+  not repair it: the restored binding is still live, so connect skips the
+  approval. Recovery is `remote.sh reapprove <team>`: it runs the device
+  approval again at the approval address recorded in the binding and
+  replaces only the credential (binding, cursors, unsent messages, read state
+  and installed keys stay). The owner approves it, and it takes a slot under
+  the plan as it is then; sync or fetch resumes after it. A binding with no
+  recorded approval address (made by the agmsg cloud CLI) is approved again by
+  signing in through that CLI.
 - **Older than later changes.** A backup holds what was true when it was
   taken. Team keys rotated afterwards come back from the server's copy
   (escrow teams) on the next fetch, or need a key handoff from another member
