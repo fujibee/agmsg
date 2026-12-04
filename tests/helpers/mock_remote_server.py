@@ -85,6 +85,9 @@ SYNC_ROLE_PREFIXES = ("/v1/health", "/v1/connect", "/v1/teams", "/v1/messages", 
 ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 0, "bundle_gets": 0, "health_gets": 0}
 # MOCK_HEALTH_FAIL_AFTER=<n>: every curl health probe after the n-th is a 503.
 HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
+# MOCK_SYNC_HEALTH_FAIL_FIRST=<n>: the first n health checks made by the sync code
+# (not curl) answer 503, so a configure stops part way the way an outage stops it.
+SYNC_HEALTH_FAIL_FIRST = int(os.environ.get("MOCK_SYNC_HEALTH_FAIL_FIRST", "0") or 0)
 # MOCK_ESCROW_EXISTS=samekey_otherrecipient | empty: how a repeat of epoch 1 is answered.
 ESCROW_EXISTS = os.environ.get("MOCK_ESCROW_EXISTS", "")
 # MOCK_ESCROW_BUNDLE_DIGEST=wrong makes the answer's digest disagree with the bundle.
@@ -537,6 +540,11 @@ class Handler(BaseHTTPRequestHandler):
                 ESCROW["curl_health_gets"] = ESCROW.get("curl_health_gets", 0) + 1
                 if HEALTH_FAIL_AFTER and ESCROW["curl_health_gets"] > HEALTH_FAIL_AFTER:
                     self._send_json(503, {"error": "unavailable"})
+                    return
+            else:
+                ESCROW["sync_health_gets"] = ESCROW.get("sync_health_gets", 0) + 1
+                if ESCROW["sync_health_gets"] <= SYNC_HEALTH_FAIL_FIRST:
+                    self._send_json(503, {"status": "unavailable"})
                     return
             # Echo the team the caller asked about, the way a real per-team edge
             # answers. MOCK_HEALTH_TEAM_ID overrides it so a test can make the
