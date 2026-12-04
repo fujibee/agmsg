@@ -4840,6 +4840,20 @@ cmd_status() {
   if [ "$any" -ne 1 ] && [ "$json" -ne 1 ]; then
     echo "No teams are connected."
   fi
+  [ "$json" -eq 1 ] || _remote_duet_backup_line
+}
+
+# On a Claude Duet container: when this install was last backed up (see
+# scripts/lib/duet-backup.sh). Prints nothing on any other terminal.
+_remote_duet_backup_line() {
+  local ts="" when=""
+  # shellcheck source=lib/duet-backup.sh
+  source "$SCRIPT_DIR/lib/duet-backup.sh" 2>/dev/null || return 0
+  agmsg_duet_terminal_active "$SKILL_DIR" || return 0
+  { IFS= read -r ts < "$SKILL_DIR/run/duet-backup-last"; } 2>/dev/null || true
+  case "$ts" in ''|*[!0-9]*) echo "Backup: none yet (to $(agmsg_duet_backup_root "$SKILL_DIR"))"; return 0 ;; esac
+  when="$(date -u -d "@$ts" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -r "$ts" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "$ts")"
+  echo "Backup: last good at $when (to $(agmsg_duet_backup_root "$SKILL_DIR"))"
 }
 
 # --- sync lifecycle --------------------------------------------------------
@@ -6773,23 +6787,28 @@ open(sys.argv[2], "w").write(json.dumps(answer["body"]))
 # no trace an outside process can read, and a test that re-implements it is
 # testing its own copy (#762).
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+# On a Claude Duet container a command that changed what identifies this machine
+# or its teams is followed by one backup (scripts/lib/duet-backup.sh); on any
+# other terminal this runs the command as it is.
+# shellcheck source=lib/duet-backup.sh
+source "$SCRIPT_DIR/lib/duet-backup.sh" 2>/dev/null || agmsg_duet_run_then_backup() { shift; "$@"; }
 case "${1:-}" in
-  connect) shift; agmsg_require_python3 "remote connect" || exit 1; cmd_connect "$@" ;;
-  pull) shift; agmsg_require_python3 "remote pull" || exit 1; cmd_pull "$@" ;;
-  unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; cmd_unlock "$@" ;;
+  connect) shift; agmsg_require_python3 "remote connect" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
+  pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;
+  unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_unlock "$@" ;;
   escrow-publish) shift; cmd_escrow_publish "$@" ;;
   escrow-sync) shift; cmd_escrow_sync "$@" ;;
-  escrow-install) shift; agmsg_require_python3 "remote escrow-install" || exit 1; cmd_escrow_install "$@" ;;
+  escrow-install) shift; agmsg_require_python3 "remote escrow-install" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_escrow_install "$@" ;;
   status) shift; agmsg_require_python3 "remote status" || exit 1; cmd_status "$@" ;;
   sync) shift; cmd_sync "$@" ;;
   sync-mode) shift; cmd_team_sync_mode "$@" ;;
   fetch) shift; cmd_fetch "$@" ;;
   reprocess) shift; cmd_reprocess "$@" ;;
-  disconnect) shift; agmsg_require_python3 "remote disconnect" || exit 1; cmd_disconnect "$@" ;;
-  set-endpoint) shift; agmsg_require_python3 "remote set-endpoint" || exit 1; cmd_set_endpoint "$@" ;;
-  reapprove) shift; agmsg_require_python3 "remote reapprove" || exit 1; cmd_reapprove "$@" ;;
-  grant-add) shift; agmsg_require_python3 "remote grant-add" || exit 1; cmd_grant_add "$@" ;;
-  forget) shift; agmsg_require_python3 "remote forget" || exit 1; cmd_forget "$@" ;;
+  disconnect) shift; agmsg_require_python3 "remote disconnect" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_disconnect "$@" ;;
+  set-endpoint) shift; agmsg_require_python3 "remote set-endpoint" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_set_endpoint "$@" ;;
+  reapprove) shift; agmsg_require_python3 "remote reapprove" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_reapprove "$@" ;;
+  grant-add) shift; agmsg_require_python3 "remote grant-add" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_grant_add "$@" ;;
+  forget) shift; agmsg_require_python3 "remote forget" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_forget "$@" ;;
   doctor) shift; cmd_doctor "$@" ;;
   *)
     echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|fetch|reprocess|set-endpoint|reapprove|grant-add|disconnect|forget|doctor> ..." >&2

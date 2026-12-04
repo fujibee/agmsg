@@ -27,6 +27,7 @@ import { createGrokQueueChannel } from "./channels/grok-queue.mjs";
 import { createCodexPaneFillChannel } from "./channels/codex-pane-fill.mjs";
 import { extendPathFromRecord } from "./tool-path.mjs";
 import { createSyncSupervisor } from "./sync-supervisor.mjs";
+import { createDuetBackupChannel } from "./channels/duet-backup.mjs";
 import { ensureGrokQueueChannelSchema } from "./channels/grok-queue-store.mjs";
 
 import { withDeadline, PollDeadlineError, CHANNEL_DEADLINE_MS, CYCLE_DEADLINE_MS, STOP_DEADLINE_MS } from './poll-deadline.mjs';
@@ -283,6 +284,8 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
     // The sync engine, one child process per connected team, only while
     // run/sync-mode says agmsgd (it reads that file and does nothing else otherwise).
     createSyncSupervisor({ installRoot }),
+    // Only on a Claude Duet container: a copy of the store under /mnt/project-files, at most every 10 minutes.
+    createDuetBackupChannel({ installRoot }),
   ]));
 
   process.on("SIGTERM", () => doStop("normal"));

@@ -280,4 +280,7 @@ agmsg_lock_release
 # nothing (run/install-terminal absent). Best effort.
 [ -f "$SKILL_DIR/run/install-terminal" ] || bash "$SCRIPT_DIR/terminal-record.sh" once >/dev/null 2>&1 || true
 
+# shellcheck source=lib/duet-backup.sh
+source "$SCRIPT_DIR/lib/duet-backup.sh"
 echo "Joined team $TEAM as $AGENT_ID"
+agmsg_duet_backup_after "$SKILL_DIR"

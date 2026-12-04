@@ -276,6 +276,9 @@ fi
 
 agmsg_lock_release
 echo "Renamed $OLD_NAME → $NEW_NAME in team $TEAM"
+# shellcheck source=lib/duet-backup.sh
+source "$SCRIPT_DIR/lib/duet-backup.sh"
+agmsg_duet_backup_after "$SKILL_DIR"
 
 # A seat that was running under the old name still holds that name: its CLI
 # session name, its role-session record and (for Codex) its pane are written

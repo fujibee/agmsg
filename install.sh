@@ -275,6 +275,33 @@ agmsg_install_stop_daemon() {   # <skill_dir>
   return 0
 }
 
+# On a Claude Duet container /root is wiped on a rebuild, so this install keeps
+# a copy under /mnt/project-files (scripts/lib/duet-backup.sh). A fresh install
+# there, with no teams and no device of its own yet, restores that copy before
+# anything else is set up, so the machine keeps its keys and its slot. A copy
+# that cannot be restored, or that a newer agmsg wrote, is a stated stop: a
+# fresh install beside a valid copy would be a second machine. The stop is
+# kept in AGMSG_INSTALL_RESTORE_STOP and reported once the install is whole.
+agmsg_install_duet_restore() {   # <skill_dir>
+  local skill="$1" root rc out
+  [ -f "$skill/scripts/lib/duet-backup.sh" ] || return 0
+  # shellcheck source=/dev/null
+  source "$skill/scripts/lib/duet-backup.sh" || return 0
+  agmsg_duet_terminal_active "$skill" || return 0
+  [ ! -e "$skill/run/device" ] || return 0
+  if grep -qs . "$skill"/teams/*/config.json 2>/dev/null; then return 0; fi
+  root="$(agmsg_duet_backup_root "$skill")"
+  [ -f "$root/current/manifest" ] || [ -f "$root/previous/manifest" ] || return 0
+  rc=0
+  out="$(SKILL_DIR="$skill" bash "$skill/scripts/drivers/terminals/claude-code-remote/autobackup.sh" restore "$root" 2>&1)" || rc=$?
+  case "$rc" in
+    0) echo "  ✓ restored this machine from the backup in $root (same device keys, teams and read marks as at the last backup); do not join or connect again" ;;
+    11) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root, but $(printf '%s' "$out" | tail -n 1). Nothing from it was applied. To start over as a new machine instead, move that folder aside and run the line again." ;;
+    *) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root but could not be restored: $(printf '%s' "$out" | tail -n 1). It may be partly applied. Do not join or connect on this install. Fix the cause and run: bash $skill/scripts/drivers/terminals/claude-code-remote/restore.sh $root/current . To start over as a new machine instead, move that folder aside and run the line again." ;;
+  esac
+  return 0
+}
+
 # The sync mode of this install, written once and never changed by an install or update.
 #   - a mode file already exists          -> kept, whatever it says
 #   - a connected team or one of our systemd units exists (an existing install, whether or
@@ -2154,6 +2181,8 @@ if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" 
   agmsg_install_muse_hook "$SKILL_DIR"
 fi
 
+AGMSG_INSTALL_RESTORE_STOP=""
+agmsg_install_duet_restore "$SKILL_DIR"
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
 
 # --- Done ---
@@ -2161,6 +2190,11 @@ agmsg_install_op_phase_begin || exit 1
 configure_codex_sandbox || exit 1
 agmsg_install_op_phase_end || exit 1
 agmsg_install_operation_finish || exit 1
+if [ -n "$AGMSG_INSTALL_RESTORE_STOP" ]; then
+  echo "" >&2
+  echo "  ! Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION), but stopped: $AGMSG_INSTALL_RESTORE_STOP" >&2
+  exit 1
+fi
 echo ""
 echo "  ✓ Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION)"
 echo ""

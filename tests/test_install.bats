@@ -1468,6 +1468,49 @@ _connect_testteam_for_handover() {
   grep -Fq 'sync mode agmsgd' <<<"$output"
 }
 
+# A fresh install on a Claude Duet container restores the copy kept under
+# /mnt/project-files (AGMSG_DUET_BACKUP_ROOT stands in for that mount here).
+_duet_install_env() {   # <home>  (prints nothing; runs the fresh install)
+  run env HOME="$1" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" bash "$REPO_ROOT/install.sh" --cmd agmsg
+}
+
+@test "install on a Duet container: a fresh install with a backup under the mount restores it before anything else, keys included" {
+  local oldhome="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$oldhome"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  [ "$(head -n 1 "$old/run/install-terminal")" = claude-code-remote ]
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  grep -q 'restored this machine from the backup' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+}
+
+@test "install on a Duet container: a backup from a newer agmsg stops the install after it is whole, saying so; nothing is restored" {
+  local oldhome="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$oldhome"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  printf 'format=1\nagmsg_version=99.0.0\nwritten=1\n' > "$BATS_TEST_TMPDIR/mnt/current/manifest"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 1 ]
+  grep -q 'written by agmsg 99.0.0; install that version or newer' <<<"$output"
+  grep -q 'move that folder aside' <<<"$output"
+  [ ! -e "$SK/run/device/age.key" ]
+  [ -f "$SK/SKILL.md" ]
+}
+
 @test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {
   _connect_testteam_for_handover
   printf 'standalone\n' > "$SK/run/sync-mode"
