@@ -1968,6 +1968,11 @@ export function proxyFor(target) {
   try {
     proxy = new URL(found.value.includes("://") ? found.value : `http://${found.value}`);
   } catch { /* named below */ }
+  if (proxy !== null) {
+    // Decode the credentials here, once, so a malformed %-escape is a named
+    // configuration error now and can never throw from a socket callback later.
+    try { decodeURIComponent(proxy.username); decodeURIComponent(proxy.password); } catch { proxy = null; }
+  }
   if (proxy === null || !["http:", "https:"].includes(proxy.protocol) || proxy.hostname === "") {
     throw Object.assign(new Error(
       `${found.name} is not a usable proxy address (use http://host:port or https://host:port); ` +

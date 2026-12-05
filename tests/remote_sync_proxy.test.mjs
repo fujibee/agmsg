@@ -286,3 +286,25 @@ test("an https target is tunnelled through a TLS proxy, and an IPv6 target gets 
   assert.deepEqual(result, { status: 200, body: "v6 ok" });
   assert.deepEqual(connects, [`[::1]:${targetPort}`]);
 });
+
+for (const [label, userinfo] of [["password", "user:%ZZ@"], ["user name", "%ZZ:pass@"]]) {
+  for (const [kind, name, targetUrl] of [["https (CONNECT)", "HTTPS_PROXY", `https://${HOST}/`], ["http", "HTTP_PROXY", "http://192.168.1.5:8787/"]]) {
+    test(`a malformed %-escape in the proxy ${label} is a named configuration error for an ${kind} target`, async (t) => {
+      const { requestIdentity } = await import("../scripts/internal/remote-sync.mjs");
+      let contacts = 0;
+      const proxy = net.createServer((socket) => { contacts += 1; socket.destroy(); });
+      const port = await listen(proxy);
+      t.after(() => { proxy.close(); });
+      let uncaught = null;
+      const onUncaught = (error) => { uncaught = error; };
+      process.once("uncaughtException", onUncaught);
+      t.after(() => process.removeListener("uncaughtException", onUncaught));
+      await assert.rejects(withEnv({ NODE_USE_ENV_PROXY: "1", [name]: `http://${userinfo}127.0.0.1:${port}` },
+        () => requestIdentity(targetUrl)),
+      (error) => error.code === "ERR_PROXY_CONFIG" && error.message.startsWith(`${name} is not a usable proxy address`) && !/ZZ|pass/u.test(error.message));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(contacts, 0, "nothing was sent to the proxy or directly");
+      assert.equal(uncaught, null);
+    });
+  }
+}
