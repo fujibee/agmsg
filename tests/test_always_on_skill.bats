@@ -233,3 +233,16 @@ section_of() {
   grep -Fq 'leave or join a team, connect, disconnect or reapprove, change delivery or agmsg config' "$f"
   if grep -Fq 'run your normal agmsg commands' "$f"; then return 1; fi
 }
+
+@test "always-on: on a claude-code-remote host the CLAUDE.md record carries the per-session start commands" {
+  local f
+  f="$(render_type claude-code)"
+  grep -Fq "the line you write into the project's \`CLAUDE.md\` in step 6 carries both commands" "$f"
+  grep -Fq 'At the start of every session I run: ~/.agents/skills/agmsg/scripts/agmsg daemon start ; ~/.agents/skills/agmsg/scripts/actas-claim.sh' "$f"
+}
+
+@test "always-on: on a claude-code-remote host the record is written even with the owner present, and an old line gets the commands" {
+  local f
+  f="$(render_type claude-code)"
+  grep -Fq 'On this host write that line even when the owner is in this session, and if the line is already there without these commands, add them.' "$f"
+}
