@@ -813,6 +813,11 @@ async function main(argv) {
     const r = await writeCurlConfig(rest[0], need(), rest[1], { force: rest[2] === "--force", nonce: rest[3] });
     out(r.status === "ok" ? { status: "ok" } : r);
     process.exit(r.status === "ok" ? 0 : 1);
+  } else if (command === "retry-after") {
+    // retry-after <header value>: whole seconds, 1 to 3600, for a shell that was given an HTTP date.
+    const seconds = retryAfterOf(new Headers({ "retry-after": rest[0] ?? "" }));
+    if (seconds === null) process.exit(1);
+    process.stdout.write(`${seconds}\n`);
   } else if (command === "forget") {
     out(forgetDevice(need(), rest[0]));
   } else if (command === "record-data-plane") {

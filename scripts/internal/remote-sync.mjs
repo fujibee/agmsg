@@ -2211,6 +2211,12 @@ async function health(serverUrl, teamId) {
     throw error;
   }
   if (response.headers.get("agmsg-protocol-version") !== PROTOCOL) {
+    // A 429's body may carry the wait when no header does; read it (bounded by the response limit)
+    // before the response is thrown away.
+    let limitedBody = null;
+    if (response.status === 429) {
+      try { limitedBody = JSON.parse(await response.text()); } catch { /* the header alone, or the default */ }
+    }
     response.discard();
     // AN ERROR PAGE IS NOT A PROTOCOL MISMATCH.
     //
@@ -2226,9 +2232,16 @@ async function health(serverUrl, teamId) {
     // different version IS a real mismatch and must still be fatal. Only an
     // unsuccessful 502/503/504 is treated as weather.
     if (!response.ok && WEATHER_STATUSES.includes(response.status)) {
-      throw intermediaryFailure(response);
+      throw intermediaryFailure(response, limitedBody);
     }
     throw new Error("health protocol version mismatch");
+  }
+  // A 429 is weather whatever its body is: it is settled BEFORE the body is parsed, so a text or
+  // malformed body that carries the protocol header (a gateway backfills it) cannot end the engine.
+  if (response.status === 429) {
+    let limited = null;
+    try { limited = JSON.parse(await response.text()); } catch { /* header or default */ }
+    throw intermediaryFailure(response, limited);
   }
   const body = await response.json();
   if (!response.ok || body.status !== "ok" || body.database !== "ok" || !UUID_V7.test(body.server_instance_id)) {
@@ -4445,7 +4458,7 @@ export async function runLoop(config, options, dependencies = {}) {
   // short chain of processes, so the spacing is what bounds the cost of a failure that stays.
   const clockMsCall = dependencies.clockMsCall ?? Date.now;
   const ESCROW_RETRY_BASE_MS = 60_000;
-  const ESCROW_RETRY_CAP_MS = 30 * 60_000;
+  const ESCROW_RETRY_CAP_MS = 15 * 60_000;
   const escrowPendingCall = dependencies.escrowPendingCall ?? setEscrowPending;
   let escrowRetry = null;
   // A 429 never waits less than this, whatever the exponential step says: an edge that limits a
@@ -4657,7 +4670,7 @@ export async function runLoop(config, options, dependencies = {}) {
         // the next cycle asks again -- but not before Retry-After, which is a MINIMUM wait, and never
         // sooner than the floor. The wait is written down, so `status` and agmsgd say "rate limited,
         // retrying at <time>" instead of showing an engine that looks running and then stalled.
-        const askedMs = Number.isFinite(error.retryAfterS) ? error.retryAfterS * 1000 : 0;
+        const askedMs = Number.isFinite(error.retryAfterS) ? Math.min(error.retryAfterS * 1000, 15 * 60_000) : 0;
         backoffMs = Math.max(backoffMs, askedMs, RATE_LIMIT_FLOOR_MS);
         const at = nowCall();
         const startedMs = Date.parse(at);

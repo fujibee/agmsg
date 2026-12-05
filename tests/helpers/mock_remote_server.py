@@ -140,6 +140,10 @@ RATE_LIMIT_PATHS = [p for p in os.environ.get("MOCK_RATE_LIMIT_PATHS", "").split
 RATE_LIMIT_FIRST = int(os.environ.get("MOCK_RATE_LIMIT_FIRST", "0") or 0)
 RATE_LIMIT_RETRY_AFTER = os.environ.get("MOCK_RATE_LIMIT_RETRY_AFTER", "1")
 RATE_LIMIT_BARE = os.environ.get("MOCK_RATE_LIMIT_BARE") == "1"
+# MOCK_RATE_LIMIT_HEADER_ONLY=1: the cloud's device-code over-limit shape, {"error":"slow_down"} plus the
+# Retry-After header and no retry_after_s. MOCK_RATE_LIMIT_NO_WAIT=1: a bare 429 with no Retry-After at all.
+RATE_LIMIT_HEADER_ONLY = os.environ.get("MOCK_RATE_LIMIT_HEADER_ONLY") == "1"
+RATE_LIMIT_NO_WAIT = os.environ.get("MOCK_RATE_LIMIT_NO_WAIT") == "1"
 RATE_LIMIT_SEEN = {}
 DEVICE_SECRET = "mocksecret0123456789abcdef0123456789abcdef"
 # Accounts credential, as the contract pins it: a device is approved with both
@@ -490,8 +494,20 @@ class Handler(BaseHTTPRequestHandler):
         RATE_LIMIT_SEEN[self.path] = RATE_LIMIT_SEEN.get(self.path, 0) + 1
         if RATE_LIMIT_FIRST and RATE_LIMIT_SEEN[self.path] > RATE_LIMIT_FIRST:
             return False
+        if RATE_LIMIT_HEADER_ONLY:
+            body = json.dumps({"error": "slow_down"}).encode()
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Agmsg-Protocol-Version", "1")
+            self.send_header("Retry-After", RATE_LIMIT_RETRY_AFTER)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
         if RATE_LIMIT_BARE:
             self.send_response(429)
+            if not RATE_LIMIT_NO_WAIT:
+                self.send_header("Retry-After", RATE_LIMIT_RETRY_AFTER)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", "11")
             self.end_headers()

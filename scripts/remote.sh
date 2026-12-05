@@ -883,6 +883,8 @@ _remote_http_json_call() {
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
+    # The final response's headers, for Retry-After on a 429 (see below). curl's own header limit bounds it.
+    printf 'dump-header = "%s"\n' "$(_remote_curl_path "$work_dir/headers")"
   } > "$cfg"
   _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '%s' "$_REMOTE_AUTH_STOP_CODE"; return 0; }
   if curl_output=$(curl -sS -o "$out_file" -w '%{http_code}' -K "$cfg" 2>"$curl_err"); then
@@ -891,12 +893,45 @@ _remote_http_json_call() {
     curl_status=$?
   fi
   [ "$curl_status" -eq 0 ] || curl_output="000"
+  # A 429's wait is the Retry-After HEADER (delta-seconds or an HTTP date); a server may send nothing
+  # else (an edge never has the agmsg body). It is put where every caller already reads the wait, the
+  # body's retry_after_s, and wins over the body's own number.
+  if [ "$curl_output" = "429" ] && [ -f "$work_dir/headers" ]; then
+    local ra_seconds
+    ra_seconds="$(_remote_retry_after_header "$work_dir/headers")"
+    [ -z "$ra_seconds" ] || printf '{"error":"rate_limited","retry_after_s":%s}' "$ra_seconds" > "$out_file" 2>/dev/null || true
+  fi
   if [ "$curl_status" -ne 0 ] && [ -s "$curl_err" ]; then
     cat "$curl_err" >&2 || true
   fi
   rm -rf "$work_dir"
   trap - EXIT INT TERM
   printf '%s' "$curl_output"
+}
+
+# _remote_retry_after_header <header-file> -> prints the whole seconds of the LAST Retry-After header
+# (the final response's, after any redirect), 1 to 3600, or nothing. An HTTP date is turned into
+# seconds by the token module (one process, only for that rare form).
+_remote_retry_after_header() {
+  local line value found="" seconds
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      [Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]:*) found="${line#*:}" ;;
+      HTTP/*) found="" ;;
+    esac
+  done < "$1"
+  value="${found#"${found%%[![:space:]]*}"}"; value="${value%"${value##*[![:space:]]}"}"
+  [ -n "$value" ] || return 0
+  case "$value" in
+    *[!0-9]*) seconds="$(_remote_device_module retry-after "$value" 2>/dev/null)" || seconds="" ;;
+    *) seconds="$value" ;;
+  esac
+  case "$seconds" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${#seconds}" -le 4 ] || seconds=3600
+  [ "$seconds" -ge 1 ] || seconds=1
+  [ "$seconds" -le 3600 ] || seconds=3600
+  printf '%s' "$seconds"
 }
 
 # A 429 is asked about again a few times with a growing wait, and then stated, never read as
@@ -952,7 +987,7 @@ _remote_server_lists_feature() {
       if [ "$rl_try" -ge "$_REMOTE_RATE_LIMIT_TRIES" ] || [ "$rl_wait" -gt 60 ]; then
         rm -f "$out"
         _REMOTE_HEALTH_ORIGIN=""
-        echo "agmsg: the server asked this machine to slow down (HTTP 429), so its feature list could not be read; nothing was changed. Run the command again in about ${rl_wait} seconds." >&2
+        echo "agmsg: rate limited by the server, retry after ${rl_wait} seconds: its feature list could not be read, and nothing was changed." >&2
         exit 1
       fi
       echo "agmsg: the server asked this machine to slow down; asking again in ${rl_wait} seconds." >&2
@@ -6545,7 +6580,7 @@ _remote_device_flow() {
     rl_try=$((rl_try + 1))
     rl_wait="$(_remote_rate_limit_wait "$out" "$rl_try")"
     if [ "$rl_try" -ge "$_REMOTE_RATE_LIMIT_TRIES" ] || [ "$rl_wait" -gt 60 ]; then
-      echo "agmsg: the server asked this machine to slow down (HTTP 429) and did not open an approval; nothing was changed. Run the command again in about ${rl_wait} seconds." >&2
+      echo "agmsg: rate limited by the server, retry after ${rl_wait} seconds: no approval was opened, and nothing was changed." >&2
       break
     fi
     echo "agmsg: the server asked this machine to slow down; asking again in ${rl_wait} seconds." >&2

@@ -324,13 +324,13 @@ test("escrow publish: a publish that lands first time is asked once", async () =
   assert.equal(calls.length, 1);
 });
 
-test("escrow publish: a failure that stays is never given up; the wait doubles to a 30 min cap and status is told", async () => {
+test("escrow publish: a failure that stays is never given up; the wait doubles to a 15 min cap and status is told", async () => {
   // 10 s cycles for 60 h of simulated time.
   const { calls, pending } = await escrowRun([1], { cycles: 21_600, advanceMs: 10_000 });
   assert.ok(calls.length > 100, "still asking long after ten tries");
   const gaps = calls.slice(1).map((c, i) => c[0] - calls[i][0]);
-  assert.ok(gaps.every((g) => g <= 30 * 60_000 + 10_000), "never waits past the cap");
-  assert.ok(gaps.at(-1) >= 30 * 60_000, "settled at the cap");
+  assert.ok(gaps.every((g) => g <= 15 * 60_000 + 10_000), "never waits past the cap");
+  assert.ok(gaps.at(-1) >= 15 * 60_000, "settled at the cap");
   assert.equal(pending.length, calls.length, "every failed try refreshes the status record");
   assert.ok(pending.every((f) => f && typeof f.retry_at === "string"));
 });
@@ -344,4 +344,28 @@ test("escrow publish: the status record is removed when the publish lands", asyn
 test("escrow publish: an installed newer key counts as done", async () => {
   const { calls } = await escrowRun([ESCROW_SYNC_INSTALLED], { cycles: 10, advanceMs: 10_000 });
   assert.equal(calls.length, 1);
+});
+
+test("runLoop: a long Retry-After is honoured up to 15 minutes and no further", async () => {
+  const { sleeps } = await loopOver([rateLimit(3600), rateLimit(120)]);
+  assert.deepEqual(sleeps, [900_000, 120_000]);
+});
+
+test("health: a 429 that carries the protocol header with a text body is weather, not a parse error", async (t) => {
+  const url = await localServer(t, limited({
+    "Agmsg-Protocol-Version": "1", "Content-Type": "text/plain", "Retry-After": "6",
+  }, "<html>slow down</html>"));
+  await assert.rejects(cycle({ ...binding, server_url: url }, { pushLimit: 1, pullLimit: 1 }), (error) => {
+    assert.equal(error.status, 429);
+    assert.equal(isRetryable(error), true);
+    assert.equal(error.retryAfterS, 6);
+    return true;
+  });
+});
+
+test("health: with no protocol header, a body-only wait is kept", async (t) => {
+  const url = await localServer(t, limited({ "Content-Type": "application/json" },
+    JSON.stringify({ error: "rate_limited", retry_after_s: 8 })));
+  await assert.rejects(cycle({ ...binding, server_url: url }, { pushLimit: 1, pullLimit: 1 }),
+    (error) => error.status === 429 && error.retryable === true && error.retryAfterS === 8);
 });
