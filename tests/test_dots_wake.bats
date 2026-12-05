@@ -563,6 +563,44 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',
   refute grep -q 'parallel change' <<<"$output"
 }
 
+@test "library: a bundle resolved by a resend is named on every listing once its resolution is confirmed, even if the one delete line was missed; never while it is the head or the one before" {
+  _fork
+  local third="$BATS_TEST_TMPDIR/third" i
+  SK="$third"
+  mkdir -p "$third/scripts" "$third/db" "$third/teams" "$third/run"
+  cp -R "$A/scripts/." "$third/scripts/"
+  printf 'dots\n' > "$third/run/install-terminal"
+  echo 1.10.0-rc.9 > "$third/VERSION"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/$NY"
+  run wake --locator "$LOC" --state ready --restore "$LIB/$NY" --newest-confirmed
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/$NX"
+  run wake --library "$NY" "$NX"
+  grep -q "^resend: download $NX " <<<"$output"
+  run wake --locator "$LOC" --resend "$LIB/$NX"
+  local line id; line="$(grep '^backup: upload ' <<<"$output")"
+  id="$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$line")"
+  # nothing names it before the resolution is in a confirmed upload
+  run wake --library "$NY" "$NX"
+  refute grep -q '^delete from the Library' <<<"$output"
+  run wake --uploaded "$id"
+  # the delete line above is not acted on: the next listings still name it, once it is old enough
+  run wake --library "$NY" "$NX"
+  refute grep -q -- "$NX" <<<"$(grep '^delete from the Library' <<<"$output" || true)"
+  run wake --locator-saved
+  for i in 1 2; do
+    printf 'h%s\n' "$i" > "$third/run/device-machine-name"
+    run wake
+    local p; p="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$output")"
+    cp "$p" "$LIB/"
+    run wake --uploaded "$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$output")"
+  done
+  run wake --library "$NY" "$NX"
+  grep -q "^delete from the Library (older generations):.*$NX" <<<"$output"
+  refute grep -q 'parallel change' <<<"$output"
+  run wake --library "$NY" "$NX"
+  grep -q "^delete from the Library (older generations):.*$NX" <<<"$output"
+}
+
 @test "a reset after a confirmed fork resolution does not flag the same bundles again: the lineage and the resolved list come back" {
   _fork
   local third="$BATS_TEST_TMPDIR/third"

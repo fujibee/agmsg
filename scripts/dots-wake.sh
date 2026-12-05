@@ -301,7 +301,7 @@ _new_machine() {   # [<locator>]  start the first start with this locator
   [ "${#loc}" -eq 16 ] || { _stop "agmsg: could not make a locator"; return 1; }
   mkdir -p "$D" || return 1
   _put locator "$loc" && _put gen 0 && _put head "" && _put uploaded "" && _put instr "" && _put confirmed "" || return 1
-  command rm -f "$D/pending" "$D/dropped" "$D/chain" "$D/mark" "$D/fp" "$D/resolved" "$D/resend_todo" 2>/dev/null
+  command rm -f "$D/pending" "$D/dropped" "$D/resolved_confirmed" "$D/chain" "$D/mark" "$D/fp" "$D/resolved" "$D/resend_todo" 2>/dev/null
   # The key set is made now, so the first backup holds it and no approval exists before it is uploaded.
   AGMSG_INSTALL_DIR="$SKILL_DIR" node "$SCRIPT_DIR/internal/device-token.mjs" keys >/dev/null 2>&1 || { _stop "agmsg: could not create this machine's key set (is node installed?)"; return 1; }
   return 0
@@ -409,12 +409,21 @@ cmd_locator_saved() {
   _next
 }
 
+# A bundle resolved by a resend whose resolution is now in a confirmed upload may be collected from the
+# Library; that is kept in run/dots/resolved_confirmed, so it is named every time it is still listed.
+_confirm_resolved() {
+  [ -s "$D/resolved" ] || return 0
+  { cat "$D/resolved" 2>/dev/null; [ -f "$D/resolved_confirmed" ] && cat "$D/resolved_confirmed"; } | LC_ALL=C sort -u > "$D/resolved_confirmed.new" \
+    && mv -f "$D/resolved_confirmed.new" "$D/resolved_confirmed"
+}
+
 cmd_uploaded() {
   local id="$1" pid gen path n old names=""
   read -r pid gen path < "$D/pending" 2>/dev/null || { _stop "agmsg: no upload is waiting to be confirmed"; return 1; }
   [ "$id" = "$pid" ] || { _stop "agmsg: the upload waiting is $pid, not $id; upload that one first"; return 1; }
   _put head "$id"; _put gen "$gen"; _put uploaded "$id"; _put confirmed "$(_get snapword)"
   printf '%s %s %s\n' "$gen" "$id" "${path##*/}" >> "$D/chain"
+  _confirm_resolved
   command rm -f "$D/pending" "$path"
   # Ancestors more than one behind the head, and bundles dropped by a fork, may be deleted from the Library.
   # Older generations (more than one behind the head) are named once; the chain keeps them so a
@@ -603,6 +612,12 @@ cmd_restore() {   # <loc> <state> <confirmed> <paths...>
   done
   [ -f "$D/resolved" ] && cat "$D/resolved" >> "$D/resolved.new"
   LC_ALL=C sort -u "$D/resolved.new" > "$D/resolved" && command rm -f "$D/resolved.new"
+  # the winner's list is in a bundle that reached the Library, so it is a confirmed resolution
+  : > "$D/resolved.res"
+  for rid in $res; do case "$rid" in ''|*[!0123456789abcdef]*) continue ;; esac; printf '%s\n' "$rid" >> "$D/resolved.res"; done
+  { cat "$D/resolved.res"; [ -f "$D/resolved_confirmed" ] && cat "$D/resolved_confirmed"; } | LC_ALL=C sort -u > "$D/resolved_confirmed.new" \
+    && mv -f "$D/resolved_confirmed.new" "$D/resolved_confirmed"
+  command rm -f "$D/resolved.res"
   if [ -n "${dropped// /}" ]; then
     tr ' ' '\n' <<<"${dropped# }" | sed '/^$/d' > "$D/resend_todo"
     _say "a parallel change was merged: kept agmsg-state-$loc-g$wgen-$wid.tgz (the later one, or on a tie the larger snapshot id)."
@@ -624,22 +639,25 @@ cmd_library() {   # <names...>
   # The chain's ids once, by builtins, so a long listing costs no process per bundle.
   local ids=" " cg ci
   if [ -f "$D/chain" ]; then while read -r cg ci _; do ids="$ids$ci "; done < "$D/chain"; fi
+  local cids=" " rids=" "
+  if [ -f "$D/resolved" ]; then while read -r ci; do rids="$rids$ci "; done < "$D/resolved"; fi
+  if [ -f "$D/resolved_confirmed" ]; then while read -r ci; do cids="$cids$ci "; done < "$D/resolved_confirmed"; fi
   for n in "$@"; do
     _parse_name "$n" "$loc" || continue
     g="$NAME_GEN"; id="$NAME_ID"
     [ "$id" = "$head" ] && continue
     # Every older generation of this line that is still listed is named again, every time: the
     # listing decides, not a note of what was said before (the Dot may have missed that line).
-    # Only a bundle whose id is a known ancestor (in the chain, which every backup carries whole)
-    # is named. The head and the one before it never are. A generation number alone does not prove
+    # Only a bundle whose id is a known ancestor (in the chain, which every backup carries up to 4000
+    # entries of) or one resolved by a resend that a confirmed upload recorded is named. The head and the one before it never are. A generation number alone does not prove
     # the line: an unknown bundle, whatever its number, is a late arrival and goes through the
     # resend below first.
-    if [ -n "$gen" ] && [ "$g" -le $((gen - 2)) ] && case "$ids" in *" $id "*) true ;; *) false ;; esac; then
+    if [ -n "$gen" ] && [ "$g" -le $((gen - 2)) ] && case "$ids$cids" in *" $id "*) true ;; *) false ;; esac; then
       del="$del $n"
       continue
     fi
     case "$ids" in *" $id "*) continue ;; esac
-    grep -qsx "$id" "$D/resolved" && continue
+    case "$rids" in *" $id "*) continue ;; esac
     grep -qsx "$n" "$D/resend_todo" && continue
     [ "${g:-0}" -le "${gen:-0}" ] || continue
     printf '%s\n' "$n" >> "$D/resend_todo"
