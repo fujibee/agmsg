@@ -8,7 +8,6 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import http from "node:http";
-import https from "node:https";
 import { Readable } from "node:stream";
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, unlink,
@@ -100,38 +99,26 @@ process.on("exit", (code) => {
 });
 beforeEach((t) => { runningTest = t.name; });
 
-// Preserve the existing response fixtures while exercising the raw request
+// Preserve the existing response fixtures while exercising the request
 // adapter. No request in this file may connect to an unstubbed remote host.
 let responseStub;
-const originalHttpRequest = http.request;
-const originalHttpsRequest = https.request;
-function fixtureRequest(url, options, onResponse) {
-  const request = new EventEmitter();
-  request.destroy = () => { request.destroyed = true; };
-  request.end = (body) => {
-    Promise.resolve().then(async () => {
-      if (!responseStub) throw new Error("unexpected HTTP request without a response fixture");
-      const response = await responseStub(url, { ...options, body });
-      if (request.destroyed) return;
-      const incoming = new Readable({ read() {} });
-      incoming.statusCode = response.status;
-      incoming.headers = {};
-      for (const name of ["content-encoding", "agmsg-protocol-version", "content-type"]) {
-        const value = response.headers.get(name);
-        if (value !== null && value !== undefined) incoming.headers[name] = value;
-      }
-      onResponse(incoming);
-      if (incoming.destroyed) return;
-      try {
-        incoming.push(Buffer.from(await response.text()));
-        incoming.push(null);
-      } catch (error) { incoming.destroy(error); }
-    }).catch((error) => request.emit("error", error));
-  };
-  return request;
+const originalFetch = globalThis.fetch;
+async function fixtureFetch(url, init = {}) {
+  if (!responseStub) throw new Error("unexpected HTTP request without a response fixture");
+  if (init.signal?.aborted) throw init.signal.reason;
+  const options = { ...init, headers: init.headers };
+  const response = await responseStub(url, options);
+  if (init.signal?.aborted) throw init.signal.reason;
+  const headers = new Headers();
+  for (const name of ["content-encoding", "agmsg-protocol-version", "content-type"]) {
+    const value = response.headers.get(name);
+    if (value !== null && value !== undefined) headers.set(name, value);
+  }
+  const body = [204, 205, 304].includes(response.status) ? null : await response.text();
+  return new Response(body, { status: response.status, headers });
 }
-before(() => { http.request = fixtureRequest; https.request = fixtureRequest; });
-after(() => { http.request = originalHttpRequest; https.request = originalHttpsRequest; });
+before(() => { globalThis.fetch = fixtureFetch; });
+after(() => { globalThis.fetch = originalFetch; });
 
 const config = {
   local_team: "demo",
