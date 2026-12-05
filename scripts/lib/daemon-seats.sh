@@ -88,12 +88,14 @@ agmsg_daemon_seat_report() {
   local host_terminal=""
   if source "$SKILL_DIR/scripts/lib/terminal-registry.sh" 2>/dev/null \
      && source "$SKILL_DIR/scripts/lib/delivery-terminal.sh" 2>/dev/null; then
-    agmsg_install_terminal_state 2>/dev/null || true
-    if [ "${INSTALL_TERMINAL_STATE:-absent}" = ok ] \
-       && [ "$(agmsg_terminal_get "${INSTALL_TERMINAL:-}" host 2>/dev/null || true)" = 1 ]; then
-      case " $(agmsg_terminal_delivery_modes "${INSTALL_TERMINAL:-}") " in
+    # The install-level record, or (an install from before the record existed, whose
+    # update has not written it yet) the host this process runs on, asked now.
+    agmsg_delivery_terminal codex "" 2>/dev/null || true
+    if [ -n "${DELIVERY_TERMINAL:-}" ] \
+       && [ "$(agmsg_terminal_get "$DELIVERY_TERMINAL" host 2>/dev/null || true)" = 1 ]; then
+      case " $(agmsg_terminal_delivery_modes "$DELIVERY_TERMINAL") " in
         *" agmsgd "*) : ;;
-        *) host_terminal="${INSTALL_TERMINAL:-}" ;;
+        *) host_terminal="$DELIVERY_TERMINAL" ;;
       esac
     fi
   fi

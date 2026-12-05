@@ -4307,3 +4307,15 @@ CYG
   AGMSG_MUSE_SKILLS_DIR="$dir" HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
   [ -f "$dir/agmsg/SKILL.md" ]
 }
+
+@test "install --update on a host install from before the record existed writes it, and the update prints no destination warning" {
+  run env HOME="$FAKE_HOME" GROK_BOT_CLAIM_PRINCIPAL=principal-value bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" GROK_BOT_CLAIM_PRINCIPAL=principal-value bash "$SK/scripts/join.sh" walk grokbot codex "$BATS_TEST_TMPDIR"
+  [ "$status" -eq 0 ]
+  rm -f "$SK/run/install-terminal"
+  run env HOME="$FAKE_HOME" GROK_BOT_CLAIM_PRINCIPAL=principal-value bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = grokbot ]
+  if grep -qi 'no destination' <<< "$output"; then return 1; fi
+}
