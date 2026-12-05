@@ -850,7 +850,13 @@ agmsg_install_restart_guidance() {
 
 # The running agent may still have the pre-update skill in its context.
 agmsg_install_update_reading_hint() {   # <skill_dir> <release version>
-  printf 'agmsg was updated to %s. This session still has the old skill loaded. Re-read "%s/SKILL.md", read the %s section of "%s/CHANGELOG.md", and tell the user what changed and which settings it recommends.\n' "$2" "$1" "$2" "$1"
+  case "$2" in
+    *-*)
+      # A prerelease has no CHANGELOG.md section (cut-release.sh leaves the file alone for one).
+      printf 'agmsg was updated to %s, a prerelease. This session still has the old skill loaded. Re-read "%s/SKILL.md". CHANGELOG.md has no section for a prerelease: its release notes, if any, are on the GitHub release for the tag v%s (https://github.com/fujibee/agmsg/releases/tag/v%s); tell the user what changed from them, or say there are none.\n' "$2" "$1" "$2" "$2" ;;
+    *)
+      printf 'agmsg was updated to %s. This session still has the old skill loaded. Re-read "%s/SKILL.md", read the %s section of "%s/CHANGELOG.md", and tell the user what changed and which settings it recommends.\n' "$2" "$1" "$2" "$1" ;;
+  esac
 }
 
 # One line pointing at agmsgd, only while it is off. Never turns it on. Kept in
@@ -2004,6 +2010,9 @@ $_agmsg_running_team"
   else
     echo "  ~ no sync engine was running before this update; nothing to restart"
   fi
+  # An install from before the host record existed never wrote it: write it now (a
+  # host terminal only; nothing elsewhere), so what follows reads the same record.
+  bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
   # Refresh the Muse runtime hook on an update too (owner-checked; no-op elsewhere).
   if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
     agmsg_install_muse_hook "$SKILL_DIR"

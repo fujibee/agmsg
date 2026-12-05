@@ -115,6 +115,42 @@ section_of() {
   grep -Fq 'never `remote.sh sync start`' "$out"
 }
 
+@test "always-on: claude-code on claude-code-remote records the session's destination, and says what wakes it" {
+  local out
+  out="$(render_type claude-code)"
+  grep -Fq 'scripts/actas-claim.sh "$(pwd)" claude-code <member> "$CLAUDE_CODE_SESSION_ID"' "$out"
+  grep -Fq "agmsgd's native channel into the open session" "$out"
+  grep -Fq 'read at its next start' "$out"
+}
+
+@test "always-on: after the first-start steps on a claude-code-remote host, team.sh shows a destination" {
+  export AGMSG_AGENT_PID="" AGMSG_PLUGIN_DIRS="" SKILL_DIR="$TEST_SKILL_DIR"
+  local proj="$BATS_TEST_TMPDIR/proj"
+  mkdir -p "$proj" "$TEST_SKILL_DIR/run"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  local boot
+  case "$(uname -s)" in
+    Darwin) boot="$(sysctl -n kern.bootsessionuuid)" ;;
+    Linux) boot="$(tr -d "[:space:]" < /proc/sys/kernel/random/boot_id 2>/dev/null || sed -n "s/^btime //p" /proc/stat)" ;;
+    *) skip 'POSIX beta executor evidence' ;;
+  esac
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE meta SET node_path='$(command -v node)'; UPDATE daemon_intent SET desired='on';
+    UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  local ccr=(env CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef AGMSG_AGENT_PID=$$
+    CLAUDE_CODE_MESSAGING_SOCKET="uds:/tmp/cc-socks/duet.sock" CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/claude")
+  run "${ccr[@]}" bash "$SCRIPTS/join.sh" duets duet claude-code "$proj"
+  [ "$status" -eq 0 ]
+  # before: the line the walk saw
+  run "${ccr[@]}" bash "$SCRIPTS/team.sh" duets
+  grep -Fq 'no destination recorded' <<<"$output"
+  # the step the type note now gives
+  run "${ccr[@]}" bash "$SCRIPTS/actas-claim.sh" "$proj" claude-code duet 01234567-89ab-4def-8123-456789abcdef
+  [ "$status" -eq 0 ]
+  run "${ccr[@]}" bash "$SCRIPTS/team.sh" duets
+  if grep -Fq 'no destination recorded' <<<"$output"; then return 1; fi
+  grep -Fq 'destination recorded' <<<"$output"
+}
+
 @test "always-on: codex, grok-build and hermes carry the keep-alive order" {
   local type
   for type in codex grok-build hermes; do
