@@ -1513,3 +1513,202 @@ waits() { grep -E '^[1-9][0-9]*$' "$BATS_TEST_TMPDIR/sleeps" || true; }
   e="$(printf '%s\n' "$output" | sed -n 's/^e=//p')"
   [ "$e" -ge 85 ] && [ "$e" -le 91 ]
 }
+
+# A device approval another run left waiting is finished by the next run: the request (its device code
+# is a polling secret) is kept in a private record, and a rerun polls that same grant first.
+_grant_records() { ls "$TEST_SKILL_DIR"/run/remote-credentials/device-grant.* 2>/dev/null || true; }
+
+_start_waiting_connect() {   # leaves CONNECT_PID, waiting at its first poll
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam > "$BATS_TEST_TMPDIR/first.out" 2>&1 &
+  CONNECT_PID=$!
+  local waited=0
+  until [ "$(device_state | jq -r '.polls')" -ge 1 ]; do
+    sleep 1; waited=$((waited + 1))
+    [ "$waited" -lt 30 ]
+  done
+}
+
+_stop_connect() {   # the run is cut off while it waits
+  kill "$CONNECT_PID" 2>/dev/null || true
+  wait "$CONNECT_PID" 2>/dev/null || true
+}
+
+@test "device connect: a rerun after a stopped wait polls the same request, and the approval given in between is used" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  _start_waiting_connect
+  _stop_connect
+  local rec; rec="$(_grant_records)"
+  [ -n "$rec" ]
+  [ "$(printf '%s\n' "$rec" | wc -l | tr -d ' ')" = 1 ]
+  # private, and the polling secret was never printed
+  [ "$(ls -l "$rec" | cut -c1-10)" = "-rw-------" ]
+  lacks "$(cat "$BATS_TEST_TMPDIR/first.out")" "mockdevicecode"
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "the request an earlier run opened"
+  lacks "$output" "mockdevicecode"
+  # one request in all, polled twice with the same code
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ "$(device_state | jq -r '.last_polled_code')" = "mockdevicecode-1" ]
+  [ -z "$(_grant_records)" ]
+  [ -n "$(recorded_endpoint)" ]
+}
+
+@test "device connect: a request that expired, or was refused, is said and replaced by a new one, once" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  _start_waiting_connect
+  _stop_connect
+  curl -sS "$ENDPOINT/_test/device-expire" >/dev/null
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "an earlier run opened expired; asking for a new one"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  [ "$(device_state | jq -r '.last_polled_code')" = "mockdevicecode-2" ]
+  [ -z "$(_grant_records)" ]
+}
+
+@test "device connect: a saved request is polled even when the local clock says its window is over, and acted on by the server's answer" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  _start_waiting_connect
+  _stop_connect
+  local rec; rec="$(_grant_records)"
+  # the record's expiry (its second line) is long past, but less than a day
+  { sed -n 1p "$rec"; echo "$(( $(date +%s) - 3600 ))"; sed -n '3,$p' "$rec"; } > "$rec.new"
+  mv "$rec.new" "$rec"
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ "$(device_state | jq -r '.last_polled_code')" = "mockdevicecode-1" ]
+  [ -z "$(_grant_records)" ]
+  # a record more than a day past its end is dropped without asking
+  command rm -f "$TEST_SKILL_DIR"/run/remote-credentials/device-grant.*
+}
+
+@test "device connect: a record a day past its end is not used" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  _start_waiting_connect
+  _stop_connect
+  local rec; rec="$(_grant_records)"
+  { sed -n 1p "$rec"; echo 1; sed -n '3,$p' "$rec"; } > "$rec.new"
+  mv "$rec.new" "$rec"
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "no longer usable; asking for a new one"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+@test "device connect: the saved code is removed when the approval is denied, expired, or done" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ERROR=expired_token
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 1 ]
+  [ -z "$(_grant_records)" ]
+}
+
+@test "device connect: the record names what a check needs to finish a waiting approval" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  _start_waiting_connect
+  _stop_connect
+  local rec; rec="$(_grant_records)"
+  has "$(sed -n 9p "$rec")" "remote.sh"
+  has "$(sed -n 9p "$rec")" "connect"
+  has "$(sed -n 9p "$rec")" "--endpoint"
+}
+
+@test "device connect: a denied wait leaves no record to resume" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ERROR=access_denied
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 1 ]
+  [ -z "$(_grant_records)" ]
+}
+
+@test "device connect on a Dot: a request left waiting is in the backup, and after a reset the restored install finishes it with no new code" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  local lib="$BATS_TEST_TMPDIR/library" tmp="$BATS_TEST_TMPDIR/tmp" line path id loc
+  mkdir -p "$lib" "$tmp"
+  export TMPDIR="$tmp"
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  echo 1.10.0-rc.9 > "$TEST_SKILL_DIR/VERSION"
+  wake() { env SKILL_DIR="$TEST_SKILL_DIR" bash "$TEST_SKILL_DIR/scripts/dots-wake.sh" "$@"; }
+  up() { path="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$1")"; id="$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$1")"; cp "$path" "$lib/"; }
+  # the first start, through the first backup and the active locator
+  line="$(wake)"
+  loc="$(sed -n 's/.*agmsg locator: \([0-9a-f]\{16\}\).*/\1/p' <<<"$line")"
+  line="$(wake --locator-saved)"; up "$line"
+  wake --uploaded "$id" >/dev/null
+  wake --locator-saved >/dev/null
+  # an approval is asked for and the run is stopped while it waits (the second install below has another
+  # directory name, so another default machine label: the request is still the same one)
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam > "$BATS_TEST_TMPDIR/first.out" 2>&1 &
+  CONNECT_PID=$!
+  local waited=0
+  until [ "$(device_state | jq -r '.polls')" -ge 1 ]; do
+    sleep 1; waited=$((waited + 1))
+    [ "$waited" -lt 30 ]
+  done
+  _stop_connect
+  [ -n "$(_grant_records)" ]
+  # the next check backs up what changed, the request included
+  line="$(wake --after-change)"
+  has "$line" "backup: upload"
+  up "$line"
+  wake --uploaded "$id" >/dev/null
+  # the owner approves, and the computer is reset: a fresh install restores the bundle
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  local second="$BATS_TEST_TMPDIR/second"
+  mkdir -p "$second/scripts" "$second/db" "$second/teams" "$second/run"
+  cp -R "$SCRIPTS/." "$second/scripts/"
+  printf 'dots\n' > "$second/run/install-terminal"
+  echo 1.10.0-rc.9 > "$second/VERSION"
+  run env SKILL_DIR="$second" bash "$second/scripts/dots-wake.sh" --locator "$loc" --state ready --restore "$lib"/*"-g"[0-9]*"-"*.tgz --newest-confirmed
+  [ -n "$(ls "$second"/run/remote-credentials/device-grant.* 2>/dev/null)" ]
+  run env SKILL_DIR="$second" bash "$second/scripts/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "the request an earlier run opened"
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ "$(device_state | jq -r '.last_polled_code')" = "mockdevicecode-1" ]
+}
+
+@test "device connect: the open request is saved before the link is printed, so a backup taken as the link appears holds it" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam > "$BATS_TEST_TMPDIR/first.out" 2>&1 &
+  CONNECT_PID=$!
+  local waited=0
+  until grep -q 'code: ' "$BATS_TEST_TMPDIR/first.out" 2>/dev/null; do
+    sleep 0.2; waited=$((waited + 1))
+    [ "$waited" -lt 150 ]
+  done
+  [ -n "$(_grant_records)" ]
+  _stop_connect
+}
+
+_resumed_poll_fails_then_approved() {   # <status>
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  _start_waiting_connect
+  _stop_connect
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  curl -sS "$ENDPOINT/_test/device-poll-fail?status=$1&count=2" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "asking for a new one"
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ "$(device_state | jq -r '.last_polled_code')" = "mockdevicecode-1" ]
+  [ "$(device_state | jq -r '.polls')" -ge 4 ]
+  [ -z "$(_grant_records)" ]
+}
+
+@test "device connect: a resumed poll answered with 503 keeps the saved request and waits; the approval is then used, one code in all" {
+  _resumed_poll_fails_then_approved 503
+}
+
+@test "device connect: a resumed poll answered with 429 keeps the saved request and waits; the approval is then used, one code in all" {
+  _resumed_poll_fails_then_approved 429
+}
+
+@test "device connect: the owner approves and the computer is reset at once, with only the first backup: closes with the proof-of-possession recovery" {
+  skip "pending: needs the server's proof-of-possession route and the client for _remote_device_recover_by_proof; the saved request survives only when a backup ran after it was written"
+}

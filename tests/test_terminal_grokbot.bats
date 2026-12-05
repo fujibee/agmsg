@@ -147,3 +147,19 @@ teardown() { teardown_test_env; }
   grep -Fq 'say plainly in one sentence if the host offers no way to register it' <<<"$s"
   grep -Fq 'add its line to the same routine' <<<"$s"
 }
+
+# An install from before the host record existed (a seat joined as codex on an older
+# release): the record is absent, and the seat report must still know this host.
+@test "grokbot: a codex seat on an install with no host record yet gets no destination line, from the live host" {
+  run bash "$SCRIPTS/join.sh" myteam grokbot codex "$PROJECT"
+  [ "$status" -eq 0 ]
+  rm -f "$TEST_SKILL_DIR/run/install-terminal"
+  echo not-a-pid > "$TEST_SKILL_DIR/run/codex-bridge.myteam.grokbot.pid"
+  for action in status start disable; do
+    run bash -c "export SKILL_DIR='$TEST_SKILL_DIR' AGMSG_DAEMON_ALL=1; source '$SCRIPTS/lib/storage.sh'; source '$SCRIPTS/lib/daemon-seats.sh'; agmsg_daemon_seat_report $action"
+    [ "$status" -eq 0 ]
+    refute grep -qi 'no destination' <<<"$output"
+  done
+  # reading it wrote nothing
+  [ ! -e "$TEST_SKILL_DIR/run/install-terminal" ]
+}
