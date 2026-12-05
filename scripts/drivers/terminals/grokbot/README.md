@@ -35,11 +35,17 @@ entry per team, doing these in order:
 
 ```sh
 ~/.agents/skills/agmsg/scripts/agmsg daemon start   # idempotent
-~/.agents/skills/agmsg/scripts/inbox.sh <team> <member>
+~/.agents/skills/agmsg/scripts/unread-count.sh <team> <member>   # marks nothing read
+~/.agents/skills/agmsg/scripts/inbox.sh <team> <member>          # only in a run that will answer
 ```
 
-The first keeps agmsgd (and with it the fetch tick) alive; the second reads what is
-waiting. The agent checks once that the routine is listed and says plainly if the host
+The first keeps agmsgd (and with it the fetch tick) alive; the second counts what is
+waiting without reading it; the third reads it.
+
+Run the routine with your shell every time; never turn it into a saved script, because a saved script can read a message but cannot answer it.
+Each run checks first with `unread-count.sh <team> <member>` (it marks nothing read) and runs `inbox.sh` only in a run that will answer in the same run, so a run that cannot reply leaves the message unread for the next one.
+
+The agent checks once that the routine is listed and says plainly if the host
 offers no way to register one; then messages are read only when the user opens a session.
 Joining another team later adds a line to the same routine. Delivery promise when the
 routine exists: at the next run (5 minutes at most).

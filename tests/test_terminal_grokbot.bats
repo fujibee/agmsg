@@ -146,6 +146,14 @@ teardown() { teardown_test_env; }
   grep -Fq 'check once that it is listed' <<<"$s"
   grep -Fq 'say plainly in one sentence if the host offers no way to register it' <<<"$s"
   grep -Fq 'add its line to the same routine' <<<"$s"
+  grep -Fq 'Run the routine with your shell every time; never turn it into a saved script, because a saved script can read a message but cannot answer it.' <<<"$s"
+  grep -Fq 'Each run checks first with `unread-count.sh <team> <member>` (it marks nothing read) and runs `inbox.sh` only in a run that will answer in the same run, so a run that cannot reply leaves the message unread for the next one.' <<<"$s"
+}
+
+@test "grokbot: the terminal README says the same two things about the routine" {
+  local r="$BATS_TEST_DIRNAME/../scripts/drivers/terminals/grokbot/README.md"
+  grep -Fq 'Run the routine with your shell every time; never turn it into a saved script, because a saved script can read a message but cannot answer it.' "$r"
+  grep -Fq 'Each run checks first with `unread-count.sh <team> <member>` (it marks nothing read) and runs `inbox.sh` only in a run that will answer in the same run, so a run that cannot reply leaves the message unread for the next one.' "$r"
 }
 
 # An install from before the host record existed (a seat joined as codex on an older
