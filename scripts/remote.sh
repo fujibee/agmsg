@@ -6462,44 +6462,78 @@ _remote_device_module() {
 # for an existing one), shows the address and code, waits, and returns the device id and the
 # first nonce. The server sends no credential here: the token is bought afterwards with the
 # nonce, through the token module. Nothing local changes in this function.
-_remote_device_flow() {
-  local origin="${1%/}" what="$2" body="$3" out code doc err uri user_code device_code interval expires deadline pollbody
+_remote_device_flow_run() {
+  local origin="${1%/}" what="$2" body="$3" allow_resume="${4:-0}" out code doc err uri complete_uri user_code device_code interval expires deadline pollbody resumed=0 transient=0 last_transient="" rec="${REMOTE_DEVICE_GRANT_FILE:-}"
   REMOTE_DEVICE_ID=""
   REMOTE_DEVICE_NONCE=""
   REMOTE_DEVICE_DATA_PLANE_URL=""
   REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS=""
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
   pollbody="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-poll.XXXXXX")"
-  code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
-  # Read by a caller (reapprove, grant-add) that wants to tell "this address does
-  # not serve device routes at all" apart from a real refusal on a route it does
-  # serve -- without a second request, and correct whatever a stale health
-  # listing says (agmsg cloud's sync host lists device-approval for older
-  # clients even though it does not serve it).
-  REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS="$code"
-  if [ "$code" != "200" ]; then
-    err="$(_remote_device_field "$(cat "$out")" '$.error')"
-    _remote_say_server_message "$(cat "$out" 2>/dev/null || true)"
-    rm -f "$out" "$pollbody"
-    case "$err" in
-      device_keys_required) echo "agmsg: this server asks for device keys, which this agmsg does not send; update agmsg and run the command again. Nothing was changed" >&2 ;;
-      *) echo "agmsg: the server did not open an approval (HTTP $code${err:+, $err}); nothing was changed" >&2 ;;
-    esac
-    return 1
+  # A request the owner may already be approving: an earlier run of this same command was
+  # stopped while it waited. Its device code (a polling secret, never printed) is kept in a
+  # private record; a rerun polls that same grant first, so the owner's approval is not wasted.
+  if [ "$allow_resume" = 1 ] && [ -n "$rec" ] && [ -s "$rec" ]; then
+    local tag exp_at ivl dc uc u cu
+    { IFS= read -r tag; IFS= read -r exp_at; IFS= read -r ivl; IFS= read -r dc; IFS= read -r uc; IFS= read -r u; IFS= read -r cu; } < "$rec" || true
+    # The saved code is polled even when the clock says the first window is over: an approved grant
+    # may be collected well after the request's own 15 minutes, and only the server knows. A code a
+    # day past its end is dropped without asking.
+    if [ "$tag" = device-grant-v1 ] && [ -n "$dc" ] && [ -n "$uc" ] && [ -n "$u" ] && [[ "$exp_at" =~ ^[0-9]+$ ]] \
+       && [ $(( exp_at + 86400 )) -gt "$(date +%s)" ]; then
+      resumed=1
+      device_code="$dc"; user_code="$uc"; uri="$u"; complete_uri="$cu"; interval="$ivl"
+      case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
+      expires=$(( exp_at - $(date +%s) ))
+      # Past the first window: a new bound for this wait, in case the owner has not approved yet.
+      [ "$expires" -gt 0 ] || expires=900
+    else
+      echo "agmsg: the approval request an earlier run opened is no longer usable; asking for a new one." >&2
+      rm -f "$rec"
+    fi
   fi
-  doc="$(cat "$out")"
-  device_code="$(_remote_device_field "$doc" '$.device_code')"
-  user_code="$(_remote_device_field "$doc" '$.user_code')"
-  uri="$(_remote_device_field "$doc" '$.verification_uri')"
-  complete_uri="$(_remote_device_field "$doc" '$.verification_uri_complete')"
-  interval="$(_remote_device_field "$doc" '$.interval')"
-  expires="$(_remote_device_field "$doc" '$.expires_in')"
-  case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
-  case "$expires" in ''|*[!0-9]*) expires=900 ;; esac
-  if [ -z "$device_code" ] || [ -z "$user_code" ] || [ -z "$uri" ]; then
-    rm -f "$out" "$pollbody"
-    echo "agmsg: the server's approval answer was incomplete; nothing was changed" >&2
-    return 1
+  if [ "$resumed" -eq 0 ]; then
+    code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
+    # Read by a caller (reapprove, grant-add) that wants to tell "this address does
+    # not serve device routes at all" apart from a real refusal on a route it does
+    # serve -- without a second request, and correct whatever a stale health
+    # listing says (agmsg cloud's sync host lists device-approval for older
+    # clients even though it does not serve it).
+    REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS="$code"
+    if [ "$code" != "200" ]; then
+      err="$(_remote_device_field "$(cat "$out")" '$.error')"
+      _remote_say_server_message "$(cat "$out" 2>/dev/null || true)"
+      rm -f "$out" "$pollbody"
+      case "$err" in
+        device_keys_required) echo "agmsg: this server asks for device keys, which this agmsg does not send; update agmsg and run the command again. Nothing was changed" >&2 ;;
+        *) echo "agmsg: the server did not open an approval (HTTP $code${err:+, $err}); nothing was changed" >&2 ;;
+      esac
+      return 1
+    fi
+    doc="$(cat "$out")"
+    device_code="$(_remote_device_field "$doc" '$.device_code')"
+    user_code="$(_remote_device_field "$doc" '$.user_code')"
+    uri="$(_remote_device_field "$doc" '$.verification_uri')"
+    complete_uri="$(_remote_device_field "$doc" '$.verification_uri_complete')"
+    interval="$(_remote_device_field "$doc" '$.interval')"
+    expires="$(_remote_device_field "$doc" '$.expires_in')"
+    case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
+    case "$expires" in ''|*[!0-9]*) expires=900 ;; esac
+    if [ -z "$device_code" ] || [ -z "$user_code" ] || [ -z "$uri" ]; then
+      rm -f "$out" "$pollbody"
+      echo "agmsg: the server's approval answer was incomplete; nothing was changed" >&2
+      return 1
+    fi
+    # Kept so that a rerun after this process is stopped polls the same grant. 0600; the device
+    # code is a polling secret and is never printed. A record that cannot be written is said once.
+    if [ -n "$rec" ]; then
+      mkdir -p "$CRED_ROOT" 2>/dev/null
+      if ! ( umask 077; printf 'device-grant-v1\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$(( $(date +%s) + expires ))" "$interval" "$device_code" "$user_code" "$uri" "$complete_uri" "$what" "${REMOTE_RERUN_LINE:-}" > "$rec.tmp.$$" ) 2>/dev/null \
+         || ! mv -f "$rec.tmp.$$" "$rec" 2>/dev/null; then
+        rm -f "$rec.tmp.$$" 2>/dev/null
+        echo "agmsg: the approval request could not be saved, so stopping this command before the owner approves would waste the request." >&2
+      fi
+    fi
   fi
   # The server may prefill the code into a one-click link; use it only when its origin
   # matches verification_uri's, so a server cannot point us at an address we never asked for.
@@ -6513,7 +6547,10 @@ _remote_device_flow() {
     echo "  $uri" >&2
   fi
   echo "  code: $user_code" >&2
-  echo "Waiting for approval (up to $((expires / 60)) minutes)..." >&2
+  if [ "$resumed" -eq 1 ]; then
+    echo "(This is the request an earlier run opened; if you already approved it, this finishes now.)" >&2
+  fi
+  echo "Waiting for approval (up to $(( (expires + 59) / 60 )) minutes)..." >&2
   printf '{"device_code":"%s","client_id":"%s"}' "$device_code" "$_REMOTE_DEVICE_CLIENT_ID" > "$pollbody"
   deadline=$(( $(date +%s) + expires ))
   while :; do
@@ -6528,6 +6565,9 @@ _remote_device_flow() {
         case "$interval" in ''|*[!0-9]*) interval=10 ;; esac ;;
       access_denied)
         rm -f "$out" "$pollbody"
+        if [ "$resumed" -eq 1 ]; then
+          echo "agmsg: the approval request an earlier run opened was denied; asking for a new one." >&2; return 3
+        fi
         echo "agmsg: the approval was denied; nothing was changed" >&2; return 1 ;;
       machine_exists)
         rm -f "$out" "$pollbody"
@@ -6536,9 +6576,36 @@ _remote_device_flow() {
         return 1 ;;
       expired_token)
         rm -f "$out" "$pollbody"
+        if [ "$resumed" -eq 1 ]; then
+          echo "agmsg: the approval request an earlier run opened expired; asking for a new one." >&2; return 3
+        fi
         echo "agmsg: the approval expired; run the command again for a new code. Nothing was changed" >&2; return 1 ;;
       *)
-        if [ "$code" != "000" ]; then
+        # On a resumed poll only a definitive refusal ends the saved request: a JSON error answer on a 4xx
+        # (other than 429). A 429, a 5xx, a body that is not JSON, or no answer at all says nothing about
+        # the grant: it is kept and asked again, more slowly.
+        if [ "$resumed" -eq 1 ]; then
+          case "$code" in
+            429) transient=1 ;;
+            4??) if [ -n "$err" ]; then transient=0; else transient=1; fi ;;
+            *) transient=1 ;;
+          esac
+          if [ "$transient" -eq 1 ]; then
+            last_transient="${code:-000}"
+            [ "$interval" -ge 30 ] || interval=$(( interval * 2 > 30 ? 30 : interval * 2 ))
+            [ "$interval" -gt 0 ] || interval=5
+          else
+            rm -f "$out" "$pollbody"
+            # A grant that was approved but already consumed (or is gone) cannot be collected again. A server
+            # route that gives the device id back on proof of possession of this machine's keys belongs here:
+            # when _remote_device_recover_by_proof answers, the approval is not asked for again.
+            if _remote_device_recover_by_proof "$origin" "$device_code"; then
+              return 0
+            fi
+            echo "agmsg: the approval request an earlier run opened can no longer be used (HTTP $code${err:+, $err}); asking for a new one." >&2
+            return 3
+          fi
+        elif [ "$code" != "000" ]; then
           _remote_say_server_message "$doc"
           rm -f "$out" "$pollbody"
           echo "agmsg: the server refused the approval (HTTP $code${err:+, $err}); nothing was changed" >&2
@@ -6547,6 +6614,13 @@ _remote_device_flow() {
     esac
     if [ "$(date +%s)" -ge "$deadline" ]; then
       rm -f "$out" "$pollbody"
+      if [ "$resumed" -eq 1 ] && [ -n "$last_transient" ] && [ "$err" != authorization_pending ]; then
+        # The server could not be reached for an answer in time: nothing is known about the grant, so
+        # the saved request stays and the same line, run again, polls it.
+        REMOTE_DEVICE_KEEP_GRANT=1
+        echo "agmsg: the server did not answer about the earlier approval request in time (last answer: HTTP $last_transient); the request is kept. Run the same line again. Nothing was changed" >&2
+        return 1
+      fi
       echo "agmsg: no approval before the code expired; run the command again. Nothing was changed" >&2
       return 1
     fi
@@ -6577,6 +6651,41 @@ _remote_device_flow() {
     echo "agmsg: the server approved but sent no device id; nothing was changed" >&2
     return 1
   fi
+}
+
+# _remote_device_recover_by_proof <origin> <device-code> -> 0 when the device id (and a first nonce) were
+# recovered by proving possession of this machine's keys, with REMOTE_DEVICE_ID / REMOTE_DEVICE_NONCE set.
+# The server route is not there yet, so this answers 1 and the caller asks for a new approval; the one
+# place that calls it is the resume of a saved request.
+_remote_device_recover_by_proof() {
+  return 1
+}
+
+# _remote_device_flow <origin> <what> <body-file>: _remote_device_flow_run with the request kept
+# between runs. The record is keyed by the server and by who asks for what (see below), so another
+# request never reuses it. It stays only when this
+# process is stopped while it waits; every way the flow ends removes it. A request the server no
+# longer accepts (expired, denied, refused) is said and replaced by a new one, once.
+_remote_device_flow() {
+  local origin="${1%/}" body="$3" k1 k2 rc=0 doc
+  # Keyed by the server and by who is asking for what: this machine's two public device keys and
+  # the team asked for. Not by the machine's label or the markers, which a rebuilt computer
+  # (another host name) would change without changing the request.
+  doc="$(cat "$body" 2>/dev/null)"
+  k1="$(printf '%s' "$origin" | agmsg_sha1)"
+  k2="$(printf '%s|%s|%s|%s' "$(_remote_device_field "$doc" '$.device_recipient')" "$(_remote_device_field "$doc" '$.device_sign_key')" \
+        "$(_remote_device_field "$doc" '$.device_id')" "$(_remote_device_field "$doc" '$.team_ids[0]')" | agmsg_sha1)"
+  REMOTE_DEVICE_GRANT_FILE="$CRED_ROOT/device-grant.${k1:0:12}${k2:0:12}"
+  REMOTE_DEVICE_KEEP_GRANT=0
+  _remote_device_flow_run "$1" "$2" "$3" 1 || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    rm -f "$REMOTE_DEVICE_GRANT_FILE"
+    rc=0
+    _remote_device_flow_run "$1" "$2" "$3" 0 || rc=$?
+  fi
+  [ "$REMOTE_DEVICE_KEEP_GRANT" = 1 ] || rm -f "$REMOTE_DEVICE_GRANT_FILE"
+  REMOTE_DEVICE_GRANT_FILE=""
+  return "$rc"
 }
 
 # _remote_device_new_body <origin> <team-id> <machine> <body-file> -> the device/code body for a
@@ -6792,6 +6901,15 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 # other terminal this runs the command as it is.
 # shellcheck source=lib/duet-backup.sh
 source "$SCRIPT_DIR/lib/duet-backup.sh" 2>/dev/null || { agmsg_duet_run_then_backup() { shift; "$@"; }; agmsg_dots_gate() { return 0; }; }
+# The line that finishes a device approval another run left waiting; recorded with the request so
+# the next check of a turn-based host can name it.
+REMOTE_RERUN_LINE=""
+case "${1:-}" in
+  connect|pull|reapprove|grant-add)
+    REMOTE_RERUN_LINE="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh")"
+    for _a in "$@"; do REMOTE_RERUN_LINE="$REMOTE_RERUN_LINE $(agmsg_shq "$_a")"; done
+    unset _a ;;
+esac
 case "${1:-}" in
   connect) shift; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
   pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;

@@ -342,8 +342,48 @@ _next() {   # [quiet]
     _say_backup
     return 0
   fi
-  [ "${1:-}" = quiet ] || _say ready
+  # An approval an earlier run opened and left waiting (the owner may have approved it since): one
+  # line names the command that finishes it. Expired records are ignored.
+  if [ "${1:-}" != quiet ]; then
+    local g tag exp_at rest rerun now_t; now_t="$(date +%s)"
+    for g in "$SKILL_DIR"/run/remote-credentials/device-grant.*; do
+      [ -f "$g" ] || continue
+      case "$g" in *.tmp.*) continue ;; esac
+      { IFS= read -r tag; IFS= read -r exp_at; } < "$g" 2>/dev/null || continue
+      [ "$tag" = device-grant-v1 ] || continue
+      case "$exp_at" in ''|*[!0-9]*) continue ;; esac
+      [ $(( exp_at + 86400 )) -gt "$now_t" ] || continue
+      rerun="$(sed -n 9p "$g")"
+      _say "an approval is pending: run ${rerun:-the same connect or pull line again} to finish"
+      return 0
+    done
+    _warm_fetch
+    _say ready
+  fi
   return 0
+}
+
+# The first round trip after a restore is slower than the 5 s an inbox allows itself, so a check
+# makes one fetch per team that syncs on demand, with a longer bound, before it says ready. A fetch
+# that did not finish is said (and tried again at the next check); ready still follows, with the
+# mail that is local.
+_warm_fetch() {
+  local bound="${AGMSG_DOTS_FETCH_SECONDS:-60}" mf team mode err reason line
+  case "$bound" in ''|*[!0-9]*) bound=60 ;; esac
+  for mf in "$SKILL_DIR"/run/remote-sync.*.mode; do
+    [ -f "$mf" ] || continue
+    mode=""; { IFS= read -r mode < "$mf"; } 2>/dev/null || true
+    [ "${mode%$'\r'}" = fetch ] || continue
+    team="${mf##*/remote-sync.}"; team="${team%.mode}"
+    [ -d "$SKILL_DIR/teams/$team" ] || continue
+    err="$(mktemp "$(_tmp_base)/agmsg-dots-fetch.XXXXXX")" || continue
+    if ! bash "$SCRIPT_DIR/remote.sh" fetch "$team" --bound "$bound" >/dev/null 2>"$err"; then
+      reason=""
+      while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || reason="$line"; done < "$err"
+      _say "not fetched yet: team $team: ${reason#agmsg: } (this is tried again at the next check; what is local is shown)"
+    fi
+    rm -f "$err"
+  done
 }
 
 cmd_wake() {

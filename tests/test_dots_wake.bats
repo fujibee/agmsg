@@ -740,3 +740,72 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'z1','wz1',1,'none',
   grep -q 'resent 1 message(s)' <<<"$output"
   [ "$(sqlite3 "$s" "select body from events where id='x1'")" = "prepared body" ]
 }
+
+@test "an approval left waiting by an earlier run is named at the next check, one line; an expired one is not" {
+  _first_start
+  mkdir -p "$A/run/remote-credentials"
+  local g="$A/run/remote-credentials/device-grant.test"
+  printf 'device-grant-v1\n%s\n5\nsecretcode\nABCD-1234\nhttp://x/device\n\nconnect team t\nbash /x/remote.sh pull --endpoint http://x t\n' "$(( $(date +%s) + 600 ))" > "$g"
+  # the record is part of the state a backup holds, so that comes first
+  run wake
+  _upload "$output"
+  run wake --uploaded "$ID"
+  [ "$output" = "an approval is pending: run bash /x/remote.sh pull --endpoint http://x t to finish" ]
+  refute grep -q 'secretcode' <<<"$output"
+  printf 'device-grant-v1\n1\n5\nsecretcode\nABCD-1234\nhttp://x/device\n\nconnect team t\nbash /x/remote.sh pull --endpoint http://x t\n' > "$g"
+  run wake
+  if grep -q "^backup: upload " <<<"$output"; then _upload "$output"; run wake --uploaded "$ID"; fi
+  [ "${output##*$'\n'}" = ready ]
+}
+
+# The first round trip after a restore is slower than an inbox's own bound: a check fetches once per
+# team that syncs on demand, with a longer bound, before it says ready.
+_stub_remote() {   # the fixture install's remote.sh answers fetch from a flag
+  cat > "$A/scripts/remote.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$BATS_TEST_TMPDIR/remote.calls"
+if [ -f "$BATS_TEST_TMPDIR/remote.fail" ]; then echo "agmsg: fetch of team '\$2' failed: server did not answer within 5 s" >&2; exit 14; fi
+echo "Fetched team '\$2': sent 0, received 0 message(s), queued here: 0."
+STUB
+}
+
+@test "a check fetches once per team that syncs on demand, with a longer bound, before it says ready" {
+  _first_start
+  _stub_remote
+  mkdir -p "$A/teams/t1" "$A/teams/t2" "$A/teams/t3"
+  printf 'fetch\n' > "$A/run/remote-sync.t1.mode"
+  printf 'fetch\n' > "$A/run/remote-sync.t2.mode"
+  printf 'sync\n' > "$A/run/remote-sync.t3.mode"
+  run wake
+  _upload "$output"
+  run wake --uploaded "$ID"
+  [ "${output##*$'\n'}" = ready ]
+  : > "$BATS_TEST_TMPDIR/remote.calls"
+  run wake
+  [ "$output" = ready ]
+  [ "$(sort "$BATS_TEST_TMPDIR/remote.calls")" = "$(printf 'fetch t1 --bound 60\nfetch t2 --bound 60')" ]
+  : > "$BATS_TEST_TMPDIR/remote.calls"
+  run env AGMSG_DOTS_FETCH_SECONDS=7 SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh"
+  [ "$(sort "$BATS_TEST_TMPDIR/remote.calls" | head -n 1)" = "fetch t1 --bound 7" ]
+  # a command's own backup request does not wait for a round trip
+  : > "$BATS_TEST_TMPDIR/remote.calls"
+  run wake --after-change
+  [ ! -s "$BATS_TEST_TMPDIR/remote.calls" ]
+}
+
+@test "a fetch that did not finish is said, ready still follows, and the next check tries again" {
+  _first_start
+  _stub_remote
+  mkdir -p "$A/teams/t1"
+  printf 'fetch\n' > "$A/run/remote-sync.t1.mode"
+  run wake
+  _upload "$output"
+  run wake --uploaded "$ID"
+  : > "$BATS_TEST_TMPDIR/remote.fail"
+  run wake
+  grep -q '^not fetched yet: team t1: fetch of team .t1. failed: server did not answer within 5 s (this is tried again at the next check' <<<"$output"
+  [ "${output##*$'\n'}" = ready ]
+  command rm -f "$BATS_TEST_TMPDIR/remote.fail"
+  run wake
+  [ "$output" = ready ]
+}

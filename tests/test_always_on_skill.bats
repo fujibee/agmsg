@@ -171,3 +171,20 @@ section_of() {
     if grep -Eq "/Users/|/home/[a-z]|$names" <<<"$out"; then echo "$type: private name or path" >&2; return 1; fi
   done < <(agmsg_renderable_types "$TEST_SKILL_DIR")
 }
+
+@test "always-on: the approval wait stays in one turn, and a stopped run is resumed by the same line, not asked for again" {
+  local type out
+  for type in claude-code codex muse; do
+    out="$(section_of "$type")"
+    grep -q 'in this same turn: do not end your turn while it waits' <<<"$out"
+    grep -q 'carry on by yourself when it finishes' <<<"$out"
+    grep -q 'run exactly the same line again: it picks up the request the earlier run opened' <<<"$out"
+    grep -q 'leave that command running' <<<"$out"
+  done
+}
+
+@test "always-on: a Dot backs up the open approval request as soon as the link appears, before it holds the wait" {
+  local out
+  out="$(section_of codex)"
+  grep -q 'On a Dot (the start line installs with `--terminal dots`), run `bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --after-change` as soon as the approval link has appeared and before you start waiting' <<<"$out"
+}
