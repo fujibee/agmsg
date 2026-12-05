@@ -853,10 +853,11 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
     body.machine_anchor = installAnchor(installDir, origin, preimage);
     body.platform = preimage[2]; // display only: darwin, linux, win32, wsl, or the always-on driver
   }
-  // Key proof at pickup (rc.11): proves this install holds the private half of the sign key
-  // it is registering, so a third party cannot register a device under a public key it only
-  // ever observed. The server accepts a +/-300s clock skew; a request without it, when the
-  // feature is listed, gets client_too_old (the cloud's MIN_CORE_VERSION becomes this release).
+  // Key proof on the code request (rc.11): proves this install holds the private half of the
+  // sign key it is registering, so a third party cannot register a device under a public key it
+  // only ever observed. The server accepts issued_at up to the device code's own lifetime (15
+  // min) in the past and 60 s in the future, else clock_skew; a request with none at all, when
+  // the feature is listed, gets key_proof_required.
   if (has("device-key-proof")) {
     const nowSec = Math.floor((opts.now ? opts.now() : Date.now()) / 1000);
     // opts.issuedAtAfter: the issued_at of a body this same request already sent once (a 429 or

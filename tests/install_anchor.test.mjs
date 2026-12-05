@@ -810,8 +810,8 @@ test("windows user: the SID never appears in the body", async () => {
   assert.ok(!JSON.stringify(r.body).includes(SID_A));
 });
 
-// Key proof at pickup (rc.11): proves this install holds the private half of the sign key
-// it is registering, over 'agmsg-device-code-proof-v1\n<audience>\n<sign_key>\n<recipient>\n<issued_at>'.
+// Key proof on the code request (rc.11): proves this install holds the private half of the sign
+// key it is registering, over 'agmsg-device-code-proof-v1\n<audience>\n<sign_key>\n<recipient>\n<issued_at>'.
 import { createPublicKey, verify as cryptoVerify } from "node:crypto";
 function verifyKeyProof(signKeyB64url, message, sigB64url) {
   const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(signKeyB64url, "base64url")]);

@@ -1513,8 +1513,8 @@ waits() { grep -E '^[1-9][0-9]*$' "$BATS_TEST_TMPDIR/sleeps" || true; }
   stop_engine
 }
 
-# Key proof at pickup (rc.11), re-signed on every attempt (rc.12): a 429 or a key_proof_reused on
-# the code request is retried with a freshly-signed issued_at/key_proof, never the same body twice.
+# Key proof on the code request (rc.11), re-signed on every attempt (rc.12): a 429 or a
+# key_proof_reused is retried with a freshly-signed issued_at/key_proof, never the same body twice.
 
 @test "device connect: a 429 on the code request signs a fresh key proof before asking again, strictly later even in the same second" {
   # No real sleep: both posts land in the same wall-clock second almost every run, which is
