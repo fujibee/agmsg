@@ -279,6 +279,10 @@ _snapshot() {
   # The word the instruction carries once this snapshot is confirmed: ready when it already holds a joined team.
   if ls "$SKILL_DIR"/teams/*/config.json >/dev/null 2>&1; then _put snapword ready; else _put snapword active; fi
   _put pending "$id $gen $SNAP_PATH"
+  # What this snapshot holds: the resolutions and dropped bundles it records are frozen here, and only
+  # these are promoted when its upload is confirmed. One merged later is not in this snapshot.
+  { [ -f "$D/resolved" ] && cat "$D/resolved"; true; } > "$D/pending.resolved" 2>/dev/null
+  { [ -f "$D/dropped" ] && cat "$D/dropped"; true; } > "$D/pending.dropped" 2>/dev/null
   mv -f "$D/mark.new" "$D/mark" && mv -f "$D/fp.new" "$D/fp" || return 1
   return 0
 }
@@ -301,7 +305,7 @@ _new_machine() {   # [<locator>]  start the first start with this locator
   [ "${#loc}" -eq 16 ] || { _stop "agmsg: could not make a locator"; return 1; }
   mkdir -p "$D" || return 1
   _put locator "$loc" && _put gen 0 && _put head "" && _put uploaded "" && _put instr "" && _put confirmed "" || return 1
-  command rm -f "$D/pending" "$D/dropped" "$D/resolved_confirmed" "$D/chain" "$D/mark" "$D/fp" "$D/resolved" "$D/resend_todo" 2>/dev/null
+  command rm -f "$D/pending" "$D/pending.resolved" "$D/pending.dropped" "$D/dropped" "$D/resolved_confirmed" "$D/chain" "$D/mark" "$D/fp" "$D/resolved" "$D/resend_todo" 2>/dev/null
   # The key set is made now, so the first backup holds it and no approval exists before it is uploaded.
   AGMSG_INSTALL_DIR="$SKILL_DIR" node "$SCRIPT_DIR/internal/device-token.mjs" keys >/dev/null 2>&1 || { _stop "agmsg: could not create this machine's key set (is node installed?)"; return 1; }
   return 0
@@ -323,10 +327,10 @@ _next() {   # [quiet]
     if [ "$crc" -eq 2 ]; then return 1
     elif [ "$crc" -eq 0 ]; then
       local oid ogen opath; read -r oid ogen opath < "$D/pending"
-      command rm -f "$D/pending" "$opath"
+      command rm -f "$D/pending" "$D/pending.resolved" "$D/pending.dropped" "$opath"
     else
       _say_backup && return 0
-      command rm -f "$D/pending"
+      command rm -f "$D/pending" "$D/pending.resolved" "$D/pending.dropped"
     fi
   fi
   if [ "$instr" != "$want" ] && [ "$want" != initializing -o -z "$instr" ]; then
@@ -412,8 +416,8 @@ cmd_locator_saved() {
 # A bundle resolved by a resend whose resolution is now in a confirmed upload may be collected from the
 # Library; that is kept in run/dots/resolved_confirmed, so it is named every time it is still listed.
 _confirm_resolved() {
-  [ -s "$D/resolved" ] || return 0
-  { cat "$D/resolved" 2>/dev/null; [ -f "$D/resolved_confirmed" ] && cat "$D/resolved_confirmed"; } | LC_ALL=C sort -u > "$D/resolved_confirmed.new" \
+  [ -s "$D/pending.resolved" ] || return 0
+  { cat "$D/pending.resolved" 2>/dev/null; [ -f "$D/resolved_confirmed" ] && cat "$D/resolved_confirmed"; } | LC_ALL=C sort -u > "$D/resolved_confirmed.new" \
     && mv -f "$D/resolved_confirmed.new" "$D/resolved_confirmed"
 }
 
@@ -424,7 +428,9 @@ cmd_uploaded() {
   _put head "$id"; _put gen "$gen"; _put uploaded "$id"; _put confirmed "$(_get snapword)"
   printf '%s %s %s\n' "$gen" "$id" "${path##*/}" >> "$D/chain"
   _confirm_resolved
-  command rm -f "$D/pending" "$path"
+  local frozen_dropped=""
+  [ -f "$D/pending.dropped" ] && frozen_dropped="$(cat "$D/pending.dropped")"
+  command rm -f "$D/pending" "$D/pending.resolved" "$path"
   # Ancestors more than one behind the head, and bundles dropped by a fork, may be deleted from the Library.
   # Older generations (more than one behind the head) are named once; the chain keeps them so a
   # late listing does not mistake them for something new.
@@ -435,7 +441,12 @@ cmd_uploaded() {
     names="$names $cn"
     printf '%s\n' "$ci" >> "$D/named"
   done < "$D/chain"
-  if [ -f "$D/dropped" ]; then names="$names $(tr '\n' ' ' < "$D/dropped")"; command rm -f "$D/dropped"; fi
+  if [ -n "$frozen_dropped" ]; then
+    names="$names $(tr '\n' ' ' <<<"$frozen_dropped")"
+    # only what this snapshot held is collected; a bundle dropped after it waits for the next upload
+    if [ -f "$D/dropped" ]; then grep -vxF -f "$D/pending.dropped" "$D/dropped" > "$D/dropped.new" 2>/dev/null || true; [ -s "$D/dropped.new" ] && mv -f "$D/dropped.new" "$D/dropped" || command rm -f "$D/dropped" "$D/dropped.new"; fi
+  fi
+  command rm -f "$D/pending.dropped"
   names="${names# }"
   if [ -n "${names// /}" ]; then _say "delete from the Library (older generations): $names"; fi
   _next
@@ -589,7 +600,7 @@ cmd_restore() {   # <loc> <state> <confirmed> <paths...>
     return 1
   fi
   _put locator "$loc"; _put gen "$wgen"; _put head "$wid"; _put uploaded "$wid"; _put instr "$state"; _put confirmed "$state"
-  command rm -f "$D/pending" "$D/wantword" "$D/resend_todo"
+  command rm -f "$D/pending" "$D/pending.resolved" "$D/pending.dropped" "$D/wantword" "$D/resend_todo"
   # The winner's own lineage and resolved list come back with it, so a reset after a resolved fork
   # does not make the same bundles look new again.
   local man="$STAGE/$wslot/ok/manifest" line anc="" res="" ag ai rid

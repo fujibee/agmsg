@@ -601,6 +601,32 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',
   grep -q "^delete from the Library (older generations):.*$NX" <<<"$output"
 }
 
+@test "library: only the resolutions inside the uploaded snapshot are confirmed; one merged after it was made is confirmed by a later upload that holds it" {
+  _first_start
+  _line_to 10
+  printf 'h2\n' > "$A/run/device-machine-name"
+  run wake
+  local a; a="$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$output")"
+  [ -n "$a" ]
+  # a bundle resolved after snapshot A was made (it is not in A)
+  printf '%s\n' cafe0002 >> "$A/run/dots/resolved"
+  local pa; pa="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$output")"
+  cp "$pa" "$LIB/"
+  run wake --uploaded "$a"
+  refute grep -qs cafe0002 "$A/run/dots/resolved_confirmed"
+  run wake --library "agmsg-state-$LOC-g1-cafe0002.tgz" $(_listed 9 10)
+  line="$(grep '^delete from the Library' <<<"$output" || true)"
+  refute grep -q cafe0002 <<<"$line"
+  # the next snapshot holds it; once that upload is confirmed it is named
+  printf 'h3\n' > "$A/run/device-machine-name"
+  run wake
+  _upload "$output"
+  run wake --uploaded "$ID"
+  grep -qs cafe0002 "$A/run/dots/resolved_confirmed"
+  run wake --library "agmsg-state-$LOC-g1-cafe0002.tgz" $(_listed 9 10)
+  grep -q '^delete from the Library (older generations):.*cafe0002' <<<"$output"
+}
+
 @test "a reset after a confirmed fork resolution does not flag the same bundles again: the lineage and the resolved list come back" {
   _fork
   local third="$BATS_TEST_TMPDIR/third"
