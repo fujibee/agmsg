@@ -4577,6 +4577,14 @@ _remote_status_one() {
       fi
     fi
   fi
+  # The newest team key has not reached the server yet; it is offered again on its own.
+  local escrow_pending_file escrow_pending_at
+  escrow_pending_file="$CONNECTION_ROOT/run/remote-sync.$team.escrow-pending.json"
+  if [ -f "$escrow_pending_file" ]; then
+    escrow_pending_at="$(_remote_read_config_field "$escrow_pending_file" '$.retry_at' 2>/dev/null)"
+    case "$escrow_pending_at" in *[!0-9TZ:.-]*|''|null) escrow_pending_at="shortly" ;; esac
+    echo "		key: this machine's newest team key has not reached the server; trying again at $escrow_pending_at (queued messages are kept)"
+  fi
   # Named, one line each (the first few): which message, why. An unreadable record
   # reads as absent, like the refusal above.
   local skipped_file skipped_i skipped_id skipped_reason

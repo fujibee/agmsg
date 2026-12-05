@@ -468,6 +468,17 @@ export function isRefusal(error) {
  * Write the refusal down. Best-effort, like the cycle stamp and for the same
  * reason: bookkeeping must never be the thing that takes syncing down.
  */
+// While the newest key epoch has not reached the server, a record `status` shows. Removed when it lands.
+function escrowPendingPath(team) {
+  return refusalPath(team).replace(/\.refusal\.json$/u, ".escrow-pending.json");
+}
+async function setEscrowPending(team, fact) {
+  try {
+    if (fact === null) await rm(escrowPendingPath(team), { force: true });
+    else await writeFile(escrowPendingPath(team), `${JSON.stringify({ type: "escrow_publish_pending", ...fact })}\n`);
+  } catch { /* best-effort */ }
+}
+
 async function recordRefusal(team, fact, writeFileCall = writeFile) {
   try {
     await writeFileCall(refusalPath(team), `${JSON.stringify({
@@ -4434,8 +4445,8 @@ export async function runLoop(config, options, dependencies = {}) {
   // short chain of processes, so the spacing is what bounds the cost of a failure that stays.
   const clockMsCall = dependencies.clockMsCall ?? Date.now;
   const ESCROW_RETRY_BASE_MS = 60_000;
-  const ESCROW_RETRY_CAP_MS = 300_000;
-  const ESCROW_RETRY_LIMIT = 10;
+  const ESCROW_RETRY_CAP_MS = 30 * 60_000;
+  const escrowPendingCall = dependencies.escrowPendingCall ?? setEscrowPending;
   let escrowRetry = null;
   // A 429 never waits less than this, whatever the exponential step says: an edge that limits a
   // client and sends no Retry-After must not be asked again a second later.
@@ -4513,23 +4524,20 @@ export async function runLoop(config, options, dependencies = {}) {
           try { await eventCall("escrow.sync", { status }); } catch { /* best-effort */ }
           if (status === 0 || status === ESCROW_SYNC_INSTALLED) {
             escrowEpochsSeen = seen;
+            if (escrowRetry !== null) await escrowPendingCall(config.local_team, null);
             escrowRetry = null;
           } else {
+            // Never given up: other machines need this key to read new messages, so the next cycle
+            // after the wait asks again, doubling to the cap. `status` says it while it keeps failing.
             const attempts = (escrowRetry?.attempts ?? 0) + 1;
-            if (attempts >= ESCROW_RETRY_LIMIT) {
-              // Said once, and then left: a failure that stays is not asked about forever. The
-              // line carries the command that sends it by hand.
-              escrowEpochsSeen = seen;
-              escrowRetry = null;
-              process.stderr.write(`agmsg: this machine's newest team key has not reached the server after ${attempts} tries; queued messages are kept. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-sync ${shellQuote(config.local_team)}\n`);
-            } else {
-              escrowRetry = {
-                attempts,
-                notBefore: clockMsCall() + Math.min(ESCROW_RETRY_CAP_MS, ESCROW_RETRY_BASE_MS * 2 ** (attempts - 1)),
-              };
-            }
+            const waitMs = Math.min(ESCROW_RETRY_CAP_MS, ESCROW_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 20));
+            escrowRetry = { attempts, notBefore: clockMsCall() + waitMs };
+            await escrowPendingCall(config.local_team, {
+              attempts, at: nowCall(), retry_at: new Date(clockMsCall() + waitMs).toISOString(),
+            });
           }
         } else if (!pending) {
+          if (escrowRetry !== null) await escrowPendingCall(config.local_team, null);
           escrowRetry = null;
         }
       }

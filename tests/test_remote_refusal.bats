@@ -295,3 +295,10 @@ write_rate_limit() {
   printf '%s' "$output" | grep -q 'rate limited by the server, retrying shortly'
   refute grep -q 'touch' <<<"$output"
 }
+
+@test "status: a key that has not reached the server says so and when it is tried again" {
+  printf '%s\n' '{"type":"escrow_publish_pending","attempts":2,"at":"2026-12-05T00:00:00.000Z","retry_at":"2026-12-05T00:02:00.000Z"}' \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.escrow-pending.json"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q "newest team key has not reached the server; trying again at 2026-12-05T00:02:00.000Z"
+}

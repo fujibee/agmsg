@@ -284,6 +284,7 @@ async function escrowRun(statuses, { cycles, advanceMs }) {
   let i = 0;
   const config = { ...loopConfig, age_v1_runtime_history: [{ epoch: 1 }] };
   const stderr = [];
+  const pending = [];
   process.stderr.write = (chunk) => { stderr.push(String(chunk)); return true; };
   try {
     await assert.rejects(() => runLoop(config, {}, {
@@ -299,6 +300,7 @@ async function escrowRun(statuses, { cycles, advanceMs }) {
         return statuses[Math.min(calls.length - 1, statuses.length - 1)];
       },
       clockMsCall: () => clock,
+      escrowPendingCall: async (team, fact) => { pending.push(fact); },
       recordCycleCall: async () => {},
       clearRefusalCall: async () => {},
       nowCall: () => "2026-12-05T00:00:00.000Z",
@@ -306,7 +308,7 @@ async function escrowRun(statuses, { cycles, advanceMs }) {
       eventCall: async (name, detail) => { writes.push([name, detail]); },
     }), /stop/);
   } finally { process.stderr.write = origWrite; }
-  return { calls, writes, stderr: stderr.join("") };
+  return { calls, writes, pending, stderr: stderr.join("") };
 }
 
 test("escrow publish: a failed publish is offered again later, spaced, and stops once it lands", async () => {
@@ -322,12 +324,21 @@ test("escrow publish: a publish that lands first time is asked once", async () =
   assert.equal(calls.length, 1);
 });
 
-test("escrow publish: a failure that stays is said once and then left, with the command to run", async () => {
-  const { calls, stderr } = await escrowRun([1], { cycles: 400, advanceMs: 60_000 });
-  assert.equal(calls.length, 10, "ten tries and no more");
-  assert.match(stderr, /newest team key has not reached the server after 10 tries/u);
-  assert.match(stderr, /remote\.sh'? escrow-sync/u);
-  assert.equal((stderr.match(/has not reached the server/gu) ?? []).length, 1);
+test("escrow publish: a failure that stays is never given up; the wait doubles to a 30 min cap and status is told", async () => {
+  // 10 s cycles for 60 h of simulated time.
+  const { calls, pending } = await escrowRun([1], { cycles: 21_600, advanceMs: 10_000 });
+  assert.ok(calls.length > 100, "still asking long after ten tries");
+  const gaps = calls.slice(1).map((c, i) => c[0] - calls[i][0]);
+  assert.ok(gaps.every((g) => g <= 30 * 60_000 + 10_000), "never waits past the cap");
+  assert.ok(gaps.at(-1) >= 30 * 60_000, "settled at the cap");
+  assert.equal(pending.length, calls.length, "every failed try refreshes the status record");
+  assert.ok(pending.every((f) => f && typeof f.retry_at === "string"));
+});
+
+test("escrow publish: the status record is removed when the publish lands", async () => {
+  const { pending } = await escrowRun([1, 0], { cycles: 40, advanceMs: 10_000 });
+  assert.equal(pending.at(-1), null);
+  assert.ok(pending.slice(0, -1).every((f) => f !== null));
 });
 
 test("escrow publish: an installed newer key counts as done", async () => {
