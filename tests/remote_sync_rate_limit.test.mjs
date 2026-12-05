@@ -369,3 +369,45 @@ test("health: with no protocol header, a body-only wait is kept", async (t) => {
   await assert.rejects(cycle({ ...binding, server_url: url }, { pushLimit: 1, pullLimit: 1 }),
     (error) => error.status === 429 && error.retryable === true && error.retryAfterS === 8);
 });
+
+test("escrow publish: the server's wait is a minimum for the next try, within the 15 min cap", async () => {
+  let clock = 1_000_000;
+  const calls = [];
+  let i = 0;
+  const wait = [600, 5000, undefined];
+  await assert.rejects(() => runLoop({ ...loopConfig, age_v1_runtime_history: [{ epoch: 1 }] }, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => {
+      i += 1; clock += 10_000;
+      if (i > 400) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
+      return { pushSaturated: false };
+    },
+    escrowSyncCall: async (team, fetchNewer, asked) => {
+      calls.push(clock);
+      const w = wait[Math.min(calls.length - 1, wait.length - 1)];
+      if (w !== undefined) asked.retryAfterS = w;
+      return calls.length < 4 ? 1 : 0;
+    },
+    clockMsCall: () => clock,
+    escrowPendingCall: async () => {},
+    recordCycleCall: async () => {}, clearRefusalCall: async () => {},
+    nowCall: () => "2026-12-05T00:00:00.000Z",
+    sleepCall: async () => {}, eventCall: async () => {},
+  }), /stop/);
+  assert.ok(calls[1] - calls[0] >= 600_000, "600 s asked, not the 60 s step");
+  assert.ok(calls[2] - calls[1] >= 15 * 60_000 && calls[2] - calls[1] < 15 * 60_000 + 20_000, "5000 s asked, held to the cap");
+  assert.ok(calls[3] - calls[2] >= 4 * 60_000, "no wait named: the doubling step (240 s) applies");
+});
+
+test("runEscrowSync reports the wait from the retry-after line on stdout", async () => {
+  const { EventEmitter } = await import("node:events");
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  const report = {};
+  const run = (await import("../scripts/internal/remote-sync.mjs")).runEscrowSync("demo", "/skill/scripts", false,
+    () => child, report);
+  child.stdout.emit("data", Buffer.from("retry-after 600\n"));
+  child.emit("close", 1);
+  assert.equal(await run, 1);
+  assert.equal(report.retryAfterS, 600);
+});

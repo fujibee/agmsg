@@ -144,6 +144,9 @@ RATE_LIMIT_BARE = os.environ.get("MOCK_RATE_LIMIT_BARE") == "1"
 # Retry-After header and no retry_after_s. MOCK_RATE_LIMIT_NO_WAIT=1: a bare 429 with no Retry-After at all.
 RATE_LIMIT_HEADER_ONLY = os.environ.get("MOCK_RATE_LIMIT_HEADER_ONLY") == "1"
 RATE_LIMIT_NO_WAIT = os.environ.get("MOCK_RATE_LIMIT_NO_WAIT") == "1"
+# MOCK_RATE_LIMIT_SKIP=N: the first N requests to each listed route pass untouched (a connect that has
+# to succeed before a later call is limited).
+RATE_LIMIT_SKIP = int(os.environ.get("MOCK_RATE_LIMIT_SKIP", "0") or 0)
 RATE_LIMIT_SEEN = {}
 DEVICE_SECRET = "mocksecret0123456789abcdef0123456789abcdef"
 # Accounts credential, as the contract pins it: a device is approved with both
@@ -492,7 +495,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in RATE_LIMIT_PATHS:
             return False
         RATE_LIMIT_SEEN[self.path] = RATE_LIMIT_SEEN.get(self.path, 0) + 1
-        if RATE_LIMIT_FIRST and RATE_LIMIT_SEEN[self.path] > RATE_LIMIT_FIRST:
+        if RATE_LIMIT_SEEN[self.path] <= RATE_LIMIT_SKIP:
+            return False
+        if RATE_LIMIT_FIRST and RATE_LIMIT_SEEN[self.path] - RATE_LIMIT_SKIP > RATE_LIMIT_FIRST:
             return False
         if RATE_LIMIT_HEADER_ONLY:
             body = json.dumps({"error": "slow_down"}).encode()

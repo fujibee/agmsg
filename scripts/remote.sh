@@ -804,6 +804,7 @@ _remote_http_get_json() {
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
+    printf 'dump-header = "%s"\n' "$(_remote_curl_path "$work_dir/headers")"
   } > "$cfg"
   _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '%s' "$_REMOTE_AUTH_STOP_CODE"; return 0; }
   # Same reason as the POST helper: discarding stderr leaves "000" as the only
@@ -825,6 +826,7 @@ _remote_http_get_json() {
   if [ "$curl_status" -ne 0 ] && [ -s "$curl_err" ]; then
     cat "$curl_err" >&2 || true
   fi
+  _remote_note_retry_after "$curl_output" "$work_dir/headers" "$out_file"
   rm -rf "$work_dir"
   trap - EXIT INT TERM
   printf '%s' "$curl_output"
@@ -896,11 +898,7 @@ _remote_http_json_call() {
   # A 429's wait is the Retry-After HEADER (delta-seconds or an HTTP date); a server may send nothing
   # else (an edge never has the agmsg body). It is put where every caller already reads the wait, the
   # body's retry_after_s, and wins over the body's own number.
-  if [ "$curl_output" = "429" ] && [ -f "$work_dir/headers" ]; then
-    local ra_seconds
-    ra_seconds="$(_remote_retry_after_header "$work_dir/headers")"
-    [ -z "$ra_seconds" ] || printf '{"error":"rate_limited","retry_after_s":%s}' "$ra_seconds" > "$out_file" 2>/dev/null || true
-  fi
+  _remote_note_retry_after "$curl_output" "$work_dir/headers" "$out_file"
   if [ "$curl_status" -ne 0 ] && [ -s "$curl_err" ]; then
     cat "$curl_err" >&2 || true
   fi
@@ -932,6 +930,15 @@ _remote_retry_after_header() {
   [ "$seconds" -ge 1 ] || seconds=1
   [ "$seconds" -le 3600 ] || seconds=3600
   printf '%s' "$seconds"
+}
+
+# _remote_note_retry_after <http-code> <header-file> <body-file>: on a 429 whose headers name a wait,
+# puts it where every caller reads the wait, the body's retry_after_s (the header wins).
+_remote_note_retry_after() {
+  local ra_seconds
+  [ "$1" = "429" ] && [ -f "$2" ] || return 0
+  ra_seconds="$(_remote_retry_after_header "$2")"
+  [ -z "$ra_seconds" ] || printf '{"error":"rate_limited","retry_after_s":%s}' "$ra_seconds" > "$3" 2>/dev/null || true
 }
 
 # A 429 is asked about again a few times with a growing wait, and then stated, never read as
@@ -1358,8 +1365,25 @@ _remote_escrow_send_epoch() {
         echo "agmsg: fetch it with: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
       fi
       return 1 ;;
-    *) _remote_escrow_error "$code" "$out" "the server did not accept the team key"; rm -f "$out"; return 1 ;;
+    *)
+      _remote_escrow_note_wait "$code" "$out"
+      _remote_escrow_error "$code" "$out" "the server did not accept the team key"; rm -f "$out"; return 1 ;;
   esac
+}
+
+# The server's wait after a 429, carried to the caller that schedules the next try (escrow-sync prints
+# it for the engine). Set to nothing at the start of every escrow-sync.
+_REMOTE_ESCROW_RETRY_AFTER=""
+# One line on stdout, read by the engine that runs escrow-sync: the wait the server asked for.
+_remote_escrow_say_wait() {
+  [ -z "$_REMOTE_ESCROW_RETRY_AFTER" ] || printf 'retry-after %s\n' "$_REMOTE_ESCROW_RETRY_AFTER"
+}
+_remote_escrow_note_wait() {
+  local wait
+  [ "$1" = "429" ] || return 0
+  wait="$(_remote_device_field "$(cat "$2" 2>/dev/null || true)" '$.retry_after_s')"
+  case "$wait" in ''|*[!0-9]*) return 0 ;; esac
+  _REMOTE_ESCROW_RETRY_AFTER="$wait"
 }
 
 # _remote_escrow_server_epoch <address> <remote-team-id>
@@ -1370,7 +1394,7 @@ _remote_escrow_server_epoch() {
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
   code="$(_remote_http_get_json_retrying "${1%/}/v1/keys/bundle" "$2" "$resp")" || code="000"
   if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then rm -f "$resp"; echo 0; return 0; fi
-  if [ "$code" != "200" ]; then rm -f "$resp"; return 1; fi
+  if [ "$code" != "200" ]; then _remote_escrow_note_wait "$code" "$resp"; rm -f "$resp"; return 1; fi
   last="$(_remote_device_field "$(cat "$resp")" '$.epochs[#-1]')"
   rm -f "$resp"
   case "$last" in ''|*[!0-9]*) return 1 ;; esac
@@ -2875,9 +2899,10 @@ cmd_escrow_sync() {
   # A team that holds its own key (the server was never given epoch 1) has no
   # copy to keep in step, and nothing is sent for it.
   server_epoch="$(_remote_escrow_server_epoch "$endpoint" "$remote_team_id")" || {
-    echo "agmsg: could not ask the server about the team key; nothing was sent and this will be tried again." >&2; exit 1; }
+    _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; nothing was sent and this will be tried again." >&2; exit 1; }
   [ "$server_epoch" -gt 0 ] || exit 0
   _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
+    _remote_escrow_say_wait
     echo "agmsg: the server's copy of the team key could not be updated; queued messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-sync $(agmsg_shq "$team")" >&2; exit 1; }
 }
 

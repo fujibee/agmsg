@@ -4395,7 +4395,9 @@ export const EXIT_ONCE_TIMEOUT = 14;
 const SYNC_CONFIG_MISSING = "sync-config-missing";
 export const KEY_IMPORT_REQUIRED = "key-import-required";
 
-export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn) {
+// `report` (optional) receives `retryAfterS` when escrow-sync printed a 'retry-after <s>' line: the wait
+// the server asked for after a 429, which the caller's retry schedule must not undercut.
+export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn, report = {}) {
   return new Promise((resolveStatus) => {
     const childEnvironment = { ...process.env };
     for (const key of Object.keys(childEnvironment)) {
@@ -4405,8 +4407,15 @@ export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall =
       ...(fetchNewer ? ["--fetch"] : [])];
     let child;
     try {
-      child = spawnCall("bash", args, { stdio: ["ignore", "ignore", "inherit"], env: childEnvironment, windowsHide: true });
+      child = spawnCall("bash", args, { stdio: ["ignore", "pipe", "inherit"], env: childEnvironment, windowsHide: true });
     } catch { resolveStatus(1); return; }
+    let said = "";
+    child.stdout?.on?.("data", (chunk) => { if (said.length < 4096) said += String(chunk); });
+    child.stdout?.on?.("error", () => {});
+    child.on?.("close", () => {
+      const match = /^retry-after (\d{1,4})$/mu.exec(said);
+      if (match) report.retryAfterS = Number(match[1]);
+    });
     const timer = setTimeout(() => { try { child.kill?.(); } catch { /* gone */ } }, 120000);
     child.on?.("error", () => { clearTimeout(timer); resolveStatus(1); });
     child.on?.("close", (code) => { clearTimeout(timer); resolveStatus(code ?? 1); });
@@ -4447,7 +4456,7 @@ export async function runLoop(config, options, dependencies = {}) {
   const scriptsRoot = dependencies.scriptsRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const restartCall = dependencies.restartCall ?? restartAfterStandDown;
   const escrowSyncCall = dependencies.escrowSyncCall ??
-    ((team, fetchNewer) => runEscrowSync(team, scriptsRoot, fetchNewer));
+    ((team, fetchNewer, report) => runEscrowSync(team, scriptsRoot, fetchNewer, spawn, report));
   const loadConfigCall = dependencies.loadConfigCall ?? loadConfig;
   const KEY_FETCH_LIMIT = 40;
   const KEY_FETCH_WAIT_MS = 3000;
@@ -4533,7 +4542,8 @@ export async function runLoop(config, options, dependencies = {}) {
         const seen = config.age_v1_runtime_history?.length ?? 0;
         const pending = escrowEpochsSeen === null ? seen > 0 : seen !== escrowEpochsSeen;
         if (pending && (escrowRetry === null || clockMsCall() >= escrowRetry.notBefore)) {
-          const status = await escrowSyncCall(config.local_team, false);
+          const asked = {};
+          const status = await escrowSyncCall(config.local_team, false, asked);
           try { await eventCall("escrow.sync", { status }); } catch { /* best-effort */ }
           if (status === 0 || status === ESCROW_SYNC_INSTALLED) {
             escrowEpochsSeen = seen;
@@ -4543,7 +4553,10 @@ export async function runLoop(config, options, dependencies = {}) {
             // Never given up: other machines need this key to read new messages, so the next cycle
             // after the wait asks again, doubling to the cap. `status` says it while it keeps failing.
             const attempts = (escrowRetry?.attempts ?? 0) + 1;
-            const waitMs = Math.min(ESCROW_RETRY_CAP_MS, ESCROW_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 20));
+            // The server's own wait is a minimum, within the same 15 min cap as every background wait.
+            const askedMs = Number.isFinite(asked.retryAfterS) ? asked.retryAfterS * 1000 : 0;
+            const waitMs = Math.min(ESCROW_RETRY_CAP_MS,
+              Math.max(ESCROW_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 20), askedMs));
             escrowRetry = { attempts, notBefore: clockMsCall() + waitMs };
             await escrowPendingCall(config.local_team, {
               attempts, at: nowCall(), retry_at: new Date(clockMsCall() + waitMs).toISOString(),

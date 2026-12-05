@@ -1152,3 +1152,29 @@ count_subcommand() { grep -cx "$1" "$BATS_TEST_TMPDIR/subcommands.log" || true; 
   run bash "$SCRIPTS/remote.sh" fetch plain
   [ "$(count_subcommand escrow-install)" = 0 ]
 }
+
+@test "escrow sync: a 429 from the key route hands the server's wait to the engine that schedules the next try" {
+  skip_if_no_age
+  # The connect's own publish passes; the later one is limited, with the cloud's header-only shape and
+  # a wait of 600 s, which the engine must not undercut.
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_RATE_LIMIT_PATHS=/v1/keys/epochs MOCK_RATE_LIMIT_SKIP=1 \
+    MOCK_RATE_LIMIT_HEADER_ONLY=1 MOCK_RATE_LIMIT_RETRY_AFTER=600
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash -c 'bash "$1/remote.sh" escrow-sync testteam 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 1 ]
+  [ "$output" = "retry-after 600" ]
+}
+
+@test "escrow sync: a failure with no wait named prints no wait line" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_RATE_LIMIT_PATHS=/v1/keys/epochs MOCK_RATE_LIMIT_SKIP=1 \
+    MOCK_RATE_LIMIT_BARE=1 MOCK_RATE_LIMIT_NO_WAIT=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash -c 'bash "$1/remote.sh" escrow-sync testteam 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
