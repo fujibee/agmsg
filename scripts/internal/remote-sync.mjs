@@ -9,6 +9,8 @@ import { unsentCount } from "./fetch-status.mjs";
 import process from "node:process";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmdirSync,
   rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -1903,9 +1905,158 @@ function withRoundTrip(signal) {
   return AbortSignal.any([signal, roundTrip.controller.signal]);
 }
 
+// ---- the proxy named by the environment ------------------------------------
+//
+// The data plane keeps node:https/node:http, so an encoded response is refused
+// before anything is decoded (fetch would feed a decoder what had already
+// arrived). Node's own https client does not take HTTPS_PROXY, so the proxy is
+// applied here, by the same rules the global fetch applies when
+// NODE_USE_ENV_PROXY is set: HTTPS_PROXY/https_proxy for https targets,
+// HTTP_PROXY/http_proxy for http targets, NO_PROXY/no_proxy to bypass. An https
+// target is reached by a CONNECT tunnel we open ourselves; an http target is
+// sent to the proxy as an absolute-URI request.
+//
+// Exactly which rules (measured against Node 24's fetch, which the token module
+// uses): only when NODE_USE_ENV_PROXY is 1/true; https targets read
+// https_proxy, then HTTPS_PROXY; http targets read http_proxy, then HTTP_PROXY
+// (the lower-case name wins, as in fetch); ALL_PROXY is not read by either;
+// NO_PROXY/no_proxy is read as a comma or space list of `*`, `host`, `.suffix`,
+// `*.suffix`, and any of those with `:port`, including a bracketed or bare
+// IPv6 address. Where fetch rejects an unusable value by ending the process at
+// start, the data plane stops the request with an error that names the
+// variable (never its value). A proxy address is http:// or https:// (no
+// scheme means http://).
+function envValue(...names) {
+  for (const name of names) {
+    const value = process.env[name];
+    if (value !== undefined && value !== "") return { name, value };
+  }
+  return null;
+}
+
+function bareHost(hostname) { return hostname.toLowerCase().replace(/^\[|\]$/gu, ""); }
+function authorityOf(hostname, port) {
+  const host = bareHost(hostname);
+  return `${host.includes(":") ? `[${host}]` : host}:${port}`;
+}
+
+function bypassesProxy(target) {
+  const found = envValue("NO_PROXY", "no_proxy");
+  if (found === null) return false;
+  const port = target.port || (target.protocol === "https:" ? "443" : "80");
+  const host = bareHost(target.hostname);
+  for (const raw of found.value.toLowerCase().split(/[,\s]+/u)) {
+    if (raw === "") continue;
+    if (raw === "*") return true;
+    let entry = raw; let entryPort;
+    const bracketed = /^\[([^\]]*)\](?::(\d+))?$/u.exec(raw);
+    if (bracketed) { entry = bracketed[1]; entryPort = bracketed[2]; }
+    else if ((raw.match(/:/gu) ?? []).length === 1) { [entry, entryPort] = raw.split(":"); }
+    if (entryPort !== undefined && entryPort !== "" && entryPort !== port) continue;
+    entry = entry.replace(/^\*?\./u, "");
+    if (entry !== "" && (host === entry || host.endsWith(`.${entry}`))) return true;
+  }
+  return false;
+}
+
+export function proxyFor(target) {
+  if (!["1", "true"].includes(process.env.NODE_USE_ENV_PROXY ?? "")) return null;
+  const found = target.protocol === "https:"
+    ? envValue("https_proxy", "HTTPS_PROXY") : envValue("http_proxy", "HTTP_PROXY");
+  if (found === null || bypassesProxy(target)) return null;
+  let proxy = null;
+  try {
+    proxy = new URL(found.value.includes("://") ? found.value : `http://${found.value}`);
+  } catch { /* named below */ }
+  if (proxy !== null) {
+    // Decode the credentials here, once, so a malformed %-escape is a named
+    // configuration error now and can never throw from a socket callback later.
+    try { decodeURIComponent(proxy.username); decodeURIComponent(proxy.password); } catch { proxy = null; }
+  }
+  if (proxy === null || !["http:", "https:"].includes(proxy.protocol) || proxy.hostname === "") {
+    throw Object.assign(new Error(
+      `${found.name} is not a usable proxy address (use http://host:port or https://host:port); ` +
+      "the request was not sent, and nothing was sent directly instead"), { code: "ERR_PROXY_CONFIG" });
+  }
+  return proxy;
+}
+
+function proxyAuthorization(proxy) {
+  if (proxy.username === "" && proxy.password === "") return {};
+  const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+  return { "Proxy-Authorization": `Basic ${Buffer.from(credentials).toString("base64")}` };
+}
+
+function tunnelRefusal(target, proxy, why, status) {
+  const answer = status === undefined ? why : `proxy answered ${status}`;
+  return Object.assign(new Error(
+    `Failed to establish tunnel to ${authorityOf(target.hostname, target.port || 443)} via ${proxy.host}: ${answer}`),
+    { code: "ERR_PROXY_TUNNEL", proxyStatus: status });
+}
+
+// Opens the CONNECT tunnel and calls back with the TLS-ready raw socket, or
+// with an ERR_PROXY_TUNNEL error that says what the proxy answered.
+function openTunnel(target, proxy, signal, callback) {
+  const port = Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80));
+  const host = bareHost(proxy.hostname);
+  const socket = proxy.protocol === "https:"
+    ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host })
+    : net.connect({ host, port });
+  let settled = false;
+  const finish = (error, value) => {
+    if (settled) return;
+    settled = true;
+    signal?.removeEventListener("abort", onAbort);
+    socket.removeListener("data", onData);
+    socket.removeListener("error", onError);
+    socket.removeListener("close", onClose);
+    if (error) socket.destroy();
+    callback(error, value);
+  };
+  const onAbort = () => finish(signal.reason ?? new Error("aborted"));
+  const onError = (error) => finish(tunnelRefusal(target, proxy, error.code ?? error.message));
+  const onClose = () => finish(tunnelRefusal(target, proxy, "the proxy closed the connection"));
+  let received = Buffer.alloc(0);
+  const onData = (chunk) => {
+    received = Buffer.concat([received, chunk]);
+    const end = received.indexOf("\r\n\r\n");
+    if (end === -1) {
+      if (received.length > 16 * 1024) finish(tunnelRefusal(target, proxy, "the proxy's answer was too long"));
+      return;
+    }
+    const status = Number(/^HTTP\/\d(?:\.\d)? (\d{3})/u.exec(received.subarray(0, end).toString("latin1"))?.[1]);
+    if (!(status >= 200 && status < 300)) { finish(tunnelRefusal(target, proxy, "no valid answer", status || undefined)); return; }
+    const rest = received.subarray(end + 4);
+    if (rest.length) socket.unshift(rest);
+    finish(null, socket);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  socket.on("data", onData);
+  socket.once("error", onError);
+  socket.once("close", onClose);
+  socket.once(proxy.protocol === "https:" ? "secureConnect" : "connect", () => {
+    const authority = authorityOf(target.hostname, target.port || 443);
+    const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`];
+    for (const [name, value] of Object.entries(proxyAuthorization(proxy))) lines.push(`${name}: ${value}`);
+    socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+  });
+}
+
+class TunnelAgent extends https.Agent {
+  constructor(proxy, signal) { super({ keepAlive: false }); this.proxy = proxy; this.signal = signal; }
+  createConnection(options, callback) {
+    const target = new URL(`https://${authorityOf(options.host, options.port)}/`);
+    openTunnel(target, this.proxy, this.signal, (error, socket) => {
+      if (error) { callback(error); return; }
+      const secure = tls.connect({ ...options, socket, servername: options.servername ?? (net.isIP(bareHost(options.host)) ? undefined : bareHost(options.host)) });
+      secure.once("error", () => {});
+      callback(null, secure);
+    });
+  }
+}
+
 export function requestIdentity(url, init = {}) {
   const target = new URL(url);
-  const transport = target.protocol === "https:" ? https : http;
   const signal = withRoundTrip(init.signal ?? AbortSignal.timeout(15_000));
   const headers = { ...init.headers };
   for (const name of Object.keys(headers)) {
@@ -1913,9 +2064,20 @@ export function requestIdentity(url, init = {}) {
   }
   headers["Accept-Encoding"] = "identity";
   return new Promise((resolveResponse, rejectResponse) => {
-    const request = transport.request(target, {
-      method: init.method ?? "GET", headers, signal,
-    }, (response) => {
+    const proxy = proxyFor(target);
+    // An http target sent to an https proxy is an https request to the proxy.
+    const transport = (proxy !== null && target.protocol === "http:" ? proxy.protocol : target.protocol) === "https:" ? https : http;
+    // An https target goes through our own CONNECT tunnel; an http target is
+    // sent to the proxy as an absolute-URI request.
+    let destination = target;
+    const options = { method: init.method ?? "GET", headers, signal };
+    if (proxy !== null && target.protocol === "https:") options.agent = new TunnelAgent(proxy, signal);
+    if (proxy !== null && target.protocol === "http:") {
+      destination = new URL(proxy.origin);
+      options.path = target.href;
+      options.headers = { ...headers, Host: target.host, ...proxyAuthorization(proxy) };
+    }
+    const request = transport.request(destination, options, (response) => {
       const encoding = response.headers["content-encoding"];
       if (encoding !== undefined && String(encoding).trim().toLowerCase() !== "identity") {
         response.destroy();
@@ -1953,7 +2115,9 @@ export function requestIdentity(url, init = {}) {
     // Preserve fetch's public transport-error shape while retaining the native
     // diagnosis in cause for sync status and TLS troubleshooting (#726/#744).
     request.once("error", (error) => rejectResponse(signal.aborted
-      ? signal.reason : new TypeError("fetch failed", { cause: error })));
+      ? signal.reason : error?.code === "ERR_PROXY_TUNNEL"
+        ? Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${error.proxyStatus ? ` (proxy answered ${error.proxyStatus})` : ""}`, { cause: error }), { code: "ERR_PROXY_TUNNEL" })
+        : new TypeError("fetch failed", { cause: error })));
     try { request.end(init.body); } catch (error) {
       request.destroy();
       rejectResponse(error);
