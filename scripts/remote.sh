@@ -1390,15 +1390,24 @@ _remote_escrow_note_wait() {
 # Prints how many epochs the server holds for the team (0 when none).
 # Returns 1 when the server could not be asked.
 _remote_escrow_server_epoch() {
+  _remote_escrow_query_epoch "$@" || return 1
+  printf '%s\n' "$_REMOTE_ESCROW_EPOCH"
+}
+
+# The same question with its answer in _REMOTE_ESCROW_EPOCH instead of on stdout, so a caller that
+# must keep what the query learned (the server's wait after a 429) can run it in its own shell.
+_REMOTE_ESCROW_EPOCH=""
+_remote_escrow_query_epoch() {
   local resp code last
+  _REMOTE_ESCROW_EPOCH=""
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
   code="$(_remote_http_get_json_retrying "${1%/}/v1/keys/bundle" "$2" "$resp")" || code="000"
-  if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then rm -f "$resp"; echo 0; return 0; fi
+  if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then rm -f "$resp"; _REMOTE_ESCROW_EPOCH=0; return 0; fi
   if [ "$code" != "200" ]; then _remote_escrow_note_wait "$code" "$resp"; rm -f "$resp"; return 1; fi
   last="$(_remote_device_field "$(cat "$resp")" '$.epochs[#-1]')"
   rm -f "$resp"
   case "$last" in ''|*[!0-9]*) return 1 ;; esac
-  echo "$last"
+  _REMOTE_ESCROW_EPOCH="$last"
 }
 
 # _remote_escrow_open_bundle <team> <origin> <address> <remote-team-id> <out-file>
@@ -2884,8 +2893,9 @@ cmd_escrow_sync() {
     local_epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
     case "$local_epoch" in ''|*[!0-9]*) echo "agmsg: this machine's key state is not readable; the paused messages are kept." >&2; exit 1 ;; esac
     local_epoch=$((local_epoch + 1))
-    server_epoch="$(_remote_escrow_server_epoch "$endpoint" "$remote_team_id")" || {
-      echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; exit 1; }
+    _remote_escrow_query_epoch "$endpoint" "$remote_team_id" || {
+      _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; exit 1; }
+    server_epoch="$_REMOTE_ESCROW_EPOCH"
     if [ "$server_epoch" -gt "$local_epoch" ]; then
       echo "agmsg: another machine rotated the team key; installing the new key. Queued messages are kept and will be sent under it." >&2
       _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" >/dev/null || {
@@ -2898,8 +2908,9 @@ cmd_escrow_sync() {
   fi
   # A team that holds its own key (the server was never given epoch 1) has no
   # copy to keep in step, and nothing is sent for it.
-  server_epoch="$(_remote_escrow_server_epoch "$endpoint" "$remote_team_id")" || {
+  _remote_escrow_query_epoch "$endpoint" "$remote_team_id" || {
     _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; nothing was sent and this will be tried again." >&2; exit 1; }
+  server_epoch="$_REMOTE_ESCROW_EPOCH"
   [ "$server_epoch" -gt 0 ] || exit 0
   _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
     _remote_escrow_say_wait

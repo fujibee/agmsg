@@ -1178,3 +1178,20 @@ count_subcommand() { grep -cx "$1" "$BATS_TEST_TMPDIR/subcommands.log" || true; 
   [ "$status" -eq 1 ]
   [ -z "$output" ]
 }
+
+@test "escrow sync: a 429 on the epoch query (GET keys/bundle) hands the server's wait to the engine too" {
+  skip_if_no_age
+  # The routes the connect uses pass (SKIP); the sync's own epoch query is limited, header only, 600 s.
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_RATE_LIMIT_PATHS=/v1/keys/bundle MOCK_RATE_LIMIT_SKIP=1 \
+    MOCK_RATE_LIMIT_HEADER_ONLY=1 MOCK_RATE_LIMIT_RETRY_AFTER=600
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash -c 'bash "$1/remote.sh" escrow-sync testteam 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 1 ]
+  [ "$output" = "retry-after 600" ]
+  # The --fetch form asks the same question and says the same.
+  run bash -c 'bash "$1/remote.sh" escrow-sync testteam --fetch 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 1 ]
+  [ "$output" = "retry-after 600" ]
+}
