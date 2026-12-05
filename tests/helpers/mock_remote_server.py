@@ -206,6 +206,8 @@ def ed25519_verify(public_key_b64url, message, signature_b64url):
     except Exception:
         return False
 
+EXPIRED_DEVICE_CODES = set()
+ISSUED_DEVICE_CODES = []
 DEVICE_STATE = {"codes": 0, "polls": 0, "activations": 0, "bad_activations": 0, "failed_activations": 0,
                 "last_code_body": None}
 
@@ -614,6 +616,11 @@ class Handler(BaseHTTPRequestHandler):
             DEVICE_PENDING = 0
             self._send_json(200, {"approved": True})
             return
+        if self.path == "/_test/device-expire":
+            # Every device code issued so far is answered as expired.
+            EXPIRED_DEVICE_CODES.update(ISSUED_DEVICE_CODES)
+            self._send_json(200, {"expired": len(EXPIRED_DEVICE_CODES)})
+            return
         if self.path.startswith("/_test/features"):
             FEATURES = [f for f in self.path.partition("?value=")[2].split(",") if f]
             self._send_json(200, {"features": FEATURES})
@@ -1001,8 +1008,10 @@ class Handler(BaseHTTPRequestHandler):
             if "device_id" not in body:
                 ESCROW["device_pubkey"] = body["device_recipient"]
                 AUTHZ["sign_key"] = body["device_sign_key"]
+            issued = "mockdevicecode-%d" % DEVICE_STATE["codes"]
+            ISSUED_DEVICE_CODES.append(issued)
             response = {
-                "device_code": "mockdevicecode",
+                "device_code": issued,
                 "user_code": "ABCD-2345",
                 "verification_uri": "http://approve.example/device",
                 "expires_in": 60,
@@ -1014,6 +1023,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/v1/device/token":
             DEVICE_STATE["polls"] += 1
+            try:
+                polled = json.loads(raw).get("device_code", "")
+            except Exception:
+                polled = ""
+            DEVICE_STATE["last_polled_code"] = polled
+            if polled in EXPIRED_DEVICE_CODES:
+                self._send_json(400, {"error": "expired_token"})
+                return
             if DEVICE_ERROR:
                 self._send_json(400, {"error": DEVICE_ERROR})
                 return
