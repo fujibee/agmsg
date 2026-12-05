@@ -64,3 +64,12 @@ agmsg_daemon_env_load() {   # <install-root>
   done < "$file"
   return 0
 }
+
+# The names (never the values) of the allowed variables this process has set, space-separated.
+agmsg_daemon_env_names() {
+  local name out=""
+  for name in $_AGMSG_DAEMON_ENV_NAMES; do
+    [ -z "${!name+x}" ] || out="${out:+$out }$name"
+  done
+  printf '%s' "$out"
+}

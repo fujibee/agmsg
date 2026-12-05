@@ -894,6 +894,66 @@ EOF
   [ ! -f "$fake/run/down/agmsgd.json" ]
 }
 
+@test "agmsg_install_restart_daemon: an old agmsgd that is still stopping is waited for, so the new start finds the install free" {
+  local fns fake="$FAKE_HOME/fake-skill-stopping"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',5); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('stopping');"
+  fns="$(_install_fns)"
+  cat > "$fake/scripts/daemon.sh" <<EOF
+#!/usr/bin/env bash
+sqlite3 "$fake/run/install.db" "SELECT state FROM daemon_owner;" > "$fake/seen-state"
+echo "agmsg daemon start: running"
+EOF
+  chmod +x "$fake/scripts/daemon.sh"
+  ( sleep 2; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none';" ) 3>&- &
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  [ "$(cat "$fake/seen-state")" = none ]
+}
+
+@test "agmsg_install_restart_daemon: a start that was not ready in time is tried once more, and a second success leaves no down record" {
+  local fns fake="$FAKE_HOME/fake-skill-slow"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',9); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  cat > "$fake/scripts/daemon.sh" <<EOF
+#!/usr/bin/env bash
+n=0; [ -f "$fake/tries" ] && n="\$(cat "$fake/tries")"
+n=\$((n + 1)); printf '%s\n' "\$n" > "$fake/tries"
+if [ "\$n" = 1 ]; then
+  echo "agmsg daemon start: did not become ready in time -- check 'agmsg daemon status'" >&2
+  exit 1
+fi
+echo "agmsg daemon start: running"
+EOF
+  chmod +x "$fake/scripts/daemon.sh"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$fake/tries")" = 2 ]
+  [ "${output#*trying once more}" != "$output" ]
+  [ "${output#*did not start after the update}" = "$output" ]
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "agmsg_install_restart_daemon: a start that is never ready is tried twice and then recorded down with the recovery command" {
+  local fns fake="$FAKE_HOME/fake-skill-never"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',2); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  cat > "$fake/scripts/daemon.sh" <<EOF
+#!/usr/bin/env bash
+n=0; [ -f "$fake/tries" ] && n="\$(cat "$fake/tries")"
+printf '%s\n' "\$((n + 1))" > "$fake/tries"
+echo "agmsg daemon start: did not become ready in time -- check 'agmsg daemon status'" >&2
+exit 1
+EOF
+  chmod +x "$fake/scripts/daemon.sh"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$(cat "$fake/tries")" = 2 ]
+  [ "${output#*agmsgd did not start after the update; run:}" != "$output" ]
+}
+
 @test "agmsg_install_restart_daemon: a permanent failure (no usable Node) is NOT retried" {
   local fns fake="$FAKE_HOME/fake-skill2"
   mkdir -p "$fake/run" "$fake/scripts"

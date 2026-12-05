@@ -1149,7 +1149,12 @@ cmd_start() {
     else
       # On a Muse VM the shell has the egress proxy and CA variables and the runtime
       # hook that restarts agmsgd does not: remember the shell's, hand them on.
-      if _is_muse_host; then agmsg_daemon_env_load "$SKILL_DIR"; fi
+      if _is_muse_host; then
+        agmsg_daemon_env_load "$SKILL_DIR"
+        # Which proxy/CA variables this start hands agmsgd (names only), so `daemon status`
+        # can say what the running one was started with.
+        { printf '%s\n' "$(agmsg_daemon_env_names)" > "$SKILL_DIR/run/agmsgd-started-env"; } 2>/dev/null || true
+      fi
       _start_unregistered_launcher
     fi
     ready_rc=0
@@ -1264,6 +1269,15 @@ cmd_status() {
     down_notice_list 2>/dev/null | awk -F'\t' '$1 == "agmsgd"' | _down_notice_text
   fi
   if [ "$json" != true ] && _muse_old_unit_registered; then _muse_old_unit_note; fi
+  if [ "$json" != true ] && _is_muse_host && [ -f "$SKILL_DIR/run/agmsgd-started-env" ]; then
+    local started_env=""
+    IFS= read -r started_env < "$SKILL_DIR/run/agmsgd-started-env" || true
+    if [ -n "$started_env" ]; then
+      echo "agmsgd was last started with these proxy/CA variables (names only): $started_env"
+    else
+      echo "agmsgd was last started with no proxy/CA variables; its requests go out directly (run agmsg daemon start from a shell that has them, then agmsg daemon stop and start)"
+    fi
+  fi
   local owner_tables
   # Only a database that answers and has no daemon_owner table is "not in use
   # yet"; a query that fails (corrupt, locked) falls through to the normal

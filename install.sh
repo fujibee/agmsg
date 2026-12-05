@@ -505,9 +505,18 @@ agmsg_install_restart_daemon() {   # <skill_dir>
   # Tells the "stopped while enabled" warning that this gap is the update's own
   # restart. It expires by age, so a killed update cannot silence it for good.
   date +%s > "$skill/run/agmsgd-updating" 2>/dev/null || true
-  while [ "$waited" -lt 25 ]; do
+  # The old agmsgd is gone when its record says none: "ready" (it has not noticed the new
+  # files yet; up to 25 s) and "stopping" (it noticed and is ending its engines; up to 30 s
+  # more) both mean it still holds the install. Starting while it was "stopping" made the new
+  # one wait out its own timeout against a process that was about to exit (Muse, rc.11 walk).
+  local stopping_waited=0
+  while :; do
     state="$(sqlite3 "$db" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
-    [ "$state" = ready ] || break
+    case "$state" in
+      ready) [ "$waited" -lt 25 ] || break ;;
+      stopping) [ "$stopping_waited" -lt 30 ] || break; stopping_waited=$((stopping_waited + 1)) ;;
+      *) break ;;
+    esac
     waited=$((waited + 1))
     sleep 1
   done
@@ -527,6 +536,25 @@ agmsg_install_restart_daemon() {   # <skill_dir>
         printf '%s\n' "$start_output" >&2
         echo "  ~ the install operation lock was busy; trying once more" >&2
         sleep 2
+        start_rc=0
+        start_output="$(bash "$skill/scripts/daemon.sh" start --only-if-op-gen "$op_gen" 2>&1)" || start_rc=$?
+        ;;
+    esac
+  fi
+  # The old agmsgd can still be on its way out when the first start gives up (a slow stop):
+  # one more start, after waiting out a record that still says "stopping".
+  if [ "$start_rc" -ne 0 ]; then
+    case "$start_output" in
+      *"did not become ready in time"*)
+        printf '%s\n' "$start_output" >&2
+        echo "  ~ agmsgd was not ready in time (the previous one may have been shutting down); trying once more" >&2
+        stopping_waited=0
+        while [ "$stopping_waited" -lt 30 ]; do
+          state="$(sqlite3 "$db" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
+          [ "$state" = stopping ] || break
+          stopping_waited=$((stopping_waited + 1))
+          sleep 1
+        done
         start_rc=0
         start_output="$(bash "$skill/scripts/daemon.sh" start --only-if-op-gen "$op_gen" 2>&1)" || start_rc=$?
         ;;

@@ -178,6 +178,20 @@ mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
   [ "$status" -ne 0 ]
 }
 
+@test "daemon status on Muse says which proxy/CA variables the last start handed agmsgd, names only" {
+  as_muse
+  stub_launcher
+  run env "${proxy_env[@]}" bash "$DAEMON" start
+  [ "$(cat "$TEST_SKILL_DIR/run/agmsgd-started-env")" = "HTTPS_PROXY NO_PROXY SSL_CERT_FILE" ]
+  run bash "$DAEMON" status
+  case "$output" in *"last started with these proxy/CA variables (names only): HTTPS_PROXY NO_PROXY SSL_CERT_FILE"*) ;; *) echo "$output" >&2; return 1 ;; esac
+  case "$output" in *secret*|*proxy.invalid*|*/etc/ssl*) return 1 ;; esac
+  rm -f "$TEST_SKILL_DIR/run/agmsgd-env"
+  run env "${no_proxy_env[@]}" bash "$DAEMON" start
+  run bash "$DAEMON" status
+  case "$output" in *"last started with no proxy/CA variables"*) ;; *) echo "$output" >&2; return 1 ;; esac
+}
+
 # -- a system service left by an older agmsg ----------------------------------------------------
 
 # A registered root system unit on a Linux that has systemd (fake uname and systemctl).
