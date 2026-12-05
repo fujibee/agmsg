@@ -107,10 +107,10 @@ section_of() {
   grep -Fq 'scripts/muse-hook.sh install' "$out"
 }
 
-@test "always-on: claude-code on a claude-code-remote host starts agmsgd each session and backs up" {
+@test "always-on: claude-code on a claude-code-remote host starts agmsgd each turn and backs up" {
   local out
   out="$(render_type claude-code)"
-  grep -Fq 'agmsg daemon start` first in every session' "$out"
+  grep -Fq 'agmsg daemon start` first in every turn' "$out"
   grep -Fq 'claude-code-remote/backup.sh' "$out"
   grep -Fq 'never `remote.sh sync start`' "$out"
 }
