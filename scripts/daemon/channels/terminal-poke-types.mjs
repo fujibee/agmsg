@@ -67,6 +67,12 @@ export function hasVerifiedInputBox(installRoot, type) {
   return typeConfGet(installRoot, type, "input_prompt_marker", "") !== "";
 }
 
+// A type woken by its own runtime hook or routine (muse): there is no pane to
+// poke by design, so status says so instead of reporting a missing check.
+export function isHookWoken(installRoot, type) {
+  return typeConfGet(installRoot, type, "wake", "") === "hook";
+}
+
 export function pokeNudgeText(installRoot, type, cmdName) {
   const override = typeConfGet(installRoot, type, "poke_nudge", "");
   if (override) return override;

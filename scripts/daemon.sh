@@ -1275,7 +1275,7 @@ cmd_status() {
     if [ -n "$started_env" ]; then
       echo "agmsgd was last started with these proxy/CA variables (names only): $started_env"
     else
-      echo "agmsgd was last started with no proxy/CA variables; its requests go out directly (run agmsg daemon start from a shell that has them, then agmsg daemon stop and start)"
+      echo "agmsgd was last started with no proxy/CA variables; no proxy variables were handed on (run agmsg daemon start from a shell that has them, then agmsg daemon stop and start)"
     fi
   fi
   local owner_tables
