@@ -67,9 +67,31 @@ export function hasVerifiedInputBox(installRoot, type) {
   return typeConfGet(installRoot, type, "input_prompt_marker", "") !== "";
 }
 
-// A type woken by its own runtime hook or routine (muse): there is no pane to
-// poke by design, so status says so instead of reporting a missing check.
+// An agent woken by its own runtime hook or routine has no pane to poke by
+// design (muse, grokbot, dots). It is decided per install from the recorded
+// terminal (run/install-terminal; terminal.conf wake=hook), because the same
+// agent type (grok-build) is pokeable in a real terminal such as tmux. A type
+// may also carry the mark itself (muse), used when no terminal is recorded.
 export function isHookWoken(installRoot, type) {
+  let recorded = "";
+  try {
+    recorded = readFileSync(join(installRoot, "run", "install-terminal"), "utf8").split(/\r?\n/)[0].trim();
+  } catch {
+    // No record: fall through to the type's own mark.
+  }
+  if (/^[a-z0-9_-]+$/.test(recorded)) {
+    const key = `terminal\u0000${installRoot}\u0000${recorded}`;
+    if (!cache.has(key)) {
+      let fields = Object.create(null);
+      try {
+        fields = parseTypeConf(readFileSync(join(installRoot, "scripts", "drivers", "terminals", recorded, "terminal.conf"), "utf8"));
+      } catch {
+        // Unknown terminal: no mark.
+      }
+      cache.set(key, fields);
+    }
+    if (cache.get(key).wake === "hook") return true;
+  }
   return typeConfGet(installRoot, type, "wake", "") === "hook";
 }
 
