@@ -6463,7 +6463,7 @@ _remote_device_module() {
 # first nonce. The server sends no credential here: the token is bought afterwards with the
 # nonce, through the token module. Nothing local changes in this function.
 _remote_device_flow_run() {
-  local origin="${1%/}" what="$2" body="$3" allow_resume="${4:-0}" out code doc err uri complete_uri user_code device_code interval expires deadline pollbody resumed=0 rec="${REMOTE_DEVICE_GRANT_FILE:-}"
+  local origin="${1%/}" what="$2" body="$3" allow_resume="${4:-0}" out code doc err uri complete_uri user_code device_code interval expires deadline pollbody resumed=0 transient=0 last_transient="" rec="${REMOTE_DEVICE_GRANT_FILE:-}"
   REMOTE_DEVICE_ID=""
   REMOTE_DEVICE_NONCE=""
   REMOTE_DEVICE_DATA_PLANE_URL=""
@@ -6581,9 +6581,21 @@ _remote_device_flow_run() {
         fi
         echo "agmsg: the approval expired; run the command again for a new code. Nothing was changed" >&2; return 1 ;;
       *)
-        if [ "$code" != "000" ]; then
-          rm -f "$out" "$pollbody"
-          if [ "$resumed" -eq 1 ]; then
+        # On a resumed poll only a definitive refusal ends the saved request: a JSON error answer on a 4xx
+        # (other than 429). A 429, a 5xx, a body that is not JSON, or no answer at all says nothing about
+        # the grant: it is kept and asked again, more slowly.
+        if [ "$resumed" -eq 1 ]; then
+          case "$code" in
+            429) transient=1 ;;
+            4??) if [ -n "$err" ]; then transient=0; else transient=1; fi ;;
+            *) transient=1 ;;
+          esac
+          if [ "$transient" -eq 1 ]; then
+            last_transient="${code:-000}"
+            [ "$interval" -ge 30 ] || interval=$(( interval * 2 > 30 ? 30 : interval * 2 ))
+            [ "$interval" -gt 0 ] || interval=5
+          else
+            rm -f "$out" "$pollbody"
             # A grant that was approved but already consumed (or is gone) cannot be collected again. A server
             # route that gives the device id back on proof of possession of this machine's keys belongs here:
             # when _remote_device_recover_by_proof answers, the approval is not asked for again.
@@ -6593,13 +6605,22 @@ _remote_device_flow_run() {
             echo "agmsg: the approval request an earlier run opened can no longer be used (HTTP $code${err:+, $err}); asking for a new one." >&2
             return 3
           fi
+        elif [ "$code" != "000" ]; then
           _remote_say_server_message "$doc"
+          rm -f "$out" "$pollbody"
           echo "agmsg: the server refused the approval (HTTP $code${err:+, $err}); nothing was changed" >&2
           return 1
         fi ;;
     esac
     if [ "$(date +%s)" -ge "$deadline" ]; then
       rm -f "$out" "$pollbody"
+      if [ "$resumed" -eq 1 ] && [ -n "$last_transient" ] && [ "$err" != authorization_pending ]; then
+        # The server could not be reached for an answer in time: nothing is known about the grant, so
+        # the saved request stays and the same line, run again, polls it.
+        REMOTE_DEVICE_KEEP_GRANT=1
+        echo "agmsg: the server did not answer about the earlier approval request in time (last answer: HTTP $last_transient); the request is kept. Run the same line again. Nothing was changed" >&2
+        return 1
+      fi
       echo "agmsg: no approval before the code expired; run the command again. Nothing was changed" >&2
       return 1
     fi
@@ -6655,13 +6676,14 @@ _remote_device_flow() {
   k2="$(printf '%s|%s|%s|%s' "$(_remote_device_field "$doc" '$.device_recipient')" "$(_remote_device_field "$doc" '$.device_sign_key')" \
         "$(_remote_device_field "$doc" '$.device_id')" "$(_remote_device_field "$doc" '$.team_ids[0]')" | agmsg_sha1)"
   REMOTE_DEVICE_GRANT_FILE="$CRED_ROOT/device-grant.${k1:0:12}${k2:0:12}"
+  REMOTE_DEVICE_KEEP_GRANT=0
   _remote_device_flow_run "$1" "$2" "$3" 1 || rc=$?
   if [ "$rc" -eq 3 ]; then
     rm -f "$REMOTE_DEVICE_GRANT_FILE"
     rc=0
     _remote_device_flow_run "$1" "$2" "$3" 0 || rc=$?
   fi
-  rm -f "$REMOTE_DEVICE_GRANT_FILE"
+  [ "$REMOTE_DEVICE_KEEP_GRANT" = 1 ] || rm -f "$REMOTE_DEVICE_GRANT_FILE"
   REMOTE_DEVICE_GRANT_FILE=""
   return "$rc"
 }

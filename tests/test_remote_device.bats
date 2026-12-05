@@ -1512,3 +1512,30 @@ _stop_connect() {   # the run is cut off while it waits
   [ -n "$(_grant_records)" ]
   _stop_connect
 }
+
+_resumed_poll_fails_then_approved() {   # <status>
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  _start_waiting_connect
+  _stop_connect
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  curl -sS "$ENDPOINT/_test/device-poll-fail?status=$1&count=2" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "asking for a new one"
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ "$(device_state | jq -r '.last_polled_code')" = "mockdevicecode-1" ]
+  [ "$(device_state | jq -r '.polls')" -ge 4 ]
+  [ -z "$(_grant_records)" ]
+}
+
+@test "device connect: a resumed poll answered with 503 keeps the saved request and waits; the approval is then used, one code in all" {
+  _resumed_poll_fails_then_approved 503
+}
+
+@test "device connect: a resumed poll answered with 429 keeps the saved request and waits; the approval is then used, one code in all" {
+  _resumed_poll_fails_then_approved 429
+}
+
+@test "device connect: the owner approves and the computer is reset at once, with only the first backup: closes with the proof-of-possession recovery" {
+  skip "pending: needs the server's proof-of-possession route and the client for _remote_device_recover_by_proof; the saved request survives only when a backup ran after it was written"
+}

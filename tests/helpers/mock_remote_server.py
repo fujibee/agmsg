@@ -207,6 +207,7 @@ def ed25519_verify(public_key_b64url, message, signature_b64url):
         return False
 
 EXPIRED_DEVICE_CODES = set()
+POLL_FAIL = {"status": 0, "count": 0}
 ISSUED_DEVICE_CODES = []
 DEVICE_STATE = {"codes": 0, "polls": 0, "activations": 0, "bad_activations": 0, "failed_activations": 0,
                 "last_code_body": None}
@@ -615,6 +616,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/_test/device-approve":
             DEVICE_PENDING = 0
             self._send_json(200, {"approved": True})
+            return
+        if self.path.startswith("/_test/device-poll-fail"):
+            # The next <count> token polls are answered with <status> and a body that is not JSON.
+            query = self.path.partition("?")[2]
+            args = dict(p.partition("=")[::2] for p in query.split("&") if p)
+            POLL_FAIL["status"] = int(args.get("status", "503"))
+            POLL_FAIL["count"] = int(args.get("count", "1"))
+            self._send_json(200, dict(POLL_FAIL))
             return
         if self.path == "/_test/device-expire":
             # Every device code issued so far is answered as expired.
@@ -1028,6 +1037,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 polled = ""
             DEVICE_STATE["last_polled_code"] = polled
+            if POLL_FAIL["count"] > 0:
+                POLL_FAIL["count"] -= 1
+                body = b"temporarily unavailable"
+                self.send_response(POLL_FAIL["status"])
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                if POLL_FAIL["status"] == 429:
+                    self.send_header("Retry-After", "1")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if polled in EXPIRED_DEVICE_CODES:
                 self._send_json(400, {"error": "expired_token"})
                 return
