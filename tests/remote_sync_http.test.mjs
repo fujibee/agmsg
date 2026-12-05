@@ -22,12 +22,6 @@ async function localServer(t, handler) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-// fetch (undici) builds its decoder when the headers arrive and feeds it what
-// has already come in, so an encoded response is cancelled after at most the
-// first network chunk, not at zero bytes as the raw request did. The bound is
-// what a refused response may cost; a body larger than it is never decoded.
-const DECODER_BOUND = 64 * 1024;
-
 function decodingProbe(t) {
   const counts = { factories: 0, decoderBytes: 0, responseBytesRead: 0 };
   for (const name of ["createBrotliDecompress", "createGunzip", "createInflate", "createInflateRaw"]) {
@@ -49,6 +43,18 @@ function decodingProbe(t) {
   control.destroy();
   assert.equal(counts.factories, 1);
   counts.factories = 0;
+  const original = http.request;
+  t.mock.method(http, "request", function(url, options, onResponse) {
+    return original.call(this, url, options, (response) => {
+      const read = response.read;
+      response.read = function(...args) {
+        const chunk = read.apply(this, args);
+        if (chunk !== null) counts.responseBytesRead += Buffer.byteLength(chunk);
+        return chunk;
+      };
+      onResponse(response);
+    });
+  });
   return counts;
 }
 
@@ -67,7 +73,7 @@ for (const [name, invoke, path] of [
     });
     await assert.rejects(invoke(url), (error) => /Content-Encoding is not identity/u.test(error.message) && error.retryable === true);
     assert.deepEqual(seen, { url: path, encoding: "identity" });
-    assert.ok(counts.decoderBytes <= DECODER_BOUND, `decoder was fed ${counts.decoderBytes} bytes`);
+    assert.deepEqual(counts, { factories: 0, decoderBytes: 0, responseBytesRead: 0 });
     t.diagnostic(JSON.stringify({ node: process.version, route: name, ...counts }));
   });
 }
@@ -80,7 +86,7 @@ for (const encoding of ["gzip", "deflate", "unknown", "", "identity, br", "ident
       res.end("not compressed data");
     });
     await assert.rejects(requestIdentity(url), /Content-Encoding is not identity/u);
-    assert.ok(counts.decoderBytes <= DECODER_BOUND, `decoder was fed ${counts.decoderBytes} bytes`);
+    assert.deepEqual(counts, { factories: 0, decoderBytes: 0, responseBytesRead: 0 });
   });
 }
 
@@ -130,7 +136,11 @@ for (const status of [300, 301, 302, 303, 304, 307, 308, 399]) {
 for (const code of ["ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "ECONNRESET", "DEPTH_ZERO_SELF_SIGNED_CERT"]) {
   test(`remote transport preserves fetch failure and ${code} diagnosis`, async (t) => {
     const cause = Object.assign(new Error(`native transport ${code}`), { code });
-    t.mock.method(globalThis, "fetch", async () => { throw new TypeError("fetch failed", { cause }); });
+    t.mock.method(http, "request", () => {
+      const outgoing = new EventEmitter();
+      outgoing.end = () => queueMicrotask(() => outgoing.emit("error", cause));
+      return outgoing;
+    });
     await assert.rejects(request({ ...binding, server_url: "http://127.0.0.1:1" }, "/v1/messages"),
       (error) => error instanceof TypeError && error.message === "fetch failed"
         && error.cause === cause && error.retryable === true);
@@ -161,24 +171,4 @@ test("remote HTTP text preserves fetch UTF-8 decoding, including BOM removal", a
   });
   const response = await requestIdentity(url);
   assert.equal(await response.text(), "text\ufffd");
-});
-
-test("an encoded response is cancelled after the headers: a large body is never fed to a decoder", async (t) => {
-  const counts = decodingProbe(t);
-  let sent = 0;
-  const url = await localServer(t, (_req, res) => {
-    res.writeHead(200, { "Content-Encoding": "gzip" });
-    const chunk = Buffer.alloc(16 * 1024, 0x61);
-    const pump = () => {
-      while (sent < 64 * 1024 * 1024) {
-        sent += chunk.length;
-        if (!res.write(chunk)) { res.once("drain", pump); return; }
-      }
-      res.end();
-    };
-    res.on("close", () => { sent = Number.MAX_SAFE_INTEGER; });
-    pump();
-  });
-  await assert.rejects(requestIdentity(url), /Content-Encoding is not identity/u);
-  assert.ok(counts.decoderBytes <= DECODER_BOUND, `decoder was fed ${counts.decoderBytes} bytes`);
 });

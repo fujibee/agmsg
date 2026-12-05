@@ -7,6 +7,10 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { acquireEngineLock, EXIT_SYNC_HELD } from "./engine-lock.mjs";
 import { unsentCount } from "./fetch-status.mjs";
 import process from "node:process";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmdirSync,
   rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -1901,71 +1905,193 @@ function withRoundTrip(signal) {
   return AbortSignal.any([signal, roundTrip.controller.signal]);
 }
 
-// A proxy that will not open the tunnel reaches us from fetch as
-// `fetch failed` over `Request was cancelled.` (code 0); the proxy's answer is
-// two levels down. It is brought up as the code `ERR_PROXY_TUNNEL`, the same
-// name Node's own https client used, with the proxy's status in the message.
-function proxyTunnelRefusal(error) {
-  let current = error;
-  for (let depth = 0; depth < 8 && current; depth += 1, current = current.cause) {
-    const message = typeof current.message === "string" ? current.message : "";
-    const refused = /Proxy response \((\d{3})\) !== 200 when HTTP Tunneling/u.exec(message);
-    if (refused || /^Failed to establish tunnel/u.test(message) || current.code === "ERR_PROXY_TUNNEL") {
-      const status = refused ? ` (proxy answered ${refused[1]})` : "";
-      return Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${status}`, { cause: error }),
-        { code: "ERR_PROXY_TUNNEL" });
-    }
+// ---- the proxy named by the environment ------------------------------------
+//
+// The data plane keeps node:https/node:http, so an encoded response is refused
+// before anything is decoded (fetch would feed a decoder what had already
+// arrived). Node's own https client does not take HTTPS_PROXY, so the proxy is
+// applied here, by the same rules the global fetch applies when
+// NODE_USE_ENV_PROXY is set: HTTPS_PROXY/https_proxy for https targets,
+// HTTP_PROXY/http_proxy for http targets, NO_PROXY/no_proxy to bypass. An https
+// target is reached by a CONNECT tunnel we open ourselves; an http target is
+// sent to the proxy as an absolute-URI request.
+function envValue(...names) {
+  for (const name of names) {
+    const value = process.env[name];
+    if (value !== undefined && value !== "") return value;
   }
-  return null;
+  return "";
 }
 
-// Every data-plane request goes through global fetch (undici), the same path
-// the token module uses, so a proxy named by the environment (HTTPS_PROXY with
-// NODE_USE_ENV_PROXY) is honoured one way everywhere. The rules this function
-// adds on top: ask for identity encoding and refuse anything else, refuse a
-// 3xx, keep the round trip's deadline, and read the raw body as UTF-8 text.
+function bypassesProxy(target) {
+  const list = envValue("NO_PROXY", "no_proxy");
+  if (list === "") return false;
+  const port = target.port || (target.protocol === "https:" ? "443" : "80");
+  const host = target.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+  for (const raw of list.split(/[,\s]+/u)) {
+    if (raw === "") continue;
+    if (raw === "*") return true;
+    const match = /^(.+?)(?::(\d+))?$/u.exec(raw.toLowerCase());
+    if (!match) continue;
+    if (match[2] !== undefined && match[2] !== port) continue;
+    const entry = match[1].replace(/^\*?\./u, "");
+    if (host === entry || host.endsWith(`.${entry}`)) return true;
+  }
+  return false;
+}
+
+export function proxyFor(target) {
+  if (!["1", "true"].includes(process.env.NODE_USE_ENV_PROXY ?? "")) return null;
+  const value = target.protocol === "https:"
+    ? envValue("HTTPS_PROXY", "https_proxy") : envValue("HTTP_PROXY", "http_proxy");
+  if (value === "" || bypassesProxy(target)) return null;
+  try {
+    const proxy = new URL(value.includes("://") ? value : `http://${value}`);
+    return ["http:", "https:"].includes(proxy.protocol) ? proxy : null;
+  } catch { return null; }
+}
+
+function proxyAuthorization(proxy) {
+  if (proxy.username === "" && proxy.password === "") return {};
+  const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+  return { "Proxy-Authorization": `Basic ${Buffer.from(credentials).toString("base64")}` };
+}
+
+function tunnelRefusal(target, proxy, why, status) {
+  const answer = status === undefined ? why : `proxy answered ${status}`;
+  return Object.assign(new Error(
+    `Failed to establish tunnel to ${target.hostname}:${target.port || 443} via ${proxy.host}: ${answer}`),
+    { code: "ERR_PROXY_TUNNEL", proxyStatus: status });
+}
+
+// Opens the CONNECT tunnel and calls back with the TLS-ready raw socket, or
+// with an ERR_PROXY_TUNNEL error that says what the proxy answered.
+function openTunnel(target, proxy, signal, callback) {
+  const port = Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80));
+  const host = proxy.hostname.replace(/^\[|\]$/gu, "");
+  const socket = proxy.protocol === "https:"
+    ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host })
+    : net.connect({ host, port });
+  let settled = false;
+  const finish = (error, value) => {
+    if (settled) return;
+    settled = true;
+    signal?.removeEventListener("abort", onAbort);
+    socket.removeListener("data", onData);
+    socket.removeListener("error", onError);
+    socket.removeListener("close", onClose);
+    if (error) socket.destroy();
+    callback(error, value);
+  };
+  const onAbort = () => finish(signal.reason ?? new Error("aborted"));
+  const onError = (error) => finish(tunnelRefusal(target, proxy, error.code ?? error.message));
+  const onClose = () => finish(tunnelRefusal(target, proxy, "the proxy closed the connection"));
+  let received = Buffer.alloc(0);
+  const onData = (chunk) => {
+    received = Buffer.concat([received, chunk]);
+    const end = received.indexOf("\r\n\r\n");
+    if (end === -1) {
+      if (received.length > 16 * 1024) finish(tunnelRefusal(target, proxy, "the proxy's answer was too long"));
+      return;
+    }
+    const status = Number(/^HTTP\/\d(?:\.\d)? (\d{3})/u.exec(received.subarray(0, end).toString("latin1"))?.[1]);
+    if (!(status >= 200 && status < 300)) { finish(tunnelRefusal(target, proxy, "no valid answer", status || undefined)); return; }
+    const rest = received.subarray(end + 4);
+    if (rest.length) socket.unshift(rest);
+    finish(null, socket);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  socket.on("data", onData);
+  socket.once("error", onError);
+  socket.once("close", onClose);
+  socket.once(proxy.protocol === "https:" ? "secureConnect" : "connect", () => {
+    const authority = `${target.hostname.includes(":") ? `[${target.hostname}]` : target.hostname}:${target.port || 443}`;
+    const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`];
+    for (const [name, value] of Object.entries(proxyAuthorization(proxy))) lines.push(`${name}: ${value}`);
+    socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+  });
+}
+
+class TunnelAgent extends https.Agent {
+  constructor(proxy, signal) { super({ keepAlive: false }); this.proxy = proxy; this.signal = signal; }
+  createConnection(options, callback) {
+    const target = new URL(`https://${options.host.includes(":") ? `[${options.host}]` : options.host}:${options.port}/`);
+    openTunnel(target, this.proxy, this.signal, (error, socket) => {
+      if (error) { callback(error); return; }
+      const secure = tls.connect({ ...options, socket, servername: options.servername ?? (net.isIP(options.host) ? undefined : options.host) });
+      secure.once("error", () => {});
+      callback(null, secure);
+    });
+  }
+}
+
 export function requestIdentity(url, init = {}) {
   const target = new URL(url);
+  const transport = target.protocol === "https:" ? https : http;
   const signal = withRoundTrip(init.signal ?? AbortSignal.timeout(15_000));
+  const proxy = proxyFor(target);
   const headers = { ...init.headers };
   for (const name of Object.keys(headers)) {
     if (name.toLowerCase() === "accept-encoding") delete headers[name];
   }
   headers["Accept-Encoding"] = "identity";
-  return (async () => {
-    let response;
-    try {
-      response = await fetch(target, {
-        method: init.method ?? "GET", headers, signal, body: init.body, redirect: "manual",
+  return new Promise((resolveResponse, rejectResponse) => {
+    // An https target goes through our own CONNECT tunnel; an http target is
+    // sent to the proxy as an absolute-URI request.
+    let destination = target;
+    const options = { method: init.method ?? "GET", headers, signal };
+    if (proxy !== null && target.protocol === "https:") options.agent = new TunnelAgent(proxy, signal);
+    if (proxy !== null && target.protocol === "http:") {
+      destination = new URL(proxy.origin);
+      options.path = target.href;
+      options.headers = { ...headers, Host: target.host, ...proxyAuthorization(proxy) };
+    }
+    const request = transport.request(destination, options, (response) => {
+      const encoding = response.headers["content-encoding"];
+      if (encoding !== undefined && String(encoding).trim().toLowerCase() !== "identity") {
+        response.destroy();
+        rejectResponse(new Error("response Content-Encoding is not identity; encoded responses are refused"));
+        return;
+      }
+      if (response.statusCode >= 300 && response.statusCode < 400) {
+        response.destroy();
+        rejectResponse(new Error(`HTTP ${response.statusCode} redirect is not allowed`));
+        return;
+      }
+      // Leave accepted bodies paused until the caller asks for text/JSON.
+      // A header/protocol refusal can discard the response without buffering it.
+      response.once("error", () => {});
+      let text;
+      const readText = () => text ??= (async () => {
+        const chunks = [];
+        try {
+          for await (const chunk of response) chunks.push(chunk);
+        } catch (error) { throw signal.aborted ? signal.reason : error; }
+        return new TextDecoder().decode(Buffer.concat(chunks));
+      })();
+      resolveResponse({
+        status: response.statusCode,
+        ok: response.statusCode >= 200 && response.statusCode < 300,
+        headers: { get(name) {
+          const value = response.headers[name.toLowerCase()];
+          return Array.isArray(value) ? value.join(", ") : value ?? null;
+        } },
+        text: readText,
+        json: async () => JSON.parse(await readText()),
+        discard: () => response.destroy(),
       });
-    } catch (error) { throw signal.aborted ? signal.reason : proxyTunnelRefusal(error) ?? error; }
-    const discard = () => { response.body?.cancel().catch(() => {}); };
-    const encoding = response.headers.get("content-encoding");
-    if (encoding !== null && encoding.trim().toLowerCase() !== "identity") {
-      discard();
-      throw new Error("response Content-Encoding is not identity; encoded responses are refused");
+    });
+    // Preserve fetch's public transport-error shape while retaining the native
+    // diagnosis in cause for sync status and TLS troubleshooting (#726/#744).
+    request.once("error", (error) => rejectResponse(signal.aborted
+      ? signal.reason : error?.code === "ERR_PROXY_TUNNEL"
+        ? Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${error.proxyStatus ? ` (proxy answered ${error.proxyStatus})` : ""}`, { cause: error }), { code: "ERR_PROXY_TUNNEL" })
+        : new TypeError("fetch failed", { cause: error })));
+    try { request.end(init.body); } catch (error) {
+      request.destroy();
+      rejectResponse(error);
     }
-    if (response.status >= 300 && response.status < 400) {
-      discard();
-      throw new Error(`HTTP ${response.status} redirect is not allowed`);
-    }
-    // The body stays unread until the caller asks for text/JSON, so a
-    // header/protocol refusal can discard the response without buffering it.
-    let text;
-    const readText = () => text ??= (async () => {
-      try {
-        return new TextDecoder().decode(await response.arrayBuffer());
-      } catch (error) { throw signal.aborted ? signal.reason : error; }
-    })();
-    return {
-      status: response.status,
-      ok: response.status >= 200 && response.status < 300,
-      headers: { get: (name) => response.headers.get(name) },
-      text: readText,
-      json: async () => JSON.parse(await readText()),
-      discard,
-    };
-  })();
+  });
 }
 
 export async function request(config, path, init = {}) {
