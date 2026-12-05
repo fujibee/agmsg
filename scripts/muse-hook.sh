@@ -136,6 +136,23 @@ for cfg in "\$TEAMS_DIR"/*/config.json; do
 done
 [ -z "\$failed" ] || echo "agmsg muse hook: could not read unread counts:\$failed" >&2
 
+# Life support: at most once every 5 minutes, and only while agmsgd is turned on, start it
+# if it is not running (idempotent; a running one answers "already running"). agmsgd runs as this user from
+# \$HOME, never as a system unit: /etc does not survive a VM recycle. The proxy and CA
+# environment it needs comes from the file the agent's own \`agmsg daemon start\` recorded.
+life_stamp="\$SKILL_DIR/run/muse-life-support"
+printf -v life_now '%(%s)T' -1 2>/dev/null || life_now=\$(date +%s)
+life_last=0
+[ -r "\$life_stamp" ] && IFS= read -r life_last < "\$life_stamp"
+case "\$life_last" in ''|*[!0-9]*) life_last=0 ;; esac
+if [ \$((life_now - life_last)) -ge 300 ]; then
+  { printf '%s\\n' "\$life_now" > "\$life_stamp"; } 2>/dev/null
+  # Only while agmsgd is turned on: a deliberate stop or disable is left alone.
+  life_intent=\$(sqlite3 -readonly "\$SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null)
+  [ "\$life_intent" = on ] && bash "\$SKILL_DIR/scripts/agmsg" daemon start >/dev/null 2>&1 \\
+    || [ "\$life_intent" != on ] || echo "agmsg muse hook: agmsgd could not be started; run: bash \$SKILL_DIR/scripts/agmsg daemon start" >&2
+fi
+
 # Prefer the host's own runtime helpers (silent/wake) when it sources one in for
 # us: they format and escape HATCH_HOOK_RESULT the way the host actually reads
 # it, so a change on the host's side cannot drift out from under a hand-rolled

@@ -19,6 +19,8 @@ LAUNCHER="$SCRIPT_DIR/daemon/agmsgd-launch.sh"
 source "$SCRIPT_DIR/lib/daemon-state.sh"
 # shellcheck source=lib/storage.sh
 source "$SCRIPT_DIR/lib/storage.sh"
+# shellcheck source=lib/daemon-env.sh
+source "$SCRIPT_DIR/lib/daemon-env.sh"
 # shellcheck source=lib/daemon-seats.sh
 source "$SCRIPT_DIR/lib/daemon-seats.sh"
 # shellcheck source=lib/install-db.sh
@@ -62,7 +64,7 @@ AGMSGD_WHOAMI="${AGMSGD_WHOAMI:-}"
 
 _usage() {
   cat >&2 <<'EOF'
-usage: agmsg daemon start|stop|status|enable|disable|offer <type>
+usage: agmsg daemon start|stop|status|enable|disable|offer <type>|env clear
 status options: --json (machine-readable), --all (include older destinations)
 EOF
 }
@@ -648,6 +650,40 @@ _start_registered_service() {
   esac
 }
 
+# A Muse VM (the recorded install terminal; one file read, no process).
+_is_muse_host() {
+  local t=""
+  [ -f "$SKILL_DIR/run/install-terminal" ] && IFS= read -r t < "$SKILL_DIR/run/install-terminal" || true
+  [ "$t" = muse ]
+}
+
+# A system unit left by an older agmsg on a Muse VM: it runs as root without the shell's
+# proxy settings, and it is not ours to remove silently. Said plainly, with the exact line.
+_muse_old_unit_registered() {
+  _is_muse_host && [ "$(_os)" = linux ] && _systemd_system_unit_registered
+}
+_muse_old_unit_note() {
+  local agmsg_cmd
+  agmsg_cmd="$(printf '%q' "$SCRIPT_DIR/agmsg")"
+  echo "agmsg daemon: a system service from an older agmsg is registered here ($(basename "$(_systemd_system_unit_path)")); it runs without your proxy settings, and /etc does not survive a recycle. It was left as it is. To switch to agmsgd running as this user, run: bash $agmsg_cmd daemon disable && bash $agmsg_cmd daemon enable"
+}
+
+# daemon env clear: forget the recorded proxy and CA environment (run/agmsgd-env). A shell with
+# new values rewrites it on the next start; a shell with no proxy keeps the old record until this.
+cmd_env() {
+  case "${1:-}" in
+    clear)
+      [ $# -eq 1 ] || { _usage; return 2; }
+      if [ -e "$SKILL_DIR/run/agmsgd-env" ] || [ -L "$SKILL_DIR/run/agmsgd-env" ]; then
+        rm -f -- "$SKILL_DIR/run/agmsgd-env" || { echo "agmsg daemon env clear: could not remove $SKILL_DIR/run/agmsgd-env" >&2; return 1; }
+        echo "agmsg daemon env clear: the recorded proxy environment was removed; the next start uses only the environment it is run with"
+      else
+        echo "agmsg daemon env clear: nothing was recorded"
+      fi ;;
+    *) _usage; return 2 ;;
+  esac
+}
+
 _start_unregistered_launcher() {
   local stderr_log="${AGMSGD_TEST_LAUNCH_STDERR_LOG:-/dev/null}"
   bash "$LAUNCHER" </dev/null >/dev/null 2>"$stderr_log" 3>&- 4>&- &
@@ -1034,6 +1070,13 @@ cmd_start() {
     *) _usage; return 2 ;;
   esac
   _require_install_db
+  # On a Muse VM the shell's proxy environment is recorded first, before any early return, so
+  # an agmsgd that already runs (or one started later by the runtime hook) can be given it.
+  local muse_old_unit=0
+  if _is_muse_host; then
+    agmsg_daemon_env_record "$SKILL_DIR" || echo "agmsg daemon start: could not record the proxy environment in $SKILL_DIR/run/agmsgd-env" >&2
+    ! _muse_old_unit_registered || muse_old_unit=1
+  fi
   local running_node observed=""
   running_node="$(_resolve_node 2>/dev/null || true)"
   if [ -n "$running_node" ]; then
@@ -1042,9 +1085,16 @@ cmd_start() {
   case "$observed" in
     running:*)
       echo "agmsg daemon start: already running (${observed#running:}); nothing was changed"
+      [ "$muse_old_unit" = 0 ] || _muse_old_unit_note >&2
       _path_hint status
       return 0 ;;
   esac
+  if [ "$muse_old_unit" = 1 ]; then
+    # Not started and not touched: the registered unit is not ours to restart without the proxy.
+    _muse_old_unit_note >&2
+    echo "agmsg daemon start: agmsgd was not started" >&2
+    return 1
+  fi
   _ensure_install_db_schema
   # Record tool paths only when actually starting. A live no-op above must
   # not change the configuration a future daemon would read.
@@ -1097,6 +1147,9 @@ cmd_start() {
         return 1
       fi
     else
+      # On a Muse VM the shell has the egress proxy and CA variables and the runtime
+      # hook that restarts agmsgd does not: remember the shell's, hand them on.
+      if _is_muse_host; then agmsg_daemon_env_load "$SKILL_DIR"; fi
       _start_unregistered_launcher
     fi
     ready_rc=0
@@ -1210,6 +1263,7 @@ cmd_status() {
   if [ "$json" != true ]; then
     down_notice_list 2>/dev/null | awk -F'\t' '$1 == "agmsgd"' | _down_notice_text
   fi
+  if [ "$json" != true ] && _muse_old_unit_registered; then _muse_old_unit_note; fi
   local owner_tables
   # Only a database that answers and has no daemon_owner table is "not in use
   # yet"; a query that fails (corrupt, locked) falls through to the normal
@@ -1351,6 +1405,9 @@ _enable_system_precheck() {
 # --system and --user on the command line force the first two; they are overrides, not the
 # documented path.
 _enable_auto_mode() {
+  # A Muse VM never gets a system unit: /etc is wiped by a recycle, which left agmsgd
+  # down with nothing to start it. Its own life support starts it from $HOME.
+  if _is_muse_host; then echo muse; return 0; fi
   case "$(_os)" in
     linux)
       if [ -f "$(_systemd_unit_path)" ]; then echo user; return 0; fi
@@ -1394,6 +1451,20 @@ _enable_scheduler() {
   fi
 }
 
+# A Muse VM: agmsgd runs as this user, from $HOME, started now; the runtime hook's life
+# support (muse-hook.sh) starts it again whenever it is down. No unit is written anywhere.
+_enable_muse() {
+  local node_path
+  node_path="$(_resolve_node fresh-first)" || {
+    echo "agmsg daemon enable: no usable Node found (need >= 22.13.0 with node:sqlite). Install one and try again." >&2
+    _path_hint enable >&2
+    return 1
+  }
+  _with_op_lock "$(_enable_record_sql "$node_path")" : || return 1
+  echo "agmsg daemon enable: this is a Muse VM, so agmsgd runs as this user from $HOME and no system unit is written (/etc does not survive a recycle). The runtime hook starts it again whenever it is down: bash $(printf '%q' "$SCRIPT_DIR/muse-hook.sh") install"
+  cmd_start
+}
+
 cmd_enable() {
   local AGMSGD_ENABLE_SYSTEM=0 option forced="" mode
   for option in "$@"; do
@@ -1404,6 +1475,19 @@ cmd_enable() {
     esac
   done
   _ensure_install_db_schema
+  if _is_muse_host; then
+    if _muse_old_unit_registered; then
+      agmsg_daemon_env_record "$SKILL_DIR" || true
+      _muse_old_unit_note >&2
+      echo "agmsg daemon enable: nothing was changed" >&2
+      return 1
+    fi
+    if [ "$forced" = system ]; then
+      echo "agmsg daemon enable --system: this is a Muse VM; a system unit lives in /etc, which a recycle wipes, so nothing restarts agmsgd afterwards. Nothing was changed. Run: agmsg daemon enable" >&2
+      return 1
+    fi
+    if [ -z "$forced" ]; then _enable_muse; return $?; fi
+  fi
   if [ -z "$forced" ]; then
     mode="$(_enable_auto_mode)"
     case "$mode" in
@@ -1727,5 +1811,6 @@ case "${1:-}" in
   enable) shift; cmd_enable "$@" ;;
   disable) cmd_disable ;;
   offer) shift; cmd_offer "$@" ;;
+  env) shift; cmd_env "$@" ;;
   *) _usage; exit 2 ;;
 esac

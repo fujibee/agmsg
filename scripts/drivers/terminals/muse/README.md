@@ -67,11 +67,39 @@ overwritten or removed.
 
 The hook only reads what is already in the store. Getting mail into the store is
 sync's job: on an always-on host the team runs in fetch mode, driven by agmsgd,
-and `send.sh` / `inbox.sh` fetch for themselves. Muse has no `systemctl --user`;
-run agmsgd as a system unit (`agmsg daemon enable --system`). The runtime's 5-minute
-job is life support only: it starts agmsgd if it is not running (it does not start
-a sync engine and does not read the inbox). Where the system-unit privilege is
-missing, that job runs `remote.sh fetch <team>` (one round trip) instead.
+and `send.sh` / `inbox.sh` fetch for themselves. Muse has no `systemctl --user`, and a system unit is the wrong answer: `/etc` does
+not survive a VM recycle, so nothing restarts agmsgd afterwards, and a unit run as root
+has none of the shell's environment. agmsgd therefore runs as the user, from `$HOME`:
+
+- `agmsg daemon enable` on Muse turns agmsgd on and starts it now; it never writes a
+  system unit (`enable --system` is refused with the reason).
+- The runtime hook is the life support. At most once every 5 minutes (a stamp in
+  `run/muse-life-support`), and only while agmsgd is turned on, it runs
+  `agmsg daemon start`, which does nothing when agmsgd is already running. A deliberate
+  `daemon stop` is left alone. If the start fails the hook says so on stderr.
+- The egress proxy and CA variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`,
+  `NO_PROXY`, their lower-case forms, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_USE_ENV_PROXY`)
+  exist in the agent's shell but not in the runtime's hook. `agmsg daemon start` run
+  from the shell records the ones that are set in `run/agmsgd-env` (mode 0600, never
+  printed), and every start on Muse, including the hook's, hands the recorded ones to
+  agmsgd for any variable it does not already have. Without them every fetch failed
+  with a TLS "wrong version number" while the same fetch from the shell worked.
+- A new value from a shell rewrites the record on the next `daemon start` (changed or
+  removed credentials). A shell with no proxy keeps the old record; `agmsg daemon env
+  clear` (or deleting `run/agmsgd-env`) forgets it. A variable the caller has set, even
+  to nothing, is never replaced by the record.
+- A system service left by an older agmsg on this VM is not removed or restarted behind
+  anyone's back. `daemon start`, `daemon enable` and `daemon status` say that it runs
+  without the proxy settings and give the line that switches over:
+  `agmsg daemon disable && agmsg daemon enable`. After a recycle the unit is gone anyway
+  and the user-level start takes over.
+- `agmsg daemon status` says plainly when agmsgd is not running. A VM recycle leaves it
+  down until the next hook tick (5 minutes at most) or the next session start runs
+  `agmsg daemon start`.
+
+The life support does not start a sync engine and does not read the inbox. Where agmsgd
+cannot be started at all, run `remote.sh fetch <team>` (one round trip) instead.
 
 ## An existing cron + inbox.sh setup keeps working
 
