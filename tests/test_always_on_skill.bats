@@ -115,12 +115,12 @@ section_of() {
   grep -Fq 'never `remote.sh sync start`' "$out"
 }
 
-@test "always-on: claude-code on claude-code-remote records the session's destination, and says what wakes it" {
+@test "always-on: claude-code on claude-code-remote records the session's destination, and says it reads at each turn rather than being woken" {
   local out
   out="$(render_type claude-code)"
   grep -Fq 'scripts/actas-claim.sh "$(pwd)" claude-code <member> "$CLAUDE_CODE_SESSION_ID"' "$out"
-  grep -Fq "agmsgd's native channel into the open session" "$out"
-  grep -Fq 'read at its next start' "$out"
+  grep -Fq 'reads its agmsg messages at the start of each turn and is not woken by them' "$out"
+  if grep -Fq "What wakes this agent is agmsgd's native channel" "$out"; then return 1; fi
 }
 
 @test "always-on: after the first-start steps on a claude-code-remote host, team.sh shows a destination" {
@@ -237,12 +237,15 @@ section_of() {
 @test "always-on: on a claude-code-remote host the CLAUDE.md record carries the per-session start commands" {
   local f
   f="$(render_type claude-code)"
-  grep -Fq "the line you write into the project's \`CLAUDE.md\` in step 6 carries both commands" "$f"
-  grep -Fq 'At the start of every session I run: ~/.agents/skills/agmsg/scripts/agmsg daemon start ; ~/.agents/skills/agmsg/scripts/actas-claim.sh' "$f"
+  grep -Fq "the line you write into the project's \`CLAUDE.md\` in step 6 carries the commands for every turn" "$f"
+  grep -Fq 'At the start of every turn I run: ~/.agents/skills/agmsg/scripts/agmsg daemon start ; ~/.agents/skills/agmsg/scripts/actas-claim.sh' "$f"
+  grep -Fq '; ~/.agents/skills/agmsg/scripts/inbox.sh <team> <member>, and I answer what is there before anything else.' "$f"
+  grep -Fq 'this agent reads its agmsg messages at the start of each turn and is not woken by them' "$f"
+  grep -Fq 'messages reach this agent when it next works (each turn); it does not start by itself' "$f"
 }
 
 @test "always-on: on a claude-code-remote host the record is written even with the owner present, and an old line gets the commands" {
   local f
   f="$(render_type claude-code)"
-  grep -Fq 'On this host write that line even when the owner is in this session, and if the line is already there without these commands, add them.' "$f"
+  grep -Fq 'On this host write that line even when the owner is in this session, and if the line is already there without these commands, replace it with this one.' "$f"
 }
