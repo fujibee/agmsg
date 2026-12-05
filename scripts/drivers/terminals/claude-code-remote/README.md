@@ -44,13 +44,24 @@ three need either a hook or a pollable pane) do not apply. This terminal's
 channel (over `CLAUDE_CODE_MESSAGING_SOCKET`) is the only way messages reach
 a session here, and nothing starts agmsgd on its own.
 
-## Life support (do this, each session, by hand)
+## What "always on" means here: a read at the start of each turn
 
-Because there is no hook, the agent itself is the life support. At the start
-of a session on this host:
+Measured 2026-12-05: the container restarts around each turn, so agmsgd lives
+only within a turn, and agmsgd's native notice into an idle web session is
+accepted without starting a turn. So an agent on this host is not woken by a
+message: it reads its agmsg messages at the start of each turn. For the user:
+messages reach it when it next works (each turn); it does not start by itself.
+
+## Life support (do this, each turn, from the CLAUDE.md line)
+
+Because there is no hook, the agent itself is the life support. The first
+start writes one line into the project's `CLAUDE.md` (every session loads it)
+naming what to run at the start of every turn:
 
 ```sh
 agmsg daemon start   # idempotent: does nothing if agmsgd is already up
+actas-claim.sh "$(pwd)" claude-code <member> "$CLAUDE_CODE_SESSION_ID"
+inbox.sh <team> <member>   # then answer what is there before anything else
 ```
 
 That is the whole step. **Do not run `agmsg remote sync start`** (or let a
