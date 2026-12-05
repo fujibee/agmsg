@@ -19,6 +19,8 @@ LAUNCHER="$SCRIPT_DIR/daemon/agmsgd-launch.sh"
 source "$SCRIPT_DIR/lib/daemon-state.sh"
 # shellcheck source=lib/storage.sh
 source "$SCRIPT_DIR/lib/storage.sh"
+# shellcheck source=lib/daemon-env.sh
+source "$SCRIPT_DIR/lib/daemon-env.sh"
 # shellcheck source=lib/daemon-seats.sh
 source "$SCRIPT_DIR/lib/daemon-seats.sh"
 # shellcheck source=lib/install-db.sh
@@ -648,6 +650,13 @@ _start_registered_service() {
   esac
 }
 
+# A Muse VM (the recorded install terminal; one file read, no process).
+_is_muse_host() {
+  local t=""
+  [ -f "$SKILL_DIR/run/install-terminal" ] && IFS= read -r t < "$SKILL_DIR/run/install-terminal" || true
+  [ "$t" = muse ]
+}
+
 _start_unregistered_launcher() {
   local stderr_log="${AGMSGD_TEST_LAUNCH_STDERR_LOG:-/dev/null}"
   bash "$LAUNCHER" </dev/null >/dev/null 2>"$stderr_log" 3>&- 4>&- &
@@ -1097,6 +1106,12 @@ cmd_start() {
         return 1
       fi
     else
+      # On a Muse VM the shell has the egress proxy and CA variables and the runtime
+      # hook that restarts agmsgd does not: remember the shell's, hand them on.
+      if _is_muse_host; then
+        agmsg_daemon_env_record "$SKILL_DIR" || echo "agmsg daemon start: could not record the proxy environment in $SKILL_DIR/run/agmsgd-env" >&2
+        agmsg_daemon_env_load "$SKILL_DIR"
+      fi
       _start_unregistered_launcher
     fi
     ready_rc=0
@@ -1351,6 +1366,9 @@ _enable_system_precheck() {
 # --system and --user on the command line force the first two; they are overrides, not the
 # documented path.
 _enable_auto_mode() {
+  # A Muse VM never gets a system unit: /etc is wiped by a recycle, which left agmsgd
+  # down with nothing to start it. Its own life support starts it from $HOME.
+  if _is_muse_host; then echo muse; return 0; fi
   case "$(_os)" in
     linux)
       if [ -f "$(_systemd_unit_path)" ]; then echo user; return 0; fi
@@ -1394,6 +1412,20 @@ _enable_scheduler() {
   fi
 }
 
+# A Muse VM: agmsgd runs as this user, from $HOME, started now; the runtime hook's life
+# support (muse-hook.sh) starts it again whenever it is down. No unit is written anywhere.
+_enable_muse() {
+  local node_path
+  node_path="$(_resolve_node fresh-first)" || {
+    echo "agmsg daemon enable: no usable Node found (need >= 22.13.0 with node:sqlite). Install one and try again." >&2
+    _path_hint enable >&2
+    return 1
+  }
+  _with_op_lock "$(_enable_record_sql "$node_path")" : || return 1
+  echo "agmsg daemon enable: this is a Muse VM, so agmsgd runs as this user from $HOME and no system unit is written (/etc does not survive a recycle). The runtime hook starts it again whenever it is down: bash $(printf '%q' "$SCRIPT_DIR/muse-hook.sh") install"
+  cmd_start
+}
+
 cmd_enable() {
   local AGMSGD_ENABLE_SYSTEM=0 option forced="" mode
   for option in "$@"; do
@@ -1404,6 +1436,13 @@ cmd_enable() {
     esac
   done
   _ensure_install_db_schema
+  if _is_muse_host; then
+    if [ "$forced" = system ]; then
+      echo "agmsg daemon enable --system: this is a Muse VM; a system unit lives in /etc, which a recycle wipes, so nothing restarts agmsgd afterwards. Nothing was changed. Run: agmsg daemon enable" >&2
+      return 1
+    fi
+    if [ -z "$forced" ]; then _enable_muse; return $?; fi
+  fi
   if [ -z "$forced" ]; then
     mode="$(_enable_auto_mode)"
     case "$mode" in
