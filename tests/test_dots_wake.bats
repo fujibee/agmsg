@@ -563,6 +563,70 @@ INSERT INTO sync_messages VALUES ('t','s1','r1',1,'gen-x',4,'y1','wx3',1,'none',
   refute grep -q 'parallel change' <<<"$output"
 }
 
+@test "library: a bundle resolved by a resend is named on every listing once its resolution is confirmed, even if the one delete line was missed; never while it is the head or the one before" {
+  _fork
+  local third="$BATS_TEST_TMPDIR/third" i
+  SK="$third"
+  mkdir -p "$third/scripts" "$third/db" "$third/teams" "$third/run"
+  cp -R "$A/scripts/." "$third/scripts/"
+  printf 'dots\n' > "$third/run/install-terminal"
+  echo 1.10.0-rc.9 > "$third/VERSION"
+  cp "$BATS_TEST_TMPDIR/winner.tgz" "$LIB/$NY"
+  run wake --locator "$LOC" --state ready --restore "$LIB/$NY" --newest-confirmed
+  cp "$BATS_TEST_TMPDIR/dropped.tgz" "$LIB/$NX"
+  run wake --library "$NY" "$NX"
+  grep -q "^resend: download $NX " <<<"$output"
+  run wake --locator "$LOC" --resend "$LIB/$NX"
+  local line id; line="$(grep '^backup: upload ' <<<"$output")"
+  id="$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$line")"
+  # nothing names it before the resolution is in a confirmed upload
+  run wake --library "$NY" "$NX"
+  refute grep -q '^delete from the Library' <<<"$output"
+  run wake --uploaded "$id"
+  # the delete line above is not acted on: the next listings still name it, once it is old enough
+  run wake --library "$NY" "$NX"
+  refute grep -q -- "$NX" <<<"$(grep '^delete from the Library' <<<"$output" || true)"
+  run wake --locator-saved
+  for i in 1 2; do
+    printf 'h%s\n' "$i" > "$third/run/device-machine-name"
+    run wake
+    local p; p="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$output")"
+    cp "$p" "$LIB/"
+    run wake --uploaded "$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$output")"
+  done
+  run wake --library "$NY" "$NX"
+  grep -q "^delete from the Library (older generations):.*$NX" <<<"$output"
+  refute grep -q 'parallel change' <<<"$output"
+  run wake --library "$NY" "$NX"
+  grep -q "^delete from the Library (older generations):.*$NX" <<<"$output"
+}
+
+@test "library: only the resolutions inside the uploaded snapshot are confirmed; one merged after it was made is confirmed by a later upload that holds it" {
+  _first_start
+  _line_to 10
+  printf 'h2\n' > "$A/run/device-machine-name"
+  run wake
+  local a; a="$(sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' <<<"$output")"
+  [ -n "$a" ]
+  # a bundle resolved after snapshot A was made (it is not in A)
+  printf '%s\n' cafe0002 >> "$A/run/dots/resolved"
+  local pa; pa="$(sed -n 's/^backup: upload \(.*\) to the Library as .*/\1/p' <<<"$output")"
+  cp "$pa" "$LIB/"
+  run wake --uploaded "$a"
+  refute grep -qs cafe0002 "$A/run/dots/resolved_confirmed"
+  run wake --library "agmsg-state-$LOC-g1-cafe0002.tgz" $(_listed 9 10)
+  line="$(grep '^delete from the Library' <<<"$output" || true)"
+  refute grep -q cafe0002 <<<"$line"
+  # the next snapshot holds it; once that upload is confirmed it is named
+  printf 'h3\n' > "$A/run/device-machine-name"
+  run wake
+  _upload "$output"
+  run wake --uploaded "$ID"
+  grep -qs cafe0002 "$A/run/dots/resolved_confirmed"
+  run wake --library "agmsg-state-$LOC-g1-cafe0002.tgz" $(_listed 9 10)
+  grep -q '^delete from the Library (older generations):.*cafe0002' <<<"$output"
+}
+
 @test "a reset after a confirmed fork resolution does not flag the same bundles again: the lineage and the resolved list come back" {
   _fork
   local third="$BATS_TEST_TMPDIR/third"
@@ -783,7 +847,7 @@ STUB
   : > "$BATS_TEST_TMPDIR/remote.calls"
   run wake
   [ "$output" = ready ]
-  [ "$(sort "$BATS_TEST_TMPDIR/remote.calls")" = "$(printf 'fetch t1 --bound 60\nfetch t2 --bound 60')" ]
+  [ "$(sort "$BATS_TEST_TMPDIR/remote.calls")" = "$(printf 'fetch t1 --bound 120\nfetch t2 --bound 120')" ]
   : > "$BATS_TEST_TMPDIR/remote.calls"
   run env AGMSG_DOTS_FETCH_SECONDS=7 SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh"
   [ "$(sort "$BATS_TEST_TMPDIR/remote.calls" | head -n 1)" = "fetch t1 --bound 7" ]
@@ -808,4 +872,93 @@ STUB
   command rm -f "$BATS_TEST_TMPDIR/remote.fail"
   run wake
   [ "$output" = ready ]
+}
+
+# a computer whose line is g1..g<top>, with made-up ids, for the Library listing rules
+_line_to() {
+  local top="$1" g
+  : > "$A/run/dots/chain"
+  for g in $(seq 1 "$top"); do
+    printf '%s %08x agmsg-state-%s-g%s-%08x.tgz\n' "$g" "$g" "$LOC" "$g" "$g" >> "$A/run/dots/chain"
+  done
+  printf '%s\n' "$top" > "$A/run/dots/gen"
+  printf '%08x\n' "$top" > "$A/run/dots/head"
+}
+_listed() { local g; for g in "$@"; do printf 'agmsg-state-%s-g%s-%08x.tgz\n' "$LOC" "$g" "$g"; done; }
+
+@test "library: with 59 generations listed, g1..g57 are named for deletion on every run until they leave the listing, never the head or the one before" {
+  _first_start
+  _line_to 59
+  local names; names="$(_listed $(seq 1 59))"
+  local run_i g
+  for run_i in 1 2; do
+    run wake --library $names
+    line="$(grep '^delete from the Library (older generations):' <<<"$output")"
+    [ -n "$line" ]
+    for g in 1 2 30 57; do grep -q -- "-g$g-" <<<"$line"; done
+    refute grep -q -- '-g58-' <<<"$line"
+    refute grep -q -- '-g59-' <<<"$line"
+    refute grep -q 'parallel change' <<<"$output"
+  done
+  # a listing without g1..g50: the rest are still named, the gone ones are not
+  run wake --library $(_listed $(seq 51 59))
+  line="$(grep '^delete from the Library (older generations):' <<<"$output")"
+  refute grep -q -- '-g50-' <<<"$line"
+  grep -q -- '-g51-' <<<"$line"
+  # nothing older listed: no delete line
+  run wake --library $(_listed 58 59)
+  refute grep -q '^delete from the Library' <<<"$output"
+}
+
+@test "library: a bundle of another line is not named before the fork is resolved" {
+  _first_start
+  _line_to 10
+  # generation 3 with an id that is not on this line, inside the line's range
+  run wake --library $(_listed 9 10) "agmsg-state-$LOC-g3-deadbeef.tgz"
+  line="$(grep '^delete from the Library' <<<"$output" || true)"
+  refute grep -q deadbeef <<<"$line"
+  grep -q 'parallel change' <<<"$output"
+  grep -q 'agmsg-state-.*-g3-deadbeef.tgz' "$A/run/dots/resend_todo"
+}
+
+@test "library: after a reset and restore, older generations are named, not taken for late arrivals" {
+  _first_start
+  local i
+  for i in 2 3 4; do
+    printf 'h%s\n' "$i" > "$A/run/device-machine-name"
+    run wake
+    _upload "$output"
+    run wake --uploaded "$ID"
+  done
+  local newest; newest="$(ls "$LIB" | grep -- '-g4-')"
+  _fresh_install
+  run wake --locator "$LOC" --state ready --restore "$LIB/$newest" --newest-confirmed
+  grep -q '^restored generation 4' <<<"$output"
+  run wake --library $(ls "$LIB")
+  line="$(grep '^delete from the Library (older generations):' <<<"$output")"
+  grep -q -- '-g1-' <<<"$line"
+  grep -q -- '-g2-' <<<"$line"
+  refute grep -q -- '-g3-' <<<"$line"
+  refute grep -q 'parallel change' <<<"$output"
+  [ ! -s "$SK/run/dots/resend_todo" ]
+  # the bundle carried every ancestor, not only the last few
+  [ "$(grep -c . "$SK/run/dots/chain")" -eq 4 ]
+  # an id the chain never held is not named, whatever its number: it is a late arrival
+  run wake --library "$newest" "agmsg-state-$LOC-g1-cafe0001.tgz"
+  line="$(grep '^delete from the Library' <<<"$output" || true)"
+  refute grep -q cafe0001 <<<"$line"
+  grep -q 'parallel change' <<<"$output"
+  grep -q 'g1-cafe0001' "$SK/run/dots/resend_todo"
+}
+
+@test "library: a chain that was cut short (an older bundle) proves nothing about the missing generations: they go to the resend, none is named" {
+  _first_start
+  _line_to 59
+  tail -n 3 "$A/run/dots/chain" > "$A/run/dots/chain.cut" && mv "$A/run/dots/chain.cut" "$A/run/dots/chain"
+  run wake --library $(_listed $(seq 1 59)) "agmsg-state-$LOC-g3-deadbeef.tgz"
+  line="$(grep '^delete from the Library' <<<"$output" || true)"
+  refute grep -q -- '-g3-' <<<"$line"
+  refute grep -q deadbeef <<<"$line"
+  grep -q 'agmsg-state-.*-g3-deadbeef.tgz' "$A/run/dots/resend_todo"
+  grep -q 'parallel change' <<<"$output"
 }

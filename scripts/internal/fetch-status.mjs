@@ -40,8 +40,11 @@ export async function readMode(team, root) {
 async function lastRoundTrip(team, root) {
   try {
     const stamp = JSON.parse(await readText(join(root, "run", `remote-sync.${team}.cycles.json`)) ?? "null");
-    return typeof stamp?.last_success_at === "string" ? stamp.last_success_at : null;
-  } catch { return null; }
+    return {
+      at: typeof stamp?.last_success_at === "string" ? stamp.last_success_at : null,
+      durationMs: Number.isFinite(stamp?.last_duration_ms) ? stamp.last_duration_ms : null,
+    };
+  } catch { return { at: null, durationMs: null }; }
 }
 
 function runAdapter(installRoot, env, args) {
@@ -85,12 +88,14 @@ export async function fetchStatus(team, { installRoot = defaultInstallRoot, env 
   const { mode, started } = await readMode(team, root);
   if (mode !== "fetch") return null;
   const queued = await queuedCount(team, root, installRoot, env, runCall);
+  const last = await lastRoundTrip(team, root);
   return {
     mode: "fetch",
     started,
     // Set when the pull could not start from now and did a full pull instead.
     full_pull_reason: started?.startsWith("full") ? started.replace(/^full:?\s*/u, "") || "no reason recorded" : null,
-    last_success_at: await lastRoundTrip(team, root),
+    last_success_at: last.at,
+    ...(last.durationMs !== null ? { last_duration_ms: last.durationMs } : {}),
     queued: queued.queued,
     ...(queued.error ? { queued_error: queued.error } : {}),
   };
@@ -104,6 +109,9 @@ export function fetchLines(status) {
   lines.push(status.last_success_at ?
     `last successful round trip: ${status.last_success_at}` :
     "last successful round trip: none recorded yet");
+  if (status.last_success_at && Number.isFinite(status.last_duration_ms)) {
+    lines.push(`last round trip took ${Math.max(1, Math.round(status.last_duration_ms / 1000))} s`);
+  }
   if (status.queued_error) lines.push(`queued here: could not be counted (${status.queued_error})`);
   else if (status.queued === null) lines.push("queued here: not known yet (nothing has synced)");
   else if (status.queued === 0) lines.push("queued here: nothing waiting to be sent");

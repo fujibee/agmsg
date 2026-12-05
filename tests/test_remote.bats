@@ -4332,7 +4332,8 @@ pushed_with() {
   hold_fetch_lock
   run bash "$SCRIPTS/remote.sh" fetch testteam
   [ "$status" -eq 75 ]
-  grep -qF "another fetch of team 'testteam' is running" <<<"$output"
+  grep -qF "a fetch of team 'testteam' is already running; it will deliver what arrives" <<<"$output"
+  grep -qF "This is not an error" <<<"$output"
   [ "$(pushed_count)" -eq 0 ]
   # The busy answer leaves the holder's lock alone.
   grep -qF '"token":"held"' "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
@@ -4393,13 +4394,44 @@ pushed_with() {
   mkdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
   run bash "$SCRIPTS/remote.sh" fetch testteam
   [ "$status" -eq 75 ]
-  grep -qF "is being started" <<<"$output"
+  grep -qF "is being started by another command" <<<"$output"
   grep -qF '"token":"old"' "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
   # A takeover directory older than 30 s is itself stale.
   touch -t 202601010000 "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
   run bash "$SCRIPTS/remote.sh" fetch testteam
   [ "$status" -eq 0 ]
   [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover" ]
+}
+
+@test "remote fetch: when agmsgd's own background fetch holds the team, wait for it and report what it received" {
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 2\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam","by":"agmsgd"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  printf '{"last_success_at":"2026-12-01T00:00:00Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+  ( while kill -0 "$HOLDER" 2>/dev/null; do sleep 0.2; done; printf '{"last_success_at":"2026-12-01T00:00:05Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+    printf '{"event":"fetch.summary","sent":0,"queued":0,"pulled":3}\n' >> "$TEST_SKILL_DIR/run/remote-sync.testteam.log" ) &
+  run bash "$SCRIPTS/remote.sh" fetch testteam --bound 20
+  [ "$status" -eq 0 ]
+  grep -qF "Fetched team 'testteam' by the background round trip just now: received 3 message(s)" <<<"$output"
+  wait "$HOLDER" 2>/dev/null || true
+}
+
+@test "remote fetch: agmsgd's background fetch that ends without a success is the not-an-error busy answer, exit 75" {
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 1\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam","by":"agmsgd"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam --bound 20
+  [ "$status" -eq 75 ]
+  grep -qF "is already running; it will deliver what arrives" <<<"$output"
+  wait "$HOLDER" 2>/dev/null || true
 }
 
 @test "remote fetch: two at once run one round trip and the other says busy" {
@@ -4413,7 +4445,8 @@ pushed_with() {
   mock_signal CONT
   wait "$first" || true
   [ "$second_status" -eq 75 ]
-  grep -qF "another fetch of team 'testteam' is running" <<<"$output"
+  grep -qF "a fetch of team 'testteam' is already running; it will deliver what arrives" <<<"$output"
+  grep -qF "This is not an error" <<<"$output"
   # The first one's lock is gone once it finishes.
   [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
 }
@@ -4563,7 +4596,7 @@ pushed_with() {
   AGMSG_INBOX_FETCH_SECONDS=1 run bash "$SCRIPTS/inbox.sh" testteam alice
   mock_signal CONT
   [ "$status" -eq 0 ]
-  grep -qF "could not reach the server (the server did not answer within 1s)" <<<"$output"
+  grep -qF "could not reach the server (timed out after 1 s (bound 1 s))" <<<"$output"
   grep -qF "held on this machine" <<<"$output"
   [ $((SECONDS - started)) -lt 10 ]
 
@@ -4572,8 +4605,32 @@ pushed_with() {
   AGMSG_SEND_FETCH_SECONDS=1 run bash "$SCRIPTS/send.sh" testteam alice bob "sent into a stopped server"
   mock_signal CONT
   [ "$status" -eq 0 ]
-  grep -qF "queued on this machine, not sent yet: the server did not answer within 1s" <<<"$output"
+  grep -qF "queued on this machine, not sent yet: timed out after 1 s (bound 1 s)" <<<"$output"
   [ $((SECONDS - started)) -lt 10 ]
   # The lock a timed-out round trip held is gone.
   [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+}
+
+@test "a slow server: a terminal install keeps the short inbox bound and says it timed out; a host nobody waits at (dots) takes the longer one and completes" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/response-delay?value=2" >/dev/null
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server (timed out after 5 s (bound 5 s))" <<<"$output"
+  printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  refute grep -qF "could not reach the server" <<<"$output"
+  # the round trip's length is recorded and said
+  run bash "$SCRIPTS/remote.sh" status testteam
+  grep -qE 'last round trip took [0-9]+ s' <<<"$output"
+}
+
+@test "a fetch that cannot reach the server says why: the cause code follows 'fetch failed', never an address" {
+  fetch_team
+  kill "$MOCK_SERVER_PID"; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -ne 0 ]
+  grep -qF "fetch failed (ECONNREFUSED)" <<<"$output"
+  refute grep -qF "$ENDPOINT" <<<"$output"
 }

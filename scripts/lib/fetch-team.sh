@@ -66,16 +66,33 @@ agmsg_fetch_round() {
       AGMSG_FETCH_REASON="the round trip finished but did not confirm that nothing is left unsent"
       return 1 ;;
     75) AGMSG_FETCH_REASON="another fetch of this team is running" ;;
-    14) AGMSG_FETCH_REASON="the server did not answer within ${seconds}s" ;;
+    14) AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
     *) [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip failed (exit $rc)" ;;
   esac
   return "$rc"
 }
 
-# agmsg_fetch_bound <variable name> <default> -> a whole number of seconds, 1..60
+# agmsg_unattended_host -> 0 when this install's recorded terminal is woken by its own runtime or
+# routine (terminal.conf wake=hook: muse, grokbot, dots). Nobody waits at a prompt there, and a
+# check runs every few minutes, so a fetch may take longer. Builtins only.
+agmsg_unattended_host() {
+  local root="${AGMSG_SYNC_CONNECTION_DIR:-$_AGMSG_FETCH_TEAM_DIR/../..}" t="" line
+  { IFS= read -r t < "$root/run/install-terminal"; } 2>/dev/null || true
+  t="${t%$'\r'}"
+  case "$t" in ''|*[!a-z0-9_-]*) return 1 ;; esac
+  [ -f "$_AGMSG_FETCH_TEAM_DIR/../drivers/terminals/$t/terminal.conf" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ "${line%$'\r'}" = "wake=hook" ] && return 0
+  done < "$_AGMSG_FETCH_TEAM_DIR/../drivers/terminals/$t/terminal.conf"
+  return 1
+}
+
+# agmsg_fetch_bound <variable name> <default> -> a whole number of seconds, 1..60; on a host nobody
+# waits at (agmsg_unattended_host) the default is 120 and the most 600.
 agmsg_fetch_bound() {
-  local value="${!1:-}"
-  case "$value" in ''|*[!0-9]*) value="$2" ;; esac
-  { [ "$value" -ge 1 ] && [ "$value" -le 60 ]; } || value="$2"
+  local value="${!1:-}" def="$2" max=60
+  if agmsg_unattended_host; then def=120; max=600; fi
+  case "$value" in ''|*[!0-9]*) value="$def" ;; esac
+  { [ "$value" -ge 1 ] && [ "$value" -le "$max" ]; } || value="$def"
   printf '%s' "$value"
 }

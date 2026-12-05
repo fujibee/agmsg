@@ -5916,6 +5916,7 @@ _remote_fetch_lock_file() { printf '%s' "$CONNECTION_ROOT/run/remote-fetch.$1.lo
 # comparing the token before the file is removed. Released only if the token is
 # still ours. This is its own file: the engine's lifetime lock is about an engine.
 _REMOTE_FETCH_LOCK_TOKEN=""
+_REMOTE_FETCH_BUSY=""
 
 # Published whole: written to a private temporary file and then linked into
 # place, so the lock never exists half written (a half-written one would read as a
@@ -5929,8 +5930,9 @@ _remote_fetch_lock_write() {   # <lock> <team> -> 0 when this process now holds 
   started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   _REMOTE_FETCH_LOCK_TOKEN="$$.$RANDOM$RANDOM$RANDOM"
   ( umask 077
-    printf '{"format":1,"team":"%s","pid":%s,"token":"%s","host":"%s","started_at":"%s","command":"remote.sh fetch %s"}\n' \
-      "$team" "$$" "$_REMOTE_FETCH_LOCK_TOKEN" "${HOSTNAME:-unknown}" "$started" "$team" > "$tmp" ) 2>/dev/null || { rm -f "$tmp"; return 1; }
+    printf '{"format":1,"team":"%s","pid":%s,"token":"%s","host":"%s","started_at":"%s","command":"remote.sh fetch %s"%s}\n' \
+      "$team" "$$" "$_REMOTE_FETCH_LOCK_TOKEN" "${HOSTNAME:-unknown}" "$started" "$team" \
+      "$([ "${AGMSG_SYNC_SUPERVISED:-}" = agmsgd ] && printf ',"by":"agmsgd"')" > "$tmp" ) 2>/dev/null || { rm -f "$tmp"; return 1; }
   ln "$tmp" "$lock" 2>/dev/null || rc=1
   rm -f "$tmp"
   return "$rc"
@@ -5973,7 +5975,7 @@ _remote_fetch_lock_token_of() {   # <lock> -> the token recorded in it, or nothi
   return 0
 }
 
-_remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (said on stderr)
+_remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (_REMOTE_FETCH_BUSY says how; the caller says it)
   local team="$1" lock="$2" takeover="$2.takeover" age stale_token wrote=0
   _remote_fetch_lock_write "$lock" "$team" || wrote=$?
   if [ "$wrote" -eq 0 ]; then return 0; fi
@@ -5982,7 +5984,7 @@ _remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (said on stderr
     return 2
   fi
   if _remote_fetch_lock_held "$lock" "$team"; then
-    echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
+    _REMOTE_FETCH_BUSY=running
     return 1
   fi
   stale_token="$(_remote_fetch_lock_token_of "$lock")"
@@ -5991,9 +5993,9 @@ _remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (said on stderr
     age="$(( $(date +%s) - $(stat -c %Y "$takeover" 2>/dev/null || stat -f %m "$takeover" 2>/dev/null || echo 0) ))"
     if [ "$age" -gt 30 ]; then
       rmdir "$takeover" 2>/dev/null || true
-      mkdir "$takeover" 2>/dev/null || { echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2; return 1; }
+      mkdir "$takeover" 2>/dev/null || { _REMOTE_FETCH_BUSY=starting; return 1; }
     else
-      echo "agmsg: another fetch of team '$team' is being started; nothing was sent or fetched" >&2
+      _REMOTE_FETCH_BUSY=starting
       return 1
     fi
   fi
@@ -6001,13 +6003,13 @@ _remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (said on stderr
   # still stale. A different token means someone replaced it first.
   if [ "$(_remote_fetch_lock_token_of "$lock")" != "$stale_token" ] || _remote_fetch_lock_held "$lock" "$team"; then
     rmdir "$takeover" 2>/dev/null || true
-    echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
+    _REMOTE_FETCH_BUSY=running
     return 1
   fi
   rm -f "$lock"
   if _remote_fetch_lock_write "$lock" "$team"; then rmdir "$takeover" 2>/dev/null || true; return 0; fi
   rmdir "$takeover" 2>/dev/null || true
-  echo "agmsg: another fetch of team '$team' is running; nothing was sent or fetched" >&2
+  _REMOTE_FETCH_BUSY=running
   return 1
 }
 
@@ -6015,6 +6017,47 @@ _remote_fetch_lock_release() {   # <lock> <token>
   local doc=""
   [ -f "$1" ] && { IFS= read -r doc < "$1" || true; }
   case "$doc" in *"\"token\":\"$2\""*) rm -f "$1" ;; esac
+}
+
+# A fetch of this team is already running. That is not a failure, so it is not said as one. When the
+# holder is agmsgd's own background round trip, wait for it (within the command's bound, 60 s when no
+# bound was given) and report what it did; otherwise say that what arrives will be delivered. The exit
+# code stays 75 for the busy answer; a finished background round trip is a success (0).
+_remote_fetch_busy() {   # <team> <lock> <bound>
+  local team="$1" lock="$2" bound="${3:-60}" doc="" before after t0 pulled="" l
+  if [ "$_REMOTE_FETCH_BUSY" = running ]; then
+    [ -f "$lock" ] && { IFS= read -r doc < "$lock" || true; }
+    case "$doc" in *'"by":"agmsgd"'*)
+      before="$(_remote_fetch_last_success "$team")"
+      t0=$SECONDS
+      while _remote_fetch_lock_held "$lock" "$team"; do
+        [ $((SECONDS - t0)) -lt "$bound" ] || break
+        sleep 3
+      done
+      if ! _remote_fetch_lock_held "$lock" "$team"; then
+        after="$(_remote_fetch_last_success "$team")"
+        if [ -n "$after" ] && [ "$after" != "$before" ]; then
+          while IFS= read -r l || [ -n "$l" ]; do
+            case "$l" in *'"event":"fetch.summary"'*) [[ "$l" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}" ;; esac
+          done < "$CONNECTION_ROOT/run/remote-sync.$team.log" 2>/dev/null
+          echo "Fetched team '$team' by the background round trip just now: received ${pulled:-an unknown number of} message(s)."
+          return 0
+        fi
+      fi ;;
+    esac
+  fi
+  if [ "$_REMOTE_FETCH_BUSY" = starting ]; then
+    echo "agmsg: a fetch of team '$team' is being started by another command; it will deliver what arrives. This is not an error: this command sent and fetched nothing itself." >&2
+  else
+    echo "agmsg: a fetch of team '$team' is already running; it will deliver what arrives. This is not an error: this command sent and fetched nothing itself." >&2
+  fi
+  return 75
+}
+
+_remote_fetch_last_success() {   # <team> -> the time of the last successful round trip, or nothing
+  local t="" f="$CONNECTION_ROOT/run/remote-sync.$1.cycles.json"
+  [ -f "$f" ] && t="$(grep -o '"last_success_at": *"[^"]*"' "$f" 2>/dev/null | head -n 1)"
+  printf '%s' "$t"
 }
 
 cmd_fetch() {
@@ -6051,7 +6094,7 @@ cmd_fetch() {
   rc=0
   _remote_fetch_lock_take "$team" "$lock" || rc=$?
   if [ "$rc" -eq 2 ]; then exit 1; fi
-  if [ "$rc" -ne 0 ]; then exit 75; fi
+  if [ "$rc" -ne 0 ]; then rc=0; _remote_fetch_busy "$team" "$lock" "$bound" || rc=$?; exit "$rc"; fi
   # shellcheck disable=SC2064
   trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN")" EXIT
   # A signal ENDS the command (the EXIT trap above does the cleanup). A trap that
