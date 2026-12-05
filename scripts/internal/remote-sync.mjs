@@ -4424,7 +4424,7 @@ export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall =
 
 export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies = {}) {
   const load = dependencies.loadConfigCall ?? loadConfig;
-  const sync = dependencies.escrowSyncCall ?? ((name) => runEscrowSync(name, scriptsRoot, true));
+  const sync = dependencies.escrowSyncCall ?? ((name, fetchNewer, report) => runEscrowSync(name, scriptsRoot, true, spawn, report));
   const sleep = dependencies.sleepCall ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -4435,8 +4435,12 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
         error.message = `${error.message}. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(team)}`;
         throw error;
       }
-      const status = await sync(team);
-      if (status !== ESCROW_SYNC_INSTALLED) await sleep(3000);
+      const asked = {};
+      const status = await sync(team, true, asked);
+      if (status !== ESCROW_SYNC_INSTALLED) {
+        const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, 15 * 60_000) : 0;
+        await sleep(Math.max(3000, askedMs));
+      }
     }
   }
 }
@@ -4626,7 +4630,8 @@ export async function runLoop(config, options, dependencies = {}) {
       // key may still arrive and the engine must not end while messages wait.
       if (error?.code === KEY_IMPORT_REQUIRED) {
         keyFetchAttempts += 1;
-        const status = await escrowSyncCall(config.local_team, true);
+        const asked = {};
+        const status = await escrowSyncCall(config.local_team, true, asked);
         try { await eventCall("escrow.fetch", { attempt: keyFetchAttempts, status }); } catch { /* best-effort */ }
         if (status === ESCROW_SYNC_INSTALLED) {
           try {
@@ -4651,7 +4656,9 @@ export async function runLoop(config, options, dependencies = {}) {
           process.stderr.write(
             `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(config.local_team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
         }
-        await sleepCall(keyFetchAttempts >= KEY_FETCH_LIMIT ? MAX_BACKOFF_MS : KEY_FETCH_WAIT_MS);
+        // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.
+        const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, ESCROW_RETRY_CAP_MS) : 0;
+        await sleepCall(Math.max(keyFetchAttempts >= KEY_FETCH_LIMIT ? MAX_BACKOFF_MS : KEY_FETCH_WAIT_MS, askedMs));
         continue;
       }
       if (isRefusalCall(error)) {

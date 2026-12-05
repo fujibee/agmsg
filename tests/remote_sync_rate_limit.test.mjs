@@ -411,3 +411,36 @@ test("runEscrowSync reports the wait from the retry-after line on stdout", async
   assert.equal(await run, 1);
   assert.equal(report.retryAfterS, 600);
 });
+
+test("key import wait: a --fetch that is told to wait 600 s is not asked again for 600 s", async () => {
+  const sleeps = [];
+  let cycles = 0;
+  const importRequired = () => { const e = new Error("a newer key is needed"); e.code = "key-import-required"; return e; };
+  await assert.rejects(() => runLoop({ ...loopConfig }, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => { cycles += 1; if (cycles <= 3) throw importRequired(); const s = new Error("stop"); s.retryable = false; throw s; },
+    escrowSyncCall: async (team, fetchNewer, asked) => {
+      assert.equal(fetchNewer, true);
+      asked.retryAfterS = [600, 5000, undefined][cycles - 1];
+      return 1;
+    },
+    recordRefusalCall: async () => {},
+    sleepCall: async (ms) => { sleeps.push(ms); },
+    eventCall: async () => {},
+  }), /stop/);
+  assert.deepEqual(sleeps, [600_000, 900_000, 3_000], "server wait is a minimum, held to 15 min; no wait named keeps the old 3 s");
+});
+
+test("startup key fetch: the same minimum applies", async () => {
+  const { loadConfigFetchingNewerKey } = await import("../scripts/internal/remote-sync.mjs");
+  const sleeps = [];
+  let loads = 0;
+  const error = Object.assign(new Error("needs key"), { code: "key-import-required" });
+  const result = await loadConfigFetchingNewerKey("demo", "/skill/scripts", {
+    loadConfigCall: async () => { loads += 1; if (loads < 3) throw error; return { ok: true }; },
+    escrowSyncCall: async (team, fetchNewer, asked) => { asked.retryAfterS = loads === 1 ? 120 : undefined; return 1; },
+    sleepCall: async (ms) => { sleeps.push(ms); },
+  });
+  assert.deepEqual(result, { ok: true });
+  assert.deepEqual(sleeps, [120_000, 3_000]);
+});
