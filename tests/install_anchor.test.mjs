@@ -809,3 +809,31 @@ test("windows user: the SID never appears in the body", async () => {
   assert.equal(r.status, "ok");
   assert.ok(!JSON.stringify(r.body).includes(SID_A));
 });
+
+// Key proof at pickup (rc.11): proves this install holds the private half of the sign key
+// it is registering, over 'agmsg-device-code-proof-v1\n<audience>\n<sign_key>\n<recipient>\n<issued_at>'.
+import { createPublicKey, verify as cryptoVerify } from "node:crypto";
+function verifyKeyProof(signKeyB64url, message, sigB64url) {
+  const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(signKeyB64url, "base64url")]);
+  const pub = createPublicKey({ key: spki, format: "der", type: "spki" });
+  return cryptoVerify(null, Buffer.from(message, "utf8"), pub, Buffer.from(sigB64url, "base64url"));
+}
+
+test("key proof: present and correct when the feature is listed, over the audience, both keys and issued_at", async () => {
+  const dir = tmp();
+  const r = await fullCodeBody(dir, CLOUD, { features: ["device-key-proof"], now: () => 1_700_000_000_000 });
+  assert.equal(r.status, "ok");
+  assert.equal(r.body.issued_at, 1_700_000_000);
+  const message = `agmsg-device-code-proof-v1\n${CLOUD}\n${r.body.device_sign_key}\n${r.body.device_recipient}\n1700000000`;
+  assert.equal(verifyKeyProof(r.body.device_sign_key, message, r.body.key_proof), true);
+  // A changed field invalidates it: the message is bound to exactly these values.
+  assert.equal(verifyKeyProof(r.body.device_sign_key, message.replace("1700000000", "1700000001"), r.body.key_proof), false);
+});
+
+test("key proof: absent when the feature is not listed", async () => {
+  const dir = tmp();
+  const r = await fullCodeBody(dir, CLOUD, { features: ["machine-anchor"] });
+  assert.equal(r.status, "ok");
+  assert.equal("key_proof" in r.body, false);
+  assert.equal("issued_at" in r.body, false);
+});

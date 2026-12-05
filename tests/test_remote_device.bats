@@ -1149,6 +1149,26 @@ stale_engine_with_refusal() {
   stop_engine_of cloned
 }
 
+@test "device pull: resume stops without dying on an unknown option, and --org on pull settles it" {
+  # --org is parsed by every caller that can reach the resume recovery, not only connect: pull
+  # must not die with "unknown option" on the very recovery line its own ambiguous stop names.
+  start_mock MOCK_FEATURES=device-approval,device-resume MOCK_RESUME_DEVICES=dev-a:org-a,dev-b:org-b \
+    MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=not_found MOCK_DEVICE_TEAM_IDS="$PULL_TEAM_ID"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
+  [ "$status" -eq 1 ]
+  lacks "$output" "unknown option"
+  has "$output" "more than one organization"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  # Resume names no team (unlike a code+poll answer, which can carry the team the owner just
+  # granted): the name lookup the server does not offer here still needs --team-id, same as
+  # any other pull against a server with no lookup.
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --org org-b --team-id "$PULL_TEAM_ID" cloned
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  stop_engine_of cloned
+}
+
 @test "device pull: an approval that names several teams keeps the lookup path" {
   start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=not_found MOCK_DEVICE_TEAM_IDS="$PULL_TEAM_ID,018f3f7e-3333-7000-8000-000000000003"
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
@@ -1709,6 +1729,61 @@ _resumed_poll_fails_then_approved() {   # <status>
   _resumed_poll_fails_then_approved 429
 }
 
-@test "device connect: the owner approves and the computer is reset at once, with only the first backup: closes with the proof-of-possession recovery" {
-  skip "pending: needs the server's proof-of-possession route and the client for _remote_device_recover_by_proof; the saved request survives only when a backup ran after it was written"
+@test "device connect: keys-only g1 -> owner approves -> reset -> restore with no injected hint or record -> no second code" {
+  # The real g1 case: a restored, keys-only install has no saved grant, no device id, and no
+  # binding at all for this server -- nothing injected here beyond the sign and age keys
+  # (made by the mock's own connect flow below) and the server's own approval. No other team,
+  # no --org, no fabricated remote_binding: resume alone has to find the one true match.
+  start_mock MOCK_FEATURES=device-approval,device-resume MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  _start_waiting_connect
+  _stop_connect
+  local rec; rec="$(_grant_records)"
+  [ -n "$rec" ]
+  # Nothing restored this saved request's own successful adopt (none ever happened before the
+  # reset), but the server's grant was approved, and this install still holds the same sign and
+  # age keys g1 backed up -- so the device code g1 polls for is now un-collectible (the owner's
+  # click only ever grants ONE live device per request), exactly as a reset-and-restore install
+  # that never saw the adopt complete would find it.
+  curl -sS "$ENDPOINT/_test/device-approve-elsewhere" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "asking for a new one"
+  # one request in all: the recovery used the already-issued device code's proof, not a new code
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ -z "$(_grant_records)" ]
+  [ -n "$(recorded_endpoint)" ]
+  run bash "$SCRIPTS/remote.sh" status testteam
+  lacks "$output" "reapprove"
+}
+
+@test "device connect: a truly fresh install (no grant, no device id, no binding) resumes on its very first call, asking the server for no code at all" {
+  # This install has never requested a code here before -- device-resume runs before the
+  # first /v1/device/code, not only after a saved request can no longer be collected.
+  start_mock MOCK_FEATURES=device-approval,device-resume MOCK_RESUME_DEVICES=dev-only:org-a
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "asking for a new one"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ -n "$(recorded_endpoint)" ]
+}
+
+@test "device connect: resume stops before any code is asked for, when this key is already approved in more than one organization" {
+  # device-resume runs before the first /v1/device/code at all, so a key already live in
+  # more than one organization never reaches a code request in the first place.
+  start_mock MOCK_FEATURES=device-approval,device-resume MOCK_RESUME_DEVICES=dev-a:org-a,dev-b:org-b
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 1 ]
+  lacks "$output" "asking for a new one"
+  has "$output" "more than one organization"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ ! -d "$TEST_SKILL_DIR/teams/testteam/config.json" ]
+}
+
+@test "device connect: --org settles an ambiguous resume, naming the right organization, before any code is asked for" {
+  start_mock MOCK_FEATURES=device-approval,device-resume MOCK_RESUME_DEVICES=dev-a:org-a,dev-b:org-b
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --org org-b testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "asking for a new one"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ -n "$(recorded_endpoint)" ]
 }

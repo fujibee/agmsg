@@ -725,6 +725,19 @@ _remote_has_device() {
   return 0
 }
 
+# _remote_device_known_at <origin> -> 0 when this install's device.json already names a
+# device id for that origin, in ANY state (ok, revoked, expired, replaced...). Unlike
+# _remote_has_device, a refused id still counts: that is a reapprove case, not a resume one
+# (resume is only for an origin this install's own records show no device id for at all).
+_remote_device_known_at() {
+  local origin="$1" node doc id
+  _remote_device_meta_present || return 1
+  node="$(agmsg_resolve_node)" || return 1
+  doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$origin")" 2>/dev/null)" || return 1
+  id="$(_remote_device_field "$doc" '$.device_id')"
+  [ -n "$id" ] && [ "$id" != null ]
+}
+
 # _remote_auth_append <url> <curl-config> [force] -> 0 sent or not needed, 1 a stated stop
 #
 # On a stop, _REMOTE_AUTH_STOP_CODE is the HTTP code the caller reports in place of 000: 429 when the
@@ -1589,6 +1602,12 @@ _remote_device_approve() {
     _remote_device_pending_write "$pending" "$origin" "$position" 1 "" || {
       echo "agmsg: could not save the start position; nothing was changed" >&2; return 1; }
   fi
+  # Device resume (rc.11: an approved key set never needs a second approval), tried before
+  # asking for a new code at all: a restored backup that kept the sign and age keys but lost
+  # run/device/device.json (never approved here before, as far as this install's own records
+  # show) still holds a key the owner may have already approved. A device id already on file,
+  # in ANY state (ok, revoked, expired...), is a reapprove case, not this one, and is left to
+  # the branch below.
   if _remote_has_device "$origin"; then
     echo "  this machine is already approved at that server; using that approval for team '$team'" >&2
     # Agmsg cloud's api/sync host split, recorded at the approval that is being reused: data
@@ -2405,6 +2424,7 @@ _remote_resolve_team_id() {
 # The other half of connect: this machine takes a team it does not have.
 cmd_pull() {
   local endpoint="" team_id="" team="" sync_kind="" device_endpoint_arg="" positional=() orig_args=("$@")
+  REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
@@ -2413,6 +2433,8 @@ cmd_pull() {
       --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
       --team-id) team_id="${2:?--team-id requires a value}"; shift 2 ;;
       --team-id=*) team_id="${1#--team-id=}"; shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
       --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
@@ -2422,7 +2444,7 @@ cmd_pull() {
   done
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
-  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--device-endpoint <url>] [--team-id <uuid>] [--sync fetch|engine] <team>}"
+  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--device-endpoint <url>] [--team-id <uuid>] [--org <org_id>] [--sync fetch|engine] <team>}"
   _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
   # See cmd_connect: a caller that already adopted the device itself names the
@@ -3951,12 +3973,15 @@ cmd_connect() {
   # member_id were minted locally at team creation; the server records what it
   # is sent and never originates a team.
   local endpoint="" team="" e2ee=0 plain=0 with_history="" sync_kind="" device_endpoint_arg="" positional=()
+  REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
       --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
       --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
       --e2ee) e2ee=1; shift ;;
       --plain) plain=1; shift ;;
       --with-history) with_history=1; shift ;;
@@ -3972,7 +3997,7 @@ cmd_connect() {
   fi
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
-  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--device-endpoint <url>] [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
+  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
   # Decided by the address alone, before any request, for --e2ee too: sealed
   # bodies do not cover the team id, the endpoint path or the sync metadata,
   # which plaintext http to an internet address exposes on the way.
@@ -6630,6 +6655,25 @@ _remote_device_flow_run() {
     fi
   fi
   local rl_try=0 rl_wait rl_said=0
+  # Device resume (rc.11: an approved key set never needs a second approval), tried before
+  # asking for a new code at all -- only when there is no saved request to poll instead (the
+  # branch above) and this install's own records show no device id for this origin yet: a
+  # restored backup that kept the sign and age keys but lost run/device/device.json may still
+  # hold a key the owner already approved, through some other run entirely.
+  if [ "$resumed" -eq 0 ] && ! _remote_device_known_at "$origin"; then
+    if _remote_device_recover_by_proof "$origin"; then
+      # Resume already bought and cached the first token (the module's job, same as this
+      # function's own adopt step below): nothing more to exchange here.
+      rm -f "$out" "$pollbody"
+      return 0
+    fi
+    # An ambiguous match or a persistent rate limit is a stop here too, not a silent
+    # fallback to a new approval code.
+    if [ "$REMOTE_DEVICE_RECOVER_FALLBACK" -eq 0 ]; then
+      rm -f "$out" "$pollbody"
+      return 1
+    fi
+  fi
   if [ "$resumed" -eq 0 ]; then
     while :; do
       code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
@@ -6767,6 +6811,15 @@ _remote_device_flow_run() {
             if _remote_device_recover_by_proof "$origin" "$device_code"; then
               return 0
             fi
+            if [ "$REMOTE_DEVICE_RECOVER_FALLBACK" -eq 0 ]; then
+              # The stop was already stated by _remote_device_recover_by_proof itself
+              # (an organization it will not guess, or a persistent 429/5xx/network):
+              # never a new approval here, which would only waste the owner's attention.
+              # The saved request is kept: it may still settle (the rate limit clears, or
+              # the server comes to list one less organization) without asking again.
+              REMOTE_DEVICE_KEEP_GRANT=1
+              return 1
+            fi
             echo "agmsg: the approval request an earlier run opened can no longer be used (HTTP $code${err:+, $err}); asking for a new one." >&2
             return 3
           fi
@@ -6818,11 +6871,86 @@ _remote_device_flow_run() {
   fi
 }
 
-# _remote_device_recover_by_proof <origin> <device-code> -> 0 when the device id (and a first nonce) were
-# recovered by proving possession of this machine's keys, with REMOTE_DEVICE_ID / REMOTE_DEVICE_NONCE set.
-# The server route is not there yet, so this answers 1 and the caller asks for a new approval; the one
-# place that calls it is the resume of a saved request.
+# _remote_device_hint_data_origin <origin> -> the data origin of a local team already bound
+# through this exact control origin, if there is exactly one such team on disk; printed and 0,
+# or 1 and nothing printed. One pass over local team configs (no network): used only to tell
+# device-resume which organization this install already had, never to pick one it never had.
+_remote_device_hint_data_origin() {
+  local origin="${1%/}" node out
+  node="$(agmsg_resolve_node)" || return 1
+  # One process reading every local team's config directly (no sqlite, no jq): the set of
+  # teams is normally small and this runs once per recovery attempt, never on a tick.
+  out="$("$node" -e '
+    const fs = require("fs"), path = require("path");
+    const [teamsDir, origin] = process.argv.slice(1);
+    let found = null, entries = [];
+    try { entries = fs.readdirSync(teamsDir); } catch { entries = []; }
+    for (const name of entries) {
+      let cfg;
+      try { cfg = JSON.parse(fs.readFileSync(path.join(teamsDir, name, "config.json"), "utf8")); } catch { continue; }
+      const rb = cfg && cfg.remote_binding;
+      if (!rb || typeof rb.endpoint !== "string" || !rb.endpoint) continue;
+      const ep = rb.endpoint.replace(/\/$/u, "");
+      const control = (typeof rb.device_endpoint === "string" && rb.device_endpoint ? rb.device_endpoint : ep).replace(/\/$/u, "");
+      if (control !== origin) continue;
+      if (found !== null && found !== ep) process.exit(1);
+      found = ep;
+    }
+    if (found === null) process.exit(1);
+    process.stdout.write(found);
+  ' "$TEAMS_DIR" "$origin" 2>/dev/null)" || return 1
+  printf '%s' "$out"
+}
+
+# _remote_device_recover_by_proof <origin> <device-code> -> 0 when the device id (and a first
+# nonce) were recovered by proving possession of this machine's two device keys, with
+# REMOTE_DEVICE_ID / REMOTE_DEVICE_NONCE set (REMOTE_DEVICE_NONCE empty: the caller's adopt buys
+# its own nonce). 1 otherwise. REMOTE_DEVICE_RECOVER_FALLBACK then tells the caller whether to ask
+# for a new approval (1: no row answers to these keys, or the server does not offer the feature --
+# the same as a plain 404 always was) or to stop instead (0: a saved organization's row was not
+# among the answer -- never picked from a different organization, automatically; no saved hint and
+# any answer, even a single one -- never picked silently with nothing this install already had; or
+# the server kept answering 429/5xx/network past this one call's own bound -- never turned into a
+# new, needless approval).
+REMOTE_DEVICE_RECOVER_FALLBACK=1
 _remote_device_recover_by_proof() {
+  local origin="${1%/}" node doc status orgs hint args
+  REMOTE_DEVICE_RECOVER_FALLBACK=1
+  _remote_server_lists_feature "$origin" device-resume || return 1
+  node="$(agmsg_resolve_node)" || return 1
+  args=(resume "$origin")
+  if [ -n "${REMOTE_DEVICE_RESUME_ORG:-}" ]; then
+    args+=(--org "$REMOTE_DEVICE_RESUME_ORG")
+  else
+    hint="$(_remote_device_hint_data_origin "$origin" 2>/dev/null)" || hint=""
+    [ -n "$hint" ] && args+=(--data-origin "$hint")
+  fi
+  if doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" "${args[@]}" 2>/dev/null)"; then
+    REMOTE_DEVICE_ID="$(_remote_device_field "$doc" '$.device_id')"
+    REMOTE_DEVICE_NONCE=""
+    REMOTE_DEVICE_DATA_PLANE_URL=""
+    local dp
+    dp="$(_remote_device_field "$doc" '$.data_origin')"
+    if [ -n "$dp" ] && [ "$dp" != null ] && _remote_valid_data_plane_url "$dp"; then
+      REMOTE_DEVICE_DATA_PLANE_URL="$dp"
+    fi
+    [ -n "$REMOTE_DEVICE_ID" ] || return 1
+    return 0
+  fi
+  status="$(_remote_device_field "$doc" '$.status')"
+  case "$status" in
+    ''|not_found) REMOTE_DEVICE_RECOVER_FALLBACK=1 ;;
+    ambiguous)
+      REMOTE_DEVICE_RECOVER_FALLBACK=0
+      orgs="$(_remote_device_field "$doc" '$.orgs')"
+      echo "agmsg: this machine's device key is already approved in more than one organization on that server, and agmsg will not guess which one is yours (organizations: ${orgs:-unknown}). Run the same line again with --org <org> naming the right one, or remove the machine from the organization that is not yours. Nothing was changed." >&2 ;;
+    rate_limited)
+      REMOTE_DEVICE_RECOVER_FALLBACK=0
+      echo "agmsg: the server is rate-limiting this machine's approval recovery; run the same command again shortly. Nothing was changed" >&2 ;;
+    *)
+      REMOTE_DEVICE_RECOVER_FALLBACK=0
+      echo "agmsg: could not recover this machine's earlier approval ($status); run the same command again shortly. Nothing was changed" >&2 ;;
+  esac
   return 1
 }
 
@@ -6903,15 +7031,18 @@ _remote_device_adopt() {
 # a path is cut back to the server's own address afterwards.
 cmd_reapprove() {
   local team="" machine team_id endpoint device_endpoint origin cfg body
+  REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
-      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team> [--machine-name <name>]" >&2; exit 1 ;;
-      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>]" >&2; exit 1; }; team="$1"; shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>]" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>]" >&2; exit 1; }; team="$1"; shift ;;
     esac
   done
-  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>]" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>]" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
@@ -6983,17 +7114,20 @@ cmd_reapprove() {
 # approval page and no new keys: the request is signed with the device key.
 cmd_grant_add() {
   local team="" cfg endpoint="" origin team_id="" body bound=1 device_endpoint=""
+  REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
       --team-id) team_id="${2:?--team-id requires a value}"; shift 2 ;;
       --team-id=*) team_id="${1#--team-id=}"; shift ;;
-      -*) echo "agmsg: unknown option $1; usage: remote.sh grant-add [--endpoint <url> --team-id <id>] <team>" >&2; exit 1 ;;
-      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh grant-add [--endpoint <url> --team-id <id>] <team>" >&2; exit 1; }; team="$1"; shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh grant-add [--endpoint <url> --team-id <id>] [--org <org_id>] <team>" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh grant-add [--endpoint <url> --team-id <id>] [--org <org_id>] <team>" >&2; exit 1; }; team="$1"; shift ;;
     esac
   done
-  [ -n "$team" ] || { echo "agmsg: usage: remote.sh grant-add [--endpoint <url> --team-id <id>] <team>" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh grant-add [--endpoint <url> --team-id <id>] [--org <org_id>] <team>" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
   if [ -n "$endpoint" ] || [ -n "$team_id" ]; then
     # A team this machine does not hold yet: the server address and the team id come from the caller.
