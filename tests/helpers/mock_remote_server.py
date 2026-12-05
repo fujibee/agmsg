@@ -110,6 +110,21 @@ def snapshot_digest(snapshot):
     return hashlib.sha256(canonical(snapshot).encode("utf-8")).hexdigest()
 
 
+# Key proof at pickup (rc.11/rc.12): /v1/device/code's issued_at + key_proof, checked only when
+# "device-key-proof" is in MOCK_FEATURES, and only on a new-device request (grant-add carries
+# neither). MOCK_KEY_PROOF_WINDOW_PAST/_FUTURE default to the real windows (15 min, 60 s).
+# Accepted once per (device_sign_key, issued_at); a resend of an already-accepted pair is
+# key_proof_reused, so a test can tell "the client re-signed" from "the client resent the same
+# body" by whether a second identical post still succeeds.
+KEY_PROOF_WINDOW_PAST = int(os.environ.get("MOCK_KEY_PROOF_WINDOW_PAST", str(15 * 60)))
+KEY_PROOF_WINDOW_FUTURE = int(os.environ.get("MOCK_KEY_PROOF_WINDOW_FUTURE", "60"))
+ACCEPTED_KEY_PROOFS: set = set()
+# MOCK_KEY_PROOF_REUSED_COUNT=<n>: the first n otherwise-valid proofs answer key_proof_reused
+# instead of succeeding, without being recorded as accepted -- so a test can force the reused
+# answer deterministically rather than relying on a real captured-and-replayed request.
+KEY_PROOF_REUSED_COUNT = int(os.environ.get("MOCK_KEY_PROOF_REUSED_COUNT", "0") or 0)
+KEY_PROOF_REUSED_SO_FAR = {"count": 0}
+
 DEVICE_UNIQUE_NAMES = os.environ.get("MOCK_DEVICE_UNIQUE_NAMES") == "1"
 DEVICE_MINTED = set()
 DEVICE_TOKEN_TEAM_ID = os.environ.get("MOCK_DEVICE_TOKEN_TEAM_ID", "")
@@ -1088,6 +1103,14 @@ class Handler(BaseHTTPRequestHandler):
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        if self.path == "/v1/device/code":
+            # Recorded even when the rate limiter below answers 429 first (never routed to the
+            # handler that fills code_bodies): a test checking that a retried post was rebuilt,
+            # not resent, needs the body that was actually sent on the attempt that got the 429.
+            try:
+                DEVICE_STATE.setdefault("all_code_post_bodies", []).append(json.loads(raw))
+            except Exception:
+                DEVICE_STATE.setdefault("all_code_post_bodies", []).append(None)
         if self._limit_refusal():
             return
         if self._authz_gate():
@@ -1117,6 +1140,31 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "device_keys_required",
                                       "message": "this server needs a newer agmsg: update agmsg and run the command again"})
                 return
+            if "device_id" not in body and "device-key-proof" in FEATURES:
+                host = self.headers.get("Host", "127.0.0.1")
+                audience = "http://" + host.lower()
+                issued_at = body.get("issued_at")
+                key_proof = body.get("key_proof")
+                if not isinstance(issued_at, (int, float)) or not isinstance(key_proof, str) or not key_proof:
+                    self._send_json(400, {"error": "key_proof_required",
+                                          "message": "this server needs a newer agmsg: update agmsg and run the command again"})
+                    return
+                now = time.time()
+                if issued_at < now - KEY_PROOF_WINDOW_PAST or issued_at > now + KEY_PROOF_WINDOW_FUTURE:
+                    self._send_json(400, {"error": "clock_skew", "message": "this machine's clock looks wrong"})
+                    return
+                message = ("agmsg-device-code-proof-v1\n%s\n%s\n%s\n%d" %
+                           (audience, body["device_sign_key"], body["device_recipient"], issued_at)).encode()
+                if not ed25519_verify(body["device_sign_key"], message, key_proof):
+                    self._send_json(400, {"error": "invalid_key_proof"})
+                    return
+                proof_key = (body["device_sign_key"], int(issued_at))
+                if proof_key in ACCEPTED_KEY_PROOFS or KEY_PROOF_REUSED_SO_FAR["count"] < KEY_PROOF_REUSED_COUNT:
+                    if proof_key not in ACCEPTED_KEY_PROOFS:
+                        KEY_PROOF_REUSED_SO_FAR["count"] += 1
+                    self._send_json(400, {"error": "key_proof_reused"})
+                    return
+                ACCEPTED_KEY_PROOFS.add(proof_key)
             if "device_id" not in body:
                 ESCROW["device_pubkey"] = body["device_recipient"]
                 AUTHZ["sign_key"] = body["device_sign_key"]

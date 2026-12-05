@@ -1513,6 +1513,45 @@ waits() { grep -E '^[1-9][0-9]*$' "$BATS_TEST_TMPDIR/sleeps" || true; }
   stop_engine
 }
 
+# Key proof at pickup (rc.11), re-signed on every attempt (rc.12): a 429 or a key_proof_reused on
+# the code request is retried with a freshly-signed issued_at/key_proof, never the same body twice.
+
+@test "device connect: a 429 on the code request signs a fresh key proof before asking again" {
+  start_mock MOCK_FEATURES=device-approval,device-key-proof MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "Connected: team 'testteam'"
+  local bodies issued1 issued2 proof1 proof2
+  bodies="$(device_state | jq -c '.all_code_post_bodies')"
+  [ "$(printf '%s' "$bodies" | jq 'length')" = 2 ]
+  issued1="$(printf '%s' "$bodies" | jq -r '.[0].issued_at')"
+  issued2="$(printf '%s' "$bodies" | jq -r '.[1].issued_at')"
+  proof1="$(printf '%s' "$bodies" | jq -r '.[0].key_proof')"
+  proof2="$(printf '%s' "$bodies" | jq -r '.[1].key_proof')"
+  [ -n "$issued1" ] && [ -n "$issued2" ]
+  [ "$issued2" -ge "$issued1" ]
+  [ "$proof1" != "$proof2" ]
+  stop_engine
+}
+
+@test "device connect: a key_proof_reused answer is re-signed once and the second try succeeds" {
+  start_mock MOCK_FEATURES=device-approval,device-key-proof MOCK_KEY_PROOF_REUSED_COUNT=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "Connected: team 'testteam'"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  stop_engine
+}
+
+@test "device connect: a key_proof_reused answer twice is a stated error, with no third post" {
+  start_mock MOCK_FEATURES=device-approval,device-key-proof MOCK_KEY_PROOF_REUSED_COUNT=2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "the server saw this request twice; run the command again"
+  lacks "$output" "Connected"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
 @test "Retry-After header: delta-seconds, an HTTP date, the last response's value, and a ceiling" {
   run bash -c '
     . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
@@ -1763,6 +1802,7 @@ _resumed_poll_fails_then_approved() {   # <status>
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   lacks "$output" "asking for a new one"
+  has "$output" "already approved in organization 'org-a'; using it"
   [ "$(device_state | jq -r '.codes')" = 0 ]
   [ -n "$(recorded_endpoint)" ]
 }
@@ -1784,6 +1824,7 @@ _resumed_poll_fails_then_approved() {   # <status>
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --org org-b testteam
   [ "$status" -eq 0 ]
   lacks "$output" "asking for a new one"
+  has "$output" "already approved in organization 'org-b'; using it"
   [ "$(device_state | jq -r '.codes')" = 0 ]
   [ -n "$(recorded_endpoint)" ]
 }

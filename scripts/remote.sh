@@ -1635,7 +1635,7 @@ _remote_device_approve() {
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   _remote_device_new_body "$origin" "$team_id_arg" "$machine" "$body" || {
     rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; return 1; }
-  if ! _remote_device_flow "$origin" "connect team '$team'" "$body"; then
+  if ! _remote_device_flow "$origin" "connect team '$team'" "$body" "$team_id_arg" "$machine"; then
     # Nothing was approved: the saved position has nothing to wait for.
     rm -f "$body" "$pending"
     return 1
@@ -6625,7 +6625,7 @@ _remote_device_module() {
 # first nonce. The server sends no credential here: the token is bought afterwards with the
 # nonce, through the token module. Nothing local changes in this function.
 _remote_device_flow_run() {
-  local origin="${1%/}" what="$2" body="$3" allow_resume="${4:-0}" out code doc err uri complete_uri user_code device_code interval expires deadline pollbody resumed=0 transient=0 last_transient="" rec="${REMOTE_DEVICE_GRANT_FILE:-}"
+  local origin="${1%/}" what="$2" body="$3" allow_resume="${4:-0}" team_id="${5-}" machine="${6-}" rebuild="${7:-0}" out code doc err uri complete_uri user_code device_code interval expires deadline pollbody resumed=0 transient=0 last_transient="" rec="${REMOTE_DEVICE_GRANT_FILE:-}"
   REMOTE_DEVICE_ID=""
   REMOTE_DEVICE_NONCE=""
   REMOTE_DEVICE_DATA_PLANE_URL=""
@@ -6675,20 +6675,44 @@ _remote_device_flow_run() {
     fi
   fi
   if [ "$resumed" -eq 0 ]; then
+    local reused_try=0
     while :; do
       code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
-      [ "$code" = "429" ] || break
-      # Rate limited: ask again after the server's wait instead of ending the approval. When the
-      # wait is longer than this command's own bound, or after a few asks, say so and stop;
-      # nothing has changed.
-      rl_try=$((rl_try + 1))
-      rl_wait="$(_remote_rate_limit_wait "$out" "$rl_try")"
-      if [ "$rl_try" -ge "$_REMOTE_RATE_LIMIT_TRIES" ] || [ "$rl_wait" -gt 60 ]; then
-        echo "agmsg: rate limited by the server, retry after ${rl_wait} seconds: no approval was opened, and nothing was changed." >&2
-        break
+      if [ "$code" = "429" ]; then
+        # Rate limited: ask again after the server's wait instead of ending the approval. When the
+        # wait is longer than this command's own bound, or after a few asks, say so and stop;
+        # nothing has changed.
+        rl_try=$((rl_try + 1))
+        rl_wait="$(_remote_rate_limit_wait "$out" "$rl_try")"
+        if [ "$rl_try" -ge "$_REMOTE_RATE_LIMIT_TRIES" ] || [ "$rl_wait" -gt 60 ]; then
+          echo "agmsg: rate limited by the server, retry after ${rl_wait} seconds: no approval was opened, and nothing was changed." >&2
+          break
+        fi
+        echo "agmsg: the server asked this machine to slow down; asking again in ${rl_wait} seconds." >&2
+        sleep "$rl_wait"
+        # The key proof's issued_at is checked against the clock, not just signed once: a body
+        # built before the wait would be stale by the time it is sent again, so it is rebuilt
+        # fresh (new issued_at, new key_proof) rather than resent as-is (rc.12). A rebuild that
+        # fails (a node crash) leaves the old body in place; the next post is then refused on its
+        # own terms rather than sent with a half-written file.
+        if [ "$rebuild" = 1 ]; then
+          _remote_device_new_body "$origin" "$team_id" "$machine" "$body.rebuild" \
+            && mv -f "$body.rebuild" "$body" || rm -f "$body.rebuild"
+        fi
+        continue
       fi
-      echo "agmsg: the server asked this machine to slow down; asking again in ${rl_wait} seconds." >&2
-      sleep "$rl_wait"
+      if [ "$rebuild" = 1 ] && [ "$code" = "400" ] \
+         && [ "$(_remote_device_field "$(cat "$out")" '$.error')" = "key_proof_reused" ] && [ "$reused_try" -eq 0 ]; then
+        # The server accepts each (sign key, issued_at) proof once: this body's answer was
+        # already consumed by a request whose own answer this run never saw (lost on the wire,
+        # or a previous run of this same command). One fresh signature, one more try; a second
+        # key_proof_reused past that is a real stated error, not a request kept forever.
+        reused_try=1
+        _remote_device_new_body "$origin" "$team_id" "$machine" "$body.rebuild" \
+          && mv -f "$body.rebuild" "$body" || rm -f "$body.rebuild"
+        continue
+      fi
+      break
     done
     # Read by a caller (reapprove, grant-add) that wants to tell "this address does
     # not serve device routes at all" apart from a real refusal on a route it does
@@ -6702,6 +6726,7 @@ _remote_device_flow_run() {
       rm -f "$out" "$pollbody"
       case "$err" in
         device_keys_required) echo "agmsg: this server asks for device keys, which this agmsg does not send; update agmsg and run the command again. Nothing was changed" >&2 ;;
+        key_proof_reused) echo "agmsg: the server saw this request twice; run the command again" >&2 ;;
         *) echo "agmsg: the server did not open an approval (HTTP $code${err:+, $err}); nothing was changed" >&2 ;;
       esac
       return 1
@@ -6929,12 +6954,17 @@ _remote_device_recover_by_proof() {
     REMOTE_DEVICE_ID="$(_remote_device_field "$doc" '$.device_id')"
     REMOTE_DEVICE_NONCE=""
     REMOTE_DEVICE_DATA_PLANE_URL=""
-    local dp
+    local dp org
     dp="$(_remote_device_field "$doc" '$.data_origin')"
     if [ -n "$dp" ] && [ "$dp" != null ] && _remote_valid_data_plane_url "$dp"; then
       REMOTE_DEVICE_DATA_PLANE_URL="$dp"
     fi
     [ -n "$REMOTE_DEVICE_ID" ] || return 1
+    # The answer is used as it is (rc.12): one organization, or the saved one breaking a tie among
+    # several. Either way nothing was guessed, but the owner never asked for this one by hand, so
+    # it is named rather than joined silently.
+    org="$(_remote_device_field "$doc" '$.org_id')"
+    [ -z "$org" ] || [ "$org" = null ] || echo "agmsg: this machine was already approved in organization '$org'; using it." >&2
     return 0
   fi
   status="$(_remote_device_field "$doc" '$.status')"
@@ -6954,13 +6984,19 @@ _remote_device_recover_by_proof() {
   return 1
 }
 
-# _remote_device_flow <origin> <what> <body-file>: _remote_device_flow_run with the request kept
-# between runs. The record is keyed by the server and by who asks for what (see below), so another
-# request never reuses it. It stays only when this
+# _remote_device_flow <origin> <what> <body-file> [<team_id> <machine>]: _remote_device_flow_run
+# with the request kept between runs. The record is keyed by the server and by who asks for what
+# (see below), so another request never reuses it. It stays only when this
 # process is stopped while it waits; every way the flow ends removes it. A request the server no
 # longer accepts (expired, denied, refused) is said and replaced by a new one, once.
+#
+# <team_id> and <machine>, when given, mark <body-file> as a fresh-device code body built by
+# _remote_device_new_body (key proof included): a re-post after a 429 or a key_proof_reused signs
+# a new one rather than resending the same issued_at (rc.12). grant-add's body carries no key
+# proof and is resent as-is, so it calls this with 3 arguments.
 _remote_device_flow() {
-  local origin="${1%/}" body="$3" k1 k2 rc=0 doc
+  local origin="${1%/}" body="$3" team_id="${4-}" machine="${5-}" rebuild=0 k1 k2 rc=0 doc
+  [ $# -ge 5 ] && rebuild=1
   # Keyed by the server and by who is asking for what: this machine's two public device keys and
   # the team asked for. Not by the machine's label or the markers, which a rebuilt computer
   # (another host name) would change without changing the request.
@@ -6970,11 +7006,11 @@ _remote_device_flow() {
         "$(_remote_device_field "$doc" '$.device_id')" "$(_remote_device_field "$doc" '$.team_ids[0]')" | agmsg_sha1)"
   REMOTE_DEVICE_GRANT_FILE="$CRED_ROOT/device-grant.${k1:0:12}${k2:0:12}"
   REMOTE_DEVICE_KEEP_GRANT=0
-  _remote_device_flow_run "$1" "$2" "$3" 1 || rc=$?
+  _remote_device_flow_run "$1" "$2" "$3" 1 "$team_id" "$machine" "$rebuild" || rc=$?
   if [ "$rc" -eq 3 ]; then
     rm -f "$REMOTE_DEVICE_GRANT_FILE"
     rc=0
-    _remote_device_flow_run "$1" "$2" "$3" 0 || rc=$?
+    _remote_device_flow_run "$1" "$2" "$3" 0 "$team_id" "$machine" "$rebuild" || rc=$?
   fi
   [ "$REMOTE_DEVICE_KEEP_GRANT" = 1 ] || rm -f "$REMOTE_DEVICE_GRANT_FILE"
   REMOTE_DEVICE_GRANT_FILE=""
@@ -7067,7 +7103,7 @@ cmd_reapprove() {
   machine="$(_remote_device_machine_label)" || exit 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; exit 1; }
-  if ! _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body"; then
+  if ! _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body" "$team_id" "$machine"; then
     rm -f "$body"
     # No recorded device_endpoint (a binding made by something that adopted the
     # device itself, such as agmsg cloud's own CLI, without ever telling this
