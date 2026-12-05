@@ -136,6 +136,99 @@ mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
   if grep -q '^HTTPS_PROXY=' "$BATS_TEST_TMPDIR/launched.env"; then return 1; fi
 }
 
+@test "proxy env: a link planted at the record is refused and never written through, and a broad old mode is replaced by 0600" {
+  printf 'keep\n' > "$BATS_TEST_TMPDIR/target"
+  ln -s "$BATS_TEST_TMPDIR/target" "$TEST_SKILL_DIR/run/agmsgd-env"
+  run env "${proxy_env[@]}" bash -c ". '$SCRIPTS/lib/daemon-env.sh'; agmsg_daemon_env_record '$TEST_SKILL_DIR'"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/target")" = keep ]
+  rm -f "$TEST_SKILL_DIR/run/agmsgd-env"
+  # a leftover temp name that is a link does not matter: the temp file is a fresh unique one
+  ln -s "$BATS_TEST_TMPDIR/target" "$TEST_SKILL_DIR/run/.agmsgd-env.planted"
+  printf 'HTTPS_PROXY=http://old.invalid:1\n' > "$TEST_SKILL_DIR/run/agmsgd-env"
+  chmod 644 "$TEST_SKILL_DIR/run/agmsgd-env"
+  run env "${proxy_env[@]}" bash -c ". '$SCRIPTS/lib/daemon-env.sh'; agmsg_daemon_env_record '$TEST_SKILL_DIR'"
+  [ "$status" -eq 0 ]
+  [ "$(mode_of "$TEST_SKILL_DIR/run/agmsgd-env")" = 600 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/target")" = keep ]
+  grep -Fxq 'HTTPS_PROXY=http://user:secret@proxy.invalid:3128' "$TEST_SKILL_DIR/run/agmsgd-env"
+  # an unchanged record with a broad mode is tightened too
+  chmod 644 "$TEST_SKILL_DIR/run/agmsgd-env"
+  run env "${proxy_env[@]}" bash -c ". '$SCRIPTS/lib/daemon-env.sh'; agmsg_daemon_env_record '$TEST_SKILL_DIR'"
+  [ "$(mode_of "$TEST_SKILL_DIR/run/agmsgd-env")" = 600 ]
+}
+
+@test "proxy env: a variable the caller set to nothing stays nothing, and an unset one is filled" {
+  printf '%s\n' 'HTTPS_PROXY=http://recorded.invalid:1' 'NO_PROXY=recorded' 'ALL_PROXY=http://all.invalid:1' > "$TEST_SKILL_DIR/run/agmsgd-env"
+  run env "${no_proxy_env[@]}" HTTPS_PROXY= NO_PROXY= bash -c ". '$SCRIPTS/lib/daemon-env.sh'; agmsg_daemon_env_load '$TEST_SKILL_DIR'; printf '[%s][%s][%s]\n' \"\${HTTPS_PROXY-unset}\" \"\${NO_PROXY-unset}\" \"\${ALL_PROXY-unset}\""
+  [ "$output" = '[][][http://all.invalid:1]' ]
+}
+
+@test "proxy env: new values from a shell rewrite the record, and daemon env clear removes it" {
+  run env HTTPS_PROXY=http://old.invalid:1 bash -c ". '$SCRIPTS/lib/daemon-env.sh'; agmsg_daemon_env_record '$TEST_SKILL_DIR'"
+  run env HTTPS_PROXY=http://new.invalid:2 bash -c ". '$SCRIPTS/lib/daemon-env.sh'; agmsg_daemon_env_record '$TEST_SKILL_DIR'"
+  [ "$(cat "$TEST_SKILL_DIR/run/agmsgd-env")" = 'HTTPS_PROXY=http://new.invalid:2' ]
+  run bash "$DAEMON" env clear
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/agmsgd-env" ]
+  run bash "$DAEMON" env clear
+  [ "$status" -eq 0 ]
+  case "$output" in *"nothing was recorded"*) ;; *) return 1 ;; esac
+  run bash "$DAEMON" env bogus
+  [ "$status" -ne 0 ]
+}
+
+# -- a system service left by an older agmsg ----------------------------------------------------
+
+# A registered root system unit on a Linux that has systemd (fake uname and systemctl).
+old_unit_fixture() {
+  FAKE="$TEST_SKILL_DIR/fake-linux"; SYSDIR="$TEST_SKILL_DIR/etc-systemd-system"; SYSLOG="$TEST_SKILL_DIR/systemctl.log"
+  mkdir -p "$FAKE" "$SYSDIR"
+  printf '#!/usr/bin/env bash\necho Linux\n' > "$FAKE/uname"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s"\ncase "$1" in --user) exit 1 ;; esac\nexit 0\n' "$SYSLOG" > "$FAKE/systemctl"
+  chmod +x "$FAKE/uname" "$FAKE/systemctl"
+  unit_id="$(printf '%s:%s' "$TEST_SKILL_DIR" muse-life-test | shasum -a 256 | cut -c1-12)"
+  UNIT="$SYSDIR/agmsgd-$unit_id.service"
+  printf '[Service]\nUser=root\n' > "$UNIT"
+  as_muse
+}
+old_unit_env() { env AGMSGD_SYSTEM_UNIT_DIR="$SYSDIR" AGMSGD_SYSTEMCTL="$FAKE/systemctl" PATH="$FAKE:$PATH" "$@"; }
+
+@test "an older system unit on Muse: start records the env, does not start or touch the unit, and names the line that switches" {
+  old_unit_fixture
+  stub_launcher
+  before="$(cat "$UNIT")"
+  run old_unit_env "${proxy_env[@]}" bash "$DAEMON" start
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/launched.env" ]
+  [ "$(cat "$UNIT")" = "$before" ]
+  [ ! -e "$SYSLOG" ]
+  grep -Fxq 'HTTPS_PROXY=http://user:secret@proxy.invalid:3128' "$TEST_SKILL_DIR/run/agmsgd-env"
+  case "$output" in *"a system service from an older agmsg is registered here"*"runs without your proxy settings"*"daemon disable &&"*"daemon enable"*) ;; *) echo "$output" >&2; return 1 ;; esac
+  case "$output" in *secret*) return 1 ;; esac
+  # the line it gives is the real pair of commands: disable removes a system unit, enable starts as the user
+  case "$output" in *"$SCRIPTS/agmsg"*) ;; *) return 1 ;; esac
+}
+
+@test "an older system unit on Muse: the env is recorded even when agmsgd already runs, and status and enable say so" {
+  old_unit_fixture
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on', op_gen=7; UPDATE daemon_owner SET gen=4, state='ready', executor_pid=$$, executor_boot_id='not-readable-here';"
+  node -e 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify({install_id:"muse-life-test", gen:4, sequence:2, at:new Date().toISOString()}))' "$TEST_SKILL_DIR/run/agmsgd-heartbeat.json"
+  run old_unit_env "${proxy_env[@]}" bash "$DAEMON" start
+  [ "$status" -eq 0 ]
+  case "$output" in *"already running"*"older agmsg is registered here"*) ;; *) echo "$output" >&2; return 1 ;; esac
+  grep -Fxq 'NO_PROXY=localhost' "$TEST_SKILL_DIR/run/agmsgd-env"
+  run old_unit_env bash "$DAEMON" status
+  case "$output" in *"older agmsg is registered here"*"runs without your proxy settings"*) ;; *) echo "$output" >&2; return 1 ;; esac
+  before="$(cat "$UNIT")"
+  run old_unit_env "${proxy_env[@]}" bash "$DAEMON" enable
+  [ "$status" -ne 0 ]
+  case "$output" in *"older agmsg is registered here"*"nothing was changed"*) ;; *) echo "$output" >&2; return 1 ;; esac
+  [ "$(cat "$UNIT")" = "$before" ]
+  # the unit was only looked at, never started, stopped, enabled or disabled
+  if [ -e "$SYSLOG" ] && grep -Eq "(^| )(start|stop|restart|enable|disable|reload|daemon-reload|kill|reset-failed)( |$)" "$SYSLOG"; then return 1; fi
+}
+
 # -- no system unit ----------------------------------------------------------------------------
 
 @test "daemon enable on Muse writes no system unit, turns agmsgd on, and says who restarts it" {

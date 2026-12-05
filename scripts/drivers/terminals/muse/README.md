@@ -85,6 +85,15 @@ has none of the shell's environment. agmsgd therefore runs as the user, from `$H
   printed), and every start on Muse, including the hook's, hands the recorded ones to
   agmsgd for any variable it does not already have. Without them every fetch failed
   with a TLS "wrong version number" while the same fetch from the shell worked.
+- A new value from a shell rewrites the record on the next `daemon start` (changed or
+  removed credentials). A shell with no proxy keeps the old record; `agmsg daemon env
+  clear` (or deleting `run/agmsgd-env`) forgets it. A variable the caller has set, even
+  to nothing, is never replaced by the record.
+- A system service left by an older agmsg on this VM is not removed or restarted behind
+  anyone's back. `daemon start`, `daemon enable` and `daemon status` say that it runs
+  without the proxy settings and give the line that switches over:
+  `agmsg daemon disable && agmsg daemon enable`. After a recycle the unit is gone anyway
+  and the user-level start takes over.
 - `agmsg daemon status` says plainly when agmsgd is not running. A VM recycle leaves it
   down until the next hook tick (5 minutes at most) or the next session start runs
   `agmsg daemon start`.

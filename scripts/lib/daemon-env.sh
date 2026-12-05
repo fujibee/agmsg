@@ -12,7 +12,7 @@
 #       anywhere: exports each recorded variable the caller does not already have.
 #
 # Values can carry credentials: the file is 0600 and nothing here ever prints a
-# value. No process is started: builtins only.
+# value. Builtins only, except when the record changes (mktemp, chmod, mv).
 
 _AGMSG_DAEMON_ENV_NAMES="HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy NO_PROXY no_proxy SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS CURL_CA_BUNDLE REQUESTS_CA_BUNDLE NODE_USE_ENV_PROXY"
 
@@ -23,22 +23,35 @@ agmsg_daemon_env_record() {   # <install-root>
     value="${!name:-}"
     [ -n "$value" ] || continue
     case "$value" in *[[:cntrl:]]*) continue ;; esac
-    case "$name" in *[Pp][Rr][Oo][Xx][Yy]) case "$name" in NO_PROXY|no_proxy) ;; *) proxy=1 ;; esac ;; esac
+    case "$name" in
+      NO_PROXY|no_proxy) ;;
+      *[Pp][Rr][Oo][Xx][Yy]) proxy=1 ;;
+    esac
     body="$body$name=$value"$'\n'
   done
+  # Nothing to hand on without a proxy: an earlier record is kept (agmsg daemon env clear
+  # removes it).
   [ "$proxy" = 1 ] || return 0
+  # Never write through a link: a record that is one is refused, not replaced.
+  if [ -L "$file" ]; then return 1; fi
   if [ -f "$file" ]; then
     old="$(< "$file")" || old=""
-    [ "$old" != "${body%$'\n'}" ] || return 0
+    [ "$old" != "${body%$'\n'}" ] || { chmod 600 "$file" 2>/dev/null || true; return 0; }
+  elif [ -e "$file" ]; then
+    return 1
   fi
   mkdir -p "$root/run" 2>/dev/null || return 1
-  tmp="$file.$$"
-  ( umask 077; printf '%s' "$body" > "$tmp" ) 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
+  tmp="$(mktemp "$root/run/.agmsgd-env.XXXXXX" 2>/dev/null)" || return 1
+  if chmod 600 "$tmp" && printf '%s' "$body" > "$tmp" && mv -f "$tmp" "$file"; then return 0; fi
+  rm -f "$tmp" 2>/dev/null
+  return 1
 }
 
+# A variable the caller has set at all, even to nothing, is the caller's: an explicit
+# NO_PROXY= or HTTPS_PROXY= is not replaced by the record.
 agmsg_daemon_env_load() {   # <install-root>
   local file="$1/run/agmsgd-env" line name value allowed
-  [ -r "$file" ] && [ ! -L "$file" ] || return 0
+  [ -f "$file" ] && [ -r "$file" ] && [ ! -L "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     name="${line%%=*}"
     [ "$name" != "$line" ] || continue
@@ -46,7 +59,7 @@ agmsg_daemon_env_load() {   # <install-root>
     allowed=0
     case " $_AGMSG_DAEMON_ENV_NAMES " in *" $name "*) allowed=1 ;; esac
     [ "$allowed" = 1 ] || continue
-    [ -z "${!name:-}" ] || continue
+    [ -z "${!name+x}" ] || continue
     export "$name=$value"
   done < "$file"
   return 0
