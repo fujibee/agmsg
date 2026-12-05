@@ -29,3 +29,14 @@ test("a code found deeper in the cause chain is used", async () => {
   const middle = new Error("wrapped"); middle.cause = inner;
   assert.equal(failureText(await thrownBy(middle)), "fetch failed (UND_ERR_SOCKET)");
 });
+
+test("a code that is not shaped like one is not printed; the message is reduced to safe text", async () => {
+  const text = failureText(await thrownBy(Object.assign(new Error("socket \u001b[31mred\u001b[0m\u0007 reset\r\nbearer abc123 at agsy_SECRETCAP"), { code: "not a code\u001b[2J" })));
+  assert.equal(text, "fetch failed (socket red reset bearer <hidden> at <hidden>)");
+  assert.ok(!/[\u0000-\u001f\u007f]/u.test(text));
+});
+
+test("a lowercase or overlong code is not trusted", async () => {
+  assert.equal(failureText(await thrownBy({ code: "econnreset" })), "fetch failed");
+  assert.equal(failureText(await thrownBy({ code: "A".repeat(41) })), "fetch failed");
+});

@@ -877,7 +877,24 @@ _listed() { local g; for g in "$@"; do printf 'agmsg-state-%s-g%s-%08x.tgz\n' "$
   refute grep -q -- '-g3-' <<<"$line"
   refute grep -q 'parallel change' <<<"$output"
   [ ! -s "$SK/run/dots/resend_todo" ]
-  # an id the chain never held, older than the chain's first entry: also this line's, so named
+  # the bundle carried every ancestor, not only the last few
+  [ "$(grep -c . "$SK/run/dots/chain")" -eq 4 ]
+  # an id the chain never held is not named, whatever its number: it is a late arrival
   run wake --library "$newest" "agmsg-state-$LOC-g1-cafe0001.tgz"
-  grep -q -- 'g1-cafe0001' <<<"$output"
+  line="$(grep '^delete from the Library' <<<"$output" || true)"
+  refute grep -q cafe0001 <<<"$line"
+  grep -q 'parallel change' <<<"$output"
+  grep -q 'g1-cafe0001' "$SK/run/dots/resend_todo"
+}
+
+@test "library: a chain that was cut short (an older bundle) proves nothing about the missing generations: they go to the resend, none is named" {
+  _first_start
+  _line_to 59
+  tail -n 3 "$A/run/dots/chain" > "$A/run/dots/chain.cut" && mv "$A/run/dots/chain.cut" "$A/run/dots/chain"
+  run wake --library $(_listed $(seq 1 59)) "agmsg-state-$LOC-g3-deadbeef.tgz"
+  line="$(grep '^delete from the Library' <<<"$output" || true)"
+  refute grep -q -- '-g3-' <<<"$line"
+  refute grep -q deadbeef <<<"$line"
+  grep -q 'agmsg-state-.*-g3-deadbeef.tgz' "$A/run/dots/resend_todo"
+  grep -q 'parallel change' <<<"$output"
 }

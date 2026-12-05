@@ -551,10 +551,18 @@ export function failureText(error) {
   const message = String(error?.message ?? error);
   if (!/^fetch failed/u.test(message) || !error?.cause) return message;
   const { code, cause } = causeOf(error);
-  const why = code !== null && code !== undefined ? String(code)
-    : typeof cause === "string" ? cause.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/giu, "<address>") : "";
-  const clean = why.replace(/\s+/gu, " ").trim().slice(0, 80);
-  return clean && !message.includes(clean) ? `${message} (${clean})` : message;
+  // A code is printed only when it has the shape of one. Otherwise the cause's message is used, and
+  // it is untrusted text: the same terminal-safe reduction a server's explanation gets
+  // (refusalDetail), then every address and anything that reads like a secret is cut out.
+  let why = typeof code === "string" && /^[A-Z0-9_]{1,40}$/u.test(code) ? code : "";
+  if (!why && typeof cause === "string") {
+    why = refusalDetail({ error: { message: cause } })
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/giu, "<address>")
+      .replace(/\bagsy_\S*/gu, "<hidden>")
+      .replace(/\b(token|secret|password|authorization|bearer|api[_-]?key)\b\s*[:=]?\s*\S+/giu, "$1 <hidden>")
+      .slice(0, 80).trim();
+  }
+  return why && !message.includes(why) ? `${message} (${why})` : message;
 }
 
 async function journalKeyRotations(config) {

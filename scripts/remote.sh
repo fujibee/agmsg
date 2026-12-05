@@ -6032,7 +6032,7 @@ _remote_fetch_busy() {   # <team> <lock> <bound>
       t0=$SECONDS
       while _remote_fetch_lock_held "$lock" "$team"; do
         [ $((SECONDS - t0)) -lt "$bound" ] || break
-        sleep 1
+        sleep 3
       done
       if ! _remote_fetch_lock_held "$lock" "$team"; then
         after="$(_remote_fetch_last_success "$team")"

@@ -264,7 +264,7 @@ _snapshot() {
     printf 'agmsg_version=%s\n' "$(_installed_version)"
     printf 'created=%s\n' "$stamp"
     printf 'resolved=%s\n' "$([ -f "$D/resolved" ] && tr '\n' ' ' < "$D/resolved" | sed 's/ *$//')"
-    printf 'ancestors=%s\n' "$([ -f "$D/chain" ] && tail -n 16 "$D/chain" | { while read -r cg ci _; do printf '%s:%s ' "$cg" "$ci"; done; } | sed 's/ *$//')"
+    printf 'ancestors=%s\n' "$([ -f "$D/chain" ] && tail -n 4000 "$D/chain" | { while read -r cg ci _; do printf '%s:%s ' "$cg" "$ci"; done; } | sed 's/ *$//')"
     printf 'payload_sha256=%s\n' "$(_sha256 "$STAGE/bundle/payload.tgz")"
     while IFS= read -r -d '' f; do
       rel="${f#"$payload"/}"
@@ -618,27 +618,27 @@ cmd_restore() {   # <loc> <state> <confirmed> <paths...>
 # it is a late arrival from a parallel computer: a fork like any other. Its unsent messages are
 # resent, it is recorded as resolved, and it is collected after the next confirmed upload.
 cmd_library() {   # <names...>
-  local loc head gen n added=0 id g cstart="" cg del=""
+  local loc head gen n added=0 id g del=""
   loc="$(_get locator)"; head="$(_get head)"; gen="$(_get gen)"
   [ -n "$loc" ] || { _stop "agmsg: nothing to compare with: this computer has no locator yet"; return 1; }
-  # The first generation this computer's line still remembers: a restore brings only the last
-  # ancestors, so anything older than that is on the line too.
-  if [ -f "$D/chain" ]; then
-    while read -r cg _; do case "$cg" in ''|*[!0-9]*) continue ;; esac; { [ -z "$cstart" ] || [ "$cg" -lt "$cstart" ]; } && cstart="$cg"; done < "$D/chain"
-  fi
+  # The chain's ids once, by builtins, so a long listing costs no process per bundle.
+  local ids=" " cg ci
+  if [ -f "$D/chain" ]; then while read -r cg ci _; do ids="$ids$ci "; done < "$D/chain"; fi
   for n in "$@"; do
     _parse_name "$n" "$loc" || continue
     g="$NAME_GEN"; id="$NAME_ID"
     [ "$id" = "$head" ] && continue
     # Every older generation of this line that is still listed is named again, every time: the
     # listing decides, not a note of what was said before (the Dot may have missed that line).
-    # The head and the one before it are never named, and a bundle of another line is left to the
-    # fork rules below.
-    if [ -n "$gen" ] && [ "$g" -le $((gen - 2)) ] && { grep -qs " $id " "$D/chain" || { [ -n "$cstart" ] && [ "$g" -lt "$cstart" ]; }; }; then
+    # Only a bundle whose id is a known ancestor (in the chain, which every backup carries whole)
+    # is named. The head and the one before it never are. A generation number alone does not prove
+    # the line: an unknown bundle, whatever its number, is a late arrival and goes through the
+    # resend below first.
+    if [ -n "$gen" ] && [ "$g" -le $((gen - 2)) ] && case "$ids" in *" $id "*) true ;; *) false ;; esac; then
       del="$del $n"
       continue
     fi
-    grep -qs " $id " "$D/chain" && continue
+    case "$ids" in *" $id "*) continue ;; esac
     grep -qsx "$id" "$D/resolved" && continue
     grep -qsx "$n" "$D/resend_todo" && continue
     [ "${g:-0}" -le "${gen:-0}" ] || continue
