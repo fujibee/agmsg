@@ -26,7 +26,9 @@
 //                            is ended and NOT started again (decision 2026-11-30: a
 //                            device the server removed stops for good); status says
 //                            so, with the command that connects it again
-//   over_limit               the server answered with a limit (402/413/429)
+//   over_limit               the server answered with a limit (402/413), or rate limited this
+//                            machine (429: the engine waits the server's Retry-After and
+//                            asks again on its own; the reason carries the time)
 //   refused                  any other answer the server gave and the engine is
 //                            waiting on; shown with the server's own words
 // In the other three the engine keeps running (it asks at its longest interval
@@ -191,6 +193,11 @@ export function safeCode(value) {
   return typeof value === "string" && /^[A-Za-z0-9_-]{1,48}$/u.test(value) && !/agsy|secret|token/iu.test(value) ? value : "";
 }
 
+// An instant the record may show: an ISO-8601 UTC time as the engine writes it, nothing else.
+export function safeInstant(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(value) ? value : "";
+}
+
 // A refusal the engine is waiting on, named.
 export function classifyRefusal(refusal) {
   if (!refusal) return null;
@@ -203,7 +210,14 @@ export function classifyRefusal(refusal) {
       recovery: "If this copy should be the machine, run remote.sh reapprove <team>" };
   }
   if (status === 401 || status === 410) return { state: "removed", reason: `the server answered ${said}: this device is no longer accepted` };
-  if (status === 402 || status === 413 || status === 429 || /limit|quota/iu.test(code)) {
+  if (status === 429) {
+    // The engine keeps running and asks again at the time it recorded; nothing is dropped.
+    const at = safeInstant(refusal.retry_at);
+    return { state: "over_limit", reason: at
+      ? `rate limited by the server, retrying at ${at}`
+      : "rate limited by the server, retrying shortly" };
+  }
+  if (status === 402 || status === 413 || /limit|quota/iu.test(code)) {
     return { state: "over_limit", reason: `the server answered ${said}` };
   }
   return { state: "refused", reason: `the server answered ${said || "an answer this client does not name"}` };

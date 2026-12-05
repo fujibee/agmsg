@@ -131,6 +131,16 @@ LIMIT_SHAPE = os.environ.get("MOCK_LIMIT_SHAPE", "")
 LIMIT_ROUTES = {"/v1/device/code": "device-code", "/v1/device/token": "device-token",
                 "/v1/device/activate": "device-activate", "/v1/devices": "devices",
                 "/v1/keys/epochs": "key-epochs", "/v1/keys/bundle": "key-bundle"}
+# A rate limit: MOCK_RATE_LIMIT_PATHS lists routes (comma separated, as the server sees them, e.g.
+# /v1/health,/v1/device/code,/v1/device/token); the first MOCK_RATE_LIMIT_FIRST requests to each
+# (0 = every one) answer 429 in the shape the server contract fixes: Retry-After, the agmsg JSON body
+# {"error":"rate_limited","retry_after_s":N} and the protocol header. MOCK_RATE_LIMIT_RETRY_AFTER is N
+# (default 1). MOCK_RATE_LIMIT_BARE=1 sends an edge's bare 429 instead: a text body, no protocol header.
+RATE_LIMIT_PATHS = [p for p in os.environ.get("MOCK_RATE_LIMIT_PATHS", "").split(",") if p]
+RATE_LIMIT_FIRST = int(os.environ.get("MOCK_RATE_LIMIT_FIRST", "0") or 0)
+RATE_LIMIT_RETRY_AFTER = os.environ.get("MOCK_RATE_LIMIT_RETRY_AFTER", "1")
+RATE_LIMIT_BARE = os.environ.get("MOCK_RATE_LIMIT_BARE") == "1"
+RATE_LIMIT_SEEN = {}
 DEVICE_SECRET = "mocksecret0123456789abcdef0123456789abcdef"
 # Accounts credential, as the contract pins it: a device is approved with both
 # public keys; a signed single-use nonce buys a 15-minute opaque access token.
@@ -474,7 +484,32 @@ class Handler(BaseHTTPRequestHandler):
         self._send_raw(404, json.dumps({"protocol_version": 1, "error": {"code": "not_found"}}), protocol=None)
         return True
 
+    def _rate_limited(self):
+        if self.path not in RATE_LIMIT_PATHS:
+            return False
+        RATE_LIMIT_SEEN[self.path] = RATE_LIMIT_SEEN.get(self.path, 0) + 1
+        if RATE_LIMIT_FIRST and RATE_LIMIT_SEEN[self.path] > RATE_LIMIT_FIRST:
+            return False
+        if RATE_LIMIT_BARE:
+            self.send_response(429)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "11")
+            self.end_headers()
+            self.wfile.write(b"slow down!!")
+            return True
+        body = json.dumps({"error": "rate_limited", "retry_after_s": int(RATE_LIMIT_RETRY_AFTER)}).encode()
+        self.send_response(429)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Agmsg-Protocol-Version", "1")
+        self.send_header("Retry-After", RATE_LIMIT_RETRY_AFTER)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+
     def _limit_refusal(self):
+        if self._rate_limited():
+            return True
         if LIMIT_ROUTE and LIMIT_ROUTES.get(self.path) == LIMIT_ROUTE:
             if LIMIT_SHAPE == "flat":
                 self._send_json(403, {"error": "over_machines_cap", "plan": "free", "kind": "terminal", "limit": 0, "in_use": 0, "message": LIMIT_MESSAGE})

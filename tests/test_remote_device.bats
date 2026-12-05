@@ -1340,3 +1340,102 @@ cli_body() {
   [ "$(jq -r 'has("machine_anchor") or has("env_markers") or has("platform")' <<<"$output")" = "false" ]
   [ "$(jq -r '.device_recipient | startswith("age1")' <<<"$output")" = "true" ]
 }
+
+# ---- a 429 while connecting: asked again after the server's wait, stated when it stays ----------
+#
+# MOCK_RATE_LIMIT_PATHS names the routes that answer 429 (the server contract's shape: Retry-After, the
+# agmsg JSON body with retry_after_s, the protocol header); MOCK_RATE_LIMIT_FIRST says how many answers
+# each gives before it lets the request through (0 = never). retry_after_s is 1, which the client takes
+# as the wait, so these run in seconds.
+
+@test "device connect: a 429 on the feature probe is asked again, and the approval still carries its markers" {
+  start_mock MOCK_FEATURES=device-approval,env-markers MOCK_RATE_LIMIT_PATHS=/v1/health MOCK_RATE_LIMIT_FIRST=2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "asking again in 1 seconds"
+  has "$output" "Connected: team 'testteam'"
+  # Not read as "no features": the body carries the markers field a server that lists them expects.
+  [ "$(device_state | jq -r '.last_code_body | has("env_markers")')" = true ]
+  stop_engine
+}
+
+@test "device connect: a 429 on the feature probe that stays is a stated stop, and nothing was sent or changed" {
+  start_mock MOCK_FEATURES=device-approval,env-markers MOCK_RATE_LIMIT_PATHS=/v1/health
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "its feature list could not be read; nothing was changed"
+  lacks "$output" "Connected"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ "$(jq -r '.remote_binding // "none"' "$TEST_SKILL_DIR/teams/testteam/config.json")" = none ]
+}
+
+@test "device connect: a 429 on the code request is asked again instead of ending the approval" {
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_FIRST=2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "asking again in 1 seconds"
+  has "$output" "Connected: team 'testteam'"
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  stop_engine
+}
+
+@test "device connect: a 429 on the code request that stays says so and changes nothing" {
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/code
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "asked this machine to slow down (HTTP 429) and did not open an approval; nothing was changed"
+  lacks "$output" "Connected"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+}
+
+@test "device connect: a 429 while waiting for the approval does not abort the wait" {
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/token MOCK_RATE_LIMIT_FIRST=2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "still waiting for the approval"
+  lacks "$output" "refused the approval"
+  has "$output" "Connected: team 'testteam'"
+  stop_engine
+}
+
+@test "device connect: an edge's bare 429 (no JSON, no protocol header) while waiting is the same wait" {
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/token MOCK_RATE_LIMIT_FIRST=1 MOCK_RATE_LIMIT_BARE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "still waiting for the approval"
+  has "$output" "Connected: team 'testteam'"
+  stop_engine
+}
+
+@test "token exchange: a 429 reaches the shell callers as 429, not as 000 (unreachable)" {
+  # A stand-in for the token module that answers the way it does when the server rate limits the
+  # exchange. The helper must report what happened: a wait is not an unreachable server.
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  : > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$BATS_TEST_TMPDIR/fake-token-module.mjs" <<'JS'
+process.stdout.write('{"status":"rate_limited","message":"the server asked us to slow down","retry_after_s":3}\n');
+process.exit(1);
+JS
+  run env AGMSG_DEVICE_TOKEN_MODULE="$BATS_TEST_TMPDIR/fake-token-module.mjs" bash -c '
+    . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    for helper in _remote_http_get_json; do
+      code="$($helper "http://127.0.0.1:9/v1/teams/x" "team-abc" "'"$BATS_TEST_TMPDIR"'/body" 2>"'"$BATS_TEST_TMPDIR"'/err")"
+      printf "%s=%s\n" "$helper" "$code"
+    done
+    printf "post=%s\n" "$(printf "{}" > "'"$BATS_TEST_TMPDIR"'/req"; _remote_http_json_call POST "http://127.0.0.1:9/v1/keys/epochs" "'"$BATS_TEST_TMPDIR"'/req" "'"$BATS_TEST_TMPDIR"'/body2" 2>>"'"$BATS_TEST_TMPDIR"'/err")"
+  '
+  [ "$status" -eq 0 ]
+  has "$output" "_remote_http_get_json=429"
+  has "$output" "post=429"
+  grep -q "asked this machine to slow down" "$BATS_TEST_TMPDIR/err"
+  # The control: another stop (a revoked device) is still reported as before.
+  cat > "$BATS_TEST_TMPDIR/fake-token-module.mjs" <<'JS'
+process.stdout.write('{"status":"device_revoked"}\n');
+process.exit(1);
+JS
+  run env AGMSG_DEVICE_TOKEN_MODULE="$BATS_TEST_TMPDIR/fake-token-module.mjs" bash -c '
+    . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    _remote_http_get_json "http://127.0.0.1:9/v1/teams/x" "team-abc" "'"$BATS_TEST_TMPDIR"'/body" 2>/dev/null
+  '
+  [ "$output" = "000" ]
+}

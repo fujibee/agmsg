@@ -52,6 +52,9 @@ const REFRESH_MARGIN_MS = 60_000;
 const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const REQUEST_TIMEOUT_MS = 30_000;
 const CLIENT_ID = "agmsg-cli";
+// The longest wait a server's Retry-After is allowed to impose. A larger or unreadable value is
+// not obeyed as written: a hostile or broken server must not park a machine for days.
+const MAX_RETRY_AFTER_S = 3600;
 
 export const FAILURE_CODES = [
   "token_expired", "device_revoked", "device_expired", "device_replaced", "grant_missing",
@@ -264,6 +267,25 @@ function readCache(p, audience, deviceId) {
   return null;
 }
 
+// Retry-After as a whole number of seconds, from the header (delta-seconds or an HTTP date) or the
+// agmsg body's retry_after_s, never above MAX_RETRY_AFTER_S; null when the server named none.
+// It is a minimum wait: callers use the larger of it and their own backoff.
+export function retryAfterOf(headers, json = null, now = Date.now()) {
+  const raw = typeof headers?.get === "function" ? headers.get("retry-after") : null;
+  let seconds = NaN;
+  if (typeof raw === "string" && /^\s*\d{1,9}\s*$/u.test(raw)) seconds = Number(raw);
+  else if (typeof raw === "string" && raw.trim() !== "") {
+    const at = Date.parse(raw);
+    if (Number.isFinite(at)) seconds = Math.ceil((at - now) / 1000);
+  }
+  if (!Number.isFinite(seconds)) {
+    const named = json?.retry_after_s ?? json?.error?.details?.retry_after_s;
+    if (typeof named === "number" || (typeof named === "string" && /^\d{1,9}$/u.test(named))) seconds = Number(named);
+  }
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  return Math.min(MAX_RETRY_AFTER_S, Math.max(1, Math.ceil(seconds)));
+}
+
 async function post(url, body, fetchImpl) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -277,7 +299,10 @@ async function post(url, body, fetchImpl) {
     });
     let json = null;
     try { json = await response.json(); } catch { /* non-JSON body */ }
-    return { status: response.status, json };
+    return {
+      status: response.status, json,
+      retryAfterS: response.status === 429 ? retryAfterOf(response.headers, json) : null,
+    };
   } catch {
     return { status: 0, json: null };
   } finally {
@@ -302,7 +327,12 @@ export function nonceFromRefusal(json) {
 function failure(res, fallback) {
   const code = errorCodeOf(res.json);
   if (res.status === 0) return { status: "unreachable", message: "could not reach the server" };
-  if (res.status === 429) return { status: "rate_limited", message: "the server asked us to slow down" };
+  if (res.status === 429) {
+    return {
+      status: "rate_limited", message: "the server asked us to slow down",
+      retry_after_s: res.retryAfterS ?? null,
+    };
+  }
   if (code === "audience_mismatch") {
     return { status: code, message: "the server answers to a different origin", expected: res.json?.expected_audience ?? null };
   }
@@ -312,14 +342,24 @@ function failure(res, fallback) {
   return { status: fallback, message: `unexpected answer (HTTP ${res.status})` };
 }
 
-function recordRefusal(p, audience, state, expected = null) {
+// `retryAt` (rate_limited only): when the server's wait ends, as an ISO instant. It is what keeps
+// separate processes from asking again before then (see tokenFor) and what status shows.
+function recordRefusal(p, audience, state, expected = null, retryAt = null) {
   try {
     updateMeta(p, (meta) => {
       meta.last_refusal = meta.last_refusal ?? {};
       if (state === "ok") delete meta.last_refusal[audience];
-      else meta.last_refusal[audience] = { state, expected };
+      else meta.last_refusal[audience] = retryAt ? { state, expected, retry_at: retryAt } : { state, expected };
     });
   } catch { /* status only */ }
+}
+
+// The instant a rate_limited answer's wait ends. With no Retry-After the wait is a short default,
+// so that no caller asks again in a tight loop.
+const DEFAULT_RATE_LIMIT_WAIT_S = 30;
+function retryAtOf(f, now) {
+  if (f.status !== "rate_limited") return null;
+  return new Date(now() + (f.retry_after_s ?? DEFAULT_RATE_LIMIT_WAIT_S) * 1000).toISOString();
 }
 
 // Returns {status:'ok', expires_at, file} or {status:<code>, message}.
@@ -338,6 +378,15 @@ export async function tokenFor(endpoint, installDir, opts = {}) {
       return { status: "ok", expires_at: cached.expires_at, file: p.tokenFor(audience) };
     }
   }
+  // A wait the server asked for is honoured across processes: while it runs, no request is made.
+  const waiting = readMeta(p).last_refusal?.[audience];
+  if (waiting?.state === "rate_limited" && Date.parse(waiting.retry_at) > now()) {
+    return {
+      status: "rate_limited", message: "the server asked us to slow down",
+      retry_after_s: Math.max(1, Math.ceil((Date.parse(waiting.retry_at) - now()) / 1000)),
+      retry_at: waiting.retry_at,
+    };
+  }
   let nonce = opts.nonce ?? null;
   if (!nonce) {
     const res = await post(`${audience}/v1/token/nonce`, { device_id: device.device_id }, fetchImpl);
@@ -345,7 +394,7 @@ export async function tokenFor(endpoint, installDir, opts = {}) {
       // A refusal of the device itself (revoked, replaced, expired) can come here,
       // before the exchange: record it the same way so status names it.
       const f = failure(res, "bad_response");
-      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null);
+      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
       return f;
     }
     nonce = res.json.nonce;
@@ -354,7 +403,7 @@ export async function tokenFor(endpoint, installDir, opts = {}) {
   const res = await post(`${audience}/v1/token`, { device_id: device.device_id, nonce, audience, sig }, fetchImpl);
   if (res.status !== 200 || typeof res.json?.access_token !== "string") {
     const f = failure(res, "bad_response");
-    if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null);
+    if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
     return f;
   }
   const parsed = typeof res.json.expires_at === "string" ? Date.parse(res.json.expires_at) : NaN;
@@ -616,6 +665,13 @@ async function serverFeatures(origin, fetchImpl) {
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
     const res = await fetchImpl(`${origin}/v1/health`, { signal: controller.signal, redirect: "error" });
+    if (res.status === 429) {
+      // Not "no features": that reading drops the markers and the anchor from the code request,
+      // which a cloud then refuses as a client too old. The caller states it and asks again later.
+      let json = null;
+      try { json = await res.json(); } catch { /* non-JSON body */ }
+      return { rateLimited: true, retryAfterS: retryAfterOf(res.headers, json) };
+    }
     if (res.status !== 200) return null;
     const json = await res.json();
     return Array.isArray(json?.features) ? json.features.filter((f) => typeof f === "string") : null;
@@ -630,7 +686,17 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   let features = opts.features ?? null;
   // A server whose features cannot be read gets neither markers nor anchor, as
   // remote.sh has always done: the code request itself then says what is wrong.
-  if (!features) features = (await serverFeatures(origin, opts.fetch ?? globalThis.fetch)) ?? [];
+  if (!features) {
+    const probed = await serverFeatures(origin, opts.fetch ?? globalThis.fetch);
+    if (probed?.rateLimited) {
+      return {
+        status: "rate_limited",
+        message: "the server asked this machine to slow down, so its feature list could not be read; nothing was sent",
+        retry_after_s: probed.retryAfterS ?? null,
+      };
+    }
+    features = probed ?? [];
+  }
   const has = (f) => features.includes(f);
   const body = codeBody(installDir, {
     teamIds: opts.teamIds ?? [],
@@ -676,6 +742,7 @@ export function infoFor(installDir, endpoint = null) {
     device_id: d.device_id,
     token_valid_until: cached && cached.expires_at > Date.now() ? new Date(cached.expires_at).toISOString() : null,
     state: refusal?.state ?? "ok",
+    retry_at: refusal?.state === "rate_limited" ? refusal.retry_at ?? null : null,
     origin: refusal?.state === "audience_mismatch" ? refusal.expected ?? null : null,
     data_plane_url: dataPlane,
   };

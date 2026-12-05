@@ -271,3 +271,27 @@ write_engine_start() {
   printf '%s' "$output" | grep -q 'engine stopped'
   refute grep -q 'last fatal' <<<"$output"
 }
+
+# A 429 is not a refusal: the server asked this machine to slow down, and the engine asks again by itself.
+write_rate_limit() {
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":429,\"code\":\"rate_limited\",\"at\":\"2026-12-05T00:00:00.000Z\",${1-\"retry_at\":\"2026-12-05T00:00:30.000Z\",}\"endpoint_host\":\"sync.example.test\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+}
+
+@test "status: a 429 says rate limited and when the engine asks again, not that the server refused" {
+  write_rate_limit
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'rate limited by the server, retrying at 2026-12-05T00:00:30.000Z; queued messages are kept'
+  refute grep -q 'refused: the server answered 429' <<<"$output"
+}
+
+@test "status: a 429 record with no time says retrying shortly, and shows no unsafe time" {
+  write_rate_limit ""
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'rate limited by the server, retrying shortly'
+  write_rate_limit '"retry_at":"$(touch /tmp/x)",'
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'rate limited by the server, retrying shortly'
+  refute grep -q 'touch' <<<"$output"
+}
