@@ -383,6 +383,10 @@ function formatTerminalPokeSeats(inventory, all) {
       lines.push(`Terminal poke ${label}: this type opted out of terminal poke (poke_delivery=no)`);
       continue;
     }
+    if (seat.reason === "hook_woken") {
+      lines.push(`${label}: woken by the runtime hook (no terminal poke)`);
+      continue;
+    }
     const unverified = /^no_verified_input_box:(.+)$/.exec(seat.reason ?? "")?.[1];
     if (unverified) {
       lines.push(`Terminal poke ${label}: agmsgd cannot reach this seat yet: no verified input-box check for type ${unverified}`);
