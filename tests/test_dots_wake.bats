@@ -783,7 +783,7 @@ STUB
   : > "$BATS_TEST_TMPDIR/remote.calls"
   run wake
   [ "$output" = ready ]
-  [ "$(sort "$BATS_TEST_TMPDIR/remote.calls")" = "$(printf 'fetch t1 --bound 60\nfetch t2 --bound 60')" ]
+  [ "$(sort "$BATS_TEST_TMPDIR/remote.calls")" = "$(printf 'fetch t1 --bound 120\nfetch t2 --bound 120')" ]
   : > "$BATS_TEST_TMPDIR/remote.calls"
   run env AGMSG_DOTS_FETCH_SECONDS=7 SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh"
   [ "$(sort "$BATS_TEST_TMPDIR/remote.calls" | head -n 1)" = "fetch t1 --bound 7" ]
@@ -808,4 +808,76 @@ STUB
   command rm -f "$BATS_TEST_TMPDIR/remote.fail"
   run wake
   [ "$output" = ready ]
+}
+
+# a computer whose line is g1..g<top>, with made-up ids, for the Library listing rules
+_line_to() {
+  local top="$1" g
+  : > "$A/run/dots/chain"
+  for g in $(seq 1 "$top"); do
+    printf '%s %08x agmsg-state-%s-g%s-%08x.tgz\n' "$g" "$g" "$LOC" "$g" "$g" >> "$A/run/dots/chain"
+  done
+  printf '%s\n' "$top" > "$A/run/dots/gen"
+  printf '%08x\n' "$top" > "$A/run/dots/head"
+}
+_listed() { local g; for g in "$@"; do printf 'agmsg-state-%s-g%s-%08x.tgz\n' "$LOC" "$g" "$g"; done; }
+
+@test "library: with 59 generations listed, g1..g57 are named for deletion on every run until they leave the listing, never the head or the one before" {
+  _first_start
+  _line_to 59
+  local names; names="$(_listed $(seq 1 59))"
+  local run_i g
+  for run_i in 1 2; do
+    run wake --library $names
+    line="$(grep '^delete from the Library (older generations):' <<<"$output")"
+    [ -n "$line" ]
+    for g in 1 2 30 57; do grep -q -- "-g$g-" <<<"$line"; done
+    refute grep -q -- '-g58-' <<<"$line"
+    refute grep -q -- '-g59-' <<<"$line"
+    refute grep -q 'parallel change' <<<"$output"
+  done
+  # a listing without g1..g50: the rest are still named, the gone ones are not
+  run wake --library $(_listed $(seq 51 59))
+  line="$(grep '^delete from the Library (older generations):' <<<"$output")"
+  refute grep -q -- '-g50-' <<<"$line"
+  grep -q -- '-g51-' <<<"$line"
+  # nothing older listed: no delete line
+  run wake --library $(_listed 58 59)
+  refute grep -q '^delete from the Library' <<<"$output"
+}
+
+@test "library: a bundle of another line is not named before the fork is resolved" {
+  _first_start
+  _line_to 10
+  # generation 3 with an id that is not on this line, inside the line's range
+  run wake --library $(_listed 9 10) "agmsg-state-$LOC-g3-deadbeef.tgz"
+  line="$(grep '^delete from the Library' <<<"$output" || true)"
+  refute grep -q deadbeef <<<"$line"
+  grep -q 'parallel change' <<<"$output"
+  grep -q 'agmsg-state-.*-g3-deadbeef.tgz' "$A/run/dots/resend_todo"
+}
+
+@test "library: after a reset and restore, older generations are named, not taken for late arrivals" {
+  _first_start
+  local i
+  for i in 2 3 4; do
+    printf 'h%s\n' "$i" > "$A/run/device-machine-name"
+    run wake
+    _upload "$output"
+    run wake --uploaded "$ID"
+  done
+  local newest; newest="$(ls "$LIB" | grep -- '-g4-')"
+  _fresh_install
+  run wake --locator "$LOC" --state ready --restore "$LIB/$newest" --newest-confirmed
+  grep -q '^restored generation 4' <<<"$output"
+  run wake --library $(ls "$LIB")
+  line="$(grep '^delete from the Library (older generations):' <<<"$output")"
+  grep -q -- '-g1-' <<<"$line"
+  grep -q -- '-g2-' <<<"$line"
+  refute grep -q -- '-g3-' <<<"$line"
+  refute grep -q 'parallel change' <<<"$output"
+  [ ! -s "$SK/run/dots/resend_todo" ]
+  # an id the chain never held, older than the chain's first entry: also this line's, so named
+  run wake --library "$newest" "agmsg-state-$LOC-g1-cafe0001.tgz"
+  grep -q -- 'g1-cafe0001' <<<"$output"
 }

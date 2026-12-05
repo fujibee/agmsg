@@ -18,6 +18,8 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer, ThreadingMixIn
 
+# MOCK_RESPONSE_DELAY=<seconds>: every non-test request is answered that long after it arrives.
+RESPONSE_DELAY = float(os.environ.get("MOCK_RESPONSE_DELAY", "0") or 0)
 PULL_MIXED = os.environ.get("MOCK_PULL_MIXED") == "1"
 PULL_AGE = os.environ.get("MOCK_PULL_AGE") == "1"
 PULL_AGE_ENVELOPE_FILE = os.environ.get("MOCK_PULL_AGE_ENVELOPE_FILE", "")
@@ -523,6 +525,8 @@ class Handler(BaseHTTPRequestHandler):
         verifies no credential, exactly like the real one.
         """
         self.via_capability = self.path.startswith("/t/")
+        if RESPONSE_DELAY and not self.path.startswith("/_test"):
+            time.sleep(RESPONSE_DELAY)
         if self.path.startswith("/t/"):
             rest = self.path[len("/t/"):]
             cut = rest.find("/")
@@ -747,6 +751,11 @@ class Handler(BaseHTTPRequestHandler):
             # earlier, unseen token exchange had already consumed the grant.
             GONE_DEVICE_CODES.update(ISSUED_DEVICE_CODES)
             self._send_json(200, {"gone": len(GONE_DEVICE_CODES)})
+            return
+        if self.path.startswith("/_test/response-delay"):
+            global RESPONSE_DELAY
+            RESPONSE_DELAY = float(self.path.partition("?value=")[2] or 0)
+            self._send_json(200, {"delay": RESPONSE_DELAY})
             return
         if self.path.startswith("/_test/features"):
             FEATURES = [f for f in self.path.partition("?value=")[2].split(",") if f]

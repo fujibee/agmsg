@@ -368,8 +368,8 @@ _next() {   # [quiet]
 # that did not finish is said (and tried again at the next check); ready still follows, with the
 # mail that is local.
 _warm_fetch() {
-  local bound="${AGMSG_DOTS_FETCH_SECONDS:-60}" mf team mode err reason line
-  case "$bound" in ''|*[!0-9]*) bound=60 ;; esac
+  local bound="${AGMSG_DOTS_FETCH_SECONDS:-120}" mf team mode err reason line
+  case "$bound" in ''|*[!0-9]*) bound=120 ;; esac
   for mf in "$SKILL_DIR"/run/remote-sync.*.mode; do
     [ -f "$mf" ] || continue
     mode=""; { IFS= read -r mode < "$mf"; } 2>/dev/null || true
@@ -618,13 +618,26 @@ cmd_restore() {   # <loc> <state> <confirmed> <paths...>
 # it is a late arrival from a parallel computer: a fork like any other. Its unsent messages are
 # resent, it is recorded as resolved, and it is collected after the next confirmed upload.
 cmd_library() {   # <names...>
-  local loc head gen n added=0 id g
+  local loc head gen n added=0 id g cstart="" cg del=""
   loc="$(_get locator)"; head="$(_get head)"; gen="$(_get gen)"
   [ -n "$loc" ] || { _stop "agmsg: nothing to compare with: this computer has no locator yet"; return 1; }
+  # The first generation this computer's line still remembers: a restore brings only the last
+  # ancestors, so anything older than that is on the line too.
+  if [ -f "$D/chain" ]; then
+    while read -r cg _; do case "$cg" in ''|*[!0-9]*) continue ;; esac; { [ -z "$cstart" ] || [ "$cg" -lt "$cstart" ]; } && cstart="$cg"; done < "$D/chain"
+  fi
   for n in "$@"; do
     _parse_name "$n" "$loc" || continue
     g="$NAME_GEN"; id="$NAME_ID"
     [ "$id" = "$head" ] && continue
+    # Every older generation of this line that is still listed is named again, every time: the
+    # listing decides, not a note of what was said before (the Dot may have missed that line).
+    # The head and the one before it are never named, and a bundle of another line is left to the
+    # fork rules below.
+    if [ -n "$gen" ] && [ "$g" -le $((gen - 2)) ] && { grep -qs " $id " "$D/chain" || { [ -n "$cstart" ] && [ "$g" -lt "$cstart" ]; }; }; then
+      del="$del $n"
+      continue
+    fi
     grep -qs " $id " "$D/chain" && continue
     grep -qsx "$id" "$D/resolved" && continue
     grep -qsx "$n" "$D/resend_todo" && continue
@@ -632,6 +645,7 @@ cmd_library() {   # <names...>
     printf '%s\n' "$n" >> "$D/resend_todo"
     added=$((added + 1))
   done
+  [ -z "$del" ] || _say "delete from the Library (older generations):$del"
   [ "$added" -eq 0 ] || _say "a parallel change was merged: $added bundle(s) in the Library are not on this computer's line (a late arrival)."
   _next
 }

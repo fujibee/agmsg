@@ -226,7 +226,7 @@ function cycleStampPath(team) {
 // write is that `status` under-reports -- it says "no cycle recorded" when one
 // happened -- and that direction is the safe one. Claiming a success that did
 // not happen is the failure this exists to prevent.
-async function recordCycleSuccess(team, at, writeFileCall = writeFile) {
+async function recordCycleSuccess(team, at, writeFileCall = writeFile, durationMs = null) {
   try {
     const path = cycleStampPath(team);
     let first = at;
@@ -236,6 +236,7 @@ async function recordCycleSuccess(team, at, writeFileCall = writeFile) {
     } catch { /* no stamp yet, or unreadable: this cycle is the first we can name */ }
     await writeFileCall(path, `${JSON.stringify({
       type: "sync_cycle_stamp", first_success_at: first, last_success_at: at,
+      ...(Number.isFinite(durationMs) ? { last_duration_ms: Math.round(durationMs) } : {}),
     })}\n`);
   } catch { /* best-effort: never fail a working cycle over its own bookkeeping */ }
 }
@@ -539,6 +540,21 @@ function causeOf(error) {
     if (typeof current?.message === "string" && current.message !== "") cause = current.message;
   }
   return { code, ...(cause === null ? {} : { cause }) };
+}
+
+// Node's undici reports every transport failure as the bare `fetch failed` and keeps the real reason
+// in `cause`. A line a person reads says it: `fetch failed (ECONNRESET)`: the cause's code, or its
+// message when it has no code, with any address cut out. Never a URL, header or body.
+export function failureText(error) {
+  // Our own deadline reads as a timeout, not as a network failure: one request has a limit of 15 s.
+  if (error?.name === "TimeoutError") return "a request timed out after 15 s (the limit for one request)";
+  const message = String(error?.message ?? error);
+  if (!/^fetch failed/u.test(message) || !error?.cause) return message;
+  const { code, cause } = causeOf(error);
+  const why = code !== null && code !== undefined ? String(code)
+    : typeof cause === "string" ? cause.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/giu, "<address>") : "";
+  const clean = why.replace(/\s+/gu, " ").trim().slice(0, 80);
+  return clean && !message.includes(clean) ? `${message} (${clean})` : message;
 }
 
 async function journalKeyRotations(config) {
@@ -1861,7 +1877,7 @@ export function startRoundTripDeadline(seconds) {
   roundTrip.expired = false; roundTrip.reason = "";
   roundTrip.deadlineAt = seconds === null ? null : Date.now() + seconds * 1000;
   if (seconds !== null) {
-    roundTrip.timer = setTimeout(() => expireRoundTrip(`the round trip did not finish within ${seconds}s`), seconds * 1000);
+    roundTrip.timer = setTimeout(() => expireRoundTrip(`the round trip timed out after ${seconds} s (bound ${seconds} s)`), seconds * 1000);
   }
 }
 export function expireRoundTrip(reason) {
@@ -6201,6 +6217,7 @@ async function main() {
     // store itself, not inferred), why a push was blocked, and how many
     // messages came back.
     const tally = { sent: 0, pulled: 0, blocked: null };
+    const roundTripStartedAt = Date.now();
     const tallyEvent = async (name, fields = {}) => {
       if (name === "push.ack" && Array.isArray(fields.acks)) tally.sent += fields.acks.length;
       if (name === "push.blocked") tally.blocked = String(fields.reason ?? "blocked").replace(/[^ -~]/gu, "").slice(0, 120);
@@ -6216,7 +6233,7 @@ async function main() {
         blocked: tally.blocked, more_waiting: result?.pushSaturated === true });
       // The same bookkeeping the engine keeps, so `status` and the supervisor
       // can say when the last round trip succeeded and what a server refused.
-      await recordCycleSuccess(config.local_team, new Date().toISOString());
+      await recordCycleSuccess(config.local_team, new Date().toISOString(), undefined, Date.now() - roundTripStartedAt);
       await clearRefusal(config.local_team);
       // A member's round trip also mends a roster snapshot that has fallen behind.
       try {
@@ -6259,8 +6276,8 @@ async function main() {
 if (process.argv[1] &&
     realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   main().catch(async (error) => {
-    await event("fatal", { message: error.message, code: error.code ?? null });
-    process.stderr.write(`${error.message}\n`);
+    await event("fatal", { message: failureText(error), code: error.code ?? null });
+    process.stderr.write(`${failureText(error)}\n`);
     // A caller that has to tell "the server no longer accepts this address"
     // (401, 410) or "does not know this team for this device" (404) from a failure that may pass names a file here, and gets the
     // status code and nothing else: no URL, no message text.
