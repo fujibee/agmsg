@@ -1513,6 +1513,104 @@ waits() { grep -E '^[1-9][0-9]*$' "$BATS_TEST_TMPDIR/sleeps" || true; }
   stop_engine
 }
 
+# Key proof at pickup (rc.11), re-signed on every attempt (rc.12): a 429 or a key_proof_reused on
+# the code request is retried with a freshly-signed issued_at/key_proof, never the same body twice.
+
+@test "device connect: a 429 on the code request signs a fresh key proof before asking again, strictly later even in the same second" {
+  # No real sleep: both posts land in the same wall-clock second almost every run, which is
+  # exactly the case that proves the re-sign is real -- a re-sign that only reused the clock's
+  # own second would resend the first attempt's exact issued_at (and so its exact signature).
+  sleep_recorder
+  start_mock MOCK_FEATURES=device-approval,device-key-proof MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "Connected: team 'testteam'"
+  local bodies issued1 issued2 proof1 proof2
+  bodies="$(device_state | jq -c '.all_code_post_bodies')"
+  [ "$(printf '%s' "$bodies" | jq 'length')" = 2 ]
+  issued1="$(printf '%s' "$bodies" | jq -r '.[0].issued_at')"
+  issued2="$(printf '%s' "$bodies" | jq -r '.[1].issued_at')"
+  proof1="$(printf '%s' "$bodies" | jq -r '.[0].key_proof')"
+  proof2="$(printf '%s' "$bodies" | jq -r '.[1].key_proof')"
+  [ -n "$issued1" ] && [ -n "$issued2" ]
+  [ "$issued2" -gt "$issued1" ]
+  [ "$proof1" != "$proof2" ]
+  stop_engine
+}
+
+@test "device connect: a rebuild that fails after a 429 ends the attempt rather than resending the old body" {
+  # A stand-in device-token module: the first code-body call succeeds (the body the retry loop
+  # posts and gets a 429 on); every call after that -- the rebuild -- fails. The old body must
+  # never be posted again after that failure: one post only, a stated reason, no fallback.
+  : > "$BATS_TEST_TMPDIR/code-body-calls"
+  cat > "$BATS_TEST_TMPDIR/fake-token-module.mjs" <<'JS'
+import { appendFileSync, readFileSync } from "node:fs";
+const COUNT_FILE = process.env.FAKE_CODE_BODY_COUNT_FILE;
+const [cmd] = process.argv.slice(2);
+if (cmd === "code-body") {
+  appendFileSync(COUNT_FILE, "x");
+  const calls = readFileSync(COUNT_FILE, "utf8").length;
+  if (calls === 1) {
+    process.stdout.write(JSON.stringify({
+      client_id: "agmsg-cli", machine_name: "m1",
+      device_recipient: "age1zy30adpcfphkr340fgf9y3yfzuaktmfec50vvekyhngz5mdv4prsnd084a",
+      device_sign_key: "0tC8tbizxrWyr55NP6JdGmPPyMgsN11RKdzdIZWRiaE",
+      issued_at: 1700000000, key_proof: "fakeproof",
+    }) + "\n");
+    process.exit(0);
+  }
+  process.stderr.write("agmsg: fake rebuild failure\n");
+  process.exit(1);
+}
+process.stderr.write(`unexpected command ${cmd}\n`);
+process.exit(2);
+JS
+  start_mock MOCK_FEATURES=device-approval,device-key-proof MOCK_RATE_LIMIT_PATHS=/v1/device/code
+  run env AGMSG_DEVICE_TOKEN_MODULE="$BATS_TEST_TMPDIR/fake-token-module.mjs" \
+    FAKE_CODE_BODY_COUNT_FILE="$BATS_TEST_TMPDIR/code-body-calls" \
+    bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "could not sign a fresh request; nothing more was sent"
+  lacks "$output" "Connected"
+  # Rate limited before being routed to the handler that counts codes (the general limiter
+  # answers first): the real assertion is that code-body was called exactly twice (the first
+  # body, then the failed rebuild) and nothing was posted after the rebuild failed.
+  [ "$(wc -c < "$BATS_TEST_TMPDIR/code-body-calls" | tr -d ' ')" = 2 ]
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+}
+
+@test "device connect: the mock's key-proof reuse check is real -- the same signed body posted twice is refused the second time" {
+  # Not a test of the client: proves the fixture's own detection (ACCEPTED_KEY_PROOFS) would
+  # catch an actual resend, so the client-side tests above are not passing against a mock that
+  # waves every second post through.
+  start_mock MOCK_FEATURES=device-approval,device-key-proof
+  local body
+  body="$(AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" "$SCRIPTS/internal/device-token.mjs" code-body "$ENDPOINT" --machine m1 --features device-key-proof)"
+  local first second
+  first="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$body" "$ENDPOINT/v1/device/code")"
+  second="$(curl -sS -X POST -H 'Content-Type: application/json' -d "$body" "$ENDPOINT/v1/device/code")"
+  [ "$first" = 200 ]
+  [ "$(printf '%s' "$second" | jq -r '.error')" = key_proof_reused ]
+}
+
+@test "device connect: a key_proof_reused answer is re-signed once and the second try succeeds" {
+  start_mock MOCK_FEATURES=device-approval,device-key-proof MOCK_KEY_PROOF_REUSED_COUNT=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "Connected: team 'testteam'"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  stop_engine
+}
+
+@test "device connect: a key_proof_reused answer twice is a stated error, with no third post" {
+  start_mock MOCK_FEATURES=device-approval,device-key-proof MOCK_KEY_PROOF_REUSED_COUNT=2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "the server saw this request twice; run the command again"
+  lacks "$output" "Connected"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
 @test "Retry-After header: delta-seconds, an HTTP date, the last response's value, and a ceiling" {
   run bash -c '
     . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
@@ -1763,6 +1861,7 @@ _resumed_poll_fails_then_approved() {   # <status>
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   lacks "$output" "asking for a new one"
+  has "$output" "already approved in organization 'org-a'; using it"
   [ "$(device_state | jq -r '.codes')" = 0 ]
   [ -n "$(recorded_endpoint)" ]
 }
@@ -1784,6 +1883,7 @@ _resumed_poll_fails_then_approved() {   # <status>
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --org org-b testteam
   [ "$status" -eq 0 ]
   lacks "$output" "asking for a new one"
+  has "$output" "already approved in organization 'org-b'; using it"
   [ "$(device_state | jq -r '.codes')" = 0 ]
   [ -n "$(recorded_endpoint)" ]
 }

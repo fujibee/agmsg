@@ -837,3 +837,24 @@ test("key proof: absent when the feature is not listed", async () => {
   assert.equal("key_proof" in r.body, false);
   assert.equal("issued_at" in r.body, false);
 });
+
+// rc.12: a re-sign after a 429 or a key_proof_reused must never reuse the clock's own
+// second from the refused attempt -- the server digests on (sign key, issued_at), so the same
+// second would be the same signature and the same digest, i.e. reused again.
+test("key proof: issuedAtAfter forces issued_at strictly past it, even within the same clock second", async () => {
+  const dir = tmp();
+  const r = await fullCodeBody(dir, CLOUD, {
+    features: ["device-key-proof"], now: () => 1_700_000_000_000, issuedAtAfter: 1_700_000_000,
+  });
+  assert.equal(r.status, "ok");
+  assert.equal(r.body.issued_at, 1_700_000_001);
+});
+
+test("key proof: issuedAtAfter in the past does not push issued_at backward", async () => {
+  const dir = tmp();
+  const r = await fullCodeBody(dir, CLOUD, {
+    features: ["device-key-proof"], now: () => 1_700_000_000_000, issuedAtAfter: 1_699_999_000,
+  });
+  assert.equal(r.status, "ok");
+  assert.equal(r.body.issued_at, 1_700_000_000);
+});

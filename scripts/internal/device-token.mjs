@@ -515,45 +515,43 @@ async function resumeDevicesRetrying(endpoint, installDir, opts = {}) {
   }
 }
 
-// Narrows resume's answer to the row to adopt, never picking an organization
-// silently:
-//   - a saved org (hint.orgId): used if it is among the answer's organizations;
-//     otherwise {status:"not_found"} -- the owner is asked again, in the SAME
-//     organization, by a fresh approval (never a different one, automatically).
-//   - a saved data origin (hint.dataOrigin), no org saved: counts only when it
-//     names exactly one entry; two entries at that origin (should not happen;
-//     data_origin tracks one organization) do not count, same as no hint.
-//   - neither: {status:"ambiguous", orgs} regardless of how many entries came
-//     back, even one -- a sole match is not evidence enough without something
-//     this install already had.
+// Narrows resume's answer to the row to adopt. The answer is used as it is
+// (rc.12): every listed row was proven by the key holder at its own code
+// request, and a proof is accepted once, so a row cannot be planted with
+// someone else's keys.
+//   - Exactly one organization in the answer: used, whatever the hint says.
+//   - More than one organization: the saved org (hint.orgId) breaks the tie if
+//     it is one of them; otherwise a saved data origin (hint.dataOrigin)
+//     breaks it only when it names exactly one entry. Neither ever refuses and
+//     neither ever forces a new approval -- a hint that names nothing in the
+//     answer is simply ignored, not a mismatch: {status:"ambiguous", orgs}
+//     names every organization and lets the caller settle it (--org).
 // One organization holding two live rows for the same key (decideGrant can
 // leave two) is not ambiguous: both are returned, in the server's own order,
 // for the caller to try at the token exchange.
 export function pickResumeCandidates(devices, hint = {}) {
   const pool = (devices ?? []).filter((d) => d && typeof d.device_id === "string" && typeof d.org_id === "string");
   if (pool.length === 0) return { status: "not_found" };
-  if (hint.orgId) {
-    const matches = pool.filter((d) => d.org_id === hint.orgId);
-    return matches.length === 0 ? { status: "not_found" } : { status: "ok", candidates: matches };
-  }
-  if (hint.dataOrigin) {
-    const matches = pool.filter((d) => d.data_origin === hint.dataOrigin);
-    if (matches.length === 1) return { status: "ok", candidates: matches };
-  }
-  // No hint settled it: exactly one organization in the answer is still used (the server's own
-  // proof already ties this install's keys to it uniquely); more than one is never picked.
   const orgs = [...new Set(pool.map((d) => d.org_id))];
   if (orgs.length === 1) return { status: "ok", candidates: pool };
-  return { status: "ambiguous", orgs };
+  let orgId = hint.orgId && orgs.includes(hint.orgId) ? hint.orgId : null;
+  if (!orgId && hint.dataOrigin) {
+    const matches = pool.filter((d) => d.data_origin === hint.dataOrigin);
+    if (matches.length === 1) orgId = matches[0].org_id;
+  }
+  if (!orgId) return { status: "ambiguous", orgs };
+  return { status: "ok", candidates: pool.filter((d) => d.org_id === orgId) };
 }
 
 // Resumes and adopts: tries each candidate at the token exchange, in the
 // order given, until one works. The device meta only ever records the one
 // that worked, so a resume that finds nothing usable leaves this install
 // exactly as unapproved as it was before -- the caller falls back to a fresh
-// approval only on {status:"not_found"}; {status:"ambiguous"} is a stop, not
-// a fallback, since more than one answer -- or a sole one with nothing this
-// install already had -- is never picked silently.
+// approval only on {status:"not_found"} (no row at all, or no feature);
+// {status:"ambiguous"} is a stop, not a fallback, since more than one
+// organization with no saved org among them is never picked silently.
+// The success answer carries org_id so the caller can say which organization
+// it joined -- the single one in the answer, or the saved one that broke a tie.
 export async function resume(endpoint, installDir, hint = {}, opts = {}) {
   const audience = audienceOf(endpoint);
   const p = paths(installDir);
@@ -860,7 +858,11 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   // ever observed. The server accepts a +/-300s clock skew; a request without it, when the
   // feature is listed, gets client_too_old (the cloud's MIN_CORE_VERSION becomes this release).
   if (has("device-key-proof")) {
-    const issuedAt = Math.floor((opts.now ? opts.now() : Date.now()) / 1000);
+    const nowSec = Math.floor((opts.now ? opts.now() : Date.now()) / 1000);
+    // opts.issuedAtAfter: the issued_at of a body this same request already sent once (a 429 or
+    // a key_proof_reused on it). Forced strictly past it, not just the clock's own second, so a
+    // re-sign within the same wall-clock second cannot reproduce that exact signature and digest.
+    const issuedAt = typeof opts.issuedAtAfter === "number" ? Math.max(nowSec, opts.issuedAtAfter + 1) : nowSec;
     body.issued_at = issuedAt;
     body.key_proof = signBytes(installDir,
       `agmsg-device-code-proof-v1\n${origin}\n${body.device_sign_key}\n${body.device_recipient}\n${issuedAt}`);
@@ -985,10 +987,12 @@ async function main(argv) {
     const pick = (flag) => { const i = opts.indexOf(flag); return i >= 0 ? opts[i + 1] : undefined; };
     const team = pick("--team");
     const featuresArg = pick("--features");
+    const issuedAtAfterArg = pick("--issued-at-after");
     const r = await fullCodeBody(need(), origin, {
       teamIds: team ? [team] : [],
       machineName: pick("--machine") ?? null,
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
+      issuedAtAfter: issuedAtAfterArg === undefined ? null : Number(issuedAtAfterArg),
     });
     if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(1); }
     out(r.body);

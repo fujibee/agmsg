@@ -238,18 +238,18 @@ test("metadata that is a directory or a dangling link is a local fault, not 'no 
   }
 });
 
-// A saved org is used
-// if it is among the answer's organizations, else not_found (the owner is
-// asked again in the SAME organization, never a different one); a saved data
-// origin counts only when it names exactly one entry; with neither, any
-// answer -- even a single entry -- is ambiguous, never picked.
-test("pickResumeCandidates: a saved org wins if present, else not_found -- never another org", () => {
+// The answer is used as it is (rc.12): exactly one organization is used
+// whatever the hint says; with more than one, a saved org breaks the tie if it is among them,
+// else a saved data origin breaks it only when it names exactly one entry; a hint that settles
+// nothing is simply ignored, never a refusal and never a fallback -- the remaining organizations
+// are named, ambiguous.
+test("pickResumeCandidates: a saved org breaks a tie among several if present, else every organization is named", () => {
   const two = [{ device_id: "d1", org_id: "org-a" }, { device_id: "d2", org_id: "org-b" }];
   assert.deepEqual(pickResumeCandidates(two, { orgId: "org-b" }), { status: "ok", candidates: [two[1]] });
-  assert.deepEqual(pickResumeCandidates(two, { orgId: "org-z" }), { status: "not_found" });
+  assert.deepEqual(pickResumeCandidates(two, { orgId: "org-z" }), { status: "ambiguous", orgs: ["org-a", "org-b"] });
 });
 
-test("pickResumeCandidates: a saved data origin counts only when it names exactly one entry", () => {
+test("pickResumeCandidates: a saved data origin breaks a tie among several only when it names exactly one entry", () => {
   const two = [
     { device_id: "d1", org_id: "org-a", data_origin: "https://sync.example.test" },
     { device_id: "d2", org_id: "org-b", data_origin: "https://sync.example.test" },
@@ -262,6 +262,12 @@ test("pickResumeCandidates: a saved data origin counts only when it names exactl
     { status: "ok", candidates: [one[0]] });
   assert.deepEqual(pickResumeCandidates(one, { dataOrigin: "https://nowhere.example" }),
     { status: "ambiguous", orgs: ["org-a", "org-c"] });
+});
+
+test("pickResumeCandidates: exactly one organization is used even when the saved org names a different one", () => {
+  const sole = [{ device_id: "d1", org_id: "org-a" }];
+  assert.deepEqual(pickResumeCandidates(sole, { orgId: "org-z" }), { status: "ok", candidates: sole });
+  assert.deepEqual(pickResumeCandidates(sole, { dataOrigin: "https://nowhere.example" }), { status: "ok", candidates: sole });
 });
 
 test("pickResumeCandidates: with no hint, exactly one organization is used; more than one is ambiguous", () => {
@@ -377,17 +383,37 @@ test("resume: a valid, empty devices array is not_found, not bad_response", asyn
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("resume: a saved org not among the answer is not_found -- never a different org, automatically", async () => {
+test("resume: a saved org missing from a single-organization answer is ignored, and that organization is joined", async () => {
   const dir = install();
   try {
     const device = ensureDevice(dir);
     const fetchImpl = resumeFetch({
       signKey: device.sign_pub, devicePub: device.recipient,
       devicesAnswer: { devices: [{ device_id: "d1", org_id: "org-a" }] },
+      tokenFor: "d1",
     });
     const r = await resume("https://sync.example.test", dir, { orgId: "org-z" }, { fetch: fetchImpl });
-    assert.equal(r.status, "not_found");
-    assert.equal(infoFor(dir, "https://sync.example.test").device_id, null);
+    assert.equal(r.status, "ok");
+    assert.equal(r.device_id, "d1");
+    assert.equal(r.org_id, "org-a");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, "d1");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: more than one organization with the saved org among them picks it, never a different one", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "d1", org_id: "org-a" }, { device_id: "d2", org_id: "org-b" }] },
+      tokenFor: "d2",
+    });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-b" }, { fetch: fetchImpl });
+    assert.equal(r.status, "ok");
+    assert.equal(r.device_id, "d2");
+    assert.equal(r.org_id, "org-b");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, "d2");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
