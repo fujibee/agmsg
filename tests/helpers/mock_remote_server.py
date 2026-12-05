@@ -110,7 +110,7 @@ def snapshot_digest(snapshot):
     return hashlib.sha256(canonical(snapshot).encode("utf-8")).hexdigest()
 
 
-# Key proof at pickup (rc.11/rc.12): /v1/device/code's issued_at + key_proof, checked only when
+# Key proof on the code request (rc.11/rc.12): /v1/device/code's issued_at + key_proof, checked only when
 # "device-key-proof" is in MOCK_FEATURES, and only on a new-device request (grant-add carries
 # neither). MOCK_KEY_PROOF_WINDOW_PAST/_FUTURE default to the real windows (15 min, 60 s).
 # Accepted once per (device_sign_key, issued_at); a resend of an already-accepted pair is
