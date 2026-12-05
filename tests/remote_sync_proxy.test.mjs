@@ -23,7 +23,7 @@ function makeCertificate(directory) {
   const key = path.join(directory, "key.pem");
   const cert = path.join(directory, "cert.pem");
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
-    "-days", "2", "-subj", `/CN=${HOST}`, "-addext", `subjectAltName=DNS:${HOST}`], { stdio: "ignore" });
+    "-days", "2", "-subj", `/CN=${HOST}`, "-addext", `subjectAltName=DNS:${HOST},IP:127.0.0.1,IP:::1`], { stdio: "ignore" });
   return { key: readFileSync(key), cert: readFileSync(cert), certPath: cert };
 }
 
@@ -178,7 +178,22 @@ test("proxyFor follows the environment rules", async () => {
     set({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://proxy:3128", no_proxy: "*" });
     assert.equal(proxyFor(target), null);
     set({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "socks5://proxy:1080" });
-    assert.equal(proxyFor(target), null, "only http and https proxies are used");
+    assert.throws(() => proxyFor(target), (error) => error.code === "ERR_PROXY_CONFIG" && /^HTTPS_PROXY is not a usable proxy address/u.test(error.message) && !/socks5|1080/u.test(error.message));
+    set({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://u:secret@" });
+    assert.throws(() => proxyFor(target), (error) => error.code === "ERR_PROXY_CONFIG" && !/secret/u.test(error.message));
+    set({ NODE_USE_ENV_PROXY: "1", ALL_PROXY: "http://proxy:3128" });
+    assert.equal(proxyFor(target), null, "ALL_PROXY is not read, as in fetch");
+    set({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://upper:1", https_proxy: "http://lower:2" });
+    assert.equal(proxyFor(target).host, "lower:2", "the lower-case name wins, as in fetch");
+    const v6 = new URL("https://[::1]:8443/");
+    set({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://proxy:3128", NO_PROXY: "::1" });
+    assert.equal(proxyFor(v6), null);
+    set({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://proxy:3128", NO_PROXY: "[::1]:8443" });
+    assert.equal(proxyFor(v6), null);
+    set({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://proxy:3128", NO_PROXY: "[::1]:9999,example.com:8443" });
+    assert.ok(proxyFor(v6), "another port does not match");
+    assert.ok(proxyFor(new URL("https://example.com/")), "example.com:8443 does not match port 443");
+    assert.equal(proxyFor(new URL("https://example.com:8443/")), null);
   } finally { set(keep); }
 });
 
@@ -217,4 +232,57 @@ test("the request's deadline ends a CONNECT the proxy never answers", async (t) 
   await assert.rejects(withEnv({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: `http://127.0.0.1:${port}` },
     () => requestIdentity(`https://${HOST}/`, { signal: AbortSignal.timeout(300) })), (error) => error.name === "TimeoutError");
   assert.ok(Date.now() - started < 3000);
+});
+
+test("an invalid proxy setting stops the request and names the variable; nothing goes direct", async (t) => {
+  const { requestIdentity } = await import("../scripts/internal/remote-sync.mjs");
+  let direct = 0;
+  const server = http.createServer((_req, res) => { direct += 1; res.end("{}"); });
+  const port = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await assert.rejects(withEnv({ NODE_USE_ENV_PROXY: "1", HTTP_PROXY: "socks5://user:hunter2@127.0.0.1:1080" },
+    () => requestIdentity(`http://127.0.0.1:${port}/`)),
+  (error) => error.code === "ERR_PROXY_CONFIG" && /^HTTP_PROXY is not a usable proxy address/u.test(error.message) && !/hunter2|socks5/u.test(error.message));
+  assert.equal(direct, 0);
+});
+
+test("an http target through an https (TLS) proxy is an https request to the proxy", async (t) => {
+  const directory = mkdtempSync(path.join(tmpdir(), "agmsg-proxy-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { key, cert, certPath } = makeCertificate(directory);
+  let seen;
+  const proxy = https.createServer({ key, cert }, (req, res) => { seen = { url: req.url, host: req.headers.host }; res.end("via tls proxy"); });
+  const port = await listen(proxy);
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+  const result = await runChild("http://192.168.1.5:8787/v1/health",
+    { HTTP_PROXY: `https://127.0.0.1:${port}`, NODE_EXTRA_CA_CERTS: certPath });
+  assert.deepEqual(result, { status: 200, body: "via tls proxy" });
+  assert.deepEqual(seen, { url: "http://192.168.1.5:8787/v1/health", host: "192.168.1.5:8787" });
+});
+
+test("an https target is tunnelled through a TLS proxy, and an IPv6 target gets one pair of brackets", async (t) => {
+  const directory = mkdtempSync(path.join(tmpdir(), "agmsg-proxy-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { key, cert, certPath } = makeCertificate(directory);
+  const target = https.createServer({ key, cert }, (_req, res) => { res.end("v6 ok"); });
+  await new Promise((resolve) => target.listen(0, "::1", resolve));
+  const targetPort = target.address().port;
+  const connects = [];
+  const proxy = https.createServer({ key, cert });
+  proxy.on("connect", (req, client, head) => {
+    connects.push(req.url);
+    const upstream = net.connect(targetPort, "::1", () => {
+      client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) upstream.write(head);
+      upstream.pipe(client); client.pipe(upstream);
+    });
+    upstream.on("error", () => client.destroy());
+    client.on("error", () => upstream.destroy());
+  });
+  const proxyPort = await listen(proxy);
+  t.after(() => { target.closeAllConnections(); target.close(); proxy.closeAllConnections(); proxy.close(); });
+  const result = await runChild(`https://[::1]:${targetPort}/`,
+    { HTTPS_PROXY: `https://127.0.0.1:${proxyPort}`, NODE_EXTRA_CA_CERTS: certPath });
+  assert.deepEqual(result, { status: 200, body: "v6 ok" });
+  assert.deepEqual(connects, [`[::1]:${targetPort}`]);
 });

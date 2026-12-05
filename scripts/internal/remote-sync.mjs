@@ -1915,40 +1915,65 @@ function withRoundTrip(signal) {
 // HTTP_PROXY/http_proxy for http targets, NO_PROXY/no_proxy to bypass. An https
 // target is reached by a CONNECT tunnel we open ourselves; an http target is
 // sent to the proxy as an absolute-URI request.
+//
+// Exactly which rules (measured against Node 24's fetch, which the token module
+// uses): only when NODE_USE_ENV_PROXY is 1/true; https targets read
+// https_proxy, then HTTPS_PROXY; http targets read http_proxy, then HTTP_PROXY
+// (the lower-case name wins, as in fetch); ALL_PROXY is not read by either;
+// NO_PROXY/no_proxy is read as a comma or space list of `*`, `host`, `.suffix`,
+// `*.suffix`, and any of those with `:port`, including a bracketed or bare
+// IPv6 address. Where fetch rejects an unusable value by ending the process at
+// start, the data plane stops the request with an error that names the
+// variable (never its value). A proxy address is http:// or https:// (no
+// scheme means http://).
 function envValue(...names) {
   for (const name of names) {
     const value = process.env[name];
-    if (value !== undefined && value !== "") return value;
+    if (value !== undefined && value !== "") return { name, value };
   }
-  return "";
+  return null;
+}
+
+function bareHost(hostname) { return hostname.toLowerCase().replace(/^\[|\]$/gu, ""); }
+function authorityOf(hostname, port) {
+  const host = bareHost(hostname);
+  return `${host.includes(":") ? `[${host}]` : host}:${port}`;
 }
 
 function bypassesProxy(target) {
-  const list = envValue("NO_PROXY", "no_proxy");
-  if (list === "") return false;
+  const found = envValue("NO_PROXY", "no_proxy");
+  if (found === null) return false;
   const port = target.port || (target.protocol === "https:" ? "443" : "80");
-  const host = target.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
-  for (const raw of list.split(/[,\s]+/u)) {
+  const host = bareHost(target.hostname);
+  for (const raw of found.value.toLowerCase().split(/[,\s]+/u)) {
     if (raw === "") continue;
     if (raw === "*") return true;
-    const match = /^(.+?)(?::(\d+))?$/u.exec(raw.toLowerCase());
-    if (!match) continue;
-    if (match[2] !== undefined && match[2] !== port) continue;
-    const entry = match[1].replace(/^\*?\./u, "");
-    if (host === entry || host.endsWith(`.${entry}`)) return true;
+    let entry = raw; let entryPort;
+    const bracketed = /^\[([^\]]*)\](?::(\d+))?$/u.exec(raw);
+    if (bracketed) { entry = bracketed[1]; entryPort = bracketed[2]; }
+    else if ((raw.match(/:/gu) ?? []).length === 1) { [entry, entryPort] = raw.split(":"); }
+    if (entryPort !== undefined && entryPort !== "" && entryPort !== port) continue;
+    entry = entry.replace(/^\*?\./u, "");
+    if (entry !== "" && (host === entry || host.endsWith(`.${entry}`))) return true;
   }
   return false;
 }
 
 export function proxyFor(target) {
   if (!["1", "true"].includes(process.env.NODE_USE_ENV_PROXY ?? "")) return null;
-  const value = target.protocol === "https:"
-    ? envValue("HTTPS_PROXY", "https_proxy") : envValue("HTTP_PROXY", "http_proxy");
-  if (value === "" || bypassesProxy(target)) return null;
+  const found = target.protocol === "https:"
+    ? envValue("https_proxy", "HTTPS_PROXY") : envValue("http_proxy", "HTTP_PROXY");
+  if (found === null || bypassesProxy(target)) return null;
+  let proxy = null;
   try {
-    const proxy = new URL(value.includes("://") ? value : `http://${value}`);
-    return ["http:", "https:"].includes(proxy.protocol) ? proxy : null;
-  } catch { return null; }
+    proxy = new URL(found.value.includes("://") ? found.value : `http://${found.value}`);
+  } catch { /* named below */ }
+  if (proxy === null || !["http:", "https:"].includes(proxy.protocol) || proxy.hostname === "") {
+    throw Object.assign(new Error(
+      `${found.name} is not a usable proxy address (use http://host:port or https://host:port); ` +
+      "the request was not sent, and nothing was sent directly instead"), { code: "ERR_PROXY_CONFIG" });
+  }
+  return proxy;
 }
 
 function proxyAuthorization(proxy) {
@@ -1960,7 +1985,7 @@ function proxyAuthorization(proxy) {
 function tunnelRefusal(target, proxy, why, status) {
   const answer = status === undefined ? why : `proxy answered ${status}`;
   return Object.assign(new Error(
-    `Failed to establish tunnel to ${target.hostname}:${target.port || 443} via ${proxy.host}: ${answer}`),
+    `Failed to establish tunnel to ${authorityOf(target.hostname, target.port || 443)} via ${proxy.host}: ${answer}`),
     { code: "ERR_PROXY_TUNNEL", proxyStatus: status });
 }
 
@@ -1968,7 +1993,7 @@ function tunnelRefusal(target, proxy, why, status) {
 // with an ERR_PROXY_TUNNEL error that says what the proxy answered.
 function openTunnel(target, proxy, signal, callback) {
   const port = Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80));
-  const host = proxy.hostname.replace(/^\[|\]$/gu, "");
+  const host = bareHost(proxy.hostname);
   const socket = proxy.protocol === "https:"
     ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host })
     : net.connect({ host, port });
@@ -2005,7 +2030,7 @@ function openTunnel(target, proxy, signal, callback) {
   socket.once("error", onError);
   socket.once("close", onClose);
   socket.once(proxy.protocol === "https:" ? "secureConnect" : "connect", () => {
-    const authority = `${target.hostname.includes(":") ? `[${target.hostname}]` : target.hostname}:${target.port || 443}`;
+    const authority = authorityOf(target.hostname, target.port || 443);
     const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`];
     for (const [name, value] of Object.entries(proxyAuthorization(proxy))) lines.push(`${name}: ${value}`);
     socket.write(`${lines.join("\r\n")}\r\n\r\n`);
@@ -2015,10 +2040,10 @@ function openTunnel(target, proxy, signal, callback) {
 class TunnelAgent extends https.Agent {
   constructor(proxy, signal) { super({ keepAlive: false }); this.proxy = proxy; this.signal = signal; }
   createConnection(options, callback) {
-    const target = new URL(`https://${options.host.includes(":") ? `[${options.host}]` : options.host}:${options.port}/`);
+    const target = new URL(`https://${authorityOf(options.host, options.port)}/`);
     openTunnel(target, this.proxy, this.signal, (error, socket) => {
       if (error) { callback(error); return; }
-      const secure = tls.connect({ ...options, socket, servername: options.servername ?? (net.isIP(options.host) ? undefined : options.host) });
+      const secure = tls.connect({ ...options, socket, servername: options.servername ?? (net.isIP(bareHost(options.host)) ? undefined : bareHost(options.host)) });
       secure.once("error", () => {});
       callback(null, secure);
     });
@@ -2027,15 +2052,16 @@ class TunnelAgent extends https.Agent {
 
 export function requestIdentity(url, init = {}) {
   const target = new URL(url);
-  const transport = target.protocol === "https:" ? https : http;
   const signal = withRoundTrip(init.signal ?? AbortSignal.timeout(15_000));
-  const proxy = proxyFor(target);
   const headers = { ...init.headers };
   for (const name of Object.keys(headers)) {
     if (name.toLowerCase() === "accept-encoding") delete headers[name];
   }
   headers["Accept-Encoding"] = "identity";
   return new Promise((resolveResponse, rejectResponse) => {
+    const proxy = proxyFor(target);
+    // An http target sent to an https proxy is an https request to the proxy.
+    const transport = (proxy !== null && target.protocol === "http:" ? proxy.protocol : target.protocol) === "https:" ? https : http;
     // An https target goes through our own CONNECT tunnel; an http target is
     // sent to the proxy as an absolute-URI request.
     let destination = target;
