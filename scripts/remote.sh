@@ -6692,12 +6692,12 @@ _remote_device_flow_run() {
         sleep "$rl_wait"
         # The key proof's issued_at is checked against the clock, not just signed once: a body
         # built before the wait would be stale by the time it is sent again, so it is rebuilt
-        # fresh (new issued_at, new key_proof) rather than resent as-is (rc.12). A rebuild that
-        # fails (a node crash) leaves the old body in place; the next post is then refused on its
-        # own terms rather than sent with a half-written file.
+        # fresh (strictly later issued_at, new key_proof) rather than resent as-is (rc.12). A
+        # rebuild that fails ends the one-shot here: posting the old body again would risk a
+        # second request the server already saw once (key_proof_reused) or a stale one it never
+        # would have accepted.
         if [ "$rebuild" = 1 ]; then
-          _remote_device_new_body "$origin" "$team_id" "$machine" "$body.rebuild" \
-            && mv -f "$body.rebuild" "$body" || rm -f "$body.rebuild"
+          _remote_device_rebuild_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$out" "$pollbody"; return 1; }
         fi
         continue
       fi
@@ -6708,8 +6708,7 @@ _remote_device_flow_run() {
         # or a previous run of this same command). One fresh signature, one more try; a second
         # key_proof_reused past that is a real stated error, not a request kept forever.
         reused_try=1
-        _remote_device_new_body "$origin" "$team_id" "$machine" "$body.rebuild" \
-          && mv -f "$body.rebuild" "$body" || rm -f "$body.rebuild"
+        _remote_device_rebuild_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$out" "$pollbody"; return 1; }
         continue
       fi
       break
@@ -7017,13 +7016,19 @@ _remote_device_flow() {
   return "$rc"
 }
 
-# _remote_device_new_body <origin> <team-id> <machine> <body-file> -> the device/code body for a
-# new device: this install's two public device keys, the machine label, the team asked for and the
-# environment markers. Only public keys are in it. The markers go only to a server that lists
-# "env-markers" (an older one refuses a field it does not know), and then even when none matched
-# (an empty array): a missing field reads as a pre-1.10 client that is always-on (#2124).
+# _remote_device_new_body <origin> <team-id> <machine> <body-file> [<issued-at-after>] -> the
+# device/code body for a new device: this install's two public device keys, the machine label,
+# the team asked for and the environment markers. Only public keys are in it. The markers go only
+# to a server that lists "env-markers" (an older one refuses a field it does not know), and then
+# even when none matched (an empty array): a missing field reads as a pre-1.10 client that is
+# always-on (#2124).
+#
+# <issued-at-after>, when given, is the key proof's issued_at from a body this same device/code
+# request already sent once (a 429 or a key_proof_reused on it): the new body's issued_at is
+# forced strictly past it, never the clock's own second alone, so a re-sign within the same wall
+# clock second cannot reproduce the refused request's exact signature (rc.12).
 _remote_device_new_body() {
-  local origin="$1" team_id="$2" machine="$3" body="$4" args
+  local origin="$1" team_id="$2" machine="$3" body="$4" issued_at_after="${5:-}" args
   # One builder for this body (device-token.mjs code-body), shared with the agmsg
   # cloud CLI: env markers and the install anchor are added only when the server
   # lists env-markers / machine-anchor. The feature list read here (one /v1/health
@@ -7034,7 +7039,25 @@ _remote_device_new_body() {
   [ "$_REMOTE_HEALTH_OK" -eq 1 ] && features="${_REMOTE_HEALTH_FEATURES# }"
   args=(code-body "$origin" --machine "$machine" --features "$features")
   [ -n "$team_id" ] && args+=(--team "$team_id")
+  [[ "$issued_at_after" =~ ^[0-9]+$ ]] && args+=(--issued-at-after "$issued_at_after")
   _remote_device_module "${args[@]}" > "$body" || return 1
+}
+
+# _remote_device_rebuild_body <origin> <team-id> <machine> <body-file> -> re-signs <body-file> in
+# place with a fresh, strictly-later issued_at (read from the body already there) before a 429 or
+# a key_proof_reused is asked again. On any failure (the module crashes, the write fails) <body-
+# file> is left exactly as it was and this returns 1: the caller must end the one-shot without
+# posting it again, never fall back to resending a body that may already be stale or reused.
+_remote_device_rebuild_body() {
+  local origin="$1" team_id="$2" machine="$3" body="$4" prev issued_at_after=""
+  prev="$(_remote_device_field "$(cat "$body" 2>/dev/null)" '$.issued_at')"
+  [[ "$prev" =~ ^[0-9]+$ ]] && issued_at_after="$prev"
+  if ! _remote_device_new_body "$origin" "$team_id" "$machine" "$body.rebuild" "$issued_at_after"; then
+    rm -f "$body.rebuild"
+    echo "agmsg: could not sign a fresh request; nothing more was sent" >&2
+    return 1
+  fi
+  mv -f "$body.rebuild" "$body"
 }
 
 # _remote_device_adopt <origin> -> stores the approved device and buys its first token.

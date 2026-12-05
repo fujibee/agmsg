@@ -858,7 +858,11 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   // ever observed. The server accepts a +/-300s clock skew; a request without it, when the
   // feature is listed, gets client_too_old (the cloud's MIN_CORE_VERSION becomes this release).
   if (has("device-key-proof")) {
-    const issuedAt = Math.floor((opts.now ? opts.now() : Date.now()) / 1000);
+    const nowSec = Math.floor((opts.now ? opts.now() : Date.now()) / 1000);
+    // opts.issuedAtAfter: the issued_at of a body this same request already sent once (a 429 or
+    // a key_proof_reused on it). Forced strictly past it, not just the clock's own second, so a
+    // re-sign within the same wall-clock second cannot reproduce that exact signature and digest.
+    const issuedAt = typeof opts.issuedAtAfter === "number" ? Math.max(nowSec, opts.issuedAtAfter + 1) : nowSec;
     body.issued_at = issuedAt;
     body.key_proof = signBytes(installDir,
       `agmsg-device-code-proof-v1\n${origin}\n${body.device_sign_key}\n${body.device_recipient}\n${issuedAt}`);
@@ -983,10 +987,12 @@ async function main(argv) {
     const pick = (flag) => { const i = opts.indexOf(flag); return i >= 0 ? opts[i + 1] : undefined; };
     const team = pick("--team");
     const featuresArg = pick("--features");
+    const issuedAtAfterArg = pick("--issued-at-after");
     const r = await fullCodeBody(need(), origin, {
       teamIds: team ? [team] : [],
       machineName: pick("--machine") ?? null,
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
+      issuedAtAfter: issuedAtAfterArg === undefined ? null : Number(issuedAtAfterArg),
     });
     if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(1); }
     out(r.body);
