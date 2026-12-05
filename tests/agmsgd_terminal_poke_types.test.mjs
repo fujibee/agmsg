@@ -105,3 +105,24 @@ test('wake=hook marks a hook-woken type; muse ships it and a poke type does not'
   const shipped = readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'drivers', 'types', 'muse', 'type.conf'), 'utf8');
   assert.match(shipped, /^wake=hook$/m);
 });
+
+test('hook-woken is decided per install from the recorded terminal; a pokeable terminal keeps poke', (t) => {
+  const root = temporaryDirectory(t);
+  for (const name of ['grokbot', 'dots', 'muse']) {
+    const dir = path.join(root, 'scripts', 'drivers', 'terminals', name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'terminal.conf'), 'host=1\nwake=hook\n');
+  }
+  mkdirSync(path.join(root, 'scripts', 'drivers', 'terminals', 'tmux'), { recursive: true });
+  writeFileSync(path.join(root, 'scripts', 'drivers', 'terminals', 'tmux', 'terminal.conf'), 'name=tmux\n');
+  writeTypeConf(root, 'grok-build', 'name=grok-build\n');
+  mkdirSync(path.join(root, 'run'), { recursive: true });
+  writeFileSync(path.join(root, 'run', 'install-terminal'), 'grokbot\n');
+  assert.equal(isHookWoken(root, 'grok-build'), true);
+  writeFileSync(path.join(root, 'run', 'install-terminal'), 'tmux\n');
+  assert.equal(isHookWoken(root, 'grok-build'), false);
+  for (const name of ['grokbot', 'dots', 'muse']) {
+    const conf = readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'drivers', 'terminals', name, 'terminal.conf'), 'utf8');
+    assert.match(conf, /^wake=hook$/m, name);
+  }
+});
