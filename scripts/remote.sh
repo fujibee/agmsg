@@ -617,7 +617,7 @@ _remote_http_post_json() {
     printf 'data = "@%s"\n' "$(_remote_curl_path "$body_file")"
   } > "$cfg"
   # The device's access token, when this install holds an approved device at that server.
-  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '000'; return 0; }
+  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '%s' "$_REMOTE_AUTH_STOP_CODE"; return 0; }
   # Do not discard curl's stderr. On failure it is the only record of WHY, and
   # the caller only ever sees the HTTP code -- which this function reports as
   # "000" for every kind of failure alike. A Windows run spent a long time on a
@@ -726,8 +726,13 @@ _remote_has_device() {
 }
 
 # _remote_auth_append <url> <curl-config> [force] -> 0 sent or not needed, 1 a stated stop
+#
+# On a stop, _REMOTE_AUTH_STOP_CODE is the HTTP code the caller reports in place of 000: 429 when the
+# token exchange was answered with a rate limit (a wait, and said so), 000 for every other stop.
+_REMOTE_AUTH_STOP_CODE="000"
 _remote_auth_append() {
   local url="$1" cfg="$2" force="${3:-}" origin path node auth rc=0 out
+  _REMOTE_AUTH_STOP_CODE="000"
   case "$url" in *://*) ;; *) return 0 ;; esac
   path="${url#*://}"; case "$path" in */*) path="/${path#*/}" ;; *) path="/" ;; esac
   case "$path" in /v1/health*|/v1/device/*|/v1/token*) return 0 ;; esac
@@ -752,7 +757,9 @@ _remote_auth_append() {
       *device_replaced*) echo "agmsg: this machine was signed in again elsewhere or reinstalled; this copy no longer syncs. If this copy should be the machine, run: remote.sh reapprove <team>" >&2 ;;
       *grant_missing*) echo "agmsg: this machine is not approved for this team; run: remote.sh grant-add <team>" >&2 ;;
       *audience_mismatch*) echo "agmsg: the server answers to a different origin than the one this machine signed for." >&2 ;;
-      *rate_limited*) echo "agmsg: the server asked this machine to slow down; try again shortly." >&2 ;;
+      *rate_limited*)
+        _REMOTE_AUTH_STOP_CODE="429"
+        echo "agmsg: the server asked this machine to slow down; nothing was sent, and the engine tries again on its own." >&2 ;;
       *) echo "agmsg: could not get an access token from the server." >&2 ;;
     esac
   fi
@@ -797,8 +804,9 @@ _remote_http_get_json() {
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
+    printf 'dump-header = "%s"\n' "$(_remote_curl_path "$work_dir/headers")"
   } > "$cfg"
-  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '000'; return 0; }
+  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '%s' "$_REMOTE_AUTH_STOP_CODE"; return 0; }
   # Same reason as the POST helper: discarding stderr leaves "000" as the only
   # thing anyone sees, and "000" is what this reports for every failure alike.
   # `pull` goes through here, so a failure on this path was as undiagnosable as
@@ -818,6 +826,7 @@ _remote_http_get_json() {
   if [ "$curl_status" -ne 0 ] && [ -s "$curl_err" ]; then
     cat "$curl_err" >&2 || true
   fi
+  _remote_note_retry_after "$curl_output" "$work_dir/headers" "$out_file"
   rm -rf "$work_dir"
   trap - EXIT INT TERM
   printf '%s' "$curl_output"
@@ -876,20 +885,83 @@ _remote_http_json_call() {
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
+    # The final response's headers, for Retry-After on a 429 (see below). curl's own header limit bounds it.
+    printf 'dump-header = "%s"\n' "$(_remote_curl_path "$work_dir/headers")"
   } > "$cfg"
-  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '000'; return 0; }
+  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '%s' "$_REMOTE_AUTH_STOP_CODE"; return 0; }
   if curl_output=$(curl -sS -o "$out_file" -w '%{http_code}' -K "$cfg" 2>"$curl_err"); then
     :
   else
     curl_status=$?
   fi
   [ "$curl_status" -eq 0 ] || curl_output="000"
+  # A 429's wait is the Retry-After HEADER (delta-seconds or an HTTP date); a server may send nothing
+  # else (an edge never has the agmsg body). It is put where every caller already reads the wait, the
+  # body's retry_after_s, and wins over the body's own number.
+  _remote_note_retry_after "$curl_output" "$work_dir/headers" "$out_file"
   if [ "$curl_status" -ne 0 ] && [ -s "$curl_err" ]; then
     cat "$curl_err" >&2 || true
   fi
   rm -rf "$work_dir"
   trap - EXIT INT TERM
   printf '%s' "$curl_output"
+}
+
+# _remote_retry_after_header <header-file> -> prints the whole seconds of the LAST Retry-After header
+# (the final response's, after any redirect), 1 to 3600, or nothing. An HTTP date is turned into
+# seconds by the token module (one process, only for that rare form).
+_remote_retry_after_header() {
+  local line value found="" seconds
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      [Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]:*) found="${line#*:}" ;;
+      HTTP/*) found="" ;;
+    esac
+  done < "$1"
+  value="${found#"${found%%[![:space:]]*}"}"; value="${value%"${value##*[![:space:]]}"}"
+  [ -n "$value" ] || return 0
+  case "$value" in
+    *[!0-9]*) seconds="$(_remote_device_module retry-after "$value" 2>/dev/null)" || seconds="" ;;
+    *) seconds="$value" ;;
+  esac
+  case "$seconds" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${#seconds}" -le 4 ] || seconds=3600
+  [ "$seconds" -ge 1 ] || seconds=1
+  [ "$seconds" -le 3600 ] || seconds=3600
+  printf '%s' "$seconds"
+}
+
+# _remote_note_retry_after <http-code> <header-file> <body-file>: on a 429 whose headers name a wait,
+# puts it where every caller reads the wait, the body's retry_after_s (the header wins).
+_remote_note_retry_after() {
+  local ra_seconds
+  [ "$1" = "429" ] && [ -f "$2" ] || return 0
+  ra_seconds="$(_remote_retry_after_header "$2")"
+  [ -z "$ra_seconds" ] || printf '{"error":"rate_limited","retry_after_s":%s}' "$ra_seconds" > "$3" 2>/dev/null || true
+}
+
+# A 429 is asked about again a few times with a growing wait, and then stated, never read as
+# "nothing there". _REMOTE_RATE_LIMIT_TRIES counts the asks, the first one included.
+_REMOTE_RATE_LIMIT_TRIES=4
+
+# _remote_rate_limit_wait <body-file> <attempt> -> prints the seconds to wait before asking again:
+# the server's retry_after_s when its body names one (the server's own number, 1 to 3600), else 5 s
+# doubling to 60 s. The Retry-After header is not read here; the agmsg body carries the same number,
+# and an edge's own 429 has neither, which gives the default.
+_remote_rate_limit_wait() {
+  local body="$1" attempt="$2" asked wait
+  asked=""
+  [ -f "$body" ] && asked="$(_remote_device_field "$(<"$body")" '$.retry_after_s')"
+  case "$asked" in ''|*[!0-9]*) asked=0 ;; esac
+  [ "${#asked}" -le 4 ] || asked=3600
+  if [ "$asked" -gt 0 ]; then
+    wait="$asked"
+  else
+    wait=$(( 5 * (1 << (attempt > 4 ? 3 : attempt - 1)) ))
+  fi
+  [ "$wait" -le 3600 ] || wait=3600
+  printf '%s' "$wait"
 }
 
 # _remote_server_lists_feature <origin> <feature> -> 0 when GET <origin>/v1/health lists it
@@ -909,7 +981,25 @@ _remote_server_lists_feature() {
     _REMOTE_HEALTH_FEATURES=""
     _REMOTE_HEALTH_OK=0
     out="$(mktemp "${TMPDIR:-/tmp}/agmsg-health.XXXXXX")"
-    code="$(_remote_http_json_call GET "$origin/v1/health" - "$out" 2>/dev/null)" || code="000"
+    local rl_try=0 rl_wait
+    while :; do
+      code="$(_remote_http_json_call GET "$origin/v1/health" - "$out" 2>/dev/null)" || code="000"
+      [ "$code" = "429" ] || break
+      # A 429 here is NOT "this server lists nothing": that reading drops the markers and the anchor
+      # from the approval request, which a cloud then refuses as a client too old, and it can send a
+      # connect down the wrong path. It is asked again after the server's wait; when that does not
+      # open, the command stops with a statement and nothing has changed.
+      rl_try=$((rl_try + 1))
+      rl_wait="$(_remote_rate_limit_wait "$out" "$rl_try")"
+      if [ "$rl_try" -ge "$_REMOTE_RATE_LIMIT_TRIES" ] || [ "$rl_wait" -gt 60 ]; then
+        rm -f "$out"
+        _REMOTE_HEALTH_ORIGIN=""
+        echo "agmsg: rate limited by the server, retry after ${rl_wait} seconds: its feature list could not be read, and nothing was changed." >&2
+        exit 1
+      fi
+      echo "agmsg: the server asked this machine to slow down; asking again in ${rl_wait} seconds." >&2
+      sleep "$rl_wait"
+    done
     if [ "$code" = "200" ]; then
       doc="$(LC_ALL=C sed "s/'/''/g" "$out")"
       names="$(_remote_sql "SELECT CASE WHEN json_valid('$doc') AND json_type('$doc','\$.features')='array'
@@ -1275,23 +1365,49 @@ _remote_escrow_send_epoch() {
         echo "agmsg: fetch it with: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
       fi
       return 1 ;;
-    *) _remote_escrow_error "$code" "$out" "the server did not accept the team key"; rm -f "$out"; return 1 ;;
+    *)
+      _remote_escrow_note_wait "$code" "$out"
+      _remote_escrow_error "$code" "$out" "the server did not accept the team key"; rm -f "$out"; return 1 ;;
   esac
+}
+
+# The server's wait after a 429, carried to the caller that schedules the next try (escrow-sync prints
+# it for the engine). Set to nothing at the start of every escrow-sync.
+_REMOTE_ESCROW_RETRY_AFTER=""
+# One line on stdout, read by the engine that runs escrow-sync: the wait the server asked for.
+_remote_escrow_say_wait() {
+  [ -z "$_REMOTE_ESCROW_RETRY_AFTER" ] || printf 'retry-after %s\n' "$_REMOTE_ESCROW_RETRY_AFTER"
+}
+_remote_escrow_note_wait() {
+  local wait
+  [ "$1" = "429" ] || return 0
+  wait="$(_remote_device_field "$(cat "$2" 2>/dev/null || true)" '$.retry_after_s')"
+  case "$wait" in ''|*[!0-9]*) return 0 ;; esac
+  _REMOTE_ESCROW_RETRY_AFTER="$wait"
 }
 
 # _remote_escrow_server_epoch <address> <remote-team-id>
 # Prints how many epochs the server holds for the team (0 when none).
 # Returns 1 when the server could not be asked.
 _remote_escrow_server_epoch() {
+  _remote_escrow_query_epoch "$@" || return 1
+  printf '%s\n' "$_REMOTE_ESCROW_EPOCH"
+}
+
+# The same question with its answer in _REMOTE_ESCROW_EPOCH instead of on stdout, so a caller that
+# must keep what the query learned (the server's wait after a 429) can run it in its own shell.
+_REMOTE_ESCROW_EPOCH=""
+_remote_escrow_query_epoch() {
   local resp code last
+  _REMOTE_ESCROW_EPOCH=""
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
   code="$(_remote_http_get_json_retrying "${1%/}/v1/keys/bundle" "$2" "$resp")" || code="000"
-  if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then rm -f "$resp"; echo 0; return 0; fi
-  if [ "$code" != "200" ]; then rm -f "$resp"; return 1; fi
+  if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then rm -f "$resp"; _REMOTE_ESCROW_EPOCH=0; return 0; fi
+  if [ "$code" != "200" ]; then _remote_escrow_note_wait "$code" "$resp"; rm -f "$resp"; return 1; fi
   last="$(_remote_device_field "$(cat "$resp")" '$.epochs[#-1]')"
   rm -f "$resp"
   case "$last" in ''|*[!0-9]*) return 1 ;; esac
-  echo "$last"
+  _REMOTE_ESCROW_EPOCH="$last"
 }
 
 # _remote_escrow_open_bundle <team> <origin> <address> <remote-team-id> <out-file>
@@ -2777,8 +2893,9 @@ cmd_escrow_sync() {
     local_epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
     case "$local_epoch" in ''|*[!0-9]*) echo "agmsg: this machine's key state is not readable; the paused messages are kept." >&2; exit 1 ;; esac
     local_epoch=$((local_epoch + 1))
-    server_epoch="$(_remote_escrow_server_epoch "$endpoint" "$remote_team_id")" || {
-      echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; exit 1; }
+    _remote_escrow_query_epoch "$endpoint" "$remote_team_id" || {
+      _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; exit 1; }
+    server_epoch="$_REMOTE_ESCROW_EPOCH"
     if [ "$server_epoch" -gt "$local_epoch" ]; then
       echo "agmsg: another machine rotated the team key; installing the new key. Queued messages are kept and will be sent under it." >&2
       _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" >/dev/null || {
@@ -2791,10 +2908,12 @@ cmd_escrow_sync() {
   fi
   # A team that holds its own key (the server was never given epoch 1) has no
   # copy to keep in step, and nothing is sent for it.
-  server_epoch="$(_remote_escrow_server_epoch "$endpoint" "$remote_team_id")" || {
-    echo "agmsg: could not ask the server about the team key; nothing was sent and this will be tried again." >&2; exit 1; }
+  _remote_escrow_query_epoch "$endpoint" "$remote_team_id" || {
+    _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; nothing was sent and this will be tried again." >&2; exit 1; }
+  server_epoch="$_REMOTE_ESCROW_EPOCH"
   [ "$server_epoch" -gt 0 ] || exit 0
   _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
+    _remote_escrow_say_wait
     echo "agmsg: the server's copy of the team key could not be updated; queued messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-sync $(agmsg_shq "$team")" >&2; exit 1; }
 }
 
@@ -4501,7 +4620,7 @@ _remote_status_one() {
   # sentence invented here is wrong for some server. What it may add is where
   # the operator of that server would be reached, which is the host the
   # binding already names.
-  local refusal_raw refusal_status refusal_code refusal_at refusal_host
+  local refusal_raw refusal_status refusal_code refusal_at refusal_host refusal_retry_at
   # Through the currency check, not straight off the file — see the helper.
   refusal_raw="$(_remote_sync_engine_refusal_current "$team")"
   if [ -n "$refusal_raw" ]; then
@@ -4510,7 +4629,17 @@ _remote_status_one() {
     refusal_code="$(_remote_read_config_field "$refusal_file" '$.code')"
     refusal_at="$(_remote_read_config_field "$refusal_file" '$.at')"
     refusal_host="$(_remote_read_config_field "$refusal_file" '$.endpoint_host')"
-    if [ -n "$refusal_status" ] && [ "$refusal_status" != "null" ]; then
+    if [ "$refusal_status" = "429" ]; then
+      # Not a refusal: the server asked this machine to slow down. The engine waits and asks again
+      # by itself; nothing is dropped. The time is the one the engine wrote.
+      refusal_retry_at="$(_remote_read_config_field "$refusal_file" '$.retry_at' 2>/dev/null)"
+      case "$refusal_retry_at" in *[!0-9TZ:.-]*) refusal_retry_at="" ;; esac
+      if [ -n "$refusal_retry_at" ] && [ "$refusal_retry_at" != "null" ]; then
+        echo "		rate limited by the server, retrying at $refusal_retry_at; queued messages are kept"
+      else
+        echo "		rate limited by the server, retrying shortly; queued messages are kept"
+      fi
+    elif [ -n "$refusal_status" ] && [ "$refusal_status" != "null" ]; then
       echo "		refused: the server answered $refusal_status${refusal_code:+ $refusal_code} at $refusal_at"
       if [ "$refusal_status" = "404" ] && _remote_old_binding "$team"; then
         echo "		         $(_remote_reapprove_needed_line "$team")"
@@ -4518,6 +4647,14 @@ _remote_status_one() {
         echo "		         that server is $refusal_host — what the answer means is theirs to say"
       fi
     fi
+  fi
+  # The newest team key has not reached the server yet; it is offered again on its own.
+  local escrow_pending_file escrow_pending_at
+  escrow_pending_file="$CONNECTION_ROOT/run/remote-sync.$team.escrow-pending.json"
+  if [ -f "$escrow_pending_file" ]; then
+    escrow_pending_at="$(_remote_read_config_field "$escrow_pending_file" '$.retry_at' 2>/dev/null)"
+    case "$escrow_pending_at" in *[!0-9TZ:.-]*|''|null) escrow_pending_at="shortly" ;; esac
+    echo "		key: this machine's newest team key has not reached the server; trying again at $escrow_pending_at (queued messages are kept)"
   fi
   # Named, one line each (the first few): which message, why. An unreadable record
   # reads as absent, like the refusal above.
@@ -6492,8 +6629,23 @@ _remote_device_flow_run() {
       rm -f "$rec"
     fi
   fi
+  local rl_try=0 rl_wait rl_said=0
   if [ "$resumed" -eq 0 ]; then
-    code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
+    while :; do
+      code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
+      [ "$code" = "429" ] || break
+      # Rate limited: ask again after the server's wait instead of ending the approval. When the
+      # wait is longer than this command's own bound, or after a few asks, say so and stop;
+      # nothing has changed.
+      rl_try=$((rl_try + 1))
+      rl_wait="$(_remote_rate_limit_wait "$out" "$rl_try")"
+      if [ "$rl_try" -ge "$_REMOTE_RATE_LIMIT_TRIES" ] || [ "$rl_wait" -gt 60 ]; then
+        echo "agmsg: rate limited by the server, retry after ${rl_wait} seconds: no approval was opened, and nothing was changed." >&2
+        break
+      fi
+      echo "agmsg: the server asked this machine to slow down; asking again in ${rl_wait} seconds." >&2
+      sleep "$rl_wait"
+    done
     # Read by a caller (reapprove, grant-add) that wants to tell "this address does
     # not serve device routes at all" apart from a real refusal on a route it does
     # serve -- without a second request, and correct whatever a stale health
@@ -6558,6 +6710,19 @@ _remote_device_flow_run() {
     doc="$(cat "$out" 2>/dev/null || true)"
     if [ "$code" = "200" ]; then break; fi
     err="$(_remote_device_field "$doc" '$.error')"
+    if [ "$code" = "429" ]; then
+      # Rate limited while waiting: the approval is still open, so this is a longer pause and not an
+      # end. The server's wait is a minimum for the next poll; without one the poll interval stands.
+      rl_wait="$(_remote_device_field "$doc" '$.retry_after_s')"
+      case "$rl_wait" in ''|*[!0-9]*) rl_wait=0 ;; esac
+      [ "${#rl_wait}" -le 4 ] || rl_wait=3600
+      [ "$rl_wait" -le "$interval" ] || interval="$rl_wait"
+      if [ "$rl_said" -eq 0 ]; then
+        rl_said=1
+        echo "agmsg: the server asked this machine to slow down; still waiting for the approval." >&2
+      fi
+      err="authorization_pending"
+    fi
     case "$err" in
       authorization_pending) : ;;
       slow_down)
@@ -6701,7 +6866,7 @@ _remote_device_new_body() {
   # call, cached per origin) is passed in, so the module does not read it again.
   # A server whose health cannot be read gets a body with neither, as before.
   local features=""
-  _remote_server_lists_feature "$origin" env-markers >/dev/null 2>&1 || true
+  _remote_server_lists_feature "$origin" env-markers >/dev/null || true
   [ "$_REMOTE_HEALTH_OK" -eq 1 ] && features="${_REMOTE_HEALTH_FEATURES# }"
   args=(code-body "$origin" --machine "$machine" --features "$features")
   [ -n "$team_id" ] && args+=(--team "$team_id")

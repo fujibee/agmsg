@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { ageMode, jsDecrypt } from "./age-lib.mjs";
 import { ageExecutableVersion, CipherStateError, decryptConcurrency, openEnvelope,
   openRosterSnapshot, readNativeAgeIdentity, sealRosterSnapshot } from "./sync-cipher.mjs";
-import { nonceFromRefusal, signEpoch, tokenFor } from "./device-token.mjs";
+import { nonceFromRefusal, retryAfterOf, signEpoch, tokenFor } from "./device-token.mjs";
 import { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
 import { MEMBER_JOINED_KIND, STORAGE_ROSTER_KINDS } from "./wire-kinds.mjs";
 export { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
@@ -468,6 +468,17 @@ export function isRefusal(error) {
  * Write the refusal down. Best-effort, like the cycle stamp and for the same
  * reason: bookkeeping must never be the thing that takes syncing down.
  */
+// While the newest key epoch has not reached the server, a record `status` shows. Removed when it lands.
+function escrowPendingPath(team) {
+  return refusalPath(team).replace(/\.refusal\.json$/u, ".escrow-pending.json");
+}
+async function setEscrowPending(team, fact) {
+  try {
+    if (fact === null) await rm(escrowPendingPath(team), { force: true });
+    else await writeFile(escrowPendingPath(team), `${JSON.stringify({ type: "escrow_publish_pending", ...fact })}\n`);
+  } catch { /* best-effort */ }
+}
+
 async function recordRefusal(team, fact, writeFileCall = writeFile) {
   try {
     await writeFileCall(refusalPath(team), `${JSON.stringify({
@@ -1973,6 +1984,12 @@ async function bearerFor(serverUrl, opts = {}) {
     error.code = result.status;
     error.authStop = Object.hasOwn(AUTH_STOP, result.status);
     error.retryable = !error.authStop;
+    if (result.status === "rate_limited") {
+      // The token exchange was answered with a 429: a wait, not a stop. Carried like any 429 so the
+      // loop waits what the server asked and says so in status.
+      error.status = 429;
+      error.retryAfterS = result.retry_after_s ?? null;
+    }
     throw error;
   }
   const cache = JSON.parse(readFileSync(result.file, "utf8"));
@@ -1991,6 +2008,21 @@ async function send(config, path, init) {
     const fresh = await bearerFor(config.server_url, { force: true, nonce });
     return sendOnce(config, path, init, fresh);
   }
+}
+
+// A gateway or edge answers these with its own page and none of this protocol's headers. They are
+// weather, not a decision of the server and not a version mismatch: the loop waits and asks again.
+// 429 belongs here for the same reason: an edge (a load balancer, a firewall) that limits a client
+// answers with its own body, and that must never end the engine.
+const WEATHER_STATUSES = [429, 502, 503, 504];
+
+function intermediaryFailure(response, json = null) {
+  const error = new Error(response.status === 429
+    ? "HTTP 429 rate limited"
+    : `HTTP ${response.status} intermediary failure`);
+  error.status = response.status; error.retryable = true;
+  if (response.status === 429) error.retryAfterS = retryAfterOf(response.headers, json);
+  return error;
 }
 
 async function sendOnce(config, path, init, authHeaders) {
@@ -2019,10 +2051,8 @@ async function sendOnce(config, path, init, authHeaders) {
   }
   let body;
   try { body = JSON.parse(text); } catch {
-    if (!response.ok && [502, 503, 504].includes(response.status)) {
-      const error = new Error(`HTTP ${response.status} intermediary failure`);
-      error.status = response.status; error.retryable = true;
-      throw error;
+    if (!response.ok && WEATHER_STATUSES.includes(response.status)) {
+      throw intermediaryFailure(response);
     }
     // httpStatus, not status: `status` decides whether a failure is retried, and
     // this error has never been retried. It only lets a caller that has to tell
@@ -2032,10 +2062,8 @@ async function sendOnce(config, path, init, authHeaders) {
     throw invalid;
   }
   if (protocol !== PROTOCOL) {
-    if (!response.ok && [502, 503, 504].includes(response.status)) {
-      const error = new Error(`HTTP ${response.status} intermediary failure`);
-      error.status = response.status; error.retryable = true;
-      throw error;
+    if (!response.ok && WEATHER_STATUSES.includes(response.status)) {
+      throw intermediaryFailure(response, body);
     }
     if (response.status === 404 && protocol === null) throw notFoundNoProtocolError(url);
     const mismatch = new Error("response protocol version mismatch");
@@ -2060,6 +2088,7 @@ async function sendOnce(config, path, init, authHeaders) {
     const detail = refusalDetail(body);
     const error = new Error(`HTTP ${response.status} ${safeCode}${detail ? ` ${detail}` : ""}`);
     error.status = response.status; error.code = code; error.body = body;
+    if (response.status === 429) error.retryAfterS = retryAfterOf(response.headers, body);
     throw error;
   }
   validateBinding(config, body);
@@ -2182,6 +2211,12 @@ async function health(serverUrl, teamId) {
     throw error;
   }
   if (response.headers.get("agmsg-protocol-version") !== PROTOCOL) {
+    // A 429's body may carry the wait when no header does; read it (bounded by the response limit)
+    // before the response is thrown away.
+    let limitedBody = null;
+    if (response.status === 429) {
+      try { limitedBody = JSON.parse(await response.text()); } catch { /* the header alone, or the default */ }
+    }
     response.discard();
     // AN ERROR PAGE IS NOT A PROTOCOL MISMATCH.
     //
@@ -2196,19 +2231,24 @@ async function health(serverUrl, teamId) {
     // The distinction is what makes this safe: a 200 whose header says a
     // different version IS a real mismatch and must still be fatal. Only an
     // unsuccessful 502/503/504 is treated as weather.
-    if (!response.ok && [502, 503, 504].includes(response.status)) {
-      const error = new Error(`HTTP ${response.status} intermediary failure`);
-      error.status = response.status;
-      error.retryable = true;
-      throw error;
+    if (!response.ok && WEATHER_STATUSES.includes(response.status)) {
+      throw intermediaryFailure(response, limitedBody);
     }
     throw new Error("health protocol version mismatch");
+  }
+  // A 429 is weather whatever its body is: it is settled BEFORE the body is parsed, so a text or
+  // malformed body that carries the protocol header (a gateway backfills it) cannot end the engine.
+  if (response.status === 429) {
+    let limited = null;
+    try { limited = JSON.parse(await response.text()); } catch { /* header or default */ }
+    throw intermediaryFailure(response, limited);
   }
   const body = await response.json();
   if (!response.ok || body.status !== "ok" || body.database !== "ok" || !UUID_V7.test(body.server_instance_id)) {
     const error = new Error("server health is unavailable or unbound");
     error.status = response.status;
-    error.retryable = response.status === 503;
+    error.retryable = response.status === 503 || response.status === 429;
+    if (response.status === 429) error.retryAfterS = retryAfterOf(response.headers, body);
     throw error;
   }
   return confirmTeamWithCredential(serverUrl, teamId, body);
@@ -4355,7 +4395,9 @@ export const EXIT_ONCE_TIMEOUT = 14;
 const SYNC_CONFIG_MISSING = "sync-config-missing";
 export const KEY_IMPORT_REQUIRED = "key-import-required";
 
-export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn) {
+// `report` (optional) receives `retryAfterS` when escrow-sync printed a 'retry-after <s>' line: the wait
+// the server asked for after a 429, which the caller's retry schedule must not undercut.
+export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn, report = {}) {
   return new Promise((resolveStatus) => {
     const childEnvironment = { ...process.env };
     for (const key of Object.keys(childEnvironment)) {
@@ -4365,8 +4407,15 @@ export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall =
       ...(fetchNewer ? ["--fetch"] : [])];
     let child;
     try {
-      child = spawnCall("bash", args, { stdio: ["ignore", "ignore", "inherit"], env: childEnvironment, windowsHide: true });
+      child = spawnCall("bash", args, { stdio: ["ignore", "pipe", "inherit"], env: childEnvironment, windowsHide: true });
     } catch { resolveStatus(1); return; }
+    let said = "";
+    child.stdout?.on?.("data", (chunk) => { if (said.length < 4096) said += String(chunk); });
+    child.stdout?.on?.("error", () => {});
+    child.on?.("close", () => {
+      const match = /^retry-after (\d{1,4})$/mu.exec(said);
+      if (match) report.retryAfterS = Number(match[1]);
+    });
     const timer = setTimeout(() => { try { child.kill?.(); } catch { /* gone */ } }, 120000);
     child.on?.("error", () => { clearTimeout(timer); resolveStatus(1); });
     child.on?.("close", (code) => { clearTimeout(timer); resolveStatus(code ?? 1); });
@@ -4375,7 +4424,7 @@ export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall =
 
 export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies = {}) {
   const load = dependencies.loadConfigCall ?? loadConfig;
-  const sync = dependencies.escrowSyncCall ?? ((name) => runEscrowSync(name, scriptsRoot, true));
+  const sync = dependencies.escrowSyncCall ?? ((name, fetchNewer, report) => runEscrowSync(name, scriptsRoot, true, spawn, report));
   const sleep = dependencies.sleepCall ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -4386,8 +4435,12 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
         error.message = `${error.message}. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(team)}`;
         throw error;
       }
-      const status = await sync(team);
-      if (status !== ESCROW_SYNC_INSTALLED) await sleep(3000);
+      const asked = {};
+      const status = await sync(team, true, asked);
+      if (status !== ESCROW_SYNC_INSTALLED) {
+        const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, 15 * 60_000) : 0;
+        await sleep(Math.max(3000, askedMs));
+      }
     }
   }
 }
@@ -4407,12 +4460,23 @@ export async function runLoop(config, options, dependencies = {}) {
   const scriptsRoot = dependencies.scriptsRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const restartCall = dependencies.restartCall ?? restartAfterStandDown;
   const escrowSyncCall = dependencies.escrowSyncCall ??
-    ((team, fetchNewer) => runEscrowSync(team, scriptsRoot, fetchNewer));
+    ((team, fetchNewer, report) => runEscrowSync(team, scriptsRoot, fetchNewer, spawn, report));
   const loadConfigCall = dependencies.loadConfigCall ?? loadConfig;
   const KEY_FETCH_LIMIT = 40;
   const KEY_FETCH_WAIT_MS = 3000;
   let keyFetchAttempts = 0;
   let escrowEpochsSeen = null;
+  // The post-rotation publish of the newest key epoch can fail (the server limiting this machine, a
+  // network fault). It is offered again at a spaced cadence, not every cycle: each attempt runs a
+  // short chain of processes, so the spacing is what bounds the cost of a failure that stays.
+  const clockMsCall = dependencies.clockMsCall ?? Date.now;
+  const ESCROW_RETRY_BASE_MS = 60_000;
+  const ESCROW_RETRY_CAP_MS = 15 * 60_000;
+  const escrowPendingCall = dependencies.escrowPendingCall ?? setEscrowPending;
+  let escrowRetry = null;
+  // A 429 never waits less than this, whatever the exponential step says: an edge that limits a
+  // client and sends no Retry-After must not be asked again a second later.
+  const RATE_LIMIT_FLOOR_MS = 5000;
 
   // An explicit --limit is a ceiling for BOTH push and pull (request size /
   // memory / slow-link timeout); only the default lets the loop go large.
@@ -4480,11 +4544,32 @@ export async function runLoop(config, options, dependencies = {}) {
         // just started on a team that has rotated: send the newest epoch to the
         // server so a second machine and the console can read it.
         const seen = config.age_v1_runtime_history?.length ?? 0;
-        if (escrowEpochsSeen === null ? seen > 0 : seen !== escrowEpochsSeen) {
-          const status = await escrowSyncCall(config.local_team, false);
+        const pending = escrowEpochsSeen === null ? seen > 0 : seen !== escrowEpochsSeen;
+        if (pending && (escrowRetry === null || clockMsCall() >= escrowRetry.notBefore)) {
+          const asked = {};
+          const status = await escrowSyncCall(config.local_team, false, asked);
           try { await eventCall("escrow.sync", { status }); } catch { /* best-effort */ }
+          if (status === 0 || status === ESCROW_SYNC_INSTALLED) {
+            escrowEpochsSeen = seen;
+            if (escrowRetry !== null) await escrowPendingCall(config.local_team, null);
+            escrowRetry = null;
+          } else {
+            // Never given up: other machines need this key to read new messages, so the next cycle
+            // after the wait asks again, doubling to the cap. `status` says it while it keeps failing.
+            const attempts = (escrowRetry?.attempts ?? 0) + 1;
+            // The server's own wait is a minimum, within the same 15 min cap as every background wait.
+            const askedMs = Number.isFinite(asked.retryAfterS) ? asked.retryAfterS * 1000 : 0;
+            const waitMs = Math.min(ESCROW_RETRY_CAP_MS,
+              Math.max(ESCROW_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 20), askedMs));
+            escrowRetry = { attempts, notBefore: clockMsCall() + waitMs };
+            await escrowPendingCall(config.local_team, {
+              attempts, at: nowCall(), retry_at: new Date(clockMsCall() + waitMs).toISOString(),
+            });
+          }
+        } else if (!pending) {
+          if (escrowRetry !== null) await escrowPendingCall(config.local_team, null);
+          escrowRetry = null;
         }
-        escrowEpochsSeen = seen;
       }
       idleCheckpoint = result?.checkpoint ?? null;
       watchPaths = result?.watchPaths ?? null;
@@ -4545,7 +4630,8 @@ export async function runLoop(config, options, dependencies = {}) {
       // key may still arrive and the engine must not end while messages wait.
       if (error?.code === KEY_IMPORT_REQUIRED) {
         keyFetchAttempts += 1;
-        const status = await escrowSyncCall(config.local_team, true);
+        const asked = {};
+        const status = await escrowSyncCall(config.local_team, true, asked);
         try { await eventCall("escrow.fetch", { attempt: keyFetchAttempts, status }); } catch { /* best-effort */ }
         if (status === ESCROW_SYNC_INSTALLED) {
           try {
@@ -4570,7 +4656,9 @@ export async function runLoop(config, options, dependencies = {}) {
           process.stderr.write(
             `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(config.local_team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
         }
-        await sleepCall(keyFetchAttempts >= KEY_FETCH_LIMIT ? MAX_BACKOFF_MS : KEY_FETCH_WAIT_MS);
+        // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.
+        const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, ESCROW_RETRY_CAP_MS) : 0;
+        await sleepCall(Math.max(keyFetchAttempts >= KEY_FETCH_LIMIT ? MAX_BACKOFF_MS : KEY_FETCH_WAIT_MS, askedMs));
         continue;
       }
       if (isRefusalCall(error)) {
@@ -4595,7 +4683,27 @@ export async function runLoop(config, options, dependencies = {}) {
 
       if (!isRetryableCall(error)) throw error;
       consecutiveFailures += 1;
-      const backoffMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** (consecutiveFailures - 1));
+      let backoffMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** (consecutiveFailures - 1));
+      if (error?.status === 429) {
+        // RATE LIMITED: the server (or an edge in front of it) asked this machine to slow down. It is
+        // weather of the class that retries on its own: nothing is dropped, queued messages stay, and
+        // the next cycle asks again -- but not before Retry-After, which is a MINIMUM wait, and never
+        // sooner than the floor. The wait is written down, so `status` and agmsgd say "rate limited,
+        // retrying at <time>" instead of showing an engine that looks running and then stalled.
+        const askedMs = Number.isFinite(error.retryAfterS) ? Math.min(error.retryAfterS * 1000, 15 * 60_000) : 0;
+        backoffMs = Math.max(backoffMs, askedMs, RATE_LIMIT_FLOOR_MS);
+        const at = nowCall();
+        const startedMs = Date.parse(at);
+        try {
+          await recordRefusalCall(config.local_team, {
+            status: 429, code: "rate_limited", at, endpoint_host: hostOf(config.endpoint),
+            retry_at: new Date((Number.isFinite(startedMs) ? startedMs : clockMsCall()) + backoffMs).toISOString(),
+          });
+        } catch { /* best-effort */ }
+        try {
+          await eventCall("cycle.rate_limited", { retry_after_s: error.retryAfterS ?? null, wait_ms: backoffMs });
+        } catch { /* logging is best-effort */ }
+      }
       await sleepCall(backoffMs); // always back off after a failure, in either cadence
     }
   }

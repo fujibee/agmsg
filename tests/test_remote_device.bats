@@ -1341,6 +1341,179 @@ cli_body() {
   [ "$(jq -r '.device_recipient | startswith("age1")' <<<"$output")" = "true" ]
 }
 
+# ---- a 429 while connecting: asked again after the server's wait, stated when it stays ----------
+#
+# MOCK_RATE_LIMIT_PATHS names the routes that answer 429 (the server contract's shape: Retry-After, the
+# agmsg JSON body with retry_after_s, the protocol header); MOCK_RATE_LIMIT_FIRST says how many answers
+# each gives before it lets the request through (0 = never). retry_after_s is 1, which the client takes
+# as the wait, so these run in seconds.
+
+@test "device connect: a 429 on the feature probe is asked again, and the approval still carries its markers" {
+  start_mock MOCK_FEATURES=device-approval,env-markers MOCK_RATE_LIMIT_PATHS=/v1/health MOCK_RATE_LIMIT_FIRST=2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "asking again in 1 seconds"
+  has "$output" "Connected: team 'testteam'"
+  # Not read as "no features": the body carries the markers field a server that lists them expects.
+  [ "$(device_state | jq -r '.last_code_body | has("env_markers")')" = true ]
+  stop_engine
+}
+
+@test "device connect: a 429 on the feature probe that stays is a stated stop, and nothing was sent or changed" {
+  start_mock MOCK_FEATURES=device-approval,env-markers MOCK_RATE_LIMIT_PATHS=/v1/health
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "rate limited by the server, retry after 1 seconds: its feature list could not be read, and nothing was changed"
+  lacks "$output" "Connected"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ "$(jq -r '.remote_binding // "none"' "$TEST_SKILL_DIR/teams/testteam/config.json")" = none ]
+}
+
+@test "device connect: a 429 on the code request is asked again instead of ending the approval" {
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_FIRST=2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "asking again in 1 seconds"
+  has "$output" "Connected: team 'testteam'"
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  stop_engine
+}
+
+@test "device connect: a 429 on the code request that stays says so and changes nothing" {
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/code
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "rate limited by the server, retry after 1 seconds: no approval was opened, and nothing was changed"
+  lacks "$output" "Connected"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+}
+
+@test "device connect: a 429 while waiting for the approval does not abort the wait" {
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/token MOCK_RATE_LIMIT_FIRST=2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "still waiting for the approval"
+  lacks "$output" "refused the approval"
+  has "$output" "Connected: team 'testteam'"
+  stop_engine
+}
+
+@test "device connect: an edge's bare 429 (no JSON, no protocol header) while waiting is the same wait" {
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/token MOCK_RATE_LIMIT_FIRST=1 MOCK_RATE_LIMIT_BARE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "still waiting for the approval"
+  has "$output" "Connected: team 'testteam'"
+  stop_engine
+}
+
+@test "token exchange: a 429 reaches the shell callers as 429, not as 000 (unreachable)" {
+  # A stand-in for the token module that answers the way it does when the server rate limits the
+  # exchange. The helper must report what happened: a wait is not an unreachable server.
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  : > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$BATS_TEST_TMPDIR/fake-token-module.mjs" <<'JS'
+process.stdout.write('{"status":"rate_limited","message":"the server asked us to slow down","retry_after_s":3}\n');
+process.exit(1);
+JS
+  run env AGMSG_DEVICE_TOKEN_MODULE="$BATS_TEST_TMPDIR/fake-token-module.mjs" bash -c '
+    . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    for helper in _remote_http_get_json; do
+      code="$($helper "http://127.0.0.1:9/v1/teams/x" "team-abc" "'"$BATS_TEST_TMPDIR"'/body" 2>"'"$BATS_TEST_TMPDIR"'/err")"
+      printf "%s=%s\n" "$helper" "$code"
+    done
+    printf "post=%s\n" "$(printf "{}" > "'"$BATS_TEST_TMPDIR"'/req"; _remote_http_json_call POST "http://127.0.0.1:9/v1/keys/epochs" "'"$BATS_TEST_TMPDIR"'/req" "'"$BATS_TEST_TMPDIR"'/body2" 2>>"'"$BATS_TEST_TMPDIR"'/err")"
+  '
+  [ "$status" -eq 0 ]
+  has "$output" "_remote_http_get_json=429"
+  has "$output" "post=429"
+  grep -q "asked this machine to slow down" "$BATS_TEST_TMPDIR/err"
+  # The control: another stop (a revoked device) is still reported as before.
+  cat > "$BATS_TEST_TMPDIR/fake-token-module.mjs" <<'JS'
+process.stdout.write('{"status":"device_revoked"}\n');
+process.exit(1);
+JS
+  run env AGMSG_DEVICE_TOKEN_MODULE="$BATS_TEST_TMPDIR/fake-token-module.mjs" bash -c '
+    . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    _remote_http_get_json "http://127.0.0.1:9/v1/teams/x" "team-abc" "'"$BATS_TEST_TMPDIR"'/body" 2>/dev/null
+  '
+  [ "$output" = "000" ]
+}
+
+# A `sleep` that records what it was asked for and returns at once, first on PATH: the waits the client
+# requests are asserted, not only that the run ends well.
+sleep_recorder() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$1" >> "%s/sleeps"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/bin/sleep"
+  chmod +x "$BATS_TEST_TMPDIR/bin/sleep"
+  : > "$BATS_TEST_TMPDIR/sleeps"
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+# The whole-second waits asked for (the engine's own sub-second polling is not a rate-limit wait).
+waits() { grep -E '^[1-9][0-9]*$' "$BATS_TEST_TMPDIR/sleeps" || true; }
+
+@test "device connect: the cloud's header-only slow_down on the code request waits the header's seconds, not the default" {
+  sleep_recorder
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_FIRST=2 \
+    MOCK_RATE_LIMIT_HEADER_ONLY=1 MOCK_RATE_LIMIT_RETRY_AFTER=7
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(waits | paste -sd, -)" = "7,7" ]
+  stop_engine
+}
+
+@test "device connect: a wait longer than the command's own bound is a stated stop naming the wait, and nothing is half done" {
+  sleep_recorder
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_HEADER_ONLY=1 MOCK_RATE_LIMIT_RETRY_AFTER=3600
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "rate limited by the server, retry after 3600 seconds"
+  [ -z "$(waits)" ]
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ "$(jq -r '.remote_binding // "none"' "$TEST_SKILL_DIR/teams/testteam/config.json")" = none ]
+}
+
+@test "device connect: an edge's 429 with only a Retry-After header and a text body waits that long on the probe" {
+  sleep_recorder
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/health MOCK_RATE_LIMIT_FIRST=1 \
+    MOCK_RATE_LIMIT_BARE=1 MOCK_RATE_LIMIT_RETRY_AFTER=4
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(waits | paste -sd, -)" = 4 ]
+  stop_engine
+}
+
+@test "device connect: an edge's 429 with no wait named at all gets the default 5 s then 10 s" {
+  sleep_recorder
+  start_mock MOCK_FEATURES=device-approval MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_FIRST=2 \
+    MOCK_RATE_LIMIT_BARE=1 MOCK_RATE_LIMIT_NO_WAIT=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(waits | paste -sd, -)" = "5,10" ]
+  stop_engine
+}
+
+@test "Retry-After header: delta-seconds, an HTTP date, the last response's value, and a ceiling" {
+  run bash -c '
+    . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    h="'"$BATS_TEST_TMPDIR"'/h"
+    printf "HTTP/1.1 429 Too Many\r\nretry-after: 12\r\n\r\n" > "$h"; printf "a=%s\n" "$(_remote_retry_after_header "$h")"
+    printf "HTTP/1.1 301 Moved\r\nRetry-After: 99\r\n\r\nHTTP/1.1 429 X\r\n\r\n" > "$h"; printf "b=%s\n" "$(_remote_retry_after_header "$h")"
+    printf "HTTP/1.1 429 X\r\nRetry-After: 999999\r\n\r\n" > "$h"; printf "c=%s\n" "$(_remote_retry_after_header "$h")"
+    printf "HTTP/1.1 429 X\r\nRetry-After: soon\r\n\r\n" > "$h"; printf "d=%s\n" "$(_remote_retry_after_header "$h")"
+    d="$(LC_ALL=C date -u -d "+90 seconds" "+%a, %d %b %Y %H:%M:%S GMT" 2>/dev/null || LC_ALL=C date -u -v+90S "+%a, %d %b %Y %H:%M:%S GMT")"
+    printf "HTTP/1.1 429 X\r\nRetry-After: %s\r\n\r\n" "$d" > "$h"; printf "e=%s\n" "$(_remote_retry_after_header "$h")"
+  '
+  [ "$status" -eq 0 ]
+  has "$output" "a=12"
+  has "$output" "b="$'\n'
+  lacks "$output" "b=99"
+  has "$output" "c=3600"
+  has "$output" "d="$'\n'
+  e="$(printf '%s\n' "$output" | sed -n 's/^e=//p')"
+  [ "$e" -ge 85 ] && [ "$e" -le 91 ]
+}
+
 # A device approval another run left waiting is finished by the next run: the request (its device code
 # is a polling secret) is kept in a private record, and a rerun polls that same grant first.
 _grant_records() { ls "$TEST_SKILL_DIR"/run/remote-credentials/device-grant.* 2>/dev/null || true; }
