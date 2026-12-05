@@ -146,3 +146,9 @@ section_of() {
     grep -q 'leave that command running' <<<"$out"
   done
 }
+
+@test "always-on: a Dot backs up the open approval request as soon as the link appears, before it holds the wait" {
+  local out
+  out="$(section_of codex)"
+  grep -q 'On a Dot (the start line installs with `--terminal dots`), run `bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --after-change` as soon as the approval link has appeared and before you start waiting' <<<"$out"
+}

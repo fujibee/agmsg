@@ -1499,3 +1499,16 @@ _stop_connect() {   # the run is cut off while it waits
   [ "$(device_state | jq -r '.codes')" = 1 ]
   [ "$(device_state | jq -r '.last_polled_code')" = "mockdevicecode-1" ]
 }
+
+@test "device connect: the open request is saved before the link is printed, so a backup taken as the link appears holds it" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam > "$BATS_TEST_TMPDIR/first.out" 2>&1 &
+  CONNECT_PID=$!
+  local waited=0
+  until grep -q 'code: ' "$BATS_TEST_TMPDIR/first.out" 2>/dev/null; do
+    sleep 0.2; waited=$((waited + 1))
+    [ "$waited" -lt 150 ]
+  done
+  [ -n "$(_grant_records)" ]
+  _stop_connect
+}
