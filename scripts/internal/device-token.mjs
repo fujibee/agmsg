@@ -36,6 +36,13 @@
 //       env_markers and machine_anchor are included only when the server lists the feature
 //       (env-markers, machine-anchor); --features passes a list already read from the server's
 //       /v1/health, otherwise it is read here. Exit 0; exit 1 with {status, message}.
+//   resume <origin> [--org <org_id>] [--data-origin <origin>]
+//       proves this install's sign key to the server and adopts whichever already-approved
+//       device row it names, trying each candidate at the token exchange until one works.
+//       --org / --data-origin narrow an answer naming more than one organization, from
+//       whatever this install already has on record; with neither, more than one match is
+//       {status:"ambiguous", orgs:[...]}, never picked silently.
+//       -> {status:"ok", device_id, org_id, data_origin} exit 0 | {status:"not_found"|"ambiguous"|<code>, ...} exit 1.
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import {
@@ -300,11 +307,11 @@ async function post(url, body, fetchImpl) {
     let json = null;
     try { json = await response.json(); } catch { /* non-JSON body */ }
     return {
-      status: response.status, json,
+      status: response.status, json, headers: response.headers,
       retryAfterS: response.status === 429 ? retryAfterOf(response.headers, json) : null,
     };
   } catch {
-    return { status: 0, json: null };
+    return { status: 0, json: null, headers: null };
   } finally {
     clearTimeout(timer);
   }
@@ -362,11 +369,46 @@ function retryAtOf(f, now) {
   return new Date(now() + (f.retry_after_s ?? DEFAULT_RATE_LIMIT_WAIT_S) * 1000).toISOString();
 }
 
+// The nonce + /v1/token exchange for one specific device id, with no meta
+// side effect either way: the caller decides whether and when a device id
+// becomes this install's device_id for the audience. Shared by tokenFor
+// (the device id already on file) and resume (a candidate not yet committed).
+async function exchangeToken(audience, installDir, deviceId, opts = {}) {
+  const fetchImpl = opts.fetch ?? globalThis.fetch;
+  const now = opts.now ?? Date.now;
+  const p = paths(installDir);
+  let nonce = opts.nonce ?? null;
+  if (!nonce) {
+    const res = await post(`${audience}/v1/token/nonce`, { device_id: deviceId }, fetchImpl);
+    if (res.status !== 200 || typeof res.json?.nonce !== "string") {
+      // A refusal of the device itself (revoked, replaced, expired) can come here,
+      // before the exchange: record it the same way so status names it.
+      const f = failure(res, "bad_response");
+      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+      return f;
+    }
+    nonce = res.json.nonce;
+  }
+  const sig = signNonce(installDir, audience, deviceId, nonce);
+  const res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+  if (res.status !== 200 || typeof res.json?.access_token !== "string") {
+    const f = failure(res, "bad_response");
+    if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+    return f;
+  }
+  const parsed = typeof res.json.expires_at === "string" ? Date.parse(res.json.expires_at) : NaN;
+  const expiresAt = Number.isFinite(parsed) ? parsed : now() + (Number(res.json.expires_in) || 0) * 1000;
+  writeAtomic(p.tokenFor(audience), JSON.stringify({
+    device_id: deviceId, access_token: res.json.access_token, expires_at: expiresAt,
+  }));
+  recordRefusal(p, audience, "ok");
+  return { status: "ok", expires_at: expiresAt, file: p.tokenFor(audience) };
+}
+
 // Returns {status:'ok', expires_at, file} or {status:<code>, message}.
 // opts.nonce: a fresh nonce already in hand (from /v1/device/token or a 401).
 // opts.force: skip the cache (after a data route said token_expired).
 export async function tokenFor(endpoint, installDir, opts = {}) {
-  const fetchImpl = opts.fetch ?? globalThis.fetch;
   const now = opts.now ?? Date.now;
   const audience = audienceOf(endpoint);
   const p = paths(installDir);
@@ -387,32 +429,7 @@ export async function tokenFor(endpoint, installDir, opts = {}) {
       retry_at: waiting.retry_at,
     };
   }
-  let nonce = opts.nonce ?? null;
-  if (!nonce) {
-    const res = await post(`${audience}/v1/token/nonce`, { device_id: device.device_id }, fetchImpl);
-    if (res.status !== 200 || typeof res.json?.nonce !== "string") {
-      // A refusal of the device itself (revoked, replaced, expired) can come here,
-      // before the exchange: record it the same way so status names it.
-      const f = failure(res, "bad_response");
-      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
-      return f;
-    }
-    nonce = res.json.nonce;
-  }
-  const sig = signNonce(installDir, audience, device.device_id, nonce);
-  const res = await post(`${audience}/v1/token`, { device_id: device.device_id, nonce, audience, sig }, fetchImpl);
-  if (res.status !== 200 || typeof res.json?.access_token !== "string") {
-    const f = failure(res, "bad_response");
-    if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
-    return f;
-  }
-  const parsed = typeof res.json.expires_at === "string" ? Date.parse(res.json.expires_at) : NaN;
-  const expiresAt = Number.isFinite(parsed) ? parsed : now() + (Number(res.json.expires_in) || 0) * 1000;
-  writeAtomic(p.tokenFor(audience), JSON.stringify({
-    device_id: device.device_id, access_token: res.json.access_token, expires_at: expiresAt,
-  }));
-  recordRefusal(p, audience, "ok");
-  return { status: "ok", expires_at: expiresAt, file: p.tokenFor(audience) };
+  return exchangeToken(audience, installDir, device.device_id, opts);
 }
 
 // Adopts a device_id the server returned at approval and fetches the first token
@@ -423,6 +440,136 @@ export async function adopt(endpoint, installDir, deviceId, nonce, opts = {}) {
   ensureDevice(installDir, audience);
   updateMeta(p, (meta) => { meta.devices = { ...meta.devices, [audience]: deviceId }; });
   return tokenFor(endpoint, installDir, { ...opts, nonce, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// Device resume (rc.11): a client that holds the private sign key of an
+// already-approved key set, but has lost its device_id (a backup restored
+// from before the approval, or a crash between approval and adopt), proves
+// that and gets back the device ids the key is already live under. No owner
+// action, no new row. Server-side life of the device row (approve, reuse,
+// replace, revoke, idle-retire) is unchanged; resume only reads it.
+// The signature covers both of this install's public device keys, and the server matches on both
+// (a third party who only ever saw the sign key, not the age recipient too,
+// cannot get a resume answer naming this install's device).
+const RESUME_DOMAIN = "agmsg-device-resume-v1\n";
+
+// -> {status:"ok", devices:[{device_id, org_id, data_origin}]} | {status:"not_found"} | failure().
+// A 404 at either step (no key pair known to the server, or a key pair the
+// server has forgotten) is "not_found": the caller falls back to a fresh
+// approval exactly as it would with no resume feature at all.
+async function resumeDevices(endpoint, installDir, opts = {}) {
+  const fetchImpl = opts.fetch ?? globalThis.fetch;
+  const p = paths(installDir);
+  if (!existsSync(p.sign)) return { status: "not_found" };
+  const audience = audienceOf(endpoint);
+  const device = ensureDevice(installDir);
+  const signPub = device.sign_pub;
+  const devicePub = device.recipient;
+  // The nonce route takes only sign_key (strict schema server-side); device_pubkey is
+  // in the signed request below, never here.
+  const nonceRes = await post(`${audience}/v1/device/resume/nonce`, { sign_key: signPub }, fetchImpl);
+  if (nonceRes.status === 404) return { status: "not_found" };
+  if (nonceRes.status !== 200 || typeof nonceRes.json?.nonce !== "string") return failure(nonceRes, "bad_response");
+  const nonce = nonceRes.json.nonce;
+  const sig = signBytes(installDir, `${RESUME_DOMAIN}${audience}\n${signPub}\n${devicePub}\n${nonce}`);
+  const res = await post(`${audience}/v1/device/resume`,
+    { client_id: CLIENT_ID, sign_key: signPub, device_pubkey: devicePub, nonce, sig }, fetchImpl);
+  if (res.status === 404) return { status: "not_found" };
+  if (res.status !== 200 || !Array.isArray(res.json?.devices)) return failure(res, "bad_response");
+  const devices = res.json.devices;
+  // Every row is validated against the contract, not just the array shape: a 200 with any
+  // malformed or mixed row is bad_response (retried like a transient failure, never a
+  // fallback to a new code and never a silent pick from the valid rows alone) -- only a
+  // valid, empty array is genuinely "no row" (not_found).
+  const rowOk = (d) => d && typeof d === "object" && typeof d.device_id === "string" && d.device_id !== ""
+    && typeof d.org_id === "string" && d.org_id !== ""
+    && (d.data_origin === undefined || typeof d.data_origin === "string");
+  if (!devices.every(rowOk)) {
+    return { status: "bad_response", message: "the server's answer named a device row this install cannot read" };
+  }
+  if (devices.length === 0) return { status: "not_found" };
+  return { status: "ok", devices };
+}
+
+// resumeDevices, retried on a transient failure (429, 5xx, network) within a
+// bounded total wait -- never longer than the caller's own one-shot bound --
+// and never turned into a fallback to a new approval: that fallback is for
+// "no row" or "no feature" only. opts.maxWaitMs caps the total time spent
+// waiting, default 20s; opts.now / opts.sleep are for tests.
+async function resumeDevicesRetrying(endpoint, installDir, opts = {}) {
+  const maxWaitMs = opts.maxWaitMs ?? 20_000;
+  const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  let waited = 0;
+  for (;;) {
+    const r = await resumeDevices(endpoint, installDir, opts);
+    const transient = r.status === "rate_limited" || r.status === "unreachable" || r.status === "bad_response";
+    if (!transient) return r;
+    const waitMs = Math.max((r.retry_after_s ?? 2) * 1000, 1000);
+    // The server's own wait already exceeds what is left of this one call's bound: reporting it
+    // now, without a second request, is the whole point of a bound -- waiting out part of it and
+    // then asking anyway would spend a request this call was never going to have time to use.
+    if (waited + waitMs > maxWaitMs) return r;
+    waited += waitMs;
+    await sleep(waitMs);
+  }
+}
+
+// Narrows resume's answer to the row to adopt, never picking an organization
+// silently:
+//   - a saved org (hint.orgId): used if it is among the answer's organizations;
+//     otherwise {status:"not_found"} -- the owner is asked again, in the SAME
+//     organization, by a fresh approval (never a different one, automatically).
+//   - a saved data origin (hint.dataOrigin), no org saved: counts only when it
+//     names exactly one entry; two entries at that origin (should not happen;
+//     data_origin tracks one organization) do not count, same as no hint.
+//   - neither: {status:"ambiguous", orgs} regardless of how many entries came
+//     back, even one -- a sole match is not evidence enough without something
+//     this install already had.
+// One organization holding two live rows for the same key (decideGrant can
+// leave two) is not ambiguous: both are returned, in the server's own order,
+// for the caller to try at the token exchange.
+export function pickResumeCandidates(devices, hint = {}) {
+  const pool = (devices ?? []).filter((d) => d && typeof d.device_id === "string" && typeof d.org_id === "string");
+  if (pool.length === 0) return { status: "not_found" };
+  if (hint.orgId) {
+    const matches = pool.filter((d) => d.org_id === hint.orgId);
+    return matches.length === 0 ? { status: "not_found" } : { status: "ok", candidates: matches };
+  }
+  if (hint.dataOrigin) {
+    const matches = pool.filter((d) => d.data_origin === hint.dataOrigin);
+    if (matches.length === 1) return { status: "ok", candidates: matches };
+  }
+  // No hint settled it: exactly one organization in the answer is still used (the server's own
+  // proof already ties this install's keys to it uniquely); more than one is never picked.
+  const orgs = [...new Set(pool.map((d) => d.org_id))];
+  if (orgs.length === 1) return { status: "ok", candidates: pool };
+  return { status: "ambiguous", orgs };
+}
+
+// Resumes and adopts: tries each candidate at the token exchange, in the
+// order given, until one works. The device meta only ever records the one
+// that worked, so a resume that finds nothing usable leaves this install
+// exactly as unapproved as it was before -- the caller falls back to a fresh
+// approval only on {status:"not_found"}; {status:"ambiguous"} is a stop, not
+// a fallback, since more than one answer -- or a sole one with nothing this
+// install already had -- is never picked silently.
+export async function resume(endpoint, installDir, hint = {}, opts = {}) {
+  const audience = audienceOf(endpoint);
+  const p = paths(installDir);
+  const found = await resumeDevicesRetrying(endpoint, installDir, opts);
+  if (found.status !== "ok") return found;
+  const picked = pickResumeCandidates(found.devices, hint);
+  if (picked.status !== "ok") return picked;
+  let last = { status: "not_found" };
+  for (const device of picked.candidates) {
+    last = await exchangeToken(audience, installDir, device.device_id, { ...opts, nonce: null, force: true });
+    if (last.status === "ok") {
+      updateMeta(p, (meta) => { meta.devices = { ...meta.devices, [audience]: device.device_id }; });
+      return { ...last, device_id: device.device_id, org_id: device.org_id, data_origin: device.data_origin ?? null };
+    }
+  }
+  return last;
 }
 
 // Body fields for POST /v1/device/code (a first approval: both public keys).
@@ -708,6 +855,16 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
     body.machine_anchor = installAnchor(installDir, origin, preimage);
     body.platform = preimage[2]; // display only: darwin, linux, win32, wsl, or the always-on driver
   }
+  // Key proof at pickup (rc.11): proves this install holds the private half of the sign key
+  // it is registering, so a third party cannot register a device under a public key it only
+  // ever observed. The server accepts a +/-300s clock skew; a request without it, when the
+  // feature is listed, gets client_too_old (the cloud's MIN_CORE_VERSION becomes this release).
+  if (has("device-key-proof")) {
+    const issuedAt = Math.floor((opts.now ? opts.now() : Date.now()) / 1000);
+    body.issued_at = issuedAt;
+    body.key_proof = signBytes(installDir,
+      `agmsg-device-code-proof-v1\n${origin}\n${body.device_sign_key}\n${body.device_recipient}\n${issuedAt}`);
+  }
   return { status: "ok", body };
 }
 
@@ -838,8 +995,19 @@ async function main(argv) {
   } else if (command === "sign-epoch") {
     // sign-epoch <team_id> <epoch> <key_id> <snapshot-file>
     process.stdout.write(`${signEpoch(need(), rest[0], rest[1], rest[2], readFileSync(rest[3]))}\n`);
+  } else if (command === "resume") {
+    const [origin, ...opts] = rest;
+    const pick = (flag) => { const i = opts.indexOf(flag); return i >= 0 ? opts[i + 1] : undefined; };
+    const hint = {};
+    const org = pick("--org");
+    const dataOrigin = pick("--data-origin");
+    if (org) hint.orgId = org;
+    else if (dataOrigin) hint.dataOrigin = dataOrigin;
+    const r = await resume(origin, need(), hint);
+    out(r);
+    process.exit(r.status === "ok" ? 0 : 1);
   } else {
-    out({ status: "error", message: "usage: device-token.mjs info [endpoint]|keys|adopt <endpoint> <device_id> <nonce>|forget <endpoint>|sign-grant <endpoint> <team_id>...|token-file <endpoint>|curl-config <endpoint> <out-file> [--force [nonce]]|sign-epoch <team_id> <epoch> <key_id> <snapshot-file>|record-data-plane <api-endpoint> <data-plane-endpoint>" });
+    out({ status: "error", message: "usage: device-token.mjs info [endpoint]|keys|adopt <endpoint> <device_id> <nonce>|forget <endpoint>|sign-grant <endpoint> <team_id>...|token-file <endpoint>|curl-config <endpoint> <out-file> [--force [nonce]]|sign-epoch <team_id> <epoch> <key_id> <snapshot-file>|record-data-plane <api-endpoint> <data-plane-endpoint>|resume <origin> [--org <org_id>] [--data-origin <origin>]" });
     process.exit(2);
   }
 }

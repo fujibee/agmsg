@@ -5,8 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { createPrivateKey, createPublicKey, verify } from "node:crypto";
 import {
-  adopt, audienceOf, codeBody, ensureDevice, grantAddBody, infoFor, signEpoch, signGrantAdd,
-  signNonce, tokenFor, writeCurlConfig,
+  adopt, audienceOf, codeBody, ensureDevice, grantAddBody, infoFor, pickResumeCandidates, resume, signEpoch,
+  signGrantAdd, signNonce, tokenFor, writeCurlConfig,
 } from "../scripts/internal/device-token.mjs";
 
 const vectors = JSON.parse(readFileSync(new URL("./fixtures/authz-vectors.json", import.meta.url), "utf8"));
@@ -236,4 +236,275 @@ test("metadata that is a directory or a dangling link is a local fault, not 'no 
       });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
+});
+
+// A saved org is used
+// if it is among the answer's organizations, else not_found (the owner is
+// asked again in the SAME organization, never a different one); a saved data
+// origin counts only when it names exactly one entry; with neither, any
+// answer -- even a single entry -- is ambiguous, never picked.
+test("pickResumeCandidates: a saved org wins if present, else not_found -- never another org", () => {
+  const two = [{ device_id: "d1", org_id: "org-a" }, { device_id: "d2", org_id: "org-b" }];
+  assert.deepEqual(pickResumeCandidates(two, { orgId: "org-b" }), { status: "ok", candidates: [two[1]] });
+  assert.deepEqual(pickResumeCandidates(two, { orgId: "org-z" }), { status: "not_found" });
+});
+
+test("pickResumeCandidates: a saved data origin counts only when it names exactly one entry", () => {
+  const two = [
+    { device_id: "d1", org_id: "org-a", data_origin: "https://sync.example.test" },
+    { device_id: "d2", org_id: "org-b", data_origin: "https://sync.example.test" },
+  ];
+  // Two entries at the same data origin: does not count, falls to "ask".
+  assert.deepEqual(pickResumeCandidates(two, { dataOrigin: "https://sync.example.test" }),
+    { status: "ambiguous", orgs: ["org-a", "org-b"] });
+  const one = [two[0], { device_id: "d3", org_id: "org-c", data_origin: "https://other.example.test" }];
+  assert.deepEqual(pickResumeCandidates(one, { dataOrigin: "https://sync.example.test" }),
+    { status: "ok", candidates: [one[0]] });
+  assert.deepEqual(pickResumeCandidates(one, { dataOrigin: "https://nowhere.example" }),
+    { status: "ambiguous", orgs: ["org-a", "org-c"] });
+});
+
+test("pickResumeCandidates: with no hint, exactly one organization is used; more than one is ambiguous", () => {
+  const sole = [{ device_id: "d1", org_id: "org-a" }];
+  assert.deepEqual(pickResumeCandidates(sole, {}), { status: "ok", candidates: sole });
+  const twoRowsOneOrg = [{ device_id: "dead", org_id: "org-a" }, { device_id: "live", org_id: "org-a" }];
+  assert.deepEqual(pickResumeCandidates(twoRowsOneOrg, {}), { status: "ok", candidates: twoRowsOneOrg });
+  const twoOrgs = [{ device_id: "d1", org_id: "org-a" }, { device_id: "d2", org_id: "org-b" }];
+  assert.deepEqual(pickResumeCandidates(twoOrgs, {}), { status: "ambiguous", orgs: ["org-a", "org-b"] });
+  assert.deepEqual(pickResumeCandidates([], {}), { status: "not_found" });
+});
+
+test("pickResumeCandidates: one organization with two live rows for the key, once a hint settles the organization", () => {
+  const twoRowsOneOrg = [{ device_id: "dead", org_id: "org-a" }, { device_id: "live", org_id: "org-a" }];
+  assert.deepEqual(pickResumeCandidates(twoRowsOneOrg, { orgId: "org-a" }), { status: "ok", candidates: twoRowsOneOrg });
+});
+
+function resumeFetch({ signKey, devicePub, devicesAnswer, tokenNonce = "tn", tokenFor: okDeviceId, rateLimitFirst = 0, retryAfter = 1 }) {
+  let resumePosts = 0;
+  return async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : {};
+    if (url.endsWith("/v1/device/resume/nonce")) {
+      // Strict schema: sign_key only. device_pubkey belongs in the signed request, never here.
+      assert.deepEqual(Object.keys(body).sort(), ["sign_key"]);
+      assert.equal(body.sign_key, signKey);
+      return resp(200, { nonce: "rn", expires_in: 60 });
+    }
+    if (url.endsWith("/v1/device/resume")) {
+      assert.equal(body.device_pubkey, devicePub);
+      assert.equal(body.nonce, "rn");
+      resumePosts += 1;
+      if (resumePosts <= rateLimitFirst) {
+        return { status: 429, json: async () => ({}), headers: { get: (h) => (h.toLowerCase() === "retry-after" ? String(retryAfter) : null) } };
+      }
+      return devicesAnswer.status === 404 ? resp(404, { error: "not_found" }) : resp(200, devicesAnswer);
+    }
+    if (url.endsWith("/v1/token/nonce")) return resp(200, { nonce: tokenNonce });
+    if (url.endsWith("/v1/token")) {
+      if (body.device_id !== okDeviceId) return resp(401, { error: "device_revoked" });
+      return resp(200, { access_token: `tok-${body.device_id}`, expires_in: 900 });
+    }
+    throw new Error(`unexpected URL ${url}`);
+  };
+}
+
+test("resume adopts the saved organization's device", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "dev-99", org_id: "org-a", data_origin: "https://sync.example.test" }] },
+      tokenFor: "dev-99",
+    });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-a" }, { fetch: fetchImpl });
+    assert.equal(r.status, "ok");
+    assert.equal(r.device_id, "dev-99");
+    assert.equal(r.data_origin, "https://sync.example.test");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, "dev-99");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: no key pair on the server is not_found, and leaves no device id recorded", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({ signKey: device.sign_pub, devicePub: device.recipient, devicesAnswer: { status: 404 } });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-a" }, { fetch: fetchImpl });
+    assert.equal(r.status, "not_found");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: every row malformed in a 200 is bad_response (retried like transient), never a new code and never adopted", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ org_id: "org-a" }, { device_id: "", org_id: "org-b" }] },
+    });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-a" },
+      { fetch: fetchImpl, sleep: () => Promise.resolve(), maxWaitMs: 1 });
+    assert.equal(r.status, "bad_response");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: one malformed row mixed with a valid one is still bad_response, never a silent pick of the valid row alone", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "dev-1", org_id: "org-a" }, { device_id: 7, org_id: "org-b" }] },
+      tokenFor: "dev-1",
+    });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-a" },
+      { fetch: fetchImpl, sleep: () => Promise.resolve(), maxWaitMs: 1 });
+    assert.equal(r.status, "bad_response");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: a valid, empty devices array is not_found, not bad_response", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({ signKey: device.sign_pub, devicePub: device.recipient, devicesAnswer: { devices: [] } });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-a" }, { fetch: fetchImpl });
+    assert.equal(r.status, "not_found");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: a saved org not among the answer is not_found -- never a different org, automatically", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "d1", org_id: "org-a" }] },
+    });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-z" }, { fetch: fetchImpl });
+    assert.equal(r.status, "not_found");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: no hint but exactly one organization is used, with no owner action", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "d1", org_id: "org-a" }] },
+      tokenFor: "d1",
+    });
+    const r = await resume("https://sync.example.test", dir, {}, { fetch: fetchImpl });
+    assert.equal(r.status, "ok");
+    assert.equal(r.device_id, "d1");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, "d1");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: no hint and more than one organization is reported, never picked, and adopts nothing", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "d1", org_id: "org-a" }, { device_id: "d2", org_id: "org-b" }] },
+    });
+    const r = await resume("https://sync.example.test", dir, {}, { fetch: fetchImpl });
+    assert.deepEqual(r, { status: "ambiguous", orgs: ["org-a", "org-b"] });
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: a saved data origin hint picks the right organization among several", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [
+        { device_id: "d1", org_id: "org-a", data_origin: "https://other.example.test" },
+        { device_id: "d2", org_id: "org-b", data_origin: "https://sync.example.test" },
+      ] },
+      tokenFor: "d2",
+    });
+    const r = await resume("https://sync.example.test", dir, { dataOrigin: "https://sync.example.test" }, { fetch: fetchImpl });
+    assert.equal(r.status, "ok");
+    assert.equal(r.device_id, "d2");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: one organization with two live rows for the key tries each at the token exchange, once the org is settled", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "dead", org_id: "org-a" }, { device_id: "live", org_id: "org-a" }] },
+      tokenFor: "live",
+    });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-a" }, { fetch: fetchImpl });
+    assert.equal(r.status, "ok");
+    assert.equal(r.device_id, "live");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, "live");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: every candidate's token exchange fails leaves this install exactly as unapproved as before", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "dead1", org_id: "org-a" }, { device_id: "dead2", org_id: "org-a" }] },
+      tokenFor: "nobody",
+    });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-a" }, { fetch: fetchImpl });
+    assert.equal(r.status, "device_revoked");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: a rate-limited answer is retried, not turned into a new approval", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "dev-1", org_id: "org-a" }] },
+      tokenFor: "dev-1", rateLimitFirst: 2, retryAfter: 0,
+    });
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-a" }, { fetch: fetchImpl, sleep: () => Promise.resolve() });
+    assert.equal(r.status, "ok");
+    assert.equal(r.device_id, "dev-1");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("resume: a rate limit that never clears within the bound is reported as rate_limited, not a new approval, with no second request", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    let calls = 0;
+    const base = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "dev-1", org_id: "org-a" }] },
+      rateLimitFirst: 1000, retryAfter: 100,
+    });
+    const fetchImpl = async (url, init) => {
+      if (url.endsWith("/v1/device/resume")) calls += 1;
+      return base(url, init);
+    };
+    const r = await resume("https://sync.example.test", dir, { orgId: "org-a" },
+      { fetch: fetchImpl, sleep: () => Promise.resolve(), maxWaitMs: 10 });
+    assert.equal(r.status, "rate_limited");
+    assert.equal(infoFor(dir, "https://sync.example.test").device_id, null);
+    // The server's own wait (100s) already exceeds the one call's 10ms bound: reported at
+    // once, with no second request spent waiting out part of a wait it could never use.
+    assert.equal(calls, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

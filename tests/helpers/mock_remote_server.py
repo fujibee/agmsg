@@ -162,6 +162,31 @@ AUTHZ = {"sign_key": "", "device_id": "", "nonces": {}, "tokens": {}, "token_pos
 AUTHZ_TOKEN_REFUSAL = os.environ.get("MOCK_AUTHZ_TOKEN_REFUSAL", "")
 AUTHZ_AUDIENCE = ""
 
+# Device resume (rc.11): proves a sign key the server already approved and
+# hands back the device ids it is live under, with no token and no owner
+# action. Gated behind the "device-resume" feature like any other; off by
+# default so a test that does not ask for it never exercises these routes.
+#
+# MOCK_RESUME_ORG_ID=<id>: the org_id the already-approved AUTHZ device (set
+# at /v1/device/code) resumes under. Default "org-1".
+# MOCK_RESUME_DATA_ORIGIN=<origin>: data_origin on that same answer, if any.
+# MOCK_RESUME_DEVICES=<id>:<org>[:<data-origin>],...: overrides the whole
+# answer with an explicit list, for a test that needs more than one candidate
+# (two organizations -- ambiguous -- or two live rows in one organization,
+# where the core tries each at the token exchange). A device id in this list
+# that is not AUTHZ["device_id"] is a row the server names but whose token
+# exchange the core's own signature cannot pass, exactly like a row revoked
+# since resume looked it up.
+RESUME_NONCES: dict = {}
+RESUME_DEVICES_ENV = os.environ.get("MOCK_RESUME_DEVICES", "")
+RESUME_FABRICATED_DEVICE_IDS = {item.split(":")[0] for item in RESUME_DEVICES_ENV.split(",") if item}
+# MOCK_RESUME_RATE_LIMIT_COUNT=<n>: the first n resume requests (nonce or
+# resume, combined) answer 429 with Retry-After, then normal answers resume --
+# for the client's retry-not-fallback behaviour.
+RESUME_RATE_LIMIT_COUNT = int(os.environ.get("MOCK_RESUME_RATE_LIMIT_COUNT", "0") or 0)
+RESUME_RATE_LIMIT_RETRY_AFTER = os.environ.get("MOCK_RESUME_RATE_LIMIT_RETRY_AFTER", "1")
+RESUME_RATE_LIMITED_SO_FAR = {"count": 0}
+
 # MOCK_SHARED_DEVICE_FILE=<path>: two independent mock processes (api + sync hosts of
 # one agmsg-cloud org) stand in for ONE backend's devices table. Whichever approves a
 # device first (or sees a grant-add) writes its public key here; the other process
@@ -224,6 +249,11 @@ def ed25519_verify(public_key_b64url, message, signature_b64url):
         return False
 
 EXPIRED_DEVICE_CODES = set()
+# Every device code in here answers /v1/device/token with a definitive "gone" --
+# a JSON 404, not expired_token and not a bare transport failure -- simulating a
+# grant that was approved and then consumed (or otherwise can no longer be
+# collected) while this install was not watching. Armed by /_test/device-gone.
+GONE_DEVICE_CODES = set()
 POLL_FAIL = {"status": 0, "count": 0}
 ISSUED_DEVICE_CODES = []
 DEVICE_STATE = {"codes": 0, "polls": 0, "activations": 0, "bad_activations": 0, "failed_activations": 0,
@@ -673,6 +703,17 @@ class Handler(BaseHTTPRequestHandler):
             DEVICE_PENDING = 0
             self._send_json(200, {"approved": True})
             return
+        if self.path == "/_test/device-approve-elsewhere":
+            # The owner approved in the browser, and some OTHER process -- not this
+            # one's own poll -- finished the adopt (the real device-resume scenario:
+            # the row is live on the server under these keys, but nothing here ever
+            # saw a successful poll of it, so this install's own saved request can no
+            # longer collect it).
+            AUTHZ["approved"] = True
+            AUTHZ["device_id"] = AUTHZ["device_id"] or "mock-device"
+            GONE_DEVICE_CODES.update(ISSUED_DEVICE_CODES)
+            self._send_json(200, {"approved": True})
+            return
         if self.path.startswith("/_test/device-poll-fail"):
             # The next <count> token polls are answered with <status> and a body that is not JSON.
             query = self.path.partition("?")[2]
@@ -685,6 +726,12 @@ class Handler(BaseHTTPRequestHandler):
             # Every device code issued so far is answered as expired.
             EXPIRED_DEVICE_CODES.update(ISSUED_DEVICE_CODES)
             self._send_json(200, {"expired": len(EXPIRED_DEVICE_CODES)})
+            return
+        if self.path == "/_test/device-gone":
+            # Every device code issued so far is now un-collectible, as if an
+            # earlier, unseen token exchange had already consumed the grant.
+            GONE_DEVICE_CODES.update(ISSUED_DEVICE_CODES)
+            self._send_json(200, {"gone": len(GONE_DEVICE_CODES)})
             return
         if self.path.startswith("/_test/features"):
             FEATURES = [f for f in self.path.partition("?value=")[2].split(",") if f]
@@ -1107,6 +1154,9 @@ class Handler(BaseHTTPRequestHandler):
             if polled in EXPIRED_DEVICE_CODES:
                 self._send_json(400, {"error": "expired_token"})
                 return
+            if polled in GONE_DEVICE_CODES:
+                self._send_json(404, {"error": "not_found"})
+                return
             if DEVICE_ERROR:
                 self._send_json(400, {"error": DEVICE_ERROR})
                 return
@@ -1176,7 +1226,9 @@ class Handler(BaseHTTPRequestHandler):
             nonce = body.get("nonce", "")
             expiry = AUTHZ["nonces"].pop(nonce, 0)
             message = ("agmsg-token-v1\n%s\n%s\n%s" % (body.get("audience", ""), body.get("device_id", ""), nonce)).encode()
-            if (not AUTHZ["approved"] or body.get("device_id") != AUTHZ["device_id"] or expiry < time.time()
+            if (not AUTHZ["approved"]
+                    or (body.get("device_id") != AUTHZ["device_id"] and body.get("device_id") not in RESUME_FABRICATED_DEVICE_IDS)
+                    or expiry < time.time()
                     or not ed25519_verify(AUTHZ["sign_key"], message, body.get("sig", ""))):
                 AUTHZ["bad_signatures"] += 1
                 self._send_json(401, {"error": "unauthenticated"})
@@ -1192,6 +1244,90 @@ class Handler(BaseHTTPRequestHandler):
             AUTHZ["issued"] += 1
             self._send_json(200, {"access_token": token, "expires_in": 900,
                                   "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 900))})
+            return
+        if self.path == "/v1/device/resume/nonce":
+            if "device-resume" not in FEATURES:
+                self._send_json(404, {"error": "not_found"})
+                return
+            if RESUME_RATE_LIMITED_SO_FAR["count"] < RESUME_RATE_LIMIT_COUNT:
+                RESUME_RATE_LIMITED_SO_FAR["count"] += 1
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", RESUME_RATE_LIMIT_RETRY_AFTER)
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "rate_limited"}).encode())
+                return
+            try:
+                body = json.loads(raw)
+            except Exception:
+                self._send_json(400, {"error": "bad_request"})
+                return
+            # Strict schema: this route takes sign_key only. Anything else -- including the
+            # client sending device_pubkey here by mistake -- is refused, not ignored.
+            if not isinstance(body, dict) or set(body) != {"sign_key"} or not isinstance(body.get("sign_key"), str):
+                self._send_json(400, {"error": "bad_request"})
+                return
+            nonce = "resumenonce" + secrets.token_hex(16)
+            RESUME_NONCES[nonce] = (body["sign_key"], time.time() + 60)
+            self._send_json(200, {"nonce": nonce, "expires_in": 60})
+            return
+        if self.path == "/v1/device/resume":
+            if "device-resume" not in FEATURES:
+                self._send_json(404, {"error": "not_found"})
+                return
+            if RESUME_RATE_LIMITED_SO_FAR["count"] < RESUME_RATE_LIMIT_COUNT:
+                RESUME_RATE_LIMITED_SO_FAR["count"] += 1
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", RESUME_RATE_LIMIT_RETRY_AFTER)
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "rate_limited"}).encode())
+                return
+            try:
+                body = json.loads(raw)
+            except Exception:
+                self._send_json(400, {"error": "bad_request"})
+                return
+            host = self.headers.get("Host", "127.0.0.1")
+            audience = "http://" + host.lower()
+            sign_key = body.get("sign_key", "")
+            device_pubkey = body.get("device_pubkey", "")
+            nonce = body.get("nonce", "")
+            stored = RESUME_NONCES.pop(nonce, None)
+            message = ("agmsg-device-resume-v1\n%s\n%s\n%s\n%s" % (audience, sign_key, device_pubkey, nonce)).encode()
+            # The nonce was issued to this sign_key only; device_pubkey is matched here,
+            # in the signed request, never at the nonce step (strict schema there). A
+            # third party who saw only the sign key still cannot resume this install's
+            # device: both public keys and the signature are checked together.
+            if (not stored or stored[0] != sign_key or stored[1] < time.time()
+                    or not ed25519_verify(sign_key, message, body.get("sig", ""))):
+                self._send_json(404, {"error": "not_found"})
+                return
+            if RESUME_DEVICES_ENV:
+                # This key pair proved itself at this route alone (no /v1/device/code here
+                # to have set AUTHZ from): the fabricated rows' token exchange is answered
+                # against this same key pair, whichever fabricated id is tried.
+                AUTHZ["approved"] = True
+                AUTHZ["sign_key"] = sign_key
+                ESCROW["device_pubkey"] = device_pubkey
+                devices = []
+                for item in RESUME_DEVICES_ENV.split(","):
+                    parts = item.split(":")
+                    entry = {"device_id": parts[0], "org_id": parts[1] if len(parts) > 1 and parts[1] else "org-1"}
+                    if len(parts) > 2 and parts[2]:
+                        entry["data_origin"] = parts[2]
+                    devices.append(entry)
+                self._send_json(200, {"devices": devices})
+                return
+            if not AUTHZ["approved"] or AUTHZ["sign_key"] != sign_key or ESCROW["device_pubkey"] != device_pubkey:
+                self._send_json(404, {"error": "not_found"})
+                return
+            # Defaults to this server's own address: a resume answer always names a data
+            # origin, same-origin or not, same as the real server would (section 6).
+            data_origin = os.environ.get("MOCK_RESUME_DATA_ORIGIN", "") or audience
+            device = {"device_id": AUTHZ["device_id"], "org_id": os.environ.get("MOCK_RESUME_ORG_ID", "org-1"),
+                      "data_origin": data_origin}
+            self._send_json(200, {"devices": [device]})
             return
         if self.path == "/v1/keys/epochs":
             ESCROW["epoch_posts"] += 1
