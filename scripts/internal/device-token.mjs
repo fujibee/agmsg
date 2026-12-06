@@ -1038,7 +1038,7 @@ async function main(argv) {
     out(r);
     process.exit(r.status === "ok" ? 0 : 1);
   } else {
-    out({ status: "error", message: "usage: device-token.mjs info [endpoint]|keys|adopt <endpoint> <device_id> <nonce>|forget <endpoint>|sign-grant <endpoint> <team_id>...|token-file <endpoint>|curl-config <endpoint> <out-file> [--force [nonce]]|sign-epoch <team_id> <epoch> <key_id> <snapshot-file>|record-data-plane <api-endpoint> <data-plane-endpoint>|resume <origin> [--org <org_id>] [--data-origin <origin>]" });
+    out({ status: "error", message: "usage: device-token.mjs info [endpoint]|keys|adopt <endpoint> <device_id> <nonce>|forget <endpoint>|sign-grant <endpoint> <team_id>...|token-file <endpoint>|curl-config <endpoint> <out-file> [--force [nonce]]|sign-epoch <team_id> <epoch> <key_id> <snapshot-file>|record-data-plane <api-endpoint> <data-plane-endpoint>|resume <origin> [--org <org_id>] [--data-origin <origin>] [--features <list>]" });
     process.exit(2);
   }
 }
