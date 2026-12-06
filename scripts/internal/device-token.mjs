@@ -438,7 +438,12 @@ export async function adopt(endpoint, installDir, deviceId, nonce, opts = {}) {
   const audience = audienceOf(endpoint);
   const p = paths(installDir);
   ensureDevice(installDir, audience);
-  updateMeta(p, (meta) => { meta.devices = { ...meta.devices, [audience]: deviceId }; });
+  // A refusal recorded at this server belonged to the credential the approval just replaced: a
+  // wait the server asked of it (rate_limited) must not stop the first token of the new one.
+  updateMeta(p, (meta) => {
+    meta.devices = { ...meta.devices, [audience]: deviceId };
+    if (meta.last_refusal) delete meta.last_refusal[audience];
+  });
   return tokenFor(endpoint, installDir, { ...opts, nonce, force: true });
 }
 

@@ -920,13 +920,99 @@ STUB
   start_two_origin_mock
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
   [ "$status" -eq 0 ]
-  run bash "$SCRIPTS/remote.sh" reapprove testteam
+  # the data host no longer takes this machine's token: the approval it holds cannot be reused.
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=403" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=" >/dev/null
   [ "$status" -eq 0 ]
   has "$output" "approved again on $API_ENDPOINT"
   [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
   [ "$(curl -sS "$SYNC_ENDPOINT/_test/device-state" | jq -r '.codes')" = 0 ]
   [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
   [ "$(recorded_device_endpoint)" = "$API_ENDPOINT" ]
+  stop_engine
+}
+
+@test "device reapprove: one machine, one approval -- a team the approved device already reaches is moved onto it with no new code" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "uses this machine's existing approval on $API_ENDPOINT; no new approval was needed"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
+  [ "$(recorded_device_endpoint)" = "$API_ENDPOINT" ]
+  stop_engine
+}
+
+@test "device reapprove: --machine-name on a live approval runs the approval, so the new name is recorded, not dropped" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam --machine-name renamed
+  [ "$status" -eq 0 ]
+  lacks "$output" "existing approval"
+  has "$output" "approved again on $API_ENDPOINT"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/device-machine-name")" = renamed ]
+  stop_engine
+}
+
+@test "device reapprove --all: every team still on a 1.9 cloud address moves onto the one approved device, with no new code" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-b
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" second
+  [ "$status" -eq 0 ]
+  stop_engine
+  stop_engine_of second
+  local t f
+  for t in testteam second; do
+    f="$TEST_SKILL_DIR/teams/$t/config.json"
+    jq --arg e "$SYNC_ENDPOINT/t/agsy_00000000_secretsecret$t" '.remote_binding.endpoint = $e | del(.remote_binding.device_endpoint)' "$f" > "$f.new"
+    mv "$f.new" "$f"
+  done
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --all
+  [ "$status" -eq 0 ]
+  has "$output" "== team 'testteam'"
+  has "$output" "== team 'second'"
+  has "$output" "approved again (2)"
+  lacks "$output" "secretsecret"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ "$(jq -r '.remote_binding.endpoint' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "$SYNC_ENDPOINT" ]
+  [ "$(jq -r '.remote_binding.endpoint' "$TEST_SKILL_DIR/teams/second/config.json")" = "$SYNC_ENDPOINT" ]
+  # nothing is left to move: a second run says so and asks nothing.
+  run bash "$SCRIPTS/remote.sh" reapprove --all
+  [ "$status" -eq 0 ]
+  has "$output" "No team of this install needs approving again."
+}
+
+@test "device reapprove: in standalone mode the team's engine is started again after the approval" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null 2>&1 || true
+  run bash "$SCRIPTS/remote.sh" status testteam
+  has "$output" "engine stopped"
+  run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" status testteam
+  has "$output" "engine running"
+  stop_engine
+}
+
+@test "device reapprove: a team the server does not know for this machine's organization is said, then approved as before" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=404&body=not_found" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=" >/dev/null
+  [ "$status" -eq 0 ]
+  has "$output" "does not know team 'testteam' for the organization this machine is approved in"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
   stop_engine
 }
 
@@ -998,7 +1084,9 @@ STUB
   # stays unrecorded, same as a team the cloud CLI itself connected.
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$SYNC_ENDPOINT" second
   [ "$status" -eq 0 ]
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=403" >/dev/null
   run bash "$SCRIPTS/remote.sh" reapprove second
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=" >/dev/null
   [ "$status" -eq 1 ]
   has "$output" "cannot find where to approve"
   stop_engine
@@ -1058,8 +1146,10 @@ STUB
     > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
   run bash "$SCRIPTS/remote.sh" status testteam
   has "$output" "refused: the server answered 404"
-  run bash "$SCRIPTS/remote.sh" reapprove testteam
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
   [ "$status" -eq 0 ]
+  # the approval this machine holds still reaches the team: reused, no second code.
+  [ "$(device_state | jq -r '.codes')" = 1 ]
   [ ! -f "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json" ]
   run bash "$SCRIPTS/remote.sh" status testteam
   lacks "$output" "refused:"
@@ -1072,7 +1162,9 @@ STUB
   bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null 2>&1 || true
   # a non-empty directory where the file belongs: rm -f cannot remove it
   mkdir -p "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json/keep"
-  run bash "$SCRIPTS/remote.sh" reapprove testteam
+  curl -sS "$ENDPOINT/_test/data-status?value=403" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  curl -sS "$ENDPOINT/_test/data-status?value=" >/dev/null
   [ "$status" -eq 0 ]
   has "$output" "the new credential is stored, but the old refusal record for team 'testteam' could not be removed"
   has "$output" "remote-sync.testteam.refusal.json"

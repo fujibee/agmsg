@@ -887,6 +887,21 @@ agmsg_install_update_reading_hint() {   # <skill_dir> <release version>
   esac
 }
 
+# One line after an update when a team of this install is still bound by an agmsg 1.9 cloud address
+# (`https://sync.<domain>/t/<secret>`), which the 1.10 service no longer serves: one command moves
+# them all, with at most one approval for this machine. A grep over the team configs, nothing else.
+agmsg_install_reapprove_hint() {   # <skill_dir>
+  local f found=0
+  for f in "$1"/teams/*/config.json; do
+    grep -qsE '"endpoint"[[:space:]]*:[[:space:]]*"https://sync\.([a-z0-9-]+\.)?agmsg\.cloud/t/' "$f" || continue
+    # A disconnected binding is not moved by reapprove --all.
+    grep -qsE '"disconnected_at"[[:space:]]*:[[:space:]]*"' "$f" && continue
+    found=1; break
+  done
+  [ "$found" -eq 1 ] || return 0
+  printf '    Teams synced through agmsg cloud need this machine approved once on the new service; one command moves them all: bash %q reapprove --all\n' "$1/scripts/remote.sh"
+}
+
 # One line pointing at agmsgd, only while it is off. Never turns it on. Kept in
 # one place so the wording, and later a different default, change here only.
 agmsg_install_daemon_hint() {   # <skill_dir>
@@ -2049,6 +2064,7 @@ $_agmsg_running_team"
   agmsg_install_restart_daemon "$SKILL_DIR"
   agmsg_install_hand_over_to_agmsgd "$SKILL_DIR"
   echo "  ✓ Update complete"
+  agmsg_install_reapprove_hint "$SKILL_DIR"
   echo ""
   agmsg_install_update_reading_hint "$SKILL_DIR" "$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || printf '%s' "$INSTALLED_VERSION")"
   exit 0

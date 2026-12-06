@@ -630,6 +630,8 @@ class Handler(BaseHTTPRequestHandler):
         if DATA_STATUS and (self.via_capability or self.headers.get("Authorization", "").startswith("Bearer ")):
             if DATA_BODY == "text":
                 self._send_raw(int(DATA_STATUS), "denied")
+            elif DATA_BODY == "not_found":
+                self._send_json(int(DATA_STATUS), {"error": {"code": "not_found"}})
             else:
                 self._send_json(int(DATA_STATUS), {"error": {"code": "unauthorized"}})
             return

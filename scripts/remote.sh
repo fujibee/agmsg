@@ -1675,6 +1675,37 @@ _remote_device_approve() {
   fi
 }
 
+# _remote_device_reuse_probe <device-origin> <team-id> -> 0 when this install already holds a
+# live device at that origin and the team answers a read with its token (one machine, one
+# approval: an approved device reaches every team of its organization, on agmsg cloud and on the
+# reference server alike), with _REMOTE_REUSE_DATA_ORIGIN set to the origin that answered. 2 when
+# the server does not know the team for this machine's organization. 1 otherwise (no live device, or any
+# other answer): the caller asks for an approval as before. One read, once per command.
+_REMOTE_REUSE_DATA_ORIGIN=""
+_remote_device_reuse_probe() {
+  local origin="${1%/}" team_id="$2" data out code
+  _REMOTE_REUSE_DATA_ORIGIN=""
+  [ -n "$team_id" ] || return 1
+  _remote_has_device "$origin" || return 1
+  data="$(_remote_endpoint_origin "${REMOTE_DEVICE_DATA_PLANE_NOW:-$origin}")"
+  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-reuse-probe.XXXXXX")" || return 1
+  code="$(_remote_http_get_json_retrying "$data/v1/members" "$team_id" "$out" 2>/dev/null)" || code="000"
+  if [ "$code" = "200" ]; then
+    rm -f "$out"
+    _REMOTE_REUSE_DATA_ORIGIN="$data"
+    return 0
+  fi
+  # agmsg cloud answers 404 for a team of another organization as for one it does not hold (other
+  # organizations' team ids are not enumerable); an older answer was 403 other_tenant.
+  if { [ "$code" = "404" ] && grep -q 'not_found' "$out" 2>/dev/null; } \
+     || { [ "$code" = "403" ] && grep -q 'other_tenant' "$out" 2>/dev/null; }; then
+    rm -f "$out"
+    return 2
+  fi
+  rm -f "$out"
+  return 1
+}
+
 # _remote_device_failure_file -> prints a fresh temp file for the engine to name a
 # refusal in, or nothing outside a device pull (the manual path gains no work).
 _remote_device_failure_file() {
@@ -7233,22 +7264,80 @@ PY
   esac
 }
 
+# _remote_reapprove_all [options] -> reapprove every live binding of this install that needs it: a
+# team still bound by an agmsg 1.9 cloud address (`https://sync.<domain>/t/<secret>`), or one whose
+# approval at its server was refused (revoked, expired, replaced). Teams run one after another, so
+# the first one of a server opens the approval and every later one of that server reuses it.
+_remote_reapprove_all() {
+  local cfgf team endpoint connected disconnected device_endpoint origin dorigin need n=0 failed=0
+  local -a failed_teams=()
+  for cfgf in "$TEAMS_DIR"/*/config.json; do
+    [ -f "$cfgf" ] || continue
+    team="${cfgf%/config.json}"; team="${team##*/}"
+    agmsg_validate_team_name "$team" 2>/dev/null || continue
+    endpoint="$(_remote_read_config_field "$cfgf" '$.remote_binding.endpoint')"
+    connected="$(_remote_read_config_field "$cfgf" '$.remote_binding.connected_at')"
+    disconnected="$(_remote_read_config_field "$cfgf" '$.remote_binding.disconnected_at')"
+    case "$endpoint" in ''|null) continue ;; esac
+    case "$connected" in ''|null) continue ;; esac
+    case "$disconnected" in ''|null) : ;; *) continue ;; esac
+    need=0
+    case "$endpoint" in */t/*) need=1 ;; esac
+    if [ "$need" -eq 0 ]; then
+      device_endpoint="$(_remote_read_config_field "$cfgf" '$.remote_binding.device_endpoint')"
+      case "$device_endpoint" in ''|null) origin="$endpoint" ;; *) origin="$device_endpoint" ;; esac
+      dorigin="$(_remote_endpoint_origin "$origin")"
+      # One info read: a device id on file whose state is a refusal (not ok) needs approving again.
+      if _remote_device_meta_present; then
+        local doc id state
+        doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$(_remote_device_token_module)" info "$dorigin" 2>/dev/null)" || doc=""
+        id="$(_remote_device_field "$doc" '$.device_id')"
+        state="$(_remote_device_field "$doc" '$.state')"
+        if [ -n "$id" ] && [ "$id" != null ] && [ -n "$state" ] && [ "$state" != ok ] && [ "$state" != null ]; then need=1; fi
+      fi
+    fi
+    [ "$need" -eq 1 ] || continue
+    n=$((n + 1))
+    echo "== team '$team'"
+    if ! bash "$SCRIPT_DIR/remote.sh" reapprove "$@" "$team"; then
+      failed=$((failed + 1)); failed_teams+=("$team")
+    fi
+  done
+  if [ "$n" -eq 0 ]; then
+    echo "No team of this install needs approving again."
+    return 0
+  fi
+  if [ "$failed" -gt 0 ]; then
+    echo "agmsg: not approved again: ${failed_teams[*]}. Run remote.sh reapprove <team> for each to see why." >&2
+    return 1
+  fi
+  echo "Every team that needed it is approved again ($n)."
+}
+
 cmd_reapprove() {
-  local team="" machine team_id endpoint device_endpoint origin cfg body device_endpoint_arg="" legacy_origin=""
+  local team="" machine team_id endpoint device_endpoint origin cfg body device_endpoint_arg="" legacy_origin="" all=0 reuse_rc
+  local -a pass=()
   REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
-      --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
-      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
-      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
+      --all) all=1; shift ;;
+      --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; pass+=(--machine-name "$2"); shift 2 ;;
+      --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; pass+=("$1"); shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; pass+=(--org "$2"); shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; pass+=("$1"); shift ;;
       --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
       --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
-      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1 ;;
-      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }; team="$1"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }; team="$1"; shift ;;
     esac
   done
-  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }
+  if [ "$all" -eq 1 ]; then
+    [ -z "$team" ] || { echo "agmsg: --all takes no team name" >&2; exit 1; }
+    [ -z "$device_endpoint_arg" ] || { echo "agmsg: --device-endpoint names one team's server; use it with a team name" >&2; exit 1; }
+    _remote_reapprove_all ${pass[@]+"${pass[@]}"}
+    exit $?
+  fi
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
@@ -7281,6 +7370,33 @@ cmd_reapprove() {
   fi
   team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
   [ "$team_id" != "null" ] || team_id=""
+  # One machine, one approval: a live device at that origin that the team already answers to is
+  # used as it is, with no page (another team of the same install was approved a moment ago, say).
+  # A name given with --machine-name is a rename, which only an approval records: that runs the
+  # approval as before instead of dropping the name.
+  reuse_rc=1
+  if [ -z "${REMOTE_DEVICE_MACHINE_NAME:-}" ]; then
+    reuse_rc=0
+    _remote_device_reuse_probe "$origin" "$team_id" || reuse_rc=$?
+  fi
+  if [ "$reuse_rc" -eq 0 ]; then
+    local reuse_device_endpoint=""
+    [ "$_REMOTE_REUSE_DATA_ORIGIN" = "$(_remote_endpoint_origin "$origin")" ] || reuse_device_endpoint="$origin"
+    if [ "$endpoint" != "$_REMOTE_REUSE_DATA_ORIGIN" ] || [ "$device_endpoint" != "$reuse_device_endpoint" ]; then
+      bash "$SCRIPT_DIR/remote.sh" set-endpoint --endpoint "$_REMOTE_REUSE_DATA_ORIGIN" \
+        ${reuse_device_endpoint:+--device-endpoint "$reuse_device_endpoint"} "$team" >/dev/null || {
+        echo "agmsg: this machine is already approved on $origin, but the address of team '$team' could not be updated; run: remote.sh set-endpoint --endpoint $_REMOTE_REUSE_DATA_ORIGIN $team" >&2
+        exit 1
+      }
+    fi
+    _remote_reapprove_clear_refusal "$team"
+    echo "Team '$team' uses this machine's existing approval on $origin; no new approval was needed. Its messages, read state and keys are unchanged."
+    _remote_reapprove_resume_sync "$team"
+    exit 0
+  fi
+  if [ "$reuse_rc" -eq 2 ]; then
+    echo "agmsg: the server does not know team '$team' for the organization this machine is approved in; if the team belongs to another organization, approve this machine there. Asking for an approval now." >&2
+  fi
   machine="$(_remote_device_machine_label)" || exit 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; exit 1; }
@@ -7323,6 +7439,35 @@ cmd_reapprove() {
     }
   fi
   echo "Team '$team' is approved again on $origin. Its messages, read state and keys are unchanged."
+  _remote_reapprove_resume_sync "$team"
+}
+
+# _remote_reapprove_resume_sync <team> -> after an approval, the team syncs again without one more
+# command: under agmsgd mode agmsgd is started when it is not running; in standalone mode the
+# team's engine is started (an engine already running is left as it is and buys a token with the
+# new credential on its next call). A new engine start also ends the old run's "last fatal" line in
+# status, which described the credential that was just replaced. A fetch team has no engine.
+_remote_reapprove_resume_sync() {
+  local team="$1"
+  [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
+  if [ "$(_remote_sync_mode)" = agmsgd ]; then
+    _remote_agmsgd_ensure_running "$team"
+    return 0
+  fi
+  [ "${AGMSG_TEST_REAPPROVE_NO_ENGINE:-}" = 1 ] && return 0
+  if ! bash "$SCRIPT_DIR/remote.sh" sync start "$team" >/dev/null 2>&1; then
+    echo "agmsg: team '$team' is approved, but its sync engine could not be started, so it is not syncing yet; run: remote.sh sync start $(agmsg_shq "$team")" >&2
+  fi
+}
+
+# _remote_reapprove_clear_refusal <team> -> the refusal the engine recorded under the old credential
+# is removed, as _remote_device_adopt does after a new approval; one that cannot be removed is said.
+_remote_reapprove_clear_refusal() {
+  local team="$1" refusal_file
+  refusal_file="$(_remote_sync_engine_refusal "$team")"
+  if ! rm -f "$refusal_file" 2>/dev/null; then
+    echo "agmsg: the old refusal record for team '$team' could not be removed, so status may still show it until a sync cycle succeeds. Look at $(agmsg_shq "$refusal_file"): if it is the refusal file, fix its permissions and remove it; if it is something else, move it aside and run this command again" >&2
+  fi
 }
 
 # remote.sh grant-add <team>

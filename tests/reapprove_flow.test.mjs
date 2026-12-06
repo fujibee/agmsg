@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -263,4 +263,26 @@ test('grant-add sends the signed request the module made, with no new keys', asy
   assert.deepEqual(request.team_ids, ['team-1']);
   assert.ok(!calls(box).some(c => c[0] === 'keys' || c[0] === 'adopt'));
   assert.match(result.stderr, /code: ABCD-1234/);
+});
+
+test('an update names reapprove --all once when a team is still bound by an agmsg 1.9 cloud address, and says nothing otherwise', (t) => {
+  const source = readFileSync(path.join(REPO, 'install.sh'), 'utf8');
+  const fn = source.match(/agmsg_install_reapprove_hint\(\) \{[\s\S]*?\n\}/)[0];
+  const skill = mkdtempSync(path.join(tmpdir(), 'agmsg-reapprove-hint-'));
+  t.after(() => rmSync(skill, { recursive: true, force: true }));
+  const hint = () => execFileSync('bash', ['-c', `${fn}\nagmsg_install_reapprove_hint "$1"`, 'bash', skill], { encoding: 'utf8' });
+  assert.equal(hint(), '', 'no teams: nothing');
+  mkdirSync(path.join(skill, 'teams', 'a'), { recursive: true });
+  mkdirSync(path.join(skill, 'teams', 'b'), { recursive: true });
+  writeFileSync(path.join(skill, 'teams', 'a', 'config.json'), JSON.stringify({ remote_binding: { endpoint: 'https://sync.agmsg.cloud', connected_at: 'x' } }));
+  writeFileSync(path.join(skill, 'teams', 'b', 'config.json'), JSON.stringify({ remote_binding: { endpoint: 'https://lan.example:8787', connected_at: 'x' } }));
+  assert.equal(hint(), '', '1.10 and self-hosted bindings: nothing');
+  writeFileSync(path.join(skill, 'teams', 'b', 'config.json'), JSON.stringify({ remote_binding: { endpoint: 'https://sync.agmsg.cloud/t/agsy_0_secretsecret', connected_at: 'x' } }, null, 2));
+  writeFileSync(path.join(skill, 'teams', 'a', 'config.json'), JSON.stringify({ remote_binding: { endpoint: 'https://sync.agmsg.cloud/t/agsy_1_secretsecret', connected_at: 'x', disconnected_at: '2026-12-01T00:00:00Z' } }));
+  const line = hint();
+  assert.match(line, /one command moves them all: bash .*\/scripts\/remote\.sh reapprove --all\n$/);
+  assert.ok(!/secretsecret/.test(line), 'the address secret is never printed');
+  writeFileSync(path.join(skill, 'teams', 'b', 'config.json'), JSON.stringify({ remote_binding: { endpoint: 'https://sync.agmsg.cloud/t/agsy_0_secretsecret', connected_at: 'x', disconnected_at: '2026-12-01T00:00:00Z' } }));
+  assert.equal(hint(), '', 'a disconnected binding is not named');
+  assert.equal((source.match(/^  agmsg_install_reapprove_hint "\$SKILL_DIR"$/gm) ?? []).length, 1);
 });
