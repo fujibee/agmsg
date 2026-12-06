@@ -1851,7 +1851,9 @@ export async function validateRetainedAgeCheckpoint(config) {
 // status with no header, or any status with the wrong header value, is still
 // the real mismatch.
 function notFoundNoProtocolError(url) {
-  const error = new Error(`${url} does not serve this route (HTTP 404, no agmsg-protocol-version header)`);
+  // A 1.9 agmsg cloud address carries its secret in the path (/t/<secret>/...): never in a message.
+  const shown = String(url).replace(/\/t\/[^/?#]+/u, "/t/<hidden>");
+  const error = new Error(`${shown} does not serve this route (HTTP 404, no agmsg-protocol-version header)`);
   error.httpStatus = 404;
   error.status = 404;
   error.notFoundNoProtocol = true;
@@ -2421,6 +2423,12 @@ async function health(serverUrl, teamId) {
     // unsuccessful 502/503/504 is treated as weather.
     if (!response.ok && WEATHER_STATUSES.includes(response.status)) {
       throw intermediaryFailure(response, limitedBody);
+    }
+    // A 404 with no protocol header at all is an address this server no longer serves (the
+    // 1.9 agmsg cloud address after the move to 1.10 answers exactly this), not a server that
+    // speaks another protocol: it is a refusal, so status can name the step that fixes it.
+    if (response.status === 404 && response.headers.get("agmsg-protocol-version") === null) {
+      throw notFoundNoProtocolError(endpoint(serverUrl, "/v1/health"));
     }
     throw new Error("health protocol version mismatch");
   }
@@ -3707,9 +3715,11 @@ export async function configure(args) {
       throw new Error("existing sync config binding is invalid");
     }
     validateLocalSecurityHistory(previous.local_security_history);
+    // The same server and the same team under a new address (a 1.9 agmsg cloud address that a
+    // new approval replaced with the server's own) is the same binding: the address follows,
+    // as set-endpoint does. Another server, team or cipher is still refused.
     if (previous.server_instance_id !== config.server_instance_id ||
         previous.remote_team_id !== config.remote_team_id ||
-        previous.server_url !== config.server_url ||
         previous.cipher_profile !== config.cipher_profile) {
       throw new Error("configure cannot replace an existing binding or cipher profile");
     }

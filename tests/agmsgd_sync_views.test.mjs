@@ -109,6 +109,13 @@ test('sync status and start under agmsgd read its state; stop and start leave an
   const started = view(root, 'start');
   assert.equal(started.status, 0);
   assert.match(started.stdout, /running under agmsgd \(pid 4242\)/);
+  // The stand-down restart helper an engine of an older agmsg leaves behind for an update ends only
+  // on "started", or on "already running" naming a pid other than its own engine's. This line is
+  // what it reads under agmsgd: it must end there, not retry and record a false "engine down".
+  const helperCase = spawnSync('bash', ['-c',
+    'out="$1"; old="999"; case "$out" in *started*) echo done ;; *already*running*) case "$out" in *"pid $old)"*) echo retry ;; *) echo done ;; esac ;; *) echo retry ;; esac',
+    'helper', started.stdout.trim()], { encoding: 'utf8' });
+  assert.equal(helperCase.stdout.trim(), 'done', `an older stand-down helper would keep retrying on: ${started.stdout}`);
   const hold = path.join(root, 'run', 'sync-supervisor', 'alpha.hold');
   writeState(root, { state: 'held', pid: null });
   const stopped = view(root, 'stop');

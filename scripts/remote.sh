@@ -3487,13 +3487,44 @@ _remote_record_ca_paths() {
     mv -f "$file.$$" "$file" 2>/dev/null || rm -f "$file.$$" 2>/dev/null || true
 }
 
+# Under agmsgd mode the engine is agmsgd's, so a connect, pull or unlock that brings a team here
+# makes sure agmsgd runs, the way an earlier agmsg started the engine itself: a fresh install that
+# pulls a team then syncs it without one more command. Started once, as `agmsg daemon start` does;
+# keeping it across a restart stays `agmsg daemon enable` (said once, when it was not running).
+# AGMSG_TEST_DAEMON_HEALTH (and AGMSG_TEST_DAEMON_START=ok|fail) exist only so tests need no daemon.
+_remote_agmsgd_ensure_running() {
+  local team="$1" health="${AGMSG_TEST_DAEMON_HEALTH:-}"
+  if [ -z "$health" ]; then
+    # shellcheck source=lib/daemon-state.sh
+    . "$SCRIPT_DIR/lib/daemon-state.sh"
+    agmsg_daemon_read_state
+    health="${AGMSGD_HEALTH:-unknown}"
+  fi
+  if [ "$health" = ready ]; then
+    echo "agmsg: sync mode is agmsgd, so agmsgd runs the engine for '$team'; nothing was started here." >&2
+    return 0
+  fi
+  local started=0
+  if [ -n "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
+    [ "${AGMSG_TEST_DAEMON_START:-ok}" = ok ] && started=1
+  elif bash "$SCRIPT_DIR/agmsg" daemon start >/dev/null 2>&1; then
+    started=1
+  fi
+  if [ "$started" -eq 1 ]; then
+    echo "agmsg: agmsgd was not running; it is started now and runs the engine for '$team'. To keep it running after a restart: agmsg daemon enable" >&2
+  else
+    echo "agmsg: sync mode is agmsgd, but agmsgd is not running and could not be started, so '$team' is not syncing. Start it: agmsg daemon start (or run the engine without it: remote.sh sync mode standalone)" >&2
+  fi
+  return 0
+}
+
 _remote_sync_engine_start() {
   local team="$1"
   # A fetch team has no resident engine. Callers say so in their own summary.
   [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
   _remote_record_ca_paths "$team"
   if [ "$(_remote_sync_mode)" = agmsgd ]; then
-    echo "agmsg: sync mode is agmsgd, so agmsgd runs the engine for '$team'; nothing was started here." >&2
+    _remote_agmsgd_ensure_running "$team"
     return 0
   fi
   # Skipped only when THIS PROCESS took the lock on the way in, proved by a flag
@@ -7131,8 +7162,42 @@ _remote_device_adopt() {
 # cursors, the unsent messages, read state and installed keys stay as they are. The binding
 # keeps the server's address only (no secret path), so an address an older version stored with
 # a path is cut back to the server's own address afterwards.
+# _remote_legacy_cloud_device_origin <endpoint> -> the approval (device) origin for a team bound by
+# an agmsg 1.9 cloud address (https://sync.<domain>/t/<secret>), or nothing. That address names the
+# sync host only; 1.10 approves at the API host. In order: the agmsg cloud CLI's own record of the
+# address (its credentials file names the API origin it was issued by), then the sync. -> api. rule
+# of agmsg cloud's own host names. Prints nothing for any other address (OSS: the same origin).
+_remote_legacy_cloud_device_origin() {
+  local endpoint="$1" path host origin cred found=""
+  case "$endpoint" in *://*/t/?*) ;; *) return 0 ;; esac
+  cred="${AGMSG_CLOUD_HOME:-$HOME/.agmsg-cloud}/credentials.json"
+  if [ -f "$cred" ] && command -v python3 >/dev/null 2>&1; then
+    found="$(python3 - "$cred" "$endpoint" <<'PY' 2>/dev/null
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+want = sys.argv[2].rstrip("/")
+for entry in (doc.get("credentials") or {}).values():
+    if isinstance(entry, dict) and str(entry.get("capabilityUrl", "")).rstrip("/") == want:
+        ep = entry.get("endpoint")
+        if isinstance(ep, str) and ep.startswith(("https://", "http://")):
+            print(ep.rstrip("/"))
+        break
+PY
+)"
+  fi
+  if [ -n "$found" ]; then printf '%s\n' "$(_remote_endpoint_origin "$found")"; return 0; fi
+  origin="$(_remote_endpoint_origin "$endpoint")"
+  host="${origin#*://}"
+  case "$host" in
+    sync.*) printf '%s://api.%s\n' "${origin%%://*}" "${host#sync.}" ;;
+  esac
+}
+
 cmd_reapprove() {
-  local team="" machine team_id endpoint device_endpoint origin cfg body
+  local team="" machine team_id endpoint device_endpoint origin cfg body device_endpoint_arg="" legacy_origin=""
   REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -7140,11 +7205,13 @@ cmd_reapprove() {
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
       --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
       --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
-      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>]" >&2; exit 1 ;;
-      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>]" >&2; exit 1; }; team="$1"; shift ;;
+      --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
+      --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }; team="$1"; shift ;;
     esac
   done
-  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>]" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team> [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
@@ -7163,7 +7230,18 @@ cmd_reapprove() {
   # $endpoint names (they are the same address, unrecorded, on OSS).
   device_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
   [ "$device_endpoint" != "null" ] || device_endpoint=""
-  origin="$(_remote_endpoint_display "${device_endpoint:-$endpoint}")"
+  # Where to approve: the address given, then the recorded device origin, then (a team bound by an
+  # agmsg 1.9 cloud address, which names only the sync host) the API origin found for it, then the
+  # team's own server (OSS: one origin for both).
+  if [ -n "$device_endpoint_arg" ]; then
+    _remote_validate_endpoint "$device_endpoint_arg" || exit 1
+    origin="$(_remote_endpoint_display "$device_endpoint_arg")"
+  elif [ -n "$device_endpoint" ]; then
+    origin="$(_remote_endpoint_display "$device_endpoint")"
+  else
+    legacy_origin="$(_remote_legacy_cloud_device_origin "$endpoint")"
+    origin="$(_remote_endpoint_display "${legacy_origin:-$endpoint}")"
+  fi
   team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
   [ "$team_id" != "null" ] || team_id=""
   machine="$(_remote_device_machine_label)" || exit 1
@@ -7176,8 +7254,8 @@ cmd_reapprove() {
     # client the control origin) and a 404 on the device route itself: this is
     # the wrong address to approve at, whatever its health answers. Say plainly
     # where to approve instead, never mind what health lies about.
-    if [ -z "$device_endpoint" ] && [ "$REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS" = "404" ]; then
-      echo "agmsg: team '$team' has no recorded device approval origin, and $origin answered 404 to it; reapprove cannot find where to approve. If this team was connected by agmsg cloud's own CLI, approve it there (sign in again); otherwise run: remote.sh reapprove $(agmsg_shq "$team") after connecting with --device-endpoint <the server's approval address>." >&2
+    if [ -z "$device_endpoint" ] && [ -z "$device_endpoint_arg" ] && [ "$REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS" = "404" ]; then
+      echo "agmsg: team '$team' has no recorded device approval origin, and $origin answered 404 to it; reapprove cannot find where to approve. Name the server's approval address: remote.sh reapprove $(agmsg_shq "$team") --device-endpoint <the server's approval address>" >&2
     fi
     exit 1
   fi

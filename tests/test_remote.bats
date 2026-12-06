@@ -4169,6 +4169,34 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
 }
 
+@test "remote connect under agmsgd mode starts agmsgd when it is not running, and says so" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=stopped AGMSG_TEST_DAEMON_START=ok run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd was not running; it is started now and runs the engine for 'testteam'" <<<"$output"
+  grep -qF "agmsg daemon enable" <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote connect under agmsgd mode says plainly when agmsgd could not be started" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=stopped AGMSG_TEST_DAEMON_START=fail run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd is not running and could not be started, so 'testteam' is not syncing" <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote connect under agmsgd mode with agmsgd running starts nothing here" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=ready run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd runs the engine for 'testteam'; nothing was started here" <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
 # The pid the engine of a team holds, empty when it has none.
 engine_pid_of() { cat "$TEST_SKILL_DIR/run/remote-sync.$1.pid" 2>/dev/null || true; }
 

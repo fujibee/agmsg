@@ -103,6 +103,52 @@ test('reapprove sends the device keys, shows the address and code, adopts the an
   assert.match(result.stdout, /approved again/);
 });
 
+// A team bound by an agmsg 1.9 cloud address (https://sync.<domain>/t/<secret>) names only the
+// sync host, which does not serve the device routes. reapprove finds the approval origin instead
+// of asking the sync host: from the agmsg cloud CLI's own record of that address, or as given.
+async function syncHostOnly(t) {
+  const seen = [];
+  const server = createServer((req, res) => { seen.push(req.url); res.writeHead(404, { 'content-type': 'application/json' }); res.end('{"error":{"code":"not_found"}}'); });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => server.close(r)));
+  return { seen, origin: `http://127.0.0.1:${server.address().port}` };
+}
+
+test('reapprove of a 1.9 cloud address approves at the origin the agmsg cloud CLI recorded for it, never at the sync host', async (t) => {
+  const server = await approvalServer(t);
+  const sync = await syncHostOnly(t);
+  const cap = `${sync.origin}/t/agsy_00000000_secretsecretsecret`;
+  const box = install(t, server.origin, cap);
+  const cloudHome = path.join(box.root, 'cloud-home');
+  mkdirSync(cloudHome, { recursive: true });
+  writeFileSync(path.join(cloudHome, 'credentials.json'), JSON.stringify({ version: 1, credentials: {
+    [`${server.origin} org-1`]: { endpoint: server.origin, org: 'org-1', capabilityUrl: cap, machineName: 'm' } } }));
+  const result = await run(box, ['reapprove', 'alpha', '--machine-name', 'laptop'], { AGMSG_CLOUD_HOME: cloudHome });
+  assert.equal(server.seen.code.length, 1, `the approval went to the recorded origin: ${result.stderr}`);
+  assert.deepEqual(server.seen.code[0].team_ids, ['team-1'], 'the same team');
+  assert.ok(!sync.seen.some(u => u.startsWith('/v1/device') || u.includes('/device/')), `the sync host was not asked to approve: ${sync.seen}`);
+  assert.ok(!/agsy_|secretsecret/.test(result.stdout + result.stderr), 'the address secret is never printed');
+});
+
+test('reapprove --device-endpoint approves at the address given for a 1.9 cloud binding', async (t) => {
+  const server = await approvalServer(t);
+  const sync = await syncHostOnly(t);
+  const box = install(t, server.origin, `${sync.origin}/t/agsy_00000000_secretsecretsecret`);
+  const result = await run(box, ['reapprove', 'alpha', '--machine-name', 'laptop', '--device-endpoint', server.origin],
+    { AGMSG_CLOUD_HOME: path.join(box.root, 'none') });
+  assert.equal(server.seen.code.length, 1, result.stderr);
+  assert.ok(!sync.seen.some(u => u.includes('device')), `the sync host was not asked: ${sync.seen}`);
+});
+
+test('reapprove of a 1.9 cloud address with no known approval origin names --device-endpoint', async (t) => {
+  const sync = await syncHostOnly(t);
+  const box = install(t, sync.origin, `${sync.origin}/t/agsy_00000000_secretsecretsecret`);
+  const result = await run(box, ['reapprove', 'alpha', '--machine-name', 'laptop'], { AGMSG_CLOUD_HOME: path.join(box.root, 'none') });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /reapprove 'alpha' --device-endpoint <the server's approval address>/);
+  assert.ok(!/agsy_|secretsecret/.test(result.stdout + result.stderr), 'the address secret is never printed');
+});
+
 test('reapprove clears the refusal the engine recorded before the approval', async (t) => {
   const server = await approvalServer(t);
   const box = install(t, server.origin);

@@ -277,6 +277,8 @@ A machine reaches the teams it was approved for, and only through its access tok
 
 Machines connected by an earlier release hold a credential this release no longer accepts. After the upgrade each of them stops with a line that says so, and is approved again with `remote.sh reapprove <team>` (the same approval as above). Only the credential is replaced: the team's binding, cursors, queued messages, read state and installed keys stay as they are, and nothing needs to be pulled again.
 
+A machine that used agmsg cloud before 1.10 is bound to an address of the form `https://sync.agmsg.cloud/t/...`. `reapprove` approves it at agmsg cloud's own approval address (it reads it from the agmsg cloud CLI's record, or derives it from the sync address), then rewrites the binding to the new form. If it cannot tell where to approve, it says so; name the address yourself with `remote.sh reapprove <team> --device-endpoint <approval address>`.
+
 A machine that has not been used for about 90 days is treated the same way and is approved again; there is no other expiry.
 
 ### Removing a machine
