@@ -586,16 +586,26 @@ export async function syncReadState(
       server_seq: string | null;
       wire_id: string | null;
     }>(
-      `WITH items AS (
-         SELECT m.member_id, 0 AS kind_order,
+      `WITH listed AS (
+         -- The members the team registered with, plus, when the client asks,
+         -- every member id that has read state without a members row: a
+         -- member who joined after registration is announced only inside the
+         -- encrypted message stream, so the server never gets its row.
+         SELECT member_id FROM members WHERE team_id=$1
+         UNION
+         SELECT member_id FROM read_frontiers WHERE team_id=$1 AND $7::boolean
+         UNION
+         SELECT member_id FROM read_exact WHERE team_id=$1 AND $7::boolean
+       ), items AS (
+         SELECT l.member_id, 0 AS kind_order,
                 GREATEST(COALESCE(f.server_seq, 0), $2::bigint) AS server_seq,
                 NULL::uuid AS wire_id
-           FROM members m LEFT JOIN read_frontiers f
-             ON f.team_id=m.team_id AND f.member_id=m.member_id
-          WHERE m.team_id=$1
+           FROM listed l LEFT JOIN read_frontiers f
+             ON f.team_id=$1 AND f.member_id=l.member_id
          UNION ALL
          SELECT e.member_id, 1 AS kind_order, NULL::bigint AS server_seq, e.wire_id
-           FROM read_exact e WHERE e.team_id=$1
+           FROM read_exact e JOIN listed l ON l.member_id=e.member_id
+          WHERE e.team_id=$1
        )
        SELECT member_id::text, kind_order, server_seq::text, wire_id::text
          FROM items
@@ -612,6 +622,7 @@ export async function syncReadState(
         afterKind,
         afterWire,
         input.page_limit + 1,
+        input.include_unlisted_members === true,
       ],
     );
     const hasMore = result.rows.length > input.page_limit;

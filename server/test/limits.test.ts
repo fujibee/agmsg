@@ -34,11 +34,11 @@ describe("the limits capability", () => {
   });
 
   it("adds the feature name only while a limit is set, in either profile", () => {
-    expect(teamFeatures("open", "none", none)).toEqual(["roster-snapshot"]);
-    expect(teamFeatures("open", "none", { ...none, teams: 5n })).toEqual(["roster-snapshot", "limits"]);
-    expect(teamFeatures("accounts", "none", none)).toEqual(["roster-snapshot", "devices"]);
+    expect(teamFeatures("open", "none", none)).toEqual(["roster-snapshot", "unlisted-member-read-state"]);
+    expect(teamFeatures("open", "none", { ...none, teams: 5n })).toEqual(["roster-snapshot", "unlisted-member-read-state", "limits"]);
+    expect(teamFeatures("accounts", "none", none)).toEqual(["roster-snapshot", "unlisted-member-read-state", "devices"]);
     expect(teamFeatures("accounts", "none", { ...none, devices: 3n })).toEqual(
-      ["roster-snapshot", "devices", "limits"],
+      ["roster-snapshot", "unlisted-member-read-state", "devices", "limits"],
     );
   });
 });

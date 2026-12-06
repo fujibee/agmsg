@@ -140,6 +140,11 @@ export const readStateSyncSchema = z
       .max(1000),
     page_after: z.union([readFrontierKeySchema, readExactKeySchema]).nullable(),
     page_limit: z.number().int().min(1).max(1000),
+    // Also answer for member ids that have read state but no members row:
+    // members who joined after the team was registered. Opt-in, because a
+    // client that does not ask cannot apply read state for a member it was
+    // never told about. Offered as the "unlisted-member-read-state" feature.
+    include_unlisted_members: z.boolean().optional(),
   })
   .strict()
   .superRefine((value, context) => {
