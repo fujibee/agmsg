@@ -484,8 +484,8 @@ EOF
 
   run env PATH="$bin:$PATH" bash "$SCRIPTS/join.sh" demo bob claude-code /tmp/b
   [ "$status" -ne 0 ]
-  [[ "$output" == *"quoted JSON object paths"* ]]
-  [[ "$output" == *"refusing to project"* ]]
+  grep -q 'quoted JSON object paths' <<<"$output"
+  grep -q 'refusing to project' <<<"$output"
   [ "$(cat "$config")" = "$before" ]
   [ "$(grep -c 'member_joined' "$journal")" -eq 1 ]
 
