@@ -13,7 +13,7 @@
 // CLI contract (one JSON object on stdout unless stated; the token is never printed)
 //   Environment: AGMSG_INSTALL_DIR = the install directory that owns run/device/
 //                (falls back to AGMSG_HOME). Without it every command exits 2.
-//   info [endpoint]            -> {device_id, token_valid_until, state, origin}
+//   info [endpoint]            -> {device_id, token_valid_until, state, origin, revoked_reason}
 //       Pass the endpoint to get that server's device_id and state; without it
 //       device_id is null. Exit 0. state: ok|device_revoked|device_expired|
 //       grant_missing|audience_mismatch|rate_limited|device_replaced (the last refusal).
@@ -344,19 +344,28 @@ function failure(res, fallback) {
     return { status: code, message: "the server answers to a different origin", expected: res.json?.expected_audience ?? null };
   }
   if (code && FAILURE_CODES.includes(code)) {
-    return { status: code, message: res.json?.message ?? code, nonce: nonceFromRefusal(res.json) };
+    const out = { status: code, message: res.json?.message ?? code, nonce: nonceFromRefusal(res.json) };
+    // Why a revoked device was revoked, when the server says (org_reset, upgraded_to_1_10). Kept
+    // only as a short word; absent means an ordinary removal or an older server.
+    const reason = res.json?.revoked_reason;
+    if (code === "device_revoked" && typeof reason === "string" && /^[a-z0-9_]{1,40}$/u.test(reason)) out.revoked_reason = reason;
+    return out;
   }
   return { status: fallback, message: `unexpected answer (HTTP ${res.status})` };
 }
 
 // `retryAt` (rate_limited only): when the server's wait ends, as an ISO instant. It is what keeps
 // separate processes from asking again before then (see tokenFor) and what status shows.
-function recordRefusal(p, audience, state, expected = null, retryAt = null) {
+function recordRefusal(p, audience, state, expected = null, retryAt = null, revokedReason = null) {
   try {
     updateMeta(p, (meta) => {
       meta.last_refusal = meta.last_refusal ?? {};
       if (state === "ok") delete meta.last_refusal[audience];
-      else meta.last_refusal[audience] = retryAt ? { state, expected, retry_at: retryAt } : { state, expected };
+      else {
+        const entry = retryAt ? { state, expected, retry_at: retryAt } : { state, expected };
+        if (revokedReason) entry.revoked_reason = revokedReason;
+        meta.last_refusal[audience] = entry;
+      }
     });
   } catch { /* status only */ }
 }
@@ -384,7 +393,7 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}) {
       // A refusal of the device itself (revoked, replaced, expired) can come here,
       // before the exchange: record it the same way so status names it.
       const f = failure(res, "bad_response");
-      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now), f.revoked_reason ?? null);
       return f;
     }
     nonce = res.json.nonce;
@@ -393,7 +402,7 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}) {
   const res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
   if (res.status !== 200 || typeof res.json?.access_token !== "string") {
     const f = failure(res, "bad_response");
-    if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+    if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now), f.revoked_reason ?? null);
     return f;
   }
   const parsed = typeof res.json.expires_at === "string" ? Date.parse(res.json.expires_at) : NaN;
@@ -909,6 +918,7 @@ export function infoFor(installDir, endpoint = null) {
     state: refusal?.state ?? "ok",
     retry_at: refusal?.state === "rate_limited" ? refusal.retry_at ?? null : null,
     origin: refusal?.state === "audience_mismatch" ? refusal.expected ?? null : null,
+    revoked_reason: refusal?.state === "device_revoked" ? refusal.revoked_reason ?? null : null,
     data_plane_url: dataPlane,
   };
 }

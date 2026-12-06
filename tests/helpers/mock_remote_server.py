@@ -177,6 +177,11 @@ AUTHZ = {"sign_key": "", "device_id": "", "nonces": {}, "tokens": {}, "token_pos
          "last_epoch_sig": ""}
 # MOCK_AUTHZ_TOKEN_REFUSAL=device_revoked|device_expired|grant_missing: /v1/token answers it after verifying.
 AUTHZ_TOKEN_REFUSAL = os.environ.get("MOCK_AUTHZ_TOKEN_REFUSAL", "")
+# GET /_test/revoke-device[?reason=<word>]: the device approved so far is revoked, as a removal or an
+# organization reset does: its tokens stop working at once (a data route answers 401
+# unauthenticated) and /v1/token answers device_revoked, with revoked_reason when one is given.
+# A device approved afterwards is not affected. device id -> reason ("" for none).
+REVOKED_DEVICES = {}
 AUTHZ_AUDIENCE = ""
 
 # Device resume (rc.11): proves a sign key the server already approved and
@@ -763,6 +768,13 @@ class Handler(BaseHTTPRequestHandler):
             FEATURES = [f for f in self.path.partition("?value=")[2].split(",") if f]
             self._send_json(200, {"features": FEATURES})
             return
+        if self.path.startswith("/_test/revoke-device"):
+            reason = self.path.partition("?reason=")[2]
+            sync_shared_device()
+            REVOKED_DEVICES[AUTHZ["device_id"]] = reason
+            AUTHZ["tokens"].clear()
+            self._send_json(200, {"revoked": AUTHZ["device_id"], "reason": reason})
+            return
         if self.path.startswith("/_test/data-status"):
             value, _, body_kind = self.path.partition("?value=")[2].partition("&body=")
             DATA_STATUS, DATA_BODY = value, body_kind
@@ -1285,6 +1297,12 @@ class Handler(BaseHTTPRequestHandler):
             nonce = body.get("nonce", "")
             expiry = AUTHZ["nonces"].pop(nonce, 0)
             message = ("agmsg-token-v1\n%s\n%s\n%s" % (body.get("audience", ""), body.get("device_id", ""), nonce)).encode()
+            if body.get("device_id") in REVOKED_DEVICES:
+                refusal = {"error": "device_revoked"}
+                if REVOKED_DEVICES[body.get("device_id")]:
+                    refusal["revoked_reason"] = REVOKED_DEVICES[body.get("device_id")]
+                self._send_json(401, refusal)
+                return
             if (not AUTHZ["approved"]
                     or (body.get("device_id") != AUTHZ["device_id"] and body.get("device_id") not in RESUME_FABRICATED_DEVICE_IDS)
                     or expiry < time.time()

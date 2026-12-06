@@ -58,7 +58,17 @@ async function contractServer(t) {
         if (!state.nonces.delete(body.nonce) || !signedOk(body.device_id, bytes)) return send(401, { error: 'unauthenticated' });
         if (state.revoked.has(body.device_id)) return send(401, { error: 'device_revoked' });
         state.tokens += 1;
-        return send(200, { access_token: `tok${rid(24)}`, expires_in: 900, expires_at: new Date(Date.now() + 900_000).toISOString() });
+        const token = `tok${rid(24)}`;
+        (state.issued ??= new Map()).set(token, body.device_id);
+        return send(200, { access_token: token, expires_in: 900, expires_at: new Date(Date.now() + 900_000).toISOString() });
+      }
+      // The team's member list, which reapprove reads after an approval to see the team is there.
+      if (req.url === '/v1/members') {
+        // A bearer route: a token this server issued to a device it has not revoked.
+        const token = (req.headers.authorization ?? '').replace(/^Bearer /, '');
+        const device = state.issued?.get(token);
+        if (!device || state.revoked.has(device)) return send(401, { error: { code: 'unauthenticated' } });
+        return send(200, { members: [] });
       }
       return send(404, { error: 'not_found' });
     });
