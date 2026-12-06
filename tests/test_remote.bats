@@ -876,6 +876,20 @@ _capability_endpoint() {
     bash "$SCRIPTS/remote.sh" connect --endpoint "$cap" testteam
 }
 
+@test "a 1.9 cloud address derives the approval origin only for agmsg cloud's own host names" {
+  eval "$(sed -n '/^_remote_endpoint_origin() {/,/^}/p' "$SCRIPTS/remote.sh")"
+  eval "$(sed -n '/^_remote_legacy_cloud_device_origin() {/,/^}/p' "$SCRIPTS/remote.sh")"
+  export AGMSG_CLOUD_HOME="$BATS_TEST_TMPDIR/no-cloud-home"
+  [ "$(_remote_legacy_cloud_device_origin 'https://sync.agmsg.cloud/t/agsy_x')" = "https://api.agmsg.cloud" ]
+  [ "$(_remote_legacy_cloud_device_origin 'https://sync.stg.agmsg.cloud/t/agsy_x')" = "https://api.stg.agmsg.cloud" ]
+  # A self-hosted server named sync.<something> keeps its single origin: nothing is derived.
+  [ -z "$(_remote_legacy_cloud_device_origin 'https://sync.example.org/t/opaque')" ]
+  [ -z "$(_remote_legacy_cloud_device_origin 'https://sync.agmsg.cloud.example.org/t/opaque')" ]
+  # Not a 1.9 cloud address at all.
+  [ -z "$(_remote_legacy_cloud_device_origin 'https://sync.agmsg.cloud')" ]
+  [ -z "$(_remote_legacy_cloud_device_origin 'http://192.168.1.10:8787')" ]
+}
+
 @test "redaction: the helper drops path, query, fragment and userinfo" {
   # The one source-level claim kept: it is about the helper's own behaviour,
   # not about who remembers to call it.
@@ -4166,6 +4180,34 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
   [ "$status" -eq 0 ]
   grep -qF "This team syncs on demand; nothing runs in the background." <<<"$output"
   [ "$(head -n 1 "$(mode_file testteam)")" = "fetch" ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote connect under agmsgd mode starts agmsgd when it is not running, and says so" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=stopped AGMSG_TEST_DAEMON_START=ok run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd was not running; it is started now and runs the engine for 'testteam'" <<<"$output"
+  grep -qF "agmsg daemon enable" <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote connect under agmsgd mode says plainly when agmsgd could not be started" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=stopped AGMSG_TEST_DAEMON_START=fail run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd is not running and could not be started, so 'testteam' is not syncing" <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote connect under agmsgd mode with agmsgd running starts nothing here" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=ready run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd runs the engine for 'testteam'; nothing was started here" <<<"$output"
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
 }
 

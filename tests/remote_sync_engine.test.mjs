@@ -3723,6 +3723,98 @@ test("health still refuses a 200 that names a different protocol version (#814)"
   });
 });
 
+test("health reads a 404 with no protocol header as a refused address", async () => {
+  // A team bound by an agmsg 1.9 cloud address (sync host + /t/<secret>) gets exactly this from the
+  // 1.10 sync host: the balancer's JSON 404, no protocol header. It is a refusal (status 404, not
+  // retried), so the engine records it and status names reapprove; "protocol version mismatch"
+  // named nothing the user could do.
+  const previousResponseStub = responseStub;
+  await withConnectedCredential(async (root) => {
+    await writeConnectedTeam(root, { capabilities: { write_allowed_ciphers: ["none"] } });
+    responseStub = async () =>
+      new Response(JSON.stringify({ error: { code: "not_found" } }),
+        { status: 404, headers: { "Content-Type": "application/json" } });
+    try {
+      await assert.rejects(
+        configure({ team: "demo", server: "https://sync.example",
+          "team-id": config.remote_team_id, "minimum-security": "plaintext-allowed" }),
+        (error) => {
+          assert.equal(error.status, 404, `got: ${error.message}`);
+          assert.notEqual(error.retryable, true);
+          assert.equal(isRefusal(error), true);
+          assert.match(error.message, /does not serve this route/);
+          return true;
+        });
+    } finally {
+      responseStub = previousResponseStub;
+    }
+  });
+});
+
+test("a 404 with no protocol header never prints the secret of a 1.9 cloud address", async () => {
+  const previousResponseStub = responseStub;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async () =>
+        new Response(JSON.stringify({ error: { code: "not_found" } }), { status: 404 });
+      await assert.rejects(request({ ...config, credential_id: credentialId,
+        server_url: "https://sync.example/t/agsy_0000_secretsecret" }, "/v1/messages"),
+      (error) => {
+        assert.equal(error.notFoundNoProtocol, true);
+        assert.doesNotMatch(error.message, /secretsecret|agsy_/);
+        assert.match(error.message, /\/t\/<hidden>\/v1\/messages/);
+        return true;
+      });
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
+test("configure follows the same team on the same server to a new address, and still refuses another team", async () => {
+  // A 1.9 agmsg cloud binding (sync host + /t/<secret>) approved again under 1.10 moves to the
+  // sync host's own address. Same server instance, same team: the stored config follows the
+  // address, as set-endpoint does. Before, disconnect + connect stopped here for good.
+  const previousResponseStub = responseStub;
+  await withConnectedCredential(async (root) => {
+    await writeConnectedTeam(root, { capabilities: { write_allowed_ciphers: ["none"] } });
+    const saved = process.env.AGMSG_SYNC_STORAGE_DIR;
+    process.env.AGMSG_SYNC_STORAGE_DIR = join(root, "store-move");
+    await mkdir(join(root, "store-move", "remote-sync"), { recursive: true, mode: 0o700 });
+    const writePrevious = (teamId) => writeFile(join(root, "store-move", "remote-sync", "demo.json"),
+      JSON.stringify({ format_version: 1, local_team: "demo", server_url: "https://sync.example/t/agsy_0000_old",
+        server_instance_id: config.server_instance_id, remote_team_id: teamId, protocol_version: 1,
+        cipher_profile: "none", local_security_history: [{ local_security_revision: "0",
+          effective_from_seq: "1", minimum_security_mode: "plaintext-allowed" }] }), { mode: 0o600 });
+    let calls = 0;
+    responseStub = async () => {
+      calls += 1;
+      if (calls % 2 === 1) {
+        return new Response(JSON.stringify({ status: "ok", database: "ok",
+          server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+        { status: 200, headers: { "Agmsg-Protocol-Version": "1" } });
+      }
+      // Past the guard: the capabilities read is the next step. Refused here so the test
+      // stops without a full server, and the refusal proves the guard let it through.
+      return new Response(JSON.stringify({ protocol_version: 1, error: { code: "unauthenticated" } }),
+        { status: 401, headers: { "Agmsg-Protocol-Version": "1" } });
+    };
+    const args = { team: "demo", server: "https://sync.example", "team-id": config.remote_team_id,
+      "minimum-security": "plaintext-allowed" };
+    try {
+      await writePrevious(config.remote_team_id);
+      await assert.rejects(configure(args), /unauthenticated/u, "the same team at a new address passes the guard");
+      await writePrevious("01890000-0000-7000-8000-000000000001");
+      await assert.rejects(configure(args), /configure cannot replace an existing binding/u,
+        "another team is still refused");
+    } finally {
+      responseStub = previousResponseStub;
+      if (saved === undefined) delete process.env.AGMSG_SYNC_STORAGE_DIR;
+      else process.env.AGMSG_SYNC_STORAGE_DIR = saved;
+    }
+  });
+});
+
 test("configured native identity must belong to its epoch recipient manifest", async () => {
   const root = await mkdtemp(join(tmpdir(), "agmsg-age-identity-"));
   const identity = join(root, "identity");

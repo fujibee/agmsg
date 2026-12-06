@@ -538,6 +538,7 @@ STUB
   stop_engine testteam
   mkdir -p "$TEST_SKILL_DIR/run"
   printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  export AGMSG_TEST_DAEMON_HEALTH=ready
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
   [ "$status" -eq 0 ]
   lacks "$output" "did not become ready"
@@ -561,6 +562,7 @@ STUB
   stop_engine testteam
   mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
   printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  export AGMSG_TEST_DAEMON_HEALTH=ready
   # A supervisor that is alive and fresh but has not acted on any request.
   printf '{"state":"awaiting_unlock","supervisor_pid":%s,"updated_at":"%s"}\n' "$$" \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" > "$TEST_SKILL_DIR/run/sync-supervisor/cloned.json"
@@ -582,6 +584,7 @@ STUB
   stop_engine testteam
   mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
   printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  export AGMSG_TEST_DAEMON_HEALTH=ready
   # A directory where the request file goes: the write fails, the key is still in.
   mkdir "$TEST_SKILL_DIR/run/sync-supervisor/cloned.restart"
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
