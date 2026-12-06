@@ -770,6 +770,19 @@ _remote_auth_append() {
   if [ "$rc" -eq 0 ]; then
     cat "$auth" >> "$cfg"
   else
+    # A caller that must tell this exchange's own refusal from a failure to ask (reapprove --all)
+    # names a file here: it receives the refusal word the token module returned just now, if any.
+    if [ -n "${_REMOTE_AUTH_REFUSAL_FILE:-}" ]; then
+      case "$out" in
+        *device_revoked*) printf 'device_revoked\n' ;;
+        *device_expired*) printf 'device_expired\n' ;;
+        *device_replaced*) printf 'device_replaced\n' ;;
+        *grant_missing*) printf 'grant_missing\n' ;;
+        *audience_mismatch*) printf 'audience_mismatch\n' ;;
+        *'"unauthenticated"'*) printf 'unauthenticated\n' ;;
+        *) : ;;
+      esac > "$_REMOTE_AUTH_REFUSAL_FILE" 2>/dev/null || true
+    fi
     case "$out" in
       *device_unapproved*) rc=0 ;;
       *device_revoked*) echo "agmsg: this machine was removed from the account; it will not sync again until it is approved again." >&2 ;;
@@ -7339,23 +7352,20 @@ _remote_reapprove_team_present() {
 # reach (404 not_found, 403 other_tenant) needs an approval too; reapprove says why first.
 _REMOTE_ALL_CHECK=""
 _remote_reapprove_all_check() {
-  local cfgf="$1" endpoint="$2" team_id data resp code err doc state
+  local cfgf="$1" endpoint="$2" team_id data resp code err refusal state
   _REMOTE_ALL_CHECK="unknown:no team id on record"
   team_id="$(_remote_read_config_field "$cfgf" '$.remote_binding.remote_team_id')"
   case "$team_id" in ''|null) return 0 ;; esac
   data="$(_remote_endpoint_origin "$endpoint")"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all.XXXXXX")"
   err="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all-err.XXXXXX")"
-  code="$(_remote_http_get_json_retrying "$data/v1/members" "$team_id" "$resp" 2>"$err")" || code="000"
-  if [ "$code" = 200 ]; then rm -f "$resp" "$err"; _REMOTE_ALL_CHECK=ok; return 0; fi
-  # The recorded refusal counts only when this read was refused for its credential just now: code
-  # 000 with no transport error is the token module refusing (a fresh exchange, or the forced one
-  # after a 401). An outage, a 5xx or a 429 never turns a refusal recorded earlier into an approval.
-  state=""
-  if [ "$code" = 000 ] && ! grep -q '^curl: (' "$err" 2>/dev/null; then
-    doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$(_remote_device_token_module)" info "$data" 2>/dev/null)" || doc=""
-    state="$(_remote_device_field "$doc" '$.state')"
-  fi
+  refusal="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all-refusal.XXXXXX")"
+  code="$(_REMOTE_AUTH_REFUSAL_FILE="$refusal" _remote_http_get_json_retrying "$data/v1/members" "$team_id" "$resp" 2>"$err")" || code="000"
+  if [ "$code" = 200 ]; then rm -f "$resp" "$err" "$refusal"; _REMOTE_ALL_CHECK=ok; return 0; fi
+  # Only a refusal of this read's credential, returned by the token module just now, marks the team:
+  # a refusal recorded earlier, an unreachable or failing token exchange, an outage, a 5xx or a 429
+  # never starts an approval.
+  state="$(head -n 1 "$refusal" 2>/dev/null || true)"
   case "$state" in
     device_revoked|device_expired|device_replaced|grant_missing|unauthenticated|audience_mismatch) _REMOTE_ALL_CHECK=need ;;
     *)
@@ -7368,7 +7378,7 @@ _remote_reapprove_all_check() {
         _REMOTE_ALL_CHECK="unknown:the server answered HTTP $code"
       fi ;;
   esac
-  rm -f "$resp" "$err"
+  rm -f "$resp" "$err" "$refusal"
   return 0
 }
 

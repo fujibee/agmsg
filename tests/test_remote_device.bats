@@ -2061,3 +2061,20 @@ start_one_origin_device_mock() {
   lacks "$output" "code:"
   [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
 }
+
+@test "device reapprove --all: a refusal recorded earlier does not start an approval when the token exchange itself fails now" {
+  start_one_origin_device_mock
+  run bash "$SCRIPTS/remote.sh" connect --sync fetch --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  # an old refusal on record, no cached token, and the token exchange answering 503 now
+  local meta="$TEST_SKILL_DIR/run/device/device.json"
+  jq --arg o "$API_ENDPOINT" '.last_refusal = {($o): {state: "device_revoked", expected: null}}' "$meta" > "$meta.new"
+  mv "$meta.new" "$meta"
+  rm -f "$TEST_SKILL_DIR"/run/device/token.*.json
+  curl -sS "$ENDPOINT/_test/token-status?value=503" >/dev/null
+  run bash "$SCRIPTS/remote.sh" reapprove --all
+  [ "$status" -eq 1 ]
+  has "$output" "could not check whether team 'testteam' needs approving again"
+  lacks "$output" "code:"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+}
