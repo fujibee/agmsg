@@ -770,6 +770,19 @@ _remote_auth_append() {
   if [ "$rc" -eq 0 ]; then
     cat "$auth" >> "$cfg"
   else
+    # A caller that must tell this exchange's own refusal from a failure to ask (reapprove --all)
+    # names a file here: it receives the refusal word the token module returned just now, if any.
+    if [ -n "${_REMOTE_AUTH_REFUSAL_FILE:-}" ]; then
+      case "$out" in
+        *device_revoked*) printf 'device_revoked\n' ;;
+        *device_expired*) printf 'device_expired\n' ;;
+        *device_replaced*) printf 'device_replaced\n' ;;
+        *grant_missing*) printf 'grant_missing\n' ;;
+        *audience_mismatch*) printf 'audience_mismatch\n' ;;
+        *'"unauthenticated"'*) printf 'unauthenticated\n' ;;
+        *) : ;;
+      esac > "$_REMOTE_AUTH_REFUSAL_FILE" 2>/dev/null || true
+    fi
     case "$out" in
       *device_unapproved*) rc=0 ;;
       *device_revoked*) echo "agmsg: this machine was removed from the account; it will not sync again until it is approved again." >&2 ;;
@@ -7271,7 +7284,7 @@ PY
 # approval at its server was refused (revoked, expired, replaced). Teams run one after another, so
 # the first one of a server opens the approval and every later one of that server reuses it.
 _remote_reapprove_all() {
-  local cfgf team endpoint connected disconnected device_endpoint origin dorigin need n=0 failed=0
+  local cfgf team endpoint connected disconnected need n=0 failed=0
   local -a failed_teams=()
   for cfgf in "$TEAMS_DIR"/*/config.json; do
     [ -f "$cfgf" ] || continue
@@ -7285,18 +7298,17 @@ _remote_reapprove_all() {
     case "$disconnected" in ''|null) : ;; *) continue ;; esac
     need=0
     case "$endpoint" in */t/*) need=1 ;; esac
-    if [ "$need" -eq 0 ]; then
-      device_endpoint="$(_remote_read_config_field "$cfgf" '$.remote_binding.device_endpoint')"
-      case "$device_endpoint" in ''|null) origin="$endpoint" ;; *) origin="$device_endpoint" ;; esac
-      dorigin="$(_remote_endpoint_origin "$origin")"
-      # One info read: a device id on file whose state is a refusal (not ok) needs approving again.
-      if _remote_device_meta_present; then
-        local doc id state
-        doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$(_remote_device_token_module)" info "$dorigin" 2>/dev/null)" || doc=""
-        id="$(_remote_device_field "$doc" '$.device_id')"
-        state="$(_remote_device_field "$doc" '$.state')"
-        if [ -n "$id" ] && [ "$id" != null ] && [ -n "$state" ] && [ "$state" != ok ] && [ "$state" != null ]; then need=1; fi
-      fi
+    if [ "$need" -eq 0 ] && _remote_device_meta_present; then
+      _remote_reapprove_all_check "$cfgf" "$endpoint"
+      case "$_REMOTE_ALL_CHECK" in
+        ok) continue ;;
+        need) need=1 ;;
+        *)
+          echo "== team '$team'"
+          echo "agmsg: could not check whether team '$team' needs approving again (${_REMOTE_ALL_CHECK#unknown:}); nothing was changed for it." >&2
+          failed=$((failed + 1)); failed_teams+=("$team"); n=$((n + 1))
+          continue ;;
+      esac
     fi
     [ "$need" -eq 1 ] || continue
     n=$((n + 1))
@@ -7314,6 +7326,60 @@ _remote_reapprove_all() {
     return 1
   fi
   echo "Every team that needed it is approved again ($n)."
+}
+
+# _remote_reapprove_team_present <data-origin> <team-id> -> 1 only when the server says the team is
+# not there for this machine (404 not_found or 403 other_tenant on its member list); any other
+# answer, a failure to ask included, is 0, so a passing outage never reads as a deleted team.
+_remote_reapprove_team_present() {
+  local resp code rc=0
+  resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-team.XXXXXX")"
+  code="$(_remote_http_get_json_retrying "${1%/}/v1/members" "$2" "$resp" 2>/dev/null)" || code="000"
+  if { [ "$code" = 404 ] && grep -q 'not_found' "$resp" 2>/dev/null; } ||
+     { [ "$code" = 403 ] && grep -q 'other_tenant' "$resp" 2>/dev/null; }; then
+    rc=1
+  fi
+  rm -f "$resp"
+  return "$rc"
+}
+
+# _remote_reapprove_all_check <config-file> <endpoint> -> sets _REMOTE_ALL_CHECK to ok, need, or
+# unknown:<why>. One authenticated read of the team's member list at its data origin asks the
+# server, not this machine's records: a cached token that is still valid says nothing about a
+# machine removed since (an organization reset leaves exactly that). A 401 there exchanges the
+# token once (_remote_http_get_json_retrying), and the exchange records the refusal, which the
+# info read then reports, at the data origin where it was recorded. A team this device cannot
+# reach (404 not_found, 403 other_tenant) needs an approval too; reapprove says why first.
+_REMOTE_ALL_CHECK=""
+_remote_reapprove_all_check() {
+  local cfgf="$1" endpoint="$2" team_id data resp code err refusal state
+  _REMOTE_ALL_CHECK="unknown:no team id on record"
+  team_id="$(_remote_read_config_field "$cfgf" '$.remote_binding.remote_team_id')"
+  case "$team_id" in ''|null) return 0 ;; esac
+  data="$(_remote_endpoint_origin "$endpoint")"
+  resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all.XXXXXX")"
+  err="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all-err.XXXXXX")"
+  refusal="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all-refusal.XXXXXX")"
+  code="$(_REMOTE_AUTH_REFUSAL_FILE="$refusal" _remote_http_get_json_retrying "$data/v1/members" "$team_id" "$resp" 2>"$err")" || code="000"
+  if [ "$code" = 200 ]; then rm -f "$resp" "$err" "$refusal"; _REMOTE_ALL_CHECK=ok; return 0; fi
+  # Only a refusal of this read's credential, returned by the token module just now, marks the team:
+  # a refusal recorded earlier, an unreachable or failing token exchange, an outage, a 5xx or a 429
+  # never starts an approval.
+  state="$(head -n 1 "$refusal" 2>/dev/null || true)"
+  case "$state" in
+    device_revoked|device_expired|device_replaced|grant_missing|unauthenticated|audience_mismatch) _REMOTE_ALL_CHECK=need ;;
+    *)
+      if { [ "$code" = 404 ] && grep -q 'not_found' "$resp" 2>/dev/null; } ||
+         { [ "$code" = 403 ] && grep -q 'other_tenant' "$resp" 2>/dev/null; }; then
+        _REMOTE_ALL_CHECK=need
+      elif [ "$code" = 000 ] && [ -s "$err" ]; then
+        _REMOTE_ALL_CHECK="unknown:$(head -n 1 "$err" | sed 's/^agmsg: //')"
+      else
+        _REMOTE_ALL_CHECK="unknown:the server answered HTTP $code"
+      fi ;;
+  esac
+  rm -f "$resp" "$err" "$refusal"
+  return 0
 }
 
 cmd_reapprove() {
@@ -7430,6 +7496,12 @@ cmd_reapprove() {
       AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" record-data-plane "$origin" "$new_endpoint" >/dev/null 2>&1 || true
       new_device_endpoint="$origin"
     fi
+  fi
+  # The approval stands for the machine; whether the team is still there is asked now, with the new
+  # credential, so a team the server no longer has is said plainly instead of "approved again".
+  if [ -n "$team_id" ] && ! _remote_reapprove_team_present "$new_endpoint" "$team_id"; then
+    echo "agmsg: this machine is approved again on $origin, but team '$team' no longer exists on the server (it may have been removed by an organization reset), so it cannot sync. Its messages stay on this machine, and its binding was left as it was. Connect a new team (remote.sh connect --endpoint $(_remote_endpoint_display "$origin") <new-team>) or pull another (remote.sh pull --endpoint $(_remote_endpoint_display "$origin") <team>)." >&2
+    exit 1
   fi
   if [ "$endpoint" != "$new_endpoint" ] || [ "$device_endpoint" != "$new_device_endpoint" ]; then
     # An address stored with a path is the old form; the server's own address (and,

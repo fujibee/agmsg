@@ -177,6 +177,13 @@ AUTHZ = {"sign_key": "", "device_id": "", "nonces": {}, "tokens": {}, "token_pos
          "last_epoch_sig": ""}
 # MOCK_AUTHZ_TOKEN_REFUSAL=device_revoked|device_expired|grant_missing: /v1/token answers it after verifying.
 AUTHZ_TOKEN_REFUSAL = os.environ.get("MOCK_AUTHZ_TOKEN_REFUSAL", "")
+# GET /_test/revoke-device: the device approved so far is revoked, as a removal or an organization
+# reset does: its tokens stop working at once (a data route answers 401 unauthenticated) and
+# /v1/token answers device_revoked. A device approved afterwards is not affected.
+REVOKED_DEVICES = set()
+# GET /_test/token-status?value=<code>: /v1/token/nonce and /v1/token answer that status with no
+# body until set back to empty (a failing token exchange, not a refusal).
+TOKEN_STATUS = ""
 AUTHZ_AUDIENCE = ""
 
 # Device resume (rc.11): proves a sign key the server already approved and
@@ -763,6 +770,17 @@ class Handler(BaseHTTPRequestHandler):
             FEATURES = [f for f in self.path.partition("?value=")[2].split(",") if f]
             self._send_json(200, {"features": FEATURES})
             return
+        if self.path.startswith("/_test/token-status"):
+            global TOKEN_STATUS
+            TOKEN_STATUS = self.path.partition("?value=")[2]
+            self._send_json(200, {"status": TOKEN_STATUS})
+            return
+        if self.path.startswith("/_test/revoke-device"):
+            sync_shared_device()
+            REVOKED_DEVICES.add(AUTHZ["device_id"])
+            AUTHZ["tokens"].clear()
+            self._send_json(200, {"revoked": AUTHZ["device_id"]})
+            return
         if self.path.startswith("/_test/data-status"):
             value, _, body_kind = self.path.partition("?value=")[2].partition("&body=")
             DATA_STATUS, DATA_BODY = value, body_kind
@@ -1267,6 +1285,9 @@ class Handler(BaseHTTPRequestHandler):
             sync_shared_device()
             self._send_json(200, answer)
             return
+        if self.path in ("/v1/token/nonce", "/v1/token") and TOKEN_STATUS:
+            self._send_raw(int(TOKEN_STATUS), "unavailable")
+            return
         if self.path == "/v1/token/nonce":
             nonce = "mocknonce" + secrets.token_hex(16)
             AUTHZ["nonces"][nonce] = time.time() + 60
@@ -1285,6 +1306,9 @@ class Handler(BaseHTTPRequestHandler):
             nonce = body.get("nonce", "")
             expiry = AUTHZ["nonces"].pop(nonce, 0)
             message = ("agmsg-token-v1\n%s\n%s\n%s" % (body.get("audience", ""), body.get("device_id", ""), nonce)).encode()
+            if body.get("device_id") in REVOKED_DEVICES:
+                self._send_json(401, {"error": "device_revoked"})
+                return
             if (not AUTHZ["approved"]
                     or (body.get("device_id") != AUTHZ["device_id"] and body.get("device_id") not in RESUME_FABRICATED_DEVICE_IDS)
                     or expiry < time.time()

@@ -31,6 +31,8 @@ async function approvalServer(t, { codeStatus = 200, codeBody, features = ['devi
         if (seen.poll === 1) return send(400, { error: 'authorization_pending' });
         return send(200, { device_id: 'dev-new', nonce: 'nonce-1' });
       }
+      // The team's member list, which reapprove reads after an approval to see the team is there.
+      if (req.url === '/v1/members') return send(200, { members: [] });
       return send(404, { error: 'not_found' });
     });
   });
