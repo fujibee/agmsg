@@ -462,7 +462,7 @@ test('session-start under agmsgd mode starts agmsgd again when it was turned on 
   const marker = path.join(root, 'started');
   const stub = path.join(root, 'start-stub.sh');
   writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
-  const run = () => spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_DAEMON_START: stub }), encoding: 'utf8' });
+  const run = () => spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_SESSION_DAEMON_START: stub }), encoding: 'utf8' });
   const first = run();
   assert.match(first.stdout, /agmsgd was not running; it is being started now/);
   assert.match(first.stdout, /agmsg daemon enable/);
@@ -481,9 +481,22 @@ test('session-start under agmsgd mode leaves agmsgd that was turned off, or neve
   writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
   for (const desired of ['off', 'unset']) {
     writeDaemonState(root, desired, 'none');
-    const out = spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_DAEMON_START: stub }), encoding: 'utf8' });
+    const out = spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_SESSION_DAEMON_START: stub }), encoding: 'utf8' });
     assert.match(out.stdout, /sync mode is agmsgd but agmsgd is not running/, desired);
   }
+  spawnSync('sleep', ['0.5']);
+  assert.equal(existsSync(marker), false, 'nothing was started');
+});
+
+test('session-start under agmsgd mode does not call a state it cannot read down, and starts nothing for it', (t) => {
+  const root = install(t, 'agmsgd');
+  writeDaemonState(root, 'on', 'none');
+  const marker = path.join(root, 'started');
+  const stub = path.join(root, 'start-stub.sh');
+  writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
+  const out = spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`],
+    { env: cleanEnv({ AGMSG_TEST_SESSION_DAEMON_START: stub, AGMSG_TEST_SESSION_DAEMON_HEALTH: 'unchecked' }), encoding: 'utf8' });
+  assert.doesNotMatch(out.stdout, /being started|not running/);
   spawnSync('sleep', ['0.5']);
   assert.equal(existsSync(marker), false, 'nothing was started');
 });
