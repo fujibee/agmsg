@@ -15,7 +15,8 @@ every later call reads that record. The device-approval login then sends the
 marker id `dots` (both readers, `lib/env-markers.sh` and `device-token.mjs`,
 read the same record line in `drivers/env-markers.conf`). It is a claim, like
 every marker. A start text without the line records nothing, and the server
-decides how to count the machine. An update keeps the record; an uninstall
+decides how to count the machine. An update keeps the record, and an update
+with `--terminal dots` writes it on an install that has none; an uninstall
 removes it; the record travels in the backup bundle, so a restored computer
 keeps it.
 

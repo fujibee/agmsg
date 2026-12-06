@@ -1604,7 +1604,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --locator <id>    On a Claude Duet container: the backup locator (16 hex) printed by the first backup;"
       echo "                    a rebuilt container passes it to restore that backup"
       echo "  --terminal <name> Record the host terminal this install runs on (a host driver such as dots),"
-      echo "                    for an environment that shows no marker of its own"
+      echo "                    for an environment that shows no marker of its own (with --update too)"
       echo "  --update          Update skill scripts only (preserve DB and teams)"
       echo "  --recover <id>    Clear a verified incomplete operation, then continue this install"
       echo ""
@@ -2055,7 +2055,18 @@ $_agmsg_running_team"
   fi
   # An install from before the host record existed never wrote it: write it now (a
   # host terminal only; nothing elsewhere), so what follows reads the same record.
-  bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
+  # --terminal <name> on an update records that name, as on an install: a host that
+  # shows nothing of itself (a Dot) gets its record without a reinstall. A name that
+  # cannot be recorded is said, never dropped silently.
+  if [ -n "$INSTALL_TERMINAL_NAME" ]; then
+    if bash "$SKILL_DIR/scripts/terminal-record.sh" set "$INSTALL_TERMINAL_NAME" >/dev/null 2>&1; then
+      echo "  ✓ recorded '$INSTALL_TERMINAL_NAME' as this install's terminal"
+    else
+      echo "  ! could not record '$INSTALL_TERMINAL_NAME' as this install's terminal (no host terminal driver of that name); the record is unchanged" >&2
+    fi
+  else
+    bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
+  fi
   # Refresh the Muse runtime hook on an update too (owner-checked; no-op elsewhere).
   if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
     agmsg_install_muse_hook "$SKILL_DIR"

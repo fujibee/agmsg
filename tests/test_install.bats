@@ -1725,6 +1725,26 @@ _markers_of() {   # <skill dir> -> "<bash reader>|<node reader>"
   [ "$(_markers_of "$SK")" = "dots,|dots," ]
 }
 
+@test "install --update --terminal dots: an install with no record gets it from the update, and both marker readers say dots" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/install-terminal" ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update --terminal dots
+  [ "$status" -eq 0 ]
+  grep -q "recorded 'dots' as this install's terminal" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+}
+
+@test "install --update --terminal: a name that is not a host terminal driver is said, and the record is unchanged" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update --terminal tmux
+  [ "$status" -eq 0 ]
+  grep -q "could not record 'tmux'" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+}
+
 @test "install --terminal: a name that is not a host terminal driver is said and not recorded" {
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal nonesuch
   [ "$status" -eq 0 ]

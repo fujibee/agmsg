@@ -3531,8 +3531,10 @@ _remote_record_ca_paths() {
 # pulls a team then syncs it without one more command. Started once, as `agmsg daemon start` does;
 # keeping it across a restart stays `agmsg daemon enable` (said once, when it was not running).
 # AGMSG_TEST_DAEMON_HEALTH (and AGMSG_TEST_DAEMON_START=ok|fail, AGMSG_TEST_DAEMON_START_ERROR) exist only so tests need no daemon; not user settings.
+# A second argument "quiet" leaves out the line for an agmsgd that is already running (reapprove:
+# its set-endpoint step may have said it already, and the approval line says what happened).
 _remote_agmsgd_ensure_running() {
-  local team="$1" health="${AGMSG_TEST_DAEMON_HEALTH:-}"
+  local team="$1" quiet="${2:-}" health="${AGMSG_TEST_DAEMON_HEALTH:-}"
   if [ -z "$health" ]; then
     # shellcheck source=lib/daemon-state.sh
     . "$SCRIPT_DIR/lib/daemon-state.sh"
@@ -3540,7 +3542,7 @@ _remote_agmsgd_ensure_running() {
     health="${AGMSGD_HEALTH:-unknown}"
   fi
   if [ "$health" = ready ]; then
-    echo "agmsg: sync mode is agmsgd, so agmsgd runs the engine for '$team'; nothing was started here." >&2
+    [ "$quiet" = quiet ] || echo "agmsg: sync mode is agmsgd, so agmsgd runs the engine for '$team'; nothing was started here." >&2
     return 0
   fi
   local started=0 start_error=""
@@ -7451,7 +7453,7 @@ _remote_reapprove_resume_sync() {
   local team="$1"
   [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
   if [ "$(_remote_sync_mode)" = agmsgd ]; then
-    _remote_agmsgd_ensure_running "$team"
+    _remote_agmsgd_ensure_running "$team" quiet
     return 0
   fi
   [ "${AGMSG_TEST_REAPPROVE_NO_ENGINE:-}" = 1 ] && return 0

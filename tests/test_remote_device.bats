@@ -989,6 +989,21 @@ STUB
   has "$output" "No team of this install needs approving again."
 }
 
+@test "device reapprove: under agmsgd mode with agmsgd running, the resume step adds no 'nothing was started here' line (set-endpoint's restart may say it once)" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine
+  local f="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq --arg e "$SYNC_ENDPOINT/t/agsy_00000000_secretsecrettestteam" '.remote_binding.endpoint = $e | del(.remote_binding.device_endpoint)' "$f" > "$f.new"
+  mv "$f.new" "$f"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=ready run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "uses this machine's existing approval"
+  [ "$(grep -c "nothing was started here" <<<"$output" || true)" -eq 0 ]
+}
+
 @test "device reapprove: in standalone mode the team's engine is started again after the approval" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
