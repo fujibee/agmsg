@@ -204,19 +204,25 @@ async function dataPlaneRoutes(
     }
   });
 
-  // The claim generation a fronting gateway sends: parsed once here, and kept
-  // for the whole request (every query it makes) by running the rest of the
-  // request inside the store. A callback hook, because only that form can hand
-  // the continuation to the store. No header: nothing changes.
+  // The claim generation a fronting gateway sends. It is parsed once, in
+  // onRequest, so a malformed value is refused before anything else; it is then
+  // kept for the whole handler (every query it makes) by entering the store in
+  // preHandler, AFTER the body has been parsed, so it does not depend on the
+  // async context surviving the request stream's events. Callback hooks, because
+  // only that form can hand the continuation to the store. No header: nothing
+  // changes.
+  const claimGenerations = new WeakMap<FastifyRequest, string | null>();
   app.addHook("onRequest", (request, _reply, done) => {
-    let generation: string | null;
     try {
-      generation = parseClaimGeneration(request.headers[CLAIM_GENERATION_HEADER]);
+      claimGenerations.set(request, parseClaimGeneration(request.headers[CLAIM_GENERATION_HEADER]));
     } catch (error) {
       done(error as Error);
       return;
     }
-    withClaimGeneration(generation, done);
+    done();
+  });
+  app.addHook("preHandler", (request, _reply, done) => {
+    withClaimGeneration(claimGenerations.get(request) ?? null, done);
   });
 
   app.addHook("onSend", async (_request, reply, payload) => {

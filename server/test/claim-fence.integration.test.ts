@@ -273,6 +273,44 @@ describeDatabase("claim-generation fence", () => {
     });
   });
 
+  describe("on a real socket", () => {
+    // light-my-request hands the body over differently from a real connection;
+    // the fence must hold on the real transport too, or it is off where it matters.
+    const teamId = teamIdFor(30);
+    let base_url = "";
+    beforeAll(async () => {
+      expect((await connect(teamId, GEN_B)).statusCode).toBe(200);
+      base_url = await app.listen({ host: "127.0.0.1", port: 0 });
+    });
+    const post = (path: string, body: unknown, generation: string | null) => fetch(`${base_url}${path}`, {
+      method: "POST",
+      headers: { ...base, "agmsg-team-id": teamId, ...(generation === null ? {} : { "agmsg-claim-generation": generation }) },
+      body: JSON.stringify(body),
+    });
+    const messageBody = { messages: [{ id: randomUUID(), envelope: { v: 1, cipher: "none", key_id: null, blob: "aGVsbG8=" } }] };
+    const writes = [
+      ["/v1/messages", messageBody],
+      ["/v1/read-state/sync", { updates: [], page_after: null, page_limit: 10 }],
+      ["/v1/roster-snapshot", { sequence: "5", epoch: 0, blob: "c2VhbGVkLXJvc3Rlci12MQ==" }],
+    ] as const;
+    for (const [path, body] of writes) {
+      it(`POST ${path} with another generation is 409 and writes nothing; the current one and none pass`, async () => {
+        const before = await counts(teamId);
+        const refused = await post(path, body, GEN_A);
+        expect(refused.status).toBe(409);
+        expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("claim-generation-mismatch");
+        expect(await counts(teamId)).toEqual(before);
+        expect((await post(path, body, GEN_B)).status).toBe(200);
+        expect((await post(path, body, null)).status).toBe(200);
+      });
+    }
+    it("a GET with another generation is 409 on the real socket too", async () => {
+      const response = await fetch(`${base_url}/v1/messages?after=0`,
+        { headers: { ...base, "agmsg-team-id": teamId, "agmsg-claim-generation": GEN_A } });
+      expect(response.status).toBe(409);
+    });
+  });
+
   it("health lists claim-fence in the accounts profile only", async () => {
     // Open profile (this app): nothing is advertised.
     const health = await app.inject({ method: "GET", url: "/v1/health", headers: base });
