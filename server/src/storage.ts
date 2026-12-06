@@ -16,6 +16,7 @@ import { limitReached, limitsCapability, NO_LIMITS, type Limits } from "./limits
 // fixed key; nothing else in this server takes advisory locks).
 const TEAMS_LIMIT_LOCK = 4120300147;
 import { assertNotFenced } from "./fence.js";
+import { assertRowGeneration, claimMismatch, currentClaimGeneration, isReleased, lockTeamClaim } from "./claim-fence.js";
 
 type TeamRow = {
   team_id: string;
@@ -29,6 +30,8 @@ type TeamRow = {
   members_revision: string;
   // Null until a machine declares it. Not the same as 'none'.
   cipher_profile: string | null;
+  // The claim generation the row was created under; null when it carried none.
+  claim_generation: string | null;
 };
 
 type LiveMessageRow = {
@@ -79,11 +82,16 @@ async function teamRow(
     `SELECT team_id::text, team_name, current_seq::text, min_available_seq::text,
             policy_revision::text, accepted_envelope_versions,
             write_allowed_ciphers, max_blob_bytes, members_revision::text,
-            cipher_profile
+            cipher_profile, claim_generation::text
        FROM teams WHERE team_id = $1${lock ? " FOR UPDATE" : ""}`,
     [id],
   );
-  return result.rows[0];
+  const row = result.rows[0];
+  // Every path that reaches a team by id comes through here, inside its own
+  // transaction (and under the row lock when it writes), so a request that
+  // carries a claim generation is compared with the row it is about to use.
+  if (row) await assertRowGeneration(client, row.claim_generation, () => serverInstanceId(client), id, lock);
+  return row;
 }
 
 function common(serverId: string, team: TeamRow): Record<string, unknown> {
@@ -891,8 +899,21 @@ export async function connectTeam(
   features: readonly string[] = [],
   limits: Limits = NO_LIMITS,
 ): Promise<Record<string, unknown>> {
-  return inTransaction(pool, async (client) => {
+  // A repeat connect that stamped an unstamped row must commit the stamp and
+  // then refuse; throwing inside the transaction would roll the stamp back.
+  const outcome = await inTransaction(pool, async (client) => {
       const serverId = await serverInstanceId(client);
+      // A connect that carries a claim generation is ordered against the
+      // release's purge by one per-team lock, and refused when a release
+      // already covers its generation: the team is not created, nothing is
+      // written. A connect without one skips this and behaves as before.
+      const claim = currentClaimGeneration();
+      if (claim !== null) {
+        await lockTeamClaim(client, input.team_id);
+        if (await isReleased(client, input.team_id, claim)) {
+          throw claimMismatch("released", serverId, input.team_id);
+        }
+      }
       // Two connects for different teams must not both pass a count that only one
       // fits under, so with a limit the check and the insert are serialized on one
       // lock that the commit releases.
@@ -914,13 +935,13 @@ export async function connectTeam(
       const inserted = await client.query(
         `INSERT INTO teams
          (team_id, team_name, members_revision,
-          accepted_envelope_versions, write_allowed_ciphers, cipher_profile)
-       VALUES ($1, $2, 0, ARRAY[1], ARRAY['none', 'age-v1']::TEXT[], $3)
+          accepted_envelope_versions, write_allowed_ciphers, cipher_profile, claim_generation)
+       VALUES ($1, $2, 0, ARRAY[1], ARRAY['none', 'age-v1']::TEXT[], $3, $4)
        ON CONFLICT (team_id) DO NOTHING`,
         // A client that sends no declaration leaves NULL. Nothing stands in for
         // it: an absent declaration and a declared 'none' are different facts,
         // and only one of them is safe to act on.
-        [input.team_id, input.team_name, input.cipher_profile ?? null],
+        [input.team_id, input.team_name, input.cipher_profile ?? null, claim],
       );
       // A repeat connect writes NOTHING, including no declaration. This route
       // carries no credential, and its safety rests on exactly that: knowing a
@@ -933,6 +954,25 @@ export async function connectTeam(
       // Refused as a uniqueness conflict, the same reason git refuses a
       // non-fast-forward push — not an authorization decision.
       if (inserted.rowCount === 0) {
+        // The team exists. A connect from another claim of it is told so in
+        // its own words, not as a repeat of its own connect.
+        if (claim !== null) {
+          // Under the row lock, so a write that stamps another generation
+          // between this read and the stamp below cannot be overwritten.
+          const held = await client.query<{ claim_generation: string | null }>(
+            "SELECT claim_generation::text FROM teams WHERE team_id = $1 FOR UPDATE", [input.team_id]);
+          const stored = held.rows[0]?.claim_generation;
+          // A row made before the fence (no generation stored) takes this
+          // claim's; another claim's generation is refused.
+          if (stored !== null && stored !== undefined && BigInt(stored) !== BigInt(claim)) {
+            throw claimMismatch("row", serverId, input.team_id);
+          }
+          if (stored === null || stored === undefined) {
+            await client.query(
+              "UPDATE teams SET claim_generation = $2 WHERE team_id = $1 AND claim_generation IS NULL", [input.team_id, claim]);
+            return { repeatOf: serverId };
+          }
+        }
         throw new ProtocolError(
           409,
           "team-already-exists",
@@ -975,6 +1015,16 @@ export async function connectTeam(
       }
     return capabilitySnapshot(client, input.team_id, false, features, limits);
   });
+  if ("repeatOf" in outcome && typeof outcome.repeatOf === "string" && Object.keys(outcome).length === 1) {
+    throw new ProtocolError(
+      409,
+      "team-already-exists",
+      "a team with this id is already registered",
+      { team_id: input.team_id },
+      { serverInstanceId: outcome.repeatOf, teamId: input.team_id },
+    );
+  }
+  return outcome;
 }
 
 async function roster(

@@ -11,6 +11,7 @@ import { ZodError, z } from "zod";
 import { originFeatures, teamFeatures } from "./accounts/features.js";
 import { registerDeviceRoutes } from "./accounts/routes.js";
 import { registerBearerScope } from "./accounts/scope.js";
+import { CLAIM_GENERATION_HEADER, parseClaimGeneration, withClaimGeneration } from "./claim-fence.js";
 import type { Config } from "./config.js";
 import type { EscrowBackend } from "./escrow.js";
 import { limitsFor } from "./limits.js";
@@ -201,6 +202,27 @@ async function dataPlaneRoutes(
         "Content-Encoding must be identity",
       );
     }
+  });
+
+  // The claim generation a fronting gateway sends. It is parsed once, in
+  // onRequest, so a malformed value is refused before anything else; it is then
+  // kept for the whole handler (every query it makes) by entering the store in
+  // preHandler, AFTER the body has been parsed, so it does not depend on the
+  // async context surviving the request stream's events. Callback hooks, because
+  // only that form can hand the continuation to the store. No header: nothing
+  // changes.
+  const claimGenerations = new WeakMap<FastifyRequest, string | null>();
+  app.addHook("onRequest", (request, _reply, done) => {
+    try {
+      claimGenerations.set(request, parseClaimGeneration(request.headers[CLAIM_GENERATION_HEADER]));
+    } catch (error) {
+      done(error as Error);
+      return;
+    }
+    done();
+  });
+  app.addHook("preHandler", (request, _reply, done) => {
+    withClaimGeneration(claimGenerations.get(request) ?? null, done);
   });
 
   app.addHook("onSend", async (_request, reply, payload) => {

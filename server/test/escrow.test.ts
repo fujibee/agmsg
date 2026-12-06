@@ -82,9 +82,9 @@ describe("key-escrow feature", () => {
     expect(teamFeatures("accounts", "none")).not.toContain("key-escrow");
     expect(teamFeatures("accounts")).not.toContain("key-escrow");
     expect(teamFeatures("open", "keyfile")).toEqual(["roster-snapshot", "unlisted-member-read-state"]);
-    expect(originFeatures("accounts", "keyfile")).toEqual(["device-approval", "env-markers", "key-escrow"]);
-    expect(originFeatures("accounts", "none")).toEqual(["device-approval", "env-markers"]);
-    expect(originFeatures("accounts")).toEqual(["device-approval", "env-markers"]);
-    expect(originFeatures("open", "keyfile")).toEqual([]);
+    expect(originFeatures("accounts", "keyfile")).toEqual(["device-approval", "env-markers", "key-escrow", "claim-fence"]);
+    expect(originFeatures("accounts", "none")).toEqual(["device-approval", "env-markers", "claim-fence"]);
+    expect(originFeatures("accounts")).toEqual(["device-approval", "env-markers", "claim-fence"]);
+    expect(originFeatures("open", "keyfile")).toEqual(["claim-fence"]);
   });
 });

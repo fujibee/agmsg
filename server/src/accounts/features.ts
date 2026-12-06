@@ -17,10 +17,14 @@ export function originFeatures(
   profile: Profile,
   escrowBackend: EscrowBackendName = "none",
 ): string[] {
-  if (profile !== "accounts") return [];
+  // claim-fence: this server compares Agmsg-Claim-Generation when a fronting
+  // gateway sends it, so the gateway can tell it from a core that would ignore
+  // the header. It does not depend on the profile: a gateway may front the open
+  // profile.
+  if (profile !== "accounts") return ["claim-fence"];
   return escrowBackend === "none"
-    ? ["device-approval", "env-markers"]
-    : ["device-approval", "env-markers", "key-escrow"];
+    ? ["device-approval", "env-markers", "claim-fence"]
+    : ["device-approval", "env-markers", "key-escrow", "claim-fence"];
 }
 
 // Team-level: from authenticated GET /v1/capabilities, after connect.

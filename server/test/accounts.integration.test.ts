@@ -91,10 +91,10 @@ describeDatabase("accounts profile", () => {
       await app.close();
     });
 
-    it("lists no origin features on health, and only roster-snapshot on capabilities", async () => {
+    it("lists only claim-fence as an origin feature on health, and only roster-snapshot on capabilities", async () => {
       const app = withBearer(createApp(pool, config("open")));
       await app.ready();
-      expect((await app.inject({ method: "GET", url: "/v1/health" })).json().features).toEqual([]);
+      expect((await app.inject({ method: "GET", url: "/v1/health" })).json().features).toEqual(["claim-fence"]);
       const caps = await app.inject({
         method: "GET", url: "/v1/capabilities", headers: { ...wire, "agmsg-team-id": teamA },
       });
@@ -118,7 +118,7 @@ describeDatabase("accounts profile", () => {
     it("answers health at the origin with the origin features, no credential needed", async () => {
       const response = await app.inject({ method: "GET", url: "/v1/health" });
       expect(response.statusCode).toBe(200);
-      expect(response.json().features).toEqual(["device-approval", "env-markers"]);
+      expect(response.json().features).toEqual(["device-approval", "env-markers", "claim-fence"]);
       expect(response.headers["agmsg-protocol-version"]).toBe("1");
     });
 
@@ -127,7 +127,7 @@ describeDatabase("accounts profile", () => {
       await escrowed.ready();
       try {
         const response = await escrowed.inject({ method: "GET", url: "/v1/health" });
-        expect(response.json().features).toEqual(["device-approval", "env-markers", "key-escrow"]);
+        expect(response.json().features).toEqual(["device-approval", "env-markers", "key-escrow", "claim-fence"]);
       } finally {
         await escrowed.close();
       }
