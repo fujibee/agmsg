@@ -957,8 +957,10 @@ export async function connectTeam(
         // The team exists. A connect from another claim of it is told so in
         // its own words, not as a repeat of its own connect.
         if (claim !== null) {
+          // Under the row lock, so a write that stamps another generation
+          // between this read and the stamp below cannot be overwritten.
           const held = await client.query<{ claim_generation: string | null }>(
-            "SELECT claim_generation::text FROM teams WHERE team_id = $1", [input.team_id]);
+            "SELECT claim_generation::text FROM teams WHERE team_id = $1 FOR UPDATE", [input.team_id]);
           const stored = held.rows[0]?.claim_generation;
           // A row made before the fence (no generation stored) takes this
           // claim's; another claim's generation is refused.

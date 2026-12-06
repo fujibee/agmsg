@@ -13,7 +13,7 @@ import { ProtocolError } from "./errors.js";
 //
 // The refusal is always 409 `claim-generation-mismatch` with nothing written.
 // `details.reason` says which fence stopped it:
-//   "row"      the team row exists with another generation (or none stored);
+//   "row"      the team row exists with another generation;
 //   "released" a release tombstone covers the generation, so the team may not
 //              be created by that claim any more.
 // Recovery is a fresh connect by the new claim; there is nothing to retry with

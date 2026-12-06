@@ -85,6 +85,6 @@ describe("key-escrow feature", () => {
     expect(originFeatures("accounts", "keyfile")).toEqual(["device-approval", "env-markers", "key-escrow", "claim-fence"]);
     expect(originFeatures("accounts", "none")).toEqual(["device-approval", "env-markers", "claim-fence"]);
     expect(originFeatures("accounts")).toEqual(["device-approval", "env-markers", "claim-fence"]);
-    expect(originFeatures("open", "keyfile")).toEqual([]);
+    expect(originFeatures("open", "keyfile")).toEqual(["claim-fence"]);
   });
 });

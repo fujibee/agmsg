@@ -91,10 +91,10 @@ describeDatabase("accounts profile", () => {
       await app.close();
     });
 
-    it("lists no origin features on health, and only roster-snapshot on capabilities", async () => {
+    it("lists only claim-fence as an origin feature on health, and only roster-snapshot on capabilities", async () => {
       const app = withBearer(createApp(pool, config("open")));
       await app.ready();
-      expect((await app.inject({ method: "GET", url: "/v1/health" })).json().features).toEqual([]);
+      expect((await app.inject({ method: "GET", url: "/v1/health" })).json().features).toEqual(["claim-fence"]);
       const caps = await app.inject({
         method: "GET", url: "/v1/capabilities", headers: { ...wire, "agmsg-team-id": teamA },
       });

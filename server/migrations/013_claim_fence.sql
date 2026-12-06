@@ -7,8 +7,10 @@
 -- write into a team a newer claim created.
 --
 -- NULL means the row was made without a generation (a direct client, or before
--- this migration). A request that carries a generation is refused against such
--- a row; a request without one behaves exactly as before.
+-- this migration). A request that carries a generation is accepted against such
+-- a row, and a write on it (or a repeat connect) stores that generation, so the
+-- row is held to that claim from then on; a request without one behaves
+-- exactly as before.
 ALTER TABLE teams ADD COLUMN IF NOT EXISTS claim_generation NUMERIC(20, 0);
 
 -- One row per released team id: the highest generation ever released for it.

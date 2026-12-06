@@ -2,7 +2,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
+import { generateX25519Identity, identityToRecipient } from "age-encryption";
 import { recordRelease } from "../src/claim-fence.js";
+import { createKeyfileBackend } from "../src/escrow.js";
+import { insertBearerDevice, signedEpochBody, withBearer } from "./helpers/bearer.js";
 import { migrate } from "../src/db.js";
 import { inTransaction } from "../src/db.js";
 import { testConfig } from "./helpers/config.js";
@@ -311,9 +314,93 @@ describeDatabase("claim-generation fence", () => {
     });
   });
 
-  it("health lists claim-fence in the accounts profile only", async () => {
-    // Open profile (this app): nothing is advertised.
-    const health = await app.inject({ method: "GET", url: "/v1/health", headers: base });
-    expect(health.json().features ?? []).not.toContain("claim-fence");
+  it("a repeat connect that read an unstamped row waits for a write that stamps another generation, then refuses", async () => {
+    const teamId = teamIdFor(7);
+    expect((await connect(teamId)).statusCode).toBe(200);
+    const writer = await pool.connect();
+    try {
+      await writer.query("BEGIN");
+      await writer.query("SELECT 1 FROM teams WHERE team_id = $1 FOR UPDATE", [teamId]);
+      await writer.query("UPDATE teams SET claim_generation = $2 WHERE team_id = $1 AND claim_generation IS NULL", [teamId, GEN_A]);
+      const repeat = connect(teamId, GEN_B);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await writer.query("COMMIT");
+      const response = await repeat;
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error).toMatchObject({ code: "claim-generation-mismatch", details: { reason: "row" } });
+      expect(await storedGeneration(teamId)).toBe(GEN_A);
+    } finally { writer.release(); }
+  });
+
+  it("both profiles list claim-fence in the origin features of health", async () => {
+    const open = await app.inject({ method: "GET", url: "/v1/health", headers: base });
+    expect(open.json().features).toEqual(["claim-fence"]);
+    const accounts = withBearer(createApp(pool, testConfig({
+      profile: "accounts", ownerSecret: "0123456789abcdef0123456789abcdef",
+      publicUrl: "https://agmsg.test", databaseUrl: databaseUrl ?? "", port: 8790,
+    })));
+    await accounts.ready();
+    try {
+      const response = await accounts.inject({ method: "GET", url: "/v1/health" });
+      expect(response.json().features).toContain("claim-fence");
+    } finally { await accounts.close(); }
+  });
+
+  describe("key routes behind a bearer token", () => {
+    const keyTeam = teamIdFor(40);
+    const backend = createKeyfileBackend(randomBytes(32));
+    let keyApp: ReturnType<typeof createApp>;
+    let device: { secret: string };
+    const wire = { "agmsg-protocol-version": "1" };
+
+    beforeAll(async () => {
+      expect((await connect(keyTeam, GEN_B)).statusCode).toBe(200);
+      const deviceIdentity = await generateX25519Identity();
+      device = await insertBearerDevice(pool, {
+        teamId: keyTeam, name: "key-device", deviceType: "claude-code", active: true,
+        devicePubkey: await identityToRecipient(deviceIdentity),
+      });
+      keyApp = withBearer(createApp(pool, testConfig({
+        profile: "accounts", ownerSecret: "0123456789abcdef0123456789abcdef",
+        publicUrl: "https://agmsg.test", databaseUrl: databaseUrl ?? "", port: 8791,
+      }), { escrow: backend }));
+      await keyApp.ready();
+    });
+    afterAll(async () => { await keyApp?.close(); });
+
+    const epochRows = async () =>
+      Number((await pool.query<{ n: string }>("SELECT count(*)::text AS n FROM team_key_epochs WHERE team_id = $1", [keyTeam])).rows[0]!.n);
+
+    it("POST keys/epochs and GET keys/bundle with another generation are 409 and write nothing; the current one passes", async () => {
+      const identity = await generateX25519Identity();
+      const recipient = await identityToRecipient(identity);
+      const keyId = `k1-${randomBytes(3).toString("hex")}`;
+      const epoch = { epoch: 1, key_id: keyId, identity, recipient, snapshot: {
+        profile: "age-v1", team_id: keyTeam, epoch_revision: "0", writer_generation: "0", authorized_writers: [keyId],
+        previous_snapshot_sha256: null,
+        history: [{ epoch_revision: "0", effective_from_seq: "1", cipher: "age-v1", key_id: keyId, recipients: [recipient] }],
+      } };
+      const send = (generation: string | null) => keyApp.inject({
+        method: "POST", url: `/t/${device.secret}/v1/keys/epochs`,
+        headers: { ...wire, "content-type": "application/json", ...(generation === null ? {} : { "agmsg-claim-generation": generation }) },
+        payload: signedEpochBody(device.secret, epoch),
+      });
+      const refused = await send(GEN_A);
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().error).toMatchObject({ code: "claim-generation-mismatch", details: { reason: "row" } });
+      expect(await epochRows()).toBe(0);
+      const bundle = (generation: string) => keyApp.inject({
+        method: "GET", url: `/t/${device.secret}/v1/keys/bundle`,
+        headers: { ...wire, "agmsg-claim-generation": generation },
+      });
+      const staleBundle = await bundle(GEN_A);
+      expect(staleBundle.statusCode).toBe(409);
+      expect(staleBundle.json().error.code).toBe("claim-generation-mismatch");
+      // The current generation reaches the route's own answer, not the fence.
+      expect((await send(GEN_B)).statusCode).toBe(201);
+      expect(await epochRows()).toBe(1);
+      expect((await bundle(GEN_B)).statusCode).toBe(200);
+      expect((await bundle(GEN_C)).statusCode).toBe(409);
+    });
   });
 });
