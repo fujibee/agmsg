@@ -4202,6 +4202,36 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
 }
 
+@test "remote connect under agmsgd mode says why agmsgd could not be started" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=stopped AGMSG_TEST_DAEMON_START=fail \
+    AGMSG_TEST_DAEMON_START_ERROR='agmsg daemon start: no usable Node found (need >= 22.13.0 with node:sqlite), so agmsgd cannot start.' \
+    run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "so 'testteam' is not syncing" <<<"$output"
+  grep -qF "  why: agmsg daemon start: no usable Node found (need >= 22.13.0 with node:sqlite)" <<<"$output"
+}
+
+@test "remote sync start under agmsgd mode says why agmsgd cannot run here" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_OFFER='agmsgd=unavailable reason=agmsgd needs Node 22.13 or newer with node:sqlite, and none was found' \
+    run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -ne 0 ]
+  grep -qF "agmsgd is not running, so agmsgd is not syncing team 'testteam'." <<<"$output"
+  grep -qF "remote.sh sync mode standalone" <<<"$output"
+  grep -qF "  why: agmsgd needs Node 22.13 or newer with node:sqlite, and none was found" <<<"$output"
+}
+
+@test "remote sync start under agmsgd mode adds no reason when agmsgd could run" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_OFFER='agmsgd=available' run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -ne 0 ]
+  refute grep -qF "  why:" <<<"$output"
+}
+
 @test "remote connect under agmsgd mode with agmsgd running starts nothing here" {
   mkdir -p "$TEST_SKILL_DIR/run"
   printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"

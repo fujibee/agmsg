@@ -62,6 +62,8 @@ source "$SCRIPT_DIR/lib/operator-guidance.sh"
 source "$SCRIPT_DIR/lib/shquote.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/require-python3.sh"
+# shellcheck source=lib/require-jq.sh
+source "$SCRIPT_DIR/lib/require-jq.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/node.sh"
 source "$SCRIPT_DIR/lib/age.sh"
@@ -3491,7 +3493,7 @@ _remote_record_ca_paths() {
 # makes sure agmsgd runs, the way an earlier agmsg started the engine itself: a fresh install that
 # pulls a team then syncs it without one more command. Started once, as `agmsg daemon start` does;
 # keeping it across a restart stays `agmsg daemon enable` (said once, when it was not running).
-# AGMSG_TEST_DAEMON_HEALTH (and AGMSG_TEST_DAEMON_START=ok|fail) exist only so tests need no daemon.
+# AGMSG_TEST_DAEMON_HEALTH (and AGMSG_TEST_DAEMON_START=ok|fail, AGMSG_TEST_DAEMON_START_ERROR) exist only so tests need no daemon; not user settings.
 _remote_agmsgd_ensure_running() {
   local team="$1" health="${AGMSG_TEST_DAEMON_HEALTH:-}"
   if [ -z "$health" ]; then
@@ -3504,16 +3506,21 @@ _remote_agmsgd_ensure_running() {
     echo "agmsg: sync mode is agmsgd, so agmsgd runs the engine for '$team'; nothing was started here." >&2
     return 0
   fi
-  local started=0
+  local started=0 start_error=""
   if [ -n "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
     [ "${AGMSG_TEST_DAEMON_START:-ok}" = ok ] && started=1
-  elif bash "$SCRIPT_DIR/agmsg" daemon start >/dev/null 2>&1; then
+    start_error="${AGMSG_TEST_DAEMON_START_ERROR:-}"
+  elif start_error="$(bash "$SCRIPT_DIR/agmsg" daemon start 2>&1 >/dev/null)"; then
     started=1
   fi
   if [ "$started" -eq 1 ]; then
     echo "agmsg: agmsgd was not running; it is started now and runs the engine for '$team'. To keep it running after a restart: agmsg daemon enable" >&2
   else
     echo "agmsg: sync mode is agmsgd, but agmsgd is not running and could not be started, so '$team' is not syncing. Start it: agmsg daemon start (or run the engine without it: remote.sh sync mode standalone)" >&2
+    # Why it could not start, in agmsgd's own words: an old Node names the
+    # version it needs there. Without this line the reason only appeared when
+    # the user ran `agmsg daemon start` by hand.
+    [ -z "$start_error" ] || printf '%s\n' "$start_error" | head -n 1 | sed 's/^/  why: /' >&2
   fi
   return 0
 }
@@ -4444,6 +4451,7 @@ cmd_connect() {
   [ "$engine_started" -eq 1 ] || engine_note=" The sync engine did not start; the reason is on stderr."
   [ -z "$fetch_note" ] || engine_note="$fetch_note"
   echo "Connected: team '$team'$server_side ($connection_security).$engine_note"
+  agmsg_note_jq "$team"
   # Carrying the snapshot and key by hand is the plain install's answer to
   # getting a second machine in. A larger tool may have a ceremony for exactly
   # that, and this line would talk its operator out of it -- into doing by hand
@@ -5295,7 +5303,21 @@ _remote_sync_view() {
   agmsg_validate_team_name "$team" || exit 1
   case "$action" in start|restart|request-restart) _remote_record_ca_paths "$team" ;; esac
   node_bin="$(agmsg_resolve_node)"
-  "$node_bin" "$SCRIPT_DIR/internal/sync-view.mjs" "$action" "$team"
+  local rc=0
+  "$node_bin" "$SCRIPT_DIR/internal/sync-view.mjs" "$action" "$team" || rc=$?
+  # The view says agmsgd is not running; when agmsgd cannot run here at all (an
+  # old Node, no user services), say why, so `agmsg daemon start` is not the
+  # first place the reason shows up. Read-only, and only on this failure.
+  if [ "$rc" -ne 0 ] && { [ "$action" = start ] || [ "$action" = restart ]; }; then
+    local offer
+    # AGMSG_TEST_DAEMON_OFFER: test-only, so a test needs no daemon; not a user setting.
+    offer="${AGMSG_TEST_DAEMON_OFFER:-$(bash "$SCRIPT_DIR/agmsg" daemon offer claude-code 2>/dev/null | head -n 1)}"
+    case "$offer" in
+      agmsgd=unavailable\ reason=*|agmsgd=not-running\ reason=*)
+        echo "  why: ${offer#* reason=}" >&2 ;;
+    esac
+  fi
+  return "$rc"
 }
 
 # ---- hand-over of a running engine to agmsgd ---------------------------------------
@@ -5524,6 +5546,7 @@ cmd_sync_start() {
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
   fi
+  [ -z "${1:-}" ] || agmsg_note_jq "$1"
   if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view start "${1:-}"; return; fi
   local team="${1:?Usage: remote.sh sync start <team>}" cfg connected_at disconnected_at \
     engine_state engine_pid started_pid ready_pid startup_nonce ready=0 i=0 \
@@ -7393,7 +7416,7 @@ case "${1:-}" in
 esac
 case "${1:-}" in
   connect) shift; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
-  pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;
+  pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_require_jq "remote pull" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;
   unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_unlock "$@" ;;
   escrow-publish) shift; cmd_escrow_publish "$@" ;;
   escrow-sync) shift; cmd_escrow_sync "$@" ;;
