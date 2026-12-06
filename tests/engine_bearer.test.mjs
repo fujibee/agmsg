@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { adopt, ensureDevice } from "../scripts/internal/device-token.mjs";
-import { confirmTeamWithCredential, request } from "../scripts/internal/remote-sync.mjs";
+import { confirmTeamWithCredential, health, request } from "../scripts/internal/remote-sync.mjs";
 
 const SERVER_ID = "srv-1";
 const TEAM_ID = "team-1";
@@ -192,6 +192,62 @@ test("a team read that names another team does not confirm the team", async () =
     await adopt(origin, dir, "dev-1", "n0");
     await assert.rejects(() => confirmTeamWithCredential(origin, "some-other-team", { ...HEALTH }),
       /binding mismatch/u);
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("health: a 401 on a still-cached token is exchanged once, and a removed machine says it was removed", async () => {
+  let issued = 0;
+  let dir;
+  await withServer((req, body, res, seen) => {
+    if (req.url === "/v1/token/nonce") return json(res, 200, { nonce: `n${issued}` });
+    if (req.url === "/v1/token") {
+      issued += 1;
+      // the first exchange (adopt) buys tok1; after the reset the exchange says why
+      return issued === 1 ? json(res, 200, tokenReply(1)) : json(res, 401, { error: { code: "device_revoked" } });
+    }
+    seen.push({ url: req.url, auth: req.headers.authorization ?? null });
+    // a hosted gateway answers a revoked token with a bare "unauthenticated"
+    return json(res, 401, { error: { code: "unauthenticated" } });
+  }, async (origin, seen) => {
+    dir = approved(origin);
+    await adopt(origin, dir, "dev-1", "n0");
+    await assert.rejects(() => health(origin, TEAM_ID), (error) => {
+      assert.equal(error.code, "device_revoked");
+      assert.equal(error.authStop, true);
+      assert.equal(error.retryable, false);
+      assert.match(error.message, /this machine was removed from the account/u);
+      assert.doesNotMatch(error.message, /unavailable or unbound/u);
+      return true;
+    });
+    assert.equal(seen.length, 1, "the refused exchange sends nothing more to health");
+    assert.equal(issued, 2, "one forced exchange, no loop");
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("health: an expired token is replaced once with the nonce the refusal carries", async () => {
+  let issued = 0;
+  let dir;
+  await withServer((req, body, res, seen) => {
+    if (req.url === "/v1/token/nonce") { seen.push({ url: req.url }); return json(res, 200, { nonce: `n${issued}` }); }
+    if (req.url === "/v1/token") { issued += 1; return json(res, 200, tokenReply(issued)); }
+    seen.push({ url: req.url, auth: req.headers.authorization ?? null });
+    if (seen.filter((r) => r.url === "/v1/health").length === 1) {
+      return json(res, 401, { error: { code: "token_expired", details: { nonce: "fresh-nonce", expires_in: 60 } } });
+    }
+    return json(res, 200, { ...HEALTH, server_instance_id: "0190f0c8-7a2b-7c3d-8e4f-0123456789ab", team_id: TEAM_ID });
+  }, async (origin, seen) => {
+    dir = approved(origin);
+    await adopt(origin, dir, "dev-1", "n0");
+    seen.length = 0;
+    const answer = await health(origin, TEAM_ID);
+    assert.equal(answer.team_id, TEAM_ID);
+    const asks = seen.filter((r) => r.url === "/v1/health");
+    assert.equal(asks.length, 2, "one retry, no more");
+    assert.match(asks[0].auth, /^Bearer tok1$/u);
+    assert.match(asks[1].auth, /^Bearer tok2$/u);
+    assert.equal(seen.filter((r) => r.url === "/v1/token/nonce").length, 0, "the refusal's nonce is used, no nonce round trip");
   });
   rmSync(dir, { recursive: true, force: true });
 });

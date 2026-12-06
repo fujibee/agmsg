@@ -2388,17 +2388,32 @@ export async function confirmTeamWithCredential(serverUrl, teamId, body) {
 // an anonymous health with "up" and its features only: the server instance, the
 // database state and the bound team are for a signed-in device, so without the
 // token this check could never pass there.
-async function health(serverUrl, teamId) {
+//
+// A 401 on it is handled as send() handles one on any other route: a hosted gateway answers a
+// revoked or unknown token with a bare "unauthenticated" (only the token exchange says why), so
+// the cached token is dropped and exchanged once, and a refusal there is the stated stop (a
+// removed machine says it was removed). Without this, a removed machine whose cached token had
+// not yet expired read the 401 as "server health is unavailable or unbound".
+export async function health(serverUrl, teamId) {
+  const ask = async (auth) => {
+    try {
+      return await requestIdentity(endpoint(serverUrl, "/v1/health"), {
+        headers: { ...auth, "Agmsg-Team-ID": teamId, "Agmsg-Client-Version": clientVersion() },
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (error) {
+      error.retryable = true;
+      throw error;
+    }
+  };
   const auth = await bearerFor(serverUrl);
-  let response;
-  try {
-    response = await requestIdentity(endpoint(serverUrl, "/v1/health"), {
-      headers: { ...auth, "Agmsg-Team-ID": teamId, "Agmsg-Client-Version": clientVersion() },
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch (error) {
-    error.retryable = true;
-    throw error;
+  let response = await ask(auth);
+  if (response.status === 401 && auth.Authorization) {
+    // One retry, never a loop: an expired token carries the nonce for the next one.
+    let refusal = null;
+    try { refusal = JSON.parse(await response.text()); } catch { /* no body: a plain fresh token */ }
+    const nonce = errorCode(refusal) === "token_expired" ? nonceFromRefusal(refusal) : null;
+    response = await ask(await bearerFor(serverUrl, { force: true, nonce }));
   }
   if (response.headers.get("agmsg-protocol-version") !== PROTOCOL) {
     // A 429's body may carry the wait when no header does; read it (bounded by the response limit)
