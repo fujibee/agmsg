@@ -75,7 +75,28 @@ agmsg_sync_autostart() {
     fi
     agmsg_daemon_read_state
     if [ "${AGMSGD_HEALTH:-unknown}" != ready ]; then
-      echo "agmsg: sync mode is agmsgd but agmsgd is not running, so no team is syncing. Start it: agmsg daemon start"
+      # Turned on here but down (a restart on a machine where agmsgd is not a registered
+      # service): start it for this session, the way an earlier agmsg started each engine here,
+      # so sync resumes when an agent turns up. Only when it was turned on: never turned on, or
+      # turned off on purpose (agmsg daemon stop or disable), keeps the line below.
+      # Detached and not waited for: the start takes longer than a session may wait, and
+      # `agmsg daemon start` itself refuses a second start while one is running.
+      local _agmsg_cmd="${remote_sh%/remote.sh}/agmsg" _hint="${remote_sh%/scripts/remote.sh}/run/agmsgd-enable-hint-shown"
+      if [ "${AGMSGD_DESIRED:-unknown}" != on ] || [ ! -f "$_agmsg_cmd" ]; then
+        echo "agmsg: sync mode is agmsgd but agmsgd is not running, so no team is syncing. Start it: agmsg daemon start"
+        return 0
+      fi
+      if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
+        ( agmsg_close_inherited_fds; bash "$AGMSG_TEST_DAEMON_START" ) </dev/null >/dev/null 2>&1 3>&- 4>&- &
+      else
+        ( agmsg_close_inherited_fds; bash "$_agmsg_cmd" daemon start ) </dev/null >/dev/null 2>&1 3>&- 4>&- &
+      fi
+      echo "agmsg: agmsgd was not running; it is being started now, and sync resumes in a moment."
+      # How to keep it across a restart, once per install: after that the start line alone.
+      if [ ! -e "$_hint" ]; then
+        echo "agmsg: to keep agmsgd running after a restart without an agent opening: agmsg daemon enable"
+        : > "$_hint" 2>/dev/null || true
+      fi
     fi
     return 0
   fi

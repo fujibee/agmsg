@@ -445,6 +445,49 @@ test('session-start autostart under agmsgd mode starts nothing and says so only 
   assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false);
 });
 
+// The minimal install.db the daemon state reader asks: intent, owner, meta.
+function writeDaemonState(root, desired, ownerState) {
+  const db = path.join(root, 'run', 'install.db');
+  const sql = `CREATE TABLE IF NOT EXISTS daemon_intent(desired TEXT); CREATE TABLE IF NOT EXISTS daemon_owner(state TEXT, executor_pid INTEGER, executor_boot_id TEXT, executor_started_at TEXT, last_end_at TEXT, started_at TEXT, last_end_reason TEXT);
+CREATE TABLE IF NOT EXISTS meta(node_path TEXT); CREATE TABLE IF NOT EXISTS daemon_start_attempts(at TEXT, reason TEXT);
+DELETE FROM daemon_intent; DELETE FROM daemon_owner; DELETE FROM meta;
+INSERT INTO daemon_intent VALUES('${desired}'); INSERT INTO daemon_owner(state) VALUES('${ownerState}'); INSERT INTO meta VALUES('-');`;
+  const r = spawnSync('sqlite3', [db, sql], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+}
+
+test('session-start under agmsgd mode starts agmsgd again when it was turned on and is down, and says how to keep it', async (t) => {
+  const root = install(t, 'agmsgd');
+  writeDaemonState(root, 'on', 'none');
+  const marker = path.join(root, 'started');
+  const stub = path.join(root, 'start-stub.sh');
+  writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
+  const run = () => spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_DAEMON_START: stub }), encoding: 'utf8' });
+  const first = run();
+  assert.match(first.stdout, /agmsgd was not running; it is being started now/);
+  assert.match(first.stdout, /agmsg daemon enable/);
+  for (let i = 0; i < 50 && !existsSync(marker); i++) await new Promise(r => setTimeout(r, 100));
+  assert.ok(existsSync(marker), 'the start ran');
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false, 'no engine is started here');
+  const second = run();
+  assert.match(second.stdout, /being started now/);
+  assert.doesNotMatch(second.stdout, /daemon enable/, 'the enable line is said once per install');
+});
+
+test('session-start under agmsgd mode leaves agmsgd that was turned off, or never on, as it is', (t) => {
+  const root = install(t, 'agmsgd');
+  const marker = path.join(root, 'started');
+  const stub = path.join(root, 'start-stub.sh');
+  writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
+  for (const desired of ['off', 'unset']) {
+    writeDaemonState(root, desired, 'none');
+    const out = spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_DAEMON_START: stub }), encoding: 'utf8' });
+    assert.match(out.stdout, /sync mode is agmsgd but agmsgd is not running/, desired);
+  }
+  spawnSync('sleep', ['0.5']);
+  assert.equal(existsSync(marker), false, 'nothing was started');
+});
+
 test('a hand-over whose record cannot be written changes nothing', (t) => {
   const root = install(t, 'agmsgd');
   const child = fakeEngine(root, t);
