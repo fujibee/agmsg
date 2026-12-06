@@ -42,6 +42,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONNECTION_ROOT="${AGMSG_SYNC_CONNECTION_DIR:-$SKILL_DIR}"
 
+# Set by _remote_agmsgd_ensure_running when agmsgd could not be started; read by
+# connect and pull for their summary line. Assigned here so the environment
+# cannot supply it.
+_REMOTE_AGMSGD_NOT_STARTED=""
+
 # Whether the caller of _remote_sync_engine_start already holds this team's lock.
 #
 # Assigned unconditionally, NOT `${VAR:-0}`: the point of the flag is that it
@@ -2799,6 +2804,7 @@ cmd_pull() {
     _remote_sync_engine_start "$team" || engine_started=0
     local engine_note=" Sync engine start requested (remote.sh status $team confirms)."
     [ "$engine_started" -eq 1 ] || engine_note=" The sync engine did not start; the reason is on stderr."
+    [ -z "${_REMOTE_AGMSGD_NOT_STARTED:-}" ] || engine_note=" It is not syncing yet: agmsgd could not be started (the reason is on stderr)."
     [ -z "$fetch_note" ] || engine_note="$fetch_note"
     if [ "$needs_key" -eq 1 ]; then
       # Says what was checked, and stops there. The identity for the current
@@ -3516,6 +3522,11 @@ _remote_agmsgd_ensure_running() {
   if [ "$started" -eq 1 ]; then
     echo "agmsg: agmsgd was not running; it is started now and runs the engine for '$team'. To keep it running after a restart: agmsg daemon enable" >&2
   else
+    # Read by connect and pull, so their summary line does not go on to say an
+    # engine start was requested right after this said nothing is syncing.
+    # The return stays 0: callers that stop on a failed engine start (unlock)
+    # keep their behaviour.
+    _REMOTE_AGMSGD_NOT_STARTED=1
     echo "agmsg: sync mode is agmsgd, but agmsgd is not running and could not be started, so '$team' is not syncing. Start it: agmsg daemon start (or run the engine without it: remote.sh sync mode standalone)" >&2
     # Why it could not start, in agmsgd's own words: an old Node names the
     # version it needs there. Without this line the reason only appeared when
@@ -4449,6 +4460,7 @@ cmd_connect() {
   # that points at nothing is the kind of sentence this change exists to remove.
   local engine_note=" Sync engine start requested (remote.sh status $team confirms)."
   [ "$engine_started" -eq 1 ] || engine_note=" The sync engine did not start; the reason is on stderr."
+  [ -z "${_REMOTE_AGMSGD_NOT_STARTED:-}" ] || engine_note=" It is not syncing yet: agmsgd could not be started (the reason is on stderr)."
   [ -z "$fetch_note" ] || engine_note="$fetch_note"
   echo "Connected: team '$team'$server_side ($connection_security).$engine_note"
   agmsg_note_jq "$team"

@@ -4211,6 +4211,10 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
   [ "$status" -eq 0 ]
   grep -qF "so 'testteam' is not syncing" <<<"$output"
   grep -qF "  why: agmsg daemon start: no usable Node found (need >= 22.13.0 with node:sqlite)" <<<"$output"
+  # The summary does not then claim an engine start was requested.
+  grep -qF "Connected: team 'testteam'" <<<"$output"
+  grep -qF "It is not syncing yet: agmsgd could not be started" <<<"$output"
+  refute grep -qF "Sync engine start requested" <<<"$output"
 }
 
 @test "remote sync start under agmsgd mode says why agmsgd cannot run here" {
