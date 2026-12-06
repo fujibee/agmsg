@@ -2004,7 +2004,7 @@ _resumed_poll_fails_then_approved() {   # <status>
 reset_org() {
   local o
   for o in "$ENDPOINT" ${ENDPOINT2:+"$ENDPOINT2"}; do
-    curl -sS "$o/_test/revoke-device${1:+?reason=$1}" >/dev/null
+    curl -sS "$o/_test/revoke-device" >/dev/null
   done
 }
 
@@ -2030,25 +2030,6 @@ start_one_origin_device_mock() {
   [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
 }
 
-@test "device reapprove: a machine removed by an organization reset is told the team is gone, and no approval is asked" {
-  start_two_origin_mock
-  run bash "$SCRIPTS/remote.sh" connect --sync fetch --endpoint "$API_ENDPOINT" testteam
-  [ "$status" -eq 0 ]
-  reset_org org_reset
-  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
-  [ "$status" -eq 1 ]
-  has "$output" "removed by an organization reset, and the reset removed team 'testteam' from the server too"
-  has "$output" "nothing was asked"
-  lacks "$output" "code:"
-  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
-  # --all says the same for it and lists it as not approved again
-  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --all
-  [ "$status" -eq 1 ]
-  has "$output" "removed by an organization reset"
-  has "$output" "not approved again: testteam"
-  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
-}
-
 @test "device reapprove: a team the server no longer has is said plainly after the approval, not 'approved again'" {
   start_one_origin_device_mock
   run bash "$SCRIPTS/remote.sh" connect --sync fetch --endpoint "$API_ENDPOINT" testteam
@@ -2059,7 +2040,24 @@ start_one_origin_device_mock() {
   curl -sS "$ENDPOINT/_test/data-status?value=404&body=not_found" >/dev/null
   AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
   [ "$status" -eq 1 ]
-  has "$output" "approved again on $API_ENDPOINT, but team 'testteam' no longer exists on the server"
+  has "$output" "approved again on $API_ENDPOINT, but team 'testteam' no longer exists on the server (it may have been removed by an organization reset)"
+  has "$output" "Connect a new team"
   lacks "$output" "Its messages, read state and keys are unchanged"
   [ "$(jq -c '.remote_binding' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "$before" ]
+}
+
+@test "device reapprove --all: a refusal recorded earlier does not start an approval when the server cannot be asked now" {
+  start_one_origin_device_mock
+  run bash "$SCRIPTS/remote.sh" connect --sync fetch --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  # an old refusal on record, a token still cached, and the server answering 503 now
+  local meta="$TEST_SKILL_DIR/run/device/device.json"
+  jq --arg o "$API_ENDPOINT" '.last_refusal = {($o): {state: "device_revoked", expected: null}}' "$meta" > "$meta.new"
+  mv "$meta.new" "$meta"
+  curl -sS "$ENDPOINT/_test/data-status?value=503" >/dev/null
+  run bash "$SCRIPTS/remote.sh" reapprove --all
+  [ "$status" -eq 1 ]
+  has "$output" "could not check whether team 'testteam' needs approving again"
+  lacks "$output" "code:"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
 }

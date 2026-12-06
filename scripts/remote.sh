@@ -7315,20 +7315,6 @@ _remote_reapprove_all() {
   echo "Every team that needed it is approved again ($n)."
 }
 
-# _remote_device_revoked_by_org_reset <data-endpoint> <device-origin> -> 0 when this install's last
-# token refusal at either origin is device_revoked with the server's reason org_reset.
-_remote_device_revoked_by_org_reset() {
-  local o doc node
-  _remote_device_meta_present || return 1
-  node="$(agmsg_resolve_node)" || return 1
-  for o in "$(_remote_endpoint_origin "$1")" "$(_remote_endpoint_origin "$2")"; do
-    doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$o" 2>/dev/null)" || continue
-    [ "$(_remote_device_field "$doc" '$.revoked_reason')" = org_reset ] && return 0
-    [ "$1" != "$2" ] || break
-  done
-  return 1
-}
-
 # _remote_reapprove_team_present <data-origin> <team-id> -> 1 only when the server says the team is
 # not there for this machine (404 not_found or 403 other_tenant on its member list); any other
 # answer, a failure to ask included, is 0, so a passing outage never reads as a deleted team.
@@ -7362,8 +7348,14 @@ _remote_reapprove_all_check() {
   err="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all-err.XXXXXX")"
   code="$(_remote_http_get_json_retrying "$data/v1/members" "$team_id" "$resp" 2>"$err")" || code="000"
   if [ "$code" = 200 ]; then rm -f "$resp" "$err"; _REMOTE_ALL_CHECK=ok; return 0; fi
-  doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$(_remote_device_token_module)" info "$data" 2>/dev/null)" || doc=""
-  state="$(_remote_device_field "$doc" '$.state')"
+  # The recorded refusal counts only when this read was refused for its credential just now: code
+  # 000 with no transport error is the token module refusing (a fresh exchange, or the forced one
+  # after a 401). An outage, a 5xx or a 429 never turns a refusal recorded earlier into an approval.
+  state=""
+  if [ "$code" = 000 ] && ! grep -q '^curl: (' "$err" 2>/dev/null; then
+    doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$(_remote_device_token_module)" info "$data" 2>/dev/null)" || doc=""
+    state="$(_remote_device_field "$doc" '$.state')"
+  fi
   case "$state" in
     device_revoked|device_expired|device_replaced|grant_missing|unauthenticated|audience_mismatch) _REMOTE_ALL_CHECK=need ;;
     *)
@@ -7463,14 +7455,6 @@ cmd_reapprove() {
   if [ "$reuse_rc" -eq 2 ]; then
     echo "agmsg: the server does not know team '$team' for the organization this machine is approved in; if the team belongs to another organization, approve this machine there. Asking for an approval now." >&2
   fi
-  # A machine removed by an organization reset: the reset also removed the organization's teams,
-  # so an approval for this team cannot succeed. Said before any page is shown (the server names
-  # the reason only to the device key that signs the token exchange; the probe above made that
-  # exchange when a token was still cached).
-  if _remote_device_revoked_by_org_reset "$endpoint" "$origin"; then
-    echo "agmsg: this machine was removed by an organization reset, and the reset removed team '$team' from the server too; approving this machine for it cannot bring it back, so nothing was asked. Its messages stay on this machine. To sync again, start a new team on the server (remote.sh connect --endpoint $(_remote_endpoint_display "$origin") <new-team>) or bring in one that exists there (remote.sh pull --endpoint $(_remote_endpoint_display "$origin") <team>); either one approves this machine." >&2
-    exit 1
-  fi
   machine="$(_remote_device_machine_label)" || exit 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; exit 1; }
@@ -7506,7 +7490,7 @@ cmd_reapprove() {
   # The approval stands for the machine; whether the team is still there is asked now, with the new
   # credential, so a team the server no longer has is said plainly instead of "approved again".
   if [ -n "$team_id" ] && ! _remote_reapprove_team_present "$new_endpoint" "$team_id"; then
-    echo "agmsg: this machine is approved again on $origin, but team '$team' no longer exists on the server (an organization reset removes its teams), so it cannot sync. Its messages stay on this machine, and its binding was left as it was. To sync again, start a new team on the server (remote.sh connect --endpoint $(_remote_endpoint_display "$origin") <new-team>) or bring in one that exists there (remote.sh pull --endpoint $(_remote_endpoint_display "$origin") <team>)." >&2
+    echo "agmsg: this machine is approved again on $origin, but team '$team' no longer exists on the server (it may have been removed by an organization reset), so it cannot sync. Its messages stay on this machine, and its binding was left as it was. Connect a new team (remote.sh connect --endpoint $(_remote_endpoint_display "$origin") <new-team>) or pull another (remote.sh pull --endpoint $(_remote_endpoint_display "$origin") <team>)." >&2
     exit 1
   fi
   if [ "$endpoint" != "$new_endpoint" ] || [ "$device_endpoint" != "$new_device_endpoint" ]; then
