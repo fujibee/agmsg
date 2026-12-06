@@ -7166,7 +7166,7 @@ _remote_device_adopt() {
 # an agmsg 1.9 cloud address (https://sync.<domain>/t/<secret>), or nothing. That address names the
 # sync host only; 1.10 approves at the API host. In order: the agmsg cloud CLI's own record of the
 # address (its credentials file names the API origin it was issued by), then the sync. -> api. rule
-# of agmsg cloud's own host names. Prints nothing for any other address (OSS: the same origin).
+# for agmsg cloud's own host names only (sync.agmsg.cloud, sync.<env>.agmsg.cloud). Prints nothing for any other address (OSS: the same origin).
 _remote_legacy_cloud_device_origin() {
   local endpoint="$1" path host origin cred found=""
   case "$endpoint" in *://*/t/?*) ;; *) return 0 ;; esac
@@ -7191,8 +7191,10 @@ PY
   if [ -n "$found" ]; then printf '%s\n' "$(_remote_endpoint_origin "$found")"; return 0; fi
   origin="$(_remote_endpoint_origin "$endpoint")"
   host="${origin#*://}"
+  # Only agmsg cloud's own names: a self-hosted server that happens to be called sync.<anything>
+  # keeps its single origin (the caller falls back to the team's own server).
   case "$host" in
-    sync.*) printf '%s://api.%s\n' "${origin%%://*}" "${host#sync.}" ;;
+    sync.agmsg.cloud|sync.*.agmsg.cloud) printf '%s://api.%s\n' "${origin%%://*}" "${host#sync.}" ;;
   esac
 }
 

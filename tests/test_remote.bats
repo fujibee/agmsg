@@ -876,6 +876,20 @@ _capability_endpoint() {
     bash "$SCRIPTS/remote.sh" connect --endpoint "$cap" testteam
 }
 
+@test "a 1.9 cloud address derives the approval origin only for agmsg cloud's own host names" {
+  eval "$(sed -n '/^_remote_endpoint_origin() {/,/^}/p' "$SCRIPTS/remote.sh")"
+  eval "$(sed -n '/^_remote_legacy_cloud_device_origin() {/,/^}/p' "$SCRIPTS/remote.sh")"
+  export AGMSG_CLOUD_HOME="$BATS_TEST_TMPDIR/no-cloud-home"
+  [ "$(_remote_legacy_cloud_device_origin 'https://sync.agmsg.cloud/t/agsy_x')" = "https://api.agmsg.cloud" ]
+  [ "$(_remote_legacy_cloud_device_origin 'https://sync.stg.agmsg.cloud/t/agsy_x')" = "https://api.stg.agmsg.cloud" ]
+  # A self-hosted server named sync.<something> keeps its single origin: nothing is derived.
+  [ -z "$(_remote_legacy_cloud_device_origin 'https://sync.example.org/t/opaque')" ]
+  [ -z "$(_remote_legacy_cloud_device_origin 'https://sync.agmsg.cloud.example.org/t/opaque')" ]
+  # Not a 1.9 cloud address at all.
+  [ -z "$(_remote_legacy_cloud_device_origin 'https://sync.agmsg.cloud')" ]
+  [ -z "$(_remote_legacy_cloud_device_origin 'http://192.168.1.10:8787')" ]
+}
+
 @test "redaction: the helper drops path, query, fragment and userinfo" {
   # The one source-level claim kept: it is about the helper's own behaviour,
   # not about who remembers to call it.
