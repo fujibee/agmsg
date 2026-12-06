@@ -194,8 +194,9 @@ _sqlite_sync_require_jq_binary() {
   esac
   if ! command -v jq >/dev/null 2>&1; then
     # Not cached: jq showing up later (PATH fixed, disk back) must be re-probed,
-    # not stuck behind a stale "no".
-    _sqlite_sync_jq_binary_probe_error "jq was not found on PATH"
+    # not stuck behind a stale "no". Said as what it is -- jq is missing --
+    # not as a failed check of a jq feature, which is what this used to say.
+    echo "agmsg: jq is not installed; remote sync needs it to apply and send messages. Install jq (brew install jq, sudo apt install jq, or winget install jqlang.jq), then retry." >&2
     return 1
   fi
   # ONE jq INVOCATION. ONE ATTEMPT CLASSIFIED, NEVER TWO JUDGED AS IF THEY
