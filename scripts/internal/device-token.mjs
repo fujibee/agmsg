@@ -36,7 +36,7 @@
 //       env_markers and machine_anchor are included only when the server lists the feature
 //       (env-markers, machine-anchor); --features passes a list already read from the server's
 //       /v1/health, otherwise it is read here. Exit 0; exit 1 with {status, message}.
-//   resume <origin> [--org <org_id>] [--data-origin <origin>]
+//   resume <origin> [--org <org_id>] [--data-origin <origin>] [--features \"<list>\"]
 //       proves this install's sign key to the server and adopts whichever already-approved
 //       device row it names, trying each candidate at the token exchange until one works.
 //       --org / --data-origin narrow an answer naming more than one organization, from
@@ -452,7 +452,24 @@ export async function adopt(endpoint, installDir, deviceId, nonce, opts = {}) {
 // The signature covers both of this install's public device keys, and the server matches on both
 // (a third party who only ever saw the sign key, not the age recipient too,
 // cannot get a resume answer naming this install's device).
-const RESUME_DOMAIN = "agmsg-device-resume-v1\n";
+const RESUME_DOMAIN = "agmsg-device-resume-v2\n";
+
+// The environment markers a request for this host carries: the same list the device code request
+// sends (envMarkers()), and only to a server that lists "env-markers". null: not sent.
+function markersForFeatures(features) {
+  return Array.isArray(features) && features.includes("env-markers") ? envMarkers() : null;
+}
+
+// The ids as signed and as sent: sorted ascending (plain code-point order; the ids are ASCII),
+// no duplicates. No markers at all, or an empty list, is the empty string.
+function sortedMarkerIds(markers) {
+  return [...new Set(markers ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+// The string a v2 resume signs (rc.14): the v1 fields, then the sorted marker ids joined by ",".
+export function resumeSignedString(audience, signKey, devicePubkey, nonce, markers) {
+  return `${RESUME_DOMAIN}${audience}\n${signKey}\n${devicePubkey}\n${nonce}\n${sortedMarkerIds(markers).join(",")}`;
+}
 
 // -> {status:"ok", devices:[{device_id, org_id, data_origin}]} | {status:"not_found"} | failure().
 // A 404 at either step (no key pair known to the server, or a key pair the
@@ -472,9 +489,15 @@ async function resumeDevices(endpoint, installDir, opts = {}) {
   if (nonceRes.status === 404) return { status: "not_found" };
   if (nonceRes.status !== 200 || typeof nonceRes.json?.nonce !== "string") return failure(nonceRes, "bad_response");
   const nonce = nonceRes.json.nonce;
-  const sig = signBytes(installDir, `${RESUME_DOMAIN}${audience}\n${signPub}\n${devicePub}\n${nonce}`);
-  const res = await post(`${audience}/v1/device/resume`,
-    { client_id: CLIENT_ID, sign_key: signPub, device_pubkey: devicePub, nonce, sig }, fetchImpl);
+  // The markers are the code request's own (same builder, same feature gate); the body carries them
+  // in the order they are signed. The field is always sent (the server answers a body without it
+  // as "no row"): an empty array when the server does not list env-markers or none matched, and
+  // the signed last line is then empty. No v1 request is ever sent.
+  const markers = sortedMarkerIds(opts.markers === undefined ? markersForFeatures(opts.features) : opts.markers);
+  const sig = signBytes(installDir, resumeSignedString(audience, signPub, devicePub, nonce, markers));
+  const body = { client_id: CLIENT_ID, sign_key: signPub, device_pubkey: devicePub, nonce, sig };
+  body.env_markers = markers;
+  const res = await post(`${audience}/v1/device/resume`, body, fetchImpl);
   if (res.status === 404) return { status: "not_found" };
   if (res.status !== 200 || !Array.isArray(res.json?.devices)) return failure(res, "bad_response");
   const devices = res.json.devices;
@@ -846,7 +869,7 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   const body = codeBody(installDir, {
     teamIds: opts.teamIds ?? [],
     machineName: opts.machineName ?? null,
-    envMarkers: has("env-markers") ? envMarkers() : null,
+    envMarkers: markersForFeatures(features),
   });
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
@@ -1008,7 +1031,10 @@ async function main(argv) {
     const dataOrigin = pick("--data-origin");
     if (org) hint.orgId = org;
     else if (dataOrigin) hint.dataOrigin = dataOrigin;
-    const r = await resume(origin, need(), hint);
+    const featuresArg = pick("--features");
+    const r = await resume(origin, need(), hint, {
+      features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
+    });
     out(r);
     process.exit(r.status === "ok" ? 0 : 1);
   } else {

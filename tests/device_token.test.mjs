@@ -6,7 +6,7 @@ import test from "node:test";
 import { createPrivateKey, createPublicKey, verify } from "node:crypto";
 import {
   adopt, audienceOf, codeBody, ensureDevice, grantAddBody, infoFor, pickResumeCandidates, resume, signEpoch,
-  signGrantAdd, signNonce, tokenFor, writeCurlConfig,
+  resumeSignedString, signGrantAdd, signNonce, tokenFor, writeCurlConfig,
 } from "../scripts/internal/device-token.mjs";
 
 const vectors = JSON.parse(readFileSync(new URL("./fixtures/authz-vectors.json", import.meta.url), "utf8"));
@@ -532,5 +532,64 @@ test("resume: a rate limit that never clears within the bound is reported as rat
     // The server's own wait (100s) already exceeds the one call's 10ms bound: reported at
     // once, with no second request spent waiting out part of a wait it could never use.
     assert.equal(calls, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+// ---- resume v2 (rc.14): env_markers in the body and in the signed string ----
+
+test("resume v2: the signed bytes, with markers (sorted) and with none", () => {
+  assert.equal(resumeSignedString("https://a.test", "SK", "DP", "N1", ["muse", "dots"]),
+    "agmsg-device-resume-v2\nhttps://a.test\nSK\nDP\nN1\ndots,muse");
+  assert.equal(resumeSignedString("https://a.test", "SK", "DP", "N1", []),
+    "agmsg-device-resume-v2\nhttps://a.test\nSK\nDP\nN1\n");
+  assert.equal(resumeSignedString("https://a.test", "SK", "DP", "N1", null),
+    "agmsg-device-resume-v2\nhttps://a.test\nSK\nDP\nN1\n");
+});
+
+async function resumeBodyFor(opts) {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    let sent = null;
+    const base = resumeFetch({
+      signKey: device.sign_pub, devicePub: device.recipient,
+      devicesAnswer: { devices: [{ device_id: "dev-99", org_id: "org-a" }] }, tokenFor: "dev-99",
+    });
+    const fetchImpl = async (url, init) => {
+      if (url.endsWith("/v1/device/resume")) sent = JSON.parse(init.body);
+      return base(url, init);
+    };
+    await resume("https://sync.example.test", dir, { orgId: "org-a" }, { fetch: fetchImpl, ...opts });
+    return { sent, device };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test("resume v2: env_markers sent sorted and signed over exactly those ids", async () => {
+  const { sent, device } = await resumeBodyFor({ markers: ["muse", "dots"] });
+  assert.deepEqual(sent.env_markers, ["dots", "muse"]);
+  const pub = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(device.sign_pub, "base64url")]), format: "der", type: "spki" });
+  const msg = resumeSignedString("https://sync.example.test", device.sign_pub, device.recipient, "rn", ["dots", "muse"]);
+  assert.ok(verify(null, Buffer.from(msg), pub, Buffer.from(sent.sig, "base64url")));
+});
+
+test("resume v2: the field is an empty array when the server lists no env-markers or none match", async () => {
+  assert.deepEqual((await resumeBodyFor({ features: ["device-resume"] })).sent.env_markers, []);
+  assert.deepEqual((await resumeBodyFor({ markers: [] })).sent.env_markers, []);
+});
+
+test("resume v2: the markers are the code request's own for the same host and features", async () => {
+  const { envMarkers } = await import("../scripts/internal/device-token.mjs");
+  const { sent } = await resumeBodyFor({ features: ["device-resume", "env-markers"] });
+  assert.deepEqual(sent.env_markers, [...envMarkers()].sort());
+});
+
+test("resume v2: a 404 answer is still not_found (the caller starts a new approval)", async () => {
+  const dir = install();
+  try {
+    const device = ensureDevice(dir);
+    const fetchImpl = resumeFetch({ signKey: device.sign_pub, devicePub: device.recipient, devicesAnswer: { status: 404 }, tokenFor: "x" });
+    const r = await resume("https://sync.example.test", dir, {}, { fetch: fetchImpl, markers: ["dots"] });
+    assert.equal(r.status, "not_found");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

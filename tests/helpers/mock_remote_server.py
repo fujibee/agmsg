@@ -1351,7 +1351,19 @@ class Handler(BaseHTTPRequestHandler):
             device_pubkey = body.get("device_pubkey", "")
             nonce = body.get("nonce", "")
             stored = RESUME_NONCES.pop(nonce, None)
-            message = ("agmsg-device-resume-v1\n%s\n%s\n%s\n%s" % (audience, sign_key, device_pubkey, nonce)).encode()
+            # v2: the sorted marker ids are the last signed line (an empty list: empty line); the field is
+            # always present, an array of ids in the order they are signed.
+            markers = body.get("env_markers")
+            if "env_markers" not in body:
+                self._send_json(404, {"error": "not_found"})  # a v1 body: "no row", as the cloud does
+                return
+            if "env_markers" in body and (not isinstance(markers, list)
+                                          or not all(isinstance(m, str) for m in markers)
+                                          or markers != sorted(set(markers))):
+                self._send_json(400, {"error": "bad_request"})
+                return
+            message = ("agmsg-device-resume-v2\n%s\n%s\n%s\n%s\n%s" % (
+                audience, sign_key, device_pubkey, nonce, ",".join(markers or []))).encode()
             # The nonce was issued to this sign_key only; device_pubkey is matched here,
             # in the signed request, never at the nonce step (strict schema there). A
             # third party who saw only the sign key still cannot resume this install's

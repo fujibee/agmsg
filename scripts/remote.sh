@@ -7051,7 +7051,9 @@ _remote_device_recover_by_proof() {
   REMOTE_DEVICE_RECOVER_FALLBACK=1
   _remote_server_lists_feature "$origin" device-resume || return 1
   node="$(agmsg_resolve_node)" || return 1
-  args=(resume "$origin")
+  # The feature list read just above (cached per origin): resume sends the same environment
+  # markers as the code request, only to a server that lists env-markers, and signs them (v2).
+  args=(resume "$origin" --features "${_REMOTE_HEALTH_FEATURES# }")
   if [ -n "${REMOTE_DEVICE_RESUME_ORG:-}" ]; then
     args+=(--org "$REMOTE_DEVICE_RESUME_ORG")
   else
