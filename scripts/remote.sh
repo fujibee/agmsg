@@ -7287,7 +7287,14 @@ _remote_reapprove_all() {
       device_endpoint="$(_remote_read_config_field "$cfgf" '$.remote_binding.device_endpoint')"
       case "$device_endpoint" in ''|null) origin="$endpoint" ;; *) origin="$device_endpoint" ;; esac
       dorigin="$(_remote_endpoint_origin "$origin")"
-      if _remote_device_known_at "$dorigin" && ! _remote_has_device "$dorigin"; then need=1; fi
+      # One info read: a device id on file whose state is a refusal (not ok) needs approving again.
+      if _remote_device_meta_present; then
+        local doc id state
+        doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$(_remote_device_token_module)" info "$dorigin" 2>/dev/null)" || doc=""
+        id="$(_remote_device_field "$doc" '$.device_id')"
+        state="$(_remote_device_field "$doc" '$.state')"
+        if [ -n "$id" ] && [ "$id" != null ] && [ -n "$state" ] && [ "$state" != ok ] && [ "$state" != null ]; then need=1; fi
+      fi
     fi
     [ "$need" -eq 1 ] || continue
     n=$((n + 1))
@@ -7324,7 +7331,7 @@ cmd_reapprove() {
       *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }; team="$1"; shift ;;
     esac
   done
-  if [ "$all" -eq 1 ] || [ -z "$team" ]; then
+  if [ "$all" -eq 1 ]; then
     [ -z "$team" ] || { echo "agmsg: --all takes no team name" >&2; exit 1; }
     [ -z "$device_endpoint_arg" ] || { echo "agmsg: --device-endpoint names one team's server; use it with a team name" >&2; exit 1; }
     _remote_reapprove_all ${pass[@]+"${pass[@]}"}
@@ -7365,8 +7372,13 @@ cmd_reapprove() {
   [ "$team_id" != "null" ] || team_id=""
   # One machine, one approval: a live device at that origin that the team already answers to is
   # used as it is, with no page (another team of the same install was approved a moment ago, say).
-  reuse_rc=0
-  _remote_device_reuse_probe "$origin" "$team_id" || reuse_rc=$?
+  # A name given with --machine-name is a rename, which only an approval records: that runs the
+  # approval as before instead of dropping the name.
+  reuse_rc=1
+  if [ -z "${REMOTE_DEVICE_MACHINE_NAME:-}" ]; then
+    reuse_rc=0
+    _remote_device_reuse_probe "$origin" "$team_id" || reuse_rc=$?
+  fi
   if [ "$reuse_rc" -eq 0 ]; then
     local reuse_device_endpoint=""
     [ "$_REMOTE_REUSE_DATA_ORIGIN" = "$(_remote_endpoint_origin "$origin")" ] || reuse_device_endpoint="$origin"

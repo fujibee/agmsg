@@ -946,6 +946,19 @@ STUB
   stop_engine
 }
 
+@test "device reapprove: --machine-name on a live approval runs the approval, so the new name is recorded, not dropped" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam --machine-name renamed
+  [ "$status" -eq 0 ]
+  lacks "$output" "existing approval"
+  has "$output" "approved again on $API_ENDPOINT"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/device-machine-name")" = renamed ]
+  stop_engine
+}
+
 @test "device reapprove --all: every team still on a 1.9 cloud address moves onto the one approved device, with no new code" {
   start_two_origin_mock
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam

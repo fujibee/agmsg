@@ -534,3 +534,21 @@ test("resume: a rate limit that never clears within the bound is reported as rat
     assert.equal(calls, 1);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a wait the server asked of the old credential does not stop the first token after a new approval", async () => {
+  const dir = install();
+  const origin = "https://sync.example.test";
+  try {
+    ensureDevice(dir);
+    const ok = async (url) => url.endsWith("/nonce") ? resp(200, { nonce: "n" })
+      : resp(200, { access_token: "t", expires_in: 900, expires_at: new Date(Date.now() + 900_000).toISOString() });
+    await adopt(origin, dir, "dev-1", "first", { fetch: ok });
+    const limited = async () => ({ status: 429, json: async () => ({}), headers: { get: (h) => (h.toLowerCase() === "retry-after" ? "3600" : null) } });
+    assert.equal((await tokenFor(origin, dir, { force: true, nonce: "n", fetch: limited })).status, "rate_limited");
+    // Inside the wait, the old credential asks nothing.
+    assert.equal((await tokenFor(origin, dir, { force: true, fetch: ok })).status, "rate_limited");
+    // The owner approves again: the new credential's first token is bought.
+    const r = await adopt(origin, dir, "dev-1", "fresh", { fetch: ok });
+    assert.equal(r.status, "ok");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
