@@ -30,7 +30,10 @@ export function teamFeatures(
   escrowBackend: EscrowBackendName = "none",
   limits?: Limits,
 ): string[] {
-  const features: string[] = ["roster-snapshot"];
+  // unlisted-member-read-state: POST /v1/read-state/sync takes
+  // include_unlisted_members, so read state of members who joined after the
+  // team was registered crosses machines. No profile dependency either.
+  const features: string[] = ["roster-snapshot", "unlisted-member-read-state"];
   if (profile === "accounts") {
     features.push("devices");
     // key-escrow only when this server will actually hold wrapped keys.

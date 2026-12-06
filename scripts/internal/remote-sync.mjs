@@ -3842,9 +3842,11 @@ export async function localMemberIds(config, dependencies = {}) {
     const value = JSON.parse(await readFileCall(rosterFile, "utf8"));
     if (!value?.agents || typeof value.agents !== "object" || Array.isArray(value.agents)) return null;
     const ids = new Set();
-    for (const agent of Object.values(value.agents)) {
+    const names = new Map();
+    for (const [name, agent] of Object.entries(value.agents)) {
       if (typeof agent?.member_id !== "string" || !agent.member_id) return null;
       ids.add(agent.member_id);
+      names.set(agent.member_id, name);
     }
     const left = new Set();
     let text = "";
@@ -3856,10 +3858,35 @@ export async function localMemberIds(config, dependencies = {}) {
       try { record = JSON.parse(line); } catch { return null; }
       if (record?.type === "member_left" && typeof record.member_id === "string") left.add(record.member_id);
     }
-    return { ids, left };
+    return { ids, left, names };
   } catch {
     return null;
   }
+}
+
+// The members this machine syncs read state for, beyond the server's list.
+//
+// The server's members table is the roster the team registered with. A member
+// who joins afterwards is announced only by member_joined inside the encrypted
+// message stream, which the server cannot read, so it never gets a row there --
+// and read state built from /v1/members alone never carried that member's read
+// marks to any other machine (measured on a reference server: only the founding
+// member had read state; three members who joined later had none).
+//
+// Only when the server lists "unlisted-member-read-state": that server answers
+// for these ids when asked, and an older server does not, so against it this
+// returns nothing and read state stays exactly as it was. A member that left is
+// not sent; an id without a valid UUIDv7 is not sent.
+export function unlistedReadMembers(capabilities, members, known) {
+  const features = Array.isArray(capabilities?.features) ? capabilities.features : [];
+  if (!features.includes("unlisted-member-read-state") || !known?.names) return [];
+  const listed = new Set(members.map((member) => member.member_id));
+  const result = [];
+  for (const [memberId, name] of known.names) {
+    if (listed.has(memberId) || known.left.has(memberId) || !UUID_V7.test(memberId)) continue;
+    result.push({ member_id: memberId, name });
+  }
+  return result.sort((a, b) => (a.member_id < b.member_id ? -1 : a.member_id > b.member_id ? 1 : 0));
 }
 
 export async function readStateCycle(config, limit, dependencies = {}) {
@@ -3917,11 +3944,21 @@ export async function readStateCycle(config, limit, dependencies = {}) {
       missing: unmaterialised,
     });
   }
+  // Members who joined after the team was registered (see
+  // unlistedReadMembers). Empty against a server that does not offer it.
+  const unlisted = unlistedReadMembers(capabilities, members, known);
+  const askUnlisted = Array.isArray(capabilities?.features) &&
+    capabilities.features.includes("unlisted-member-read-state");
+  const readMembers = [...members, ...unlisted];
+  const readMemberIds = new Set(readMembers.map((member) => member.member_id));
+  const pageRequest = (updates, pageAfter, pageLimit) => JSON.stringify(askUnlisted
+    ? { updates, page_after: pageAfter, page_limit: pageLimit, include_unlisted_members: true }
+    : { updates, page_after: pageAfter, page_limit: pageLimit });
   const rosterSeqs = await rosterSequencesCall(config, dependencies);
   const prepared = await driverCall("read-prepare", config, [{ type: "sync_read_context",
     min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
-    members, local_agents: localAgents, roster_seqs: rosterSeqs }]);
-  const batches = readStateUpdateBatches(members, prepared);
+    members: readMembers, local_agents: localAgents, roster_seqs: rosterSeqs }]);
+  const batches = readStateUpdateBatches(readMembers, prepared);
   const pageLimit = Math.min(limit, 1000);
   let page;
   const blockedThisCycle = new Set();
@@ -3931,7 +3968,7 @@ export async function readStateCycle(config, limit, dependencies = {}) {
       try {
         page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ updates: remaining, page_after: null, page_limit: pageLimit }) });
+          body: pageRequest(remaining, null, pageLimit) });
         break;
       } catch (error) {
         const reportedMemberId = error?.body?.error?.details?.member_id;
@@ -3939,7 +3976,7 @@ export async function readStateCycle(config, limit, dependencies = {}) {
           ? reportedMemberId
           : remaining.find((update) => update.exact_wire_ids.length > 0)?.member_id;
         if (error?.code !== "read-state-limit-exceeded" || !UUID_V7.test(reportedMemberId ?? "") ||
-            !members.some((member) => member.member_id === reportedMemberId) ||
+            !readMemberIds.has(reportedMemberId) ||
             !UUID_V7.test(memberId ?? "") || blockedThisCycle.has(memberId)) {
           throw error;
         }
@@ -3959,7 +3996,7 @@ export async function readStateCycle(config, limit, dependencies = {}) {
     if (pageAfter !== null) {
       page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ updates: [], page_after: pageAfter, page_limit: pageLimit }) });
+        body: pageRequest([], pageAfter, pageLimit) });
     }
     validateReadStatePage(config, page, pageLimit, pageAfter);
     for (const item of page.items) {
@@ -3968,9 +4005,12 @@ export async function readStateCycle(config, limit, dependencies = {}) {
       }
       if (item.kind === "frontier") seenFrontiers.add(item.member_id);
     }
+    // A member another machine has but this one has not materialised yet is
+    // left for a later cycle: the driver applies read state only for members
+    // it was given, and that member's marks are useless here until it exists.
     const records = [{ type: "sync_read_snapshot",
       min_available_seq: page.min_available_seq, current_seq: page.current_seq },
-    ...page.items.map((item) => item.kind === "frontier" ?
+    ...page.items.filter((item) => readMemberIds.has(item.member_id)).map((item) => item.kind === "frontier" ?
       { type: "sync_read_frontier", member_id: item.member_id, server_seq: item.server_seq } :
       { type: "sync_read_exact", member_id: item.member_id, wire_id: item.wire_id })];
     const applied = await driverCall("read-apply", config, records);
@@ -3983,7 +4023,11 @@ export async function readStateCycle(config, limit, dependencies = {}) {
     if (!page.has_more) break;
     pageAfter = page.next_page_after;
   }
-  if (seenFrontiers.size !== members.length ||
+  // Every listed member must be answered. When unlisted members were asked
+  // for, the server also answers for late joiners -- this machine's and other
+  // machines' -- so the stream may carry more than the listed set; without the
+  // request it must be exactly that set, as before.
+  if ((!askUnlisted && seenFrontiers.size !== members.length) ||
       members.some((member) => !seenFrontiers.has(member.member_id))) {
     throw new Error("read-state stream omitted a member frontier");
   }

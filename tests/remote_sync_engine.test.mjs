@@ -55,6 +55,7 @@ import {
   pullBootstrap,
   parseStrictJsonl,
   readStateCycle,
+  unlistedReadMembers,
   localMemberIds,
   rosterSequencesFor,
   readStateUpdateBatches,
@@ -1932,6 +1933,137 @@ const threeMembers = [
   { member_id: "018f3f7e-0000-7000-8000-000000000020", name: "masa-codex" },
   { member_id: "018f3f7e-0000-7000-8000-000000000030", name: "masa-grok" },
 ];
+
+// A member who joined after the team was registered has no row in the
+// server's members table, so /v1/members never lists it. Before this, its read
+// marks never left its machine and never arrived on another one.
+const lateJoinerHarness = ({ features, serverMembers, localNames, left = [], pageItems }) => {
+  const seen = { contexts: [], bodies: [], applied: [] };
+  const capabilities = {
+    protocol_version: 1, server_instance_id: config.server_instance_id,
+    team_id: config.remote_team_id, min_available_seq: "0", current_seq: "3",
+    next_sequence_boundary: "4", accepted_envelope_versions: [1],
+    write_allowed_ciphers: ["none"], policy_revision: "0", effective_from_seq: "1",
+    max_blob_bytes: "1048576", policy_history: [{ policy_revision: "0",
+      effective_from_seq: "1", accepted_envelope_versions: [1], write_allowed_ciphers: ["none"] }],
+    ...(features ? { features } : {}),
+  };
+  const harness = {
+    driverCall: async (operation, _config, input) => {
+      if (operation === "capabilities") return [{ type: "sync_driver_capabilities",
+        capabilities: ["stage1-sync", "stage2-read-state"] }];
+      if (operation === "read-prepare") {
+        seen.contexts.push(input[0]);
+        return input[0].members.map((member) => ({
+          type: "sync_read_frontier", member_id: member.member_id, server_seq: "2" }));
+      }
+      if (operation === "read-apply") {
+        seen.applied.push(input);
+        return [{ type: "sync_read_apply_result", min_available_seq: "0", member_count: 0 }];
+      }
+      throw new Error(`unexpected driver operation ${operation}`);
+    },
+    requestCall: async (_config, path, options) => {
+      if (path === "/v1/capabilities") return capabilities;
+      if (path === "/v1/members") return { protocol_version: 1,
+        server_instance_id: config.server_instance_id, team_id: config.remote_team_id,
+        min_available_seq: "0", members_revision: "0",
+        members: serverMembers.map((member) => ({ ...member, registrations: [] })) };
+      seen.bodies.push(JSON.parse(options.body));
+      return { protocol_version: 1, server_instance_id: config.server_instance_id,
+        team_id: config.remote_team_id, min_available_seq: "0", current_seq: "3",
+        items: pageItems, next_page_after: null, has_more: false };
+    },
+    eventCall: async () => {},
+    localAgentsCall: async () => Object.values(localNames),
+    localMemberIdsCall: async () => ({
+      ids: new Set(Object.keys(localNames)),
+      left: new Set(left),
+      names: new Map(Object.entries(localNames)),
+    }),
+  };
+  return { harness, seen };
+};
+
+const xena = { member_id: "018f3f7e-0000-7000-8000-0000000000a1", name: "xena" };
+const yuri = { member_id: "018f3f7e-0000-7000-8000-0000000000b2", name: "yuri" };
+const zack = { member_id: "018f3f7e-0000-7000-8000-0000000000c3", name: "zack" };
+
+test("read-state carries a member who joined after registration when the server offers it", async () => {
+  const { harness, seen } = lateJoinerHarness({
+    features: ["roster-snapshot", "unlisted-member-read-state"],
+    serverMembers: [xena],
+    localNames: { [xena.member_id]: "xena", [yuri.member_id]: "yuri" },
+    // zack joined on another machine and is not on this one yet.
+    pageItems: [
+      { kind: "frontier", member_id: xena.member_id, server_seq: "2" },
+      { kind: "frontier", member_id: yuri.member_id, server_seq: "2" },
+      { kind: "frontier", member_id: zack.member_id, server_seq: "3" },
+      { kind: "exact", member_id: zack.member_id, wire_id: "750e8400-e29b-41d4-a716-446655440002" },
+    ],
+  });
+  await readStateCycle(config, 100, harness);
+  // yuri is prepared and pushed beside the listed member...
+  assert.deepEqual(seen.contexts[0].members, [xena, yuri]);
+  assert.equal(seen.bodies[0].include_unlisted_members, true);
+  assert.deepEqual(seen.bodies[0].updates.map((update) => update.member_id),
+    [xena.member_id, yuri.member_id]);
+  // ...and yuri's frontier coming back is applied here.
+  const applied = seen.applied.flat();
+  assert.ok(applied.some((record) => record.type === "sync_read_frontier" &&
+    record.member_id === yuri.member_id));
+  // A late joiner this machine has not materialised is left for a later cycle,
+  // not handed to the driver (which would refuse the whole page).
+  assert.equal(applied.some((record) => record.member_id === zack.member_id), false);
+});
+
+test("read-state against a server without unlisted-member-read-state is unchanged", async () => {
+  for (const features of [undefined, ["roster-snapshot"]]) {
+    const { harness, seen } = lateJoinerHarness({
+      features,
+      serverMembers: [xena],
+      localNames: { [xena.member_id]: "xena", [yuri.member_id]: "yuri" },
+      pageItems: [{ kind: "frontier", member_id: xena.member_id, server_seq: "2" }],
+    });
+    await readStateCycle(config, 100, harness);
+    assert.deepEqual(seen.contexts[0].members, [xena]);
+    // The field is never sent: an older server refuses unknown fields.
+    assert.equal("include_unlisted_members" in seen.bodies[0], false);
+    assert.deepEqual(seen.bodies[0].updates.map((update) => update.member_id), [xena.member_id]);
+  }
+});
+
+test("read-state does not carry a member who left", async () => {
+  const { harness, seen } = lateJoinerHarness({
+    features: ["unlisted-member-read-state"],
+    serverMembers: [xena],
+    localNames: { [xena.member_id]: "xena", [yuri.member_id]: "yuri" },
+    left: [yuri.member_id],
+    pageItems: [{ kind: "frontier", member_id: xena.member_id, server_seq: "2" }],
+  });
+  await readStateCycle(config, 100, harness);
+  assert.deepEqual(seen.contexts[0].members, [xena]);
+});
+
+test("read-state still refuses a stream that omits a listed member", async () => {
+  const { harness } = lateJoinerHarness({
+    features: ["unlisted-member-read-state"],
+    serverMembers: [xena],
+    localNames: { [xena.member_id]: "xena", [yuri.member_id]: "yuri" },
+    pageItems: [{ kind: "frontier", member_id: yuri.member_id, server_seq: "2" }],
+  });
+  await assert.rejects(readStateCycle(config, 100, harness), /omitted a member frontier/u);
+});
+
+test("unlistedReadMembers: sorted, listed and left excluded, invalid ids dropped", () => {
+  const known = { left: new Set([zack.member_id]), names: new Map([
+    [yuri.member_id, "yuri"], [xena.member_id, "xena"], [zack.member_id, "zack"], ["not-a-uuid", "bad"],
+    ["018f3f7e-0000-7000-8000-0000000000a0", "abe"]]) };
+  assert.deepEqual(unlistedReadMembers({ features: ["unlisted-member-read-state"] }, [xena], known),
+    [{ member_id: "018f3f7e-0000-7000-8000-0000000000a0", name: "abe" }, yuri]);
+  assert.deepEqual(unlistedReadMembers({ features: [] }, [xena], known), []);
+  assert.deepEqual(unlistedReadMembers({ features: ["unlisted-member-read-state"] }, [xena], null), []);
+});
 
 test("read-state names the members the local roster has not materialised", async () => {
   const events = [];

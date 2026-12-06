@@ -403,7 +403,7 @@ describeDatabase("remote storage HTTP API v1", () => {
       policy_revision: "0",
       effective_from_seq: "1",
       policy_history: [{ policy_revision: "0", effective_from_seq: "1" }],
-      features: ["roster-snapshot"],
+      features: ["roster-snapshot", "unlisted-member-read-state"],
     });
 
     const members = await app.inject({
@@ -740,6 +740,56 @@ describeDatabase("remote storage HTTP API v1", () => {
       "DELETE FROM read_frontiers WHERE team_id=$1 AND member_id=$2",
       [teamId, unknownMemberId],
     );
+  });
+
+  it("answers for a late joiner only when the client asks for unlisted members", async () => {
+    const lateMemberId = "018f3f7e-0000-7000-8000-0000000000ab";
+    const lateWire = "750e8400-e29b-41d4-a716-446655440002"; // stored at seq 2 in this team
+    const sync = (payload: Record<string, unknown>) =>
+      app.inject({ method: "POST", url: "/v1/read-state/sync", headers, payload });
+
+    const written = await sync({
+      updates: [{ member_id: lateMemberId, server_seq: "0", exact_wire_ids: [lateWire] }],
+      page_after: null,
+      page_limit: 10,
+      include_unlisted_members: true,
+    });
+    expect(written.statusCode).toBe(200);
+    // Another machine, a later cycle, nothing to push: the late joiner's
+    // frontier and exact read come back, so its marks cross machines.
+    const asked = await sync({ updates: [], page_after: null, page_limit: 10, include_unlisted_members: true });
+    expect(asked.statusCode).toBe(200);
+    const askedItems = asked.json().items as Array<Record<string, string>>;
+    expect(askedItems).toEqual(expect.arrayContaining([
+      { kind: "frontier", member_id: lateMemberId, server_seq: "0" },
+      { kind: "exact", member_id: lateMemberId, wire_id: lateWire },
+    ]));
+    expect(askedItems.some((item) => item.member_id === memberId && item.kind === "frontier")).toBe(true);
+
+    // A client that does not ask (every 1.9 client) is never handed a member
+    // id it cannot apply: neither the frontier nor the exact read.
+    for (const payload of [
+      { updates: [], page_after: null, page_limit: 10 },
+      { updates: [], page_after: null, page_limit: 10, include_unlisted_members: false },
+    ]) {
+      const plain = await sync(payload);
+      expect(plain.statusCode).toBe(200);
+      const plainItems = plain.json().items as Array<Record<string, string>>;
+      expect(plainItems.filter((item) => item.member_id === lateMemberId)).toEqual([]);
+      expect(plainItems.some((item) => item.member_id === memberId)).toBe(true);
+    }
+
+    // Shared team across tests: leave no read state behind.
+    await pool.query("DELETE FROM read_exact WHERE team_id=$1 AND member_id=$2", [teamId, lateMemberId]);
+    await pool.query("DELETE FROM read_frontiers WHERE team_id=$1 AND member_id=$2", [teamId, lateMemberId]);
+  });
+
+  it("refuses include_unlisted_members that is not a boolean", async () => {
+    const response = await app.inject({
+      method: "POST", url: "/v1/read-state/sync", headers,
+      payload: { updates: [], page_after: null, page_limit: 10, include_unlisted_members: "yes" },
+    });
+    expect(response.statusCode).toBe(400);
   });
 
   it("attributes a team-wide exact overflow to a causal request member", async () => {

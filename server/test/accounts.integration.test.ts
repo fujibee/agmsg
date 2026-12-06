@@ -99,7 +99,7 @@ describeDatabase("accounts profile", () => {
         method: "GET", url: "/v1/capabilities", headers: { ...wire, "agmsg-team-id": teamA },
       });
       expect(caps.statusCode).toBe(200);
-      expect(caps.json().features).toEqual(["roster-snapshot"]);
+      expect(caps.json().features).toEqual(["roster-snapshot", "unlisted-member-read-state"]);
       await app.close();
     });
   });
@@ -201,7 +201,7 @@ describeDatabase("accounts profile", () => {
       const response = await at(live.secret, "/v1/capabilities");
       expect(response.statusCode).toBe(200);
       expect(response.json().team_id).toBe(teamA);
-      expect(response.json().features).toEqual(["roster-snapshot", "devices"]);
+      expect(response.json().features).toEqual(["roster-snapshot", "unlisted-member-read-state", "devices"]);
     });
 
     it("answers an unknown, malformed, provisional and revoked secret identically", async () => {

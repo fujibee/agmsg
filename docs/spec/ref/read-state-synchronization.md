@@ -223,6 +223,17 @@ is exactly `{"member_id":"...","kind":"exact","wire_id":"..."}`. The key is
 a comparison boundary and need not still exist when the next page is read.
 Unknown and duplicate fields are rejected under the common v1 JSON rules.
 
+A member who joins after the team is registered is announced only by
+`member_joined` inside the encrypted message stream, so the server's
+`/v1/members` never lists it. When the server lists the
+`unlisted-member-read-state` feature, the engine also syncs read state for
+every local member with a member ID that the server does not list and that has
+not left, and adds `"include_unlisted_members": true` to every request so the
+server answers for those IDs too. Items for a member this machine has not
+materialised yet are left for a later cycle. Against a server without the
+feature the request and the member set are exactly as above, so such a
+member's reads stay on its own machine until the server is updated.
+
 HTTP v1 bounds a team roster to 1,000 active members and rejects larger
 operator provisioning documents atomically. The Stage-2 context therefore fits
 in one authenticated roster response; the read-state item stream is still
