@@ -249,6 +249,7 @@ only when you have the reason it names.
 | `--machine-name` | `connect`, `pull` | The name the approval page shows for this machine, replacing the kept one. See [connecting by device approval](#extra-connecting-by-device-approval). |
 | `remote.sh grant-add <team>` | an approved machine | Ask approval to reach one more team by hand (`pull` does it itself, and prints this line only if that fails); works for a team not yet held here. Same section. |
 | `remote.sh reapprove <team>` | an approved machine | Approve this machine again. Same section. |
+| `remote.sh reapprove --all` | an approved machine | Approve again every team of this install that needs it, with at most one approval per server. Same section. |
 | `--team-id`, `--with-history` | `pull`, `connect` | Name the team by id; upload existing messages. See [Reference](#reference). |
 
 ## Extra: connecting by device approval
@@ -278,6 +279,8 @@ A machine reaches the teams it was approved for, and only through its access tok
 Machines connected by an earlier release hold a credential this release no longer accepts. After the upgrade each of them stops with a line that says so, and is approved again with `remote.sh reapprove <team>` (the same approval as above). Only the credential is replaced: the team's binding, cursors, queued messages, read state and installed keys stay as they are, and nothing needs to be pulled again.
 
 A machine that used agmsg cloud before 1.10 is bound to an address of the form `https://sync.agmsg.cloud/t/...`. `reapprove` approves it at agmsg cloud's own approval address (it reads it from the agmsg cloud CLI's record, or derives it from the sync address), then rewrites the binding to the new form. If it cannot tell where to approve, it says so; name the address yourself with `remote.sh reapprove <team> --device-endpoint <approval address>`.
+
+One machine needs one approval per server. When this machine already holds a live approval on that server and the team answers to it, `reapprove` moves the team onto that approval with no new link. After an upgrade, `remote.sh reapprove --all` handles every team that needs it in one command: the first team of a server asks for the approval, and the rest reuse it. The update itself names that command when a team is still bound to an agmsg cloud address from before 1.10. Once a team is approved again, its sync starts again (its engine, or agmsgd when this install uses it).
 
 A machine that has not been used for about 90 days is treated the same way and is approved again; there is no other expiry.
 
