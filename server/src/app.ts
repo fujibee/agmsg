@@ -11,6 +11,7 @@ import { ZodError, z } from "zod";
 import { originFeatures, teamFeatures } from "./accounts/features.js";
 import { registerDeviceRoutes } from "./accounts/routes.js";
 import { registerBearerScope } from "./accounts/scope.js";
+import { CLAIM_GENERATION_HEADER, parseClaimGeneration, withClaimGeneration } from "./claim-fence.js";
 import type { Config } from "./config.js";
 import type { EscrowBackend } from "./escrow.js";
 import { limitsFor } from "./limits.js";
@@ -201,6 +202,21 @@ async function dataPlaneRoutes(
         "Content-Encoding must be identity",
       );
     }
+  });
+
+  // The claim generation a fronting gateway sends: parsed once here, and kept
+  // for the whole request (every query it makes) by running the rest of the
+  // request inside the store. A callback hook, because only that form can hand
+  // the continuation to the store. No header: nothing changes.
+  app.addHook("onRequest", (request, _reply, done) => {
+    let generation: string | null;
+    try {
+      generation = parseClaimGeneration(request.headers[CLAIM_GENERATION_HEADER]);
+    } catch (error) {
+      done(error as Error);
+      return;
+    }
+    withClaimGeneration(generation, done);
   });
 
   app.addHook("onSend", async (_request, reply, payload) => {

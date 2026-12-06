@@ -5,6 +5,7 @@ import { v7 as uuidv7 } from "uuid";
 import { z } from "zod";
 import { AGE_IDENTITY, AGE_RECIPIENT, recipientOfIdentity, sealToRecipient } from "../age.js";
 import { canonicalJson, snapshotDigest } from "../canonical.js";
+import { fenceTeamById } from "../claim-fence.js";
 import { inTransaction } from "../db.js";
 import { listEpochs } from "../escrow-store.js";
 import type { EscrowBackend } from "../escrow.js";
@@ -140,6 +141,7 @@ export function registerKeyRoutes(
       // The team lock removal takes: registration is ordered against it.
       const team = await client.query(`SELECT 1 FROM teams WHERE team_id = $1 FOR UPDATE`, [who.teamId]);
       if (team.rowCount === 0) throw refuse(404, "team-not-found", "team is not provisioned");
+      await fenceTeamById(client, who.teamId, true);
       const rows = await listEpochs(client, who.teamId);
       const existing = rows.find((row) => row.epoch === epoch);
       if (existing) return { status: 200 as const, row: existing };
@@ -178,6 +180,7 @@ export function registerKeyRoutes(
     // refused, so the record outlives the refusal.
     const outcome = await inTransaction(pool, async (client) => {
       await lockLiveDevice(client, who.deviceId, "SHARE");
+      await fenceTeamById(client, who.teamId);
       const rows = await listEpochs(client, who.teamId);
       const latest = rows.at(-1);
       if (!latest) throw refuse(409, "no_team_key", "this team has no escrowed key");
