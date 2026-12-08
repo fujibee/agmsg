@@ -337,9 +337,16 @@ skip_if_root() {
   # used elsewhere is safe here.
   AGMSG_TEST_SYNC_START_READY_CEILING=30 bash "$SCRIPTS/remote.sh" sync start testteam >/dev/null 2>&1 &
   starter=$!
-  while [ ! -f "$pidfile" ] && [ "$i" -lt 400 ]; do i=$((i + 1)); sleep 0.05; done
-  [ -f "$pidfile" ]
+  # NON-EMPTY, NOT MERELY PRESENT. The starter creates the pidfile empty and
+  # writes the engine pid only after spawning it, so a file that exists can
+  # still read as "". Read in that window, `engine` is empty and everything
+  # below that uses it acts on nothing; on a slow macOS runner the #817 case
+  # then planted its foreign record before the starter's own pid write
+  # replaced it, and failed intermittently.
+  while [ ! -s "$pidfile" ] && [ "$i" -lt 400 ]; do i=$((i + 1)); sleep 0.05; done
+  [ -s "$pidfile" ]
   engine="$(cat "$pidfile")"
+  [ -n "$engine" ]
 
   # Our own engine ends first, so the reap reaches its success path.
   kill "$engine" 2>/dev/null || true
@@ -390,9 +397,16 @@ skip_if_root() {
   # attempt fails regardless of how long its own wait took -- safe to shorten.
   AGMSG_TEST_SYNC_START_READY_CEILING=30 bash "$SCRIPTS/remote.sh" sync start testteam >"$err" 2>&1 &
   starter=$!
-  while [ ! -f "$pidfile" ] && [ "$i" -lt 400 ]; do i=$((i + 1)); sleep 0.05; done
-  [ -f "$pidfile" ]
+  # NON-EMPTY, NOT MERELY PRESENT. The starter creates the pidfile empty and
+  # writes the engine pid only after spawning it, so a file that exists can
+  # still read as "". Read in that window, `engine` is empty and everything
+  # below that uses it acts on nothing; on a slow macOS runner the #817 case
+  # then planted its foreign record before the starter's own pid write
+  # replaced it, and failed intermittently.
+  while [ ! -s "$pidfile" ] && [ "$i" -lt 400 ]; do i=$((i + 1)); sleep 0.05; done
+  [ -s "$pidfile" ]
   engine="$(cat "$pidfile")"
+  [ -n "$engine" ]
 
   # Somebody else takes the lock and keeps it. Held with mkdir directly, the way
   # the library takes it, so no helper of ours has to survive the wait.
@@ -466,9 +480,16 @@ skip_if_root() {
     bash "$SCRIPTS/remote.sh" sync start testteam >"$err" 2>&1 &
   starter=$!
 
-  while [ ! -f "$pidfile" ] && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep 0.05; done
-  [ -f "$pidfile" ]
+  # NON-EMPTY, NOT MERELY PRESENT. The starter creates the pidfile empty and
+  # writes the engine pid only after spawning it, so a file that exists can
+  # still read as "". Read in that window, `engine` is empty and everything
+  # below that uses it acts on nothing; on a slow macOS runner the #817 case
+  # then planted its foreign record before the starter's own pid write
+  # replaced it, and failed intermittently.
+  while [ ! -s "$pidfile" ] && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep 0.05; done
+  [ -s "$pidfile" ]
   engine="$(cat "$pidfile")"
+  [ -n "$engine" ]
 
   # Handshake 1: the initial lock is released while this caller is polling.
   # A free lock after it returns would prove nothing, so require the starter to
