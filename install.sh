@@ -902,6 +902,18 @@ agmsg_install_reapprove_hint() {   # <skill_dir>
   printf '    Teams synced through agmsg cloud need this machine approved once on the new service; one command moves them all: bash %q reapprove --all\n' "$1/scripts/remote.sh"
 }
 
+# One line asking for a GitHub star, for a person at a terminal only. Output an agent reads
+# (stdout not a terminal: an agent's shell tool, a script, CI) never carries it, so no agent
+# takes it as something to do. A fresh install shows it; an update shows it once per install,
+# remembered in run/star-ask-shown.
+agmsg_install_star_ask() {   # <skill_dir> <fresh|update>
+  [ -t 1 ] || return 0
+  local rec="$1/run/star-ask-shown"
+  [ "$2" != update ] || [ ! -e "$rec" ] || return 0
+  echo "  Enjoying agmsg? A star on GitHub helps: https://github.com/fujibee/agmsg"
+  { mkdir -p "$1/run" && : > "$rec"; } 2>/dev/null || true
+}
+
 # One line pointing at agmsgd, only while it is off. Never turns it on. Kept in
 # one place so the wording, and later a different default, change here only.
 agmsg_install_daemon_hint() {   # <skill_dir>
@@ -2076,6 +2088,7 @@ $_agmsg_running_team"
   agmsg_install_hand_over_to_agmsgd "$SKILL_DIR"
   echo "  ✓ Update complete"
   agmsg_install_reapprove_hint "$SKILL_DIR"
+  agmsg_install_star_ask "$SKILL_DIR" update
   echo ""
   agmsg_install_update_reading_hint "$SKILL_DIR" "$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || printf '%s' "$INSTALLED_VERSION")"
   exit 0
@@ -2340,4 +2353,5 @@ echo "       OpenCode:     \$$CMD_NAME"
 echo "       It will prompt for team name and agent name on first run."
 echo ""
 echo "  Docs: https://agmsg.cc/"
+agmsg_install_star_ask "$SKILL_DIR" fresh
 echo ""
