@@ -41,3 +41,31 @@ export function prefersReducedMotion(): boolean {
     return false;
   }
 }
+
+export interface StarWatchDeps {
+  /** Register for the backend's "a toast is ready" event; resolves to the unlisten function. */
+  listen: (onShow: () => void) => Promise<() => void>;
+  /** Take (and clear) a toast that became ready before the listener existed. */
+  takePending: () => Promise<boolean>;
+  show: () => void;
+}
+
+/**
+ * The window side of the hand-off. A ready toast is kept by the backend until it is taken, so the take must never
+ * be thrown away: the answer is always forwarded to `show`, even when this watch was stopped meanwhile (React
+ * StrictMode runs an effect, cleans it up and runs it again; the first run may be the one that takes the flag).
+ * `show` is a state setter that survives the remount, so a late answer still shows the toast.
+ */
+export function startStarWatch(deps: StarWatchDeps): () => void {
+  const un = deps.listen(() => {
+    deps.show();
+    void deps.takePending().catch(() => {});
+  });
+  void un
+    .then(() => deps.takePending())
+    .then((ready) => {
+      if (ready) deps.show();
+    })
+    .catch(() => {});
+  return () => void un.then((f) => f()).catch(() => {});
+}

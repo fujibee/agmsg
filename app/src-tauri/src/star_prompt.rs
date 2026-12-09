@@ -313,11 +313,15 @@ mod tests {
         assert!(!should_show(&mut |a| if a[0] == "auth" { out(true, "") } else { None }));
     }
 
+    /// A directory this test creates and owns: a fresh candidate name each time, never an existing path.
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("agmsg-star-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        for n in 0..1000 {
+            let d = std::env::temp_dir().join(format!("agmsg-star-{tag}-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&d).is_ok() {
+                return d;
+            }
+        }
+        panic!("no free temp dir name for {tag}");
     }
 
     #[test]

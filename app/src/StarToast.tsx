@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { prefersReducedMotion, starClick, type StarPhase } from "./starFlow";
+import { prefersReducedMotion, startStarWatch, starClick, type StarPhase } from "./starFlow";
 
 const PIECES = 18;
 
@@ -13,26 +13,15 @@ export function StarToast() {
   const [phase, setPhase] = useState<StarPhase | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    const show = () => {
-      setPhase((cur) => cur ?? "ask");
-      // the backend keeps a ready toast until the window takes it
-      void invoke("star_prompt_take_pending").catch(() => {});
-    };
-    const p = listen("star-prompt-show", show);
-    // A toast that became ready at app start, before this listener existed, is waiting on the backend:
-    // ask once the listener is registered (an event after this point reaches the listener itself). The answer
-    // is not dropped on cleanup: under StrictMode the first mount's ask would otherwise consume it for nothing.
-    void p
-      .then(() => invoke<boolean>("star_prompt_take_pending"))
-      .then((ready) => {
-        if (ready) setPhase((cur) => cur ?? "ask");
-      })
-      .catch(() => {});
-    return () => {
-      void p.then((unlisten) => unlisten());
-    };
-  }, []);
+  useEffect(
+    () =>
+      startStarWatch({
+        listen: (onShow) => listen("star-prompt-show", onShow),
+        takePending: () => invoke<boolean>("star_prompt_take_pending"),
+        show: () => setPhase((cur) => cur ?? "ask"),
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (phase !== "thanks") return;
