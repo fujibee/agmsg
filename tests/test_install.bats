@@ -4399,3 +4399,68 @@ CYG
   [ "$(head -n 1 "$SK/run/install-terminal")" = grokbot ]
   if grep -qi 'no destination' <<< "$output"; then return 1; fi
 }
+
+# Run a command with its stdout on a pty, the way a person at a terminal runs the installer.
+# No agent session marker reaches it (the suite itself may run under an agent).
+_in_pty() {
+  local clean=(env -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID -u CODEX_SANDBOX -u GEMINI_CLI -u GROK_SESSION_ID)
+  # BSD script (macOS) takes the command as arguments; util-linux script takes it via -c.
+  if [ "$(uname -s)" != Linux ]; then
+    script -q /dev/null "${clean[@]}" "$@" </dev/null
+  else
+    script -qc "$(printf '%q ' "${clean[@]}" "$@")" /dev/null </dev/null
+  fi
+}
+
+@test "install: the GitHub star line is never printed when stdout is not a terminal (an agent's shell), fresh or update" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  ! grep -qi "star" <<<"$output"
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  ! grep -qi "star on github" <<<"$output"
+  [ ! -e "$SK/run/star-ask-shown" ]
+}
+
+@test "install: at a terminal a fresh install ends with the star line, and a later update does not repeat it" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Enjoying agmsg? A star on GitHub helps: https://github.com/fujibee/agmsg" <<<"$output")" -eq 1 ]
+  [ -e "$SK/run/star-ask-shown" ]
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "Update complete" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+}
+
+@test "install --update: at a terminal the star line is shown once per install, then never again" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 1 ]
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "Update complete" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+}
+
+@test "install: on a pty inside an agent's session (its marker set) the star line is not printed and nothing is recorded" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run _in_pty env HOME="$FAKE_HOME" CODEX_THREAD_ID=t-1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -q "Docs: https://agmsg.cc/" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+  [ ! -e "$SK/run/star-ask-shown" ]
+  run _in_pty env HOME="$FAKE_HOME" CLAUDECODE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "Update complete" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+  [ ! -e "$SK/run/star-ask-shown" ]
+  run _in_pty env HOME="$FAKE_HOME" GEMINI_CLI=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+  [ ! -e "$SK/run/star-ask-shown" ]
+}
