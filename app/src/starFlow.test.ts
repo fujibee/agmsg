@@ -42,6 +42,6 @@ describe("star toast click", () => {
     }
     expect(en.star.ask).toBe("Enjoying agmsg? Give us a star on GitHub to let us know!");
     expect(en.star.thanks).toBe("Thanks for the star! 🎉");
-    expect(ja.star.thanks).toBe("スターありがとうございます!");
+    expect(ja.star.thanks).toBe("スターありがとうございます！");
   });
 });
