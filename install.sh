@@ -902,14 +902,24 @@ agmsg_install_reapprove_hint() {   # <skill_dir>
   printf '    Teams synced through agmsg cloud need this machine approved once on the new service; one command moves them all: bash %q reapprove --all\n' "$1/scripts/remote.sh"
 }
 
-# One line asking for a GitHub star, for a person at a terminal only. Output an agent reads
-# (stdout not a terminal: an agent's shell tool, a script, CI) never carries it, so no agent
-# takes it as something to do. A fresh install shows it; an update shows it once per install,
-# remembered in run/star-ask-shown.
+# One line asking for a GitHub star, for a person at a terminal only, so no agent takes it as
+# something to do. Not printed when stdout is not a terminal (most agent shell tools, scripts,
+# CI), nor when an agent's own session marker is set: some agent shell tools run commands on a
+# pty, so the terminal check alone does not tell a person from an agent. The markers are the
+# built-in types' detect= names plus CLAUDECODE. A fresh install shows it; an update shows it
+# once per install, remembered in run/star-ask-shown.
 agmsg_install_star_ask() {   # <skill_dir> <fresh|update>
   [ -t 1 ] || return 0
-  local rec="$1/run/star-ask-shown"
+  local rec="$1/run/star-ask-shown" line v _agmsg_star_toks
   [ "$2" != update ] || [ ! -e "$rec" ] || return 0
+  [ -z "${CLAUDECODE:-}" ] || return 0
+  while IFS= read -r line; do
+    read -ra _agmsg_star_toks <<<"${line#*=}"
+    for v in "${_agmsg_star_toks[@]}"; do
+      case "$v" in explicit|*[!A-Za-z0-9_]*) continue ;; esac
+      [ -z "${!v:-}" ] || return 0
+    done
+  done < <(grep -hE '^detect=' "$1"/scripts/drivers/types/*/type.conf 2>/dev/null || true)
   echo "  Enjoying agmsg? A star on GitHub helps: https://github.com/fujibee/agmsg"
   { mkdir -p "$1/run" && : > "$rec"; } 2>/dev/null || true
 }
