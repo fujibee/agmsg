@@ -47,21 +47,26 @@ describe("star toast click", () => {
 });
 
 describe("star toast hand-off", () => {
-  // The backend side: a flag taken once. Deferred promises stand in for listen() and invoke().
+  // The backend side: a flag that only an acknowledgement clears. Deferred promises stand in for listen() and invoke().
   function backend(ready: boolean) {
     let flag = ready;
-    const takes: Array<() => void> = [];
+    const peeks: Array<() => void> = [];
     return {
-      takePending: () => {
+      peekPending: () => {
         const v = flag;
+        return new Promise<boolean>((res) => peeks.push(() => res(v)));
+      },
+      ack: () => {
         flag = false;
-        return new Promise<boolean>((res) => takes.push(() => res(v)));
+      },
+      get flag() {
+        return flag;
       },
       listen: () => Promise.resolve(() => {}),
       flush: async () => {
-        for (const t of takes.splice(0)) t();
-        await Promise.resolve();
-        await Promise.resolve();
+        for (let i = 0; i < 4; i++) await Promise.resolve();
+        for (const t of peeks.splice(0)) t();
+        for (let i = 0; i < 4; i++) await Promise.resolve();
       },
     };
   }
@@ -69,51 +74,58 @@ describe("star toast hand-off", () => {
   it("a toast that was ready before the listener existed is shown", async () => {
     const b = backend(true);
     const show = vi.fn();
-    startStarWatch({ listen: b.listen, takePending: b.takePending, show });
-    await Promise.resolve();
-    await Promise.resolve();
+    startStarWatch({ listen: b.listen, peekPending: b.peekPending, show });
     await b.flush();
     expect(show).toHaveBeenCalledTimes(1);
   });
 
-  it("StrictMode: run, clean up, run again; the first run takes the flag and the toast still shows", async () => {
+  it("StrictMode: run, clean up, run again; the toast shows and the flag is still there until acknowledged", async () => {
     const b = backend(true);
     const show = vi.fn();
-    const stop1 = startStarWatch({ listen: b.listen, takePending: b.takePending, show });
+    const stop1 = startStarWatch({ listen: b.listen, peekPending: b.peekPending, show });
     stop1();
-    const stop2 = startStarWatch({ listen: b.listen, takePending: b.takePending, show });
-    for (let i = 0; i < 4; i++) await Promise.resolve();
+    startStarWatch({ listen: b.listen, peekPending: b.peekPending, show });
     await b.flush();
-    // the second run found the flag already taken; the first run's answer was not dropped
-    expect(show).toHaveBeenCalledTimes(1);
-    stop2();
+    expect(show).toHaveBeenCalled();
+    expect(b.flag).toBe(true);
+  });
+
+  it("a window that goes away before the toast is on screen leaves it for the next window", async () => {
+    const b = backend(true);
+    const firstShow = vi.fn();
+    const stop = startStarWatch({ listen: b.listen, peekPending: b.peekPending, show: firstShow });
+    stop(); // unmounted: its show goes nowhere and it never acknowledges
+    await b.flush();
+    expect(b.flag).toBe(true);
+    // the next instance finds it and shows it, then acknowledges
+    const nextShow = vi.fn(() => b.ack());
+    startStarWatch({ listen: b.listen, peekPending: b.peekPending, show: nextShow });
+    await b.flush();
+    expect(nextShow).toHaveBeenCalledTimes(1);
+    expect(b.flag).toBe(false);
   });
 
   it("nothing ready: nothing shows", async () => {
     const b = backend(false);
     const show = vi.fn();
-    startStarWatch({ listen: b.listen, takePending: b.takePending, show });
-    for (let i = 0; i < 4; i++) await Promise.resolve();
+    startStarWatch({ listen: b.listen, peekPending: b.peekPending, show });
     await b.flush();
     expect(show).not.toHaveBeenCalled();
   });
 
-  it("an event after the listener is up shows and clears the backend flag", async () => {
+  it("an event after the listener is up shows", async () => {
     let onShow = () => {};
-    const take = vi.fn(async () => false);
     const show = vi.fn();
     startStarWatch({
       listen: async (cb) => {
         onShow = cb;
         return () => {};
       },
-      takePending: take,
+      peekPending: async () => false,
       show,
     });
     for (let i = 0; i < 4; i++) await Promise.resolve();
-    take.mockClear();
     onShow();
     expect(show).toHaveBeenCalledTimes(1);
-    expect(take).toHaveBeenCalledTimes(1);
   });
 });

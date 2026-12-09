@@ -17,11 +17,16 @@ export function StarToast() {
     () =>
       startStarWatch({
         listen: (onShow) => listen("star-prompt-show", onShow),
-        takePending: () => invoke<boolean>("star_prompt_take_pending"),
+        peekPending: () => invoke<boolean>("star_prompt_peek_pending"),
         show: () => setPhase((cur) => cur ?? "ask"),
       }),
     [],
   );
+
+  // On screen: the backend may forget the ready flag now (not before: a window that went away keeps it).
+  useEffect(() => {
+    if (phase === "ask") void invoke("star_prompt_ack").catch(() => {});
+  }, [phase]);
 
   useEffect(() => {
     if (phase !== "thanks") return;

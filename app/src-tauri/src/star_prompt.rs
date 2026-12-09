@@ -223,10 +223,17 @@ pub fn note_message(app: &AppHandle) {
     evaluate(app);
 }
 
-/// The window asks once its listener is registered: a toast that became ready earlier is handed over (once).
+/// The window asks once its listener is registered: is a toast ready? Reading does not clear it; the window
+/// acknowledges once the toast is actually on screen, so a window that goes away between the two loses nothing.
 #[tauri::command]
-pub fn star_prompt_take_pending(sp: tauri::State<'_, StarPrompt>) -> bool {
-    sp.pending.swap(false, Ordering::SeqCst)
+pub fn star_prompt_peek_pending(sp: tauri::State<'_, StarPrompt>) -> bool {
+    sp.pending.load(Ordering::SeqCst)
+}
+
+/// The toast is on screen: the ready flag is no longer needed.
+#[tauri::command]
+pub fn star_prompt_ack(sp: tauri::State<'_, StarPrompt>) {
+    sp.pending.store(false, Ordering::SeqCst);
 }
 
 /// The click on "Star on GitHub": the PUT. `true` when gh accepted it; on `false` the window opens the repository page.
@@ -387,11 +394,14 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_ready_before_the_window_listens_is_handed_over_once() {
+    fn a_ready_toast_stays_until_the_window_acknowledges_it() {
         let sp = StarPrompt::default();
         // the checks finish during setup, before React has mounted: the event has nobody to hear it
         sp.pending.store(true, Ordering::SeqCst);
-        assert!(sp.pending.swap(false, Ordering::SeqCst), "the window's first ask gets it");
-        assert!(!sp.pending.swap(false, Ordering::SeqCst), "and only once");
+        // peeks do not consume: a window that vanished before showing it leaves the toast for the next one
+        assert!(sp.pending.load(Ordering::SeqCst));
+        assert!(sp.pending.load(Ordering::SeqCst));
+        sp.pending.store(false, Ordering::SeqCst);
+        assert!(!sp.pending.load(Ordering::SeqCst));
     }
 }
