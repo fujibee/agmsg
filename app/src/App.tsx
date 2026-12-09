@@ -64,6 +64,7 @@ import {
   type SplitNode,
 } from "./paneTree";
 import { PulseDot } from "./pulseSync";
+import { StarToast } from "./StarToast";
 import { appTypesInto, deliveryDot, deliveryFromMode, type PaneDelivery } from "./paneDelivery";
 import { RailAvatar, SidebarUser } from "./SidebarUser";
 import { resolveActiveTab } from "./tabMemory";
@@ -2582,6 +2583,7 @@ export default function App() {
           <button onClick={() => setCompletionNotice(null)}>{t("startupError.dismiss")}</button>
         </div>
       )}
+      <StarToast />
       <div className="body">
         <aside
           className={sidebarCollapsed ? "sidebar collapsed" : "sidebar"}

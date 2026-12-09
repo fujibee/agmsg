@@ -1558,6 +1558,7 @@ fn emit_message(app: &AppHandle, m: Message) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     eprintln!("[agmsg-app] emit message {} {} -> {} in {} (created {}) at {now} ms", m.id, m.from, m.to, m.team, m.created_at);
     let _ = app.emit("agmsg-message", m);
+    crate::star_prompt::note_message(app);
 }
 
 /// Poll the DB for new rows and emit each as an `agmsg-message` event so the
