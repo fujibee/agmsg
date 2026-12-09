@@ -21,16 +21,15 @@ export function StarToast() {
     };
     const p = listen("star-prompt-show", show);
     // A toast that became ready at app start, before this listener existed, is waiting on the backend:
-    // ask once the listener is registered (an event after this point reaches the listener itself).
-    let cancelled = false;
+    // ask once the listener is registered (an event after this point reaches the listener itself). The answer
+    // is not dropped on cleanup: under StrictMode the first mount's ask would otherwise consume it for nothing.
     void p
       .then(() => invoke<boolean>("star_prompt_take_pending"))
       .then((ready) => {
-        if (ready && !cancelled) setPhase((cur) => cur ?? "ask");
+        if (ready) setPhase((cur) => cur ?? "ask");
       })
       .catch(() => {});
     return () => {
-      cancelled = true;
       void p.then((unlisten) => unlisten());
     };
   }, []);
