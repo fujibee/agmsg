@@ -705,6 +705,7 @@ pub fn run() {
             addons::commands::addon_feed_init,
             addons::commands::addon_request,
             star_prompt::star_prompt_star,
+            star_prompt::star_prompt_take_pending,
             addons::host::addon_probe_report,
             addons::host::addon_gate_status,
             addons::host::addon_recheck,

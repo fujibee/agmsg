@@ -19,6 +19,7 @@
     "allow-pty-spawn",
     "allow-app-log",
     "allow-star-prompt-star",
+    "allow-star-prompt-take-pending",
     "allow-pty-write",
     "allow-pty-resize",
     "allow-pty-kill",

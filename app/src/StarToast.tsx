@@ -14,8 +14,25 @@ export function StarToast() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    const p = listen("star-prompt-show", () => setPhase((cur) => cur ?? "ask"));
-    return () => void p.then((unlisten) => unlisten());
+    const show = () => {
+      setPhase((cur) => cur ?? "ask");
+      // the backend keeps a ready toast until the window takes it
+      void invoke("star_prompt_take_pending").catch(() => {});
+    };
+    const p = listen("star-prompt-show", show);
+    // A toast that became ready at app start, before this listener existed, is waiting on the backend:
+    // ask once the listener is registered (an event after this point reaches the listener itself).
+    let cancelled = false;
+    void p
+      .then(() => invoke<boolean>("star_prompt_take_pending"))
+      .then((ready) => {
+        if (ready && !cancelled) setPhase((cur) => cur ?? "ask");
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      void p.then((unlisten) => unlisten());
+    };
   }, []);
 
   useEffect(() => {
