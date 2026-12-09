@@ -99,6 +99,10 @@ fn gh_command(args: &[&str]) -> Command {
     for k in TOKEN_ENV {
         cmd.env_remove(k);
     }
+    // A Finder-launched app has a minimal PATH: use the login shell's, as every other spawn site does.
+    if let Some(path) = crate::imported_path() {
+        cmd.env("PATH", path);
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -263,8 +267,8 @@ mod tests {
             for k in TOKEN_ENV {
                 assert!(removed.iter().any(|r| r == k), "{k} must be removed");
             }
-            // nothing is set, only removed
-            assert!(cmd.get_envs().all(|(_, v)| v.is_none()));
+            // nothing is set but PATH (the login shell's, when it was imported); everything else is only removed
+            assert!(cmd.get_envs().all(|(k, v)| v.is_none() || k == "PATH"));
         }
     }
 

@@ -346,7 +346,7 @@
       "allow": "許可",
       "allowOnce": "今回だけ許可",
       "allowAlways": "このフォルダは常に許可",
-      "notNow": "今はいい",
+      "notNow": "今はしない",
       "denied": "{{path}} は agmsg の保護対象(鍵・認証情報・ブラウザデータ)です。アドオンは読めません。",
       "chooseAnother": "別のものを選ぶ…",
       "allowAlwaysLater": "まだ使えません",
