@@ -18,6 +18,7 @@
     "allow-addon-recheck",
     "allow-pty-spawn",
     "allow-app-log",
+    "allow-star-prompt-star",
     "allow-pty-write",
     "allow-pty-resize",
     "allow-pty-kill",

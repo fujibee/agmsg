@@ -534,5 +534,11 @@
       "readFailed": "Claude Code の設定を読めませんでした: {{error}} エージェントが「Do you trust this folder?」で止まることがあります。その場合は、ペインで Enter を押してください。",
       "failed": "~/agmsg-agents を信頼済みにできませんでした: {{error}}"
     }
+  },
+  "star": {
+    "ask": "agmsg を気に入っていただけましたか?GitHub でスターをいただけると励みになります!",
+    "notNow": "今はしない",
+    "star": "GitHub でスターする",
+    "thanks": "スターありがとうございます!"
   }
 }
