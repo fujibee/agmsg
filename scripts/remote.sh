@@ -1658,6 +1658,7 @@ _remote_device_approve() {
   fi
   machine="$(_remote_device_machine_label)" || return 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
+  _remote_host_line
   _remote_device_new_body "$origin" "$team_id_arg" "$machine" "$body" || {
     [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
     rm -f "$body"; return 1; }
@@ -7181,6 +7182,16 @@ _remote_device_flow() {
   return "$rc"
 }
 
+# _remote_host_line -> the one host answer (terminal-record.sh identify --write), printed once per
+# run on stderr before an approval body is built, so the env markers and anchor in the body come
+# from the same answer the line shows. Best effort: an identification that fails says plain.
+_REMOTE_HOST_LINE_SAID=0
+_remote_host_line() {
+  [ "$_REMOTE_HOST_LINE_SAID" -eq 0 ] || return 0
+  _REMOTE_HOST_LINE_SAID=1
+  echo "agmsg: $(bash "$SCRIPT_DIR/terminal-record.sh" identify --write 2>/dev/null || echo "host: plain (could not be identified)")" >&2
+}
+
 # _remote_device_new_body <origin> <team-id> <machine> <body-file> [<issued-at-after>] -> the
 # device/code body for a new device: this install's two public device keys, the machine label,
 # the team asked for and the environment markers. Only public keys are in it. The markers go only
@@ -7485,6 +7496,7 @@ cmd_reapprove() {
   fi
   machine="$(_remote_device_machine_label)" || exit 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
+  _remote_host_line
   _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
     [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
     rm -f "$body"; exit 1; }

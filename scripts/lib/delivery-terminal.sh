@@ -105,6 +105,60 @@ agmsg_install_terminal_record_set() {   # <name>
 # itself a host (host=1) is recorded (see the header). Prints the recorded name,
 # or nothing; always 0, because a record that could not be written costs only the
 # next call a detection.
+# The one host answer for install and first start. Every host-specific step branches on what
+# this decides; nothing else looks at host signals on its own. Sets:
+#   AGMSG_HOST         the host terminal driver name, or "plain"
+#   AGMSG_HOST_REASON  how it was decided, for the one line the caller prints
+#   AGMSG_HOST_ALSO    other host drivers whose live signal also matched (space-separated)
+# Order: a live host signal (driver priority order; the first wins, the rest are named) beats
+# the record, and a record that differs from it is rewritten with <write>, saying so: a record
+# is a file, and a restored store can carry one from another kind of host. With no live signal
+# the record decides (absence is not evidence: grokbot's variable is missing under cron, a Dot
+# shows nothing). No signal and no usable record: plain.
+agmsg_host_identify() {   # [write]
+  local write="${1:-}" name live="" also="" recordonly="" mid mkind marg
+  AGMSG_HOST=plain; AGMSG_HOST_REASON=""; AGMSG_HOST_ALSO=""
+  # A host whose marker is the record itself (env-markers.conf kind "record", a Dot) shows no
+  # live signal: its detect only reads run/install-terminal, so it is the record's answer below,
+  # never a "detected" one here.
+  while read -r mid mkind marg _; do
+    case "$mid" in ''|'#'*) continue ;; esac
+    [ "$mkind" = record ] && recordonly="$recordonly $marg "
+  done < "$(_agmsg_driver_root)/scripts/drivers/env-markers.conf" 2>/dev/null || true
+  for name in $(agmsg_terminal_candidates); do
+    [ "$(agmsg_terminal_get "$name" host 0 2>/dev/null)" = 1 ] || continue
+    case "$recordonly" in *" $name "*) continue ;; esac
+    _agmsg_terminal_detect_one "$name" "" >/dev/null 2>&1 || continue
+    if [ -z "$live" ]; then live="$name"; else also="${also:+$also }$name"; fi
+  done
+  AGMSG_HOST_ALSO="$also"
+  agmsg_install_terminal_state
+  if [ -n "$live" ]; then
+    AGMSG_HOST="$live"
+    if [ "$INSTALL_TERMINAL_STATE" = ok ] && [ "$INSTALL_TERMINAL" = "$live" ]; then
+      AGMSG_HOST_REASON="detected, recorded"
+    elif [ "$write" = write ] && agmsg_install_terminal_record_set "$live"; then
+      if [ "$INSTALL_TERMINAL_STATE" = absent ]; then AGMSG_HOST_REASON="detected, recorded now"
+      else AGMSG_HOST_REASON="detected; was recorded as ${INSTALL_TERMINAL:-nothing usable}, record updated"; fi
+    else
+      AGMSG_HOST_REASON="detected"
+      [ "$INSTALL_TERMINAL_STATE" = absent ] || AGMSG_HOST_REASON="detected; recorded as ${INSTALL_TERMINAL:-nothing usable}"
+    fi
+    return 0
+  fi
+  case "$INSTALL_TERMINAL_STATE" in
+    ok) AGMSG_HOST="$INSTALL_TERMINAL"; AGMSG_HOST_REASON="recorded" ;;
+    invalid) AGMSG_HOST_REASON="no host signal; $INSTALL_TERMINAL_WHY" ;;
+    *) AGMSG_HOST_REASON="no host signal" ;;
+  esac
+  return 0
+}
+
+# The line install and first start print: "host: <name> (<reason>)[, also matched: <names>]".
+agmsg_host_line() {
+  printf 'host: %s (%s)%s\n' "$AGMSG_HOST" "$AGMSG_HOST_REASON" "${AGMSG_HOST_ALSO:+, also matched: $AGMSG_HOST_ALSO}"
+}
+
 agmsg_install_terminal_record_once() {
   local f t tmp
   f="$(agmsg_install_terminal_file)"

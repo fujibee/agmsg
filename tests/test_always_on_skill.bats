@@ -99,6 +99,15 @@ section_of() {
   grep -Fq 'one plain sentence what went wrong and give the one recovery step' <<<"$s"
 }
 
+@test "always-on: the approval link is written out in the reply, in a code block, never pointed at" {
+  local type s
+  while IFS= read -r type; do
+    s="$(section_of "$type")"
+    grep -Fq 'written out in full in your own reply text, on its own line in a code block' <<<"$s"
+    grep -Fq 'the user cannot see command output' <<<"$s"
+  done < <(agmsg_renderable_types "$TEST_SKILL_DIR")
+}
+
 @test "always-on: the first start ends in one next step, not a report" {
   local type s
   while IFS= read -r type; do
@@ -109,7 +118,9 @@ section_of() {
     grep -Fq 'with endpoint <endpoint> and team <team>, and show me the approval link.' <<<"$s"
     # An existing team: greet the members already there and end with one example ask.
     grep -Fq 'Say hello and tell me in one line what you can do.' <<<"$s"
-    grep -Fq 'every 20 seconds for up to 2 minutes' <<<"$s"
+    grep -Fq 'every 15 seconds for up to 2 minutes' <<<"$s"
+    grep -Fq 'stop as soon as one of them has answered' <<<"$s"
+    grep -Fq 'say in one plain line in your reply what you are doing and for how long at most' <<<"$s"
     grep -Fq 'end with one concrete thing they can ask another agent from here' <<<"$s"
     # After Approve the owner is told the agent carries on by itself.
     grep -Fq 'after Approve you finish the setup by yourself and tell them when it is done' <<<"$s"

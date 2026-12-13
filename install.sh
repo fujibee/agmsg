@@ -275,13 +275,19 @@ agmsg_install_stop_daemon() {   # <skill_dir>
   return 0
 }
 
-# Before anything is installed, on a Claude Duet container (CLAUDE_CODE_REMOTE in the
-# environment), a fresh install that would be a second machine beside a valid backup is
+# Before anything is installed, on a Claude Duet container (the host answer is
+# claude-code-remote), a fresh install that would be a second machine beside a valid backup is
 # refused (class B), with nothing written: a locator that matches no backup, or no locator
 # while several backups exist. One backup is used by itself; none means a new machine.
 agmsg_install_duet_preflight() {   # <skill_dir>
   local skill="$1" lib="$SCRIPT_DIR/scripts/lib/duet-backup.sh" base found n loc t list=""
-  [ -n "${CLAUDE_CODE_REMOTE:-}" ] && [ -z "${AGMSG_DUET_BACKUP_ROOT:-}" ] && [ -f "$lib" ] || return 0
+  [ -z "${AGMSG_DUET_BACKUP_ROOT:-}" ] && [ -f "$lib" ] || return 0
+  # The same host answer as everywhere else (the package's own resolver, reading this
+  # install's record if it has one), not a second look at the environment.
+  case "$(SKILL_DIR="$skill" bash "$SCRIPT_DIR/scripts/terminal-record.sh" identify 2>/dev/null)" in
+    "host: claude-code-remote "*) : ;;
+    *) return 0 ;;
+  esac
   [ ! -e "$skill/run/device" ] && [ ! -s "$skill/run/duet-locator" ] || return 0
   if grep -qs . "$skill"/teams/*/config.json 2>/dev/null; then return 0; fi
   # shellcheck source=/dev/null
@@ -2086,9 +2092,9 @@ $_agmsg_running_team"
     else
       echo "  ! could not record '$INSTALL_TERMINAL_NAME' as this install's terminal (no host terminal driver of that name); the record is unchanged" >&2
     fi
-  else
-    bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
   fi
+  # The one host answer every host-specific step below branches on, shown in one line.
+  echo "  $(bash "$SKILL_DIR/scripts/terminal-record.sh" identify --write 2>/dev/null || echo "host: plain (could not be identified)")"
   # Refresh the Muse runtime hook on an update too (owner-checked; no-op elsewhere).
   if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
     agmsg_install_muse_hook "$SKILL_DIR"
@@ -2322,9 +2328,9 @@ if [ -n "$INSTALL_TERMINAL_NAME" ]; then
   if ! bash "$SKILL_DIR/scripts/terminal-record.sh" set "$INSTALL_TERMINAL_NAME" >/dev/null 2>&1; then
     echo "  ! could not record '$INSTALL_TERMINAL_NAME' as this install's terminal (no host terminal driver of that name); the terminal stays detected from the environment" >&2
   fi
-else
-  bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
 fi
+# The one host answer every host-specific step below branches on, shown in one line.
+echo "  $(bash "$SKILL_DIR/scripts/terminal-record.sh" identify --write 2>/dev/null || echo "host: plain (could not be identified)")"
 
 # On a Muse VM the runtime's own hook is what wakes the agent when mail waits.
 # A hook someone else wrote is left alone (muse-hook.sh says so). The install
