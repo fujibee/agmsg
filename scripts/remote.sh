@@ -7184,12 +7184,15 @@ _remote_device_flow() {
 
 # _remote_host_line -> the one host answer (terminal-record.sh identify --write), printed once per
 # run on stderr before an approval body is built, so the env markers and anchor in the body come
-# from the same answer the line shows. Best effort: an identification that fails says plain.
+# from the same answer the line shows. It reads and writes the record of the store the body is
+# built from (CONNECTION_ROOT, which AGMSG_SYNC_CONNECTION_DIR may move), and tells the body
+# builder that store is already done. Best effort: an identification that fails says plain.
 _REMOTE_HOST_LINE_SAID=0
 _remote_host_line() {
   [ "$_REMOTE_HOST_LINE_SAID" -eq 0 ] || return 0
   _REMOTE_HOST_LINE_SAID=1
-  echo "agmsg: $(bash "$SCRIPT_DIR/terminal-record.sh" identify --write 2>/dev/null || echo "host: plain (could not be identified)")" >&2
+  echo "agmsg: $(SKILL_DIR="$CONNECTION_ROOT" bash "$SCRIPT_DIR/terminal-record.sh" identify --write 2>/dev/null || echo "host: plain (could not be identified)")" >&2
+  export AGMSG_HOST_RECONCILED="$CONNECTION_ROOT"
 }
 
 # _remote_device_new_body <origin> <team-id> <machine> <body-file> [<issued-at-after>] -> the

@@ -141,9 +141,15 @@ agmsg_host_identify() {   # [write]
       if [ "$INSTALL_TERMINAL_STATE" = absent ]; then AGMSG_HOST_REASON="detected, recorded now"
       else AGMSG_HOST_REASON="detected; was recorded as ${INSTALL_TERMINAL:-nothing usable}, record updated"; fi
     elif [ "$write" = write ]; then
-      # The steps after this read the record: a record that could not be written is said, so a
-      # later reader that disagrees with this line is explained by it.
-      AGMSG_HOST_REASON="detected, but run/install-terminal could not be written (later steps read ${INSTALL_TERMINAL:-no record})"
+      # Every step after this reads the record, so the answer is what they will use: the record
+      # as it stands, or plain without one. The live signal and the failed write are both said.
+      if [ "$INSTALL_TERMINAL_STATE" = ok ]; then
+        AGMSG_HOST="$INSTALL_TERMINAL"
+        AGMSG_HOST_REASON="recorded; the live signal says $live, but run/install-terminal could not be updated"
+      else
+        AGMSG_HOST=plain
+        AGMSG_HOST_REASON="the live signal says $live, but run/install-terminal could not be written, so later steps run as plain"
+      fi
     else
       AGMSG_HOST_REASON="detected"
       [ "$INSTALL_TERMINAL_STATE" = absent ] || AGMSG_HOST_REASON="detected; recorded as ${INSTALL_TERMINAL:-nothing usable}"

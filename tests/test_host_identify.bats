@@ -66,7 +66,14 @@ record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
   chmod 500 "$TEST_SKILL_DIR/run"
   CLAUDE_CODE_REMOTE=1 run identify --write
   chmod 700 "$TEST_SKILL_DIR/run"
-  [[ "$output" == "host: claude-code-remote (detected, but run/install-terminal could not be written"* ]]
+  [ "$output" = "host: plain (the live signal says claude-code-remote, but run/install-terminal could not be written, so later steps run as plain)" ]
+  # With a record already there, the answer is that record, which is what later steps read.
+  printf 'grokbot\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  chmod 500 "$TEST_SKILL_DIR/run"
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  chmod 700 "$TEST_SKILL_DIR/run"
+  [ "$output" = "host: grokbot (recorded; the live signal says claude-code-remote, but run/install-terminal could not be updated)" ]
+  [ "$(record)" = grokbot ]
 }
 
 @test "host identify: an unusable record is said and the answer is plain" {
@@ -81,4 +88,22 @@ record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
   grep -Fq 'terminal-record.sh" identify --write' <<<"$out"
   # Both callers that build a first approval body print it first.
   [ "$(grep -c '^  _remote_host_line$' "$SCRIPTS/remote.sh")" -eq 2 ]
+}
+
+# The cloud CLI calls the body builder directly, without remote.sh: the builder applies the same
+# answer to the store it reads, so a store restored from a Duet onto a Muse is built as Muse.
+@test "host identify: the body builder reconciles a stale record before the anchor, for direct callers too" {
+  printf 'claude-code-remote\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run env JARVIS_HATCHLING_ID=hatch-1 AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" \
+    "$SCRIPTS/internal/device-token.mjs" code-body "https://api.example.test" --features "machine-anchor"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .platform <<<"$output")" = muse ]
+  [ "$(record)" = muse ]
+}
+
+@test "host identify: remote.sh identifies the store the body is built from (AGMSG_SYNC_CONNECTION_DIR)" {
+  local out
+  out="$(sed -n '/^_remote_host_line()/,/^}/p' "$SCRIPTS/remote.sh")"
+  grep -Fq 'SKILL_DIR="$CONNECTION_ROOT" bash "$SCRIPT_DIR/terminal-record.sh" identify --write' <<<"$out"
+  grep -Fq 'export AGMSG_HOST_RECONCILED="$CONNECTION_ROOT"' <<<"$out"
 }

@@ -2322,8 +2322,10 @@ agmsg_install_op_phase_end || exit 1
 # produced invalid TOML on a fresh install; it has been removed.)
 
 # --- Record the terminal this install runs under (best effort) ---
-# Detected once, here, and kept in run/install-terminal; delivery reads it and
-# never re-detects behind it. Nothing is recorded when no terminal marker is found.
+# The one host answer (terminal-record.sh identify --write), kept in run/install-terminal;
+# delivery reads the record and never re-detects behind it. Install, update and each approval
+# body ask again, and a live signal that differs rewrites the record (and says so). Nothing is
+# recorded when no host signal is found.
 if [ -n "$INSTALL_TERMINAL_NAME" ]; then
   if ! bash "$SKILL_DIR/scripts/terminal-record.sh" set "$INSTALL_TERMINAL_NAME" >/dev/null 2>&1; then
     echo "  ! could not record '$INSTALL_TERMINAL_NAME' as this install's terminal (no host terminal driver of that name); the terminal stays detected from the environment" >&2

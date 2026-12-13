@@ -8,7 +8,9 @@ says "hosted Muse VM".
 
 Muse is detected by `JARVIS_HATCHLING_ID` in the environment, with
 `/opt/muse/skills` as a second check. The machine is the terminal (`host=1`), so
-it is recorded once at install in `run/install-terminal` and never re-detected.
+it is recorded at install in `run/install-terminal`, which delivery reads. Install,
+update and each approval ask again (`terminal-record.sh identify`); Muse comes before
+claude-code-remote when both match.
 
 ## Delivery modes
 
