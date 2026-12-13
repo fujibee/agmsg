@@ -1487,12 +1487,37 @@ cli_body() {
 
 @test "agent name: a name the server would refuse stops before the code request, saying why" {
   start_mock MOCK_FEATURES=device-approval,agent-name
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --agent-name " muse" testteam
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"--agent-name must be 1 to 64 characters with no space at either end"* ]]
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --agent-name "$(printf 'a%.0s' $(seq 65))" testteam
+  local bad
+  for bad in " muse" "muse " "" "$(printf 'a%.0s' $(seq 65))" "$(printf 'mu\tse')"; do
+    run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" "--agent-name=$bad" testteam
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"--agent-name must be 1 to 64 characters with no control characters and no space at either end"* ]]
+    [[ "$output" != *"could not prepare the device keys"* ]]
+  done
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+}
+
+# The server counts UTF-16 units after NFC (JS length). The check runs in the module with the
+# same rule, so the shell's locale and its own character counting never decide.
+@test "agent name: the length rule is the server's (UTF-16 units after NFC), whatever the shell locale" {
+  start_mock MOCK_FEATURES=device-approval
+  local body a22 emoji33 nfd33 nfc
+  a22="$(printf '\xe3\x81\x82%.0s' $(seq 22))"          # 22 x U+3042: 22 units
+  emoji33="$(printf '\xf0\x9f\x98\x80%.0s' $(seq 33))"  # 33 x U+1F600: 66 units
+  nfd33="$(printf 'e\xcc\x81%.0s' $(seq 33))"            # 33 x e + U+0301: 33 units after NFC
+  nfc="$(printf '\xc3\xa9')"
+  body() { LC_ALL=C AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" "$SCRIPTS/internal/device-token.mjs" code-body "$ENDPOINT" "--agent=$1" --features "agent-name"; }
+  run body "$a22"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .agent_name <<<"$output")" = "$a22" ]
+  run body "$emoji33"
   [ "$status" -ne 0 ]
   [[ "$output" == *"--agent-name must be 1 to 64 characters"* ]]
+  run body "$nfd33"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .agent_name <<<"$output")" = "$(printf "$nfc%.0s" $(seq 33))" ]
+  run body ""
+  [ "$status" -ne 0 ]
 }
 
 @test "agent name: the module NFC-normalises agent_name and leaves it out without the feature" {
@@ -1505,6 +1530,37 @@ cli_body() {
   run env AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" "$SCRIPTS/internal/device-token.mjs" code-body "$ENDPOINT" --agent muse --features ""
   [ "$status" -eq 0 ]
   [ "$(jq -r 'has("agent_name")' <<<"$output")" = "false" ]
+}
+
+@test "agent name: reapprove with --agent-name runs the approval instead of reusing the live device" {
+  start_mock MOCK_FEATURES=device-approval,agent-name
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  # Without a name the live device is reused: no second code.
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  # With a name the approval runs, so the name reaches the screen.
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam --agent-name muse
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  [ "$(last_code_field .agent_name)" = "muse" ]
+  stop_engine
+}
+
+# --all approves only the teams that need it (as with --machine-name); each of those runs the
+# per-team reapprove with the name passed on.
+@test "agent name: reapprove --all passes --agent-name to each team it approves again" {
+  start_mock MOCK_FEATURES=device-approval,agent-name MOCK_DEVICE_ID_PER_APPROVAL=1
+  run bash "$SCRIPTS/remote.sh" connect --sync fetch --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  reset_org
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --all --agent-name duet
+  [ "$status" -eq 0 ]
+  has "$output" "Every team that needed it is approved again (1)."
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  [ "$(last_code_field .agent_name)" = "duet" ]
 }
 
 # ---- a 429 while connecting: asked again after the server's wait, stated when it stays ----------

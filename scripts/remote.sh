@@ -885,6 +885,7 @@ REMOTE_DEVICE_MACHINE_NAME=""
 # picked), shown on the approval screen next to the computer's name. Sent only to a server that
 # lists "agent-name"; never read from the caller's environment.
 REMOTE_DEVICE_AGENT_NAME=""
+REMOTE_DEVICE_AGENT_NAME_SET=0
 
 # _remote_http_json_call <method> <url> <body_file|-> <out_body_file> [<bearer>] -> prints http_code
 # One request, no team header (the device routes have no team yet). The bearer,
@@ -1558,20 +1559,6 @@ _remote_device_machine_label() {
   printf '%s' "$machine"
 }
 
-# _remote_device_agent_name_ok -> 0 when --agent-name is one the server accepts (1 to 64
-# characters, no control characters, no space at either end); otherwise a stated line and 1.
-_remote_device_agent_name_ok() {
-  local a="$REMOTE_DEVICE_AGENT_NAME"
-  case "$a" in
-    *[[:cntrl:]]*) echo "agmsg: --agent-name must not contain control characters; nothing was changed" >&2; return 1 ;;
-  esac
-  if [ -z "$a" ] || [ "${#a}" -gt 64 ] || [ "$a" != "${a#"${a%%[![:space:]]*}"}" ] \
-     || [ "$a" != "${a%"${a##*[![:space:]]}"}" ]; then
-    echo "agmsg: --agent-name must be 1 to 64 characters with no space at either end; nothing was changed" >&2
-    return 1
-  fi
-}
-
 # _remote_device_machine_remember <name> -> keeps the name an approval was made under.
 # The approval has already succeeded when this runs, so a failure to save is stated and does not
 # fail the command: the next approval would take the host name unless --machine-name is passed.
@@ -1672,7 +1659,8 @@ _remote_device_approve() {
   machine="$(_remote_device_machine_label)" || return 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   _remote_device_new_body "$origin" "$team_id_arg" "$machine" "$body" || {
-    rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; return 1; }
+    [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
+    rm -f "$body"; return 1; }
   if ! _remote_device_flow "$origin" "connect team '$team'" "$body" "$team_id_arg" "$machine"; then
     # Nothing was approved: the saved position has nothing to wait for.
     rm -f "$body" "$pending"
@@ -2506,8 +2494,8 @@ cmd_pull() {
       --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
-      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2:?--agent-name requires a value}"; shift 2 ;;
-      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; shift ;;
+      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2-}"; REMOTE_DEVICE_AGENT_NAME_SET=1; shift $(( $# > 1 ? 2 : 1 )) ;;
+      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; REMOTE_DEVICE_AGENT_NAME_SET=1; shift ;;
       --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
       --sync=*) sync_kind="${1#--sync=}"; shift ;;
       *) positional+=("$1"); shift ;;
@@ -4102,8 +4090,8 @@ cmd_connect() {
       --with-history) with_history=1; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
-      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2:?--agent-name requires a value}"; shift 2 ;;
-      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; shift ;;
+      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2-}"; REMOTE_DEVICE_AGENT_NAME_SET=1; shift $(( $# > 1 ? 2 : 1 )) ;;
+      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; REMOTE_DEVICE_AGENT_NAME_SET=1; shift ;;
       --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
       --sync=*) sync_kind="${1#--sync=}"; shift ;;
       *) positional+=("$1"); shift ;;
@@ -7215,13 +7203,14 @@ _remote_device_new_body() {
   _remote_server_lists_feature "$origin" env-markers >/dev/null || true
   [ "$_REMOTE_HEALTH_OK" -eq 1 ] && features="${_REMOTE_HEALTH_FEATURES# }"
   args=(code-body "$origin" --machine "$machine" --features "$features")
-  if [ -n "$REMOTE_DEVICE_AGENT_NAME" ]; then
-    _remote_device_agent_name_ok || return 1
-    args+=(--agent "$REMOTE_DEVICE_AGENT_NAME")
-  fi
+  # The module checks the name after NFC, with the server's own rule, and refuses with a stated
+  # line; an empty --agent-name= is passed on so it is refused too, never taken as "not given".
+  [ "$REMOTE_DEVICE_AGENT_NAME_SET" -eq 1 ] && args+=("--agent=$REMOTE_DEVICE_AGENT_NAME")
   [ -n "$team_id" ] && args+=(--team "$team_id")
   [[ "$issued_at_after" =~ ^[0-9]+$ ]] && args+=(--issued-at-after "$issued_at_after")
-  _remote_device_module "${args[@]}" > "$body" || return 1
+  # Exit 3 is a refused --agent-name, already stated by the module; passed on so the caller adds
+  # no second line.
+  _remote_device_module "${args[@]}" > "$body" || return $?
 }
 
 # _remote_device_rebuild_body <origin> <team-id> <machine> <body-file> -> re-signs <body-file> in
@@ -7417,8 +7406,8 @@ cmd_reapprove() {
       --all) all=1; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; pass+=(--machine-name "$2"); shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; pass+=("$1"); shift ;;
-      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2:?--agent-name requires a value}"; pass+=(--agent-name "$2"); shift 2 ;;
-      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; pass+=("$1"); shift ;;
+      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2-}"; REMOTE_DEVICE_AGENT_NAME_SET=1; pass+=("--agent-name=${2-}"); shift $(( $# > 1 ? 2 : 1 )) ;;
+      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; REMOTE_DEVICE_AGENT_NAME_SET=1; pass+=("$1"); shift ;;
       --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; pass+=(--org "$2"); shift 2 ;;
       --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; pass+=("$1"); shift ;;
       --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
@@ -7469,9 +7458,10 @@ cmd_reapprove() {
   # One machine, one approval: a live device at that origin that the team already answers to is
   # used as it is, with no page (another team of the same install was approved a moment ago, say).
   # A name given with --machine-name is a rename, which only an approval records: that runs the
-  # approval as before instead of dropping the name.
+  # approval as before instead of dropping the name. --agent-name is the same: the approval
+  # screen is the only place it is shown, so it runs the approval too.
   reuse_rc=1
-  if [ -z "${REMOTE_DEVICE_MACHINE_NAME:-}" ]; then
+  if [ -z "${REMOTE_DEVICE_MACHINE_NAME:-}" ] && [ "$REMOTE_DEVICE_AGENT_NAME_SET" -eq 0 ]; then
     reuse_rc=0
     _remote_device_reuse_probe "$origin" "$team_id" || reuse_rc=$?
   fi
@@ -7495,7 +7485,9 @@ cmd_reapprove() {
   fi
   machine="$(_remote_device_machine_label)" || exit 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
-  _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$body"; echo "agmsg: could not prepare the device keys; nothing was changed" >&2; exit 1; }
+  _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
+    [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
+    rm -f "$body"; exit 1; }
   if ! _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body" "$team_id" "$machine"; then
     rm -f "$body"
     # No recorded device_endpoint (a binding made by something that adopted the
