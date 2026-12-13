@@ -1468,6 +1468,45 @@ cli_body() {
   [ "$(jq -r '.device_recipient | startswith("age1")' <<<"$output")" = "true" ]
 }
 
+# ---- agent_name on the device-code body: display only, sent when the server lists agent-name ------
+
+@test "agent name: --agent-name goes into the code request as agent_name when the server lists agent-name" {
+  start_mock MOCK_FEATURES=device-approval,agent-name
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine --agent-name muse testteam
+  [ "$status" -eq 0 ]
+  [ "$(last_code_field .agent_name)" = "muse" ]
+  [ "$(last_code_field .machine_name)" = "contract-machine" ]
+}
+
+@test "agent name: a server that does not list agent-name gets no agent_name" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine --agent-name muse testteam
+  [ "$status" -eq 0 ]
+  [ "$(last_code_field .agent_name)" = "null" ]
+}
+
+@test "agent name: a name the server would refuse stops before the code request, saying why" {
+  start_mock MOCK_FEATURES=device-approval,agent-name
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --agent-name " muse" testteam
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"--agent-name must be 1 to 64 characters with no space at either end"* ]]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --agent-name "$(printf 'a%.0s' $(seq 65))" testteam
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"--agent-name must be 1 to 64 characters"* ]]
+}
+
+@test "agent name: the module NFC-normalises agent_name and leaves it out without the feature" {
+  start_mock MOCK_FEATURES=device-approval
+  local nfd
+  nfd="$(printf 'e\xcc\x81')"
+  run env AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" "$SCRIPTS/internal/device-token.mjs" code-body "$ENDPOINT" --agent "$nfd" --features "agent-name"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .agent_name <<<"$output")" = "$(printf '\xc3\xa9')" ]
+  run env AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" "$SCRIPTS/internal/device-token.mjs" code-body "$ENDPOINT" --agent muse --features ""
+  [ "$status" -eq 0 ]
+  [ "$(jq -r 'has("agent_name")' <<<"$output")" = "false" ]
+}
+
 # ---- a 429 while connecting: asked again after the server's wait, stated when it stays ----------
 #
 # MOCK_RATE_LIMIT_PATHS names the routes that answer 429 (the server contract's shape: Retry-After, the

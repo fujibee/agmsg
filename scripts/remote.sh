@@ -881,6 +881,10 @@ _remote_http_get_json() {
 _REMOTE_DEVICE_CLIENT_ID="agmsg-cli"
 # Set only by --machine-name; never read from the caller's environment.
 REMOTE_DEVICE_MACHINE_NAME=""
+# Set only by --agent-name: the agent this approval is for (the member name the first start
+# picked), shown on the approval screen next to the computer's name. Sent only to a server that
+# lists "agent-name"; never read from the caller's environment.
+REMOTE_DEVICE_AGENT_NAME=""
 
 # _remote_http_json_call <method> <url> <body_file|-> <out_body_file> [<bearer>] -> prints http_code
 # One request, no team header (the device routes have no team yet). The bearer,
@@ -1552,6 +1556,20 @@ _remote_device_machine_label() {
     fi
   fi
   printf '%s' "$machine"
+}
+
+# _remote_device_agent_name_ok -> 0 when --agent-name is one the server accepts (1 to 64
+# characters, no control characters, no space at either end); otherwise a stated line and 1.
+_remote_device_agent_name_ok() {
+  local a="$REMOTE_DEVICE_AGENT_NAME"
+  case "$a" in
+    *[[:cntrl:]]*) echo "agmsg: --agent-name must not contain control characters; nothing was changed" >&2; return 1 ;;
+  esac
+  if [ -z "$a" ] || [ "${#a}" -gt 64 ] || [ "$a" != "${a#"${a%%[![:space:]]*}"}" ] \
+     || [ "$a" != "${a%"${a##*[![:space:]]}"}" ]; then
+    echo "agmsg: --agent-name must be 1 to 64 characters with no space at either end; nothing was changed" >&2
+    return 1
+  fi
 }
 
 # _remote_device_machine_remember <name> -> keeps the name an approval was made under.
@@ -2488,6 +2506,8 @@ cmd_pull() {
       --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
+      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2:?--agent-name requires a value}"; shift 2 ;;
+      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; shift ;;
       --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
       --sync=*) sync_kind="${1#--sync=}"; shift ;;
       *) positional+=("$1"); shift ;;
@@ -2495,7 +2515,7 @@ cmd_pull() {
   done
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
-  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--device-endpoint <url>] [--team-id <uuid>] [--org <org_id>] [--sync fetch|engine] <team>}"
+  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--device-endpoint <url>] [--team-id <uuid>] [--org <org_id>] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>}"
   _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
   # See cmd_connect: a caller that already adopted the device itself names the
@@ -4082,6 +4102,8 @@ cmd_connect() {
       --with-history) with_history=1; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
+      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2:?--agent-name requires a value}"; shift 2 ;;
+      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; shift ;;
       --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
       --sync=*) sync_kind="${1#--sync=}"; shift ;;
       *) positional+=("$1"); shift ;;
@@ -4092,7 +4114,7 @@ cmd_connect() {
   fi
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
-  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>}"
+  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>}"
   # Decided by the address alone, before any request, for --e2ee too: sealed
   # bodies do not cover the team id, the endpoint path or the sync metadata,
   # which plaintext http to an internet address exposes on the way.
@@ -4107,7 +4129,7 @@ cmd_connect() {
     device_endpoint_arg="${device_endpoint_arg%/}"
   fi
   team="${positional[0]:-}"
-  [ -n "$team" ] || { echo "agmsg: connect requires a team: remote.sh connect --endpoint <url> [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] <team>" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: connect requires a team: remote.sh connect --endpoint <url> [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>" >&2; exit 1; }
 
   local cfg team_id team_name key_id binding_cipher
   cfg="$(_remote_team_config "$team")"
@@ -7193,6 +7215,10 @@ _remote_device_new_body() {
   _remote_server_lists_feature "$origin" env-markers >/dev/null || true
   [ "$_REMOTE_HEALTH_OK" -eq 1 ] && features="${_REMOTE_HEALTH_FEATURES# }"
   args=(code-body "$origin" --machine "$machine" --features "$features")
+  if [ -n "$REMOTE_DEVICE_AGENT_NAME" ]; then
+    _remote_device_agent_name_ok || return 1
+    args+=(--agent "$REMOTE_DEVICE_AGENT_NAME")
+  fi
   [ -n "$team_id" ] && args+=(--team "$team_id")
   [[ "$issued_at_after" =~ ^[0-9]+$ ]] && args+=(--issued-at-after "$issued_at_after")
   _remote_device_module "${args[@]}" > "$body" || return 1
@@ -7237,7 +7263,7 @@ _remote_device_adopt() {
   return 1
 }
 
-# remote.sh reapprove <team> [--machine-name <name>]
+# remote.sh reapprove <team> [--machine-name <name>] [--agent-name <name>]
 #
 # Runs the device approval again and replaces only the credential. The team binding, its
 # cursors, the unsent messages, read state and installed keys stay as they are. The binding
@@ -7391,12 +7417,14 @@ cmd_reapprove() {
       --all) all=1; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; pass+=(--machine-name "$2"); shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; pass+=("$1"); shift ;;
+      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2:?--agent-name requires a value}"; pass+=(--agent-name "$2"); shift 2 ;;
+      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; pass+=("$1"); shift ;;
       --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; pass+=(--org "$2"); shift 2 ;;
       --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; pass+=("$1"); shift ;;
       --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
       --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
-      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1 ;;
-      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }; team="$1"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }; team="$1"; shift ;;
     esac
   done
   if [ "$all" -eq 1 ]; then
@@ -7405,7 +7433,7 @@ cmd_reapprove() {
     _remote_reapprove_all ${pass[@]+"${pass[@]}"}
     exit $?
   fi
-  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }

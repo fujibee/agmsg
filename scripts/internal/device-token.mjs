@@ -31,7 +31,7 @@
 //   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
 //       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
-//   code-body <origin> [--team <team_id>] [--machine <name>] [--features "<f> ..."]
+//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--features "<f> ..."]
 //       -> the /v1/device/code body for this install at that approval origin, one JSON object.
 //       env_markers and machine_anchor are included only when the server lists the feature
 //       (env-markers, machine-anchor); --features passes a list already read from the server's
@@ -853,6 +853,11 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
     machineName: opts.machineName ?? null,
     envMarkers: has("env-markers") ? envMarkers() : null,
   });
+  // The agent this approval is for, shown on the approval screen beside the computer's name.
+  // Only a server that lists agent-name gets it; it is display only (not in the key proof).
+  if (has("agent-name") && typeof opts.agentName === "string" && opts.agentName) {
+    body.agent_name = opts.agentName.normalize("NFC");
+  }
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);
@@ -997,6 +1002,7 @@ async function main(argv) {
     const r = await fullCodeBody(need(), origin, {
       teamIds: team ? [team] : [],
       machineName: pick("--machine") ?? null,
+      agentName: pick("--agent") ?? null,
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
       issuedAtAfter: issuedAtAfterArg === undefined ? null : Number(issuedAtAfterArg),
     });
