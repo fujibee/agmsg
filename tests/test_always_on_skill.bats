@@ -97,7 +97,23 @@ section_of() {
   local s
   s="$(section_of muse)"
   grep -Fq 'one plain sentence what went wrong and give the one recovery step' <<<"$s"
-  grep -Fq 'how another machine or agent joins' <<<"$s"
+}
+
+@test "always-on: the first start ends in one next step, not a report" {
+  local type s
+  while IFS= read -r type; do
+    s="$(section_of "$type")"
+    # A new team: the start line for the agent the owner uses every day, ready to copy.
+    grep -Fq 'connect the agent they use every day' <<<"$s"
+    grep -Fq 'npx -y agmsg@<version> install (this exact version, not @latest)' <<<"$s"
+    grep -Fq 'with endpoint <endpoint> and team <team>, and show me the approval link.' <<<"$s"
+    # An existing team: greet the members already there and end with one example ask.
+    grep -Fq 'Say hello and tell me in one line what you can do.' <<<"$s"
+    grep -Fq 'every 20 seconds for up to 2 minutes' <<<"$s"
+    grep -Fq 'end with one concrete thing they can ask another agent from here' <<<"$s"
+    # After Approve the owner is told the agent carries on by itself.
+    grep -Fq 'after Approve you finish the setup by yourself and tell them when it is done' <<<"$s"
+  done < <(agmsg_renderable_types "$TEST_SKILL_DIR")
 }
 
 @test "always-on: muse joins as type muse and wakes through the muse hook" {
