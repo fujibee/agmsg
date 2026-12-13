@@ -62,6 +62,13 @@ record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
   [ "$(record)" = muse ]
 }
 
+@test "host identify: a record that cannot be written is said in the line" {
+  chmod 500 "$TEST_SKILL_DIR/run"
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  chmod 700 "$TEST_SKILL_DIR/run"
+  [[ "$output" == "host: claude-code-remote (detected, but run/install-terminal could not be written"* ]]
+}
+
 @test "host identify: an unusable record is said and the answer is plain" {
   printf 'no-such-host\n' > "$TEST_SKILL_DIR/run/install-terminal"
   run identify
