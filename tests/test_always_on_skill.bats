@@ -50,9 +50,9 @@ section_of() {
 @test "always-on: pull is tried first; join comes before connect; a new team falls back without a second link" {
   local s pull join conn step4 before
   s="$(section_of codex)"
-  pull="$(grep -n 'remote.sh pull --endpoint <endpoint> --sync fetch <team>' <<<"$s" | head -1 | cut -d: -f1)"
+  pull="$(grep -n 'remote.sh pull --endpoint <endpoint> --sync fetch --agent-name <member> <team>' <<<"$s" | head -1 | cut -d: -f1)"
   join="$(grep -n 'join.sh <team> <member>' <<<"$s" | head -1 | cut -d: -f1)"
-  conn="$(grep -n 'remote.sh connect --endpoint <endpoint> --sync fetch <team>' <<<"$s" | head -1 | cut -d: -f1)"
+  conn="$(grep -n 'remote.sh connect --endpoint <endpoint> --sync fetch --agent-name <member> <team>' <<<"$s" | head -1 | cut -d: -f1)"
   [ -n "$pull" ] && [ -n "$join" ] && [ -n "$conn" ]
   [ "$pull" -le "$join" ]
   [ "$join" -le "$conn" ] || return 1

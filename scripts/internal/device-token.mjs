@@ -31,7 +31,7 @@
 //   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
 //       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
-//   code-body <origin> [--team <team_id>] [--machine <name>] [--features "<f> ..."]
+//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--features "<f> ..."]
 //       -> the /v1/device/code body for this install at that approval origin, one JSON object.
 //       env_markers and machine_anchor are included only when the server lists the feature
 //       (env-markers, machine-anchor); --features passes a list already read from the server's
@@ -853,6 +853,21 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
     machineName: opts.machineName ?? null,
     envMarkers: has("env-markers") ? envMarkers() : null,
   });
+  // The agent this approval is for, shown on the approval screen beside the computer's name.
+  // Only a server that lists agent-name gets it; it is display only (not in the key proof).
+  // Checked whether or not the server lists the feature, after NFC and with the server's rule
+  // (1 to 64 UTF-16 units, no control characters, no space at either end), so a name is refused
+  // the same way here as there; an empty name given on purpose is refused, not dropped.
+  if (typeof opts.agentName === "string") {
+    const name = opts.agentName.normalize("NFC");
+    if (name.length < 1 || name.length > 64 || /\p{Cc}/u.test(name) || name !== name.trim()) {
+      return {
+        status: "bad_agent_name",
+        message: "--agent-name must be 1 to 64 characters with no control characters and no space at either end; nothing was changed",
+      };
+    }
+    if (has("agent-name")) body.agent_name = name;
+  }
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);
@@ -991,16 +1006,25 @@ async function main(argv) {
   } else if (command === "code-body") {
     const [origin, ...opts] = rest;
     const pick = (flag) => { const i = opts.indexOf(flag); return i >= 0 ? opts[i + 1] : undefined; };
+    // --agent=<name> (an empty value kept as given) or --agent <name>; absent -> null.
+    const agentArg = () => {
+      const eq = opts.find((o) => o.startsWith("--agent="));
+      if (eq !== undefined) return eq.slice("--agent=".length);
+      const v = pick("--agent");
+      return v === undefined ? null : v;
+    };
     const team = pick("--team");
     const featuresArg = pick("--features");
     const issuedAtAfterArg = pick("--issued-at-after");
     const r = await fullCodeBody(need(), origin, {
       teamIds: team ? [team] : [],
       machineName: pick("--machine") ?? null,
+      agentName: agentArg(),
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
       issuedAtAfter: issuedAtAfterArg === undefined ? null : Number(issuedAtAfterArg),
     });
-    if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(1); }
+    // Exit 3 for a refused --agent-name: the caller has nothing to add to the stated rule.
+    if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(r.status === "bad_agent_name" ? 3 : 1); }
     out(r.body);
   } else if (command === "sign-epoch") {
     // sign-epoch <team_id> <epoch> <key_id> <snapshot-file>
