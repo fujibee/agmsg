@@ -848,26 +848,27 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
     features = probed ?? [];
   }
   const has = (f) => features.includes(f);
-  const body = codeBody(installDir, {
-    teamIds: opts.teamIds ?? [],
-    machineName: opts.machineName ?? null,
-    envMarkers: has("env-markers") ? envMarkers() : null,
-  });
   // The agent this approval is for, shown on the approval screen beside the computer's name.
   // Only a server that lists agent-name gets it; it is display only (not in the key proof).
-  // Checked whether or not the server lists the feature, after NFC and with the server's rule
-  // (1 to 64 UTF-16 units, no control characters, no space at either end), so a name is refused
-  // the same way here as there; an empty name given on purpose is refused, not dropped.
+  // Checked first (before codeBody can create device keys), whether or not the server lists the
+  // feature, after NFC and with the server's rule (1 to 64 UTF-16 units, no control characters,
+  // no space at either end); an empty name given on purpose is refused, not dropped.
+  let agentName = null;
   if (typeof opts.agentName === "string") {
-    const name = opts.agentName.normalize("NFC");
-    if (name.length < 1 || name.length > 64 || /\p{Cc}/u.test(name) || name !== name.trim()) {
+    agentName = opts.agentName.normalize("NFC");
+    if (agentName.length < 1 || agentName.length > 64 || /\p{Cc}/u.test(agentName) || agentName !== agentName.trim()) {
       return {
         status: "bad_agent_name",
         message: "--agent-name must be 1 to 64 characters with no control characters and no space at either end; nothing was changed",
       };
     }
-    if (has("agent-name")) body.agent_name = name;
   }
+  const body = codeBody(installDir, {
+    teamIds: opts.teamIds ?? [],
+    machineName: opts.machineName ?? null,
+    envMarkers: has("env-markers") ? envMarkers() : null,
+  });
+  if (agentName !== null && has("agent-name")) body.agent_name = agentName;
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);

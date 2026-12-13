@@ -1520,6 +1520,15 @@ cli_body() {
   [ "$status" -ne 0 ]
 }
 
+@test "agent name: a refused name creates no device keys on a fresh install" {
+  start_mock MOCK_FEATURES=device-approval,agent-name
+  [ ! -e "$TEST_SKILL_DIR/run/device" ]
+  run env AGMSG_INSTALL_DIR="$TEST_SKILL_DIR" "$(command -v node)" "$SCRIPTS/internal/device-token.mjs" code-body "$ENDPOINT" "--agent= muse" --features "agent-name"
+  [ "$status" -eq 3 ]
+  [ ! -e "$TEST_SKILL_DIR/run/device/sign.key" ]
+  [ ! -e "$TEST_SKILL_DIR/run/device/age.key" ]
+}
+
 @test "agent name: the module NFC-normalises agent_name and leaves it out without the feature" {
   start_mock MOCK_FEATURES=device-approval
   local nfd
