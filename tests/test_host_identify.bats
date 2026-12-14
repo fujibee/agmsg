@@ -56,6 +56,20 @@ record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
   [ "$(record)" = grokbot ]
 }
 
+@test "host identify: a record named with --terminal is kept against another host's live signal, which is named" {
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  [ "$output" = "host: dots (named with --terminal, kept), also matched: claude-code-remote" ]
+  [ "$(record)" = dots ]
+  CLAUDE_CODE_REMOTE=1 run identify
+  [ "$output" = "host: dots (named with --terminal, kept), also matched: claude-code-remote" ]
+  # a detected write takes the mark away, so a later different live signal rewrites it again
+  rm -f "$TEST_SKILL_DIR/run/install-terminal"
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  [ "$(record)" = claude-code-remote ]
+  [ ! -e "$TEST_SKILL_DIR/run/install-terminal-origin" ]
+}
+
 @test "host identify: Muse wins over an inherited CLAUDE_CODE_REMOTE, and the other match is named" {
   JARVIS_HATCHLING_ID=hatch-1 CLAUDE_CODE_REMOTE=1 run identify --write
   [ "$output" = "host: muse (detected, recorded now), also matched: claude-code-remote" ]

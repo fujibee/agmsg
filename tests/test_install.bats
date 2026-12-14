@@ -1725,6 +1725,16 @@ _markers_of() {   # <skill dir> -> "<bash reader>|<node reader>"
   [ "$(_markers_of "$SK")" = "dots,|dots," ]
 }
 
+@test "install --terminal dots: another host's live signal in the same run does not replace the named record" {
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  grep -q "host: dots (named with --terminal, kept), also matched: claude-code-remote" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+}
+
 @test "install --update --terminal dots: an install with no record gets it from the update, and both marker readers say dots" {
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ "$status" -eq 0 ]
