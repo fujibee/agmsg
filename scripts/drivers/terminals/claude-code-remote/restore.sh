@@ -29,10 +29,17 @@ if [ -d "$SRC/db" ]; then
     restored=$((restored + 1))
   done < <(find "$SRC/db" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0)
 fi
-if [ -f "$SRC/run/install.db" ]; then
-  mkdir -p "$SKILL_DIR/run"
-  cp -p "$SRC/run/install.db" "$SKILL_DIR/run/install.db" || { echo "claude-code-remote restore: could not restore run/install.db" >&2; exit 1; }
-  restored=$((restored + 1))
+# run/install.db belongs to the install that wrote it: its meta row must match this install's
+# run/install-manifest.json, which the fresh install just wrote. Copying the old file over it
+# leaves an install agmsgd refuses to start ("could not read this install's record"). Only the
+# owner's choice is carried over: whether agmsgd was turned on.
+if [ -f "$SRC/run/install.db" ] && [ -f "$SKILL_DIR/run/install.db" ]; then
+  desired="$(sqlite3 -readonly "$SRC/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r')" || desired=""
+  case "$desired" in
+    on|off)
+      sqlite3 "$SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='$desired';" 2>/dev/null \
+        || echo "claude-code-remote restore: could not carry over whether agmsgd was on (it was $desired); run: agmsg daemon start" >&2 ;;
+  esac
 fi
 echo "claude-code-remote restore: restored $restored sqlite store(s)"
 

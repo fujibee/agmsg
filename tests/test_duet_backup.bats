@@ -250,6 +250,22 @@ _host_of() {
   [ "$(cat "$SKILL_DIR/run/device/age.key")" = key-one ]
 }
 
+@test "restore: the fresh install keeps its own install record; only whether agmsgd was on comes back" {
+  _on_duet
+  sqlite3 "$SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  sqlite3 "$SKILL_DIR/run/install.db" "UPDATE meta SET install_id='old-install'; UPDATE daemon_intent SET desired='on';"
+  bash "$AB" backup
+  # the rebuilt container: a fresh install wrote its own record
+  command rm -f "$SKILL_DIR/run/install.db" "$SKILL_DIR/run/device/age.key"
+  sqlite3 "$SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  sqlite3 "$SKILL_DIR/run/install.db" "UPDATE meta SET install_id='fresh-install';"
+  run bash "$AB" restore
+  [ "$status" -eq 0 ]
+  [ "$(cat "$SKILL_DIR/run/device/age.key")" = key-one ]
+  [ "$(sqlite3 "$SKILL_DIR/run/install.db" 'SELECT install_id FROM meta;')" = fresh-install ]
+  [ "$(sqlite3 "$SKILL_DIR/run/install.db" 'SELECT desired FROM daemon_intent;')" = on ]
+}
+
 @test "restore: a missing or truncated archive, a malformed manifest and a missing inventory entry are each refused, never half restored" {
   _on_duet
   bash "$AB" backup
