@@ -83,7 +83,7 @@ fi
 # is listed: run/ also holds per-process records (locks, pids, sockets,
 # session and pane records) that must not come back on another container.
 tar_args=()
-for d in teams run/remote-credentials run/remote-trust run/install-terminal \
+for d in teams run/remote-credentials run/remote-trust run/install-terminal run/install-terminal-origin \
          run/device run/device-machine-name run/device-grants \
          run/sync-mode run/sync-mode-chosen run/delivery-choice; do
   [ -e "$SKILL_DIR/$d" ] && tar_args+=("$d")
