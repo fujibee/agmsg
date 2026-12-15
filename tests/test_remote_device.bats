@@ -1893,6 +1893,10 @@ _stop_connect() {   # the run is cut off while it waits
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   has "$output" "an earlier run opened expired; asking for a new one"
+  # the expired link is never printed: one link in the output, the new one, after the expiry line
+  [ "$(grep -c '^To ' <<<"$output")" = 1 ]
+  lacks "$output" "(This is the request an earlier run opened"
+  [ "$(grep -n 'expired; asking for a new one' <<<"$output" | cut -d: -f1)" -lt "$(grep -n '^To ' <<<"$output" | cut -d: -f1)" ]
   [ "$(device_state | jq -r '.codes')" = 2 ]
   [ "$(device_state | jq -r '.last_polled_code')" = "mockdevicecode-2" ]
   [ -z "$(_grant_records)" ]

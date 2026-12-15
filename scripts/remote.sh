@@ -6783,6 +6783,29 @@ _remote_device_module() {
   AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$mod" "$@"
 }
 
+# _remote_device_flow_show <what> <uri> <complete-uri> <user-code> <resumed 0|1> <seconds left>
+# Prints the approval link (or address and code) and the wait line.
+_remote_device_flow_show() {
+  local what="$1" uri="$2" complete_uri="$3" user_code="$4" resumed="$5" expires="$6"
+  [ "$expires" -gt 0 ] 2>/dev/null || expires=60
+  # The server may prefill the code into a one-click link; use it only when its origin
+  # matches verification_uri's, so a server cannot point us at an address we never asked for.
+  # The code line stays printed either way: the fallback if the link is unusable, and the
+  # value the page shows to compare against, which the walk scripts also read.
+  if [ -n "$complete_uri" ] && [ "$(_remote_endpoint_origin "$complete_uri")" = "$(_remote_endpoint_origin "$uri")" ]; then
+    echo "To $what, open this link and approve (sign in as an owner or admin):" >&2
+    echo "  $complete_uri" >&2
+  else
+    echo "To $what, open this address, sign in as an owner or admin, and enter the code:" >&2
+    echo "  $uri" >&2
+  fi
+  echo "  code: $user_code" >&2
+  if [ "$resumed" -eq 1 ]; then
+    echo "(This is the request an earlier run opened; if you already approved it, this finishes now.)" >&2
+  fi
+  echo "Waiting for approval (up to $(( (expires + 59) / 60 )) minutes)..." >&2
+}
+
 # _remote_device_flow <origin> <what> <body-file> -> sets REMOTE_DEVICE_ID and REMOTE_DEVICE_NONCE
 #
 # Opens an approval with the body already built (keys for a new device, or a signed grant request
@@ -6920,28 +6943,22 @@ _remote_device_flow_run() {
       fi
     fi
   fi
-  # The server may prefill the code into a one-click link; use it only when its origin
-  # matches verification_uri's, so a server cannot point us at an address we never asked for.
-  # The code line stays printed either way: the fallback if the link is unusable, and the
-  # value the page shows to compare against, which the walk scripts also read.
-  if [ -n "$complete_uri" ] && [ "$(_remote_endpoint_origin "$complete_uri")" = "$(_remote_endpoint_origin "$uri")" ]; then
-    echo "To $what, open this link and approve (sign in as an owner or admin):" >&2
-    echo "  $complete_uri" >&2
-  else
-    echo "To $what, open this address, sign in as an owner or admin, and enter the code:" >&2
-    echo "  $uri" >&2
+  # A saved request is polled once before its link is shown: a link that has expired or was denied
+  # is never printed, so the user only sees the new one the caller asks for next.
+  local shown=0
+  if [ "$resumed" -eq 0 ]; then
+    _remote_device_flow_show "$what" "$uri" "$complete_uri" "$user_code" 0 "$expires"
+    shown=1
   fi
-  echo "  code: $user_code" >&2
-  if [ "$resumed" -eq 1 ]; then
-    echo "(This is the request an earlier run opened; if you already approved it, this finishes now.)" >&2
-  fi
-  echo "Waiting for approval (up to $(( (expires + 59) / 60 )) minutes)..." >&2
   printf '{"device_code":"%s","client_id":"%s"}' "$device_code" "$_REMOTE_DEVICE_CLIENT_ID" > "$pollbody"
   deadline=$(( $(date +%s) + expires ))
   while :; do
     code="$(_remote_http_json_call POST "$origin/v1/device/token" "$pollbody" "$out")" || code="000"
     doc="$(cat "$out" 2>/dev/null || true)"
-    if [ "$code" = "200" ]; then break; fi
+    if [ "$code" = "200" ]; then
+      [ "$shown" -eq 1 ] || echo "agmsg: the request an earlier run opened was approved; finishing." >&2
+      break
+    fi
     err="$(_remote_device_field "$doc" '$.error')"
     if [ "$code" = "429" ]; then
       # Rate limited while waiting: the approval is still open, so this is a longer pause and not an
@@ -7019,6 +7036,10 @@ _remote_device_flow_run() {
           return 1
         fi ;;
     esac
+    if [ "$shown" -eq 0 ]; then
+      _remote_device_flow_show "$what" "$uri" "$complete_uri" "$user_code" 1 "$(( deadline - $(date +%s) ))"
+      shown=1
+    fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
       rm -f "$out" "$pollbody"
       if [ "$resumed" -eq 1 ] && [ -n "$last_transient" ] && [ "$err" != authorization_pending ]; then
