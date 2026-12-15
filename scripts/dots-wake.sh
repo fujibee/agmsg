@@ -799,7 +799,11 @@ fi
 
 case "$MODE" in
   wake) cmd_wake "$ARG_LOC" "$ARG_STATE" ;;
-  after) [ -n "$(_get locator)" ] || exit 0; _next quiet ;;
+  after)
+    # No locator yet means no first backup: nothing to add to, which is said, so the output never
+    # looks like a backup was taken (only a bare run makes the locator).
+    [ -n "$(_get locator)" ] || { _say "skipped: this Dot has no backup yet; run: $WAKE and do what it says"; exit 0; }
+    _next quiet ;;
   saved) cmd_locator_saved ;;
   uploaded) cmd_uploaded "$ARG_ID" ;;
   listing) cmd_listing "$ARG_LOC" "${ARG_STATE:-initializing}" "${NAMES[@]+"${NAMES[@]}"}" ;;

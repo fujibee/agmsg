@@ -123,6 +123,12 @@ _upload() {
   [ "$output" = ready ]
 }
 
+@test "after-change on a Dot with no backup yet says it skipped and names the bare run" {
+  run wake --after-change
+  [ "$status" -eq 0 ]
+  grep -q '^skipped: this Dot has no backup yet; run: bash .*/scripts/dots-wake.sh and do what it says$' <<<"$output"
+}
+
 @test "after-change: silent when nothing changed, the backup line when something did; join ends with it on a Dot" {
   _first_start
   run wake --after-change
