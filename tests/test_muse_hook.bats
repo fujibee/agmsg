@@ -337,3 +337,15 @@ json.dump(d, open('$def', 'w'))
   [ "$output" = 'HATCH_HOOK_RESULT:{"decision":"silent"}' ]
   grep -q 'testteam: agmsg: fetch of team testteam failed: fetch failed (ECONNRESET)' "$TEST_SKILL_DIR/run/muse-hook-fetch.log"
 }
+
+@test "muse-hook: the fallback fetch log keeps only its last 100 lines once it passes 64 KB" {
+  bash "$SCRIPTS/muse-hook.sh" install
+  mkdir -p "$TEST_SKILL_DIR/run"
+  : > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  printf '#!/usr/bin/env bash\necho "agmsg: fetch failed" >&2\nexit 1\n' > "$SCRIPTS/remote.sh"
+  local i
+  for i in $(seq 1 2000); do printf 'old line %04d %s\n' "$i" "padding-padding-padding-padding" ; done > "$TEST_SKILL_DIR/run/muse-hook-fetch.log"
+  run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$(wc -l < "$TEST_SKILL_DIR/run/muse-hook-fetch.log" | tr -d ' ')" = 100 ]
+  tail -n 1 "$TEST_SKILL_DIR/run/muse-hook-fetch.log" | grep -q 'testteam: agmsg: fetch failed'
+}

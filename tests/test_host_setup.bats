@@ -60,7 +60,7 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   grep -Fq 'actas-claim.sh' "$CALLS"
   grep -Fq 'done: this session recorded for delivery' <<<"$output"
   grep -Fq "into the project's CLAUDE.md even when the owner is in this session, replacing an earlier agmsg line" <<<"$output"
-  grep -Fq "At the start of every turn I run: $SCRIPTS/agmsg daemon start ; $SCRIPTS/actas-claim.sh \"\$(pwd)\" claude-code duet \"\$CLAUDE_CODE_SESSION_ID\" ; $SCRIPTS/inbox.sh my-agents duet" <<<"$output"
+  grep -Fq "At the start of every turn I run: $SCRIPTS/agmsg daemon start ; $SCRIPTS/actas-claim.sh \"\$(pwd)\" claude-code duet \"\${CLAUDE_CODE_SESSION_ID}\" ; $SCRIPTS/inbox.sh my-agents duet" <<<"$output"
   grep -Fq 'npx -y agmsg@1.10.0-rc.22 install --terminal claude-code-remote' <<<"$output"
   grep -Fq 'Edit cloud environment, Setup script' <<<"$output"
   grep -Fq 'tell the user: duet reads new messages the next time it works' <<<"$output"

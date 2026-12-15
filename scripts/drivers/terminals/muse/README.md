@@ -83,6 +83,14 @@ has none of the shell's environment. agmsgd therefore runs as the user, from `$H
   `run/muse-life-support`), and only while agmsgd is turned on, it runs
   `agmsg daemon start`, which does nothing when agmsgd is already running. A deliberate
   `daemon stop` is left alone. If the start fails the hook says so on stderr.
+- The hook also fetches by itself. When agmsgd's heartbeat (`run/agmsgd-heartbeat.json`)
+  is more than 90 s old, it fetches each connected team, at most once a minute, bounded to
+  30 s, with the recorded proxy and CA variables. Measured on Muse: agmsgd stopped while the
+  VM was idle and came back only when a person started a turn, so this is what keeps
+  messages arriving. With agmsgd turned off on purpose there is no heartbeat either, so the
+  hook keeps fetching once a minute (the team's sync mode is fetch either way). A failed
+  fetch is one line in `run/muse-hook-fetch.log`, which keeps its last 100 lines once it
+  passes 64 KB; it never wakes Muse.
 - The egress proxy and CA variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`,
   `NO_PROXY`, their lower-case forms, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
   `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_USE_ENV_PROXY`)

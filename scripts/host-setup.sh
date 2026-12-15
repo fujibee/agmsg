@@ -25,8 +25,14 @@ fi
 case "$TEAM$MEMBER" in *[!A-Za-z0-9._-]*) echo "host-setup.sh: team and member are letters, digits, '.', '_' and '-' only" >&2; exit 2 ;; esac
 
 S="$SKILL_DIR/scripts"
+# The installed version as npm names it: no "v", no git-describe provenance, no -dirty (the
+# same normalization as lib/update-command.sh). A build that is not a published version
+# (provenance present) installs @latest in the texts below.
 VERSION="$(bash "$S/version.sh" 2>/dev/null | head -n 1 | awk '{print $1}')"
+VERSION="${VERSION%-dirty}"; VERSION="${VERSION#v}"
+case "$VERSION" in *-[0-9]*-g[0-9a-f]*) VERSION=latest ;; esac
 [ -n "$VERSION" ] || VERSION=latest
+if [ "$VERSION" = latest ]; then GH_TAG="the latest GitHub release"; else GH_TAG="the GitHub tag v$VERSION"; fi
 rc=0
 
 line="$(bash "$S/terminal-record.sh" identify --write 2>/dev/null)" || line="host: plain (could not be identified)"
@@ -92,8 +98,10 @@ case "$host" in
     if [ -d /mnt/project-files ] && cp "$SKILL_DIR/run/agmsg-setup.sh.tmp.$$" "$setup" 2>/dev/null; then done_ "setup script written to $setup"
     else fail_ "the setup script could not be written to $setup; the text below is the whole script"; fi
     echo "agent: write this line into the project's CLAUDE.md even when the owner is in this session, replacing an earlier agmsg line if there is one:"
-    printf '%s At the start of every turn I run: %s daemon start ; %s "$(pwd)" claude-code %s "$CLAUDE_CODE_SESSION_ID" ; %s %s %s, and I answer what is there before anything else.\n' \
-      "$persist_line" "$S/agmsg" "$S/actas-claim.sh" "$MEMBER" "$S/inbox.sh" "$TEAM" "$MEMBER" | block
+    # The session variable stays literal in the written line (the agent's shell expands it each
+    # turn); it is passed as text so it is not read here.
+    printf '%s At the start of every turn I run: %s daemon start ; %s "$(pwd)" claude-code %s "%s" ; %s %s %s, and I answer what is there before anything else.\n' \
+      "$persist_line" "$S/agmsg" "$S/actas-claim.sh" "$MEMBER" '$''{CLAUDE_CODE_SESSION_ID}' "$S/inbox.sh" "$TEAM" "$MEMBER" | block
     echo "agent: show the user this, in one line plus the script in a code block: to have this agent come back by itself after the environment is rebuilt, save the script below as agmsg-setup.sh and choose it in the environment settings (Edit cloud environment, Setup script). It is also saved at $setup."
     block < "$SKILL_DIR/run/agmsg-setup.sh.tmp.$$"
     rm -f "$SKILL_DIR/run/agmsg-setup.sh.tmp.$$"
@@ -121,7 +129,7 @@ EOF
     block <<EOF
 agmsg (every check, on your own cloud computer):
 1. export PATH="\$HOME/.local/bin:\$PATH"
-2. If ~/.agents/skills/agmsg is missing (the computer was reset): npx -y agmsg@$VERSION install --terminal dots (if npm is unreachable, the GitHub tag v$VERSION with install.sh and the same flag).
+2. If ~/.agents/skills/agmsg is missing (the computer was reset): npx -y agmsg@$VERSION install --terminal dots (if npm is unreachable, $GH_TAG with install.sh and the same flag).
 3. This instruction has a line "agmsg locator: <locator> (<state>)". Run bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --locator <locator> --state <state> with those two values, and do what each line says until it prints "ready" (download or upload by path with the Library tools, never reading a bundle; run each confirmation it names). When it tells you to update the locator line, replace that line. When it names Library files to delete (older generations of your own agmsg backup), delete exactly those files.
 4. List the Library files named agmsg-state-<locator>-* and run: bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --library <the names> ; follow any line it prints.
 5. bash ~/.agents/skills/agmsg/scripts/inbox.sh $TEAM $MEMBER ; answer messages addressed to you with send.sh $TEAM $MEMBER <to> "<text>", then run dots-wake.sh once more (a send asks for a backup).

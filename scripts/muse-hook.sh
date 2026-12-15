@@ -134,6 +134,14 @@ if [ \$((fb_now - hb_at)) -gt 90 ] && [ \$((fb_now - fb_last)) -ge 60 ]; then
       { printf '%s %s: %s\\n' "\$fb_now" "\$fb_team" "\$(printf '%s' "\$fb_out" | tail -n 1)" >> "\$SKILL_DIR/run/muse-hook-fetch.log"; } 2>/dev/null
     fi
   done
+  # The log is kept short: past 64 KB only its last 100 lines stay (a long outage adds one
+  # line per team per minute).
+  fb_log="\$SKILL_DIR/run/muse-hook-fetch.log"
+  fb_size=0
+  [ -f "\$fb_log" ] && fb_size=\$(wc -c < "\$fb_log" 2>/dev/null || echo 0)
+  if [ "\${fb_size// /}" -gt 65536 ] 2>/dev/null; then
+    { tail -n 100 "\$fb_log" > "\$fb_log.tmp" && mv -f "\$fb_log.tmp" "\$fb_log"; } 2>/dev/null || rm -f "\$fb_log.tmp" 2>/dev/null
+  fi
 fi
 
 total=0
