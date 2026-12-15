@@ -94,6 +94,26 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   [ ! -s "$CALLS" ]
 }
 
+@test "host setup: a Dot's block ends with its saved locator line, so replacing an older task keeps it" {
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  mkdir -p "$TEST_SKILL_DIR/run/dots"
+  printf '0123456789abcdef\n' > "$TEST_SKILL_DIR/run/dots/locator"
+  printf 'active\n' > "$TEST_SKILL_DIR/run/dots/confirmed"
+  run hs my-agents dots
+  [ "$status" -eq 0 ]
+  [ "$(grep -B1 -m2 -- '^-----$' <<<"$output" | tail -n 2 | head -n 1)" = "agmsg locator: 0123456789abcdef (active)" ]
+}
+
+@test "host setup: a git-describe VERSION names @latest and the latest release, never a v-prefixed spec" {
+  printf '#!/usr/bin/env bash\necho "v1.10.0-rc.21-3-gabc1234"\n' > "$SCRIPTS/version.sh"
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  run hs my-agents dots
+  grep -Fq 'npx -y agmsg@latest install --terminal dots (if npm is unreachable, the latest GitHub release' <<<"$output"
+  printf '#!/usr/bin/env bash\necho "v1.10.0-rc.21-dirty"\n' > "$SCRIPTS/version.sh"
+  run hs my-agents dots
+  grep -Fq 'npx -y agmsg@1.10.0-rc.21 install --terminal dots (if npm is unreachable, the GitHub tag v1.10.0-rc.21 ' <<<"$output"
+}
+
 @test "host setup: a step that fails is said with its recovery, and the exit is 1" {
   printf '#!/usr/bin/env bash\necho "agmsgd: node not found" >&2\nexit 1\n' > "$SCRIPTS/agmsg"
   run hs my-agents laptop
