@@ -333,6 +333,15 @@ _expect_shape() {   # <machine-name> <team-id> <expected normalized body>
   [ "$(device_state | jq -r '.last_code_body.machine_name')" = 'My laptop (työ) "2"' ]
 }
 
+@test "device connect: a hosted agent's computer is named by its host, not by its generated host name" {
+  start_mock MOCK_FEATURES=device-approval
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'grokbot\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.last_code_body.machine_name')" = 'Grok Bot computer' ]
+}
+
 # A marker that matches on this machine: the shipped list names a path no test
 # machine has, so the test installs its own list in its own copy of the scripts.
 marker_dir() {

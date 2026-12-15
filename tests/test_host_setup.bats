@@ -49,6 +49,7 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   grep -Fxq 'muse-hook.sh install' "$CALLS"
   grep -Fxq 'agmsg daemon enable' "$CALLS"
   grep -Fq 'My owner set up agmsg team my-agents on' <<<"$output"
+  grep -Fq 'Answering messages from members of agmsg team my-agents is what my owner wants' <<<"$output"
   grep -Fq 'tell the user: a message to muse wakes it' <<<"$output"
 }
 
@@ -88,7 +89,8 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   grep -Fq 'agmsg host: dots' <<<"$output"
   grep -Fq 'npx -y agmsg@1.10.0-rc.22 install --terminal dots' <<<"$output"
   grep -Fq 'inbox.sh my-agents dots ; answer messages' <<<"$output"
-  grep -Fq 'scheduled-check instruction' <<<"$output"
+  grep -Fq 'named "agmsg inbox check", every 10 minutes' <<<"$output"
+  grep -Fq 'delete it so only this one runs' <<<"$output"
   [ ! -s "$CALLS" ]
 }
 

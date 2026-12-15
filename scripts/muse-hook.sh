@@ -112,6 +112,30 @@ $MARK owner=$SKILL_DIR
 # mail. Reads the local store only (no network, nothing marked read).
 SKILL_DIR="$SKILL_DIR"
 TEAMS_DIR="\$SKILL_DIR/teams"
+# Fetch fallback. On Muse agmsgd can stop while the VM is idle (measured: it came back only
+# when a person started a turn), and this hook keeps running. When agmsgd's heartbeat is more
+# than 90 s old, the hook fetches each connected team itself, at most once a minute, bounded,
+# so new messages still arrive and the count below sees them. A failure is one line in
+# run/muse-hook-fetch.log, never a wake.
+hb="\$SKILL_DIR/run/agmsgd-heartbeat.json"
+printf -v fb_now '%(%s)T' -1 2>/dev/null || fb_now=\$(date +%s)
+hb_at=\$(stat -c %Y "\$hb" 2>/dev/null || stat -f %m "\$hb" 2>/dev/null || echo 0)
+fb_stamp="\$SKILL_DIR/run/muse-hook-fetch"
+fb_last=0
+[ -r "\$fb_stamp" ] && IFS= read -r fb_last < "\$fb_stamp"
+case "\$fb_last" in ''|*[!0-9]*) fb_last=0 ;; esac
+if [ \$((fb_now - hb_at)) -gt 90 ] && [ \$((fb_now - fb_last)) -ge 60 ]; then
+  { printf '%s\\n' "\$fb_now" > "\$fb_stamp"; } 2>/dev/null
+  for mode in "\$SKILL_DIR"/run/remote-sync.*.mode; do
+    [ -f "\$mode" ] || continue
+    fb_team=\${mode##*/remote-sync.}; fb_team=\${fb_team%.mode}
+    # The proxy and CA environment agmsgd records (run/agmsgd-env) applies to this fetch too.
+    if ! fb_out=\$( . "\$SKILL_DIR/scripts/lib/daemon-env.sh" && agmsg_daemon_env_load "\$SKILL_DIR" && bash "\$SKILL_DIR/scripts/remote.sh" fetch --bound 30 "\$fb_team" 2>&1); then
+      { printf '%s %s: %s\\n' "\$fb_now" "\$fb_team" "\$(printf '%s' "\$fb_out" | tail -n 1)" >> "\$SKILL_DIR/run/muse-hook-fetch.log"; } 2>/dev/null
+    fi
+  done
+fi
+
 total=0
 names=""
 failed=""

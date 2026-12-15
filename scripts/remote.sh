@@ -1544,6 +1544,18 @@ _remote_device_machine_label() {
       fi
     fi
     if [ -z "$machine" ]; then
+      # A hosted agent's computer has a generated host name (a container id) that means
+      # nothing to its owner: the host it runs on is named instead.
+      local host_rec=""
+      { IFS= read -r host_rec < "$CONNECTION_ROOT/run/install-terminal"; } 2>/dev/null || true
+      case "$host_rec" in
+        dots) machine="Dot cloud computer" ;;
+        claude-code-remote) machine="Duet container" ;;
+        grokbot) machine="Grok Bot computer" ;;
+        muse) machine="Muse VM" ;;
+      esac
+    fi
+    if [ -z "$machine" ]; then
       machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
       machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-40)"
       [ -n "$machine" ] || machine="machine"

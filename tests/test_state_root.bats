@@ -1110,11 +1110,11 @@ EOS
   printf '{"install_id":"other","gen":1}\n' > "$SK/run/install-manifest.json"
   printf '1.7.1\n' > "$SK/VERSION"
   run env HOME="$FAKE_HOME" bash "$SK/scripts/daemon.sh" start
-  grep -qF "Repair it with: npx agmsg@latest install --update, then try again." <<<"$output"
+  grep -qF "Repair it with: npx -y agmsg@latest install --update, then try again." <<<"$output"
   refute grep -qF "agmsg@next" <<<"$output"
   printf '1.8.0-rc.1\n' > "$SK/VERSION"
   run env HOME="$FAKE_HOME" bash "$SK/scripts/daemon.sh" start
-  grep -qF "Repair it with: npx agmsg@next install --update, then try again." <<<"$output"
+  grep -qF "Repair it with: npx -y agmsg@1.8.0-rc.1 install --update, then try again." <<<"$output"
   # an operation that is alive: not a repair
   sleep 60 &
   local op=$!; track_bg "$op"

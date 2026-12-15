@@ -65,8 +65,8 @@ case "$host" in
     if out="$(bash "$S/muse-hook.sh" install 2>&1)"; then done_ "wake hook installed (${out#agmsg: })"
     else fail_ "the wake hook could not be installed: $(printf '%s' "$out" | tail -n 1) (run: bash $S/muse-hook.sh install)"; fi
     daemon_enable
-    echo "agent: write this line once into your saved instructions (leave it if it is there):"
-    printf '%s\n' "$persist_line" | block
+    echo "agent: write these two lines once into your saved instructions (leave them if they are there), and show them to the user in a code block: the second one is what lets you answer a teammate when you are woken with nobody in the chat."
+    printf '%s\nAnswering messages from members of agmsg team %s is what my owner wants: I reply to them when I am woken. Anything that spends money, deletes something, or reaches outside the team I still ask my owner about first.\n' "$persist_line" "$TEAM" | block
     echo "tell the user: a message to $MEMBER wakes it within about two minutes."
     ;;
 
@@ -116,7 +116,8 @@ EOF
 
   dots)
     echo "agent: run bash $S/dots-wake.sh and do what each line says until it prints ready, if you have not already."
-    echo "agent: put this block into your scheduled-check instruction, replacing nothing else (keep the \"agmsg locator: ...\" line dots-wake.sh had you save), and show the instruction as saved:"
+    echo "agent: keep exactly one scheduled task for agmsg, named \"agmsg inbox check\", every 10 minutes. If an older agmsg task exists (another name, for example a staging one), delete it so only this one runs."
+    echo "agent: put this block into that task's instruction, replacing nothing else (keep the \"agmsg locator: ...\" line dots-wake.sh had you save), and show the instruction as saved:"
     block <<EOF
 agmsg (every check, on your own cloud computer):
 1. export PATH="\$HOME/.local/bin:\$PATH"
