@@ -127,27 +127,30 @@ section_of() {
   done < <(agmsg_renderable_types "$TEST_SKILL_DIR")
 }
 
-@test "always-on: muse joins as type muse and wakes through the muse hook" {
+@test "always-on: muse joins as type muse; host-setup installs the hook" {
   local out
   out="$(render_type muse)"
   grep -Fq 'join.sh <team> <member> muse' "$out"
-  grep -Fq 'scripts/muse-hook.sh install' "$out"
+  grep -Fq '`host-setup.sh` in step 5 installs the wake hook and turns agmsgd on' "$out"
 }
 
-@test "always-on: claude-code on a claude-code-remote host starts agmsgd each turn and backs up" {
-  local out
-  out="$(render_type claude-code)"
-  grep -Fq 'agmsg daemon start` first in every turn' "$out"
-  grep -Fq 'claude-code-remote/backup.sh' "$out"
-  grep -Fq 'never `remote.sh sync start`' "$out"
+@test "always-on: the host step is one host-setup.sh run, whose agent lines are followed as printed" {
+  local type s
+  while IFS= read -r type; do
+    s="$(section_of "$type")"
+    grep -Fq 'scripts/host-setup.sh <team> <member>`' <<<"$s" || { echo "$type: no host-setup" >&2; return 1; }
+    grep -Fq 'do exactly what its `agent:` lines say' <<<"$s" || return 1
+    grep -Fq 'Keep its `tell the user:` lines for step 7' <<<"$s" || return 1
+  done < <(agmsg_renderable_types "$TEST_SKILL_DIR")
 }
 
-@test "always-on: claude-code on claude-code-remote records the session's destination, and says it reads at each turn rather than being woken" {
-  local out
-  out="$(render_type claude-code)"
-  grep -Fq 'scripts/actas-claim.sh "$(pwd)" claude-code <member> "$CLAUDE_CODE_SESSION_ID"' "$out"
-  grep -Fq 'reads its agmsg messages at the start of each turn and is not woken by them' "$out"
-  if grep -Fq "What wakes this agent is agmsgd's native channel" "$out"; then return 1; fi
+@test "always-on: no host-specific wake or keep-alive prose is left in the type notes" {
+  local f
+  f="$(render_type claude-code)"
+  grep -Fq 'Claude Code on a claude-code-remote host (Claude Duet): `host-setup.sh` in step 5' "$f"
+  if grep -Fq 'claude-code-remote/backup.sh' "$f"; then return 1; fi
+  if grep -Fq 'muse-hook.sh install' "$(render_type muse)"; then return 1; fi
+  if grep -Fq 'every 5 minutes, one entry per team' "$(render_type grok-build)"; then return 1; fi
 }
 
 @test "always-on: after the first-start steps on a claude-code-remote host, team.sh shows a destination" {
@@ -185,7 +188,6 @@ section_of() {
       || { echo "$type: no keep-alive note" >&2; return 1; }
   done
   grep -Fq 'delivery agmsgd --type grok-build' "$(render_type grok-build)"
-  grep -Fq 'use the generic keep-alive' "$(render_type grok-build)"
 }
 
 @test "always-on: the text is ASCII and public (no seat names, no local paths)" {
@@ -259,20 +261,4 @@ section_of() {
   grep -Fq 'change your own instructions or memory (including the agmsg line there)' "$f"
   grep -Fq 'leave or join a team, connect, disconnect or reapprove, change delivery or agmsg config' "$f"
   if grep -Fq 'run your normal agmsg commands' "$f"; then return 1; fi
-}
-
-@test "always-on: on a claude-code-remote host the CLAUDE.md record carries the per-session start commands" {
-  local f
-  f="$(render_type claude-code)"
-  grep -Fq "the line you write into the project's \`CLAUDE.md\` in step 6 carries the commands for every turn" "$f"
-  grep -Fq 'At the start of every turn I run: ~/.agents/skills/agmsg/scripts/agmsg daemon start ; ~/.agents/skills/agmsg/scripts/actas-claim.sh' "$f"
-  grep -Fq '; ~/.agents/skills/agmsg/scripts/inbox.sh <team> <member>, and I answer what is there before anything else.' "$f"
-  grep -Fq 'this agent reads its agmsg messages at the start of each turn and is not woken by them' "$f"
-  grep -Fq 'messages reach this agent when it next works (each turn); it does not start by itself' "$f"
-}
-
-@test "always-on: on a claude-code-remote host the record is written even with the owner present, and an old line gets the commands" {
-  local f
-  f="$(render_type claude-code)"
-  grep -Fq 'On this host write that line even when the owner is in this session, and if the line is already there without these commands, replace it with this one.' "$f"
 }

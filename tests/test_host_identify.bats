@@ -70,6 +70,13 @@ record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
   [ ! -e "$TEST_SKILL_DIR/run/install-terminal-origin" ]
 }
 
+@test "host identify: a dots record written before the origin mark existed is still kept against a live signal" {
+  printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  [ "$output" = "host: dots (named with --terminal, kept), also matched: claude-code-remote" ]
+  [ "$(record)" = dots ]
+}
+
 @test "host identify: Muse wins over an inherited CLAUDE_CODE_REMOTE, and the other match is named" {
   JARVIS_HATCHLING_ID=hatch-1 CLAUDE_CODE_REMOTE=1 run identify --write
   [ "$output" = "host: muse (detected, recorded now), also matched: claude-code-remote" ]

@@ -311,3 +311,41 @@ json.dump(d, open('$def', 'w'))
   case "$value" in *'"'*) echo "stray quote in locale: [$value]" >&2; return 1 ;; esac
   [ "$value" = "en-US" ]
 }
+
+@test "muse-hook: with agmsgd's heartbeat stale the hook fetches each connected team itself, at most once a minute; a fresh heartbeat leaves it to agmsgd" {
+  bash "$SCRIPTS/muse-hook.sh" install
+  mkdir -p "$TEST_SKILL_DIR/run"
+  : > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/fetches"\nexit 0\n' "$BATS_TEST_TMPDIR" > "$SCRIPTS/remote.sh"
+  run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$(cat "$BATS_TEST_TMPDIR/fetches")" = "fetch --bound 30 testteam" ]
+  run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/fetches" | tr -d ' ')" = 1 ]
+  # a minute later, with agmsgd ticking: no fetch from the hook
+  printf '1\n' > "$TEST_SKILL_DIR/run/muse-hook-fetch"
+  printf '{}\n' > "$TEST_SKILL_DIR/run/agmsgd-heartbeat.json"
+  run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/fetches" | tr -d ' ')" = 1 ]
+}
+
+@test "muse-hook: a failed fallback fetch is one line in its log and the tick stays a normal one" {
+  bash "$SCRIPTS/muse-hook.sh" install
+  mkdir -p "$TEST_SKILL_DIR/run"
+  : > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  printf '#!/usr/bin/env bash\necho "agmsg: fetch of team testteam failed: fetch failed (ECONNRESET)" >&2\nexit 1\n' > "$SCRIPTS/remote.sh"
+  run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$output" = 'HATCH_HOOK_RESULT:{"decision":"silent"}' ]
+  grep -q 'testteam: agmsg: fetch of team testteam failed: fetch failed (ECONNRESET)' "$TEST_SKILL_DIR/run/muse-hook-fetch.log"
+}
+
+@test "muse-hook: the fallback fetch log keeps only its last 100 lines once it passes 64 KB" {
+  bash "$SCRIPTS/muse-hook.sh" install
+  mkdir -p "$TEST_SKILL_DIR/run"
+  : > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  printf '#!/usr/bin/env bash\necho "agmsg: fetch failed" >&2\nexit 1\n' > "$SCRIPTS/remote.sh"
+  local i
+  for i in $(seq 1 2000); do printf 'old line %04d %s\n' "$i" "padding-padding-padding-padding" ; done > "$TEST_SKILL_DIR/run/muse-hook-fetch.log"
+  run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$(wc -l < "$TEST_SKILL_DIR/run/muse-hook-fetch.log" | tr -d ' ')" = 100 ]
+  tail -n 1 "$TEST_SKILL_DIR/run/muse-hook-fetch.log" | grep -q 'testteam: agmsg: fetch failed'
+}

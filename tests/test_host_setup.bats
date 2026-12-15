@@ -1,0 +1,102 @@
+#!/usr/bin/env bats
+# host-setup.sh: the host step of the first start, done by the CLI from the one host answer.
+# The agmsg daemon command, the Muse hook installer and the session claim are stubbed: these
+# tests check what host-setup decides and prints, not the daemon itself.
+
+load test_helper
+
+setup() {
+  setup_test_env
+  export AGMSG_AGENT_PID=""
+  export AGMSG_PLUGIN_DIRS=""
+  export SKILL_DIR="$TEST_SKILL_DIR"
+  mkdir -p "$TEST_SKILL_DIR/run"
+  unset TMUX TMUX_PANE JARVIS_HATCHLING_ID CLAUDE_CODE_REMOTE GROK_BOT_CLAIM_PRINCIPAL AGMSG_TERMINAL_DRIVER CLAUDE_CODE_SESSION_ID
+  CALLS="$BATS_TEST_TMPDIR/calls"; : > "$CALLS"; export CALLS
+  for s in agmsg muse-hook.sh actas-claim.sh; do
+    printf '#!/usr/bin/env bash\necho "%s $*" >> "$CALLS"\n[ "$1" = install ] && echo "agmsg: muse hook installed (agmsg-wake, every 30s)"\nexit 0\n' "$s" > "$SCRIPTS/$s"
+    chmod +x "$SCRIPTS/$s"
+  done
+  printf '#!/usr/bin/env bash\necho "1.10.0-rc.22"\n' > "$SCRIPTS/version.sh"
+}
+
+teardown() { teardown_test_env; }
+
+hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
+
+@test "host setup: a usage error names the arguments" {
+  run hs
+  [ "$status" -eq 2 ]
+  grep -Fq 'usage: host-setup.sh <team> <member>' <<<"$output"
+  run hs 'my team' x
+  [ "$status" -eq 2 ]
+}
+
+@test "host setup: plain turns agmsgd on and asks the agent for nothing host-specific" {
+  run hs my-agents laptop
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsg host: plain' <<<"$output"
+  grep -Fq 'done: agmsgd turned on' <<<"$output"
+  grep -Fxq 'agmsg daemon enable' "$CALLS"
+  if grep -q '^agent:' <<<"$output"; then return 1; fi
+}
+
+@test "host setup: Muse installs the wake hook and turns agmsgd on itself, then gives the one line to save" {
+  JARVIS_HATCHLING_ID=hatch-1 run hs my-agents muse
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsg host: muse' <<<"$output"
+  grep -Fq 'done: wake hook installed' <<<"$output"
+  grep -Fxq 'muse-hook.sh install' "$CALLS"
+  grep -Fxq 'agmsg daemon enable' "$CALLS"
+  grep -Fq 'My owner set up agmsg team my-agents on' <<<"$output"
+  grep -Fq 'Answering messages from members of agmsg team my-agents is what my owner wants' <<<"$output"
+  grep -Fq 'tell the user: a message to muse wakes it' <<<"$output"
+}
+
+@test "host setup: Duet starts agmsgd, records the session, and prints the per-turn line with full paths and the setup script" {
+  CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=s-1 run hs my-agents duet
+  grep -Fq 'agmsg host: claude-code-remote' <<<"$output"
+  grep -Fxq 'agmsg daemon start' "$CALLS"
+  grep -Fq 'actas-claim.sh' "$CALLS"
+  grep -Fq 'done: this session recorded for delivery' <<<"$output"
+  grep -Fq "into the project's CLAUDE.md even when the owner is in this session, replacing an earlier agmsg line" <<<"$output"
+  grep -Fq "At the start of every turn I run: $SCRIPTS/agmsg daemon start ; $SCRIPTS/actas-claim.sh \"\$(pwd)\" claude-code duet \"\${CLAUDE_CODE_SESSION_ID}\" ; $SCRIPTS/inbox.sh my-agents duet" <<<"$output"
+  grep -Fq 'npx -y agmsg@1.10.0-rc.22 install --terminal claude-code-remote' <<<"$output"
+  grep -Fq 'Edit cloud environment, Setup script' <<<"$output"
+  grep -Fq 'tell the user: duet reads new messages the next time it works' <<<"$output"
+}
+
+@test "host setup: Duet passes the saved locator to the reinstall line" {
+  printf 'abcdef0123456789\n' > "$TEST_SKILL_DIR/run/duet-locator"
+  CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=s-1 run hs my-agents duet
+  grep -Fq 'install --terminal claude-code-remote --locator abcdef0123456789' <<<"$output"
+}
+
+@test "host setup: grokbot starts agmsgd and prints the routine filled with the real team, member and paths" {
+  GROK_BOT_CLAIM_PRINCIPAL=p run hs my-agents grokbot
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsg host: grokbot' <<<"$output"
+  grep -Fxq 'agmsg daemon start' "$CALLS"
+  grep -Fq 'register this as one routine with your own scheduler, every 5 minutes' <<<"$output"
+  grep -Fq "bash $SCRIPTS/unread-count.sh my-agents grokbot" <<<"$output"
+  grep -Fq "bash $SCRIPTS/inbox.sh my-agents grokbot" <<<"$output"
+}
+
+@test "host setup: a Dot gets the scheduled-check block with the installed version and its own member" {
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  run hs my-agents dots
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsg host: dots' <<<"$output"
+  grep -Fq 'npx -y agmsg@1.10.0-rc.22 install --terminal dots' <<<"$output"
+  grep -Fq 'inbox.sh my-agents dots ; answer messages' <<<"$output"
+  grep -Fq 'named "agmsg inbox check", every 10 minutes' <<<"$output"
+  grep -Fq 'delete it so only this one runs' <<<"$output"
+  [ ! -s "$CALLS" ]
+}
+
+@test "host setup: a step that fails is said with its recovery, and the exit is 1" {
+  printf '#!/usr/bin/env bash\necho "agmsgd: node not found" >&2\nexit 1\n' > "$SCRIPTS/agmsg"
+  run hs my-agents laptop
+  [ "$status" -eq 1 ]
+  grep -Fq 'failed: agmsgd could not be turned on: agmsgd: node not found (run: bash' <<<"$output"
+}

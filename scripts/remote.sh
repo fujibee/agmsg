@@ -1547,6 +1547,18 @@ _remote_device_machine_label() {
       machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
       machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-40)"
       [ -n "$machine" ] || machine="machine"
+      # A hosted agent's computer has a generated host name (a container id) that means
+      # nothing to its owner: the host it runs on is named, followed by the first characters of
+      # that host name, which keep two such computers (or a rebuilt one next to its old row)
+      # apart on a server that refuses a second live device under one name.
+      local host_rec=""
+      { IFS= read -r host_rec < "$CONNECTION_ROOT/run/install-terminal"; } 2>/dev/null || true
+      case "$host_rec" in
+        dots) machine="Dot cloud computer ${machine:0:6}" ;;
+        claude-code-remote) machine="Duet container ${machine:0:6}" ;;
+        grokbot) machine="Grok Bot computer ${machine:0:6}" ;;
+        muse) machine="Muse VM ${machine:0:6}" ;;
+      esac
       # A side install (a non-default install name) is its own device: the install name keeps its
       # label apart from the default install's on the same host.
       local install_name="${SKILL_DIR##*/}"

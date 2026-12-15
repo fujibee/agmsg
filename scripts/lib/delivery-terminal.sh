@@ -160,7 +160,9 @@ agmsg_host_identify() {   # [write]
     AGMSG_HOST="$live"
     if [ "$INSTALL_TERMINAL_STATE" = ok ] && [ "$INSTALL_TERMINAL" = "$live" ]; then
       AGMSG_HOST_REASON="detected, recorded"
-    elif [ "$INSTALL_TERMINAL_STATE" = ok ] && agmsg_install_terminal_named; then
+    elif [ "$INSTALL_TERMINAL_STATE" = ok ] && { agmsg_install_terminal_named || case "$recordonly" in *" $INSTALL_TERMINAL "*) true ;; *) false ;; esac; }; then
+      # A record of a host that has no live signal (kind "record", a Dot) can only have come
+      # from --terminal, so it counts as named even when written before the origin mark existed.
       AGMSG_HOST="$INSTALL_TERMINAL"
       AGMSG_HOST_REASON="named with --terminal, kept"
       AGMSG_HOST_ALSO="$live${also:+ $also}"

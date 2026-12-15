@@ -833,7 +833,8 @@ EOS
   [ -f "$SK/run/down/state.json" ]
   grep -qF "is still in $SK" "$SK/run/down/state.json"
   grep -qF "the next update tries the move again" "$SK/run/down/state.json"
-  grep -qF "npx agmsg@latest install --update" "$SK/run/down/state.json"
+  # the install's own channel: this checkout's VERSION (a prerelease names itself, no "v")
+  grep -qE '"recovery":"npx -y agmsg@(latest|[0-9][^v"]*) install --update' "$SK/run/down/state.json"
   run bash "$SK/scripts/doctor.sh"
   grep -qF "state is degraded since" <<<"$output"
   # no unit any more: the next update stops the engine, moves, and clears the record
@@ -1110,11 +1111,11 @@ EOS
   printf '{"install_id":"other","gen":1}\n' > "$SK/run/install-manifest.json"
   printf '1.7.1\n' > "$SK/VERSION"
   run env HOME="$FAKE_HOME" bash "$SK/scripts/daemon.sh" start
-  grep -qF "Repair it with: npx agmsg@latest install --update, then try again." <<<"$output"
+  grep -qF "Repair it with: npx -y agmsg@latest install --update, then try again." <<<"$output"
   refute grep -qF "agmsg@next" <<<"$output"
   printf '1.8.0-rc.1\n' > "$SK/VERSION"
   run env HOME="$FAKE_HOME" bash "$SK/scripts/daemon.sh" start
-  grep -qF "Repair it with: npx agmsg@next install --update, then try again." <<<"$output"
+  grep -qF "Repair it with: npx -y agmsg@1.8.0-rc.1 install --update, then try again." <<<"$output"
   # an operation that is alive: not a repair
   sleep 60 &
   local op=$!; track_bg "$op"
