@@ -21,6 +21,7 @@ agmsg_update_command() {   # <skill dir>
     # `git describe` provenance (-<n>-g<hash>, -dirty) says where a build came
     # from, not which channel it is on.
     version="${version%-dirty}"
+    version="${version#v}"
     case "$version" in *-[0-9]*-g[0-9a-f]*) version="${version%-[0-9]*-g[0-9a-f]*}" ;; esac
     case "$version" in *-*) tag="$version" ;; esac
   fi
