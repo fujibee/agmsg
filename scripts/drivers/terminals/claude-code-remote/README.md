@@ -2,8 +2,9 @@
 
 An always-on host: a Claude Code session running inside a Claude Duet (CCR)
 remote-session container, with no addressable pane. `terminal.conf` sets
-`host=1`, so this install's terminal is recorded once (`run/install-terminal`)
-at install or first join and never re-detected against it afterward.
+`host=1`, so this install's terminal is recorded (`run/install-terminal`) at install
+or first join; delivery reads that record. Install, update and each approval ask again
+(`terminal-record.sh identify`), and a live signal that differs rewrites it.
 
 ## Detection
 

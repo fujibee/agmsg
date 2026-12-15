@@ -8,7 +8,9 @@ says "hosted Muse VM".
 
 Muse is detected by `JARVIS_HATCHLING_ID` in the environment, with
 `/opt/muse/skills` as a second check. The machine is the terminal (`host=1`), so
-it is recorded once at install in `run/install-terminal` and never re-detected.
+it is recorded at install in `run/install-terminal`, which delivery reads. Install,
+update and each approval ask again (`terminal-record.sh identify`); Muse comes before
+claude-code-remote when both match.
 
 ## Delivery modes
 
@@ -67,7 +69,11 @@ overwritten or removed.
 
 The hook only reads what is already in the store. Getting mail into the store is
 sync's job: on an always-on host the team runs in fetch mode, driven by agmsgd,
-and `send.sh` / `inbox.sh` fetch for themselves. Muse has no `systemctl --user`, and a system unit is the wrong answer: `/etc` does
+and `send.sh` / `inbox.sh` fetch for themselves. While agmsgd runs it fetches every
+team every 60 seconds (`sync.fetch_interval_seconds`, 10 to 3600). So a message from
+another machine normally wakes Muse within about 90 seconds: up to 60 for the fetch,
+up to 30 for the hook's next poll, then Muse's own turn. The 5 minutes below is only
+how soon the hook starts agmsgd again after it went down; it is not a fetch interval. Muse has no `systemctl --user`, and a system unit is the wrong answer: `/etc` does
 not survive a VM recycle, so nothing restarts agmsgd afterwards, and a unit run as root
 has none of the shell's environment. agmsgd therefore runs as the user, from `$HOME`:
 

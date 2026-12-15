@@ -1,9 +1,10 @@
 # grokbot (Grok Bot)
 
 An always-on host: the Grok Bot agent in its hosted Debian VM, with no addressable
-pane. `terminal.conf` sets `host=1`, so this install's terminal is recorded once
-(`run/install-terminal`) at install or first join and never re-detected against it
-afterward. The driver reports `where` and nothing else.
+pane. `terminal.conf` sets `host=1`, so this install's terminal is recorded
+(`run/install-terminal`) at install or first join; delivery reads that record. Install,
+update and each approval ask again (`terminal-record.sh identify`); a missing variable
+(cron) keeps the record, a different live signal rewrites it. The driver reports `where` and nothing else.
 
 ## Detection
 

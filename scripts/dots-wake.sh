@@ -157,7 +157,7 @@ _changed() {
   local mark="$D/mark" p
   [ -f "$mark" ] || return 0
   local -a paths=()
-  for p in teams run/device run/remote-credentials run/remote-trust run/install-terminal \
+  for p in teams run/device run/remote-credentials run/remote-trust run/install-terminal run/install-terminal-origin \
            run/device-machine-name run/device-grants run/sync-mode run/sync-mode-chosen \
            run/dots/resend-status db/remote-sync db/config.yaml; do
     [ -e "$SKILL_DIR/$p" ] && paths+=("$p")
@@ -208,7 +208,7 @@ UPDATE messages SET body='' WHERE body<>'' AND id IN (SELECT legacy_id FROM even
 _payload() {   # <dir>
   local dir="$1" p store rel
   local -a paths=()
-  for p in teams run/device run/remote-credentials run/remote-trust run/install-terminal \
+  for p in teams run/device run/remote-credentials run/remote-trust run/install-terminal run/install-terminal-origin \
            run/device-machine-name run/device-grants run/sync-mode run/sync-mode-chosen \
            run/dots/resend-status; do
     [ -e "$SKILL_DIR/$p" ] && paths+=("$p")

@@ -612,6 +612,22 @@ function readFirstLine(file) {
   try { return readFileSync(file, "utf8").split(/\r?\n/, 1)[0].trim(); } catch { return ""; }
 }
 
+// The one host answer (terminal-record.sh identify --write) applied to this store before a body
+// reads the record, so every caller of the body builder (remote.sh, the agmsg cloud CLI) builds
+// the anchor and platform from the same answer. remote.sh has already run it and printed its line
+// for this store (AGMSG_HOST_RECONCILED names that store); anyone else gets it here, silently.
+// Best effort: a failure leaves the record as it was.
+function reconcileHost(installDir) {
+  if (process.env.AGMSG_HOST_RECONCILED === installDir) return;
+  const script = join(SCRIPTS_DIR, "terminal-record.sh");
+  if (!existsSync(script)) return;
+  try {
+    execFileSync("bash", [script, "identify", "--write"], {
+      env: { ...process.env, SKILL_DIR: installDir }, stdio: ["ignore", "ignore", "ignore"], timeout: 20_000,
+    });
+  } catch { /* the record stays as it was */ }
+}
+
 // The always-on host driver recorded for this install (run/install-terminal,
 // a driver whose terminal.conf says host=1), or null.
 function recordedHostDriver(installDir) {
@@ -848,6 +864,7 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
     features = probed ?? [];
   }
   const has = (f) => features.includes(f);
+  reconcileHost(installDir);
   // The agent this approval is for, shown on the approval screen beside the computer's name.
   // Only a server that lists agent-name gets it; it is display only (not in the key proof).
   // Checked first (before codeBody can create device keys), whether or not the server lists the

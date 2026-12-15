@@ -88,17 +88,112 @@ agmsg_install_terminal_read() {
 
 # Record a host terminal by name (install --terminal), replacing any record: the
 # caller named it. Refused (1) for a name that is not an installed host driver.
+# A named record is marked in run/install-terminal-origin, so a later live signal
+# from another host does not rewrite it (agmsg_host_identify): --terminal exists for
+# hosts whose own signal is missing or misleading.
 agmsg_install_terminal_record_set() {   # <name>
-  local f t="$1" tmp
+  _agmsg_install_terminal_write "$1" named
+}
+
+# Writes the record and its origin: "named" keeps run/install-terminal-origin, any other
+# origin removes it. 1 when either cannot be written.
+_agmsg_install_terminal_write() {   # <name> <origin>
+  local f t="$1" origin="$2" tmp o
   case "$t" in ''|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;; esac
   agmsg_terminal_dir "$t" >/dev/null 2>&1 || return 1
   [ "$(agmsg_terminal_get "$t" host 0 2>/dev/null)" = 1 ] || return 1
-  f="$(agmsg_install_terminal_file)"
+  f="$(agmsg_install_terminal_file)"; o="$f-origin"
   mkdir -p "$(dirname "$f")" 2>/dev/null || return 1
   tmp="$(mktemp "$f.XXXXXX" 2>/dev/null)" || return 1
-  if { chmod 600 "$tmp" && printf '%s\n' "$t" > "$tmp" && mv -f "$tmp" "$f"; } 2>/dev/null; then return 0; fi
-  rm -f "$tmp" 2>/dev/null || true
-  return 1
+  if ! { chmod 600 "$tmp" && printf '%s\n' "$t" > "$tmp" && mv -f "$tmp" "$f"; } 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  if [ "$origin" = named ]; then
+    { printf 'named\n' > "$o"; } 2>/dev/null || return 1
+  else
+    rm -f "$o" 2>/dev/null || return 1
+  fi
+  return 0
+}
+
+# 0 when the record was named by the operator (install --terminal).
+agmsg_install_terminal_named() {
+  local o="" f
+  f="$(agmsg_install_terminal_file)-origin"
+  [ -f "$f" ] || return 1
+  IFS= read -r o < "$f" 2>/dev/null || true
+  [ "$o" = named ]
+}
+
+# The one host answer for install and first start. Every host-specific step branches on what
+# this decides; nothing else looks at host signals on its own. Sets:
+#   AGMSG_HOST         the host terminal driver name, or "plain"
+#   AGMSG_HOST_REASON  how it was decided, for the one line the caller prints
+#   AGMSG_HOST_ALSO    other host drivers whose live signal also matched (space-separated)
+# Order: a live host signal (driver priority order; the first wins, the rest are named) beats
+# the record, and a record that differs from it is rewritten with <write>, saying so: a record
+# is a file, and a restored store can carry one from another kind of host. A record the
+# operator named (install --terminal) is the exception: it stays, and the live match is named
+# in AGMSG_HOST_ALSO. With no live signal
+# the record decides (absence is not evidence: grokbot's variable is missing under cron, a Dot
+# shows nothing). No signal and no usable record: plain.
+agmsg_host_identify() {   # [write]
+  local write="${1:-}" name live="" also="" recordonly="" mid mkind marg
+  AGMSG_HOST=plain; AGMSG_HOST_REASON=""; AGMSG_HOST_ALSO=""
+  # A host whose marker is the record itself (env-markers.conf kind "record", a Dot) shows no
+  # live signal: its detect only reads run/install-terminal, so it is the record's answer below,
+  # never a "detected" one here.
+  while read -r mid mkind marg _; do
+    case "$mid" in ''|'#'*) continue ;; esac
+    [ "$mkind" = record ] && recordonly="$recordonly $marg "
+  done < "$(_agmsg_driver_root)/scripts/drivers/env-markers.conf" 2>/dev/null || true
+  for name in $(agmsg_terminal_candidates); do
+    [ "$(agmsg_terminal_get "$name" host 0 2>/dev/null)" = 1 ] || continue
+    case "$recordonly" in *" $name "*) continue ;; esac
+    _agmsg_terminal_detect_one "$name" "" >/dev/null 2>&1 || continue
+    if [ -z "$live" ]; then live="$name"; else also="${also:+$also }$name"; fi
+  done
+  AGMSG_HOST_ALSO="$also"
+  agmsg_install_terminal_state
+  if [ -n "$live" ]; then
+    AGMSG_HOST="$live"
+    if [ "$INSTALL_TERMINAL_STATE" = ok ] && [ "$INSTALL_TERMINAL" = "$live" ]; then
+      AGMSG_HOST_REASON="detected, recorded"
+    elif [ "$INSTALL_TERMINAL_STATE" = ok ] && agmsg_install_terminal_named; then
+      AGMSG_HOST="$INSTALL_TERMINAL"
+      AGMSG_HOST_REASON="named with --terminal, kept"
+      AGMSG_HOST_ALSO="$live${also:+ $also}"
+    elif [ "$write" = write ] && _agmsg_install_terminal_write "$live" detected; then
+      if [ "$INSTALL_TERMINAL_STATE" = absent ]; then AGMSG_HOST_REASON="detected, recorded now"
+      else AGMSG_HOST_REASON="detected; was recorded as ${INSTALL_TERMINAL:-nothing usable}, record updated"; fi
+    elif [ "$write" = write ]; then
+      # Every step after this reads the record, so the answer is what they will use: the record
+      # as it stands, or plain without one. The live signal and the failed write are both said.
+      if [ "$INSTALL_TERMINAL_STATE" = ok ]; then
+        AGMSG_HOST="$INSTALL_TERMINAL"
+        AGMSG_HOST_REASON="recorded; the live signal says $live, but run/install-terminal could not be updated"
+      else
+        AGMSG_HOST=plain
+        AGMSG_HOST_REASON="the live signal says $live, but run/install-terminal could not be written, so later steps run as plain"
+      fi
+    else
+      AGMSG_HOST_REASON="detected"
+      [ "$INSTALL_TERMINAL_STATE" = absent ] || AGMSG_HOST_REASON="detected; recorded as ${INSTALL_TERMINAL:-nothing usable}"
+    fi
+    return 0
+  fi
+  case "$INSTALL_TERMINAL_STATE" in
+    ok) AGMSG_HOST="$INSTALL_TERMINAL"; AGMSG_HOST_REASON="recorded" ;;
+    invalid) AGMSG_HOST_REASON="no host signal; $INSTALL_TERMINAL_WHY" ;;
+    *) AGMSG_HOST_REASON="no host signal" ;;
+  esac
+  return 0
+}
+
+# The line install and first start print: "host: <name> (<reason>)[, also matched: <names>]".
+agmsg_host_line() {
+  printf 'host: %s (%s)%s\n' "$AGMSG_HOST" "$AGMSG_HOST_REASON" "${AGMSG_HOST_ALSO:+, also matched: $AGMSG_HOST_ALSO}"
 }
 
 # Detect once and record, unless a record exists. Only a terminal that declares
@@ -114,7 +209,9 @@ agmsg_install_terminal_record_once() {
   [ "$(agmsg_terminal_get "$t" host 0 2>/dev/null)" = 1 ] || return 0
   mkdir -p "$(dirname "$f")" 2>/dev/null || return 0
   tmp="$(mktemp "$f.XXXXXX" 2>/dev/null)" || return 0
-  { chmod 600 "$tmp" && printf '%s\n' "$t" > "$tmp" && mv -n "$tmp" "$f"; } 2>/dev/null || true
+  if { chmod 600 "$tmp" && printf '%s\n' "$t" > "$tmp" && mv -n "$tmp" "$f"; } 2>/dev/null; then
+    rm -f "$f-origin" 2>/dev/null || true
+  fi
   rm -f "$tmp" 2>/dev/null || true
   [ -f "$f" ] && printf '%s\n' "$t"
   return 0
