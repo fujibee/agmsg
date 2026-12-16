@@ -4158,9 +4158,18 @@ CYG
   [ "$status" -eq 0 ]
   local version
   version="$(cat "$REPO_ROOT/VERSION")"
-  grep -Fq "agmsg was updated to $version. This session still has the old skill loaded." <<< "$output"
+  # A prerelease has no CHANGELOG.md section, so its line names the GitHub release instead.
+  case "$version" in
+    *-*)
+      grep -Fq "agmsg was updated to $version, a prerelease. This session still has the old skill loaded." <<< "$output"
+      grep -Fq "https://github.com/fujibee/agmsg/releases/tag/v$version" <<< "$output"
+      ;;
+    *)
+      grep -Fq "agmsg was updated to $version. This session still has the old skill loaded." <<< "$output"
+      grep -Fq "read the $version section of \"$SK/CHANGELOG.md\"" <<< "$output"
+      ;;
+  esac
   grep -Fq "$SK/SKILL.md" <<< "$output"
-  grep -Fq "read the $version section of \"$SK/CHANGELOG.md\"" <<< "$output"
   cmp "$REPO_ROOT/CHANGELOG.md" "$SK/CHANGELOG.md"
   HOME="$FAKE_HOME" CODEX_HOME="$profile" run bash "$SK/scripts/inbox.sh" update-team alice
   [ "$status" -eq 0 ]
