@@ -1336,7 +1336,7 @@ reap_unstub() {
   drop_stale_alone "$cfg" /old/path /fixture/skill/db
   chmod 755 "$dir"
   [ "$status" -eq 0 ]
-  grep -qF "Codex config is read-only here; writable_roots left as they are ($cfg)" <<<"$output"
+  grep -qF "Codex config is read-only here; writable_roots left as they are, so a sandboxed Codex here may not be able to write agmsg's folders ($cfg)" <<<"$output"
   refute grep -qF "Read-only" <<<"$output"
   [ "$(cat "$cfg")" = 'model = "x"' ]
 }

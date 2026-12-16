@@ -4483,9 +4483,19 @@ _in_pty() {
   [ -x "$SK/scripts/send.sh" ]
 }
 
-@test "install --cmd <name> --update with that name not installed installs it" {
+@test "install --cmd <name> --update with nothing installed installs under that name" {
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg-x --update
   [ "$status" -eq 0 ]
-  grep -qF "Nothing installed yet as agmsg-x: installing instead of updating." <<<"$output"
+  grep -qF "Nothing installed yet: installing instead of updating." <<<"$output"
   [ -f "$FAKE_HOME/.agents/skills/agmsg-x/.agmsg" ]
+}
+
+@test "install --cmd <typo> --update while another install exists refuses and names the install there is" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmgs --update
+  [ "$status" -eq 1 ]
+  grep -qF "Not installed: ~/.agents/skills/agmgs" <<<"$output"
+  grep -qF "installed here: agmsg (update it with --cmd agmsg --update)" <<<"$output"
+  [ ! -e "$FAKE_HOME/.agents/skills/agmgs" ]
 }

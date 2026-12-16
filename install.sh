@@ -1440,7 +1440,7 @@ _sync_codex_roots() {
   # A config on a read-only file system (a Dot's cloud computer) cannot be changed: say so
   # in one line instead of a shell error from the write below.
   if [ ! -w "$(dirname "$code_config")" ]; then
-    echo "  ~ Codex config is read-only here; writable_roots left as they are ($code_config)"
+    echo "  ~ Codex config is read-only here; writable_roots left as they are, so a sandboxed Codex here may not be able to write agmsg's folders ($code_config)"
     return 0
   fi
   while IFS= read -r _s; do
@@ -1685,17 +1685,15 @@ echo ""
 # An update finds nothing to update when the home was wiped (a rebuilt container)
 # or a saved update line runs on a fresh machine: that is a plain install, with
 # the same options and no prompt, instead of a refusal.
+# Only when no install exists at all: a --cmd that names a missing install while another one
+# exists (a typo) still refuses below, naming the installs there are.
 if [ "$UPDATE_ONLY" = true ]; then
   _agmsg_update_target=""
-  if [ -n "$CMD_NAME" ]; then
-    [ -f "$AGENTS_DIR/skills/$CMD_NAME/.agmsg" ] && _agmsg_update_target=found
-  else
-    for _agmsg_d in "$AGENTS_DIR"/skills/*/; do
-      [ -f "${_agmsg_d%/}/.agmsg" ] && { _agmsg_update_target=found; break; }
-    done
-  fi
+  for _agmsg_d in "$AGENTS_DIR"/skills/*/; do
+    [ -f "${_agmsg_d%/}/.agmsg" ] && { _agmsg_update_target=found; break; }
+  done
   if [ -z "$_agmsg_update_target" ]; then
-    echo "  Nothing installed yet${CMD_NAME:+ as $CMD_NAME}: installing instead of updating."
+    echo "  Nothing installed yet: installing instead of updating."
     UPDATE_ONLY=false
     INTERACTIVE=false
   fi
@@ -1723,6 +1721,9 @@ if [ "$UPDATE_ONLY" = true ]; then
     SKILL_DIR="$AGENTS_DIR/skills/$CMD_NAME"
     if [ ! -f "$SKILL_DIR/.agmsg" ]; then
       echo "  ! Not installed: $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME. Run ./install.sh --cmd $CMD_NAME first." >&2
+      for _agmsg_d in "$AGENTS_DIR"/skills/*/; do
+        [ -f "${_agmsg_d%/}/.agmsg" ] && echo "    installed here: $(basename "$_agmsg_d") (update it with --cmd $(basename "$_agmsg_d") --update)" >&2
+      done
       exit 1
     fi
   else
