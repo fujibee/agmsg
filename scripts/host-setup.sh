@@ -83,8 +83,14 @@ case "$host" in
     fi
     daemon_start
     sid="${CLAUDE_CODE_SESSION_ID:-}"
-    if [ -n "$sid" ] && bash "$S/actas-claim.sh" "$(pwd)" claude-code "$MEMBER" "$sid" >/dev/null 2>&1; then done_ "this session recorded for delivery"
-    else fail_ "this session could not be recorded for delivery (no session id here, or the claim failed); the per-turn line below records it next turn"; fi
+    if [ -z "$sid" ]; then
+      fail_ "this session could not be recorded for delivery: CLAUDE_CODE_SESSION_ID is empty in this shell; the per-turn line below records it next turn"
+    elif claim_out="$(bash "$S/actas-claim.sh" "$(pwd)" claude-code "$MEMBER" "$sid" 2>&1)"; then
+      done_ "this session recorded for delivery"
+    else
+      # The claim's own lines stay visible, so the agent can show them.
+      fail_ "this session could not be recorded for delivery (project $(pwd), member $MEMBER); actas-claim said: $(printf '%s' "$claim_out" | tr '\n' ' ')"
+    fi
     loc=""; { IFS= read -r loc < "$SKILL_DIR/run/duet-locator"; } 2>/dev/null || true
     setup="/mnt/project-files/agmsg-setup.sh"
     {
@@ -130,7 +136,13 @@ EOF
     { IFS= read -r dots_state < "$SKILL_DIR/run/dots/confirmed"; } 2>/dev/null || true
     dots_locator_line=""
     [ -z "$dots_loc" ] || dots_locator_line="agmsg locator: $dots_loc (${dots_state:-initializing})"
-    echo "agent: run bash $S/dots-wake.sh and do what each line says until it prints ready, if you have not already."
+    if [ -n "$dots_loc" ]; then
+      echo "agent: run bash $S/dots-wake.sh and do what each line says until it prints ready, if you have not already."
+    else
+      # No locator on this computer (a reset Dot, or before the first backup). A bare run makes
+      # a new one, so a locator the old instruction already carries is used first.
+      echo "agent: this computer has no agmsg locator saved. If your agmsg task's instruction has a line \"agmsg locator: <locator> (<state>)\", run bash $S/dots-wake.sh --locator <locator> --state <state> with those values and keep that line; only when no such line exists, run bash $S/dots-wake.sh. Do what each line says until it prints ready."
+    fi
     echo "agent: keep exactly one scheduled task for agmsg, named \"agmsg inbox check\", every 10 minutes. If an older agmsg task exists (another name, for example a staging one), delete it so only this one runs."
     echo "agent: put this block into that task's instruction, replacing nothing else (keep exactly one \"agmsg locator: ...\" line: the block below ends with it when this computer has one), and show the instruction as saved:"
     block <<EOF
