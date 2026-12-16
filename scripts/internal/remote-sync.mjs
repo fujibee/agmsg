@@ -2186,10 +2186,32 @@ async function bearerFor(serverUrl, opts = {}) {
   return { Authorization: `Bearer ${cache.access_token}` };
 }
 
+// A read cut by the peer before its answer (ECONNRESET: a server task replaced during a deploy, or
+// a connection the edge dropped) is sent once more after a short wait. A read changes nothing, so
+// asking again is safe; a write, an HTTP answer and every other failure are left as they are.
+export const RESET_RETRY_WAIT_MS = 1500;
+let resetRetryWaitMs = RESET_RETRY_WAIT_MS;
+export function setResetRetryWaitForTest(ms) { resetRetryWaitMs = ms; }
+
+function cutBeforeAnswer(error) {
+  if (error?.status !== undefined) return false;
+  return causeOf(error).code === "ECONNRESET" || error?.code === "ECONNRESET";
+}
+
+async function sendOnceRetryingReset(config, path, init, authHeaders) {
+  try {
+    return await sendOnce(config, path, init, authHeaders);
+  } catch (error) {
+    if ((init.method ?? "GET") !== "GET" || !cutBeforeAnswer(error)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, resetRetryWaitMs));
+    return sendOnce(config, path, init, authHeaders);
+  }
+}
+
 async function send(config, path, init) {
   const authHeaders = await bearerFor(config.server_url);
   try {
-    return await sendOnce(config, path, init, authHeaders);
+    return await sendOnceRetryingReset(config, path, init, authHeaders);
   } catch (error) {
     if (error.status !== 401 || !authHeaders.Authorization) throw error;
     // One retry, never a loop: an expired token carries the nonce for the next
