@@ -4474,3 +4474,18 @@ _in_pty() {
   [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
   [ ! -e "$SK/run/star-ask-shown" ]
 }
+
+@test "install --update with nothing installed installs instead of refusing" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ "$status" -eq 0 ]
+  grep -qF "Nothing installed yet: installing instead of updating." <<<"$output"
+  [ -f "$SK/.agmsg" ]
+  [ -x "$SK/scripts/send.sh" ]
+}
+
+@test "install --cmd <name> --update with that name not installed installs it" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg-x --update
+  [ "$status" -eq 0 ]
+  grep -qF "Nothing installed yet as agmsg-x: installing instead of updating." <<<"$output"
+  [ -f "$FAKE_HOME/.agents/skills/agmsg-x/.agmsg" ]
+}

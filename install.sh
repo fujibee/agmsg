@@ -1437,6 +1437,12 @@ _sync_codex_roots() {
   if [ ! -f "$code_config" ]; then
     return 0
   fi
+  # A config on a read-only file system (a Dot's cloud computer) cannot be changed: say so
+  # in one line instead of a shell error from the write below.
+  if [ ! -w "$(dirname "$code_config")" ]; then
+    echo "  ~ Codex config is read-only here; writable_roots left as they are ($code_config)"
+    return 0
+  fi
   while IFS= read -r _s; do
     [ -n "$_s" ] && stale+=("$_s")
   done < <(agmsg_codex_stale_writable_paths "$SKILL_DIR")
@@ -1674,6 +1680,26 @@ echo ""
 echo "  agmsg — Agent Messaging"
 echo "  ────────────────────────"
 echo ""
+
+# --- Update with nothing installed ---
+# An update finds nothing to update when the home was wiped (a rebuilt container)
+# or a saved update line runs on a fresh machine: that is a plain install, with
+# the same options and no prompt, instead of a refusal.
+if [ "$UPDATE_ONLY" = true ]; then
+  _agmsg_update_target=""
+  if [ -n "$CMD_NAME" ]; then
+    [ -f "$AGENTS_DIR/skills/$CMD_NAME/.agmsg" ] && _agmsg_update_target=found
+  else
+    for _agmsg_d in "$AGENTS_DIR"/skills/*/; do
+      [ -f "${_agmsg_d%/}/.agmsg" ] && { _agmsg_update_target=found; break; }
+    done
+  fi
+  if [ -z "$_agmsg_update_target" ]; then
+    echo "  Nothing installed yet${CMD_NAME:+ as $CMD_NAME}: installing instead of updating."
+    UPDATE_ONLY=false
+    INTERACTIVE=false
+  fi
+fi
 
 # --- Update mode ---
 if [ "$UPDATE_ONLY" = true ]; then

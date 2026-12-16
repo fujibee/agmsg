@@ -120,3 +120,32 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   [ "$status" -eq 1 ]
   grep -Fq 'failed: agmsgd could not be turned on: agmsgd: node not found (run: bash' <<<"$output"
 }
+
+@test "host setup: Duet with no session id says that is why the session was not recorded" {
+  CLAUDE_CODE_REMOTE=1 run hs my-agents duet
+  grep -Fq 'failed: this session could not be recorded for delivery: CLAUDE_CODE_SESSION_ID is empty in this shell' <<<"$output"
+  refute grep -Fq 'actas-claim.sh' "$CALLS"
+}
+
+@test "host setup: a failed session claim shows the project, the member and the claim's own words" {
+  printf '#!/usr/bin/env bash\necho "status=not_registered"\nexit 2\n' > "$SCRIPTS/actas-claim.sh"
+  CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=s-1 run hs my-agents duet
+  [ "$status" -eq 1 ]
+  grep -Fq "failed: this session could not be recorded for delivery (project $(pwd), member duet); actas-claim said: status=not_registered" <<<"$output"
+}
+
+@test "host setup: a Dot with no locator saved is told to use the one its instruction carries before a bare run" {
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  run hs my-agents dots
+  [ "$status" -eq 0 ]
+  grep -Fq 'this computer has no agmsg locator saved. If your agmsg task'"'"'s instruction has a line "agmsg locator: <locator> (<state>)", run bash '"$SCRIPTS"'/dots-wake.sh --locator <locator> --state <state>' <<<"$output"
+  refute grep -Fq 'run bash '"$SCRIPTS"'/dots-wake.sh and do what each line says' <<<"$output"
+}
+
+@test "host setup: a Dot with a locator saved is told the plain run" {
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  mkdir -p "$TEST_SKILL_DIR/run/dots"
+  printf '0123456789abcdef\n' > "$TEST_SKILL_DIR/run/dots/locator"
+  run hs my-agents dots
+  grep -Fq "agent: run bash $SCRIPTS/dots-wake.sh and do what each line says until it prints ready, if you have not already." <<<"$output"
+}

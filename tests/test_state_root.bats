@@ -1326,3 +1326,17 @@ reap_unstub() {
   refute bg_is_running_job "$job"
   refute bg_is_running_job "$short"
 }
+
+@test "a Codex config in a folder that cannot be written is left as it is, with one plain line" {
+  local dir="$BATS_TEST_TMPDIR/ro-codex" cfg
+  mkdir -p "$dir"
+  cfg="$dir/config.toml"
+  printf 'model = "x"\n' > "$cfg"
+  chmod 555 "$dir"
+  drop_stale_alone "$cfg" /old/path /fixture/skill/db
+  chmod 755 "$dir"
+  [ "$status" -eq 0 ]
+  grep -qF "Codex config is read-only here; writable_roots left as they are ($cfg)" <<<"$output"
+  refute grep -qF "Read-only" <<<"$output"
+  [ "$(cat "$cfg")" = 'model = "x"' ]
+}
