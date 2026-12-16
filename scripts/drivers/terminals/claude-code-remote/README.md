@@ -65,6 +65,15 @@ actas-claim.sh "$(pwd)" claude-code <member> "$CLAUDE_CODE_SESSION_ID"
 inbox.sh <team> <member>   # then answer what is there before anything else
 ```
 
+The commands an agent runs in a turn also do this part themselves: `inbox.sh`,
+`send.sh`, `actas-claim.sh`, `whoami.sh` and `team.sh` start agmsgd when it is
+turned on and not running (`scripts/lib/duet-life.sh`). They check at most once a
+minute, and skip the check while agmsgd's heartbeat is newer than the last one. A
+deliberate `agmsg daemon stop` or `disable` (turned off) is left alone. A start
+that fails is one line on stderr naming the command to run. So a container that
+restarted between turns gets agmsgd back at the first agmsg command, even when
+the agent skipped the `daemon start` line.
+
 That is the whole step. **Do not run `agmsg remote sync start`** (or let a
 reinstalled script do it): always-on hosts run in fetch mode, not the
 resident per-team sync engine — agmsgd's own fetch tick (and `send`/`inbox`'s
