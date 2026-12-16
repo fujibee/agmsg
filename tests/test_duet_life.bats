@@ -64,13 +64,22 @@ _calls() { [ -f "$CALLS" ] && grep -c . "$CALLS" || echo 0; }
   [ "$(_calls)" -eq 1 ]
 }
 
-@test "Duet: a heartbeat written since the last check means it is running; nothing starts" {
+@test "Duet: a fresh heartbeat means it is running; nothing starts" {
   _on_duet
-  printf '%s\n' "$(( $(date +%s) - 120 ))" > "$SD/run/duet-life-support"
-  touch -t 202001010000 "$SD/run/duet-life-support"
   printf '{}\n' > "$SD/run/agmsgd-heartbeat.json"
   _life
   [ "$(_calls)" -eq 0 ]
+  [ -s "$SD/run/duet-life-support" ]
+}
+
+@test "Duet: a heartbeat written after the last check that has since gone stale starts it" {
+  _on_duet
+  printf '%s\n' "$(( $(date +%s) - 300 ))" > "$SD/run/duet-life-support"
+  touch -t 202001010000 "$SD/run/duet-life-support"
+  printf '{}\n' > "$SD/run/agmsgd-heartbeat.json"
+  touch -t 202001010001 "$SD/run/agmsgd-heartbeat.json"
+  _life
+  [ "$(_calls)" -eq 1 ]
 }
 
 @test "Duet: a deliberate stop (turned off) is left alone" {
