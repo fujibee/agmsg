@@ -41,6 +41,9 @@ while [ $# -gt 0 ]; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
+# shellcheck source=lib/duet-life.sh
+. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}"
 
 # Reject team names that would escape teams/ as a path segment (#140).
 # shellcheck disable=SC1091

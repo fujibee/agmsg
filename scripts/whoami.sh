@@ -12,6 +12,9 @@ set -euo pipefail
 #   If type is omitted, auto-detect from env vars and process tree.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
+# shellcheck source=lib/duet-life.sh
+. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/type-registry.sh"
 # shellcheck disable=SC1091
