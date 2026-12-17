@@ -695,6 +695,9 @@ STUB
   has "$output" "unlock 'cloned' --bundle <file> --confirm-digest <sha256>"
   has "$output" "escrow-install 'cloned'"
   lacks "$output" "agmsg-cloud"
+  # the state line stays; the older unlock route is not printed a second time
+  has "$output" "This team is local but locked."
+  lacks "$output" "Unlock it with the secret handoff bundle you were given:"
 }
 
 @test "escrow pull: on agmsg cloud a team with no key on the server names the agmsg-cloud steps" {

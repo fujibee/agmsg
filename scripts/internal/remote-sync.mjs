@@ -4679,7 +4679,7 @@ export function keyImportRoute(team, scriptsRoot, ownKey) {
   const keySh = shellQuote(join(scriptsRoot, "key.sh"));
   const remoteSh = shellQuote(join(scriptsRoot, "remote.sh"));
   return ownKey
-    ? `On the machine that rotated it, run: bash ${keySh} show ${name} --key-id <key-id> --reveal-secret (the key id key.sh rotate printed there). Here, run: bash ${keySh} import ${name} --key-id <key-id> --identity-stdin and paste that key, then bash ${remoteSh} sync start ${name}`
+    ? `On the machine that rotated it, run: key.sh show <the team's name there> --key-id <key-id> --reveal-secret (that machine's own key.sh and team name, which may differ from this one's; the key id is the one key.sh rotate printed there). Here, run: bash ${keySh} import ${name} --key-id <key-id> --identity-stdin and paste that key, then bash ${remoteSh} sync start ${name}`
     : `Run: bash ${remoteSh} escrow-install ${name} and then bash ${remoteSh} sync start ${name}`;
 }
 // The engine ends with this status when the team has no sync configuration yet, so

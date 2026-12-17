@@ -2940,7 +2940,9 @@ cmd_pull() {
     # --confirm-digest is named alongside --bundle because unlock refuses the
     # one without the other a few lines in. A route worth printing is one that
     # runs.
-    if agmsg_operator_guidance_is_ours; then
+    # The own-key route printed above already names this unlock (or, on agmsg
+    # cloud, the step that replaces it), so it is not repeated.
+    if agmsg_operator_guidance_is_ours && ! { [ "$escrow_refused" -eq 1 ] && [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ]; }; then
       echo "Unlock it with the secret handoff bundle you were given:"
       echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") unlock $(agmsg_shq "$team") --bundle <file> --confirm-digest <sha256>"
     fi
