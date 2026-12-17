@@ -117,3 +117,46 @@ _calls() { [ -f "$CALLS" ] && grep -c . "$CALLS" || echo 0; }
   [ "$status" -eq 0 ]
   [ "$(_calls)" -eq 1 ]
 }
+
+@test "actas-claim on Duet: a member registered at the old container's path is registered here too and claimed" {
+  _on_duet
+  mkdir -p "$BATS_TEST_TMPDIR/root" "$BATS_TEST_TMPDIR/home-user"
+  bash "$SCRIPTS/join.sh" my-agents duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
+  run --separate-stderr bash "$SCRIPTS/actas-claim.sh" "$BATS_TEST_TMPDIR/home-user" claude-code duet sid-1
+  [ "$status" -eq 0 ]
+  grep -q '^status=ok team=my-agents' <<<"$output"
+  grep -qF "registered it at $BATS_TEST_TMPDIR/home-user too, in team my-agents" <<<"$stderr"
+  bash "$SCRIPTS/identities.sh" "$BATS_TEST_TMPDIR/home-user" claude-code | grep -q 'duet'
+  bash "$SCRIPTS/identities.sh" "$BATS_TEST_TMPDIR/root" claude-code | grep -q 'duet'
+}
+
+@test "actas-claim off Duet: a member registered elsewhere stays not_registered" {
+  mkdir -p "$BATS_TEST_TMPDIR/root" "$BATS_TEST_TMPDIR/home-user"
+  bash "$SCRIPTS/join.sh" my-agents duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
+  run bash "$SCRIPTS/actas-claim.sh" "$BATS_TEST_TMPDIR/home-user" claude-code duet sid-1
+  [ "$status" -eq 2 ]
+  grep -qx 'status=not_registered' <<<"$output"
+  refute bash -c "bash '$SCRIPTS/identities.sh' '$BATS_TEST_TMPDIR/home-user' claude-code | grep -q duet"
+}
+
+@test "actas-claim on Duet: a name in two teams is registered here in both and claimed in both" {
+  _on_duet
+  mkdir -p "$BATS_TEST_TMPDIR/root" "$BATS_TEST_TMPDIR/home-user"
+  bash "$SCRIPTS/join.sh" team-a duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
+  bash "$SCRIPTS/join.sh" team-b duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
+  run bash "$SCRIPTS/actas-claim.sh" "$BATS_TEST_TMPDIR/home-user" claude-code duet sid-1
+  [ "$status" -eq 0 ]
+  grep -q '^status=ok' <<<"$output"
+  grep -q 'team=team-a' <<<"$output"
+  grep -q 'team=team-b' <<<"$output"
+}
+
+@test "actas-claim on Duet: a name never joined is not registered anywhere new" {
+  _on_duet
+  mkdir -p "$BATS_TEST_TMPDIR/root" "$BATS_TEST_TMPDIR/home-user"
+  bash "$SCRIPTS/join.sh" team-a duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
+  run bash "$SCRIPTS/actas-claim.sh" "$BATS_TEST_TMPDIR/home-user" claude-code nobody sid-1
+  [ "$status" -eq 2 ]
+  grep -qx 'status=not_registered' <<<"$output"
+  refute bash -c "bash '$SCRIPTS/identities.sh' '$BATS_TEST_TMPDIR/home-user' claude-code | grep -q ."
+}

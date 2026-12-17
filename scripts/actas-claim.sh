@@ -81,6 +81,12 @@ while IFS=$'\t' read -r team agent; do
   TEAMS="${TEAMS:+$TEAMS$'\n'}$team"
 done < <("$SCRIPT_DIR/identities.sh" "$PROJECT" "$TYPE")
 
+# On a Duet container restored from a backup, the member is registered at the old
+# container's path: register it at this one and claim (lib/duet-life.sh).
+if [ -z "$TEAMS" ] && TEAMS="$(agmsg_duet_reregister "$SKILL_DIR" "$PROJECT" "$TYPE" "$NAME")"; then
+  :
+fi
+
 if [ -z "$TEAMS" ]; then
   echo "status=not_registered"
   exit 2

@@ -4508,3 +4508,42 @@ _in_pty() {
   grep -qF "installed here: agmsg (update it with --cmd agmsg --update)" <<<"$output"
   [ ! -e "$FAKE_HOME/.agents/skills/agmgs" ]
 }
+
+# A PATH with no sqlite3, a root `id`, and an apt-get that "installs" sqlite3 (links the real one).
+_path_without_sqlite3() {
+  local dir="$BATS_TEST_TMPDIR/nosqlite" tool real
+  real="$(command -v sqlite3)"
+  mkdir -p "$dir"
+  # Every command on the real PATH except sqlite3 (and id/apt-get, stubbed below).
+  local d f
+  local IFS=:
+  for d in $PATH; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      tool="${f##*/}"
+      case "$tool" in sqlite3|id|apt-get) continue ;; esac
+      [ -x "$f" ] && [ ! -e "$dir/$tool" ] && ln -s "$f" "$dir/$tool" 2>/dev/null
+    done
+  done
+  unset IFS
+  printf '#!/bin/sh\n[ "$1" = -u ] && echo 0 && exit 0\nexec /usr/bin/id "$@"\n' > "$dir/id"
+  printf '#!/bin/sh\necho "apt-get $*" >> "%s/apt.log"\n[ "$1" = install ] && ln -sf "%s" "%s/sqlite3"\nexit 0\n' "$BATS_TEST_TMPDIR" "$real" "$dir" > "$dir/apt-get"
+  chmod +x "$dir/id" "$dir/apt-get"
+  printf '%s' "$dir"
+}
+
+@test "install on a Claude Code remote container with no sqlite3 installs it with apt-get instead of stopping" {
+  local p; p="$(_path_without_sqlite3)"
+  run env -i HOME="$FAKE_HOME" PATH="$p" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  grep -qF "sqlite3 is missing on this container: installing it with apt-get" <<<"$output"
+  refute grep -qF "sqlite3 is required but not found" <<<"$output"
+  grep -qF "apt-get install -y -qq sqlite3" "$BATS_TEST_TMPDIR/apt.log"
+}
+
+@test "install elsewhere with no sqlite3 still stops and names it, without apt-get" {
+  local p; p="$(_path_without_sqlite3)"
+  run env -i HOME="$FAKE_HOME" PATH="$p" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 1 ]
+  grep -qF "sqlite3 is required but not found" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/apt.log" ]
+}

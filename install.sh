@@ -1668,6 +1668,14 @@ if [ ! -t 0 ]; then
 fi
 
 # --- Check dependencies ---
+# A Claude Code remote container is rebuilt without sqlite3 (measured on its Ubuntu image) and
+# runs as root: install it there instead of stopping, and say so.
+if ! command -v sqlite3 &>/dev/null && { [ -n "${CLAUDE_CODE_REMOTE:-}" ] || [ "$INSTALL_TERMINAL_NAME" = claude-code-remote ]; } \
+  && [ "$(id -u)" = 0 ] && command -v apt-get &>/dev/null; then
+  echo "  sqlite3 is missing on this container: installing it with apt-get"
+  { apt-get update -qq && apt-get install -y -qq sqlite3; } >/dev/null 2>&1 \
+    || echo "  ! apt-get could not install sqlite3" >&2
+fi
 if ! command -v sqlite3 &>/dev/null; then
   echo "Error: sqlite3 is required but not found." >&2
   echo "  macOS: included by default" >&2
