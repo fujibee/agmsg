@@ -705,9 +705,10 @@ STUB
   jq -n --arg e "$ENDPOINT" '{credentials: {x: {endpoint: $e}}}' > "$BATS_TEST_TMPDIR/cloud-home/credentials.json"
   run env AGMSG_CLOUD_HOME="$BATS_TEST_TMPDIR/cloud-home" bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
   has "$output" "its key is not on this computer yet, and sync starts once the key is installed."
-  has "$output" "agmsg-cloud request <a name for this computer>"
-  has "$output" "agmsg-cloud approve 'cloned'"
-  has "$output" "agmsg-cloud fetch 'cloned'"
+  has "$output" "agmsg-cloud login, then agmsg-cloud sync 'cloned'"
+  has "$output" "agmsg-cloud approve 'cloned', and compare the eight digits"
+  lacks "$output" "agmsg-cloud request"
+  lacks "$output" "agmsg-cloud fetch"
   lacks "$output" "key.sh' handoff"
   [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" ]
 }

@@ -1459,6 +1459,7 @@ _REMOTE_ESCROW_NO_KEY=0
 _remote_escrow_open_bundle() {
   local team="$1" origin="${2%/}" address="${3%/}" remote_team_id="$4" out_file="$5" \
     identity_file resp code rc=0
+  _REMOTE_ESCROW_NO_KEY=0
   _remote_escrow_ensure_device_key || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
@@ -1492,15 +1493,14 @@ _remote_is_agmsg_cloud() {
 
 # _remote_own_key_route <team> <endpoint>: what to run when the server keeps no copy of
 # the team key. A team connected with --e2ee holds its own key, so it reaches another
-# computer only from one that has it: on agmsg cloud through its CLI (request, approve
-# after the codes match, fetch), on any other server by a handoff file.
+# computer only from one that has it: on agmsg cloud through its CLI (sync here,
+# approve on the key holder after the eight digits match), elsewhere by a handoff file.
 _remote_own_key_route() {
   local team="$1" endpoint="$2"
   if _remote_is_agmsg_cloud "$endpoint"; then
     echo "agmsg: if this team keeps its own key (it was connected with --e2ee), the server has no copy to send; the key comes from a computer that has it, through the agmsg-cloud command." >&2
-    echo "agmsg: if this computer has not asked to be added yet, run here: agmsg-cloud request <a name for this computer>" >&2
-    echo "agmsg: on a computer that has the key, run: agmsg-cloud approve $(agmsg_shq "$team")  (approve once the codes on both screens match)" >&2
-    echo "agmsg: then run here: agmsg-cloud fetch $(agmsg_shq "$team")" >&2
+    echo "agmsg: run here: agmsg-cloud login, then agmsg-cloud sync $(agmsg_shq "$team")  (it asks to be added, waits, and installs the key once approved)" >&2
+    echo "agmsg: on a computer that has the key, run: agmsg-cloud approve $(agmsg_shq "$team"), and compare the eight digits on both screens" >&2
   else
     echo "agmsg: if this team keeps its own key (it was connected with --e2ee), bring the key from a computer that has it. There, run:" >&2
     echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") handoff $(agmsg_shq "$team") --out <file>" >&2

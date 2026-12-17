@@ -4957,7 +4957,7 @@ export async function runLoop(config, options, dependencies = {}) {
             });
           } catch { /* best-effort */ }
           process.stderr.write(ownKey
-            ? `agmsg: another machine rotated the team key. This team keeps its own key, so the server cannot send the new one; queued messages are kept. ${keyImportRoute(config.local_team, scriptsRoot, true)}\n`
+            ? `agmsg: another machine rotated the team key, and the server holds no copy of it; queued messages are kept and it will keep asking once a minute. If this team keeps its own key (it was connected with --e2ee), the new one comes by hand. ${keyImportRoute(config.local_team, scriptsRoot, true)}\n`
             : `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. ${keyImportRoute(config.local_team, scriptsRoot, false)}\n`);
         }
         // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.

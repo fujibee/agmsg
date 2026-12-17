@@ -106,7 +106,7 @@ test("runLoop: a team that keeps its own key is told the hand route at once, not
     }), /stop/);
   } finally { process.stderr.write = original; }
   assert.deepEqual(records, [["demo", KEY_IMPORT_REQUIRED]], "status can show it");
-  const lines = written.filter((text) => text.includes("keeps its own key"));
+  const lines = written.filter((text) => text.includes("If this team keeps its own key"));
   assert.equal(lines.length, 1, "said once, on the first try");
   assert.match(lines[0], /key\.sh' show 'demo' --key-id <key-id> --reveal-secret/u);
   assert.match(lines[0], /key\.sh' import 'demo' --key-id <key-id> --identity-stdin/u);
