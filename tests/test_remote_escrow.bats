@@ -686,6 +686,44 @@ STUB
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
   has "$output" "the server holds no key for this team yet; nothing was installed."
   [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" ]
+  # A team that keeps its own key never has one on the server: a normal first pull of
+  # such a team, so it reads as the next step, not as a failure, and names the
+  # self-hosted route (a handoff file) since this server is not agmsg cloud.
+  has "$output" "its key is not on this computer yet, and sync starts once the key is installed."
+  lacks "$output" "its key could not be installed from the server"
+  has "$output" "key.sh' handoff 'cloned' --out <file>"
+  has "$output" "unlock 'cloned' --bundle <file> --confirm-digest <sha256>"
+  has "$output" "escrow-install 'cloned'"
+  lacks "$output" "agmsg-cloud"
+}
+
+@test "escrow pull: on agmsg cloud a team with no key on the server names the agmsg-cloud steps" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_CIPHER_PROFILE=age-v1
+  # agmsg cloud's CLI on this computer holds a credential for this server
+  mkdir -p "$BATS_TEST_TMPDIR/cloud-home"
+  jq -n --arg e "$ENDPOINT" '{credentials: {x: {endpoint: $e}}}' > "$BATS_TEST_TMPDIR/cloud-home/credentials.json"
+  run env AGMSG_CLOUD_HOME="$BATS_TEST_TMPDIR/cloud-home" bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
+  has "$output" "its key is not on this computer yet, and sync starts once the key is installed."
+  has "$output" "agmsg-cloud login, then agmsg-cloud sync 'cloned'"
+  has "$output" "agmsg-cloud approve 'cloned', and compare the eight digits"
+  lacks "$output" "agmsg-cloud request"
+  lacks "$output" "agmsg-cloud fetch"
+  lacks "$output" "key.sh' handoff"
+  [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" ]
+}
+
+@test "escrow install: with no key on the server it names the route; fetch keeps the reason alone" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_CIPHER_PROFILE=age-v1
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" cloned
+  run bash "$SCRIPTS/remote.sh" escrow-install cloned
+  [ "$status" -eq 1 ]
+  has "$output" "the server holds no key for this team yet; nothing was installed."
+  has "$output" "key.sh' handoff 'cloned' --out <file>"
+  run env AGMSG_ESCROW_INSTALL_REASON_ONLY=1 bash "$SCRIPTS/remote.sh" escrow-install cloned
+  [ "$status" -eq 1 ]
+  [ "$(printf '%s\n' "$output" | tail -n 1)" = "agmsg: the server holds no key for this team yet; nothing was installed." ]
 }
 
 @test "escrow pull: a pull that is not by device approval never asks the server for a key" {
@@ -846,6 +884,20 @@ path_without_age() {
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')" = 0 ]
 }
 
+@test "escrow sync --fetch: a team connected with --e2ee exits 11, since the server never held its key" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --e2ee --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = age-v1 ]
+  before="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam --fetch
+  [ "$status" -eq 11 ]
+  [ "$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "$before" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')" = 0 ]
+}
+
 @test "escrow sync --fetch: with no newer epoch on the server it installs nothing and exits 0 so the engine asks again" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
@@ -863,6 +915,9 @@ path_without_age() {
 @test "escrow sync: a team that was not joined by device approval is left alone, and an unknown option is refused" {
   run bash "$SCRIPTS/remote.sh" escrow-sync testteam
   [ "$status" -eq 0 ]
+  # its key never came from a server, so a newer one cannot either: exit 11
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam --fetch
+  [ "$status" -eq 11 ]
   run bash "$SCRIPTS/remote.sh" escrow-sync testteam --nonsense
   [ "$status" -eq 1 ]
   has "$output" "unknown escrow-sync option"

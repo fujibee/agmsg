@@ -1452,9 +1452,14 @@ _remote_escrow_query_epoch() {
 # Fetches the key bundle sealed to this machine's device key and opens it into
 # <out-file> (new, mode 600). Nothing is installed: both the install below and the
 # pull's key-first step start here, and every check the open makes applies to both.
+# Set by _remote_escrow_open_bundle when the server answered that it holds no key for
+# the team: either the team keeps its own key (connected with --e2ee) or the computer
+# that created it has not sent the key yet.
+_REMOTE_ESCROW_NO_KEY=0
 _remote_escrow_open_bundle() {
   local team="$1" origin="${2%/}" address="${3%/}" remote_team_id="$4" out_file="$5" \
     identity_file resp code rc=0
+  _REMOTE_ESCROW_NO_KEY=0
   _remote_escrow_ensure_device_key || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
@@ -1462,6 +1467,7 @@ _remote_escrow_open_bundle() {
   if [ "$code" != "200" ]; then
     if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then
       echo "agmsg: the server holds no key for this team yet; nothing was installed." >&2
+      _REMOTE_ESCROW_NO_KEY=1
     else
       _remote_escrow_error "$code" "$resp" "the server did not send the team's key bundle"
     fi
@@ -1471,6 +1477,37 @@ _remote_escrow_open_bundle() {
       --response "$resp" --identity "$identity_file" --out "$out_file" ) || rc=$?
   rm -f "$resp"
   return "$rc"
+}
+
+# _remote_is_agmsg_cloud <endpoint>: true when the team's server is agmsg cloud, by its
+# own host names (agmsg.cloud and its subdomains) or because agmsg cloud's CLI on this
+# computer holds a credential for that server.
+_remote_is_agmsg_cloud() {
+  local origin host cred
+  origin="$(_remote_endpoint_origin "$1")"
+  host="${origin#*://}"; host="${host%%:*}"
+  case "$host" in agmsg.cloud|*.agmsg.cloud) return 0 ;; esac
+  cred="${AGMSG_CLOUD_HOME:-$HOME/.agmsg-cloud}/credentials.json"
+  [ -n "$origin" ] && [ -f "$cred" ] && grep -qF -e "\"$origin\"" -e "\"$origin/" "$cred" 2>/dev/null
+}
+
+# _remote_own_key_route <team> <endpoint>: what to run when the server keeps no copy of
+# the team key. A team connected with --e2ee holds its own key, so it reaches another
+# computer only from one that has it: on agmsg cloud through its CLI (sync here,
+# approve on the key holder after the eight digits match), elsewhere by a handoff file.
+_remote_own_key_route() {
+  local team="$1" endpoint="$2"
+  if _remote_is_agmsg_cloud "$endpoint"; then
+    echo "agmsg: if this team keeps its own key (it was connected with --e2ee), the server has no copy to send; the key comes from a computer that has it, through the agmsg-cloud command." >&2
+    echo "agmsg: run here: agmsg-cloud login, then agmsg-cloud sync $(agmsg_shq "$team")  (it asks to be added, waits, and installs the key once approved)" >&2
+    echo "agmsg: on a computer that has the key, run: agmsg-cloud approve $(agmsg_shq "$team"), and compare the eight digits on both screens" >&2
+  else
+    echo "agmsg: if this team keeps its own key (it was connected with --e2ee), bring the key from a computer that has it. There, run:" >&2
+    echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") handoff $(agmsg_shq "$team") --out <file>" >&2
+    echo "agmsg: then copy the file here over a channel you trust, and run, with the Snapshot SHA-256 it printed there:" >&2
+    echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") unlock $(agmsg_shq "$team") --bundle <file> --confirm-digest <sha256>" >&2
+  fi
+  echo "agmsg: if the team was just created on another computer, its key may not have reached the server yet; try again in a minute: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
 }
 
 # _remote_escrow_install_bundle <team> <origin> <address> <remote-team-id>
@@ -2835,8 +2872,13 @@ cmd_pull() {
       echo "The team key came from the server's escrow."
     else
       escrow_refused=1
-      echo "agmsg: the team was pulled but its key could not be installed from the server; the sync engine stays halted." >&2
-      echo "agmsg: to try again: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+      if [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ]; then
+        echo "agmsg: the team was pulled; its key is not on this computer yet, and sync starts once the key is installed." >&2
+        _remote_own_key_route "$team" "$endpoint"
+      else
+        echo "agmsg: the team was pulled but its key could not be installed from the server; the sync engine stays halted." >&2
+        echo "agmsg: to try again: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+      fi
     fi
   fi
 
@@ -2959,8 +3001,9 @@ cmd_escrow_publish() {
 # machine rotated the team key and this one does not hold the new key) it asks
 # the server for its key bundle: when the server holds a newer epoch it is
 # installed and the command exits 10 so the sync engine reloads; when it does
-# not yet it exits 0 and the engine asks again shortly. Nothing queued is
-# dropped at any step.
+# not yet it exits 0 and the engine asks again shortly; when the server holds no
+# key for the team at all (the team keeps its own key) it exits 11, and the key has
+# to come by hand. Nothing queued is dropped at any step.
 cmd_escrow_sync() {
   local team="" fetch=0 cfg endpoint remote_team_id snap_file snap local_epoch server_epoch
   while [ $# -gt 0 ]; do
@@ -2976,7 +3019,9 @@ cmd_escrow_sync() {
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
-  _remote_has_device "$endpoint" || exit 0   # not a device-approved team: nothing to keep in step
+  # not a device-approved team: nothing to keep in step (and, asked to fetch, the
+  # team holds its own key, which the server never had)
+  _remote_has_device "$endpoint" || { [ "$fetch" -eq 0 ] || exit 11; exit 0; }
   _remote_validate_endpoint "$endpoint" || exit 1
   [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ] || exit 0
   remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
@@ -2991,6 +3036,9 @@ cmd_escrow_sync() {
     _remote_escrow_query_epoch "$endpoint" "$remote_team_id" || {
       _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; exit 1; }
     server_epoch="$_REMOTE_ESCROW_EPOCH"
+    # The server was never given a key for this team: it keeps its own key
+    # (connected with --e2ee), so a newer one can only come by hand. Exit 11 says so.
+    [ "$server_epoch" -gt 0 ] || exit 11
     if [ "$server_epoch" -gt "$local_epoch" ]; then
       echo "agmsg: another machine rotated the team key; installing the new key. Queued messages are kept and will be sent under it." >&2
       _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" >/dev/null || {
@@ -3028,7 +3076,13 @@ cmd_escrow_install() {
   if [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" != "age-v1" ]; then
     echo "agmsg: team '$team' is not an encrypted team; there is no key to fetch." >&2; exit 1
   fi
-  _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || exit 1
+  _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
+    # fetch reads the last line of this command's stderr as its reason, so it asks
+    # for the reason alone (AGMSG_ESCROW_INSTALL_REASON_ONLY=1).
+    [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ] && [ "${AGMSG_ESCROW_INSTALL_REASON_ONLY:-0}" != 1 ] \
+      && _remote_own_key_route "$team" "$endpoint"
+    exit 1
+  }
 }
 
 cmd_unlock() {
@@ -6253,7 +6307,7 @@ cmd_fetch() {
          || [ ! -r "$CONNECTION_ROOT/run/remote-credentials/$team/keys/$key_id.key" ]; } \
        && [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ]; then
       kerr="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-kerr.XXXXXX")"
-      if ! bash "$SCRIPT_DIR/remote.sh" escrow-install "$team" >/dev/null 2>"$kerr"; then
+      if ! AGMSG_ESCROW_INSTALL_REASON_ONLY=1 bash "$SCRIPT_DIR/remote.sh" escrow-install "$team" >/dev/null 2>"$kerr"; then
         while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || key_reason="$line"; done < "$kerr"
         key_reason="${key_reason#agmsg: }"; key_reason="${key_reason%.}"
       fi
