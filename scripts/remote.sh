@@ -1466,7 +1466,9 @@ _remote_escrow_open_bundle() {
   code="$(_remote_http_get_json_retrying "$address/v1/keys/bundle" "$remote_team_id" "$resp")" || code="000"
   if [ "$code" != "200" ]; then
     if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then
-      echo "agmsg: the server holds no key for this team yet; nothing was installed." >&2
+      # pull says this in its own words, as the next step rather than an error
+      [ "${_REMOTE_ESCROW_NO_KEY_QUIET:-0}" = 1 ] \
+        || echo "agmsg: the server holds no key for this team yet; nothing was installed." >&2
       _REMOTE_ESCROW_NO_KEY=1
     else
       _remote_escrow_error "$code" "$resp" "the server did not send the team's key bundle"
@@ -2868,12 +2870,12 @@ cmd_pull() {
   local escrow_refused=0
   if [ "$device_pulled" -eq 1 ] && [ "$binding_cipher" = "age-v1" ] && ! _remote_holds_current_key "$team" "$cfg" \
       && _remote_server_lists_feature "$device_origin" key-escrow; then
-    if _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$pulled_id"; then
+    if _REMOTE_ESCROW_NO_KEY_QUIET=1 _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$pulled_id"; then
       echo "The team key came from the server's escrow."
     else
       escrow_refused=1
       if [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ]; then
-        echo "agmsg: the team was pulled; its key is not on this computer yet, and sync starts once the key is installed." >&2
+        echo "agmsg: the team was pulled; its key is not on this computer yet (the server holds no copy of it), and sync starts once the key is installed." >&2
         _remote_own_key_route "$team" "$endpoint"
       else
         echo "agmsg: the team was pulled but its key could not be installed from the server; the sync engine stays halted." >&2
