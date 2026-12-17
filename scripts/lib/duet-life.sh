@@ -70,6 +70,8 @@ agmsg_duet_reregister() {   # <skill_dir> <project> <type> <name>
     if bash "$sd/scripts/join.sh" "$team" "$name" claude-code "$project" >/dev/null 2>&1; then
       printf 'agmsg: %s was registered at another path (a container restored from a backup); registered it at %s too, in team %s\n' "$name" "$project" "$team" >&2
       found="${found:+$found$'\n'}$team"; n=$((n + 1))
+    else
+      printf 'agmsg: registering %s at %s in team %s failed; run: bash %s/scripts/join.sh %s %s claude-code "%s"\n' "$name" "$project" "$team" "$sd" "$team" "$name" "$project" >&2
     fi
   done
   [ "$n" -gt 0 ] || return 1
