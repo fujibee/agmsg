@@ -47,3 +47,29 @@ agmsg_duet_life_support() {   # <skill_dir>
   fi
   return 0
 }
+
+# A member restored from a backup onto a rebuilt Duet container is registered at the
+# project path of the container it was backed up from (/root), while the new session
+# runs somewhere else (/home/user). actas-claim calls this when it finds no registration
+# for (project, claude-code): when <name> is a claude-code member of exactly one team
+# here, it is registered at <project> too (join.sh adds a registration to the same
+# member) and the team is printed. Anything else (another terminal, another type, no
+# such member, or a name in several teams) changes nothing and returns 1.
+agmsg_duet_reregister() {   # <skill_dir> <project> <type> <name>
+  local sd="$1" project="$2" type="$3" name="$4" t="" cfg team="" found="" n=0 hit
+  [ "$type" = claude-code ] || return 1
+  { IFS= read -r t < "$sd/run/install-terminal"; } 2>/dev/null || true
+  [ "$t" = claude-code-remote ] || return 1
+  case "$name" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  for cfg in "$sd"/teams/*/config.json; do
+    [ -f "$cfg" ] || continue
+    hit="$(sqlite3 :memory: "SELECT EXISTS(SELECT 1 FROM json_each(json_extract(CAST(readfile('$(printf '%s' "$cfg" | sed "s/'/''/g")') AS TEXT), '\$.agents.\"$name\".registrations')) WHERE json_extract(value, '\$.type') = 'claude-code');" 2>/dev/null)" || hit=0
+    [ "$hit" = 1 ] || continue
+    team="${cfg%/config.json}"; team="${team##*/}"
+    found="$team"; n=$((n + 1))
+  done
+  [ "$n" -eq 1 ] || return 1
+  bash "$sd/scripts/join.sh" "$found" "$name" claude-code "$project" >/dev/null 2>&1 || return 1
+  printf 'agmsg: %s was registered at another path (a container restored from a backup); registered it at %s too, in team %s\n' "$name" "$project" "$found" >&2
+  printf '%s\n' "$found"
+}
