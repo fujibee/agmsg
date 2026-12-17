@@ -68,7 +68,7 @@ _key_require_age() {
     return 0
   fi
   if ! agmsg_resolve_node >/dev/null 2>&1; then
-    echo "agmsg: end-to-end encryption needs node (or the age and age-keygen programs), and neither was found on this device." >&2
+    echo "agmsg: encryption needs node (or the age and age-keygen programs), and neither was found on this device." >&2
     return 1
   fi
 }

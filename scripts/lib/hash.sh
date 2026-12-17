@@ -94,7 +94,7 @@ _agmsg_sha256_selected() {
     raw="${raw##* }"
   else
     echo "agmsg: no SHA-256 tool found on PATH (looked for shasum, sha256sum, openssl)." >&2
-    echo "One of these is required for key fingerprints and end-to-end-encryption checkpoints." >&2
+    echo "One of these is required for key fingerprints and encryption checkpoints." >&2
     return 1
   fi
   case "$raw" in
@@ -184,7 +184,7 @@ agmsg_sha256_usable() {
 # preflight uses.
 agmsg_require_sha256() {
   if ! agmsg_sha256_usable; then
-    echo "agmsg: end-to-end encryption needs a working SHA-256 tool, and this device has none." >&2
+    echo "agmsg: encryption needs a working SHA-256 tool, and this device has none." >&2
     echo "One may be installed: a tool that is present but fails, or answers a known input" >&2
     echo "wrongly, is reported here the same way as one that is absent -- neither can be used." >&2
     echo "agmsg looks for 'shasum', then 'sha256sum', then 'openssl'. Install or repair one:" >&2
