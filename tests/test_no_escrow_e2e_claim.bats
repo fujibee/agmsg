@@ -8,8 +8,9 @@
 #
 # The check works sentence by sentence: a sentence that names the server's copy of
 # the key (escrow, wrapped copy) and also says end-to-end fails, unless it says the
-# team is NOT end-to-end ("not end-to-end", "never call ... end-to-end") or it is
-# about the team that keeps its own key (a hand-carried key, --e2ee).
+# team is NOT end-to-end ("not end-to-end", "never call|answer ... end-to-end") or the
+# words name the own-key path itself ("end-to-end ... with a hand-carried key",
+# "the end-to-end path (the team keeps its own key ...").
 
 load test_helper
 
@@ -31,7 +32,7 @@ _escrow_e2e_sentences() {
   if [ "${1:-}" = --lines ]; then cat; else tr '\n' ' '; fi | sed -E 's/([.;!?]) +/\1\n/g' |
     grep -i -E 'escrow|wrapped copy|copy of the (team )?key' |
     grep -i -E 'end[- ]to[- ]end' |
-    grep -v -i -E 'not end[- ]to[- ]end|never call [^.]* end[- ]to[- ]end|hand-carried|own key|--e2ee' || true
+    grep -v -i -E 'not end[- ]to[- ]end|never (call|answer) [^.]* end[- ]to[- ]end|end[- ]to[- ]end (encryption )?(path )?(with a hand-carried key|[(]the team keeps its own key)' || true
 }
 
 @test "no-escrow-e2e-claim: no user-facing sentence calls an escrowed team end-to-end" {
@@ -50,4 +51,10 @@ _escrow_e2e_sentences() {
   local hits
   hits="$(printf '%s\n' 'The server keeps a wrapped copy, so this is not end-to-end encryption.' | _escrow_e2e_sentences)"
   [ -z "$hits" ]
+}
+
+@test "no-escrow-e2e-claim: naming --e2ee in the same sentence does not excuse the claim" {
+  local hits
+  hits="$(printf '%s\n' 'Escrowed teams are end-to-end, like --e2ee ones with their own key.' | _escrow_e2e_sentences)"
+  [ -n "$hits" ]
 }

@@ -378,9 +378,9 @@ cmd_doctor() {
   if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
     echo "  [x] age / age-keygen on PATH  (optional; the bundled age is used when they are not)"
   elif agmsg_resolve_node >/dev/null 2>&1; then
-    echo "  [x] end-to-end encryption: the bundled age  (age / age-keygen are not on PATH and are not needed)"
+    echo "  [x] encryption: the bundled age  (age / age-keygen are not on PATH and are not needed)"
   else
-    echo "  [ ] end-to-end encryption: needs node (or age and age-keygen); neither was found"
+    echo "  [ ] encryption: needs node (or age and age-keygen); neither was found"
   fi
   echo
   # Reported with age, and optional for the same reason: only end-to-end
@@ -396,8 +396,8 @@ cmd_doctor() {
   else
     echo "  [ ] usable SHA-256 tool  (optional)"
     echo
-    echo "End-to-end encryption needs one of 'shasum', 'sha256sum' or 'openssl' for key"
-    echo "fingerprints and the age-v1 checkpoint. Remote sync without --e2ee does not use it:"
+    echo "Encryption needs one of 'shasum', 'sha256sum' or 'openssl' for key"
+    echo "fingerprints and the age-v1 checkpoint. Plain (unencrypted) remote sync does not use it:"
     echo "  macOS (Homebrew):      brew install openssl"
     echo "  Debian/Ubuntu:         sudo apt install coreutils"
     echo "  Windows (Git Bash):    ships with Git for Windows; reinstall it if 'sha256sum' is missing"

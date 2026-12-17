@@ -406,7 +406,7 @@ cause. See "Use a separate install for testing" in `docs/remote-setup.md`.
 
 **What e2ee changes, and what it doesn't.** The local store stays plaintext either way — `history`, `inbox`, and `send` read and write exactly the same regardless of a team's encryption setting. Only the SERVER side differs: an encrypted team's server rows carry `cipher: age-v1` and hold sealed ciphertext, so `from`, `to`, and `body` are not readable from the rows themselves; a plain team's rows are not sealed. Where the key lives is the other difference. On a team that keeps its own key (`--e2ee`) the key never passes through the server, and moving it to another machine means carrying a handoff bundle by hand (`key handoff` above). On a team whose server keeps a wrapped copy (key escrow), the server delivers the key to each approved computer, and its operator can open that copy.
 
-**Readable local history is therefore not evidence that a team is unencrypted.** To state whether a given team is e2ee, ask the program — `remote status <team>` below — never infer it from what you can read locally.
+**Readable local history is therefore not evidence that a team is unencrypted.** To state whether a given team is encrypted, ask the program — `remote status <team>` below — never infer it from what you can read locally. `remote status` does not yet show whether the server keeps a copy of the key, so never answer that a team is end-to-end encrypted from it: `age-v1` there means encrypted, on an escrowed team and an `--e2ee` team alike.
 
 If argument starts with "remote unlock":
 1. Parse `<team>`, `--bundle <file>`, and `--confirm-digest <sha256>`.
