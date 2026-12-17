@@ -27,13 +27,13 @@ render_type() {
 
 # The shared section only (up to the next top-level heading).
 section_of() {
-  sed -n '/^## First start on an always-on agent$/,/^## Execute$/p' "$(render_type "$1")"
+  sed -n '/^## First start with agmsg cloud$/,/^## Execute$/p' "$(render_type "$1")"
 }
 
 @test "always-on: every type renders the shared first-start section once" {
   local type n
   while IFS= read -r type; do
-    n="$(grep -c '^## First start on an always-on agent$' "$(render_type "$type")")"
+    n="$(grep -c '^## First start with agmsg cloud$' "$(render_type "$type")")"
     [ "$n" -eq 1 ] || { echo "$type: $n sections" >&2; return 1; }
   done < <(agmsg_renderable_types "$TEST_SKILL_DIR")
 }
