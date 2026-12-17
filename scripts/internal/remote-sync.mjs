@@ -4666,6 +4666,10 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
 // was installed, so this engine must reload its configuration), 1 when it
 // could not be started.
 export const ESCROW_SYNC_INSTALLED = 10;
+// remote.sh escrow-sync --fetch exits with this when the server holds no key for the
+// team at all: the team keeps its own key (connected with --e2ee), so a newer key can
+// only come by hand from the machine that rotated it.
+export const ESCROW_SYNC_OWN_KEY = 11;
 // The engine ends with this status when the team has no sync configuration yet, so
 // a supervisor can tell "waiting for unlock" from a crash by the exit status alone.
 export const EXIT_SYNC_CONFIG_MISSING = 12;
@@ -4924,6 +4928,10 @@ export async function runLoop(config, options, dependencies = {}) {
           }
           continue;
         }
+        // A team that keeps its own key never gets one from the server, so asking
+        // KEY_FETCH_LIMIT times first only delays the instruction: say it now.
+        const ownKey = status === ESCROW_SYNC_OWN_KEY;
+        if (ownKey && keyFetchAttempts < KEY_FETCH_LIMIT) keyFetchAttempts = KEY_FETCH_LIMIT;
         if (keyFetchAttempts === KEY_FETCH_LIMIT) {
           // `remote.sh status` shows a refusal record, so the waiting is visible
           // there too; the next good cycle clears it.
@@ -4932,8 +4940,12 @@ export async function runLoop(config, options, dependencies = {}) {
               status: null, code: KEY_IMPORT_REQUIRED, at: nowCall(), endpoint_host: hostOf(config.endpoint),
             });
           } catch { /* best-effort */ }
-          process.stderr.write(
-            `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(config.local_team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
+          const team = shellQuote(config.local_team);
+          const keySh = shellQuote(join(scriptsRoot, "key.sh"));
+          const remoteSh = shellQuote(join(scriptsRoot, "remote.sh"));
+          process.stderr.write(ownKey
+            ? `agmsg: another machine rotated the team key. This team keeps its own key, so the server cannot send the new one; queued messages are kept. On the machine that rotated it, run: bash ${keySh} show ${team} --key-id <key-id> --reveal-secret (the key id key.sh rotate printed there). Here, run: bash ${keySh} import ${team} --key-id <key-id> --identity-stdin and paste that key, then bash ${remoteSh} sync start ${team}\n`
+            : `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. Run: bash ${remoteSh} escrow-install ${team} and then bash ${remoteSh} sync start ${team}\n`);
         }
         // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.
         const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, ESCROW_RETRY_CAP_MS) : 0;
