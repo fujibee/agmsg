@@ -695,6 +695,9 @@ STUB
   has "$output" "unlock 'cloned' --bundle <file> --confirm-digest <sha256>"
   has "$output" "escrow-install 'cloned'"
   lacks "$output" "agmsg-cloud"
+  # the state line stays; the older unlock route is not printed a second time
+  has "$output" "This team is local but locked."
+  lacks "$output" "Unlock it with the secret handoff bundle you were given:"
 }
 
 @test "escrow pull: on agmsg cloud a team with no key on the server names the agmsg-cloud steps" {
@@ -710,6 +713,9 @@ STUB
   lacks "$output" "agmsg-cloud request"
   lacks "$output" "agmsg-cloud fetch"
   lacks "$output" "key.sh' handoff"
+  # the handoff-file route stays available on agmsg cloud too
+  has "$output" "Unlock it with the secret handoff bundle you were given:"
+  has "$output" "unlock 'cloned' --bundle <file> --confirm-digest <sha256>"
   [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" ]
 }
 
