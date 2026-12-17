@@ -4670,6 +4670,18 @@ export const ESCROW_SYNC_INSTALLED = 10;
 // team at all: the team keeps its own key (connected with --e2ee), so a newer key can
 // only come by hand from the machine that rotated it.
 export const ESCROW_SYNC_OWN_KEY = 11;
+
+// What to run when this machine does not hold the team's current key. A team that
+// keeps its own key (connected with --e2ee) gets it by hand from the machine that
+// rotated it; any other team takes it from the server again.
+export function keyImportRoute(team, scriptsRoot, ownKey) {
+  const name = shellQuote(team);
+  const keySh = shellQuote(join(scriptsRoot, "key.sh"));
+  const remoteSh = shellQuote(join(scriptsRoot, "remote.sh"));
+  return ownKey
+    ? `On the machine that rotated it, run: bash ${keySh} show ${name} --key-id <key-id> --reveal-secret (the key id key.sh rotate printed there). Here, run: bash ${keySh} import ${name} --key-id <key-id> --identity-stdin and paste that key, then bash ${remoteSh} sync start ${name}`
+    : `Run: bash ${remoteSh} escrow-install ${name} and then bash ${remoteSh} sync start ${name}`;
+}
 // The engine ends with this status when the team has no sync configuration yet, so
 // a supervisor can tell "waiting for unlock" from a crash by the exit status alone.
 export const EXIT_SYNC_CONFIG_MISSING = 12;
@@ -4709,17 +4721,21 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
   const load = dependencies.loadConfigCall ?? loadConfig;
   const sync = dependencies.escrowSyncCall ?? ((name, fetchNewer, report) => runEscrowSync(name, scriptsRoot, true, spawn, report));
   const sleep = dependencies.sleepCall ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+  let ownKey = false;
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await load(team);
     } catch (error) {
       if (error?.code !== KEY_IMPORT_REQUIRED) throw error;
       if (attempt > 10) {
-        error.message = `${error.message}. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(team)} and then bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(team)}`;
+        // The last answer decides the route: a team that keeps its own key gets
+        // the newer one by hand, any other from the server again.
+        error.message = `${error.message}. ${keyImportRoute(team, scriptsRoot, ownKey)}`;
         throw error;
       }
       const asked = {};
       const status = await sync(team, true, asked);
+      ownKey = status === ESCROW_SYNC_OWN_KEY;
       if (status !== ESCROW_SYNC_INSTALLED) {
         const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, 15 * 60_000) : 0;
         await sleep(Math.max(3000, askedMs));
@@ -4940,12 +4956,9 @@ export async function runLoop(config, options, dependencies = {}) {
               status: null, code: KEY_IMPORT_REQUIRED, at: nowCall(), endpoint_host: hostOf(config.endpoint),
             });
           } catch { /* best-effort */ }
-          const team = shellQuote(config.local_team);
-          const keySh = shellQuote(join(scriptsRoot, "key.sh"));
-          const remoteSh = shellQuote(join(scriptsRoot, "remote.sh"));
           process.stderr.write(ownKey
-            ? `agmsg: another machine rotated the team key. This team keeps its own key, so the server cannot send the new one; queued messages are kept. On the machine that rotated it, run: bash ${keySh} show ${team} --key-id <key-id> --reveal-secret (the key id key.sh rotate printed there). Here, run: bash ${keySh} import ${team} --key-id <key-id> --identity-stdin and paste that key, then bash ${remoteSh} sync start ${team}\n`
-            : `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. Run: bash ${remoteSh} escrow-install ${team} and then bash ${remoteSh} sync start ${team}\n`);
+            ? `agmsg: another machine rotated the team key. This team keeps its own key, so the server cannot send the new one; queued messages are kept. ${keyImportRoute(config.local_team, scriptsRoot, true)}\n`
+            : `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. ${keyImportRoute(config.local_team, scriptsRoot, false)}\n`);
         }
         // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.
         const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, ESCROW_RETRY_CAP_MS) : 0;

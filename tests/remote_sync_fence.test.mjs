@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ESCROW_SYNC_INSTALLED, KEY_IMPORT_REQUIRED, loadConfigFetchingNewerKey, runEscrowSync, runLoop } from "../scripts/internal/remote-sync.mjs";
+import { ESCROW_SYNC_INSTALLED, ESCROW_SYNC_OWN_KEY, KEY_IMPORT_REQUIRED, loadConfigFetchingNewerKey, runEscrowSync, runLoop } from "../scripts/internal/remote-sync.mjs";
 
 const config = { local_team: "demo" };
 
@@ -82,6 +82,51 @@ test("runLoop: after a bounded number of tries it says what to run, waits a minu
   assert.ok(lines.length >= 1, "a stated line names what happened");
   assert.match(lines[0], /escrow-install/u);
   assert.match(lines[0], /sync start/u);
+});
+
+test("runLoop: a team that keeps its own key is told the hand route at once, not escrow-install", async () => {
+  let syncs = 0;
+  let cycles = 0;
+  const records = [];
+  const written = [];
+  const original = process.stderr.write;
+  process.stderr.write = (chunk) => { written.push(String(chunk)); return true; };
+  try {
+    await assert.rejects(() => runLoop(config, {}, {
+      collectInstallBaselineCall: async () => null,
+      cycleCall: async () => {
+        cycles += 1;
+        if (cycles <= 3) throw importRequired();
+        throw stopError();
+      },
+      escrowSyncCall: async () => { syncs += 1; return ESCROW_SYNC_OWN_KEY; },
+      sleepCall: async () => {},
+      recordRefusalCall: async (team, record) => { records.push([team, record.code]); },
+      eventCall: async () => {},
+    }), /stop/);
+  } finally { process.stderr.write = original; }
+  assert.deepEqual(records, [["demo", KEY_IMPORT_REQUIRED]], "status can show it");
+  const lines = written.filter((text) => text.includes("keeps its own key"));
+  assert.equal(lines.length, 1, "said once, on the first try");
+  assert.match(lines[0], /key\.sh' show 'demo' --key-id <key-id> --reveal-secret/u);
+  assert.match(lines[0], /key\.sh' import 'demo' --key-id <key-id> --identity-stdin/u);
+  assert.match(lines[0], /sync start/u);
+  assert.doesNotMatch(lines[0], /escrow-install/u);
+  assert.equal(syncs, 3, "it keeps asking, so a key that does arrive is still taken");
+});
+
+test("engine start: a team that keeps its own key names the hand route after the same bounded tries", async () => {
+  let tries = 0;
+  await assert.rejects(() => loadConfigFetchingNewerKey("demo", "/skill/scripts", {
+    loadConfigCall: async () => { throw importRequired(); },
+    escrowSyncCall: async () => { tries += 1; return ESCROW_SYNC_OWN_KEY; },
+    sleepCall: async () => {},
+  }), (error) => {
+    assert.match(error.message, /key\.sh' import 'demo' --key-id <key-id> --identity-stdin/u);
+    assert.doesNotMatch(error.message, /escrow-install/u);
+    return true;
+  });
+  assert.equal(tries, 10);
 });
 
 test("runLoop: after a key rotation becomes effective the newest epoch is sent once", async () => {

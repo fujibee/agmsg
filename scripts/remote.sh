@@ -1478,22 +1478,42 @@ _remote_escrow_open_bundle() {
   return "$rc"
 }
 
+# _remote_is_agmsg_cloud <endpoint>: true when the team's server is agmsg cloud, by its
+# own host names (agmsg.cloud and its subdomains) or because agmsg cloud's CLI on this
+# computer holds a credential for that server.
+_remote_is_agmsg_cloud() {
+  local origin host cred
+  origin="$(_remote_endpoint_origin "$1")"
+  host="${origin#*://}"; host="${host%%:*}"
+  case "$host" in agmsg.cloud|*.agmsg.cloud) return 0 ;; esac
+  cred="${AGMSG_CLOUD_HOME:-$HOME/.agmsg-cloud}/credentials.json"
+  [ -n "$origin" ] && [ -f "$cred" ] && grep -qF -e "\"$origin\"" -e "\"$origin/" "$cred" 2>/dev/null
+}
+
+# _remote_own_key_route <team> <endpoint>: what to run when the server keeps no copy of
+# the team key. A team connected with --e2ee holds its own key, so it reaches another
+# computer only from one that has it: on agmsg cloud through its CLI (request, approve
+# after the codes match, fetch), on any other server by a handoff file.
+_remote_own_key_route() {
+  local team="$1" endpoint="$2"
+  if _remote_is_agmsg_cloud "$endpoint"; then
+    echo "agmsg: if this team keeps its own key (it was connected with --e2ee), the server has no copy to send; the key comes from a computer that has it, through the agmsg-cloud command." >&2
+    echo "agmsg: if this computer has not asked to be added yet, run here: agmsg-cloud request <a name for this computer>" >&2
+    echo "agmsg: on a computer that has the key, run: agmsg-cloud approve $(agmsg_shq "$team")  (approve once the codes on both screens match)" >&2
+    echo "agmsg: then run here: agmsg-cloud fetch $(agmsg_shq "$team")" >&2
+  else
+    echo "agmsg: if this team keeps its own key (it was connected with --e2ee), bring the key from a computer that has it. There, run:" >&2
+    echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") handoff $(agmsg_shq "$team") --out <file>" >&2
+    echo "agmsg: then copy the file here over a channel you trust, and run, with the Snapshot SHA-256 it printed there:" >&2
+    echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") unlock $(agmsg_shq "$team") --bundle <file> --confirm-digest <sha256>" >&2
+  fi
+  echo "agmsg: if the team was just created on another computer, its key may not have reached the server yet; try again in a minute: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+}
+
 # _remote_escrow_install_bundle <team> <origin> <address> <remote-team-id>
 # Fetches the key bundle sealed to this machine's device key, opens it, and
 # hands it to the existing import (unlock --authenticated-bundle-stdin). Nothing
 # is installed unless every check passes.
-# _remote_own_key_route <team>: what to run when the server keeps no copy of the
-# team key. A team connected with --e2ee holds its own key, and it reaches another
-# computer only by hand: a handoff file made on a computer that has the key.
-_remote_own_key_route() {
-  local team="$1"
-  echo "agmsg: if this team keeps its own key (it was connected with --e2ee), bring the key from a computer that has it. There, run:" >&2
-  echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") handoff $(agmsg_shq "$team") --out <file>" >&2
-  echo "agmsg: then copy the file here over a channel you trust, and run, with the Snapshot SHA-256 it printed there:" >&2
-  echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") unlock $(agmsg_shq "$team") --bundle <file> --confirm-digest <sha256>" >&2
-  echo "agmsg: if the team was just created on another computer, its key may not have reached the server yet; try again in a minute: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
-}
-
 _remote_escrow_install_bundle() {
   local team="$1" opened_dir rc=0
   # The opened bundle is written into a private directory this call made, at a
@@ -2852,10 +2872,11 @@ cmd_pull() {
       echo "The team key came from the server's escrow."
     else
       escrow_refused=1
-      echo "agmsg: the team was pulled but its key could not be installed from the server; the sync engine stays halted." >&2
       if [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ]; then
-        _remote_own_key_route "$team"
+        echo "agmsg: the team was pulled; its key is not on this computer yet, and sync starts once the key is installed." >&2
+        _remote_own_key_route "$team" "$endpoint"
       else
+        echo "agmsg: the team was pulled but its key could not be installed from the server; the sync engine stays halted." >&2
         echo "agmsg: to try again: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
       fi
     fi
@@ -3055,7 +3076,13 @@ cmd_escrow_install() {
   if [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" != "age-v1" ]; then
     echo "agmsg: team '$team' is not an encrypted team; there is no key to fetch." >&2; exit 1
   fi
-  _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || exit 1
+  _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
+    # fetch reads the last line of this command's stderr as its reason, so it asks
+    # for the reason alone (AGMSG_ESCROW_INSTALL_REASON_ONLY=1).
+    [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ] && [ "${AGMSG_ESCROW_INSTALL_REASON_ONLY:-0}" != 1 ] \
+      && _remote_own_key_route "$team" "$endpoint"
+    exit 1
+  }
 }
 
 cmd_unlock() {
@@ -6280,7 +6307,7 @@ cmd_fetch() {
          || [ ! -r "$CONNECTION_ROOT/run/remote-credentials/$team/keys/$key_id.key" ]; } \
        && [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ]; then
       kerr="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-kerr.XXXXXX")"
-      if ! bash "$SCRIPT_DIR/remote.sh" escrow-install "$team" >/dev/null 2>"$kerr"; then
+      if ! AGMSG_ESCROW_INSTALL_REASON_ONLY=1 bash "$SCRIPT_DIR/remote.sh" escrow-install "$team" >/dev/null 2>"$kerr"; then
         while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || key_reason="$line"; done < "$kerr"
         key_reason="${key_reason#agmsg: }"; key_reason="${key_reason%.}"
       fi
