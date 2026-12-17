@@ -160,3 +160,17 @@ _calls() { [ -f "$CALLS" ] && grep -c . "$CALLS" || echo 0; }
   grep -qx 'status=not_registered' <<<"$output"
   refute bash -c "bash '$SCRIPTS/identities.sh' '$BATS_TEST_TMPDIR/home-user' claude-code | grep -q ."
 }
+
+@test "actas-claim on Duet: a team where registering fails says so with the command, and the other team is still claimed" {
+  _on_duet
+  mkdir -p "$BATS_TEST_TMPDIR/root" "$BATS_TEST_TMPDIR/home-user"
+  bash "$SCRIPTS/join.sh" team-a duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
+  bash "$SCRIPTS/join.sh" team-b duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
+  # join.sh fails for team-b only.
+  mv "$SCRIPTS/join.sh" "$SCRIPTS/join.real.sh"
+  printf '#!/usr/bin/env bash\n[ "$1" = team-b ] && exit 1\nexec bash "%s/join.real.sh" "$@"\n' "$SCRIPTS" > "$SCRIPTS/join.sh"
+  run --separate-stderr bash "$SCRIPTS/actas-claim.sh" "$BATS_TEST_TMPDIR/home-user" claude-code duet sid-1
+  [ "$status" -eq 0 ]
+  grep -q 'team=team-a' <<<"$output"
+  grep -qF "registering duet at $BATS_TEST_TMPDIR/home-user in team team-b failed; run: bash" <<<"$stderr"
+}
