@@ -713,6 +713,9 @@ STUB
   lacks "$output" "agmsg-cloud request"
   lacks "$output" "agmsg-cloud fetch"
   lacks "$output" "key.sh' handoff"
+  # the handoff-file route stays available on agmsg cloud too
+  has "$output" "Unlock it with the secret handoff bundle you were given:"
+  has "$output" "unlock 'cloned' --bundle <file> --confirm-digest <sha256>"
   [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" ]
 }
 
