@@ -51,10 +51,11 @@ agmsg_duet_life_support() {   # <skill_dir>
 # A member restored from a backup onto a rebuilt Duet container is registered at the
 # project path of the container it was backed up from (/root), while the new session
 # runs somewhere else (/home/user). actas-claim calls this when it finds no registration
-# for (project, claude-code): when <name> is a claude-code member of exactly one team
-# here, it is registered at <project> too (join.sh adds a registration to the same
-# member) and the team is printed. Anything else (another terminal, another type, no
-# such member, or a name in several teams) changes nothing and returns 1.
+# for (project, claude-code): in every team here where <name> is a claude-code member,
+# it is registered at <project> too (join.sh adds a registration to the same member),
+# and those teams are printed, one per line, as actas-claim claims across all of them.
+# Anything else (another terminal, another type, no such member) changes nothing and
+# returns 1.
 agmsg_duet_reregister() {   # <skill_dir> <project> <type> <name>
   local sd="$1" project="$2" type="$3" name="$4" t="" cfg team="" found="" n=0 hit
   [ "$type" = claude-code ] || return 1
@@ -66,10 +67,11 @@ agmsg_duet_reregister() {   # <skill_dir> <project> <type> <name>
     hit="$(sqlite3 :memory: "SELECT EXISTS(SELECT 1 FROM json_each(json_extract(CAST(readfile('$(printf '%s' "$cfg" | sed "s/'/''/g")') AS TEXT), '\$.agents.\"$name\".registrations')) WHERE json_extract(value, '\$.type') = 'claude-code');" 2>/dev/null)" || hit=0
     [ "$hit" = 1 ] || continue
     team="${cfg%/config.json}"; team="${team##*/}"
-    found="$team"; n=$((n + 1))
+    if bash "$sd/scripts/join.sh" "$team" "$name" claude-code "$project" >/dev/null 2>&1; then
+      printf 'agmsg: %s was registered at another path (a container restored from a backup); registered it at %s too, in team %s\n' "$name" "$project" "$team" >&2
+      found="${found:+$found$'\n'}$team"; n=$((n + 1))
+    fi
   done
-  [ "$n" -eq 1 ] || return 1
-  bash "$sd/scripts/join.sh" "$found" "$name" claude-code "$project" >/dev/null 2>&1 || return 1
-  printf 'agmsg: %s was registered at another path (a container restored from a backup); registered it at %s too, in team %s\n' "$name" "$project" "$found" >&2
+  [ "$n" -gt 0 ] || return 1
   printf '%s\n' "$found"
 }

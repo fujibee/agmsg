@@ -139,14 +139,24 @@ _calls() { [ -f "$CALLS" ] && grep -c . "$CALLS" || echo 0; }
   refute bash -c "bash '$SCRIPTS/identities.sh' '$BATS_TEST_TMPDIR/home-user' claude-code | grep -q duet"
 }
 
-@test "actas-claim on Duet: a name in two teams, or one never joined, is not registered anywhere new" {
+@test "actas-claim on Duet: a name in two teams is registered here in both and claimed in both" {
   _on_duet
   mkdir -p "$BATS_TEST_TMPDIR/root" "$BATS_TEST_TMPDIR/home-user"
   bash "$SCRIPTS/join.sh" team-a duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
   bash "$SCRIPTS/join.sh" team-b duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
   run bash "$SCRIPTS/actas-claim.sh" "$BATS_TEST_TMPDIR/home-user" claude-code duet sid-1
-  [ "$status" -eq 2 ]
+  [ "$status" -eq 0 ]
+  grep -q '^status=ok' <<<"$output"
+  grep -q 'team=team-a' <<<"$output"
+  grep -q 'team=team-b' <<<"$output"
+}
+
+@test "actas-claim on Duet: a name never joined is not registered anywhere new" {
+  _on_duet
+  mkdir -p "$BATS_TEST_TMPDIR/root" "$BATS_TEST_TMPDIR/home-user"
+  bash "$SCRIPTS/join.sh" team-a duet claude-code "$BATS_TEST_TMPDIR/root" >/dev/null 2>&1
   run bash "$SCRIPTS/actas-claim.sh" "$BATS_TEST_TMPDIR/home-user" claude-code nobody sid-1
   [ "$status" -eq 2 ]
+  grep -qx 'status=not_registered' <<<"$output"
   refute bash -c "bash '$SCRIPTS/identities.sh' '$BATS_TEST_TMPDIR/home-user' claude-code | grep -q ."
 }
