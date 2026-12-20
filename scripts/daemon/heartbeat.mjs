@@ -152,11 +152,17 @@ export async function checkStartLiveness(root, {
 if (existsSync(process.argv[1] ?? '') && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   const root = process.argv[2];
   try {
-    if (process.argv[3] === '--codex-notice-ack') {
+    const ackFlag = process.argv[3];
+    if (ackFlag === '--notice-ack' || ackFlag === '--codex-notice-ack') {
       const [, , , , team, agent, nonce] = process.argv;
       const { owner } = readLivenessRecord(root);
       if (owner?.state === 'ready' && owner.socket) {
-        await queryDaemon(owner.socket, { type: 'codex_notice_ack', team, agent, nonce }, 500);
+        const notice = { team, agent, nonce };
+        if (ackFlag === '--codex-notice-ack' ||
+            !await queryDaemon(owner.socket, { type: 'notice_ack', ...notice }, 500)) {
+          // An older running daemon may only recognize the Codex request.
+          await queryDaemon(owner.socket, { type: 'codex_notice_ack', ...notice }, 500);
+        }
       }
       process.exit(0);
     }

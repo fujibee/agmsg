@@ -202,6 +202,8 @@ Four entries are needed because a rule matches the command string as written, an
 
 The allowlist does not enable sandboxing by itself. Use `/sandbox` in Claude Code to choose a sandbox mode, or add `"enabled": true` alongside `"filesystem"` under `"sandbox"` to configure it in settings. The allowlist has no effect until sandboxing is enabled.
 
+For a live Claude Code agmsgd notice, including one folded into the current turn as a queued command, pass the nonce inside its `[agmsg:<nonce>]` prefix to each inbox command: `~/.agents/skills/agmsg/scripts/inbox.sh $TEAM $AGENT --notice-nonce '<nonce>'`. Use the nonce from that notice even when its inbox is already empty. For normal inbox checks, omit the flag.
+
 If argument is "history":
 1. Run: `~/.agents/skills/agmsg/scripts/history.sh $TEAM $AGENT`
 

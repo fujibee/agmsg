@@ -646,13 +646,13 @@ SCRIPT
   run bash "$SCRIPTS/inbox.sh" testteam alice --quiet --notice-nonce empty-notice
   [ "$status" -eq 0 ]
   [ -z "$output" ]
-  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --codex-notice-ack testteam alice empty-notice)" ]
+  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --notice-ack testteam alice empty-notice)" ]
 
   bash "$SCRIPTS/send.sh" testteam bob alice "second"
   run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce unread-notice
   [ "$status" -eq 0 ]
   [[ "$output" == *second* ]]
-  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --codex-notice-ack testteam alice unread-notice)" ]
+  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --notice-ack testteam alice unread-notice)" ]
 
   run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce
   [ "$status" -eq 1 ]

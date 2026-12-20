@@ -146,3 +146,8 @@ For `delivery agmsgd|monitor|turn|both|off` (and the same values after the alias
 <!-- agmsg:slot always-on -->
 Claude Code on a claude-code-remote host (Claude Duet): `host-setup.sh` in step 5 does the host steps and prints the per-turn line for `CLAUDE.md` and the setup script to show the user.
 <!-- /agmsg:slot always-on -->
+
+<!-- agmsg:slot notice-ack -->
+
+For a live Claude Code agmsgd notice, including one folded into the current turn as a queued command, pass the nonce inside its `[agmsg:<nonce>]` prefix to each inbox command: `~/.agents/skills/__SKILL_NAME__/scripts/inbox.sh $TEAM $AGENT --notice-nonce '<nonce>'`. Use the nonce from that notice even when its inbox is already empty. For normal inbox checks, omit the flag.
+<!-- /agmsg:slot notice-ack -->

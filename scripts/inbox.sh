@@ -4,7 +4,7 @@ set -euo pipefail
 # Usage: inbox.sh <team> <agent_id> [--quiet] [--notice-nonce <nonce>]
 # Shows unread messages and marks them as read.
 # --quiet: only output if there are unread messages (for hooks)
-# --notice-nonce: acknowledge the Codex notice that prompted this check.
+# --notice-nonce: acknowledge the daemon notice that prompted this check.
 
 TEAM="${1:?Usage: inbox.sh <team> <agent_id> [--quiet] [--notice-nonce <nonce>]}"
 AGENT="${2:?Missing agent_id}"
@@ -50,7 +50,7 @@ acknowledge_notice() {
   node_path="${node_path%$'\r'}"
   [ -x "$node_path" ] || return 0
   "$node_path" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/heartbeat.mjs" \
-    "$install_root" --codex-notice-ack "$TEAM" "$AGENT" "$NOTICE_NONCE" >/dev/null 2>&1 || :
+    "$install_root" --notice-ack "$TEAM" "$AGENT" "$NOTICE_NONCE" >/dev/null 2>&1 || :
 }
 
 # A seat that reads its inbox names its own pane if it is not named
