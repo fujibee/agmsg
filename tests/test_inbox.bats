@@ -640,7 +640,7 @@ SCRIPT
 
   run bash "$SCRIPTS/inbox.sh" testteam alice
   [ "$status" -eq 0 ]
-  [[ "$output" == *first* ]]
+  grep -qF "first" <<<"$output"
   [ ! -e "$TEST_NOTICE_ARGS" ]
 
   run bash "$SCRIPTS/inbox.sh" testteam alice --quiet --notice-nonce empty-notice
@@ -651,7 +651,7 @@ SCRIPT
   bash "$SCRIPTS/send.sh" testteam bob alice "second"
   run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce unread-notice
   [ "$status" -eq 0 ]
-  [[ "$output" == *second* ]]
+  grep -qF "second" <<<"$output"
   [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --notice-ack testteam alice unread-notice)" ]
 
   run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce
@@ -666,8 +666,8 @@ SCRIPT
 
   run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce unread-notice
   [ "$status" -eq 0 ]
-  [[ "$output" == *'still unread'* ]]
-  [[ "$output" == *'failed to record read state'* ]]
+  grep -qF 'still unread' <<<"$output"
+  grep -qF 'failed to record read state' <<<"$output"
   [ ! -e "$TEST_NOTICE_ARGS" ]
   [ "$(unread_count alice)" -eq 1 ]
 }
