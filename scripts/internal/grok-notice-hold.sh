@@ -26,7 +26,7 @@ if [ "$ACTION" = begin ] && [ -z "${GROK_LEADER_SOCKET:-}" ]; then
   SESSION_PID="$(printf '%s' "$ACTIVE_SESSION" | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)"
   if [ -n "$SESSION_PID" ]; then
     agmsg_grok_resolve_leader_socket "$SESSION_PID" "$GROK_HOME_RESOLVED"
-    RESOLVED_SOCKET="$LEADER_SOCKET"
+    RESOLVED_SOCKET="${LEADER_SOCKET:-}"
   fi
 fi
 printf '%s' "$ACTIVE_SESSION" | "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/grok-notice-hold.mjs" \
