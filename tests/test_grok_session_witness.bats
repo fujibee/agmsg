@@ -867,3 +867,50 @@ LS
   local f; f="$(ls "$TEST_SKILL_DIR"/run/grok-seat.*.json)"
   grep -q '"first_turn_done": false' "$f"
 }
+
+@test "grok tool hold: Stop preserves output and exit status and releases its captured generation" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  env GROK_SESSION_ID=sess1 GROK_LEADER_SOCKET=/tmp/l.sock bash "$SCRIPTS/internal/grok-session-start.sh" "$TEST_PROJECT" <<<'{}'
+  env GROK_SESSION_ID=sess1 GROK_LEADER_SOCKET=/tmp/l.sock bash "$SCRIPTS/internal/grok-notice-hold.sh" "$TEST_PROJECT" begin <<<'{}'
+  local witness marker
+  witness="$(ls "$TEST_SKILL_DIR"/run/grok-seat.*.json)"
+  marker="${witness/grok-seat./grok-notice-hold.}"
+  [ -f "$marker" ]
+  printf '#!/bin/bash\nprintf "sample-output"\nexit 7\n' > "$SCRIPTS/check-inbox.sh"
+  run env GROK_SESSION_ID=sess1 bash "$SCRIPTS/internal/grok-stop.sh" "$TEST_PROJECT" <<<'{}'
+  [ "$status" -eq 7 ]
+  [ "$output" = sample-output ]
+  test ! -e "$marker"
+}
+
+@test "grok tool hold: missing socket environment resolves the current session leader" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  env GROK_SESSION_ID=sess1 GROK_LEADER_SOCKET=/tmp/l.sock bash "$SCRIPTS/internal/grok-session-start.sh" "$TEST_PROJECT" <<<'{}'
+  _stub_ps "17032 17031 grok"
+  _stub_cmdline 17032 grok agent leader --leader-socket /tmp/l.sock
+  run env -u GROK_LEADER_SOCKET PATH="$TEST_SKILL_DIR/psbin:$PATH" AGMSG_GROK_PROC_DIR="$TEST_SKILL_DIR/fakeproc" GROK_SESSION_ID=sess1 bash "$SCRIPTS/internal/grok-notice-hold.sh" "$TEST_PROJECT" begin <<<'{}'
+  [ "$status" -eq 0 ]
+  local witness marker
+  witness="$(_witness)"
+  marker="${witness/grok-seat./grok-notice-hold.}"
+  [ -f "$marker" ]
+  grep -qF '"event":"hold_started"' "$TEST_SKILL_DIR/run/agmsgd.log"
+}
+
+@test "grok tool hold: stale active generation fails open after leader resolution" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  env GROK_SESSION_ID=sess1 GROK_LEADER_SOCKET=/tmp/l.sock bash "$SCRIPTS/internal/grok-session-start.sh" "$TEST_PROJECT" <<<'{}'
+  write_active_sessions sess1 17031 1794767213378371
+  _stub_ps "17032 17031 grok"
+  _stub_cmdline 17032 grok agent leader --leader-socket /tmp/l.sock
+  run env -u GROK_LEADER_SOCKET PATH="$TEST_SKILL_DIR/psbin:$PATH" AGMSG_GROK_PROC_DIR="$TEST_SKILL_DIR/fakeproc" GROK_SESSION_ID=sess1 bash "$SCRIPTS/internal/grok-notice-hold.sh" "$TEST_PROJECT" begin <<<'{}'
+  [ "$status" -eq 0 ]
+  local witness marker
+  witness="$(_witness)"
+  marker="${witness/grok-seat./grok-notice-hold.}"
+  test ! -e "$marker"
+  grep -qF '"reason":"active_session_mismatch"' "$TEST_SKILL_DIR/run/agmsgd.log"
+}

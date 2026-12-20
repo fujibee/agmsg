@@ -58,7 +58,7 @@ agmsg_delivery_apply() {
   # that guard's own, more specific message ever runs.
   # shellcheck disable=SC1091
   source "${SCRIPT_DIR:?SCRIPT_DIR is not set}/lib/grok-config.sh"
-  local rule_file hooks_json
+  local rule_file hooks_json hold_event
   rule_file=$(resolve_hooks_file "$type" "$project")
   hooks_json="$(_agmsg_grok_hooks_json "$project")"
 
@@ -204,10 +204,19 @@ EOF
       [ -f "$hooks_json" ] || printf '{}\n' > "$hooks_json"
       strip_agmsg_event_file "$hooks_json" "SessionStart" || true
       strip_agmsg_event_file "$hooks_json" "Stop" || true
+      for hold_event in PreToolUse StopFailure SessionEnd; do
+        strip_agmsg_event_file "$hooks_json" "$hold_event" || true
+      done
       add_event_entry_file "$hooks_json" "SessionStart" \
         "$(_agmsg_shq "$SKILL_DIR/scripts/internal/grok-session-start.sh") $(_agmsg_shq "$project")"
       add_event_entry_file "$hooks_json" "Stop" \
         "$(_agmsg_shq "$SKILL_DIR/scripts/internal/grok-stop.sh") $(_agmsg_shq "$project")"
+      add_event_entry_file "$hooks_json" "PreToolUse" \
+        "bash $(_agmsg_shq "$SKILL_DIR/scripts/internal/grok-notice-hold.sh") $(_agmsg_shq "$project") begin"
+      for hold_event in StopFailure SessionEnd; do
+        add_event_entry_file "$hooks_json" "$hold_event" \
+          "bash $(_agmsg_shq "$SKILL_DIR/scripts/internal/grok-notice-hold.sh") $(_agmsg_shq "$project") finish"
+      done
       _agmsg_grok_use_leader_result="$(agmsg_grok_use_leader_enable "$SKILL_DIR" "$(agmsg_grok_config_path)")" || true
       case "$_agmsg_grok_use_leader_result" in
         unsupported:*)

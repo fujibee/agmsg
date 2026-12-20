@@ -15,7 +15,7 @@ set -euo pipefail
 #      does -- grok's {"decision":"block","reason":...} contract is honored
 #      the same way Claude Code's is (measured live, 2026-11-15, up to 8
 #      re-fires, fail-open), so there is nothing grok-specific to reproduce
-#      here; reuse the existing per-turn inbox check verbatim, exec'd so its
+#      here; reuse the existing per-turn inbox check verbatim, called so its
 #      stdout/exit code reach the hook runtime unchanged.
 #
 # Usage: grok-stop.sh <project_path>
@@ -41,6 +41,8 @@ SESSION_ID="${GROK_SESSION_ID:-}"
 if [ -z "$SESSION_ID" ] && [ -n "$INPUT" ]; then
   SESSION_ID="$(printf '%s' "$INPUT" | sed -n 's/.*"sessionId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
 fi
+
+HOLD_TOKEN="$(GROK_SESSION_ID="$SESSION_ID" bash "$SCRIPT_DIR/internal/grok-notice-hold.sh" "$PROJECT" capture </dev/null 2>/dev/null || true)"
 
 SEAT="$(agmsg_grok_resolve_seat_for_session "$PROJECT" "$SESSION_ID" 2>/dev/null || true)"
 # The seat self-repair (scripts/lib/seat-self-repair.sh): a Grok seat pulled back
@@ -182,4 +184,7 @@ EOF
   fi
 fi
 
-exec "$SCRIPT_DIR/check-inbox.sh" grok-build "$PROJECT"
+HOLD_RC=0
+"$SCRIPT_DIR/check-inbox.sh" grok-build "$PROJECT" || HOLD_RC=$?
+GROK_SESSION_ID="$SESSION_ID" bash "$SCRIPT_DIR/internal/grok-notice-hold.sh" "$PROJECT" release "$HOLD_TOKEN" </dev/null >/dev/null 2>&1 || true
+exit "$HOLD_RC"
