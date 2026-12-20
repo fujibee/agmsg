@@ -795,18 +795,40 @@ for (const platform of ['linux', 'darwin', 'win32']) {
   }
 }
 
-for (const failure of [{ kind: 'failed', reason: 'queue_exit_1' }, { kind: 'failed', reason: 'queue_output_unrecognized' }, { kind: 'timeout' }, { kind: 'failed', reason: 'child_record_failed' }]) {
-  test(`a queue failure is visible and retries next poll: ${failure.reason ?? failure.kind}`, async (t) => {
+for (const failure of [
+  { kind: 'failed', started: true, reason: 'queue_exit_1' },
+  { kind: 'failed', reason: 'queue_output_unrecognized' },
+  { kind: 'timeout' },
+  { kind: 'failed', reason: 'child_record_failed' },
+]) {
+  test(`an uncertain queue result is visible and retries after the notice hold: ${failure.reason ?? failure.kind}`, async (t) => {
     const { db, options } = executableFixture(t);
+    let clock = 100_000;
     let calls = 0;
-    const channel = createCodexQueueChannel({ ...options, executable: process.execPath,
-      queue: async request => { calls++; request.onChildStart(4242); return failure; },
+    const cursors = [];
+    const channel = createCodexQueueChannel({ ...options, executable: process.execPath, now: () => clock,
+      readSnapshot: (_store, _team, _agent, cursor) => {
+        cursors.push(cursor);
+        return { unread: true, upTo: '{"eventSeq":1,"legacyId":0}' };
+      },
+      queue: async request => {
+        calls++;
+        request.onChildStart(4242);
+        return failure;
+      },
     });
-    await channel.pollOnce();
-    assert.match(channel.seats().seats[0].reason, new RegExp(failure.reason ?? failure.kind));
-    await channel.pollOnce();
-    assert.equal(calls, 2);
-    await channel.stop();
+    try {
+      await channel.pollOnce();
+      assert.match(channel.seats().seats[0].reason, new RegExp(failure.reason ?? failure.kind));
+      assert.equal(db.prepare('SELECT queue_item_id FROM beta_codex_queue').get().queue_item_id, null);
+      clock += 59_999;
+      await channel.pollOnce();
+      assert.equal(calls, 1, 'the hold outlives the writer reservation');
+      clock++;
+      await channel.pollOnce();
+      assert.equal(calls, 2, 'an actually failed notification can be retried');
+      assert.deepEqual(cursors, ['', '', ''], 'no receipt means the notified cursor stays unchanged');
+    } finally { await channel.stop(); }
   });
 }
 

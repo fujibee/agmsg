@@ -150,12 +150,14 @@ function recordChildResult(db, id, result, noticeExpiresAt) {
     }
     db.prepare("UPDATE beta_codex_queue SET children = ?, state = ?, queue_item_id = COALESCE(?, queue_item_id) WHERE id = ? AND state = 'pending'")
       .run(JSON.stringify(children), failedBeforeStart ? "expired" : "pending", result.kind === "queued" ? result.queueItemId : null, id);
-    if (result.kind === "queued") {
-      // An acknowledgement may arrive before the receipt. Never recreate its
-      // hold in that case.
-      db.prepare("UPDATE beta_codex_notice SET expires_at = ? WHERE queue_id = ?").run(noticeExpiresAt, id);
-    } else {
+    if (failedBeforeStart || result.kind === "archived" || result.kind === "no_rollout") {
+      // The CLI never started or explicitly rejected the destination.
       db.prepare("DELETE FROM beta_codex_notice WHERE queue_id = ?").run(id);
+    } else {
+      // A started writer may have queued the notice before timing out or
+      // returning unusable output. Keep the hold without advancing the cursor.
+      // An early acknowledgement can already have removed it; do not recreate it.
+      db.prepare("UPDATE beta_codex_notice SET expires_at = ? WHERE queue_id = ?").run(noticeExpiresAt, id);
     }
   });
 }
