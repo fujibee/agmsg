@@ -198,7 +198,9 @@ test('a live unwitnessed Windows child expires after its maximum lifetime and pe
   });
   t.after(() => channel.stop());
   await channel.pollOnce();
-  const first = db.prepare('SELECT id FROM beta_codex_queue').get().id;
+  const firstNotice = db.prepare('SELECT id, nonce FROM beta_codex_queue').get();
+  const first = firstNotice.id;
+  assert.equal(channel.acknowledgeNotice({ team: 'test', agent: 'alice', nonce: firstNotice.nonce }), true);
   clock += 1099; // queue timeout 100ms plus the existing 1000ms hard-kill grace.
   await channel.pollOnce();
   assert.equal(nudges, 1);
@@ -417,7 +419,7 @@ test('store discovery is fail-closed and unread snapshots advance both event and
 
   const installDb = new DatabaseSync(path.join(root, 'install.db'));
   ensureCodexChannelSchema(installDb);
-  assert.equal(installDb.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name LIKE 'beta_codex_%'").get().n, 2);
+  assert.equal(installDb.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name LIKE 'beta_codex_%'").get().n, 3);
   assert.match(CODEX_CHANNEL_SCHEMA, /beta_codex_queue_one_pending/);
   installDb.close();
 
@@ -521,6 +523,8 @@ test('Codex channel advances accepted snapshots while reserving only active writ
 
   await channel.pollOnce();
   assert.equal(queued.length, 1, 'the confirmed cursor prevents another nudge for the same unread snapshot');
+  const firstNotice = installDb.prepare('SELECT nonce FROM beta_codex_queue').get();
+  assert.equal(channel.acknowledgeNotice({ team: 'alpha', agent: 'alice', nonce: firstNotice.nonce }), true);
   await channel.stop();
 
   const windowsChannel = createCodexQueueChannel({
@@ -585,6 +589,8 @@ test('Codex channel advances accepted snapshots while reserving only active writ
   assert.equal(installDb.prepare("SELECT state FROM beta_codex_queue WHERE seat = ? ORDER BY id DESC LIMIT 1").get(JSON.stringify(['alpha', 'alice'])).state, 'confirmed');
   await verifiedWindowsChannel.pollOnce();
   assert.equal(windowsQueues, 1, 'a confirmed Windows snapshot is not requeued');
+  const windowsNotice = installDb.prepare('SELECT nonce FROM beta_codex_queue ORDER BY id DESC LIMIT 1').get();
+  assert.equal(verifiedWindowsChannel.acknowledgeNotice({ team: 'alpha', agent: 'alice', nonce: windowsNotice.nonce }), true);
   await verifiedWindowsChannel.stop();
 
   // The seat is known to this channel from an earlier poll, then leaves the
@@ -753,7 +759,11 @@ test('a queue receipt advances the notified cursor without a queue DB or readabl
   assert.equal(cursors.at(-1), latest);
   latest = '{"eventSeq":2,"legacyId":0}';
   await channel.pollOnce();
-  assert.equal(calls, 2, 'only new unread prompts a new nudge');
+  assert.equal(calls, 1, 'a queue receipt does not release the notice hold');
+  const { nonce } = db.prepare('SELECT nonce FROM beta_codex_queue').get();
+  assert.equal(channel.acknowledgeNotice({ team: 'test', agent: 'alice', nonce }), true);
+  await channel.pollOnce();
+  assert.equal(calls, 2, 'after acknowledgement only new unread prompts a new nudge');
   assert.equal(db.prepare("SELECT count(*) AS n FROM beta_codex_queue WHERE state='confirmed'").get().n, 2);
   await channel.stop();
 });
@@ -939,6 +949,81 @@ test('a stuck seat times out, the next seat sends, and late completion cannot ch
   await channel.stop();
 });
 
+test('a notice survives new messages, manual inbox reads, and a daemon restart until its lease expires', async (t) => {
+  const { options } = executableFixture(t);
+  let clock = 100_000;
+  let tip = 1;
+  let readThrough = 0;
+  const notices = [];
+  const channelOptions = {
+    ...options, executable: process.execPath, now: () => clock,
+    readSnapshot: (_store, _team, _agent, cursor) => ({
+      unread: tip > Math.max(readThrough, Number(cursor)), upTo: String(tip),
+    }),
+    queue: async request => {
+      notices.push(request.message);
+      request.onChildStart(4242);
+      return { kind: 'queued', queueItemId: itemId };
+    },
+  };
+  let channel = createCodexQueueChannel(channelOptions);
+  await channel.pollOnce();
+  for (const sequence of [2, 3, 4]) {
+    readThrough = tip;
+    clock += 10_000;
+    await channel.pollOnce();
+    tip = sequence;
+    await channel.pollOnce();
+  }
+  assert.equal(notices.length, 1);
+  await channel.stop();
+  channel = createCodexQueueChannel(channelOptions);
+  try {
+    clock = 159_999;
+    await channel.pollOnce();
+    assert.equal(notices.length, 1, 'restart and new messages do not renew or clear the hold');
+    clock++;
+    await channel.pollOnce();
+    assert.equal(notices.length, 2, 'unread messages wait no longer than the hold plus a poll');
+    assert.equal(channel.acknowledgeNotice({ team: 'test', agent: 'alice', nonce: notices[0].match(/agmsg:([^\]]+)/)[1] }), false);
+    await channel.pollOnce();
+    assert.equal(notices.length, 2);
+  } finally { await channel.stop(); }
+});
+
+test('an acknowledgement during the queue call only clears its matching seat, destination and nonce', async (t) => {
+  const { db, options } = executableFixture(t);
+  let calls = 0;
+  let tip = 'first';
+  let currentThread = thread;
+  const channel = createCodexQueueChannel({
+    ...options, executable: process.execPath,
+    readSession: () => ({ state: 'present', record: { ...options.readSession().record, thread: currentThread } }),
+    readSnapshot: (_store, _team, _agent, cursor) => ({ unread: cursor !== tip, upTo: tip }),
+    queue: async request => {
+      calls++;
+      request.onChildStart(4242);
+      if (calls === 1) {
+        const nonce = request.message.match(/agmsg:([^\]]+)/)[1];
+        assert.equal(channel.acknowledgeNotice({ team: 'test', agent: 'bob', nonce }), false);
+        assert.equal(channel.acknowledgeNotice({ team: 'test', agent: 'alice', nonce: 'another-notice' }), false);
+        currentThread = notYetVisibleItemId;
+        assert.equal(channel.acknowledgeNotice({ team: 'test', agent: 'alice', nonce }), false);
+        currentThread = thread;
+        assert.equal(channel.acknowledgeNotice({ team: 'test', agent: 'alice', nonce }), true);
+      }
+      return { kind: 'queued', queueItemId: itemId };
+    },
+  });
+  try {
+    await channel.pollOnce();
+    assert.equal(db.prepare('SELECT count(*) AS n FROM beta_codex_notice').get().n, 0, 'receipt does not restore an acknowledged hold');
+    tip = 'second';
+    await channel.pollOnce();
+    assert.equal(calls, 2);
+  } finally { await channel.stop(); }
+});
+
 test('stopping a channel cancels a never-settling seat immediately', async (t) => {
   const { options } = executableFixture(t);
   let entered;
@@ -953,7 +1038,7 @@ test('stopping a channel cancels a never-settling seat immediately', async (t) =
 });
 
 test('delivery log records sends, failures, expirations and changes without repeating stable states or bodies', async (t) => {
-  const { options } = executableFixture(t);
+  const { db, options } = executableFixture(t);
   const logs = [];
   let cursor = 'first';
   let fail = false;
@@ -965,6 +1050,8 @@ test('delivery log records sends, failures, expirations and changes without repe
   const stableCount = logs.length;
   await channel.pollOnce();
   assert.equal(logs.length, stableCount);
+  const { nonce } = db.prepare('SELECT nonce FROM beta_codex_queue').get();
+  assert.equal(channel.acknowledgeNotice({ team: 'test', agent: 'alice', nonce }), true);
   cursor = 'second'; fail = true;
   await channel.pollOnce();
   for (const event of ['sent', 'failed', 'expired', 'seat_state']) assert.ok(logs.some(row => row.event === event), event);

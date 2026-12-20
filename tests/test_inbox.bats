@@ -619,3 +619,38 @@ _codex_proj() {
   LC_ALL=C grep -qF "result=$(printf '\x80\x82')" <<<"$output"
   LC_ALL=C grep -qF "last ok" <<<"$output"
 }
+
+@test "inbox: acknowledges a Codex notice after reading and also when already empty" {
+  export AGMSG_DAEMON_NOTICE_SKIP=1
+  export TEST_NOTICE_ARGS="$TEST_SKILL_DIR/notice-args"
+  local fake_node="$TEST_SKILL_DIR/notice-node"
+  cat > "$fake_node" <<'SCRIPT'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$TEST_NOTICE_ARGS"
+SCRIPT
+  chmod +x "$fake_node"
+  mkdir -p "$TEST_SKILL_DIR/run"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" 'CREATE TABLE meta (node_path TEXT);' >/dev/null
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "INSERT INTO meta VALUES ('$fake_node');" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam bob alice "first"
+
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *first* ]]
+  [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  run bash "$SCRIPTS/inbox.sh" testteam alice --quiet --notice-nonce empty-notice
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --codex-notice-ack testteam alice empty-notice)" ]
+
+  bash "$SCRIPTS/send.sh" testteam bob alice "second"
+  run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce unread-notice
+  [ "$status" -eq 0 ]
+  [[ "$output" == *second* ]]
+  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --codex-notice-ack testteam alice unread-notice)" ]
+
+  run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce
+  [ "$status" -eq 1 ]
+  [ "$(tail -1 "$TEST_NOTICE_ARGS")" = unread-notice ]
+}

@@ -67,3 +67,8 @@ For `delivery agmsgd|monitor|turn|off` (and the same values after the alias `mod
 <!-- agmsg:slot always-on -->
 Codex on an always-on host: wake and keep-alive as the host allows. Keep-alive: `agmsg daemon enable` picks the way (an existing unit, then a system unit when root with systemd, then the user manager, then a printed scheduler line). Delivery stays as the type allows; do not ask.
 <!-- /agmsg:slot always-on -->
+
+<!-- agmsg:slot notice-ack -->
+
+For a live Codex agmsgd notice, pass the nonce inside its `[agmsg:<nonce>]` prefix to each inbox command: `~/.agents/skills/__SKILL_NAME__/scripts/inbox.sh $TEAM $AGENT --notice-nonce '<nonce>'`. Use the nonce from the notice that triggered this turn, including when the inbox is already empty. For normal inbox checks, omit the flag.
+<!-- /agmsg:slot notice-ack -->

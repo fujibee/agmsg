@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: inbox.sh <team> <agent_id> [--quiet]
+# Usage: inbox.sh <team> <agent_id> [--quiet] [--notice-nonce <nonce>]
 # Shows unread messages and marks them as read.
 # --quiet: only output if there are unread messages (for hooks)
+# --notice-nonce: acknowledge the Codex notice that prompted this check.
 
-TEAM="${1:?Usage: inbox.sh <team> <agent_id> [--quiet]}"
+TEAM="${1:?Usage: inbox.sh <team> <agent_id> [--quiet] [--notice-nonce <nonce>]}"
 AGENT="${2:?Missing agent_id}"
 QUIET=false
-if [ "${3:-}" = "--quiet" ]; then
-  QUIET=true
-fi
+NOTICE_NONCE=""
+shift 2
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --quiet) QUIET=true; shift ;;
+    --notice-nonce)
+      if [[ ! "${2:-}" =~ ^[A-Za-z0-9-]{1,80}$ ]]; then
+        echo "agmsg: --notice-nonce requires a notice nonce" >&2
+        exit 1
+      fi
+      NOTICE_NONCE="$2"
+      shift 2
+      ;;
+    *) echo "agmsg: unknown inbox option: $1" >&2; exit 1 ;;
+  esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
@@ -25,6 +39,19 @@ if [ ! -f "$SCRIPT_DIR/../teams/$TEAM/config.json" ]; then
 fi
 source "$SCRIPT_DIR/lib/storage.sh"
 agmsg_storage_load
+
+# Acknowledgement is best-effort: the inbox still works with an old daemon,
+# without Node, or from a shell that cannot connect to the control socket.
+acknowledge_notice() {
+  [ -n "$NOTICE_NONCE" ] || return 0
+  local install_root="${SCRIPT_DIR%/scripts}" node_path
+  [ -f "$install_root/run/install.db" ] || return 0
+  node_path="$(agmsg_sqlite -readonly -cmd '.timeout 100' "$install_root/run/install.db" 'SELECT node_path FROM meta;' 2>/dev/null)" || return 0
+  node_path="${node_path%$'\r'}"
+  [ -x "$node_path" ] || return 0
+  "$node_path" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/heartbeat.mjs" \
+    "$install_root" --codex-notice-ack "$TEAM" "$AGENT" "$NOTICE_NONCE" >/dev/null 2>&1 || :
+}
 
 # A seat that reads its inbox names its own pane if it is not named
 # (self-name.sh); see send.sh. Best-effort, never fails the read.
@@ -62,6 +89,7 @@ fi
 # really did mean something was wrong. Report it as what it is: no messages.
 # Driver-level, so it covers jsonl's events.jsonl as well as sqlite's file.
 if ! storage_store_exists "$TEAM"; then
+  acknowledge_notice
   if [ "$QUIET" = true ]; then exit 0; fi
   [ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
   echo "No new messages."
@@ -75,6 +103,7 @@ fi
 UNREAD_JSONL=$(storage_list_unread "$TEAM" "$AGENT")
 
 if [ -z "$UNREAD_JSONL" ]; then
+  acknowledge_notice
   if [ "$QUIET" = true ]; then exit 0; fi
   [ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
   echo "No new messages."
@@ -155,5 +184,8 @@ fi
 if [ "${#IDS[@]}" -gt 0 ]; then
   if ! storage_mark_read_batch "$TEAM" "$AGENT" "${IDS[@]}" >/dev/null 2>&1; then
     echo "agmsg: failed to record read state for ${#IDS[@]} displayed message(s); some or all may be shown again (#1011)" >&2
+    exit 0
   fi
 fi
+
+acknowledge_notice

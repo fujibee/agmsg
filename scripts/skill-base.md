@@ -126,6 +126,8 @@ Asked about a *teammate's* placement or status, or what can be done to one, that
 
 <!-- agmsg:slot execute-extra -->
 <!-- /agmsg:slot execute-extra -->
+<!-- agmsg:slot notice-ack -->
+<!-- /agmsg:slot notice-ack -->
 
 If argument is "history":
 1. Run: `~/.agents/skills/__SKILL_NAME__/scripts/history.sh $TEAM $AGENT`

@@ -30,6 +30,9 @@ import { captureProcessGroup, observeProcessGroup, processStartWitness } from ".
 import { checkWindowsCodexQueueGate } from "./windows-codex-queue.mjs";
 
 const QUEUE_TIMEOUT_MS = 10_000;
+// Cap the delay when a client never acknowledges. This is independent of the
+// time allowed for the queue writer to exit.
+const NOTICE_HOLD_MS = 60_000;
 
 export function seatKey(team, agent) {
   return JSON.stringify([team, agent]);
@@ -130,7 +133,7 @@ function recordChildStart(db, id, pid, captureGroup, log = () => {}) {
   });
 }
 
-function recordChildResult(db, id, result) {
+function recordChildResult(db, id, result, noticeExpiresAt) {
   assertPollActive();
   withImmediateTransaction(db, () => {
     const row = db.prepare("SELECT children FROM beta_codex_queue WHERE id = ? AND state = 'pending'").get(id);
@@ -147,10 +150,17 @@ function recordChildResult(db, id, result) {
     }
     db.prepare("UPDATE beta_codex_queue SET children = ?, state = ?, queue_item_id = COALESCE(?, queue_item_id) WHERE id = ? AND state = 'pending'")
       .run(JSON.stringify(children), failedBeforeStart ? "expired" : "pending", result.kind === "queued" ? result.queueItemId : null, id);
+    if (result.kind === "queued") {
+      // An acknowledgement may arrive before the receipt. Never recreate its
+      // hold in that case.
+      db.prepare("UPDATE beta_codex_notice SET expires_at = ? WHERE queue_id = ?").run(noticeExpiresAt, id);
+    } else {
+      db.prepare("DELETE FROM beta_codex_notice WHERE queue_id = ?").run(id);
+    }
   });
 }
 
-function createPending(db, { seat, codexHome, thread, upTo, nonce, expectedOpGen }, now) {
+function createPending(db, { seat, codexHome, thread, upTo, nonce, expectedOpGen, writerDeadlineMs }, now) {
   assertPollActive();
   let rowId;
   withImmediateTransaction(db, () => {
@@ -160,11 +170,21 @@ function createPending(db, { seat, codexHome, thread, upTo, nonce, expectedOpGen
     }
     const current = db.prepare("SELECT id FROM beta_codex_queue WHERE seat = ? AND state = 'pending'").get(seat);
     if (current) throw new Error("seat_already_pending");
+    const startedAt = now();
+    const held = db.prepare(`
+      SELECT 1 FROM beta_codex_notice n JOIN beta_codex_queue q ON q.id = n.queue_id
+      WHERE n.seat = ? AND q.codex_home = ? AND q.thread = ? AND n.expires_at > ?
+    `).get(seat, codexHome, thread, startedAt);
+    if (held) return;
     const result = db.prepare(`
       INSERT INTO beta_codex_queue (seat, codex_home, thread, up_to, nonce, queue_item_id, state, children, created_at)
       VALUES (?, ?, ?, ?, ?, NULL, 'pending', 'incomplete', ?)
-    `).run(seat, codexHome, thread, upTo, nonce, new Date(now()).toISOString());
+    `).run(seat, codexHome, thread, upTo, nonce, new Date(startedAt).toISOString());
     rowId = Number(result.lastInsertRowid);
+    db.prepare(`
+      INSERT INTO beta_codex_notice (seat, queue_id, expires_at) VALUES (?, ?, ?)
+      ON CONFLICT(seat) DO UPDATE SET queue_id = excluded.queue_id, expires_at = excluded.expires_at
+    `).run(seat, rowId, startedAt + writerDeadlineMs);
   });
   return rowId;
 }
@@ -351,6 +371,21 @@ export function createCodexQueueChannel({
   const pendingAges = new Map();
   const homeKey = (home) => hostPlatform === "win32" ? resolve(home).toLowerCase() : resolve(home);
 
+  function acknowledgeNotice({ team, agent, nonce }) {
+    if (stopped || typeof team !== "string" || !team || typeof agent !== "string" || !agent ||
+        typeof nonce !== "string" || !/^[A-Za-z0-9-]{1,80}$/.test(nonce)) return false;
+    const session = readSession(join(installRoot, "run"), team, agent);
+    if (session.state !== "present") return false;
+    const record = session.record;
+    if (record.type !== "codex" || record.team !== team || record.agent !== agent) return false;
+    const seat = seatKey(team, agent);
+    return db.prepare(`
+      DELETE FROM beta_codex_notice WHERE seat = ? AND queue_id IN (
+        SELECT id FROM beta_codex_queue WHERE seat = ? AND codex_home = ? AND thread = ? AND nonce = ?
+      )
+    `).run(seat, seat, record.codex_home, record.thread, nonce).changes === 1;
+  }
+
   async function pollSeat(registration, paths, blockedCodexHomes) {
     const { team, agent, teamConfig, registered = true } = registration;
     const seat = seatKey(team, agent);
@@ -503,9 +538,15 @@ export function createCodexQueueChannel({
 
     let id;
     try {
-      id = createPending(db, { seat, codexHome: record.codex_home, thread: record.thread, upTo: snapshot.upTo, nonce, expectedOpGen }, now);
+      id = createPending(db, { seat, codexHome: record.codex_home, thread: record.thread,
+        upTo: snapshot.upTo, nonce, expectedOpGen, writerDeadlineMs: timeoutMs + QUEUE_KILL_GRACE_MS }, now);
     } catch (error) {
       if (error.message !== "daemon_intent_changed" && error.message !== "seat_already_pending") throw error;
+      return;
+    }
+
+    if (id === undefined) {
+      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: bridge.reason });
       return;
     }
 
@@ -526,7 +567,7 @@ export function createCodexQueueChannel({
     } finally {
       if (activeController === controller) activeController = null;
     }
-    recordChildResult(db, id, result);
+    recordChildResult(db, id, result, now() + NOTICE_HOLD_MS);
     if (result.kind === "failed" && result.started === false) {
       saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: result.reason });
       return;
@@ -639,6 +680,7 @@ export function createCodexQueueChannel({
   return {
     name: 'codex',
     seatKind: 'codex',
+    acknowledgeNotice,
     seats: () => book.snapshot(),
     reportTimeout: seatPoller.reportTimeout,
     pollOnce,
