@@ -914,3 +914,18 @@ LS
   test ! -e "$marker"
   grep -qF '"reason":"active_session_mismatch"' "$TEST_SKILL_DIR/run/agmsgd.log"
 }
+
+@test "grok tool hold: invoking through a symlinked directory still runs the CLI entry" {
+  bash "$SCRIPTS/join.sh" t1 gagent grok-build "$TEST_PROJECT" >/dev/null
+  write_active_sessions sess1 17031
+  env GROK_SESSION_ID=sess1 GROK_LEADER_SOCKET=/tmp/l.sock bash "$SCRIPTS/internal/grok-session-start.sh" "$TEST_PROJECT" <<<'{}'
+  local link="$BATS_TEST_TMPDIR/skill-link"
+  ln -s "$TEST_SKILL_DIR" "$link"
+  run env GROK_SESSION_ID=sess1 GROK_LEADER_SOCKET=/tmp/l.sock bash "$link/scripts/internal/grok-notice-hold.sh" "$TEST_PROJECT" begin <<<'{}'
+  [ "$status" -eq 0 ]
+  local witness marker
+  witness="$(_witness)"
+  marker="${witness/grok-seat./grok-notice-hold.}"
+  [ -f "$marker" ]
+  grep -qF '"event":"hold_started"' "$TEST_SKILL_DIR/run/agmsgd.log"
+}

@@ -1,6 +1,6 @@
 // Grok-only bounded tool-to-Stop hold. Expired records remain until release:
 // a later tool in the same turn must not restart the deadline.
-import { mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { logLine } from "../daemon/log.mjs";
@@ -90,7 +90,7 @@ export function verifyHoldStart(witness, session, socket, resolvedSocket, active
   if (!resolvedSocket) return "socket_unresolved";
   return resolvedSocket === witness.leader_socket ? "" : "socket_mismatch";
 }
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (existsSync(process.argv[1] ?? "") && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const [, , action, path, session, token, resolvedSocket] = process.argv;
   if (path && session) {
     const report = (event, reason) => logLine(dirname(dirname(path)),
