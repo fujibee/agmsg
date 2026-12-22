@@ -922,12 +922,12 @@ test('a record whose project is above the registered project stays refused', asy
 
 test('projectContains: a registration contains itself and what is under it, never a sibling, and / or home contain only themselves', () => {
   const home = '/home/u';
-  assert.equal(projectContains('/p/voice-agent', '/p/voice-agent', home), true);
-  assert.equal(projectContains('/p/voice-agent', '/p/voice-agent/.claude/skills', home), true);
-  assert.equal(projectContains('/p/voice-agent/', '/p/voice-agent/sub', home), true);
-  assert.equal(projectContains('/p/voice', '/p/voice-agent', home), false, 'a name that only starts the same is a sibling');
-  assert.equal(projectContains('/p/voice-agent', '/p', home), false, 'a parent is not the project');
-  assert.equal(projectContains('/', '/p/voice-agent', home), false);
+  assert.equal(projectContains('/p/web-app', '/p/web-app', home), true);
+  assert.equal(projectContains('/p/web-app', '/p/web-app/.claude/skills', home), true);
+  assert.equal(projectContains('/p/web-app/', '/p/web-app/sub', home), true);
+  assert.equal(projectContains('/p/web', '/p/web-app', home), false, 'a name that only starts the same is a sibling');
+  assert.equal(projectContains('/p/web-app', '/p', home), false, 'a parent is not the project');
+  assert.equal(projectContains('/', '/p/web-app', home), false);
   assert.equal(projectContains(home, `${home}/work`, home), false);
   assert.equal(projectContains(home, home, home), true);
   assert.equal(projectContains('relative/dir', 'relative/dir/sub', home), false);

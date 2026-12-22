@@ -572,7 +572,7 @@ SQL
   refute grep -Fq 'invoke the Monitor tool' <<< "$output"
 }
 
-# priv/mbp, 17 days: the record named a subdirectory of the registered project,
+# A seat went 17 days without delivery: the record named a subdirectory of the registered project,
 # agmsgd refused the seat (role_session_project_mismatch), and session start
 # kept every field of an existing record, so no restart corrected it. The seat's
 # own start now writes back the project it is registered at, and the daemon's
