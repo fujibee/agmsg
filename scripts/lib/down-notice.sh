@@ -310,6 +310,11 @@ down_notice_print_seats() {
   local pairs="${1-}" dir team agent key f json row reason recovery since tab=$'\t'
   [ -n "$pairs" ] || return 0
   dir="$(_down_notice_dir)" || return 0
+  # Every session start runs this; with no seat record at all (the usual case)
+  # a glob decides it without computing a key.
+  local any
+  for any in "$dir"/agmsgd.seat.*.json; do break; done
+  [ -e "$any" ] || return 0
   while IFS= read -r row; do
     [ -n "$row" ] || continue
     team="${row%%"$tab"*}"; agent="${row#*"$tab"}"
