@@ -79,11 +79,13 @@ export function projectContains(registered, recorded, home = homedir()) {
 // What the user runs to get a blocked seat delivering again. A record that
 // names another seat, type or project is corrected by claiming the seat from
 // its own session (actas resolves and rewrites the record); anything about the
-// store or its configuration is doctor's to explain.
-export function blockedRecovery(agent, reason) {
-  return /^(role_session_(identity|type|project)_mismatch|thread_archived|codex_home_mismatch)$/.test(String(reason))
-    ? `run /agmsg actas ${agent} in that session`
-    : "run agmsg doctor";
+// store or its configuration is doctor's to explain. Doctor is named by its
+// script path: the agmsg CLI does not take "doctor" yet.
+export function blockedRecovery(agent, reason, installRoot = "") {
+  if (/^(role_session_(identity|type|project)_mismatch|thread_archived|codex_home_mismatch)$/.test(String(reason))) {
+    return `run /agmsg actas ${agent} in that session`;
+  }
+  return installRoot ? `run: bash "${join(installRoot, "scripts", "doctor.sh")}"` : "run the doctor.sh script of this agmsg install";
 }
 
 function registrationProjects(teamConfig, agent) {
@@ -386,7 +388,7 @@ export function createCodexQueueChannel({
     const first = blockedSince.get(seat) ?? now();
     blockedSince.set(seat, first);
     if (now() - first < downAfterMs) return;
-    if (downSet(downKeyOf(team, agent), "down", `agmsgd cannot reach ${agent}@${team} (${reason}); messages are stored but not delivered`, blockedRecovery(agent, reason))) downKept.add(seat);
+    if (downSet(downKeyOf(team, agent), "down", `agmsgd cannot reach ${agent}@${team} (${reason}); messages are stored but not delivered`, blockedRecovery(agent, reason, installRoot))) downKept.add(seat);
   }
   function seatNotBlocked(team, agent) {
     const seat = seatKey(team, agent);

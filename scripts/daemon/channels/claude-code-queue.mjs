@@ -213,7 +213,7 @@ export function createClaudeCodeQueueChannel({
     // recovery. Saved only, a project mismatch left a seat silent for 17 days.
     const blockSeat = (fields) => {
       saveSeat(book, { seat, ...fields, state: "blocked" });
-      seatUnreachable(team, agent, "down", fields.reason, blockedRecovery(agent, fields.reason));
+      seatUnreachable(team, agent, "down", fields.reason, blockedRecovery(agent, fields.reason, installRoot));
     };
     // A project that chose something other than agmsgd gets no nudges.
     const chosen = readSession(join(installRoot, "run"), team, agent);
