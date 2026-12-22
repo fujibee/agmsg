@@ -304,7 +304,9 @@ down_notice_print_once() {
 # the reason and the recovery. down_notice_print_once marks a record shown the
 # first time ANY session starts, so the session the record is about could start
 # later and never hear of it. The marker is written here too, so the same record
-# is not printed twice by one start. Builtins only.
+# is not printed twice by one start; as a result, once the seat itself has heard
+# it, other sessions' starts no longer print it either. Senders and doctor still
+# show it every time. Builtins only.
 #   down_notice_print_seats <pairs>   pairs: "<team>\t<agent>" lines
 down_notice_print_seats() {
   local pairs="${1-}" dir team agent key f json row reason recovery since tab=$'\t'
