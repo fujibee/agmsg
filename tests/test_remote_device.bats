@@ -1524,7 +1524,7 @@ cli_body() {
   [ "$(jq -r .agent_name <<<"$output")" = "$a22" ]
   run body "$emoji33"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"--agent-name must be 1 to 64 characters"* ]]
+  grep -qF -- "--agent-name must be 1 to 64 characters" <<<"$output"
   run body "$nfd33"
   [ "$status" -eq 0 ]
   [ "$(jq -r .agent_name <<<"$output")" = "$(printf "$nfc%.0s" $(seq 33))" ]
