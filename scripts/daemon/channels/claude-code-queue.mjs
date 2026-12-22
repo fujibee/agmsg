@@ -22,7 +22,7 @@ import {
   readStorageDriver,
   readUnreadSnapshot,
 } from "./codex-queue-store.mjs";
-import { sameProject, seatKey } from "./codex-queue.mjs";
+import { blockedRecovery, projectContains, seatKey } from "./codex-queue.mjs";
 import { findSessionSocket, pidAlive } from "./claude-code-sessions.mjs";
 import { downNoticeClear, downNoticeKey, downNoticeSet } from "../down-notice.mjs";
 import {
@@ -184,12 +184,11 @@ export function createClaudeCodeQueueChannel({
   // A live session whose socket cannot be reached: after downAfterMs a record
   // that doctor and session start show. `degraded` when the sessions source
   // could not even say whether the session is alive.
-  function seatUnreachable(team, agent, state, reason) {
+  function seatUnreachable(team, agent, state, reason, recovery = `run /agmsg actas ${agent} in that session`) {
     const seat = seatKey(team, agent);
     const first = unreachable.get(seat) ?? now();
     unreachable.set(seat, first);
     if (now() - first < downAfterMs) return;
-    const recovery = `run /agmsg actas ${agent} in that session`;
     if (downSet(downKeyOf(team, agent), state, `agmsgd cannot reach ${agent}@${team} (${reason}); messages are stored but not delivered`, recovery)) downKept.add(seat);
   }
 
@@ -208,27 +207,40 @@ export function createClaudeCodeQueueChannel({
   async function pollSeat(registration, paths) {
     const { team, agent, teamConfig } = registration;
     const seat = seatKey(team, agent);
+    // A seat agmsgd will not deliver to: saved for daemon status, and after
+    // downAfterMs the same down record a missing destination gets (#2095), so
+    // doctor, the seat's session start and every sender say so with the
+    // recovery. Saved only, a project mismatch left a seat silent for 17 days.
+    const blockSeat = (fields) => {
+      saveSeat(book, { seat, ...fields, state: "blocked" });
+      seatUnreachable(team, agent, "down", fields.reason, blockedRecovery(agent, fields.reason));
+    };
     // A project that chose something other than agmsgd gets no nudges.
     const chosen = readSession(join(installRoot, "run"), team, agent);
     const optedOut = chosen.state === "present" && chosen.record.type === "claude-code"
       ? optedOutOfAgmsgd(installRoot, "claude-code", chosen.record.project)
       : "";
     if (optedOut) {
+      // Not agmsgd's to deliver: a down record an earlier poll wrote goes.
+      seatReachable(team, agent);
       saveSeat(book, { seat, messagingSocket: chosen.record.messaging_socket, state: "unaddressable", reason: `delivery_chosen_${optedOut}` });
       return;
     }
     const session = readSession(join(installRoot, "run"), team, agent);
     if (session.state !== "present") {
+      // No session: nothing is blocked any more, so a down record an earlier
+      // poll wrote (a mismatch, say) goes with it.
+      seatReachable(team, agent);
       saveSeat(book, { seat, state: "unaddressable", reason: session.reason ?? "role_session_missing" });
       return;
     }
     const record = session.record;
     if (record.team !== team || record.agent !== agent) {
-      saveSeat(book, { seat, state: "blocked", reason: "role_session_identity_mismatch" });
+      blockSeat({ reason: "role_session_identity_mismatch" });
       return;
     }
     if (record.type !== "claude-code") {
-      saveSeat(book, { seat, state: "blocked", reason: "role_session_type_mismatch" });
+      blockSeat({ reason: "role_session_type_mismatch" });
       return;
     }
     if (record.messaging_blocked) {
@@ -245,44 +257,44 @@ export function createClaudeCodeQueueChannel({
       return;
     }
     const registeredProjects = registrationProjects(teamConfig, agent);
-    if (registeredProjects.length === 0 || !registeredProjects.some((project) => sameProject(project, record.project))) {
-      saveSeat(book, { seat, messagingSocket: record.messaging_socket, state: "blocked", reason: "role_session_project_mismatch" });
+    if (registeredProjects.length === 0 || !registeredProjects.some((project) => projectContains(project, record.project))) {
+      blockSeat({ messagingSocket: record.messaging_socket, reason: "role_session_project_mismatch" });
       return;
     }
     let driver;
     try {
       driver = readDriver(paths.configPath);
     } catch (error) {
-      saveSeat(book, { seat, messagingSocket: record.messaging_socket, state: "blocked", reason: `storage_config_unreadable:${error.message}` });
+      blockSeat({ messagingSocket: record.messaging_socket, reason: `storage_config_unreadable:${error.message}` });
       return;
     }
     if (driver.state !== "ok") {
-      saveSeat(book, { seat, messagingSocket: record.messaging_socket, state: "blocked", reason: driver.reason });
+      blockSeat({ messagingSocket: record.messaging_socket, reason: driver.reason });
       return;
     }
     if (driver.driver !== "sqlite") {
-      saveSeat(book, { seat, messagingSocket: record.messaging_socket, state: "blocked", reason: "storage_driver_unsupported" });
+      blockSeat({ messagingSocket: record.messaging_socket, reason: "storage_driver_unsupported" });
       return;
     }
     let storePath;
     try {
       storePath = messageStorePath({ storageDir: paths.storageDir, team, teamConfig });
     } catch (error) {
-      saveSeat(book, { seat, messagingSocket: record.messaging_socket, state: "blocked", reason: `message_store_path_unreadable:${error.message}` });
+      blockSeat({ messagingSocket: record.messaging_socket, reason: `message_store_path_unreadable:${error.message}` });
       return;
     }
     let store;
     try {
       store = openStore(storePath);
     } catch (error) {
-      saveSeat(book, { seat, messagingSocket: record.messaging_socket, state: "blocked", reason: `message_store_unreadable:${error.message}` });
+      blockSeat({ messagingSocket: record.messaging_socket, reason: `message_store_unreadable:${error.message}` });
       return;
     }
     let snapshot;
     try {
       snapshot = readSnapshot(store, team, agent, latestNotifiedCursor(db, seat));
     } catch (error) {
-      saveSeat(book, { seat, messagingSocket: record.messaging_socket, state: "blocked", reason: `message_store_unreadable:${error.message}` });
+      blockSeat({ messagingSocket: record.messaging_socket, reason: `message_store_unreadable:${error.message}` });
       return;
     } finally {
       try { store.close(); } catch { /* keep the read result */ }
@@ -356,7 +368,7 @@ export function createClaudeCodeQueueChannel({
       return;
     }
     if (socketCheck.state !== "ok") {
-      saveSeat(book, { seat, messagingSocket: record.messaging_socket, state: "blocked", reason: socketCheck.reason ?? "messaging_socket_unreadable" });
+      blockSeat({ messagingSocket: record.messaging_socket, reason: socketCheck.reason ?? "messaging_socket_unreadable" });
       return;
     }
     seatReachable(team, agent);

@@ -222,6 +222,9 @@ fi
 if [ -r "$SKILL_DIR/scripts/lib/down-notice.sh" ]; then
   # shellcheck source=scripts/lib/down-notice.sh
   . "$SKILL_DIR/scripts/lib/down-notice.sh"
+  # This session's own seats first, every start: the seat a record is about
+  # must hear it even when another session already saw it once.
+  down_notice_print_seats "$PAIRS" || true
   down_notice_print_once || true
 fi
 
