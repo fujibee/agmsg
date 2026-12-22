@@ -719,5 +719,7 @@ configured_off() {
   fi
   run grep -c 'scripts/doctor.sh' "$BATS_TEST_DIRNAME/../scripts/drivers/types/claude-code/_session-start.sh"
   [ "$output" -ge 5 ]
+  # The template names the install's own skill, rendered per install (--cmd).
+  grep -qF '~/.agents/skills/__SKILL_NAME__/scripts/doctor.sh' "$BATS_TEST_DIRNAME/../scripts/drivers/types/claude-code/template.md"
   [ -f "$SCRIPTS/doctor.sh" ]
 }
