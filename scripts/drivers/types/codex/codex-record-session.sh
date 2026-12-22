@@ -137,7 +137,7 @@ esac
 # own argument. A record holding the subdirectory left agmsgd treating the seat
 # as another project's (role_session_project_mismatch).
 scan_phys="$project_phys"
-_resolved_project="$(agmsg_resolve_project "$PROJECT" codex "$TEAM" 2>/dev/null || true)"
+_resolved_project="$(agmsg_ancestor_project "$PROJECT" codex "$TEAM" 2>/dev/null || true)"
 if [ -n "$_resolved_project" ] && [ "$_resolved_project" != "$PROJECT" ] && [ -d "$_resolved_project" ]; then
   project_phys="$(agmsg_canonical_path "$_resolved_project")"
 fi
