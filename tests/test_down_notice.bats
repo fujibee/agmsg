@@ -458,11 +458,11 @@ print('CLEAN' if not bad else repr(bad))
   printf '%s\n' "$output" | grep -qF "AGMSG: agmsgd is not delivering to this seat (mbp@priv) since"
   printf '%s\n' "$output" | grep -qF "(role_session_project_mismatch). Messages sent to it are stored but not delivered."
   printf '%s\n' "$output" | grep -qF "recover with: run /agmsg actas mbp in this session"
-  ! printf '%s\n' "$output" | grep -qF "someone"
+  refute grep -qF "someone" <<<"$output"
   run down_notice_print_seats "$pairs"
   printf '%s\n' "$output" | grep -qF "(mbp@priv)"
   run down_notice_print_once
-  ! printf '%s\n' "$output" | grep -qF "mbp@priv"
+  refute grep -qF "mbp@priv" <<<"$output"
   printf '%s\n' "$output" | grep -qF "someone@agmsg"
 }
 
