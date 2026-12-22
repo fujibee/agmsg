@@ -938,8 +938,10 @@ test('a refused seat names the command that fixes it', () => {
     assert.equal(blockedRecovery('alice', reason), 'run /agmsg actas alice in that session', reason);
   }
   for (const reason of ['storage_driver_unsupported', 'message_store_unreadable:EACCES', 'storage_config_unreadable:bad']) {
-    assert.equal(blockedRecovery('alice', reason), 'run agmsg doctor', reason);
+    assert.equal(blockedRecovery('alice', reason, '/opt/agmsg'), 'run: bash "/opt/agmsg/scripts/doctor.sh"', reason);
   }
+  // The agmsg CLI does not take "doctor" yet; the recovery must be runnable.
+  assert.doesNotMatch(blockedRecovery('alice', 'storage_driver_unsupported', '/opt/agmsg'), /agmsg doctor/);
 });
 
 test('a refused seat gets a down record after 10 minutes with its recovery, cleared once the record is right', async (t) => {
@@ -981,4 +983,20 @@ test('a refused seat whose session record goes away loses its down record', asyn
   await channel.pollOnce();
   assert.equal(seatBrief(channel).reason, 'role_session_missing');
   assert.ok(f.calls.clears.length > clearsBefore);
+});
+
+test('a seat refused for its store names the doctor script of this install', async (t) => {
+  const f = missingSocketFixture(t, () => ({ state: 'unknown', reason: 'unused' }), () => ({ state: 'ok' }));
+  const channel = createClaudeCodeQueueChannel({
+    ...f.state.options,
+    now: () => Date.UTC(2026, 9, 14) + f.state.minutes * 60_000,
+    readDriver: () => ({ state: 'ok', driver: 'postgres' }),
+    downSet: (key, st, reason, recovery) => { f.calls.sets.push({ key, st, reason, recovery }); return true; },
+    downClear: () => true,
+  });
+  await channel.pollOnce();
+  assert.equal(`${seatBrief(channel).state}/${seatBrief(channel).reason}`, 'blocked/storage_driver_unsupported');
+  f.state.minutes = 10; await channel.pollOnce();
+  assert.equal(f.calls.sets.length, 1);
+  assert.equal(f.calls.sets[0].recovery, `run: bash "${path.join(f.state.options.installRoot, 'scripts', 'doctor.sh')}"`);
 });

@@ -601,7 +601,7 @@ SQL
   env AGMSG_AGENT_PID=$$ bash "$SCRIPTS/actas-claim.sh" "$PROJ" claude-code alice "sid-store" >/dev/null
   source "$SCRIPTS/lib/down-notice.sh"
   key="$(down_notice_key agmsgd.seat "team/alice")"
-  down_notice_set "$key" down "agmsgd cannot reach alice@team (message_store_unreadable:EACCES); messages are stored but not delivered" "run agmsg doctor"
+  down_notice_set "$key" down "agmsgd cannot reach alice@team (message_store_unreadable:EACCES); messages are stored but not delivered" "run: bash \"$SKILL_DIR/scripts/doctor.sh\""
   # Another session already saw it once; the seat's own start still says it.
   down_notice_print_once >/dev/null
   run env AGMSG_AGENT_PID=$$ AGMSG_RESOLVE_PROJECT=0 CLAUDE_CODE_MESSAGING_SOCKET="uds:/tmp/cc-socks/sid-store.sock" \
@@ -609,6 +609,6 @@ SQL
   [ "$status" -eq 0 ]
   grep -qF "AGMSG: agmsgd is not delivering to this seat (alice@team) since" <<<"$output"
   grep -qF "message_store_unreadable:EACCES" <<<"$output"
-  grep -qF "recover with: run agmsg doctor" <<<"$output"
+  grep -qF "recover with: run: bash \"$SKILL_DIR/scripts/doctor.sh\"" <<<"$output"
   [ -e "$SKILL_DIR/run/down/$key.json" ]
 }
