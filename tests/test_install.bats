@@ -4434,10 +4434,10 @@ _in_pty() {
 @test "install: the GitHub star line is never printed when stdout is not a terminal (an agent's shell), fresh or update" {
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ "$status" -eq 0 ]
-  ! grep -qi "star" <<<"$output"
+  refute grep -qi "star on github" <<<"$output"
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
   [ "$status" -eq 0 ]
-  ! grep -qi "star on github" <<<"$output"
+  refute grep -qi "star on github" <<<"$output"
   [ ! -e "$SK/run/star-ask-shown" ]
 }
 
