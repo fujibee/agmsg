@@ -707,3 +707,17 @@ configured_off() {
   [ -f "$tmp_dir/tmp.GGGGGGGGGG" ]
   [ -f "$tmp_dir/tmp.HHHHHHHHHH" ]
 }
+
+# Session-start messages and the skill told users to "run agmsg doctor" while
+# the agmsg CLI refuses doctor as reserved, so following the hint failed. Every
+# user-facing hint names the doctor script, which runs.
+@test "every user-facing doctor hint names a command that runs" {
+  run bash "$SCRIPTS/agmsg" doctor
+  if [ "$status" -eq 2 ] && grep -qF "is reserved" <<<"$output"; then
+    run grep -rnE 'run (`)?agmsg doctor' "$BATS_TEST_DIRNAME/../scripts" "$BATS_TEST_DIRNAME/../SKILL.md" --include='*.sh' --include='*.mjs' --include='*.md'
+    [ "$status" -eq 1 ]
+  fi
+  run grep -c 'scripts/doctor.sh' "$BATS_TEST_DIRNAME/../scripts/drivers/types/claude-code/_session-start.sh"
+  [ "$output" -ge 5 ]
+  [ -f "$SCRIPTS/doctor.sh" ]
+}
