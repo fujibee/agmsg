@@ -957,13 +957,15 @@ STUB
   # host and the token purchase at the sync host fails every try.
   curl -sS "$SYNC_ENDPOINT/_test/data-status?value=403" >/dev/null
   curl -sS "$SYNC_ENDPOINT/_test/token-status?value=503" >/dev/null
-  _REMOTE_DP_RETRY_DELAYS="0 0" AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  AGMSG_TEST_DP_RETRY_DELAYS="0 0" AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
   curl -sS "$SYNC_ENDPOINT/_test/data-status?value=" >/dev/null
   curl -sS "$SYNC_ENDPOINT/_test/token-status?value=" >/dev/null
   [ "$status" -ne 0 ]
   has "$output" "a token for the data server ($SYNC_ENDPOINT) could not be bought: $SYNC_ENDPOINT gave an answer this machine could not read"
   has "$output" "The approval is kept"
   [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
+  # Recorded before the purchase, so it is there although the purchase failed.
+  [ "$(jq -r --arg a "$API_ENDPOINT" '.data_plane[$a] // empty' "$TEST_SKILL_DIR/run/device/device.json")" = "$SYNC_ENDPOINT" ]
   # The data origin was recorded before the purchase, so the rerun asks the sync host with the
   # approval it holds: no "does not know team" from the api host, and no third code.
   AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
@@ -995,7 +997,7 @@ STUB
   start_two_origin_mock
   # One failed purchase, then the host answers again: the retry inside the bound buys it.
   curl -sS "$SYNC_ENDPOINT/_test/token-fail-next?count=1" >/dev/null
-  _REMOTE_DP_RETRY_DELAYS="0 0" run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  AGMSG_TEST_DP_RETRY_DELAYS="0 0" run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
   [ "$status" -eq 0 ]
   has "$output" "Connected: team 'testteam'"
   lacks "$output" "could not be bought"

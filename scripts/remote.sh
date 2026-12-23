@@ -1750,14 +1750,13 @@ _remote_device_approve() {
 # passing reason (unreachable, an unreadable answer) is tried again within a few seconds; any other
 # answer is said at once, with the reason the token module returned. <what> is "approved" or
 # "approved again", for the message. 0 when the token was bought.
-_REMOTE_DP_RETRY_DELAYS="${_REMOTE_DP_RETRY_DELAYS:-2 4}"
 _remote_device_data_plane_adopt() {
   local origin="$1" data_origin="$2" team="$3" what="$4" state="" delay why
   # No node, nothing below can run: stop with node's own error, as before, rather than report an
   # empty answer as a token that could not be stored.
   agmsg_resolve_node >/dev/null || return 1
   _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
-  for delay in 0 $_REMOTE_DP_RETRY_DELAYS; do
+  for delay in 0 ${AGMSG_TEST_DP_RETRY_DELAYS:-2 4}; do
     [ "$delay" = 0 ] || sleep "$delay"
     if state="$(_remote_device_module adopt "$data_origin" "$REMOTE_DEVICE_ID" "" 2>/dev/null)"; then
       return 0
@@ -1770,6 +1769,9 @@ _remote_device_data_plane_adopt() {
     unreachable) why="$data_origin could not be reached." ;;
     bad_response) why="$data_origin gave an answer this machine could not read." ;;
     '') why="the token could not be stored on this machine." ;;
+    rate_limited)
+      # A wait the server asked for: nothing in this command waits it out, so the rerun line stays.
+      why="$data_origin asked this machine to slow down." ;;
     *)
       # A refusal: its own words say what to do, and a plain rerun would only be refused again.
       next=""
