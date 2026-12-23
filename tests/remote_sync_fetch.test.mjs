@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { repairRosterSnapshot } from '../scripts/internal/remote-sync.mjs';
+import { repairRosterSnapshot, rosterRepairFailureLine } from '../scripts/internal/remote-sync.mjs';
 
 const config = { local_team: 'od', server_instance_id: 's', remote_team_id: 't' };
 
@@ -163,4 +163,15 @@ test('the snapshot is read through the engine\'s own public request when no read
     assert.equal(value.repaired, true);
     assert.deepEqual(writes, [{ team: 'od' }]);
   } finally { server.close(); }
+});
+
+test('a snapshot refused because the server keeps encrypted teams only names the way out, not a retry', () => {
+  const refused = Object.assign(new Error('HTTP 403 e2ee_required'), { status: 403, code: 'e2ee_required' });
+  const line = rosterRepairFailureLine('od', refused);
+  assert.match(line, /stores end-to-end encrypted teams only/);
+  assert.match(line, /connect it again without --plain/);
+  assert.doesNotMatch(line, /tried again/);
+  const other = rosterRepairFailureLine('od', new Error('HTTP 500 server-error'));
+  assert.match(other, /HTTP 500 server-error/);
+  assert.match(other, /tried again at the next round trip/);
 });

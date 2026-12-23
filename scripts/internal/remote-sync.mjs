@@ -4687,6 +4687,9 @@ export function keyImportRoute(team, scriptsRoot, ownKey) {
 export const EXIT_SYNC_CONFIG_MISSING = 12;
 export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
 export const EXIT_ONCE_TIMEOUT = 14;
+// write-roster-snapshot: the server stores end-to-end encrypted teams only (403 e2ee_required) and
+// refused a plain team's snapshot. Retrying cannot help; the caller names the way out instead.
+export const EXIT_SNAPSHOT_E2EE_REQUIRED = 15;
 const SYNC_CONFIG_MISSING = "sync-config-missing";
 export const KEY_IMPORT_REQUIRED = "key-import-required";
 
@@ -5447,6 +5450,16 @@ async function lastKnownRosterSequence(config) {
 // the server's sequence). Best-effort: a failure is said and never fails the
 // round trip, and a server that lists no roster-snapshot is left alone.
 export const SNAPSHOT_LAG = 100n;
+// What a round trip says when mending the roster snapshot failed. A server that keeps end-to-end
+// encrypted teams only (403 e2ee_required) refuses a plain team's snapshot every time, so the line
+// names the way out instead of promising a retry that cannot succeed.
+export function rosterRepairFailureLine(team, error) {
+  if (error?.code === "e2ee_required") {
+    return `agmsg: this server stores end-to-end encrypted teams only, so it refused the roster snapshot of plain team '${team}'; retrying will not help. Disconnect the team and connect it again without --plain.`;
+  }
+  return `agmsg: the roster snapshot could not be checked or rewritten (${error?.message}); it will be tried again at the next round trip`;
+}
+
 export async function repairRosterSnapshot(config, dependencies = {}) {
   const requestCall = dependencies.requestCall ?? request;
   const publicCall = dependencies.publicCall ?? requestPublic;
@@ -6443,7 +6456,16 @@ async function main() {
   if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }
   if (command === "export-age-handoff") { await exportAgeHandoff(args); return; }
   if (command === "write-roster-snapshot") {
-    process.stdout.write(`${JSON.stringify(await writeRosterSnapshot(args))}\n`);
+    let written;
+    try {
+      written = await writeRosterSnapshot(args);
+    } catch (error) {
+      if (error?.code !== "e2ee_required") throw error;
+      process.stdout.write(`${JSON.stringify({ type: "roster_snapshot_refused", reason: "e2ee_required" })}\n`);
+      process.exitCode = EXIT_SNAPSHOT_E2EE_REQUIRED;
+      return;
+    }
+    process.stdout.write(`${JSON.stringify(written)}\n`);
     return;
   }
   if (command === "verify-age-handoff") { await verifyAgeHandoff(args); return; }
@@ -6528,7 +6550,7 @@ async function main() {
         const repair = await repairRosterSnapshot(config);
         if (repair.repaired) await event("roster-snapshot.repaired", repair);
       } catch (repairError) {
-        if (!roundTripExpired()) process.stderr.write(`agmsg: the roster snapshot could not be checked or rewritten (${repairError.message}); it will be tried again at the next round trip\n`);
+        if (!roundTripExpired()) process.stderr.write(`${rosterRepairFailureLine(config.local_team, repairError)}\n`);
       }
     } catch (error) {
       if (roundTripExpired()) {
