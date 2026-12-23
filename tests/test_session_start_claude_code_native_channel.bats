@@ -571,3 +571,44 @@ SQL
   grep -Fq 'agmsgd is running and will deliver' <<< "$output"
   refute grep -Fq 'invoke the Monitor tool' <<< "$output"
 }
+
+# A seat went 17 days without delivery: the record named a subdirectory of the registered project,
+# agmsgd refused the seat (role_session_project_mismatch), and session start
+# kept every field of an existing record, so no restart corrected it. The seat's
+# own start now writes back the project it is registered at, and the daemon's
+# record of that mismatch goes with it.
+@test "session-start: an existing record naming another project gets the registered project back, and its mismatch down record goes" {
+  _mark_daemon_ready
+  env AGMSG_AGENT_PID=$$ bash "$SCRIPTS/actas-claim.sh" "$PROJ" claude-code alice "sid-proj" >/dev/null
+  source "$SCRIPTS/lib/role-session.sh"
+  source "$SCRIPTS/lib/resolve-project.sh"
+  want="$(agmsg_canonical_path "$PROJ")"
+  agmsg_role_session_set_project team alice "$want/.claude/skills"
+  [ "$(agmsg_role_session_get team alice project)" = "$want/.claude/skills" ]
+  source "$SCRIPTS/lib/down-notice.sh"
+  key="$(down_notice_key agmsgd.seat "team/alice")"
+  down_notice_set "$key" down "agmsgd cannot reach alice@team (role_session_project_mismatch); messages are stored but not delivered" "run /agmsg actas alice in that session"
+  run env AGMSG_AGENT_PID=$$ AGMSG_RESOLVE_PROJECT=0 CLAUDE_CODE_MESSAGING_SOCKET="uds:/tmp/cc-socks/sid-proj.sock" \
+    bash "$SCRIPTS/session-start.sh" claude-code "$PROJ" <<< '{"session_id":"sid-proj"}'
+  [ "$status" -eq 0 ]
+  [ "$(agmsg_role_session_get team alice project)" = "$want" ]
+  [ ! -e "$SKILL_DIR/run/down/$key.json" ]
+  refute grep -qF "not delivering to this seat" <<<"$output"
+}
+
+@test "session-start: a seat agmsgd refuses for another reason is told so at its own start, with the fix" {
+  _mark_daemon_ready
+  env AGMSG_AGENT_PID=$$ bash "$SCRIPTS/actas-claim.sh" "$PROJ" claude-code alice "sid-store" >/dev/null
+  source "$SCRIPTS/lib/down-notice.sh"
+  key="$(down_notice_key agmsgd.seat "team/alice")"
+  down_notice_set "$key" down "agmsgd cannot reach alice@team (message_store_unreadable:EACCES); messages are stored but not delivered" "run: bash \"$SKILL_DIR/scripts/doctor.sh\""
+  # Another session already saw it once; the seat's own start still says it.
+  down_notice_print_once >/dev/null
+  run env AGMSG_AGENT_PID=$$ AGMSG_RESOLVE_PROJECT=0 CLAUDE_CODE_MESSAGING_SOCKET="uds:/tmp/cc-socks/sid-store.sock" \
+    bash "$SCRIPTS/session-start.sh" claude-code "$PROJ" <<< '{"session_id":"sid-store"}'
+  [ "$status" -eq 0 ]
+  grep -qF "AGMSG: agmsgd is not delivering to this seat (alice@team) since" <<<"$output"
+  grep -qF "message_store_unreadable:EACCES" <<<"$output"
+  grep -qF "recover with: run: bash \"$SKILL_DIR/scripts/doctor.sh\"" <<<"$output"
+  [ -e "$SKILL_DIR/run/down/$key.json" ]
+}

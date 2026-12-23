@@ -982,6 +982,32 @@ _status_claude_code_destinations() {   # <project> <hooks status output>
   done < <(bash "$SCRIPT_DIR/identities.sh" "$project" claude-code 2>/dev/null || true)
 }
 
+# A seat of this project that agmsgd refuses or cannot reach, from the daemon's
+# own down record (lib/down-notice.sh, the agmsgd.seat records the Claude Code
+# and Codex channels write). The destination line above is read from the seat's
+# record and said "recorded" for a seat agmsgd had refused for 17 days
+# (role_session_project_mismatch); this is the daemon's verdict next to it.
+_status_seat_down_lines() {   # <type> <project>
+  local type="$1" project="$2" team agent key dir f json reason since recovery
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/lib/down-notice.sh" 2>/dev/null || return 0
+  dir="$(_down_notice_dir)" || return 0
+  [ -d "$dir" ] || return 0
+  while IFS=$'\t' read -r team agent; do
+    [ -n "$team" ] && [ -n "$agent" ] || continue
+    key="$(down_notice_key agmsgd.seat "$team/$agent")"
+    f="$dir/$key.json"
+    [ -f "$f" ] || continue
+    json="$(<"$f")" 2>/dev/null || continue
+    reason="$(_down_notice_field "$json" reason)" || reason=""
+    since="$(_down_notice_field "$json" since)" || since=""
+    recovery="$(_down_notice_field "$json" recovery)" || recovery=""
+    reason="${reason%; messages are stored but not delivered}"
+    printf 'seat %s@%s: NOT DELIVERING since %s: %s; messages are stored but not delivered%s\n' \
+      "$agent" "$team" "$since" "$reason" "${recovery:+; recover with: $recovery}"
+  done < <(bash "$SCRIPT_DIR/identities.sh" "$project" "$type" 2>/dev/null || true)
+}
+
 do_status() {
   local TYPE="${1:-}"
   local PROJECT="${2:-}"
@@ -1005,6 +1031,7 @@ do_status() {
       if [ "$TYPE" = claude-code ]; then
         _status_claude_code_destinations "$PROJECT" "$hooks_out"
       fi
+      _status_seat_down_lines "$TYPE" "$PROJECT"
     else
       agmsg_delivery_status "$TYPE" "$PROJECT"
       [ -z "${STATUS_AGMSGD_NOTE:-}" ] || echo "note: $STATUS_AGMSGD_NOTE"
