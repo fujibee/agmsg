@@ -189,6 +189,32 @@ test('with agmsgd not running, status says so instead of showing an empty seat l
   assert.match(status(), /agmsgd is not running; there is no seat state to show/);
 });
 
+// A caller in its own pid namespace (a Linux sandbox) sees neither the
+// executor's pid nor its socket; only the heartbeat says agmsgd is running.
+function unseenExecutor({ root, db }, at) {
+  db.prepare("UPDATE daemon_owner SET gen=1, state='ready', socket=?, executor_pid=?, executor_boot_id=?").run(join(root, 'run/no.sock'), spawnSync(process.execPath, ['-e', '']).pid, bootId());
+  db.prepare("UPDATE daemon_intent SET desired='on'").run();
+  db.prepare("UPDATE meta SET install_id='display-test', node_path=?").run(process.execPath);
+  writeFileSync(join(root, 'run/agmsgd-heartbeat.json'), JSON.stringify({ install_id: 'display-test', gen: 1, sequence: 1, at: at.toISOString(), pid_ns: 'pid:[0]' }));
+}
+
+test('a fresh heartbeat from an unseen executor: the seat lines do not say agmsgd is not running', { skip: process.platform !== 'linux' }, t => {
+  const f = fixture(t);
+  unseenExecutor(f, new Date());
+  const text = f.status();
+  assert.match(text, /agmsgd is running .*recent heartbeat/);
+  assert.match(text, /Codex seats: agmsgd is running but did not answer in time/);
+  assert.doesNotMatch(text, /agmsgd is not running/);
+});
+
+test('a stale heartbeat from an unseen executor: the seat lines still say agmsgd is not running', { skip: process.platform !== 'linux' }, async t => {
+  const f = fixture(t);
+  unseenExecutor(f, new Date(Date.now() - 60000));
+  const text = await runAsync(f.root);
+  assert.match(text, /^Seats: agmsgd is not running; there is no seat state/m);
+  assert.match(text, /^Codex seats: agmsgd is not running; there is no seat state/m);
+});
+
 test('with agmsgd running but silent on seats, status says it did not answer', async t => {
   const f = fixture(t);
   await fakeDaemon(t, f, { mode: 'silent' });
@@ -362,7 +388,8 @@ test('a running agmsgd whose process cannot be confirmed alive and that does not
   const f = fixture(t);
   await fakeDaemon(t, f, { mode: 'silent' });
   // An old-format boot record: a live pid cannot be told from another boot.
-  f.db.prepare("UPDATE daemon_owner SET executor_boot_id='12345'").run();
+  // No socket either, or the status answer alone would prove it is running.
+  f.db.prepare("UPDATE daemon_owner SET executor_boot_id='12345', socket=?").run(join(f.root, 'run/no.sock'));
   const text = await runAsync(f.root);
   assert.match(text, /could not be confirmed to be running/);
   assert.doesNotMatch(text, /agmsgd is not running; there is no seat state/);

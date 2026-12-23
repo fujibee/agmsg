@@ -161,18 +161,30 @@ export function readOwnerAndIntentReadOnly(installRoot, { checkProcess = true } 
   }
 }
 
-// What the running agmsgd last observed about its seats. It keeps that in
-// memory only, so it is asked each time; with no running agmsgd there is
-// nothing to show, and that is said instead of an empty list.
-//   state: "ok" | "daemon_not_running" | "no_answer"
-export async function readSeatsFromDaemon(owner, alive, timeoutMs = 2000) {
-  if (owner?.state !== "ready" || !owner.socket || alive === false) return { state: "daemon_not_running" };
-  const response = await queryDaemon(owner.socket, "seats", timeoutMs);
-  if (response !== null) return { state: "ok", codex: response.codex, claude_code: response.claude_code, terminal_poke: response.terminal_poke, grok_queue: response.grok_queue };
-  // No answer from a process that is known to be alive is "did not answer"; if
-  // even its liveness cannot be confirmed (an old record without a boot id),
-  // that is what is reported, not "stopped".
-  return { state: alive === null ? "liveness_unconfirmed" : "no_answer" };
+// Whether agmsgd runs (socket, then heartbeat, then the recorded pid) and what
+// it last observed about its seats. It keeps those in memory only, so they are
+// asked each time; with no running agmsgd there is nothing to show, and that is
+// said instead of an empty list.
+//   seats.state: "ok" | "daemon_not_running" | "liveness_unconfirmed" | "no_answer"
+export async function observeDaemonAndSeats(installRoot, { owner, installId }, timeoutMs = 2000) {
+  const liveness = await observeLiveness(installRoot, { owner, installId });
+  let alive = null;
+  if (liveness.running) alive = true;
+  // The heartbeat check already proved this owner's executor gone; asking the
+  // same pid again would only repeat that (on Windows, more powershell calls).
+  else if (liveness.heartbeat?.state === 'contradicted') alive = false;
+  else if (owner.state !== 'none' && owner.executor_pid != null) {
+    try { alive = isAlive({ pid: owner.executor_pid, bootId: owner.executor_boot_id, startedAt: owner.executor_started_at }); }
+    catch { alive = null; } // Caller restrictions cannot refute a socket/heartbeat.
+  }
+  const response = liveness.source === 'socket' ? await queryDaemon(owner.socket, "seats", timeoutMs) : null;
+  const seats = response !== null
+    ? { state: "ok", codex: response.codex, claude_code: response.claude_code, terminal_poke: response.terminal_poke, grok_queue: response.grok_queue }
+    // No answer from a process that is known to be alive is "did not answer"; if
+    // even its liveness cannot be confirmed (an old record without a boot id),
+    // that is what is reported, not "stopped".
+    : { state: owner.state !== "ready" || alive === false ? "daemon_not_running" : alive === null ? "liveness_unconfirmed" : "no_answer" };
+  return { liveness, alive, seats };
 }
 
 const inventoryOf = (seats, key) => seats.state === "ok"
@@ -197,9 +209,9 @@ async function main() {
     process.stderr.write("usage: status.mjs <installRoot>\n");
     process.exit(2);
   }
-  let owner, intent, alive, codexPending, codexExpired, lastAttempt, installId;
+  let owner, intent, codexPending, codexExpired, lastAttempt, installId;
   try {
-    ({ owner, intent, alive, codexPending, codexExpired, lastAttempt, installId } = readOwnerAndIntentReadOnly(installRoot, { checkProcess: false }));
+    ({ owner, intent, codexPending, codexExpired, lastAttempt, installId } = readOwnerAndIntentReadOnly(installRoot, { checkProcess: false }));
   } catch (error) {
     // An input that can be detected as an error is reported at
     // that entry point, with a nonzero exit -- not a raw stack trace, and
@@ -207,20 +219,9 @@ async function main() {
     process.stderr.write(`agmsgd status: could not read install.db: ${error.message}\n`);
     process.exit(1);
   }
-  const liveness = await observeLiveness(installRoot, { owner, installId });
+  const { liveness, alive, seats: seatState } = await observeDaemonAndSeats(installRoot, { owner, installId });
   const reachable = liveness.source === 'socket';
-  if (liveness.running) alive = true;
-  // The heartbeat check already proved this owner's executor gone; asking the
-  // same pid again would only repeat that (on Windows, more powershell calls).
-  else if (liveness.heartbeat?.state === 'contradicted') alive = false;
-  else if (owner.state !== 'none' && owner.executor_pid != null) {
-    try { alive = isAlive({ pid: owner.executor_pid, bootId: owner.executor_boot_id, startedAt: owner.executor_started_at }); }
-    catch { alive = null; } // Caller restrictions cannot refute a socket/heartbeat.
-  }
   const result = classify({ owner, intent, alive, reachable, lastAttempt, heartbeatFresh: liveness.source === 'heartbeat' });
-  const seatState = reachable
-    ? await readSeatsFromDaemon(owner, alive)
-    : { state: owner.state !== "ready" || alive === false ? "daemon_not_running" : alive === null ? "liveness_unconfirmed" : "no_answer" };
   const codexSeats = inventoryOf(seatState, "codex");
   const claudeCodeSeats = inventoryOf(seatState, "claude_code");
   const terminalPokeSeats = inventoryOf(seatState, "terminal_poke");
