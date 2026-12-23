@@ -1000,3 +1000,26 @@ test('a seat refused for its store names the doctor script of this install', asy
   assert.equal(f.calls.sets.length, 1);
   assert.equal(f.calls.sets[0].recovery, `run: bash "${path.join(f.state.options.installRoot, 'scripts', 'doctor.sh')}"`);
 });
+
+// A seat removed or renamed while it had a down record: the record went with
+// the seat book row, or doctor kept naming a seat that no longer exists.
+test('a Claude Code seat that leaves the roster loses its down record; a seat of an unreadable team keeps it', async (t) => {
+  const { state } = channelFixture(t);
+  const [alice] = state.options.listSeats().seats;
+  const bob = { ...alice, team: 'other', agent: 'bob' };
+  let roster = { state: 'ok', seats: [alice, bob], skipped: [] };
+  const clears = [];
+  const channel = createClaudeCodeQueueChannel({
+    ...state.options, listSeats: () => roster, readSnapshot: () => ({ state: 'ok', unread: false, upTo: '{}' }),
+    downSet: () => true,
+    downClear: (key) => { clears.push(key); return true; },
+  });
+  await channel.pollOnce();
+  clears.length = 0;
+  roster = { state: 'ok', seats: [], skipped: [{ team: 'other', reason: 'team_roster_unreadable' }] };
+  await channel.pollOnce();
+  assert.equal(seatBrief(channel, JSON.stringify(['test', 'alice'])), undefined);
+  assert.equal(clears.filter((key) => /^agmsgd\.seat\.test-alice-/.test(key)).length, 1, 'the departed seat record is cleared');
+  assert.equal(clears.filter((key) => /^agmsgd\.seat\.other-bob-/.test(key)).length, 0, 'a seat of an unreadable team keeps its record');
+  await channel.stop();
+});
