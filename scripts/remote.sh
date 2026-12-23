@@ -1753,6 +1753,9 @@ _remote_device_approve() {
 _REMOTE_DP_RETRY_DELAYS="${_REMOTE_DP_RETRY_DELAYS:-2 4}"
 _remote_device_data_plane_adopt() {
   local origin="$1" data_origin="$2" team="$3" what="$4" state="" delay why
+  # No node, nothing below can run: stop with node's own error, as before, rather than report an
+  # empty answer as a token that could not be stored.
+  agmsg_resolve_node >/dev/null || return 1
   _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
   for delay in 0 $_REMOTE_DP_RETRY_DELAYS; do
     [ "$delay" = 0 ] || sleep "$delay"
