@@ -36,6 +36,7 @@ setup() {
   MOCK_TEAM_CIPHER_PROFILE="${MOCK_TEAM_CIPHER_PROFILE-age-v1}" \
   MOCK_TEAM_FEATURES="${MOCK_TEAM_FEATURES:-}" \
   MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="${MOCK_ROSTER_SNAPSHOT_WRITE_STATUS:-}" \
+  MOCK_ROSTER_SNAPSHOT_WRITE_CODE="${MOCK_ROSTER_SNAPSHOT_WRITE_CODE:-}" \
   MOCK_PULL_MIN_AVAILABLE_SEQ="${MOCK_PULL_MIN_AVAILABLE_SEQ:-}" \
     "$MOCK_PYTHON3" "$BATS_TEST_DIRNAME/helpers/mock_remote_server.py" 0 \
     </dev/null > "$TEST_SKILL_DIR/server.port" 2>"$TEST_SKILL_DIR/server.log" 3>&- &
@@ -222,6 +223,7 @@ restart_mock_server() {
   MOCK_TEAM_CIPHER_PROFILE="${MOCK_TEAM_CIPHER_PROFILE-age-v1}" \
   MOCK_TEAM_FEATURES="${MOCK_TEAM_FEATURES:-}" \
   MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="${MOCK_ROSTER_SNAPSHOT_WRITE_STATUS:-}" \
+  MOCK_ROSTER_SNAPSHOT_WRITE_CODE="${MOCK_ROSTER_SNAPSHOT_WRITE_CODE:-}" \
   MOCK_PULL_MIN_AVAILABLE_SEQ="${MOCK_PULL_MIN_AVAILABLE_SEQ:-}" \
     "$MOCK_PYTHON3" "$BATS_TEST_DIRNAME/helpers/mock_remote_server.py" 0 \
       </dev/null > "$TEST_SKILL_DIR/server.port" 2>"$TEST_SKILL_DIR/server.log" 3>&- &
@@ -300,6 +302,22 @@ skip_if_no_age() {
     -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1"
   [ "$status" -eq 0 ]
   [[ "$output" == *'"sequence": null'* ]]
+}
+
+@test "connect: a server that keeps encrypted teams only refuses a plain snapshot, and the line names the way out instead of a retry" {
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="403"
+  MOCK_ROSTER_SNAPSHOT_WRITE_CODE="e2ee_required"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "stores end-to-end encrypted teams only" <<<"$output"
+  grep -qF "connect it again without --plain" <<<"$output"
+  refute grep -qF "write-roster-snapshot --team" <<<"$output"
+  # The engine command itself says why, in a form a caller can branch on.
+  run bash "$SCRIPTS/remote-sync.sh" write-roster-snapshot --team testteam
+  [ "$status" -eq 15 ]
+  grep -qF '"reason":"e2ee_required"' <<<"$output"
 }
 
 @test "connect: a roster snapshot write that fails is a stated line, not a silent drop, and connect still succeeds" {
@@ -3753,6 +3771,7 @@ start_second_mock_server() {
   MOCK_TEAM_CIPHER_PROFILE="${MOCK_TEAM_CIPHER_PROFILE-age-v1}" \
   MOCK_TEAM_FEATURES="${MOCK_TEAM_FEATURES:-}" \
   MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="${MOCK_ROSTER_SNAPSHOT_WRITE_STATUS:-}" \
+  MOCK_ROSTER_SNAPSHOT_WRITE_CODE="${MOCK_ROSTER_SNAPSHOT_WRITE_CODE:-}" \
   MOCK_PULL_MIN_AVAILABLE_SEQ="${MOCK_PULL_MIN_AVAILABLE_SEQ:-}" \
     "$MOCK_PYTHON3" "$BATS_TEST_DIRNAME/helpers/mock_remote_server.py" 0 \
       </dev/null > "$TEST_SKILL_DIR/server-b.port" 2>"$TEST_SKILL_DIR/server-b.log" 3>&- &

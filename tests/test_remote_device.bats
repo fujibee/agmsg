@@ -945,6 +945,64 @@ STUB
   stop_engine
 }
 
+@test "device reapprove: through the api/sync split, a token the data server will not sell names the reason, and the rerun uses the approval with no new code" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  # As on the machine this was seen on: no data origin recorded for the approval, so a reuse probe
+  # asks the api host for data and reads its 404 as "does not know team".
+  jq 'del(.data_plane)' "$TEST_SKILL_DIR/run/device/device.json" > "$TEST_SKILL_DIR/run/device/device.json.new"
+  mv "$TEST_SKILL_DIR/run/device/device.json.new" "$TEST_SKILL_DIR/run/device/device.json"
+  # The data host takes neither the old token nor a new purchase: the approval succeeds at the api
+  # host and the token purchase at the sync host fails every try.
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=403" >/dev/null
+  curl -sS "$SYNC_ENDPOINT/_test/token-status?value=503" >/dev/null
+  _REMOTE_DP_RETRY_DELAYS="0 0" AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=" >/dev/null
+  curl -sS "$SYNC_ENDPOINT/_test/token-status?value=" >/dev/null
+  [ "$status" -ne 0 ]
+  has "$output" "a token for the data server ($SYNC_ENDPOINT) could not be bought: $SYNC_ENDPOINT gave an answer this machine could not read"
+  has "$output" "The approval is kept"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
+  # The data origin was recorded before the purchase, so the rerun asks the sync host with the
+  # approval it holds: no "does not know team" from the api host, and no third code.
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "uses this machine's existing approval on $API_ENDPOINT; no new approval was needed"
+  lacks "$output" "does not know team"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
+  [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
+  [ "$(recorded_device_endpoint)" = "$API_ENDPOINT" ]
+  stop_engine
+}
+
+@test "device reapprove: through the api/sync split, an approval with no recorded data origin is still reused through the team's own address, and the origin is written down" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  jq 'del(.data_plane)' "$TEST_SKILL_DIR/run/device/device.json" > "$TEST_SKILL_DIR/run/device/device.json.new"
+  mv "$TEST_SKILL_DIR/run/device/device.json.new" "$TEST_SKILL_DIR/run/device/device.json"
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "uses this machine's existing approval on $API_ENDPOINT; no new approval was needed"
+  lacks "$output" "does not know team"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ "$(jq -r --arg a "$API_ENDPOINT" '.data_plane[$a] // empty' "$TEST_SKILL_DIR/run/device/device.json")" = "$SYNC_ENDPOINT" ]
+  stop_engine
+}
+
+@test "device connect: through the api/sync split, a passing failure of the first data token is tried again and connect completes" {
+  start_two_origin_mock
+  # One failed purchase, then the host answers again: the retry inside the bound buys it.
+  curl -sS "$SYNC_ENDPOINT/_test/token-fail-next?count=1" >/dev/null
+  _REMOTE_DP_RETRY_DELAYS="0 0" run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "Connected: team 'testteam'"
+  lacks "$output" "could not be bought"
+  [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
+  stop_engine
+}
+
 @test "device reapprove: one machine, one approval -- a team the approved device already reaches is moved onto it with no new code" {
   start_two_origin_mock
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam

@@ -1724,15 +1724,10 @@ _remote_device_approve() {
   # endpoint given; data calls move to the origin the poll named, once a token is
   # bought there too (the sync host does not know this device until it is asked).
   if [ -n "$REMOTE_DEVICE_DATA_PLANE_URL" ]; then
-    local data_origin node
+    local data_origin
     data_origin="$(_remote_endpoint_origin "$REMOTE_DEVICE_DATA_PLANE_URL")"
     if [ "$data_origin" != "$origin" ]; then
-      node="$(agmsg_resolve_node)" || return 1
-      if ! AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" adopt "$data_origin" "$REMOTE_DEVICE_ID" "" >/dev/null 2>&1; then
-        echo "agmsg: the device was approved, but a token for the data server ($data_origin) could not be bought; run the command again." >&2
-        return 1
-      fi
-      AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
+      _remote_device_data_plane_adopt "$origin" "$data_origin" "$team" approved || return 1
       REMOTE_DEVICE_ADDRESS="$data_origin"
     fi
   fi
@@ -1746,6 +1741,41 @@ _remote_device_approve() {
   fi
 }
 
+# _remote_device_data_plane_adopt <device-origin> <data-origin> <team> <what>
+# Agmsg cloud's api/sync host split, after an approval at <device-origin>: records that its data
+# lives at <data-origin> FIRST, then buys the first token there. Recording first means a failed
+# purchase still leaves the address known, so running the command again (or the next team of a
+# reapprove --all) asks the data server with this approval instead of asking the device server for
+# data and reading its 404 as "the server does not know this team". A purchase that fails for a
+# passing reason (unreachable, an unreadable answer) is tried again within a few seconds; any other
+# answer is said at once, with the reason the token module returned. <what> is "approved" or
+# "approved again", for the message. 0 when the token was bought.
+_REMOTE_DP_RETRY_DELAYS="${_REMOTE_DP_RETRY_DELAYS:-2 4}"
+_remote_device_data_plane_adopt() {
+  local origin="$1" data_origin="$2" team="$3" what="$4" state="" delay why
+  _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
+  for delay in 0 $_REMOTE_DP_RETRY_DELAYS; do
+    [ "$delay" = 0 ] || sleep "$delay"
+    if state="$(_remote_device_module adopt "$data_origin" "$REMOTE_DEVICE_ID" "" 2>/dev/null)"; then
+      return 0
+    fi
+    state="${state%%$'\n'*}"; state="${state%$'\r'}"
+    case "$state" in unreachable|bad_response|'') ;; *) break ;; esac
+  done
+  local next=" The approval is kept: run the command again and it uses this approval without a new one."
+  case "$state" in
+    unreachable) why="$data_origin could not be reached." ;;
+    bad_response) why="$data_origin gave an answer this machine could not read." ;;
+    '') why="the token could not be stored on this machine." ;;
+    *)
+      # A refusal: its own words say what to do, and a plain rerun would only be refused again.
+      next=""
+      why="$(_remote_credential_say "$state" "$team" "$data_origin")" || why="$data_origin refused it ($state); the approval is kept, and running the command again asks once more." ;;
+  esac
+  echo "agmsg: the device was $what, but a token for the data server ($data_origin) could not be bought: $why$next" >&2
+  return 1
+}
+
 # _remote_device_reuse_probe <device-origin> <team-id> -> 0 when this install already holds a
 # live device at that origin and the team answers a read with its token (one machine, one
 # approval: an approved device reaches every team of its organization, on agmsg cloud and on the
@@ -1754,11 +1784,14 @@ _remote_device_approve() {
 # other answer): the caller asks for an approval as before. One read, once per command.
 _REMOTE_REUSE_DATA_ORIGIN=""
 _remote_device_reuse_probe() {
-  local origin="${1%/}" team_id="$2" data out code
+  local origin="${1%/}" team_id="$2" team_endpoint="${3:-}" data out code
   _REMOTE_REUSE_DATA_ORIGIN=""
   [ -n "$team_id" ] || return 1
   _remote_has_device "$origin" || return 1
-  data="$(_remote_endpoint_origin "${REMOTE_DEVICE_DATA_PLANE_NOW:-$origin}")"
+  # The data origin recorded for the approval; without one (an approval whose data origin was never
+  # written), the address the team itself is bound to, which is where its data lives. Asking the
+  # device origin for data is the last resort: on a split server it answers 404 for every team.
+  data="$(_remote_endpoint_origin "${REMOTE_DEVICE_DATA_PLANE_NOW:-${team_endpoint:-$origin}}")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-reuse-probe.XXXXXX")" || return 1
   code="$(_remote_http_get_json_retrying "$data/v1/members" "$team_id" "$out" 2>/dev/null)" || code="000"
   if [ "$code" = "200" ]; then
@@ -4516,7 +4549,13 @@ cmd_connect() {
   # that does -- not a claim a later sync will pick it up, which would not
   # be true today.
   if _remote_binding_lists_feature "$cfg" roster-snapshot; then
-    if ! bash "$SCRIPT_DIR/remote-sync.sh" write-roster-snapshot --team "$team" >/dev/null; then
+    local snap_rc=0
+    bash "$SCRIPT_DIR/remote-sync.sh" write-roster-snapshot --team "$team" >/dev/null || snap_rc=$?
+    if [ "$snap_rc" -eq 15 ]; then
+      # 403 e2ee_required: the server keeps end-to-end encrypted teams only. The retry command would
+      # be refused every time, so the line names the way out instead.
+      echo "agmsg: team '$team' is connected, but this server stores end-to-end encrypted teams only and refused its plain roster snapshot; retrying will not help. Disconnect it (remote.sh disconnect $(agmsg_shq "$team")) and connect it again without --plain." >&2
+    elif [ "$snap_rc" -ne 0 ]; then
       echo "agmsg: team '$team' is connected, but the initial roster snapshot could not be written. Run: bash $(agmsg_shq "$SCRIPT_DIR/remote-sync.sh") write-roster-snapshot --team $(agmsg_shq "$team") to retry." >&2
     fi
   fi
@@ -7570,7 +7609,7 @@ cmd_reapprove() {
   reuse_rc=1
   if [ -z "${REMOTE_DEVICE_MACHINE_NAME:-}" ] && [ "$REMOTE_DEVICE_AGENT_NAME_SET" -eq 0 ]; then
     reuse_rc=0
-    _remote_device_reuse_probe "$origin" "$team_id" || reuse_rc=$?
+    _remote_device_reuse_probe "$origin" "$team_id" "$endpoint" || reuse_rc=$?
   fi
   if [ "$reuse_rc" -eq 0 ]; then
     local reuse_device_endpoint=""
@@ -7581,6 +7620,11 @@ cmd_reapprove() {
         echo "agmsg: this machine is already approved on $origin, but the address of team '$team' could not be updated; run: remote.sh set-endpoint --endpoint $_REMOTE_REUSE_DATA_ORIGIN $team" >&2
         exit 1
       }
+    fi
+    # Found through the team's own address: write it down for the approval, so the next command
+    # (another team, a pull) asks the data server first too.
+    if [ -z "$REMOTE_DEVICE_DATA_PLANE_NOW" ] && [ -n "$reuse_device_endpoint" ]; then
+      _remote_device_module record-data-plane "$origin" "$_REMOTE_REUSE_DATA_ORIGIN" >/dev/null 2>&1 || true
     fi
     _remote_reapprove_clear_refusal "$team"
     echo "Team '$team' uses this machine's existing approval on $origin; no new approval was needed. Its messages, read state and keys are unchanged."
@@ -7615,13 +7659,7 @@ cmd_reapprove() {
   if [ -n "$REMOTE_DEVICE_DATA_PLANE_URL" ]; then
     new_endpoint="$(_remote_endpoint_origin "$REMOTE_DEVICE_DATA_PLANE_URL")"
     if [ "$new_endpoint" != "$origin" ]; then
-      local node
-      node="$(agmsg_resolve_node)" || exit 1
-      if ! AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" adopt "$new_endpoint" "$REMOTE_DEVICE_ID" "" >/dev/null 2>&1; then
-        echo "agmsg: the device was approved again, but a token for the data server ($new_endpoint) could not be bought; run the command again." >&2
-        exit 1
-      fi
-      AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" record-data-plane "$origin" "$new_endpoint" >/dev/null 2>&1 || true
+      _remote_device_data_plane_adopt "$origin" "$new_endpoint" "$team" "approved again" || exit 1
       new_device_endpoint="$origin"
     fi
   fi
