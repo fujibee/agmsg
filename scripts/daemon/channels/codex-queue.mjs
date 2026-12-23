@@ -402,6 +402,13 @@ export function createCodexQueueChannel({
       }
     }
   }
+  // The seat left the roster: no record, and no clock left running for it.
+  function seatGone(team, agent) {
+    const seat = seatKey(team, agent);
+    blockedSince.delete(seat);
+    downKept.delete(seat);
+    downClear(downKeyOf(team, agent));
+  }
   let rosterReasons = new Map();
   let activeController = null;
   let activePoll = null;
@@ -675,12 +682,18 @@ export function createCodexQueueChannel({
         if (!registeredKeys.has(key)) seats.push({ team, agent, teamConfig: null, registered: false });
       }
       const knownKeys = new Set([...registeredKeys, ...pendingKeys]);
+      const skippedTeams = new Set((roster.skipped ?? []).map(({ team }) => team));
       for (const key of book.keys()) {
         if (!knownKeys.has(key)) {
           // Logged once, then dropped: a renamed or departed seat is not kept as a
           // stale row under its old name until agmsgd restarts (#2050).
           seatPoller.changeState(key, () => saveSeat(book, { seat: key, state: "unaddressable", reason: "seat_registration_missing" }));
           book.delete(key);
+          // Its down record goes too, or doctor keeps naming a seat that no
+          // longer exists. A team whose roster could not be read keeps its
+          // seats' records: they may well still be there.
+          const [team, agent] = JSON.parse(key);
+          if (agent && !skippedTeams.has(team)) seatGone(team, agent);
         }
       }
       // Sequential processing also serializes codex queue writes that share a
