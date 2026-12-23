@@ -1094,11 +1094,14 @@ STUB
   start_two_origin_mock
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
   [ "$status" -eq 0 ]
-  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=404&body=not_found" >/dev/null
+  # The token this machine holds now belongs to another organization: the data host answers it 404.
+  # The approval that follows gets a new token, which the host answers (the team is still there).
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=404&body=not_found&tokens=current" >/dev/null
   AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
   curl -sS "$SYNC_ENDPOINT/_test/data-status?value=" >/dev/null
   [ "$status" -eq 0 ]
   has "$output" "does not know team 'testteam' for the organization this machine is approved in"
+  has "$output" "approved again on $API_ENDPOINT"
   [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
   stop_engine
 }
