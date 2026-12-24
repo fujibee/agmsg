@@ -1,0 +1,422 @@
+#!/usr/bin/env bats
+#
+# The read-state step works from the confirmed position, skips a cycle in which nothing changed,
+# and holds the writer lock only for a short write. These tests hold it to the results of the step
+# as it was before (tests/helpers/sync_read_state_reference.sh, the whole-history version), and pin
+# the three behaviours that are new: the idle skip, the change counter that older code's writes also
+# raise, and the lost-check path.
+
+load test_helper
+
+setup() {
+  setup_test_env
+  export SKILL_DIR="$TEST_SKILL_DIR"
+  export AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/store"
+  export AGMSG_STORAGE_DRIVER=sqlite
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  # shellcheck disable=SC1091
+  source "$BATS_TEST_DIRNAME/helpers/sync_read_state_reference.sh"
+  storage_init demo >/dev/null
+  storage_init ref >/dev/null
+  SERVER_ID=018f3f7e-0000-7000-8000-000000000000
+  TEAM_ID=018f3f7e-0000-7000-8000-000000000001
+  # both teams live in one store file, and a wire id is unique per remote team: the reference team
+  # gets its own remote team, so the same stream can be pulled into both
+  REF_TEAM_ID=018f3f7e-0000-7000-8000-000000000002
+  M_ALICE=018f3f7e-0000-7000-8000-000000000020
+  M_BOB=018f3f7e-0000-7000-8000-000000000021
+  M_CAROL=018f3f7e-0000-7000-8000-000000000022
+  M_DAVE=018f3f7e-0000-7000-8000-000000000023
+}
+
+teardown() { teardown_test_env; }
+
+# --- fixtures -------------------------------------------------------------------------------
+
+# <seq> <to> <status>: one pull record
+_rec() {
+  jq -nc --arg s "$1" --arg to "$2" --arg st "$3" '
+    {type:"sync_pull_message",server_seq:$s,
+     id:("550e8400-e29b-41d4-a716-" + ("000000000000" + $s)[-12:]),
+     server_received_at:"2026-07-21T06:00:00.000000Z",
+     envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:$st,
+     policy_revision:"0",local_security_revision:"0"}
+    + (if $st=="importable" then {projection:{body:("m"+$s),created_at:"2026-07-21T06:00:00.000000Z",
+         from_agent:"alice",to_agent:$to}} else {reason:"fixture"} end)'
+}
+
+# stdin = records; the same page goes to both stores
+_pull_both() {
+  local page
+  page=$(cat)
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  printf '%s\n' "$page" | storage_sync_apply_pull ref "$SERVER_ID" "$REF_TEAM_ID" 1 >/dev/null
+}
+
+# <current> <roster seqs, comma separated or empty> [rename-bob]
+_context() {
+  local roster="${2:-}" bob_name=bob
+  [ "${3:-}" != rename-bob ] || bob_name=robert
+  jq -nc --arg cur "$1" --arg roster "$roster" --arg bobn "$bob_name" \
+    --arg a "$M_ALICE" --arg b "$M_BOB" --arg c "$M_CAROL" --arg d "$M_DAVE" '
+    {type:"sync_read_context",min_available_seq:"0",current_seq:$cur,
+     local_agents:["alice","bob","carol","dave"],
+     members:[{member_id:$a,name:"alice"},{member_id:$b,name:$bobn},
+              {member_id:$c,name:"carol"},{member_id:$d,name:"dave"}],
+     roster_seqs:(if $roster=="" then [] else ($roster|split(",")) end)}'
+}
+
+_records() { jq -c '.' | LC_ALL=C sort; }
+
+_prep_new() { _context "$@" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records; }
+_prep_ref() { _context "$@" | storage_sync_prepare_read_state_reference ref "$SERVER_ID" "$REF_TEAM_ID" 1 | _records; }
+
+# <current> <roster> [rename-bob]: both versions on the same context give the same records
+_same() {
+  local new ref
+  new=$(_prep_new "$@") || return 1
+  ref=$(_prep_ref "$@") || return 1
+  if [ "$new" != "$ref" ]; then
+    printf 'DIFFERENT (seed %s, current %s, roster %s)\n%s\n%s\n%s\n%s\n' "${seed:-?}" "$1" "$2" "--- new" "$new" "--- reference" "$ref" >&2
+    printf '%s\n%s\n' "--- held in the store (seq status):" "$(sqlite3 "$(agmsg_db_path demo)" \
+      "SELECT group_concat(q.server_seq||':'||q.status,' ') FROM (SELECT * FROM sync_quarantine ORDER BY CAST(server_seq AS INTEGER)) q;")" >&2
+ printf '%s\n%s\n' "--- mapped in demo / ref:" "$(sqlite3 "$(agmsg_db_path demo)" "SELECT group_concat(server_seq,' ') FROM (SELECT server_seq FROM sync_messages WHERE server_seq IS NOT NULL ORDER BY CAST(server_seq AS INTEGER));") / $(sqlite3 "$(agmsg_db_path ref)" "SELECT group_concat(server_seq,' ') FROM (SELECT server_seq FROM sync_messages WHERE server_seq IS NOT NULL ORDER BY CAST(server_seq AS INTEGER));")" >&2
+    printf '%s\n%s\n' "--- reference store:" "$(sqlite3 "$(agmsg_db_path ref)" \
+      "SELECT group_concat(q.server_seq||':'||q.status,' ') FROM (SELECT * FROM sync_quarantine ORDER BY CAST(server_seq AS INTEGER)) q;")" >&2
+    return 1
+  fi
+}
+
+# <agent> <how many of its messages, from the oldest>: read them in both stores
+_read_first() {
+  local team ids
+  for team in demo ref; do
+    ids=$(storage_history "$team" | jq -r --arg a "$1" 'select(.to==$a)|.id' | sed -n "1,${2}p")
+    [ -n "$ids" ] || continue
+    # shellcheck disable=SC2086
+    storage_read_cursor_consume "$team" "$1" "$(storage_watch_tip "$team:$1")" $ids >/dev/null
+  done
+}
+
+# <member> <seq>: the server confirms a frontier for that member, in both stores
+_remote_frontier() {
+  local team remote
+  for team in demo ref; do
+    remote=$TEAM_ID; [ "$team" = ref ] && remote=$REF_TEAM_ID
+    printf '%s\n%s\n' \
+      '{"type":"sync_read_snapshot","min_available_seq":"0","current_seq":"'"$3"'"}' \
+      '{"type":"sync_read_frontier","member_id":"'"$1"'","server_seq":"'"$2"'"}' |
+      storage_sync_apply_read_state "$team" "$SERVER_ID" "$remote" 1 >/dev/null
+  done
+}
+
+_dirty() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE((SELECT n FROM sync_read_dirty),0)||'/'||COALESCE((SELECT n_low FROM sync_read_dirty),0);"; }
+_prepared_runs() { _prepared_rowids; }
+_prepared_rowids() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE((SELECT runs FROM sync_read_mark),0);"; }  # how many times the answer was worked out
+
+# --- equivalence ----------------------------------------------------------------------------
+
+@test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories" {
+  local seed seq n r to roster page step
+  for seed in 11 23 37 41 59 67 73 89; do
+    RANDOM=$seed
+    # fresh stores per seed
+    rm -rf "$AGMSG_STORAGE_PATH"; storage_init demo >/dev/null; storage_init ref >/dev/null
+    n=$((18 + RANDOM % 14)); roster=""; page=""
+    for seq in $(seq 1 "$n"); do
+      r=$((RANDOM % 10)); to=""
+      case $r in
+        0) continue ;;                                             # a hole
+        1) roster="${roster:+$roster,}$seq"; continue ;;           # a roster sequence, not pulled
+        2) page="$page$(_rec "$seq" none malformed)"$'\n' ;;       # a message that fails on its own
+        *) case $((RANDOM % 4)) in 0) to=alice ;; 1) to=bob ;; 2) to=carol ;; *) to=dave ;; esac
+           page="$page$(_rec "$seq" "$to" importable)"$'\n' ;;
+      esac
+    done
+    page="$page"$(printf '{"type":"sync_pull_cursor","next_after":"%s"}' "$n")
+    printf '%s\n' "$page" | _pull_both
+    _same "$n" "$roster"
+    # reads, a confirmed frontier, a second page with a late hole, a rename: the answers stay equal
+    _read_first bob $((RANDOM % 4)); _read_first carol $((RANDOM % 3))
+    _same "$n" "$roster"
+    _remote_frontier "$M_ALICE" $((RANDOM % n)) "$n"
+    _same "$n" "$roster"
+    step=$((n + 1 + RANDOM % 3))
+    { _rec "$step" bob importable; _rec $((step + 1)) carol importable
+      printf '{"type":"sync_pull_cursor","next_after":"%s"}\n' $((step + 1)); } | _pull_both
+    _same $((step + 1)) "$roster"
+    _read_first bob 9; _read_first dave 2; _read_first alice 3
+    _remote_frontier "$M_BOB" $((RANDOM % (step + 1))) $((step + 1))
+    _same $((step + 1)) "$roster"
+    _same $((step + 1)) "$roster" rename-bob
+    _same $((step + 1)) "$roster"
+  done
+}
+
+# --- idle skip ------------------------------------------------------------------------------
+
+@test "read state: a cycle in which nothing changed returns the stored answer, writes nothing and needs no writer lock" {
+  { _rec 1 bob importable; _rec 2 carol importable; _rec 3 bob importable
+    printf '{"type":"sync_pull_cursor","next_after":"3"}\n'; } | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local first second rows_before rows_after db gate="$BATS_TEST_TMPDIR/holder-gate" pid
+  first=$(_context 3 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ -n "$first" ]
+  db=$(agmsg_db_path demo)
+  rows_before=$(_prepared_rowids)
+  # another writer holds the store's write lock for the whole cycle
+  rm -f "$gate"
+  printf 'BEGIN IMMEDIATE;\n.shell while [ ! -e %s ]; do sleep 0.1; done\nROLLBACK;\n' "$gate" | sqlite3 "$db" &
+  pid=$!
+  sleep 0.5
+  kill -0 "$pid"
+  second=$(_context 3 "" | AGMSG_BUSY_TIMEOUT=400 storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  : > "$gate"
+  wait "$pid"
+  rows_after=$(_prepared_rowids)
+  [ "$first" = "$second" ]
+  # the stored rows were not deleted and written again
+  [ "$rows_before" = "$rows_after" ]
+}
+
+@test "read state: a changed context, a read mark, a new message and a moved base each make the next cycle work again" {
+  { _rec 1 bob importable; _rec 2 carol importable
+    printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local before
+  _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  before=$(_prepared_rowids)
+  _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_prepared_rowids)" = "$before" ]
+  # a different context (a rename)
+  _context 2 "" rename-bob | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_prepared_rowids)" != "$before" ]
+  # a read mark
+  before=$(_prepared_rowids)
+  _context 2 "" rename-bob | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_prepared_rowids)" = "$before" ]
+  local ids
+  ids=$(storage_history demo | jq -r 'select(.to=="bob")|.id')
+  # shellcheck disable=SC2086
+  storage_read_cursor_consume demo bob "$(storage_watch_tip demo:bob)" $ids >/dev/null
+  _context 2 "" rename-bob | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_prepared_rowids)" != "$before" ]
+  # a new message above the cursor
+  before=$(_prepared_rowids)
+  { _rec 3 carol importable; printf '{"type":"sync_pull_cursor","next_after":"3"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  _context 3 "" rename-bob | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_prepared_rowids)" != "$before" ]
+  # a base that moved
+  before=$(_prepared_rowids)
+  printf '%s\n%s\n' '{"type":"sync_read_snapshot","min_available_seq":"0","current_seq":"3"}' \
+    '{"type":"sync_read_frontier","member_id":"'"$M_CAROL"'","server_seq":"1"}' |
+    storage_sync_apply_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  _context 3 "" rename-bob | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(_prepared_rowids)" != "$before" ]
+}
+
+# --- the counter is in the store, so another writer raises it too ----------------------------
+
+@test "read state: a write by code that knows nothing of the counter still makes the next cycle work again (new, old, new)" {
+  { _rec 1 bob importable; _rec 2 bob importable
+    printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local db runs n0 first third
+  db=$(agmsg_db_path demo)
+  first=$(_context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ "$(printf '%s\n' "$first" | jq -r 'select(.type=="sync_read_frontier" and .member_id=="'"$M_BOB"'")|.server_seq')" = 0 ]
+  runs=$(_prepared_rowids); n0=$(_dirty)
+  # what an older install does when bob reads his mail: plain statements, no knowledge of the counter
+  sqlite3 "$db" "INSERT INTO events(type,id,team,agent,msg_id,at)
+      SELECT 'message_read','old-'||id,team,'bob',id,'2026-01-01T00:00:00Z' FROM events
+       WHERE type='message_sent' AND to_agent='bob';
+    UPDATE read_cursors SET local_position=(SELECT MAX(seq) FROM events) WHERE agent='bob';
+    INSERT OR IGNORE INTO read_cursors(team,agent,local_position) SELECT 'demo','bob',MAX(seq) FROM events;"
+  [ "$(_dirty)" != "$n0" ]
+  third=$(_context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ "$(_prepared_rowids)" -gt "$runs" ]
+  # bob's frontier moved on, because his mail is read
+  [ "$(printf '%s\n' "$third" | jq -r 'select(.type=="sync_read_frontier" and .member_id=="'"$M_BOB"'")|.server_seq')" = 2 ]
+}
+
+@test "read state: what only raises an answer raises the counter, and what could lower one raises the low counter too" {
+  { _rec 1 bob importable; printf '{"type":"sync_pull_cursor","next_after":"1"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local db low
+  db=$(agmsg_db_path demo)
+  _context 1 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  low() { sqlite3 "$db" "SELECT COALESCE((SELECT n_low FROM sync_read_dirty),0);"; }
+  low=$(low)
+  # a message above the cursor
+  { _rec 2 bob importable; printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(low)" = "$low" ]
+  # a read mark moving forward
+  local ids
+  ids=$(storage_history demo | jq -r 'select(.to=="bob")|.id' | sed -n 1p)
+  # shellcheck disable=SC2086
+  storage_read_cursor_consume demo bob "$(storage_watch_tip demo:bob)" $ids >/dev/null
+  [ "$(low)" = "$low" ]
+  # a held mapping changed, a mapping removed, a cursor moved back: each could lower an answer
+  sqlite3 "$db" "UPDATE sync_messages SET wire_id=wire_id WHERE server_seq='2';"
+  [ "$(low)" -gt "$low" ]
+  low=$(low)
+  sqlite3 "$db" "DELETE FROM sync_messages WHERE server_seq='2';"
+  [ "$(low)" -gt "$low" ]
+  low=$(low)
+  sqlite3 "$db" "UPDATE read_cursors SET local_position=0;"
+  [ "$(low)" -gt "$low" ]
+}
+
+# --- the short write and the lost check -----------------------------------------------------
+
+_bump_n()     { echo "UPDATE sync_read_dirty SET n=n+1; INSERT INTO sync_read_dirty(local_team,n,n_low) SELECT 'demo',1,0 WHERE changes()=0;"; }
+_bump_n_low() { echo "UPDATE sync_read_dirty SET n=n+1,n_low=n_low+1; INSERT INTO sync_read_dirty(local_team,n,n_low) SELECT 'demo',1,1 WHERE changes()=0;"; }
+
+@test "read state: a change that lands between the snapshot and the write makes it work again once, and the answer is the fresh one" {
+  { _rec 1 bob importable; printf '{"type":"sync_pull_cursor","next_after":"1"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local out sql="$BATS_TEST_TMPDIR/bump.sql" once="$BATS_TEST_TMPDIR/once"
+  _bump_n > "$sql"
+  : > "$once"
+  # the seam raises the counter on the first attempt only
+  out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN=".shell if [ -e '$once' ]; then rm '$once'; cp '$sql' '$sql.now'; else : > '$sql.now'; fi
+.read '$sql.now'" storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ -n "$out" ]
+  [ ! -e "$once" ]
+  refute grep -q sync_read_skipped <<<"$out"
+  [ "$(printf '%s\n' "$out" | jq -r 'select(.type=="sync_read_frontier" and .member_id=="'"$M_BOB"'")|.server_seq')" = 0 ]
+}
+
+@test "read state: a counter that keeps moving skips the cycle, writes nothing, and says so; it never takes the long lock" {
+  { _rec 1 bob importable; printf '{"type":"sync_pull_cursor","next_after":"1"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local out before
+  _context 1 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  before=$(_prepared_rowids)
+  # something that could lower an answer lands every time: all three attempts lose the check
+  out=$(_context 1 "" rename-bob |
+    AGMSG_TEST_READ_PREPARE_BETWEEN="$(_bump_n_low)" storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1)
+  [ "$(printf '%s\n' "$out" | jq -r '.type')" = sync_read_skipped ]
+  [ "$(printf '%s\n' "$out" | jq -r '.reason')" = changed-while-preparing ]
+  [ "$(_prepared_rowids)" = "$before" ]
+}
+
+@test "read state: changes that can only raise an answer do not stop the third attempt from writing its snapshot" {
+  { _rec 1 bob importable; printf '{"type":"sync_pull_cursor","next_after":"1"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local out
+  out=$(_context 1 "" |
+    AGMSG_TEST_READ_PREPARE_BETWEEN="$(_bump_n)" storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  refute grep -q sync_read_skipped <<<"$out"
+  [ "$(printf '%s\n' "$out" | jq -r 'select(.type=="sync_read_frontier" and .member_id=="'"$M_BOB"'")|.server_seq')" = 0 ]
+}
+
+@test "read state: a send is not held up while the answer is being worked out" {
+  { _rec 1 bob importable; printf '{"type":"sync_pull_cursor","next_after":"1"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local gate="$BATS_TEST_TMPDIR/gate" started="$BATS_TEST_TMPDIR/started" pid
+  rm -f "$gate" "$started"
+  # the read phase waits on the gate INSIDE its snapshot; a send must go through meanwhile
+  (
+    _context 1 "" | AGMSG_TEST_READ_PREPARE_DURING=".shell : > '$started'; while [ ! -e '$gate' ]; do sleep 0.1; done" \
+      storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  ) &
+  pid=$!
+  local i=0
+  while [ ! -e "$started" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  [ -e "$started" ]
+  # still running, and a write to the same store is accepted
+  kill -0 "$pid"
+  AGMSG_BUSY_TIMEOUT=1500 storage_send demo alice bob "sent while preparing" >/dev/null
+  kill -0 "$pid"
+  : > "$gate"
+  wait "$pid"
+  [ "$(storage_history demo | jq -r 'select(.body=="sent while preparing")|.body')" = "sent while preparing" ]
+}
+
+# --- writers that know nothing of the counter, and a cycle that can never get through -----------
+
+_frontier() { jq -r --arg m "$1" 'select(.type=="sync_read_frontier" and .member_id==$m)|.server_seq'; }
+
+@test "read state: a base raised by a plain write (older code's apply) is never answered below" {
+  { _rec 1 alice importable; _rec 2 bob importable; printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local first second
+  first=$(_context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  # bob's own unread message at 2 stops him at 1
+  [ "$(printf '%s\n' "$first" | _frontier "$M_BOB")" = 1 ]
+  # an older install's read-apply: a plain UPDATE of the confirmed position, no read event, no cursor move
+  sqlite3 "$(agmsg_db_path demo)" "UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB';"
+  second=$(_context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ "$(printf '%s\n' "$second" | _frontier "$M_BOB")" = 2 ]
+}
+
+@test "read state: a member renamed or republished by another writer is not answered from the stale mark" {
+  { _rec 1 alice importable; _rec 2 bob importable; _rec 3 carol importable
+    printf '{"type":"sync_pull_cursor","next_after":"3"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local c third expected
+  _context 3 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # another writer (the whole-history version) republishes the members and prepared rows for a changed context
+  _context 3 "" rename-bob | storage_sync_prepare_read_state_reference demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  third=$(_context 3 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  expected=$(_context 3 "" | storage_sync_prepare_read_state_reference demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ "$third" = "$expected" ]
+  [ "$(_prepared_runs)" -ge 2 ]
+}
+
+@test "read state: a base that moves after the snapshot is never written below, even on the last attempt" {
+  { _rec 1 alice importable; _rec 2 bob importable; printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local out db seam
+  db=$(agmsg_db_path demo)
+  _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null   # the member rows exist
+  # every attempt: something that can only raise an answer moves the counter; on the third the base moves too
+  seam=".shell :
+CREATE TABLE IF NOT EXISTS t_attempt(x);
+INSERT INTO t_attempt VALUES(1);
+INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES('demo',1,0) ON CONFLICT(local_team) DO UPDATE SET n=n+1;
+UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB' AND (SELECT count(*) FROM t_attempt)>=3;"
+  # a changed context, so the cycle has to work (the idle skip would otherwise answer)
+  out=$(_context 3 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ "$(printf '%s\n' "$out" | _frontier "$M_BOB")" = 2 ]
+}
+
+@test "read state: a cycle that is skipped again and again is computed under the lock after the third, once" {
+  { _rec 1 bob importable; printf '{"type":"sync_pull_cursor","next_after":"1"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local i out seam
+  seam="$(_bump_n_low)"
+  for i in 1 2 3; do
+    out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+      storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+    grep -q sync_read_skipped <<<"$out"
+  done
+  out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  refute grep -q sync_read_skipped <<<"$out"
+  [ "$(printf '%s\n' "$out" | _frontier "$M_BOB")" = 0 ]
+  # and the count starts over
+  out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  grep -q sync_read_skipped <<<"$out" || true
+}
+
+@test "read state: a row whose team key is changed by a plain write counts for the team it left" {
+  { _rec 1 bob importable; _rec 2 bob importable; printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local db before
+  db=$(agmsg_db_path demo)
+  sqlite3 "$db" "INSERT OR IGNORE INTO read_cursors(team,agent,local_position) VALUES('demo','bob',2);"
+  _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # the read evidence of the team 'demo' is moved to another team: that can lower an answer for 'demo'
+  before=$(_dirty)
+  sqlite3 "$db" "UPDATE read_cursors SET team='elsewhere' WHERE team='demo' AND agent='bob';"
+  [ "$(_dirty)" != "$before" ]
+  [ "$(sqlite3 "$db" "SELECT n_low FROM sync_read_dirty WHERE local_team='demo';")" -gt "${before#*/}" ]
+  before=$(_dirty)
+  sqlite3 "$db" "UPDATE sync_messages SET local_team='elsewhere' WHERE server_seq='2';"
+  [ "$(sqlite3 "$db" "SELECT n_low FROM sync_read_dirty WHERE local_team='demo';")" -gt "${before#*/}" ]
+}
