@@ -790,11 +790,11 @@ EOF
   [ "$(wc -l < "$TEST_SKILL_DIR/stub-args" | tr -d ' ')" -eq 2 ]
 }
 
-@test "inbox --wait: a team with a server binding takes the ordinary check, said in one line" {
+@test "inbox --wait: an older agmsgd (no wait on a team with a server binding) gives the ordinary check and says to update" {
   wait_stub '{"type":"server_synced"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
   [ "$status" -eq 0 ]
-  [[ "$output" == *"not available for a team that syncs from a server yet"* ]]
+  [[ "$output" == *"agmsg: update agmsg on this machine to wait for messages from the server; this is the ordinary check."* ]]
   [[ "$output" == *"No new messages."* ]]
 }
 
