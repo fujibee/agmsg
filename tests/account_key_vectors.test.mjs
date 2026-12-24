@@ -22,7 +22,7 @@ test("the vectors file is exactly what the builder makes from the fixed inputs",
 });
 
 test("V1, V2 and the epoch key: the identity and the recipient agree with the product's age code", async () => {
-  for (const pair of [vectors.V1, vectors.V2, vectors.epoch_key]) {
+  for (const pair of [vectors.V1, vectors.V2, vectors.epoch_key, vectors.epoch_key_2]) {
     assert.match(pair.recipient, RECIPIENT);
     assert.equal(await jsRecipientOf(pair.identity), pair.recipient);
   }
@@ -50,6 +50,9 @@ test("V4: the account seal and the device seal each open to the same handoff doc
   const handoff = JSON.parse(vectors.V4.plaintext);
   assert.equal(canonicalJson(handoff), vectors.V4.plaintext);
   assert.equal(ageSnapshotDigest(handoff.snapshots.at(-1)), vectors.V4.snapshot_sha256);
+  assert.deepEqual(vectors.V4.epochs, [1, 2]);
+  assert.equal(handoff.snapshots.length, 2);
+  assert.equal(handoff.identities.length, 2);
   assert.deepEqual(Object.keys(handoff).sort(), ["format_version", "identities", "snapshots", "type"]);
 });
 
@@ -61,7 +64,7 @@ test("V4: the device copy goes through escrowOpenBundle, the receive side that a
     const response = join(dir, "bundle.json");
     const identity = join(dir, "device.key");
     const out = join(dir, "handoff.json");
-    writeFileSync(response, JSON.stringify({ format: "agmsg_age_v1_handoff", epochs: [1], snapshot_sha256: vectors.V4.snapshot_sha256, bundle: vectors.V4.to_device.sealed_b64 }));
+    writeFileSync(response, JSON.stringify({ format: "agmsg_age_v1_handoff", epochs: [1, 2], snapshot_sha256: vectors.V4.snapshot_sha256, bundle: vectors.V4.to_device.sealed_b64 }));
     writeFileSync(identity, `${vectors.V2.identity}\n`);
     await escrowOpenBundle({ response, identity, out });
     assert.equal(readFileSync(out, "utf8"), `${vectors.V4.plaintext}\n`);
@@ -81,6 +84,15 @@ test("V5: the v2 body is complete, holds no readable key, and its signature cove
   assert.equal(vectors.V5.body_canonical.includes("AGE-SECRET-KEY"), false);
   assert.equal(body.account.account_pub, vectors.V1.recipient);
   assert.equal(body.account.account_key_version, vectors.V1.account_key_version);
+  // The cumulative epoch list travels in the clear beside each seal (C6).
+  assert.deepEqual(body.account.epochs, [1, 2]);
+  assert.deepEqual(body.device_copies[0].epochs, [1, 2]);
+  assert.equal(body.epoch, 2);
+  // The clear list equals the epochs of the snapshots inside the sealed document, 1..N contiguous.
+  const inside = JSON.parse(vectors.V4.plaintext).snapshots.map((snap) => Number(snap.epoch_revision) + 1);
+  assert.deepEqual(body.account.epochs, inside);
+  assert.deepEqual(body.device_copies[0].epochs, inside);
+  assert.deepEqual(inside, Array.from({ length: body.epoch }, (_, i) => i + 1));
   assert.equal(body.device_copies.length, 1);
   assert.equal(body.device_copies[0].device_id, vectors.V2.device_id);
   assert.equal(body.device_copies[0].recipient, vectors.V2.recipient);
