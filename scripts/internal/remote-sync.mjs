@@ -3417,6 +3417,14 @@ export async function readStateCycle(config, limit, dependencies = {}) {
   const prepared = await driverCall("read-prepare", config, [{ type: "sync_read_context",
     min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
     members, local_agents: localAgents, roster_seqs: rosterSeqs }]);
+  // The driver could not settle a consistent answer this cycle (what it read changed under it, twice,
+  // and a change that could lower an answer came in): nothing was written, no mark moved, and the
+  // next cycle works it out again. An ordinary outcome, said in the log -- never a long lock.
+  const skipped = prepared.find((record) => record?.type === "sync_read_skipped");
+  if (skipped) {
+    await eventCall("read-state.skipped", { reason: String(skipped.reason ?? "unknown") });
+    return;
+  }
   const batches = readStateUpdateBatches(members, prepared);
   const pageLimit = Math.min(limit, 1000);
   let page;
