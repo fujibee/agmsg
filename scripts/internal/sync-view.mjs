@@ -10,7 +10,7 @@
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { supervisorHoldPath, supervisorRestartPath, supervisorStatePath } from "../daemon/sync-supervisor.mjs";
+import { listConnectedTeams, supervisorHoldPath, supervisorRestartPath, supervisorStatePath } from "../daemon/sync-supervisor.mjs";
 
 const installRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FRESH_MS = 150_000;      // the supervisor rewrites a state file at least every 60 s
@@ -78,8 +78,25 @@ async function waitFor(team, wanted) {
   return { ok: false, state, timedOut: true };
 }
 
+// One process for every team: remote.sh status asks once however many teams there are. Rows are
+// `<team>\tjson\t<object>` and `<team>\ttext\t<one line of the status>`.
+function allRows() {
+  const out = [];
+  for (const team of listConnectedTeams(installRoot)) {
+    const state = readJson(supervisorStatePath(installRoot, team));
+    const current = fresh(state);
+    const safe = current && /^[a-z_]{1,32}$/u.test(String(state.state)) ? state.state : "unknown";
+    out.push(`${team}\tjson\t${JSON.stringify({ engine_state: current ? safe : "unknown", engine_pid: current && Number.isInteger(state.pid) ? state.pid : null })}`);
+    const text = !agmsgdRunning(team) ? NOT_RUNNING(team)
+      : current ? `Sync for '${team}' is run by agmsgd: ${say(state)}` : `Sync for '${team}': agmsgd is running and has not reported this team yet.`;
+    for (const line of text.split("\n")) out.push(`${team}\ttext\t${line}`);
+  }
+  return out;
+}
+
 async function main() {
   const [action, team] = process.argv.slice(2);
+  if (action === "all") { const rows = allRows(); if (rows.length) process.stdout.write(`${rows.join("\n")}\n`); return 0; }
   if (!["status", "json", "start", "stop", "restart"].includes(action) || !NAME.test(team ?? "")) {
     process.stderr.write("usage: sync-view.mjs status|json|start|stop|restart <team>\n");
     return 2;
@@ -104,11 +121,13 @@ async function main() {
   mkdirSync(dirname(holdPath), { recursive: true, mode: 0o700 });
   if (action === "stop") {
     writeFileSync(holdPath, `${new Date().toISOString()}\n`, { mode: 0o600 });
-    if (!running) { process.stdout.write(`Sync for '${team}' is held for agmsgd; agmsgd is not running, so this did not stop anything. An engine started another way may still be running: check remote.sh status.\n`); return 1; }
+    // Exit 3 = "the hold is recorded, and an engine agmsgd does not own may still be running": the
+    // caller (remote.sh) stops that engine itself, as 1.9 did. Naming a pid is not stopping.
+    if (!running) { process.stdout.write(`Sync for '${team}' is held (agmsgd is not running, so it did not stop anything); stopping any engine started another way.\n`); return 3; }
     const result = await waitFor(team, s => s.state === "held" || s.state === "stopped" || s.state === "held_elsewhere");
     if (result.state?.state === "held_elsewhere" && fresh(result.state)) {
-      process.stderr.write(`agmsg: not stopped: ${result.state.reason}\n`);
-      return 1;
+      process.stdout.write(`Sync for '${team}' is held; an engine agmsgd did not start is still running (${result.state.reason}); stopping it.\n`);
+      return 3;
     }
     process.stdout.write(result.ok ? `Sync for '${team}' is stopped; it stays stopped until: remote.sh sync start ${team}\n`
       : `agmsg: the request to stop '${team}' is recorded, and agmsgd has not confirmed it yet (${result.state ? say(result.state) : "no state"}).\n`);

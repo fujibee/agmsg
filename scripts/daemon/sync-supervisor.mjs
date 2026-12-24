@@ -76,6 +76,19 @@ export function supervisorStatePath(installRoot, team) {
   return join(connectionRoot(installRoot), "run", "sync-supervisor", `${team}.json`);
 }
 
+// agmsgd is "up and serving" a team when the state file it keeps for that team was written
+// lately by a live supervisor. A stopped, crashed or turned-off agmsgd leaves no such file
+// that stays fresh, so nothing here depends on how it was turned off.
+const SERVING_FRESH_MS = 150_000;   // the supervisor rewrites a state file at least every 60 s
+export function supervisorServesTeam(installRoot, team, now = Date.now()) {
+  let state;
+  try { state = JSON.parse(readFileSync(supervisorStatePath(installRoot, team), "utf8")); } catch { return false; }
+  if (!state || !Number.isInteger(state.supervisor_pid)) return false;
+  try { process.kill(state.supervisor_pid, 0); } catch (error) { if (error?.code !== "EPERM") return false; }
+  const at = Date.parse(state.updated_at);
+  return Number.isFinite(at) && now - at <= SERVING_FRESH_MS;
+}
+
 // The teams that are connected: a team config with a binding that has an endpoint
 // and was not disconnected. The engine validates the binding itself; this only
 // decides which teams to start one for.
@@ -187,6 +200,11 @@ export function createSyncSupervisor({
     if (!entry) {
       entry = { team, state: "starting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
         nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, stopRequested: false };
+      // A restart request an earlier agmsgd already served is not new to this one: without
+      // this, every daemon start would see the request file's time as unseen and reset the
+      // team's failure count (skipping the backoff once).
+      const earlier = readJson(supervisorStatePath(installRoot, team));
+      if (typeof earlier?.restart_served === "number") entry.restartSeen = earlier.restart_served;
       teams.set(team, entry);
     }
     return entry;
@@ -226,7 +244,8 @@ export function createSyncSupervisor({
   // value the daemon's own environment already has is left alone.
   function recordedCa(team) {
     const value = readJson(join(runDir, `remote-sync.${team}.ca.json`));
-    const plain = text => typeof text === "string" && text.startsWith("/") && !/[\u0000-\u001f"\\]/u.test(text) ? text : null;
+    // A native absolute path: /x, C:\x, C:/x or \\host\share. Quotes and backslashes are fine (the record is JSON).
+    const plain = text => typeof text === "string" && /^(\/|[A-Za-z]:[\\/]|\\\\)/u.test(text) && !/[\u0000-\u001f]/u.test(text) ? text : null;
     const out = { curl: plain(value?.curl_ca_bundle), node: plain(value?.node_extra_ca_certs) };
     // A record that exists but cannot be used is said, once per change, never ignored.
     const bad = existsSync(join(runDir, `remote-sync.${team}.ca.json`)) &&
@@ -348,7 +367,7 @@ export function createSyncSupervisor({
     const holder = heldElsewhere(team, entry);
     if (holder !== null) {
       entry.nextRetryAt = now() + L.HELD_RETRY_MS;
-      setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd`);
+      setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd; it is left running and agmsgd starts no second one`);
       return;
     }
     let fd;

@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { appendFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { acquireEngineLock, EXIT_SYNC_HELD } from "./engine-lock.mjs";
+import { supervisorServesTeam } from "../daemon/sync-supervisor.mjs";
 import process from "node:process";
 import http from "node:http";
 import https from "node:https";
@@ -4979,9 +4980,15 @@ function takeEngineLifetimeLock(team) {
 // would be a second writer, so it ends here and says who runs sync now.
 function refuseWhenAgmsgdRunsSync(team) {
   if (process.env.AGMSG_SYNC_SUPERVISED === "agmsgd") return;
+  const installRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
   let mode = "";
-  try { mode = readFileSync(join(resolve(dirname(fileURLToPath(import.meta.url)), "..", ".."), "run", "sync-mode"), "utf8").split("\n")[0].trim(); } catch { /* no file: standalone */ }
+  try { mode = readFileSync(join(installRoot, "run", "sync-mode"), "utf8").split("\n")[0].trim(); } catch { /* no file: standalone */ }
   if (mode !== "agmsgd") return;
+  // Only while agmsgd is really up and serving this team. With agmsgd down or turned off nothing
+  // else would sync it, so a user's own unit or cron line runs as it did in 1.9; the lifetime
+  // lock below still keeps two engines from writing, and when agmsgd comes back it leaves this
+  // engine alone (held_elsewhere) until it ends.
+  if (!supervisorServesTeam(installRoot, team)) return;
   const lines = [`agmsg: sync for team '${team}' is run by agmsgd (sync mode agmsgd); this engine was started another way and is ending.`,
     `  See: remote.sh sync status ${team}    Run it yourself again: remote.sh sync mode standalone`];
   if (process.env.INVOCATION_ID) lines.push(`  This was started by a systemd unit; stop it respawning: systemctl --user disable --now agmsg-remote-sync-${team}.service`);
