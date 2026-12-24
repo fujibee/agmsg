@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import * as installed from "../scripts/internal/sync-cipher.mjs";
@@ -59,6 +60,28 @@ test("the bundled checker opens every pinned vector as the installed code does",
 
     for (const projection of [{ to_agent: "alice" }, { to_agent: "Alice" }, {}, null]) {
       assert.equal(bundled.isForMember(projection, "alice"), installedIsForMember(projection, "alice"));
+    }
+  } finally {
+    await rm(scratch, { recursive: true });
+  }
+});
+
+test("run as a program the bundle fires no other module's command line", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "agmsg-checker-program-"));
+  try {
+    const bundlePath = join(scratch, "agmsg-check.mjs");
+    await copyFile(new URL("../scripts/internal/vendor/agmsg-check.mjs", import.meta.url), bundlePath);
+    // Each of these is the first argument one of the bundled modules' own
+    // command lines answers to. None may start here: no output, no wait on
+    // stdin, no failure.
+    for (const args of [[], ["seal"], ["seal-batch"], ["seal-batch", "3"], ["roster-kinds"], ["key"]]) {
+      const run = spawnSync(process.execPath, [bundlePath, ...args], {
+        input: "", encoding: "utf8", timeout: 20000, cwd: scratch,
+      });
+      assert.equal(run.error, undefined, args.join(" "));
+      assert.equal(run.status, 0, `${args.join(" ")}: ${run.stderr}`);
+      assert.equal(run.stdout, "", args.join(" "));
+      assert.equal(run.stderr, "", args.join(" "));
     }
   } finally {
     await rm(scratch, { recursive: true });

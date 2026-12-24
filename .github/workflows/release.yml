@@ -68,12 +68,6 @@ jobs:
       - name: Verify derived files are in sync
         run: bash scripts/release/sync-version.sh --check
 
-      # The keys-only checker ships as one bundled file built from this tree's
-      # sources. A tag must not carry a bundle that differs from a rebuild, so
-      # this fails the run before anything is published.
-      - name: Verify the checker bundle matches its sources
-        run: bash tools/checker/check.sh
-
       # Release notes for a stable tag are the tag's own CHANGELOG.md section.
       # A release that arrives through an integration branch is one
       # `release: X.Y.Z` squash commit, which git-cliff skips, so notes built
@@ -101,6 +95,12 @@ jobs:
         # token and skips the Trusted Publisher OIDC exchange, ending in a
         # 404 from registry.npmjs.org. With no registry-url, npm uses its
         # default registry and falls through to OIDC.
+
+      # The keys-only checker ships as one bundled file built from this tree's
+      # sources. A tag must not carry a bundle that differs from a rebuild, so
+      # this fails the run before anything is published.
+      - name: Verify the checker bundle matches its sources
+        run: bash tools/checker/check.sh
 
       - name: Upgrade npm for Trusted Publisher OIDC
         # npm CLI >= 11.5.1 picks up the GitHub OIDC token automatically and

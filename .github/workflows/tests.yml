@@ -1714,6 +1714,22 @@ jobs:
       - name: No unguarded environment read
         run: .github/scripts/check-unguarded-env-reads.sh
 
+  checker-bundle:
+    name: checker bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Unconditional, like the static checks around it: a job that skips on some
+    # diffs is a required context that can sit pending. It costs one npm ci of
+    # the pinned bundler and a rebuild, and it catches a change to a bundled
+    # source (sync-cipher, age-lib, the vendored age, message-address, the
+    # strict parser) that was not followed by tools/checker/build.sh at the PR,
+    # not at the release.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The committed checker bundle matches a rebuild
+        run: bash tools/checker/check.sh
+
   private-names:
     name: internal names
     runs-on: ubuntu-latest
