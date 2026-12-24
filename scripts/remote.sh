@@ -93,8 +93,11 @@ TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
 # Only `reapprove --link-only` sets this, for its own flow; a value from the caller's environment is never honoured.
 REMOTE_DEVICE_LINK_ONLY=0
-# 1 when `connect --e2ee` was given: the device code request then says so ("e2ee": true).
+# 1 when `connect --e2ee` was given (or the team connects with its own key through --encrypted-only):
+# the device code request and a grant-add for the team then name it ("e2ee_team_ids").
 REMOTE_DEVICE_E2EE=0
+# "--e2ee" when this connect names its team end-to-end encrypted, else nothing (for an unquoted use).
+_remote_e2ee_flag() { if [ "$REMOTE_DEVICE_E2EE" -eq 1 ]; then printf "%s" --e2ee; fi; }
 
 _agmsg_sqlesc() { printf %s "$1" | LC_ALL=C sed "s/'/''/g"; }
 
@@ -1803,7 +1806,7 @@ _remote_device_approve() {
       local device_now="$REMOTE_DEVICE_ID_NOW"
       if [ -z "$device_now" ] || [ "$device_now" = null ] || ! _remote_device_grant_recorded "$origin" "$device_now" "$team_id_arg"; then
         echo "  asking for team '$team' to be allowed for this machine" >&2
-        bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$origin" --team-id "$team_id_arg" "$team" >/dev/null || return 1
+        bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$origin" --team-id "$team_id_arg" $(_remote_e2ee_flag) "$team" >/dev/null || return 1
         if [ -n "$device_now" ] && [ "$device_now" != null ]; then
           _remote_device_grant_record "$origin" "$device_now" "$team_id_arg"
         else
@@ -4798,7 +4801,7 @@ cmd_connect() {
       # server; agmsg cloud's grants are org-wide and never refuse here). Ask for the
       # grant, once, and retry the registration with it.
       echo "  asking for team '$team' to be allowed for this machine" >&2
-      bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$device_origin" --team-id "$team_id" "$team" >/dev/null || exit 1
+      bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$device_origin" --team-id "$team_id" $(_remote_e2ee_flag) "$team" >/dev/null || exit 1
       http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file" "$team_id")"
     fi
     if [ "$http_code" = "409" ]; then
@@ -8154,7 +8157,7 @@ _remote_reapprove_clear_refusal() {
 # Asks the server to let this machine's existing device use one more team, with the same
 # approval page and no new keys: the request is signed with the device key.
 cmd_grant_add() {
-  local team="" cfg endpoint="" origin team_id="" body bound=1 device_endpoint=""
+  local team="" cfg endpoint="" origin team_id="" body bound=1 device_endpoint="" grant_e2ee=0
   REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -8164,7 +8167,8 @@ cmd_grant_add() {
       --team-id=*) team_id="${1#--team-id=}"; shift ;;
       --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
       --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
-      -*) echo "agmsg: unknown option $1; usage: remote.sh grant-add [--endpoint <url> --team-id <id>] [--org <org_id>] <team>" >&2; exit 1 ;;
+      --e2ee) grant_e2ee=1; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh grant-add [--endpoint <url> --team-id <id>] [--org <org_id>] [--e2ee] <team>" >&2; exit 1 ;;
       *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh grant-add [--endpoint <url> --team-id <id>] [--org <org_id>] <team>" >&2; exit 1; }; team="$1"; shift ;;
     esac
   done
@@ -8197,7 +8201,7 @@ cmd_grant_add() {
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   # The module fetches a nonce, signs the request and prints the whole body (client id, device id,
   # nonce, audience, team ids, signature). Only a signature is in it.
-  if ! _remote_device_module sign-grant "$origin" "$team_id" > "$body.answer"; then
+  if ! _remote_device_module sign-grant "$origin" "$team_id" $([ "$grant_e2ee" -eq 1 ] && printf "%s" --e2ee; true) > "$body.answer"; then
     rm -f "$body" "$body.answer"
     if [ "$bound" -eq 1 ]; then
       echo "agmsg: this machine has no approved device at that server yet; run: remote.sh reapprove $team" >&2

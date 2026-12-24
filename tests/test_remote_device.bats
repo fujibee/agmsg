@@ -1569,6 +1569,29 @@ cli_body() {
   [ "$(last_code_field .machine_name)" = "contract-machine" ]
 }
 
+@test "e2ee flag: an approved device asking for another team with --e2ee sends e2ee_team_ids on the grant request; a plain one does not" {
+  start_mock MOCK_FEATURES=device-approval,e2ee-team-flag
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
+  [ "$status" -eq 0 ]
+  local other="01a2a9b5-2230-7029-815d-68e70ff0ab09"
+  run bash "$SCRIPTS/remote.sh" grant-add --e2ee --endpoint "$ENDPOINT" --team-id "$other" second
+  [ "$status" -eq 0 ]
+  [ "$(last_code_field '.team_ids[0]')" = "$other" ]
+  [ "$(last_code_field '.e2ee_team_ids[0]')" = "$other" ]
+  run bash "$SCRIPTS/remote.sh" grant-add --endpoint "$ENDPOINT" --team-id "$other" second
+  [ "$status" -eq 0 ]
+  [ "$(last_code_field .e2ee_team_ids)" = "null" ]
+}
+
+@test "e2ee flag: a grant request to a server that does not list e2ee-team-flag carries no e2ee_team_ids" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" grant-add --e2ee --endpoint "$ENDPOINT" --team-id "01a2a9b5-2230-7029-815d-68e70ff0ab09" second
+  [ "$status" -eq 0 ]
+  [ "$(last_code_field .e2ee_team_ids)" = "null" ]
+}
+
 # ---- agent_name on the device-code body: display only, sent when the server lists agent-name ------
 
 @test "agent name: --agent-name goes into the code request as agent_name when the server lists agent-name" {

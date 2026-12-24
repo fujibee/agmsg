@@ -21,8 +21,8 @@
 //   adopt <endpoint> <device_id> <nonce>
 //       stores device_id for that server and exchanges the nonce for the first
 //       token. Exit 0, nothing on stdout; exit 1 with the refusal code alone on stdout.
-//   sign-grant <endpoint> <team_id>...
-//       -> {status:"ok", body:{client_id, device_id, nonce, audience, team_ids, sig}} exit 0;
+//   sign-grant <endpoint> <team_id>... [--e2ee]
+//       -> {status:"ok", body:{client_id, device_id, nonce, audience, team_ids, [e2ee_team_ids,] sig}} exit 0;
 //          {status:<code>, message} exit 1. Send only the `body` object.
 //   token-file <endpoint>      -> {status:"ok", expires_at, file} | {status:<code>, message}
 //   curl-config <endpoint> <out-file> [--force [nonce]]
@@ -295,9 +295,14 @@ export function signNonce(installDir, audience, deviceId, nonce) {
   return signBytes(installDir, `${TOKEN_DOMAIN}${audience}\n${deviceId}\n${nonce}`);
 }
 
-export function signGrantAdd(installDir, audience, deviceId, nonce, teamIds) {
+// e2eeTeamIds null: today's text (v1). An array (a team connected with --e2ee, to a server that lists
+// e2ee-team-flag): v2, one more line with the sorted flagged ids, comma-joined (empty when none), so
+// an old signature never verifies under the new reading.
+export function signGrantAdd(installDir, audience, deviceId, nonce, teamIds, e2eeTeamIds = null) {
+  const teams = [...teamIds].sort().join(",");
+  if (e2eeTeamIds === null) return signBytes(installDir, `agmsg-grant-add-v1\n${audience}\n${deviceId}\n${nonce}\n${teams}`);
   return signBytes(installDir,
-    `agmsg-grant-add-v1\n${audience}\n${deviceId}\n${nonce}\n${[...teamIds].sort().join(",")}`);
+    `agmsg-grant-add-v2\n${audience}\n${deviceId}\n${nonce}\n${teams}\n${[...e2eeTeamIds].sort().join(",")}`);
 }
 
 export function signEpoch(installDir, teamId, epoch, keyId, snapshotBytes) {
@@ -979,11 +984,20 @@ export async function grantAddBody(endpoint, installDir, teamIds, opts = {}) {
   const res = await post(`${audience}/v1/token/nonce`, { device_id: device.device_id }, fetchImpl);
   if (res.status !== 200 || typeof res.json?.nonce !== "string") return failure(res, "bad_response");
   const nonce = res.json.nonce;
+  // A team connected with --e2ee names itself flagged, with the new signed text, but only to a server
+  // that lists e2ee-team-flag (an older one refuses a field it does not know); otherwise today's body
+  // and text. Never sent without --e2ee: an absent field reads as an older CLI.
+  let e2eeTeamIds = null;
+  if (opts.e2ee === true) {
+    const features = opts.features ?? (await serverFeatures(audience, fetchImpl)) ?? [];
+    if (features.includes("e2ee-team-flag")) e2eeTeamIds = [...teamIds];
+  }
   return {
     status: "ok",
     body: {
       client_id: CLIENT_ID, device_id: device.device_id, nonce, audience, team_ids: teamIds,
-      sig: signGrantAdd(installDir, audience, device.device_id, nonce, teamIds),
+      ...(e2eeTeamIds ? { e2ee_team_ids: e2eeTeamIds } : {}),
+      sig: signGrantAdd(installDir, audience, device.device_id, nonce, teamIds, e2eeTeamIds),
     },
   };
 }
@@ -1074,7 +1088,8 @@ async function main(argv) {
     process.stdout.write(`${r.status}\n`);
     process.exit(1);
   } else if (command === "sign-grant") {
-    const r = await grantAddBody(rest[0], need(), rest.slice(1));
+    const e2ee = rest.includes("--e2ee");
+    const r = await grantAddBody(rest[0], need(), rest.slice(1).filter((a) => a !== "--e2ee"), { e2ee });
     out(r);
     process.exit(r.status === "ok" ? 0 : 1);
   } else if (command === "token-file") {

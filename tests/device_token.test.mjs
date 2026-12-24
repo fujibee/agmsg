@@ -139,6 +139,30 @@ test("grant add signs the sorted team list under a fresh nonce and sends no keys
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("grant add with --e2ee: e2ee_team_ids beside team_ids and the v2 signed text, only for a server that lists e2ee-team-flag", async () => {
+  const dir = install();
+  try {
+    ensureDevice(dir);
+    await adopt("https://sync.example.test", dir, "dev-1", "n0", { fetch: async () => resp(401, { error: "device_revoked" }) });
+    const fetch = async () => resp(200, { nonce: "gn" });
+    const url = "https://sync.example.test";
+    const plain = await grantAddBody(url, dir, ["b", "a"], { fetch, e2ee: false });
+    assert.equal("e2ee_team_ids" in plain.body, false);
+    assert.equal(plain.body.sig, signGrantAdd(dir, url, "dev-1", "gn", ["a", "b"]));
+    const flagged = await grantAddBody(url, dir, ["b"], { fetch, e2ee: true, features: ["e2ee-team-flag"] });
+    assert.deepEqual(flagged.body.e2ee_team_ids, ["b"]);
+    assert.deepEqual(flagged.body.team_ids, ["b"]);
+    assert.equal(flagged.body.sig, signGrantAdd(dir, url, "dev-1", "gn", ["b"], ["b"]));
+    // A new text: the old signature does not stand for the new reading, and an empty list is its own text.
+    assert.notEqual(flagged.body.sig, signGrantAdd(dir, url, "dev-1", "gn", ["b"]));
+    assert.notEqual(signGrantAdd(dir, url, "dev-1", "gn", ["b"], []), signGrantAdd(dir, url, "dev-1", "gn", ["b"]));
+    // A server without the feature gets today's body and text.
+    const old = await grantAddBody(url, dir, ["b"], { fetch, e2ee: true, features: [] });
+    assert.equal("e2ee_team_ids" in old.body, false);
+    assert.equal(old.body.sig, signGrantAdd(dir, url, "dev-1", "gn", ["b"]));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("the CLI runs when it is reached through a symlinked path", async () => {
   const { spawnSync } = await import("node:child_process");
   const { symlinkSync } = await import("node:fs");
