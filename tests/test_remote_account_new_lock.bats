@@ -41,3 +41,18 @@ teardown() {
   [ "$status" -ne 0 ]
   [[ "$output" == *"no device key file"* ]]
 }
+
+@test "account new-lock: with no controlling terminal, refuses before any request or browser open" {
+  export AGMSG_KEY_FILE="$TEST_SKILL_DIR/key-file.json"
+  node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE" >/dev/null
+
+  # setsid (the same detachment remote.sh's own daemon launch uses, see test_remote.bats) starts
+  # the command in a new session with no controlling terminal, so /dev/tty cannot be opened --
+  # the same state a cron job, a CI runner, or an agent's own non-interactive shell is in.
+  run perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!"; exec @ARGV' \
+    bash "$SCRIPTS/remote.sh" account new-lock testteam </dev/null
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"needs a terminal"* ]]
+  # Refused before the device-id lookup could even run, so nothing network-shaped was attempted.
+  [[ "$output" != *"device id"* ]]
+}

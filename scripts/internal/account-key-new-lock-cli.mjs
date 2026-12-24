@@ -7,7 +7,7 @@
 //
 // AGMSG_SYNC_CONNECTION_DIR (or SKILL_DIR) must be set in the environment, the same as every
 // other command here that reaches the network through remote-sync.mjs's bearer-token path.
-import { createReadStream, openSync, readFileSync } from "node:fs";
+import { closeSync, createReadStream, openSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { apiOriginOf, infoFor } from "./device-token.mjs";
@@ -25,6 +25,21 @@ function refuse(message) {
 // the refusal -- there is no fallback to fd 0 here, unlike _remote_prompt_read's non-interactive
 // path, because a new-lock confirmation signed on the strength of a redirected file or a piped
 // answer is exactly the thing this command exists to prevent.
+//
+// Checked once, before the reset request is even sent (hasControllingTty), so a run with no
+// terminal refuses before anything is posted, a browser is opened, or a poll starts -- not only
+// at the moment the short code would otherwise be shown.
+export function hasControllingTty() {
+  let fd;
+  try {
+    fd = openSync("/dev/tty", "r+");
+  } catch {
+    return false;
+  }
+  closeSync(fd);
+  return true;
+}
+
 async function confirmFromTty(promptText) {
   let fd;
   try {
@@ -65,6 +80,11 @@ async function main() {
   const [teamConfigPath, keyFilePath] = args.filter((a) => a !== "--print-link");
   if (!teamConfigPath || !keyFilePath) {
     refuse("account new-lock needs the team's config and this device's key file");
+    return;
+  }
+
+  if (!hasControllingTty()) {
+    refuse("this needs a terminal to confirm the short code; refusing before sending anything or opening a browser");
     return;
   }
 
@@ -126,7 +146,11 @@ async function main() {
         const url = `${origin.origin}/reset#r=${encodeURIComponent(requestId)}&n=${nonceB64url}`;
         if (printLink) process.stderr.write(`Open this link to continue: ${url}\n`);
         const opened = await openBrowser(url);
-        if (!opened) process.stderr.write("Could not open a browser automatically; open the link printed above.\n");
+        if (!opened) {
+          process.stderr.write(printLink
+            ? "Could not open a browser automatically; open the link printed above.\n"
+            : "Could not open a browser automatically; rerun with --print-link to get the link.\n");
+        }
       },
       confirmShortCode: (shortCode) => confirmFromTty(
         `This device and the browser page must show the SAME code: ${shortCode}\nType y to confirm, anything else to cancel: `),
