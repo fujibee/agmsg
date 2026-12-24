@@ -1508,3 +1508,63 @@ team_stays_unregistered() {
   [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -eq 0 ]
   [ "$(grep -c 'AGE-SECRET-KEY' "$BATS_TEST_TMPDIR/out.txt")" -eq 0 ]
 }
+
+@test "key file: an old private key copy left by a killed run is removed at the next open, a recent one is kept" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  mkdir -p "$TEST_SKILL_DIR/run/escrow-key.OLD000" "$TEST_SKILL_DIR/run/escrow-key.NEW000"
+  : > "$TEST_SKILL_DIR/run/escrow-key.OLD000/identity"
+  : > "$TEST_SKILL_DIR/run/escrow-key.NEW000/identity"
+  touch -t 202001010000 "$TEST_SKILL_DIR/run/escrow-key.OLD000"
+  run bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/escrow-key.OLD000" ]
+  [ -e "$TEST_SKILL_DIR/run/escrow-key.NEW000/identity" ]
+}
+
+@test "key file: the sweep of old key copies works under an install path with a space and leaves unrelated files alone" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local spaced="$BATS_TEST_TMPDIR/John Doe"
+  cp -R "$TEST_SKILL_DIR" "$spaced"
+  mkdir -p "$BATS_TEST_TMPDIR/John" "$spaced/run/escrow-key.OLD000"
+  : > "$BATS_TEST_TMPDIR/John/identity"
+  : > "$spaced/run/escrow-key.OLD000/identity"
+  touch -t 202001010000 "$spaced/run/escrow-key.OLD000"
+  run bash "$spaced/scripts/remote.sh" escrow-install testteam
+  [ ! -e "$spaced/run/escrow-key.OLD000" ]
+  [ -e "$BATS_TEST_TMPDIR/John/identity" ]
+}
+
+@test "key file: the sweep of old key copies works under an install path with a newline and leaves unrelated files alone" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local split="$BATS_TEST_TMPDIR/John
+Doe"
+  cp -R "$TEST_SKILL_DIR" "$split"
+  mkdir -p "$BATS_TEST_TMPDIR/John" "$split/run/escrow-key.OLD000"
+  : > "$BATS_TEST_TMPDIR/John/identity"
+  : > "$split/run/escrow-key.OLD000/identity"
+  touch -t 202001010000 "$split/run/escrow-key.OLD000"
+  run bash "$split/scripts/remote.sh" escrow-install testteam
+  [ ! -e "$split/run/escrow-key.OLD000" ]
+  [ -e "$BATS_TEST_TMPDIR/John/identity" ]
+}
