@@ -188,7 +188,7 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
   # this message.
   # A store without the lookup keeps the round-trip rule; a lookup that failed is said
   # as unknown, never turned into "on the server".
-  _agmsg_acked=none
+  _agmsg_acked=none _agmsg_local_only=0
   if declare -F storage_sync_message_on_server >/dev/null 2>&1; then
     _agmsg_acked="$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" || _agmsg_acked=failed
     case "$_agmsg_acked" in yes|no) ;; *) _agmsg_acked=failed ;; esac
