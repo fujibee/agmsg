@@ -73,7 +73,7 @@ calls() { grep -c . "$CALLS" || true; }
   like "${lines[0]}" "This machine is not allowed to use this team*grant-add 'testteam'"
 }
 
-@test "the server's explicit too-old refusal says to update, with the update command" {
+@test "stage 2 only (nothing prints this refusal today): a too-old refusal says to update" {
   fetch_mode
   STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
   like "${lines[0]}" "agmsg here is too old for this server. Update with: npx -y agmsg@* install --update*"
@@ -195,4 +195,41 @@ STUB
   STUB_RC=7 STUB_ERR="agmsg: could not connect" entry testteam alice
   like "${lines[0]}" "I could not check: could not connect. This machine had 1 message waiting."
   [ "$(calls)" -eq 1 ]
+}
+
+@test "a local mark failure is said, not 'the sender sees them as read'" {
+  bash "$SCRIPTS/send.sh" testteam bob alice "hello there" >/dev/null
+  fetch_mode
+  printf '\nstorage_mark_read_batch() { return 1; }\n' >> "$SCRIPTS/lib/storage.sh"
+  printf '\nagmsg_storage_load() { storage_mark_read_batch() { return 1; }; }\n' >> "$SCRIPTS/lib/storage.sh"
+  STUB_OUT="queued here: 0." entry testteam alice
+  unlike "$output" "*The sender sees them as read*"
+}
+
+@test "an inbox that fails is said as could not check, never as healthy" {
+  fetch_mode
+  printf '#!/usr/bin/env bash\necho "store is locked" >&2\nexit 1\n' > "$SCRIPTS/inbox.sh"
+  STUB_OUT="queued here: 0." entry testteam alice
+  like "${lines[0]}" "I could not check: reading this machine's mail failed (store is locked)."
+  unlike "$output" "*working*"
+}
+
+@test "macOS bash 3.2 runs the entry with a heartbeat present" {
+  [ -x /bin/bash ] || skip "no /bin/bash"
+  : > "$TEST_SKILL_DIR/run/agmsgd-heartbeat.json"
+  run /bin/bash "$SCRIPTS/entry.sh" testteam alice
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "agmsg is working: nothing waiting." ]
+}
+
+@test "a team that does not exist is could not check, never working" {
+  entry nosuchteam alice
+  like "${lines[0]}" "I could not check: reading this machine's mail failed (agmsg: team not found: nosuchteam)."
+  unlike "$output" "*working*"
+}
+
+@test "the server not accepting this machine's credential reads as not signed in" {
+  fetch_mode
+  STUB_RC=1 STUB_ERR="agmsg: the server did not accept this machine's credential" entry testteam alice
+  like "${lines[0]}" "This machine is not signed in yet.*"
 }

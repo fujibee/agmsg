@@ -33,7 +33,8 @@ _agmsg_entry_classify() {
     *"approval expired"*|*"approval ran out"*|*device_expired*) echo expired ;;
     *"signed in again elsewhere"*|*device_replaced*) echo replaced ;;
     *"not approved for this team"*|*"not allowed to use team"*|*grant_missing*) echo not_allowed ;;
-    *"approved again"*|*"not signed in"*|*device_unapproved*|*unauthenticated*) echo unapproved ;;
+    *"approved again"*|*"did not accept this machine"*|*"not signed in"*|*device_unapproved*|*unauthenticated*) echo unapproved ;;
+    # Stage 2 only: nothing prints this refusal today; the version compare comes with the state answer.
     *"too old"*|*"client_too_old"*|*upgrade_required*|*"HTTP 426"*) echo old ;;
   esac
 }

@@ -51,8 +51,13 @@ terminal="${terminal%$'\r'}"
 
 agmsg_entry_lookup "$TEAM"
 
-# The local read: what this machine holds, not read from the server again.
-inbox_text="$(AGMSG_INBOX_SKIP_FETCH=1 AGMSG_INBOX_SKIP_FETCH_NOTE="$([ "${ENTRY_STATE:-}" = ok ] || [ "${ENTRY_STATE:-}" = local ] || printf '%s' "${ENTRY_REASON:-no answer}")" bash "$SCRIPT_DIR/inbox.sh" "$TEAM" "$AGENT" 2>&1)" || true
+# The local read: what this machine holds, not read from the server again. The read-mark state
+# comes back in a status file (one word), never from the text.
+status_file="${TMPDIR:-/tmp}/agmsg-entry-$$.status"
+inbox_rc=0
+inbox_text="$(AGMSG_INBOX_STATUS_FILE="$status_file" AGMSG_INBOX_SKIP_FETCH=1 AGMSG_INBOX_SKIP_FETCH_NOTE="$([ "${ENTRY_STATE:-}" = ok ] || [ "${ENTRY_STATE:-}" = local ] || printf '%s' "${ENTRY_REASON:-no answer}")" bash "$SCRIPT_DIR/inbox.sh" "$TEAM" "$AGENT" 2>&1)" || inbox_rc=$?
+mark_status=none
+if [ -f "$status_file" ]; then { IFS= read -r mark_status < "$status_file"; } 2>/dev/null || true; rm -f "$status_file"; fi
 unread=0
 while IFS= read -r l || [ -n "$l" ]; do
   case "$l" in [0-9]*" new message(s):"*) unread="${l%% *}"; break ;; esac
@@ -80,15 +85,12 @@ case "${ENTRY_STATE:-}" in
   ok|local)
     if [ "$unread" -gt 0 ]; then
       sentence="$(waiting "$unread")."
-      # The read mark is sent before inbox.sh returns (a team that syncs on demand); its own line
-      # says when that round did not finish. Said here once, not twice.
-      if [ "${ENTRY_STATE:-}" = ok ]; then
-        case "$inbox_text" in
-          *"agmsg: read here, not confirmed to the sender yet"*)
-            sentence="$sentence Read here, not confirmed to the sender yet; it is sent at the next check." ;;
-          *) sentence="$sentence The sender sees them as read." ;;
-        esac
-      fi
+      # What happened to the read mark, from inbox.sh's status word.
+      case "$mark_status" in
+        confirmed) sentence="$sentence The sender sees them as read." ;;
+        not_confirmed) sentence="$sentence Read here, not confirmed to the sender yet; it is sent at the next check." ;;
+        failed) sentence="$sentence I could not record them as read here, so they may show again." ;;
+      esac
     elif [ "${ENTRY_STATE:-}" = ok ]; then
       sentence="agmsg is working: signed in, checked just now, nothing waiting."
     else
@@ -112,14 +114,12 @@ case "${ENTRY_STATE:-}" in
   *)
     sentence="I could not check: ${ENTRY_REASON:-the server did not answer}. This machine had $(waiting "$unread")." ;;
 esac
-printf '%s%s\n' "$lead" "$sentence"
-if [ "$unread" -gt 0 ] && [ -n "$inbox_text" ]; then
-  while IFS= read -r l || [ -n "$l" ]; do
-    # Its own sentence says both of these once; not repeated in the mail text.
-    case "$l" in "agmsg: read here, not confirmed to the sender yet"*|"agmsg: could not reach the server"*) continue ;; esac
-    printf '%s\n' "$l"
-  done <<< "$inbox_text"
+if [ "$inbox_rc" -ne 0 ]; then
+  first=""; while IFS= read -r first || [ -n "$first" ]; do [ -z "$first" ] || break; done <<< "$inbox_text"
+  sentence="I could not check: reading this machine's mail failed (${first:-exit $inbox_rc})."
 fi
+printf '%s%s\n' "$lead" "$sentence"
+if [ "$inbox_rc" -eq 0 ] && [ "$unread" -gt 0 ] && [ -n "$inbox_text" ]; then printf '%s\n' "$inbox_text"; fi
 
 # ---- repairs, after the answer ----
 repaired=""
@@ -129,7 +129,7 @@ daemon_down=true
 if [ -f "$hb" ]; then
   hb_at="$(stat -c %Y "$hb" 2>/dev/null || stat -f %m "$hb" 2>/dev/null)" || hb_at=0
   case "$hb_at" in ''|*[!0-9]*) hb_at=0 ;; esac
-  printf -v now '%(%s)T' -1
+  now="$(date +%s)"
   [ $((now - hb_at)) -ge 60 ] || daemon_down=false
 fi
 if $daemon_down && [ -f "$SKILL_DIR/run/install.db" ] && command -v sqlite3 >/dev/null 2>&1 \

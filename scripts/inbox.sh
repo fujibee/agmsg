@@ -136,7 +136,9 @@ ROWS=$(agmsg_sqlite ':memory:' < "$_agmsg_rows_sql")
 rm -f "$_agmsg_rows_sql"
 trap - EXIT HUP INT TERM
 
-[ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
+# AGMSG_INBOX_STATUS_FILE (internal, set by entry.sh): the entry says the note and the read-mark state
+# in its own sentence, from the status written below; the lines are not printed twice.
+[ -z "$_agmsg_fetch_note" ] || [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] || echo "agmsg: $_agmsg_fetch_note"
 COUNT=$(printf '%s\n' "$ROWS" | wc -l | tr -d ' ')
 echo "$COUNT new message(s):"
 echo ""
@@ -173,8 +175,11 @@ fi
 # only the sqlite driver marks in one transaction; the jsonl driver can have
 # recorded part of the batch before the failing step. The exit status stays
 # 0: the inbox did deliver.
+_agmsg_mark_status=none
 if [ "${#IDS[@]}" -gt 0 ]; then
+  _agmsg_mark_status=local
   if ! storage_mark_read_batch "$TEAM" "$AGENT" "${IDS[@]}" >/dev/null 2>&1; then
+    _agmsg_mark_status=failed
     echo "agmsg: failed to record read state for ${#IDS[@]} displayed message(s); some or all may be shown again (#1011)" >&2
   elif [ "$_agmsg_on_demand" = true ]; then
     # A team that syncs on demand has no engine to carry the read mark to the server
@@ -192,7 +197,13 @@ if [ "${#IDS[@]}" -gt 0 ]; then
       [ "$_agmsg_mark_rc" -ne 3 ] || _agmsg_mark_rc=0
     fi
     if [ "$_agmsg_mark_rc" -ne 0 ]; then
-      echo "agmsg: read here, not confirmed to the sender yet (${AGMSG_FETCH_REASON:-the round trip did not finish}); it is sent at the next check"
+      _agmsg_mark_status=not_confirmed
+      [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] || echo "agmsg: read here, not confirmed to the sender yet (${AGMSG_FETCH_REASON:-the round trip did not finish}); it is sent at the next check"
+    else
+      _agmsg_mark_status=confirmed
     fi
   fi
 fi
+# One word for entry.sh: none (nothing displayed), local (marked here; no server round), failed,
+# not_confirmed, confirmed. A caller reads this, never the text above.
+if [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ]; then printf '%s\n' "$_agmsg_mark_status" > "$AGMSG_INBOX_STATUS_FILE" 2>/dev/null || true; fi
