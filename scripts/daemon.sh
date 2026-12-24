@@ -924,10 +924,15 @@ cmd_start() {
     if [ "$not_off" -eq 1 ]; then start_where=" WHERE COALESCE(desired, '') <> 'off' AND op_gen = $only_gen"
     else start_where=" WHERE desired = 'on' AND op_gen = $only_gen"; fi
   fi
-  _with_op_lock "$record_node_sql $codex_fill UPDATE daemon_intent SET desired = 'on', op_gen = op_gen + 1, set_by = 'start', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')$start_where;"
+  # A guarded start writes its own token as set_by: when several guarded starts of the same op_gen
+  # race, only the one whose UPDATE applied finds its token afterwards (the others find the same
+  # "on" at op_gen+1, written by somebody else's start).
+  local set_by="start"
+  [ -z "$only_gen" ] || set_by="start:$$.$RANDOM"
+  _with_op_lock "$record_node_sql $codex_fill UPDATE daemon_intent SET desired = 'on', op_gen = op_gen + 1, set_by = '$set_by', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')$start_where;"
   new_op_gen="$(agmsg_sqlite "$INSTALL_DB" "SELECT op_gen FROM daemon_intent;")"
   # The guarded UPDATE applied only if it left "on" at op_gen+1 written by start.
-  if [ -n "$only_gen" ] && [ "$(agmsg_sqlite "$INSTALL_DB" "SELECT desired || '|' || op_gen || '|' || set_by FROM daemon_intent;")" != "on|$((only_gen + 1))|start" ]; then
+  if [ -n "$only_gen" ] && [ "$(agmsg_sqlite "$INSTALL_DB" "SELECT desired || '|' || op_gen || '|' || set_by FROM daemon_intent;")" != "on|$((only_gen + 1))|$set_by" ]; then
     echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
     return 0
   fi

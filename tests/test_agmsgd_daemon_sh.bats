@@ -752,6 +752,67 @@ EOF
   [ "${output#*left as it is now}" != "$output" ]
 }
 
+# Session start under sync mode agmsgd brings a down agmsgd back (the start is decided under the
+# operation lock) unless it was turned off. The launcher is a counting stand-in that never reports
+# ready, so a start that goes through is exactly one line in $TEST_SKILL_DIR/launches.
+_session_start_fixture() {
+  _seed_install_db
+  _write_completion_record
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  printf '#!/usr/bin/env bash\necho x >> "%s/launches"\n' "$TEST_SKILL_DIR" > "$SCRIPTS/daemon/agmsgd-launch.sh"
+  chmod +x "$SCRIPTS/daemon/agmsgd-launch.sh" "$SCRIPTS/remote.sh"
+}
+_session_start() {
+  bash -c '. "$1/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "$1/scripts/remote.sh" alpha' _ "$TEST_SKILL_DIR"
+}
+_launches() { if [ -f "$TEST_SKILL_DIR/launches" ]; then wc -l < "$TEST_SKILL_DIR/launches" | tr -d ' '; else echo 0; fi; }
+_wait_for_launches() {   # <at least>
+  local i=0
+  while [ "$i" -lt 100 ] && [ "$(_launches)" -lt "$1" ]; do sleep 0.1; i=$((i + 1)); done
+}
+
+@test "session start under agmsgd mode: an agmsgd that is down with an intent never written is started, and nothing is said" {
+  _session_start_fixture
+  run _session_start
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  _wait_for_launches 1
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: an agmsgd turned off is not started, and the line says it is not running" {
+  _session_start_fixture
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'off', op_gen = op_gen + 1, set_by = 'disable';"
+  run _session_start
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"agmsgd is not running"* ]]
+  sleep 1
+  [ "$(_launches)" = 0 ]
+}
+
+@test "session start under agmsgd mode: ten sessions opening at once start exactly one agmsgd" {
+  _session_start_fixture
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do _session_start >/dev/null 2>&1 & done
+  wait
+  _wait_for_launches 1
+  sleep 3
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: a start that failed leaves the notice, and the next session start says it with the one command" {
+  _session_start_fixture
+  run _session_start
+  [ -z "$output" ]
+  local i=0
+  while [ "$i" -lt 200 ] && [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]; do sleep 0.1; i=$((i + 1)); done
+  [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+  run _session_start
+  [[ "$output" == *"agmsgd could not be started"* ]]
+  [[ "$output" == *"scripts/agmsg"*"daemon start"* ]]
+}
+
 @test "daemon.sh Windows registration writes the declared UTF-16 task XML" {
   _seed_install_db
   _write_completion_record

@@ -75,9 +75,44 @@ agmsg_sync_autostart() {
       . "${BASH_SOURCE[0]%/*}/daemon-state.sh"
     fi
     agmsg_daemon_read_state
-    if [ "${AGMSGD_HEALTH:-unknown}" != ready ]; then
-      echo "agmsg: sync mode is agmsgd but agmsgd is not running, so no team is syncing. Start it: agmsg daemon start"
+    [ "${AGMSGD_HEALTH:-unknown}" != ready ] || return 0
+    local _root="${remote_sh%/scripts/remote.sh}"
+    # agmsgd is confirmed down and not turned off (on, or never written on an agmsgd-mode
+    # install): bring it back, detached, without waiting, saying nothing when it works. The start
+    # is decided under the install operation lock: with ten sessions opening at once after a
+    # reboot the first one moves op_gen and the rest do nothing; an intent of off is never started.
+    # No login service is registered. A start that fails leaves the down notice that `daemon
+    # start` or this child records, and the next session start says so (below).
+    if [ "$AGMSGD_HEALTH" = stopped ] && [ "$AGMSGD_DESIRED" != off ] && [ -f "$_root/scripts/daemon.sh" ]; then
+      case "$AGMSGD_REASON" in
+        starting:*|stopping:*) return 0 ;;   # a start (or stop) is under way already
+      esac
+      local _gen _flag _row _by _age
+      # One read: the generation, who wrote the intent last and how many seconds ago. A start by
+      # `daemon start` less than 30 s ago is under way even if the owner has not claimed yet, so a
+      # session opening in that gap does not start a second one.
+      _row="$(sqlite3 -readonly -cmd '.timeout 100' -separator ' ' "$_root/run/install.db" "SELECT op_gen, COALESCE(set_by,'-'), COALESCE(CAST(strftime('%s','now') - strftime('%s', set_at) AS INTEGER), 9999) FROM daemon_intent;" 2>/dev/null)" || _row=""
+      read -r _gen _by _age <<< "$_row"
+      case "$_gen" in ''|*[!0-9]*) _gen="" ;; esac
+      case "$_age" in ''|*[!0-9]*) _age=9999 ;; esac
+      if [ "${_by%%:*}" = start ] && [ "$_age" -lt 30 ]; then _gen=""; fi
+      if [ -n "$_gen" ]; then
+        if [ "$AGMSGD_DESIRED" = on ]; then _flag=--only-if-op-gen; else _flag=--unless-off-at-op-gen; fi
+        (
+          agmsg_close_inherited_fds
+          bash "$_root/scripts/daemon.sh" start "$_flag" "$_gen" </dev/null >/dev/null 2>&1 || {
+            [ -f "$_root/run/down/agmsgd.json" ] ||
+              AGMSG_DOWN_NOTICE_ROOT="$_root" down_notice_set agmsgd down "agmsgd could not be started at session start" \
+                "$(agmsg_shq "$_root/scripts/agmsg") daemon start" 2>/dev/null || true
+          }
+        ) </dev/null >/dev/null 2>&1 3>&- 4>&- &
+        disown 2>/dev/null || true
+      fi
+      # An earlier start that failed: say so once per session start, with the one command.
+      [ ! -f "$_root/run/down/agmsgd.json" ] || echo "agmsg: sync mode is agmsgd but agmsgd could not be started, so no team is syncing. Start it: bash $(printf '%q' "$_root/scripts/agmsg") daemon start"
+      return 0
     fi
+    echo "agmsg: sync mode is agmsgd but agmsgd is not running, so no team is syncing. Start it: agmsg daemon start"
     return 0
   fi
   if ! declare -F _agmsg_dir_take >/dev/null 2>&1; then
