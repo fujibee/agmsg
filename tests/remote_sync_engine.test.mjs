@@ -5250,7 +5250,7 @@ function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier, listed
           held_low: state.marker === null ? null : String(state.marker), held_low_at: null,
           marker: state.marker === null ? null : String(state.marker) }];
       }
-      if (operation === "read-prepare") { state.readPrepareCalls.push(input); return []; }
+      if (operation === "read-prepare") { state.readPrepareCalls.push(input); return state.prepareAnswers?.length ? state.prepareAnswers.shift() : []; }
       if (operation === "read-apply") { state.readApplyCalls.push(input); return []; }
       if (operation === "apply") {
         const last = input.at(-1);
@@ -5302,6 +5302,44 @@ test("pull bootstrap in fetch mode walks back to this member's own read position
   // what makes it one, and it must name this member before any read-apply.
   assert.equal(state.readPrepareCalls.length, 1);
   assert.deepEqual(state.readPrepareCalls[0][0].members, [{ member_id: memberId, name: "agentA" }]);
+});
+
+const skippedAnswer = [{ type: "sync_read_skipped", reason: "changed" }];
+async function bootstrapWithPrepareAnswers(answers) {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 15 });
+  state.prepareAnswers = answers;
+  const stderr = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (text) => { stderr.push(String(text)); return true; };
+  try {
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 3 }, {
+      ...deps,
+      publicSnapshotCall: async () => ({ server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "0", features: ["roster-snapshot"] }),
+      requestPublicCall: async (_cfg, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+        throw new Error(`unexpected public call ${path}`);
+      },
+    });
+  } finally { process.stderr.write = originalWrite; }
+  return { state, stderr: stderr.join("") };
+}
+
+test("the bootstrap read-position walk asks again when read-prepare answers skipped, and applies only after it settled", async () => {
+  const { state } = await bootstrapWithPrepareAnswers([skippedAnswer]);
+  assert.equal(state.readPrepareCalls.length, 2, "skipped once, then settled");
+  assert.ok(state.readApplyCalls.length > 0, "the snapshot is applied once the members are written");
+});
+
+test("the bootstrap read-position walk never applies when read-prepare keeps answering skipped, and says so", async () => {
+  const { state, stderr } = await bootstrapWithPrepareAnswers([skippedAnswer, skippedAnswer, skippedAnswer, skippedAnswer, skippedAnswer]);
+  assert.equal(state.readPrepareCalls.length, 4, "bounded at four tries");
+  assert.equal(state.readApplyCalls.length, 0, "nothing applied against members this call never wrote");
+  assert.match(stderr, /would not settle/);
 });
 
 test("pull bootstrap in fetch mode says when this member's read position is below retention, and does not try to fetch below the floor", async () => {
