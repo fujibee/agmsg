@@ -82,7 +82,9 @@ function verifyDeviceCert(cert, { orgId, oldVersion, versionSignPubs }) {
   if (!cert || cert.org_id !== orgId) return false;
   if (cert.approved_kind !== "computer") return false;
   const accountVersion = Number(cert.account_version);
-  if (!Number.isSafeInteger(accountVersion) || accountVersion > oldVersion) return false;
+  // A certificate counts only for exactly old_version -- one from an earlier version (a
+  // removed computer's, never re-issued past its own removal) or a later one never counts.
+  if (!Number.isSafeInteger(accountVersion) || accountVersion !== oldVersion) return false;
   const holderSignPub = versionSignPubs.get(accountVersion);
   if (!holderSignPub) return false;
   const text = deviceCertText({
@@ -106,13 +108,34 @@ function verifyDeviceCert(cert, { orgId, oldVersion, versionSignPubs }) {
 //      old_version, with approved_kind "computer"; the record's own signature then verifies
 //      against that certificate's device_sign_pub.
 // Returns the pin unchanged from the point it stops; never crosses an invalid link.
+//
+// Rule 5: two different records naming the same old_version are both refused, even if one of
+// them would otherwise verify -- a server that shows a client only one of two conflicting
+// records could otherwise walk different clients down different, mutually exclusive histories.
+// recordKey() flattens a record's own fields (not its signature) so two records differing only
+// in an attacker's forged content, but naming the same old_version, are told apart from one
+// record simply repeated in the input.
+function recordKey(record) {
+  return JSON.stringify([record.org_id, record.old_version, record.new_version, record.new_pub, record.new_sign_pub, record.device_id, record.sig]);
+}
 export function followChangeChain(pin, records, certificates = []) {
+  const seenByOldVersion = new Map();
+  for (const record of records) {
+    const keys = seenByOldVersion.get(record.old_version) ?? new Set();
+    keys.add(recordKey(record));
+    seenByOldVersion.set(record.old_version, keys);
+  }
+  const equivocatedOldVersions = new Set(
+    [...seenByOldVersion.entries()].filter(([, keys]) => keys.size > 1).map(([oldVersion]) => oldVersion),
+  );
+
   let current = { org_id: pin.org_id, version: pin.version, pub: pin.pub, sign_pub: pin.sign_pub };
   const versionSignPubs = new Map([[pin.version, pin.sign_pub]]);
   let consumed = 0;
   for (let i = 0; i < records.length; i++) {
     const record = records[i];
     if (record.org_id !== pin.org_id) break;
+    if (equivocatedOldVersions.has(record.old_version)) break;
     const oldVersion = Number(record.old_version);
     const newVersion = Number(record.new_version);
     if (!Number.isSafeInteger(oldVersion) || oldVersion !== current.version) break;

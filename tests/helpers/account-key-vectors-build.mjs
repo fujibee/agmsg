@@ -133,6 +133,18 @@ function buildChangeChainVectors(V1) {
   const nonIntegerVersion = { org_id: orgId, old_version: pin.version, new_version: "two", new_pub: V2key.recipient,
     new_sign_pub: signPub2.toString("hex"), device_id: null, sig: link1.sig };
 
+  // Refused: a certificate signed by an EARLIER version's key (a removed computer's, never
+  // re-issued past its own removal) -- counts only for exactly old_version, never "at or below".
+  const certificateOlderVersion = { org_id: orgId, account_version: pin.version, device_id: deviceId,
+    device_sign_pub: deviceSignPub.toString("hex"), approved_kind: "computer",
+    sig: signDeviceCert(seed1, { orgId, accountVersion: pin.version, deviceId, deviceSignPub: deviceSignPub.toString("hex"), approvedKind: "computer" }) };
+
+  // Refused: a second, different record for the SAME old_version as link1 -- both are refused,
+  // even though this one on its own would otherwise verify (signed correctly by version 1's key).
+  const forkedFields = { orgId, oldVersion: pin.version, newVersion: pin.version + 1, newPub: "age1forked", newSignPub: "13".repeat(32), deviceId: null };
+  const forkedRecord = { org_id: orgId, old_version: pin.version, new_version: pin.version + 1, new_pub: "age1forked",
+    new_sign_pub: "13".repeat(32), device_id: null, sig: signChangeRecord(seed1, forkedFields) };
+
   return {
     org_id: orgId, pin,
     sign_seed_1_hex: seed1.toString("hex"), sign_pub_1_hex: signPub1.toString("hex"),
@@ -142,7 +154,7 @@ function buildChangeChainVectors(V1) {
     device_id: deviceId,
     records: [link1, link2],
     certificates: [certificate],
-    refused: { substitutedSignPub, certificateUnknownSigner, certificateHost, skippedVersion, nonIntegerVersion },
+    refused: { substitutedSignPub, certificateUnknownSigner, certificateHost, skippedVersion, nonIntegerVersion, certificateOlderVersion, forkedRecord },
     expected: { consumed: 2, moved: true, stoppedEarly: false,
       final_pin: { org_id: orgId, version: V3key.account_key_version, pub: V3key.recipient, sign_pub: signPub3.toString("hex") } },
   };

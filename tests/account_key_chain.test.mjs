@@ -88,6 +88,24 @@ test("followChangeChain: a non-integer new_version is refused, independent of th
   assert.deepEqual(result.pin, V7.pin);
 });
 
+test("followChangeChain: a certificate from an earlier version (a removed computer's) never counts, even at the version it was issued for once it has moved past", () => {
+  const afterLink1 = followChangeChain(V7.pin, [V7.records[0]], []);
+  const result = followChangeChain(afterLink1.pin, [V7.records[1]], [V7.refused.certificateOlderVersion]);
+  assert.equal(result.consumed, 0);
+  assert.deepEqual(result.pin, afterLink1.pin);
+});
+
+test("followChangeChain: two different records for the same old_version are both refused, even though one of them would otherwise verify", () => {
+  const [link1] = V7.records;
+  const result = followChangeChain(V7.pin, [link1, V7.refused.forkedRecord], []);
+  assert.equal(result.consumed, 0);
+  assert.deepEqual(result.pin, V7.pin);
+  // Order does not matter.
+  const reversed = followChangeChain(V7.pin, [V7.refused.forkedRecord, link1], []);
+  assert.equal(reversed.consumed, 0);
+  assert.deepEqual(reversed.pin, V7.pin);
+});
+
 test("followChangeChain: a device record presented as old-key, or the reverse, fails on the signed text", () => {
   const [link1, link2] = V7.records;
   // link1 (old-key) relabeled with a device id: the text now differs from what was signed.

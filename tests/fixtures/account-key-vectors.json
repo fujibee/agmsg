@@ -219,6 +219,23 @@
         "new_sign_pub": "420f6e0370830c369b0cc4d5ece11b993499e91b4ab9fd9e2e569dd3add3fea9",
         "device_id": null,
         "sig": "IIZeejnzWqxA45v44NXUPLXKg5DnNwyZDvrcQkcks0XQ6tK4rMDEQuADqed1NDaLLfc5udGBdJXJ783UkGY3BA"
+      },
+      "certificateOlderVersion": {
+        "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
+        "account_version": 3,
+        "device_id": "dev_fedcba9876543210",
+        "device_sign_pub": "91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a",
+        "approved_kind": "computer",
+        "sig": "bDwiv0-lDHpNTHs36hPaO0_I0O4yBxX-qtmpml-Ni0YlCJxolCTKxpCtDLSef3atjN1k8qHhvhhkSDaGXfeDCA"
+      },
+      "forkedRecord": {
+        "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
+        "old_version": 3,
+        "new_version": 4,
+        "new_pub": "age1forked",
+        "new_sign_pub": "1313131313131313131313131313131313131313131313131313131313131313",
+        "device_id": null,
+        "sig": "SBpjWUaLwN8arHdgBXLKmAWOY4AulCgn6V1O5HDT875JWt-wE0ABoct1ObyweTqUpOJVK6OsOHSNrSDsmlsHDQ"
       }
     },
     "expected": {
