@@ -50,22 +50,25 @@
 # start ...`: after a reboot the same number can belong to anything. The path must be the whole
 # argument right after the shell (a similarly named script, another install whose path ends the same
 # way, or a process that only mentions the path does not count); the command line is read as text, so
-# a path with spaces works, and the install root is tried as given and as its physical path. Where
-# the command line cannot be read (Git Bash has no `ps -o`) the answer is "not ours": the guarded
-# start that follows cannot double an owner.
+# a path with spaces works, and both sides are compared as physical directories. Where the command
+# line cannot be read (Git Bash has no `ps -o`) the answer is "not ours": the guarded start that
+# follows cannot double an owner.
 _agmsg_start_process_is_ours() {   # <set_by> <install root>
-  local pid="${1#start:}" cmd phys cand
+  local pid="${1#start:}" cmd rest path want got
   pid="${pid%%.*}"
   case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
   kill -0 "$pid" 2>/dev/null || return 1
-  cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || return 1
+  # -ww: a ps that is not on a terminal may cut the command to the terminal width.
+  cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null)" || return 1
   cmd=" $cmd "
-  phys="$(cd -P -- "$2" 2>/dev/null && pwd -P)" || phys=""
-  for cand in "$2" "$phys"; do
-    [ -n "$cand" ] || continue
-    case "$cmd" in *"sh $cand/scripts/daemon.sh start "*) return 0 ;; esac
-  done
-  return 1
+  # <shell> <path>/scripts/daemon.sh start ...: the path is the whole argument after the shell.
+  rest="${cmd#*sh }"
+  case "$rest" in *"/scripts/daemon.sh start "*) ;; *) return 1 ;; esac
+  path="${rest%%/scripts/daemon.sh start *}"
+  # The same directory, whatever way each side spelled it (a symlinked skills directory).
+  want="$(cd -P -- "$2" 2>/dev/null && pwd -P)" || return 1
+  got="$(cd -P -- "$path" 2>/dev/null && pwd -P)" || return 1
+  [ "$got" = "$want" ]
 }
 
 # Under sync mode agmsgd starting the engines is agmsgd's job, and a down agmsgd is brought back

@@ -899,13 +899,14 @@ _wait_for_launches() {   # <at least>
 _ours_fixture() {   # makes $OURS_ROOT (a path with a space) and the fake launchers
   mkdir -p "$BATS_TEST_TMPDIR/ours"
   OURS_BASE="$(cd "$BATS_TEST_TMPDIR/ours" && pwd -P)"
-  OURS_ROOT="$OURS_BASE/in stall"
+  OURS_ROOT="$OURS_BASE/an install directory with a name long enough that the whole command line is well past eighty characters/in stall"
   mkdir -p "$OURS_ROOT/scripts" "$OURS_BASE/other/in stall/scripts"
   printf 'sleep 30\n:\n' > "$OURS_ROOT/scripts/daemon.sh"
   cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_ROOT/scripts/daemon.sh-copy"
   cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_BASE/other/in stall/scripts/daemon.sh"
   cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_BASE/mention.sh"
   ln -s "$OURS_ROOT" "$OURS_BASE/lnk"
+  cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_BASE/lnk/scripts/daemon.sh" 2>/dev/null || true
 }
 _ours_run() {   # <script> [arg...]  -> prints pid of a live process running: bash <script> start ...
   bash "$@" </dev/null >/dev/null 2>&1 3>&- &
@@ -915,17 +916,23 @@ _is_ours() {   # <root> -> status of _agmsg_start_process_is_ours for $OURS_PID
   bash -c '. "$1/scripts/lib/sync-autostart.sh"; _agmsg_start_process_is_ours "start:$2.1" "$3"' _ "$TEST_SKILL_DIR" "$OURS_PID" "$1"
 }
 
-@test "start process identity: the install's own daemon.sh counts, as a spaced path and through a symlink" {
+@test "start process identity: the install's own daemon.sh counts: a spaced path over eighty characters, and through a symlink either way round" {
   _session_start_fixture
   _ours_fixture
   _ours_run "$OURS_ROOT/scripts/daemon.sh" start --only-if-op-gen 3
   run _is_ours "$OURS_ROOT"
   local a=$status
-  run _is_ours "$OURS_BASE/lnk"
+  kill "$OURS_PID" 2>/dev/null || true
+  # started through the symlink, checked from the real directory (and the other way round)
+  _ours_run "$OURS_BASE/lnk/scripts/daemon.sh" start --only-if-op-gen 3
+  run _is_ours "$OURS_ROOT"
   local b=$status
+  run _is_ours "$OURS_BASE/lnk"
+  local c=$status
   kill "$OURS_PID" 2>/dev/null || true
   [ "$a" -eq 0 ]
   [ "$b" -eq 0 ]
+  [ "$c" -eq 0 ]
 }
 
 @test "start process identity: a similarly named script, another install with the same ending, and a process that only mentions the path do not count" {
