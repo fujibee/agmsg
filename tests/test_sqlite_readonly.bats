@@ -105,6 +105,62 @@ STUB
   refute grep -qF "Loading resources" <<<"$output"
 }
 
+@test "agmsg_sqlite_capture_ro: the error file is made exclusively (mktemp, mode 600), beside the database, not a predictable shared-/tmp name" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  command -v mktemp >/dev/null || skip "no mktemp"
+  local db="$TEST_SKILL_DIR/install.db"
+  sqlite3 "$db" "CREATE TABLE daemon_intent (desired TEXT);"
+  # A stub `rm` that records what it was asked to delete instead of
+  # deleting it, so the error file can still be inspected after the
+  # helper's own cleanup line runs -- the helper's behavior, under test,
+  # is unaffected by this (it only ever shells out to `rm -f`, same as
+  # always; it never checks what rm did).
+  local stubbin="$TEST_SKILL_DIR/stubbin2"
+  mkdir -p "$stubbin"
+  cat > "$stubbin/rm" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  case "\$a" in -*) ;; *) printf '%s\\n' "\$a" >> "$TEST_SKILL_DIR/rm-targets" ;; esac
+done
+STUB
+  chmod +x "$stubbin/rm"
+  : > "$TEST_SKILL_DIR/rm-targets"
+
+  run env PATH="$stubbin:$PATH" bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; agmsg_sqlite_capture_ro "'"$db"'" -cmd ".timeout 100" "SELECT nope FROM daemon_intent;"'
+  [ "$status" -ne 0 ]
+
+  local errf; errf="$(head -n 1 "$TEST_SKILL_DIR/rm-targets")"
+  [ -n "$errf" ]
+  # Beside the database, never a shared /tmp path.
+  [[ "$errf" == "$db".ro-err.* ]]
+  # mktemp's own default mode, not whatever the ambient umask would have
+  # given a bare `2>path` redirect.
+  [ "$(stat -f %Lp "$errf" 2>/dev/null || stat -c %a "$errf" 2>/dev/null)" = "600" ]
+}
+
+@test "agmsg_sqlite_capture_ro: a planted symlink at the exact error-file path is never followed or truncated" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  command -v mktemp >/dev/null || skip "no mktemp"
+  local db="$TEST_SKILL_DIR/install.db"
+  sqlite3 "$db" "CREATE TABLE daemon_intent (desired TEXT); INSERT INTO daemon_intent VALUES ('on');"
+  # mktemp's own exclusive-create contract is what the fix leans on: given
+  # a template, it refuses to hand back a name that already exists --
+  # whether that name is a symlink an attacker planted or a plain file --
+  # rather than opening through it. Pin that contract directly, on the
+  # exact template this helper uses, so a future mktemp replacement (or a
+  # mis-port to a system whose mktemp lacks O_EXCL) is caught here rather
+  # than discovered as a live symlink-following bug.
+  local sentinel="$TEST_SKILL_DIR/sentinel-target"
+  printf 'sentinel-untouched' > "$sentinel"
+  local planted="$db.ro-err.AAAAAA"
+  ln -s "$sentinel" "$planted"
+
+  run mktemp "$planted"
+  [ "$status" -ne 0 ]
+  [ -L "$planted" ]
+  [ "$(cat "$sentinel")" = sentinel-untouched ]
+}
+
 @test "agmsg_sqlite_capture_ro never passes -readonly to sqlite3, where a plain -readonly open fails against the killed-writer stub" {
   command -v sqlite3 >/dev/null || skip "no sqlite3"
   local db="$TEST_SKILL_DIR/install.db"

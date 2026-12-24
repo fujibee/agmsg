@@ -58,6 +58,22 @@ agmsg_sqlite_capture() {
 # has one. `-batch` turns that off regardless of the caller's stdin, as a
 # second line of defense; the file split means even an stderr write
 # `-batch` does not cover never reaches the value on the success path.
+#
+# That file is made with `mktemp` INSIDE the install's own private
+# directory, beside the database ("$db.ro-err.XXXXXX"), not a bare
+# constructed name in a shared /tmp: mktemp creates it exclusively (no
+# following an attacker-planted symlink, unlike a bare `2>path` on a
+# predictable name) at mode 0600, and the private run/ directory this
+# helper already requires $db to exist in is not shared with other local
+# users in the first place -- a symlink-planting attack needs a directory
+# an attacker can write to, which this one is not. Belt and suspenders:
+# wrong location defeats the attack even without exclusive create; wrong
+# create mode is caught even in a directory that turned out to be shared.
+#
+# Cost, stated plainly: one sqlite3 call per read (as before `-batch` was
+# added) plus one `mktemp` plus one `rm`, on every call -- not zero extra
+# processes, and not scaled by anything this function doesn't already
+# scale by (once per read, never on a timer, never by N).
 agmsg_sqlite_capture_ro() {
   local db="$1" n sql out rc errf
   shift
@@ -68,7 +84,21 @@ agmsg_sqlite_capture_ro() {
   n=$#
   sql="${!n}"
   set -- "${@:1:$((n-1))}"
-  errf="${TMPDIR:-/tmp}/.agmsg-sqlite-ro.$$-$RANDOM"
+  if ! errf="$(mktemp "$db.ro-err.XXXXXX" 2>/dev/null)"; then
+    # mktemp itself failed (directory gone, out of space, ...): read
+    # without a stderr capture rather than risk reading a stale or
+    # attacker-controlled path. The result is unaffected; only the
+    # failure-path reason degrades to the generic fallback below.
+    out="$(sqlite3 -batch "$@" "$db" "pragma query_only=1; $sql" 2>/dev/null)" || rc=$?
+    rc="${rc:-0}"
+    if [ "$rc" -ne 0 ]; then
+      printf '%s' "sqlite3 exited $rc and its error file could not be made"
+      return "$rc"
+    fi
+    out="${out%$'\r'}"
+    printf '%s' "$out"
+    return 0
+  fi
   rc=0
   out="$(sqlite3 -batch "$@" "$db" "pragma query_only=1; $sql" 2>"$errf")" || rc=$?
   if [ "$rc" -ne 0 ]; then
