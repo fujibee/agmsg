@@ -4,7 +4,8 @@
 // has not first been checked against a value this device itself holds (the nonce it made, or
 // the version-plus-one rule). The CLI layer (TTY reading, opening a local browser, network
 // transport) is injected so this stays testable against a stub without a real terminal or HTTP
-// stack; see the companion CLI wiring for how production supplies them.
+// stack; see the companion CLI wiring for how production supplies them. The field names of the
+// server's pending/commit answers are provisional, pending the cloud side pinning them down.
 import { createHash, randomBytes } from "node:crypto";
 import {
   changeCommitText, checkRekeyBind, resetRequestText, signChangeCommit, signResetRequest,
@@ -27,15 +28,26 @@ export class NewLockRefused extends Error {
   }
 }
 
+// A poll answer naming one of these statuses is final: it stops the run at once, with no more
+// waiting out the ten minutes, because the server has already said this request will never
+// become "pending". Anything else not yet "pending" (a status this module does not recognize, or
+// a transient failure of the poll request itself) is treated as "not yet" and retried.
+const FINAL_POLL_REFUSALS = {
+  expired: "the request expired before the browser step was completed",
+  replaced: "another device replaced this request",
+  refused: "the server refused this device's request",
+};
+
 // deps:
-//   orgId, deviceId, oldVersion (this device's own current account-key read, taken before this call),
-//   signPem (this device's own sign key), postJson(path, body) -> parsed JSON, getJson(path) ->
-//   parsed JSON (both throw on a non-2xx the same way the server's refusal should read),
-//   waitMs(ms) (overridable in tests so polling does not really sleep), pollIntervalMs,
-//   pollTimeoutMs, confirmShortCode(shortCode) -> boolean (the TTY y/N read; never called before
-//   the binding has been checked), openLink(link) -> void (the local browser open; always
-//   called, whether or not --print-link also prints it -- that's the caller's business),
-//   nonce/requestId/expiresAt/now are overridable only for deterministic tests.
+//   orgId, deviceId, oldVersion (this device's own current account-key read, taken right before
+//   this call), signPem (this device's own sign key), postJson(path, body) -> parsed JSON,
+//   getJson(path) -> parsed JSON (both throw on a non-2xx the same way the server's refusal
+//   should read), waitMs(ms) (overridable in tests so polling does not really sleep),
+//   pollIntervalMs, pollTimeoutMs, confirmShortCode(shortCode) -> boolean (the TTY y/N read;
+//   never called before the binding has been checked), openLink(link) -> void (the local
+//   browser open; always called, whether or not --print-link also prints it -- that's the
+//   caller's business), nonce/requestId/expiresAt/now are overridable only for deterministic
+//   tests.
 export async function runNewLock(deps) {
   const {
     orgId, deviceId, oldVersion, signPem, postJson, getJson, waitMs,
@@ -44,7 +56,9 @@ export async function runNewLock(deps) {
     now = () => Math.floor(Date.now() / 1000),
   } = deps;
 
-  const expiresAt = deps.expiresAt ?? now() + 600;
+  // 540, not the server's full 600-second bound: a computer whose clock runs a little fast must
+  // not be refused on every attempt for a reason it cannot fix.
+  const expiresAt = deps.expiresAt ?? now() + 540;
   if (!Number.isSafeInteger(expiresAt)) throw new TypeError("expiresAt must be a safe integer (Unix seconds)");
   // The signed text and the request body carry the SAME decimal-string bytes -- not a number in
   // the body and a stringified number in the text, which could drift if either side's
@@ -62,19 +76,35 @@ export async function runNewLock(deps) {
   const deadline = now() + Math.ceil(pollTimeoutMs / 1000);
   let pending = null;
   while (now() < deadline) {
-    const answer = await getJson(`/v1/account-key/rekey/${requestId}`);
+    let answer;
+    try {
+      answer = await getJson(`/v1/account-key/rekey/${requestId}`);
+    } catch {
+      // A transient failure of the poll request itself (a dropped connection, a 5xx) is not a
+      // final answer from the server -- retry it as the next round rather than ending the run.
+      await waitMs(pollIntervalMs);
+      continue;
+    }
     if (answer && answer.status === "pending") { pending = answer; break; }
+    if (answer && Object.hasOwn(FINAL_POLL_REFUSALS, answer.status)) {
+      throw new NewLockRefused(answer.status, FINAL_POLL_REFUSALS[answer.status]);
+    }
     await waitMs(pollIntervalMs);
   }
   if (!pending) throw new NewLockRefused("timed_out", "the browser step was not completed in time");
 
-  const newVersion = Number(pending.version);
   const newPub = pending.new_pub;
-  const bindOk = checkRekeyBind(nonce, { orgId, requestId, newVersion, newPub }, pending.binding);
+  // checkRekeyBind rebuilds the exact signed bytes from pending.version/new_pub and refuses
+  // (rather than throwing) if either is not the type the signed text requires -- a version sent
+  // as the string "4" is refused here, not silently coerced into the number 4.
+  const bindOk = checkRekeyBind(nonce, { orgId, requestId, newVersion: pending.version, newPub }, pending.binding);
   if (!bindOk) throw new NewLockRefused("binding_mismatch", "the browser's answer did not match what this device asked for; nothing was signed");
 
-  if (!Number.isSafeInteger(newVersion) || newVersion !== oldVersion + 1) {
-    throw new NewLockRefused("unexpected_version", `expected version ${oldVersion + 1}, the server offered ${pending.version}; nothing was signed`);
+  // The binding having matched proves pending.version was exactly the safe integer the signed
+  // text carries -- it is used from here on without re-deriving it through Number().
+  const newVersion = pending.version;
+  if (newVersion !== oldVersion + 1) {
+    throw new NewLockRefused("unexpected_version", `expected version ${oldVersion + 1}, the server offered ${newVersion}; nothing was signed`);
   }
 
   const shortCode = accountKeyShortCode(newPub);

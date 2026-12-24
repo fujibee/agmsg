@@ -1,14 +1,18 @@
 // new-lock orchestration against a local stub of the server's routes (an in-memory object
 // standing in for the HTTP layer, since runNewLock takes its transport as plain async
-// functions). Covers: the happy path, a binding that does not match (nothing signed), a version
-// the server offers that is not old+1 (nothing signed), and a declined short code (nothing
-// signed) -- the four ways this sequence must stop rather than commit.
+// functions). Covers the happy path; the ways this sequence must stop rather than commit (a
+// binding that does not match, a version that is not old+1, a version sent with the wrong type,
+// a declined short code, a final poll answer, a timeout); and that a transient poll failure is
+// retried rather than treated as one of those stops.
 
 import assert from "node:assert/strict";
 import { createPrivateKey, createPublicKey, createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { NewLockRefused, accountKeyShortCode, runNewLock } from "../scripts/internal/account-key-new-lock.mjs";
 import { rekeyBindHmac, verifyChangeCommit, verifyResetRequest } from "../scripts/internal/account-key-rekey.mjs";
+
+const vectors = JSON.parse(readFileSync(new URL("./fixtures/account-key-vectors.json", import.meta.url), "utf8"));
 
 const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 function devicePemFromSeed(seedHex) {
@@ -166,9 +170,99 @@ test("runNewLock: expires_at is the same decimal-string bytes in the request bod
   }, reset.sig));
 });
 
-test("accountKeyShortCode is sha256 hex of account_pub, first 16 hex, grouped by four", () => {
-  const pub = "age1exampleaccountpub";
-  const fingerprint = createHash("sha256").update(Buffer.from(pub, "utf8")).digest("hex").slice(0, 16);
-  const grouped = fingerprint.match(/.{4}/gu).join("-");
-  assert.equal(accountKeyShortCode(pub), grouped);
+test("accountKeyShortCode agrees with the shared V3 vector, not a formula recomputed by this test", () => {
+  assert.equal(accountKeyShortCode(vectors.V3.account_pub), vectors.V3.code);
+});
+
+test("runNewLock: a final poll answer (expired, replaced, refused) stops at once, never waiting out the full timeout", async () => {
+  for (const status of ["expired", "replaced", "refused"]) {
+    const commits = [];
+    const stub = {
+      async postJson(path, body) {
+        if (path.endsWith("/commit")) commits.push(body);
+        return { ok: true };
+      },
+      async getJson() { return { status }; },
+    };
+    let waited = 0;
+    await assert.rejects(
+      runNewLock({
+        orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+        postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => { waited++; }, openLink: async () => {},
+        confirmShortCode: async () => true, nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+      }),
+      (err) => err instanceof NewLockRefused && err.code === status,
+      `status ${status} should refuse with that exact code`,
+    );
+    assert.equal(waited, 0, `status ${status} must not wait for the next poll round`);
+    assert.equal(commits.length, 0);
+  }
+});
+
+test("runNewLock: a transient poll failure (a dropped connection) is retried, not treated as a final refusal", async () => {
+  const nonce = randomBytes(32);
+  let calls = 0;
+  const requestId = "req_fixed";
+  const newVersion = 4, newPub = "age1newkey";
+  const stub = {
+    commits: [],
+    async postJson(path, body) { if (path.endsWith("/commit")) this.commits.push(body); return { ok: true }; },
+    async getJson() {
+      calls++;
+      if (calls === 1) throw new Error("ECONNRESET");
+      const binding = rekeyBindHmac(nonce, { orgId, requestId, newVersion, newPub });
+      return { status: "pending", version: newVersion, new_pub: newPub, binding };
+    },
+  };
+  let waits = 0;
+  const result = await runNewLock({
+    orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+    postJson: stub.postJson.bind(stub), getJson: stub.getJson, waitMs: async () => { waits++; }, openLink: async () => {},
+    confirmShortCode: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
+  });
+  assert.equal(result.version, 4);
+  assert.equal(calls, 2);
+  assert.equal(waits, 1);
+  assert.equal(stub.commits.length, 1);
+});
+
+test("runNewLock: never finding a pending answer within pollTimeoutMs times out, with an advancing clock", async () => {
+  const stub = {
+    async postJson() { return { ok: true }; },
+    async getJson() { return { status: "waiting" }; },
+  };
+  let clock = 1700000000;
+  await assert.rejects(
+    runNewLock({
+      orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+      postJson: stub.postJson, getJson: stub.getJson,
+      waitMs: async () => { clock += 2; }, openLink: async () => {},
+      confirmShortCode: async () => true, nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600,
+      now: () => clock, pollIntervalMs: 2000, pollTimeoutMs: 10_000,
+    }),
+    (err) => err instanceof NewLockRefused && err.code === "timed_out",
+  );
+});
+
+test("runNewLock: a version sent with the wrong type (a numeric string) is refused as a binding mismatch, never coerced", async () => {
+  const nonce = randomBytes(32);
+  const requestId = "req_fixed";
+  const newPub = "age1newkey";
+  // The real binding is computed over the NUMBER 4; the server then claims version: "4" (a
+  // string). checkRekeyBind must refuse this rather than Number("4") === 4 silently agreeing.
+  const binding = rekeyBindHmac(nonce, { orgId, requestId, newVersion: 4, newPub });
+  const stub = {
+    commits: [],
+    async postJson(path, body) { if (path.endsWith("/commit")) this.commits.push(body); return { ok: true }; },
+    async getJson() { return { status: "pending", version: "4", new_pub: newPub, binding }; },
+  };
+  await assert.rejects(
+    runNewLock({
+      orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+      postJson: stub.postJson.bind(stub), getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
+      confirmShortCode: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
+    }),
+    (err) => err instanceof NewLockRefused && err.code === "binding_mismatch",
+  );
+  assert.equal(stub.commits.length, 0);
 });
