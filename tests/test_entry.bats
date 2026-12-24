@@ -288,16 +288,16 @@ STUB
   like "$output" "*I could not open an approval: the server did not open an approval (HTTP 503); nothing was changed*"
 }
 
-@test "a second team asked right after is told its turn follows the first team's approval; the same team again re-shows the link" {
+@test "every team that needs an approval gets its own link; nothing is remembered between runs" {
   fetch_mode
   printf 'fetch\nfrom-now\n' > "$TEST_SKILL_DIR/run/remote-sync.otherteam.mode"
   bash "$SCRIPTS/join.sh" otherteam alice claude-code /tmp/project-a >/dev/null
-  export STUB_RC=1 STUB_ERR="agmsg: this machine was signed in again elsewhere or reinstalled"
-  STUB_LINK_OUT="  http://approve.example/device" entry testteam alice
-  [ "$(grep -c '^reapprove' "$CALLS")" -eq 1 ]
-  entry otherteam alice
-  like "${lines[0]}" "*The approval link for this machine was shown for team testteam*reapprove 'otherteam'*"
-  [ "$(grep -c '^reapprove' "$CALLS")" -eq 1 ]
+  export STUB_RC=1 STUB_ERR="agmsg: this machine was signed in again elsewhere or reinstalled" STUB_LINK_OUT="  http://approve.example/device"
   entry testteam alice
-  [ "$(grep -c '^reapprove' "$CALLS")" -eq 2 ]
+  entry otherteam alice
+  like "${lines[0]}" "*Open the approval link below*"
+  like "${lines[1]}" "  http://approve.example/device"
+  entry testteam alice
+  [ "$(grep -c '^reapprove --link-only' "$CALLS")" -eq 3 ]
+  [ ! -e "$TEST_SKILL_DIR/run/entry-approval-link" ]
 }

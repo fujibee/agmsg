@@ -84,26 +84,12 @@ host_tail() {
   esac
 }
 
-# One approval link per run of entries: the first team that needs one opens it; another team asked
-# right after (marker: its team name and the time) says that its turn follows that approval.
-link_marker="$SKILL_DIR/run/entry-approval-link"
-link_now=false
-link_other=""
-case "${ENTRY_STATE:-}" in
-  revoked|expired|replaced|unapproved)
-    mk_team="" mk_at=0
-    if [ -f "$link_marker" ]; then { IFS= read -r mk_team; IFS= read -r mk_at; } < "$link_marker" 2>/dev/null || true; fi
-    case "$mk_at" in ''|*[!0-9]*) mk_at=0 ;; esac
-    now_s="$(date +%s)"
-    if [ -n "$mk_team" ] && [ "$mk_team" != "$TEAM" ] && [ $((now_s - mk_at)) -lt 300 ]; then
-      link_other="$mk_team"
-    else
-      link_now=true
-    fi ;;
-esac
+# An approval the user needs is always shown. Each team that needs one gets its link from its own
+# `reapprove --link-only` run; the saved request is reused, so a repeated entry shows the link again
+# and opens no new request. Nothing is remembered between runs and no link is merged with another
+# team's: which organisation an approval covers is not known here.
 approve_tail() {   # <lead-in> -> what to do next, in one clause
-  if $link_now; then printf '%s Open the approval link below, then run: %s (it finishes the same approval).' "$1" "$reapprove"
-  else printf '%s The approval link for this machine was shown for team %s; after it is approved, run: %s for this team too.' "$1" "$link_other" "$reapprove"; fi
+  printf '%s Open the approval link below, then run: %s (it finishes the same approval).' "$1" "$reapprove"
 }
 
 sentence=""
@@ -149,18 +135,15 @@ printf '%s%s\n' "$lead" "$sentence"
 if [ "$inbox_rc" -eq 0 ] && [ "$unread" -gt 0 ] && [ -n "$inbox_text" ]; then printf '%s\n' "$inbox_text"; fi
 
 # ---- the approval link, right after the answer (one request, one poll, then it returns) ----
-if $link_now; then
-  case "${ENTRY_STATE:-}" in
-    revoked|expired|replaced|unapproved)
-      if link_err="$(bash "$SCRIPT_DIR/remote.sh" reapprove --link-only "$TEAM" 2>&1 </dev/null)"; then
-        printf '%s\n' "$link_err"
-        { printf '%s\n%s\n' "$TEAM" "$(date +%s)" > "$link_marker"; } 2>/dev/null || true
-      else
-        last=""; while IFS= read -r l || [ -n "$l" ]; do [ -z "$l" ] || last="$l"; done <<< "$link_err"
-        printf 'I could not open an approval: %s\n' "${last#agmsg: }"
-      fi ;;
-  esac
-fi
+case "${ENTRY_STATE:-}" in
+  revoked|expired|replaced|unapproved)
+    if link_err="$(bash "$SCRIPT_DIR/remote.sh" reapprove --link-only "$TEAM" 2>&1 </dev/null)"; then
+      printf '%s\n' "$link_err"
+    else
+      last=""; while IFS= read -r l || [ -n "$l" ]; do [ -z "$l" ] || last="$l"; done <<< "$link_err"
+      printf 'I could not open an approval: %s\n' "${last#agmsg: }"
+    fi ;;
+esac
 
 # ---- repairs, after the answer ----
 repaired=""

@@ -2328,3 +2328,11 @@ _revoked_and_waiting() {   # a connected team whose approval was removed; every 
   [ "$status" -ne 0 ]
   has "$output" "--link-only works on one team"
 }
+
+@test "device reapprove --link-only: a value of the variable in the caller's environment does not stop connect at a link" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1 MOCK_DEVICE_INTERVAL=1
+  REMOTE_DEVICE_LINK_ONLY=1 run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "The approval link is above."
+  stop_engine
+}

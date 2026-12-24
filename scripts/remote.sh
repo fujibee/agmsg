@@ -91,6 +91,8 @@ source "$SCRIPT_DIR/lib/down-notice.sh"
 
 TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
+# Only `reapprove --link-only` sets this, for its own flow; a value from the caller's environment is never honoured.
+REMOTE_DEVICE_LINK_ONLY=0
 
 _agmsg_sqlesc() { printf %s "$1" | LC_ALL=C sed "s/'/''/g"; }
 
