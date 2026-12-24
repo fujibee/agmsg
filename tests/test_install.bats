@@ -914,6 +914,87 @@ EOF
   [ -f "$fake/run/down/agmsgd.json" ]
 }
 
+# An agmsgd that ran while the intent was not on (no row, or an empty value) is stopped by the update
+# and has to come back with it; only an explicit off keeps it down. The stub daemon.sh records its argv.
+_stopped_by_update_fixture() {   # <dir> <owner state> <intent insert sql, or empty>
+  local fake="$1"
+  mkdir -p "$fake/run" "$fake/scripts/lib"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); CREATE TABLE daemon_owner(state TEXT, socket TEXT, executor_pid INT); INSERT INTO daemon_owner VALUES('$2','',99999999); $3"
+  cp "$REPO_ROOT/scripts/lib/down-notice.sh" "$fake/scripts/lib/down-notice.sh"
+}
+_stopped_by_update_daemon_stub() {   # <dir> <exit code>
+  {
+    echo '#!/usr/bin/env bash'
+    echo "printf '%s\\n' \"\$*\" >>\"$1/argv-log\""
+    if [ "$2" = 0 ]; then echo 'echo "agmsg daemon start: running"'; else echo 'echo "agmsg daemon start: no usable Node found" >&2'; fi
+    echo "exit $2"
+  } > "$1/scripts/daemon.sh"
+  chmod +x "$1/scripts/daemon.sh"
+}
+
+@test "update restart: an agmsgd that was running with an empty intent is stopped by the update and started again, without the op_gen guard" {
+  local fns fake="$FAKE_HOME/sbu1"
+  _stopped_by_update_fixture "$fake" ready ""
+  _stopped_by_update_daemon_stub "$fake" 0
+  fns="$(_install_fns)"
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  grep -Fq "agmsgd stopped before the update" <<<"$output"
+  grep -Fq "agmsgd was running before the update; starting the updated version" <<<"$output"
+  [ "$(tr -d ' ' < "$fake/argv-log")" = "start" ]
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "update restart: an agmsgd turned off stays off, whether it was running when the update began or not" {
+  local fns fake="$FAKE_HOME/sbu2"
+  fns="$(_install_fns)"
+  # not running, intent off: never stopped, never started
+  _stopped_by_update_fixture "$fake" none "INSERT INTO daemon_intent VALUES('off',4);"
+  _stopped_by_update_daemon_stub "$fake" 0
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ ! -f "$fake/argv-log" ]
+  # running when the update began, intent already off: stopped by the update, still not started
+  fake="$FAKE_HOME/sbu2b"
+  _stopped_by_update_fixture "$fake" ready "INSERT INTO daemon_intent VALUES('off',4);"
+  _stopped_by_update_daemon_stub "$fake" 0
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  [ ! -f "$fake/argv-log" ]
+}
+
+@test "update restart: an off set during the update is kept (the intent is read again right before the start)" {
+  local fns fake="$FAKE_HOME/sbu3"
+  _stopped_by_update_fixture "$fake" ready ""
+  _stopped_by_update_daemon_stub "$fake" 0
+  fns="$(_install_fns)"
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "INSERT INTO daemon_intent VALUES('off',5); UPDATE daemon_owner SET state='none'" ) &
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  [ ! -f "$fake/argv-log" ]
+  [ ! -f "$fake/run/agmsgd-updating" ]
+}
+
+@test "update restart: a failed start of an agmsgd the update stopped prints the one command and records the down notice" {
+  local fns fake="$FAKE_HOME/sbu4 with space"
+  _stopped_by_update_fixture "$fake" ready ""
+  _stopped_by_update_daemon_stub "$fake" 1
+  fns="$(_install_fns)"
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  grep -Fq "agmsgd did not start after the update; run: bash " <<<"$output"
+  grep -Fq 'sbu4\ with\ space/scripts/agmsg' <<<"$output"
+  [ "$(grep -c . "$fake/argv-log")" = 1 ]
+  [ -f "$fake/run/down/agmsgd.json" ]
+}
+
 @test "agmsg_install_restart_daemon: a recovery command for an install path containing a space tokenizes and resolves correctly (review round 3)" {
   local fns fake="$FAKE_HOME/side install"
   mkdir -p "$fake/run" "$fake/scripts/lib"
