@@ -2,6 +2,7 @@
 // One `wait` request to a running agmsgd, for `inbox.sh --wait N`.
 //
 //   node agent-wait-client.mjs <installRoot> <team> <member> <seconds> [session]
+//   node agent-wait-client.mjs --check <installRoot> <team> <member> [session]
 //
 // Prints ONE line of JSON on stdout and exits 0:
 //   {"type":"messages",...} | {"type":"nothing",...} | {"type":"could_not_check",...}
@@ -21,7 +22,7 @@ import { pathToFileURL } from "node:url";
 import { PROTOCOL_VERSION } from "./control.mjs";
 import { readLivenessRecord } from "./heartbeat.mjs";
 
-export function waitViaDaemon({ socketPath, team, member, seconds, session, connectMs = 3000, extraMs = 10000 }) {
+export function waitViaDaemon({ socketPath, team, member, seconds, session, check = false, connectMs = 3000, extraMs = 10000 }) {
   return new Promise((resolve) => {
     let finished = false;
     let helloDone = false;
@@ -54,7 +55,10 @@ export function waitViaDaemon({ socketPath, team, member, seconds, session, conn
           helloDone = true;
           clearTimeout(timer);
           timer = setTimeout(() => fail("agmsgd did not answer the wait"), seconds * 1000 + extraMs);
-          const request = { type: "wait", team, member, timeout_ms: seconds * 1000 };
+          // check: one plain `check` instead of a wait. Used by a plain inbox on an always-on
+          // host, only to learn "busy" (a wait is open for this member) or to end an older wait
+          // when it carries a session; its answer's messages are not used, the ordinary read shows them.
+          const request = check ? { type: "check", team, member } : { type: "wait", team, member, timeout_ms: seconds * 1000 };
           if (session) request.session = session;
           socket.write(JSON.stringify(request) + "\n");
           continue;
@@ -79,7 +83,10 @@ export function ownerSocket(installRoot) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [installRoot, team, member, secondsText, session] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const check = args[0] === "--check";
+  if (check) args.shift();
+  const [installRoot, team, member, secondsText, session] = check ? [args[0], args[1], args[2], "1", args[3]] : args;
   const seconds = Number(secondsText);
   let result;
   if (!installRoot || !team || !member || !Number.isInteger(seconds) || seconds <= 0 || seconds > 3600) {
@@ -87,7 +94,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else {
     const socketPath = ownerSocket(installRoot);
     result = socketPath
-      ? await waitViaDaemon({ socketPath, team, member, seconds, session })
+      ? await waitViaDaemon({ socketPath, team, member, seconds, session, check })
       : { type: "unavailable", reason: "agmsgd is not running" };
   }
   process.stdout.write(JSON.stringify(result) + "\n");

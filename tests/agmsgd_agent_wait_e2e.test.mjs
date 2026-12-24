@@ -122,6 +122,18 @@ test("a scheduled run (no session) meets an open wait with busy; a check with a 
   } finally { await r.close(); }
 });
 
+test("the client's check mode: busy while a wait is open, and a session ends that wait", async () => {
+  const r = await rig();
+  try {
+    const waiting = waitViaDaemon({ socketPath: r.socketPath, team: "t", member: "me", seconds: 5, session: "s1" });
+    for (let i = 0; i < 50 && r.waits.size() === 0; i++) await new Promise((res) => setTimeout(res, 20));
+    assert.deepEqual(await waitViaDaemon({ socketPath: r.socketPath, team: "t", member: "me", seconds: 1, check: true }), { type: "busy" });
+    const ended = await waitViaDaemon({ socketPath: r.socketPath, team: "t", member: "me", seconds: 1, session: "s2", check: true });
+    assert.equal(ended.type, "nothing");
+    assert.deepEqual(await waiting, { type: "ended", reason: "superseded" });
+  } finally { await r.close(); }
+});
+
 test("an agmsgd without agent requests answers unavailable, so the caller falls back to a plain check", async () => {
   const r = await rig({ withRequests: false });
   try {

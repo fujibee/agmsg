@@ -736,3 +736,48 @@ STUB
   [[ "$output" == *"No new messages."* ]]
   [[ "$output" != *"could not check"* ]]
 }
+
+# --- plain inbox on an always-on host asks agmsgd's check first (rule 4) ---
+
+make_host() {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+}
+
+@test "plain inbox on a PC starts nothing for the wait rules" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "hello pc"
+  wait_stub '{"type":"busy"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"hello pc"* ]]
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
+
+@test "plain inbox on an always-on host: an open wait means busy, nothing shown, nothing marked" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "for the waiting conversation"
+  wait_stub '{"type":"busy"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(pair_unread_count testteam bob)" -eq 1 ]
+  grep -q -- "--check" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "plain inbox on an always-on host with no open wait reads as usual, and --session is passed on" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "ordinary"
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --session s2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ordinary"* ]]
+  grep -q -- "--check .* testteam bob s2" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "inbox --wait on an always-on host does not send the extra check" {
+  make_host
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  ! grep -q -- "--check" "$TEST_SKILL_DIR/stub-args"
+}
