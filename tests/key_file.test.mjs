@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createPrivateKey, sign, verify, createPublicKey } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, readdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, unlinkSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -244,5 +244,18 @@ test("two waiters that saw the same aged lock cannot both take it", () => {
     // one writer clears the aged lock and writes; the lock it held is gone and nothing is left behind
     assert.equal(replaceKeyFile(t.file, 1, () => {}).revision, 2);
     assert.deepEqual(readdirSync(join(t.file, "..")).filter((n) => n.includes(".lock") || n.includes(".stale")), []);
+  } finally { t.done(); }
+});
+
+test("a writer releases only its own lock: another writer's lock in its place is left alone", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    replaceKeyFile(t.file, 1, () => {
+      // while this writer works, its lock is replaced by someone else's (as after a stale clear)
+      unlinkSync(`${t.file}.lock`);
+      writeFileSync(`${t.file}.lock`, "someone-else\n");
+    });
+    assert.equal(readFileSync(`${t.file}.lock`, "utf8"), "someone-else\n");
   } finally { t.done(); }
 });

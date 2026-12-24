@@ -7371,8 +7371,9 @@ _remote_device_new_body() {
   # Keys kept in a key file are made (or found, never replaced), written and read back BEFORE the
   # request body is built, so an approval always binds a key that is already on disk.
   if [ -n "${AGMSG_KEY_FILE:-}" ]; then
-    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE" >/dev/null 2>&1 || {
-      echo "agmsg: the key file could not be made or read; nothing was asked of the server" >&2; return 1; }
+    local kf_err
+    kf_err="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE" 2>&1 >/dev/null </dev/null)" || {
+      echo "${kf_err:-agmsg: the key file could not be made or read}; nothing was asked of the server" >&2; return 1; }
   fi
   args=(code-body "$origin" --machine "$machine" --features "$features")
   # The module checks the name after NFC, with the server's own rule, and refuses with a stated
@@ -7410,9 +7411,10 @@ _remote_device_adopt() {
     # Keys kept in a key file: the organisation the server named is recorded in it now, the one
     # write at approval. A failure is said and does not undo the approval.
     if [ -n "${AGMSG_KEY_FILE:-}" ] && [ -n "$REMOTE_DEVICE_ORG" ] && [ -n "$REMOTE_DEVICE_AGENT_NAME" ]; then
-      "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" set-namespace "$AGMSG_KEY_FILE" \
-        --org "$REMOTE_DEVICE_ORG" --agent "$REMOTE_DEVICE_AGENT_NAME" >/dev/null 2>&1 \
-        || echo "agmsg: approved, but the organisation could not be written to the key file; run the same command again" >&2
+      local ns_err
+      ns_err="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" set-namespace "$AGMSG_KEY_FILE" \
+        --org "$REMOTE_DEVICE_ORG" --agent "$REMOTE_DEVICE_AGENT_NAME" 2>&1 >/dev/null </dev/null)" \
+        || echo "agmsg: approved, but ${ns_err#agmsg: }. To record the organization, run: node $(agmsg_shq "$SCRIPT_DIR/internal/key-file-cli.mjs") set-namespace $(agmsg_shq "$AGMSG_KEY_FILE") --org $(agmsg_shq "$REMOTE_DEVICE_ORG") --agent $(agmsg_shq "$REMOTE_DEVICE_AGENT_NAME")" >&2
     fi
     # A refusal the engine recorded under the old credential says nothing about the new one, and
     # status would keep printing it until an engine cycle succeeds. The approval is done and stays

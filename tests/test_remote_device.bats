@@ -2415,3 +2415,16 @@ _keyfile_path() { printf '%s' "$BATS_TEST_TMPDIR/keys/agmsg-keys.json"; }
   lacks "$out" "$(jq -r '.device.age_secret' "$AGMSG_KEY_FILE")"
   lacks "$out" "PRIVATE KEY"
 }
+
+@test "key file: a damaged file stops the approval with the file's own sentence, before anything is asked of the server" {
+  export AGMSG_KEY_FILE="$(_keyfile_path)"
+  mkdir -p "$(dirname "$AGMSG_KEY_FILE")"
+  printf '{not json' > "$AGMSG_KEY_FILE"
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "the key file is damaged or incomplete; the file was left untouched"
+  has "$output" "nothing was asked of the server"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ "$(cat "$AGMSG_KEY_FILE")" = '{not json' ]
+}

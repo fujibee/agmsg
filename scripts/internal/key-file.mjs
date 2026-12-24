@@ -206,7 +206,8 @@ function withLock(path, work) {
   const deadline = Date.now() + LOCK_WAIT_MS;
   sweepStale(dir);
   let stagedLock;
-  try { stagedLock = stageAndSync(dir, "lock\n"); } catch { refuse("lock", "the key file cannot be locked here; the file was left untouched"); }
+  const token = `${randomBytes(12).toString("hex")}\n`;
+  try { stagedLock = stageAndSync(dir, token); } catch { refuse("lock", "the key file cannot be locked here; the file was left untouched"); }
   const { scratch, staged } = stagedLock;
   try {
     for (;;) {
@@ -236,7 +237,10 @@ function withLock(path, work) {
       if (Date.now() > deadline) refuse("busy", "another writer holds the key file; the file was left untouched, try again");
       sleepMs(25);
     }
-    try { return work(); } finally { try { unlinkSync(lock); } catch { /* already gone */ } }
+    // Released only when it is still this writer's own lock (its token inside).
+    try { return work(); } finally {
+      try { if (readFileSync(lock, "utf8") === token) unlinkSync(lock); } catch { /* already gone or not ours */ }
+    }
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 
