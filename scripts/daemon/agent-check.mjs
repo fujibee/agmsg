@@ -72,9 +72,10 @@ function encodeBody(buf) {
 // read-cursor and message_read exclusions) but returning the rows a `check`
 // response carries instead of a bare boolean. One read transaction, so the
 // event-log and legacy halves never disagree about which tip they are
-// comparing against. Ordered the same way storage_list_unread orders them
-// (ts, then event-log before legacy, matching src/ord) so a client sees the
-// same order inbox.sh would show.
+// comparing against. Ordered by `at` like storage_list_unread's own `ts`
+// ordering; on an exact tie this puts event rows before legacy ones, where
+// storage_list_unread's src/ord tie-break puts legacy (src 0) first -- the
+// two do NOT match on a same-second tie, only on distinct timestamps.
 function readUnreadRows(db, team, member) {
   db.exec("BEGIN;");
   try {
