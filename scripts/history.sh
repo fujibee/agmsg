@@ -138,6 +138,20 @@ RECIPIENTS=$(while IFS=$'\x1f' read -r _f to _rest; do
   [ -n "$to" ] && printf '%s\n' "$to"
 done <<< "$ROWS" | sort -u)
 
+# A team that syncs on demand has no engine, so what the recipients have read reaches this
+# machine only when something asks the server. One bounded read-state step (no pull, no push,
+# no roster) runs before the marks are drawn. When it did not finish, every mark depends on
+# state that may be stale and shows "?", with one line saying why; no read time is invented.
+_history_refresh_failed=""
+if [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
+  # shellcheck source=scripts/lib/fetch-team.sh
+  . "$SCRIPT_DIR/lib/fetch-team.sh"
+  if agmsg_team_syncs_on_demand "$TEAM"; then
+    agmsg_read_flush "$TEAM" "$(agmsg_fetch_bound AGMSG_HISTORY_FETCH_SECONDS 5)" ||
+      _history_refresh_failed="${AGMSG_FETCH_REASON:-the read-state step did not finish}"
+  fi
+fi
+
 # The one place the read state of a recipient is looked up. A lookup that fails
 # marks the recipient unknown rather than leaving its messages looking read; the
 # server-backed lookup that will replace this keeps the same contract: it prints the
@@ -188,13 +202,17 @@ done <<< "$RECIPIENTS"
 while IFS=$'\x1f' read -r from to body ts id; do
   [ -n "$ts$from$to$body" ] || continue
   # Builtin match, not another grep per row: the listing already spawns one.
-  if [[ $'\n'"$UNKNOWN_RECIPIENTS" == *$'\n'"$to"$'\n'* ]]; then status='?'; _history_unknown=1
+  if [ -n "$_history_refresh_failed" ] || [[ $'\n'"$UNKNOWN_RECIPIENTS" == *$'\n'"$to"$'\n'* ]]; then status='?'; _history_unknown=1
   elif printf '%s\n' "$UNREAD_IDS" | grep -Fxq "$id"; then status='●'; else status='○'; fi
   # A body's line breaks arrive as \x1e (one row per message); show them as
   # line breaks, indented under the header (#1780).
   echo "  $status [$ts] $from → $to: ${body//$'\x1e'/$'\n'      }"
 done <<< "$ROWS"
-[ "${_history_unknown:-0}" != 1 ] || echo "agmsg: ? = the read state could not be looked up, so it is not known whether it was read" >&2
+if [ -n "$_history_refresh_failed" ]; then
+  echo "agmsg: the read marks could not be refreshed from the server ($_history_refresh_failed); ? = not known whether it was read" >&2
+elif [ "${_history_unknown:-0}" = 1 ]; then
+  echo "agmsg: ? = the read state could not be looked up, so it is not known whether it was read" >&2
+fi
 # A fetch that failed was reported above; the listing is still complete for what
 # is local, so say so with the exit status rather than hiding it.
 exit "$FETCH_RC"
