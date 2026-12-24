@@ -32,7 +32,8 @@ const FINAL_POLL_REFUSALS = {
 //   orgId, deviceId, oldVersion (this device's own current account-key read, taken right before
 //   this call), signPem (this device's own sign key), postJson(path, body) -> parsed JSON,
 //   getJson(path) -> parsed JSON (both throw on a non-2xx the same way the server's refusal
-//   should read), waitMs(ms) (overridable in tests so polling does not really sleep),
+//   should read; getJson is also used, with path "/v1/account/key", to settle a lost commit
+//   response -- see below), waitMs(ms) (overridable in tests so polling does not really sleep),
 //   pollIntervalMs, pollTimeoutMs, confirmNewLock() -> boolean (the TTY y/N read, taken after
 //   the binding has already been checked against the nonce this device holds; never called
 //   before that), openLink(link) -> void (the local browser open; always called, whether or not
@@ -107,12 +108,29 @@ export async function runNewLock(deps) {
   const commitSig = signChangeCommit(signPem, commitFields);
   try {
     await postJson(`/v1/account-key/rekey/${requestId}/commit`, { version: newVersion, new_pub: newPub, sig: commitSig });
-  } catch (error) {
-    // Unlike every earlier throw in this function, this one does not mean nothing happened:
-    // the commit request may have reached the server and taken effect before the failure (a
-    // dropped connection, a timeout waiting for the response) -- there is no way to tell from
-    // here whether the account's lock changed or not. The caller must not say it is unchanged.
-    throw new NewLockRefused("commit_unknown", `the commit request's outcome is unknown (${error?.message ?? error}); read the account key again before assuming anything about its lock`);
+  } catch (commitError) {
+    // Unlike every earlier throw in this function, a failure here does not mean nothing
+    // happened: the commit request may have reached the server and taken effect before the
+    // failure (a dropped connection, a timeout waiting for the response). Settle it with one
+    // more read rather than guess -- this is the only retry in this function that is not a poll
+    // round, because it is reading a fact, not waiting on one.
+    let current;
+    try {
+      current = await getJson("/v1/account/key");
+    } catch (rereadError) {
+      throw new NewLockRefused("commit_unknown", `the commit request's outcome is unknown, and reading the account key again also failed (${rereadError?.message ?? rereadError}); keep the new passkey, and see which passkey opens the account on the agmsg page`);
+    }
+    if (current?.account_key_version === newVersion && current?.account_pub === newPub) {
+      // The commit reached the server after all; the failure was only in hearing back from it.
+      return { version: newVersion, pub: newPub };
+    }
+    if (current?.account_key_version === oldVersion) {
+      throw new NewLockRefused("commit_lost_unchanged", `the commit request's answer was lost (${commitError?.message ?? commitError}), but the account key is still the old one; nothing changed, and the new passkey that was made can be deleted`);
+    }
+    // Neither the old nor the new key -- something else changed the account in between, or the
+    // server's answer does not fit either expectation. Settling it further is not this
+    // function's job; it must not guess which passkey now works.
+    throw new NewLockRefused("commit_unknown", "the commit request's answer was lost, and reading the account key again shows neither the old key nor the new one; keep the new passkey, and see which passkey opens the account on the agmsg page");
   }
 
   return { version: newVersion, pub: newPub };

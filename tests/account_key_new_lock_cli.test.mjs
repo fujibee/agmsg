@@ -188,3 +188,9 @@ test("postBrowserRefusalSuffix: a post-browser refusal that is NOT commit_unknow
   assert.match(suffix, /unchanged/u);
   assert.match(suffix, /can be deleted/u);
 });
+
+test("postBrowserRefusalSuffix: commit_lost_unchanged also says unchanged -- the re-read already confirmed it", () => {
+  const suffix = postBrowserRefusalSuffix({ code: "commit_lost_unchanged" }, true);
+  assert.match(suffix, /unchanged/u);
+  assert.match(suffix, /can be deleted/u);
+});

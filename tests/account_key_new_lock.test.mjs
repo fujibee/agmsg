@@ -258,23 +258,74 @@ test("runNewLock: a version sent with the wrong type (a numeric string) is refus
   assert.equal(stub.commits.length, 0);
 });
 
-test("runNewLock: a commit request whose answer is lost refuses with commit_unknown, not a claim that nothing happened", async () => {
-  const nonce = randomBytes(32);
+// A lost commit response is settled with one re-read of GET /v1/account/key, not a guess. These
+// three cases cover what that read can show.
+function makeLostCommitStub({ nonce, newVersion, newPub, rereadAnswer, rereadFails = false }) {
   const requestId = "req_fixed";
-  const newVersion = 4, newPub = "age1newkey";
   const binding = rekeyBindHmac(nonce, { orgId, requestId, newVersion, newPub });
-  const stub = {
+  return {
+    requestId,
     async postJson(path) {
       if (path.endsWith("/commit")) throw new Error("ETIMEDOUT");
       return { ok: true };
     },
-    async getJson() { return { status: "ready", version: newVersion, new_pub: newPub, binding }; },
+    async getJson(path) {
+      if (path === "/v1/account/key") {
+        if (rereadFails) throw new Error("ECONNRESET");
+        return rereadAnswer;
+      }
+      return { status: "ready", version: newVersion, new_pub: newPub, binding };
+    },
   };
+}
+
+test("runNewLock: a lost commit response, re-read as the NEW key, succeeds -- the commit had reached the server after all", async () => {
+  const nonce = randomBytes(32);
+  const newVersion = 4, newPub = "age1newkey";
+  const stub = makeLostCommitStub({ nonce, newVersion, newPub, rereadAnswer: { account_key_version: newVersion, account_pub: newPub } });
+  const result = await runNewLock({
+    orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+    postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
+    confirmNewLock: async () => true, nonce, requestId: stub.requestId, expiresAt: 1700000600, now: () => 1700000000,
+  });
+  assert.equal(result.version, newVersion);
+  assert.equal(result.pub, newPub);
+});
+
+test("runNewLock: a lost commit response, re-read as the OLD key, refuses as unchanged -- the new passkey can be deleted", async () => {
+  const nonce = randomBytes(32);
+  const newVersion = 4, newPub = "age1newkey";
+  const stub = makeLostCommitStub({ nonce, newVersion, newPub, rereadAnswer: { account_key_version: 3, account_pub: "age1oldkey" } });
   await assert.rejects(
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
+      confirmNewLock: async () => true, nonce, requestId: stub.requestId, expiresAt: 1700000600, now: () => 1700000000,
+    }),
+    (err) => err instanceof NewLockRefused && err.code === "commit_lost_unchanged",
+  );
+});
+
+test("runNewLock: a lost commit response whose re-read also fails, or shows neither key, refuses with commit_unknown", async () => {
+  const nonce = randomBytes(32);
+  const newVersion = 4, newPub = "age1newkey";
+
+  const rereadFailsStub = makeLostCommitStub({ nonce, newVersion, newPub, rereadFails: true });
+  await assert.rejects(
+    runNewLock({
+      orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+      postJson: rereadFailsStub.postJson, getJson: rereadFailsStub.getJson, waitMs: async () => {}, openLink: async () => {},
+      confirmNewLock: async () => true, nonce, requestId: rereadFailsStub.requestId, expiresAt: 1700000600, now: () => 1700000000,
+    }),
+    (err) => err instanceof NewLockRefused && err.code === "commit_unknown",
+  );
+
+  const rereadNeitherStub = makeLostCommitStub({ nonce, newVersion, newPub, rereadAnswer: { account_key_version: 7, account_pub: "age1somethingelse" } });
+  await assert.rejects(
+    runNewLock({
+      orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+      postJson: rereadNeitherStub.postJson, getJson: rereadNeitherStub.getJson, waitMs: async () => {}, openLink: async () => {},
+      confirmNewLock: async () => true, nonce, requestId: rereadNeitherStub.requestId, expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "commit_unknown",
   );
