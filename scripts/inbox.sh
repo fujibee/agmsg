@@ -165,8 +165,9 @@ if [ "$QUIET" != true ] && [ "${AGMSG_INBOX_AFTER_WAIT:-}" != 1 ] && _agmsg_alwa
     _agmsg_ck="$("$_agmsg_node" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/agent-wait-client.mjs" --check "${SCRIPT_DIR%/scripts}" "$TEAM" "$AGENT" ${WAIT_SESSION:+"$WAIT_SESSION"} 2>/dev/null || true)"
     case "$_agmsg_ck" in
       '{"type":"busy"}'*) exit 0 ;;
-      # Asked and not answered: whether a wait is open is unknown, so nothing is read or marked.
-      '{"type":"failed"'*) echo "agmsg: I could not ask agmsgd whether another conversation is waiting, so I did not read the inbox: $(printf '%s' "$_agmsg_ck" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')"; exit 0 ;;
+      # Asked and not answered (delivery is never blocked by a broken agmsgd): one line, then
+      # the store is read directly as before. Only busy stops the read.
+      '{"type":"failed"'*) echo "agmsg: agmsgd did not answer the check; reading directly" ;;
     esac
   fi
 fi

@@ -809,14 +809,15 @@ make_host() {
   grep -q -- "--check .* testteam bob s2" "$TEST_SKILL_DIR/stub-args"
 }
 
-@test "plain inbox on an always-on host: a check that started and failed reads and marks nothing" {
+@test "plain inbox on an always-on host: a check that started and failed says so and reads directly" {
   make_host
-  bash "$SCRIPTS/send.sh" testteam alice bob "must stay unread"
+  bash "$SCRIPTS/send.sh" testteam alice bob "still delivered"
   wait_stub '{"type":"failed","reason":"agmsgd did not answer"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
   [ "$status" -eq 0 ]
-  [[ "$output" == *"I could not ask agmsgd"* ]]
-  [ "$(pair_unread_count testteam bob)" -eq 1 ]
+  [[ "$output" == *"agmsgd did not answer the check; reading directly"* ]]
+  [[ "$output" == *"still delivered"* ]]
+  [ "$(pair_unread_count testteam bob)" -eq 0 ]
 }
 
 @test "plain inbox on an always-on host: agmsgd absent (unavailable) reads as usual" {
