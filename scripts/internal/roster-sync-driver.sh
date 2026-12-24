@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(_d="$0"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)"
+SCRIPT_DIR="$(_d="$0"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck disable=SC1091
 source "$SKILL_DIR/scripts/lib/registry-lock.sh"
@@ -27,7 +27,7 @@ protocol="${5:?Missing protocol version}"; shift 5
 # on behalf of the engine: a second machine keeps its teams somewhere else
 # entirely, and guessing here is what made an existing roster look missing.
 config="${AGMSG_SYNC_LOCAL_ROSTER_FILE:-$SKILL_DIR/teams/$team/config.json}"
-team_dir="$(_d="$config"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)"
+team_dir="$(_d="$config"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
 
 ROSTER_SYNC_BUDGET_S="${AGMSG_ROSTER_SYNC_TIMEOUT_S:-120}"
 # A BOUND THAT CANNOT BE READ IS NOT A BOUND. `read -t` rejects a zero, a
