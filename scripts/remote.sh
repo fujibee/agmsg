@@ -1903,6 +1903,11 @@ _remote_history_mark() {
   bash "$SCRIPT_DIR/internal/storage-sync-driver.sh" history-position "$1" 2>/dev/null
 }
 
+# _remote_history_count <team> -> prints how many messages the team holds here; fails when the driver cannot say
+_remote_history_count() {
+  bash "$SCRIPT_DIR/internal/storage-sync-driver.sh" history-count "$1" 2>/dev/null
+}
+
 # _remote_history_start_after <team> <cfg> <position>
 # Reads the binding just written and starts its push after <position>.
 _remote_history_start_after() {
@@ -2607,6 +2612,27 @@ _remote_resolve_team_id() {
 }
 
 # The other half of connect: this machine takes a team it does not have.
+# _remote_count_phrase <fetched> <messages> <roster> <sealed> [key-held] -> what a pull brought, told apart:
+# messages a person can read, roster records (who is on the team; no text), and records still sealed
+# because the key is not here yet. A roster record is never counted as a message.
+_remote_count_phrase() {
+  local total="$1" m="$2" r="$3" sealed="$4" key_held="${5:-0}" out
+  for v in m r sealed; do eval "case \"\${$v}\" in ''|*[!0-9]*) $v=-1 ;; esac"; done
+  if [ "$m" -lt 0 ] || [ "$r" -lt 0 ] || [ "$sealed" -lt 0 ]; then printf '%s record(s) fetched' "$total"; return; fi
+  if [ "$sealed" -gt 0 ] && [ "$key_held" = 1 ]; then
+    # The records arrived sealed and the key reached this machine before this line: what they are
+    # (messages or roster records) is told by the Unlocked line, not guessed here.
+    printf '%s record(s) fetched and opened with the team key' "$total"; return
+  fi
+  if [ "$m" -eq 0 ] && [ "$r" -eq 0 ] && [ "$sealed" -gt 0 ]; then
+    printf '%s sealed record(s) fetched; they open once the key is installed' "$sealed"; return
+  fi
+  out="$m message(s)"
+  [ "$r" -eq 0 ] || out="$out, $r roster record(s)"
+  [ "$sealed" -eq 0 ] || out="$out, $sealed sealed until the key is installed"
+  printf '%s' "$out"
+}
+
 cmd_pull() {
   local endpoint="" team_id="" team="" sync_kind="" device_endpoint_arg="" positional=() orig_args=("$@") e2ee=0
   REMOTE_DEVICE_RESUME_ORG=""
@@ -2760,7 +2786,7 @@ cmd_pull() {
   local bootstrap_cipher=()
   [ "$e2ee" -eq 1 ] && bootstrap_cipher=(--require-cipher age-v1)
 
-  local result pulled_id pulled_name imported pulled_sid pulled_protocol pulled_caps \
+  local pulled_phrase pulled_m pulled_r pulled_s result pulled_id pulled_name imported pulled_sid pulled_protocol pulled_caps \
     pulled_age_v1 pulled_cipher binding_cipher
   local failure_file bootstrap_status=0
   failure_file="$(_remote_device_failure_file)"
@@ -2826,6 +2852,9 @@ cmd_pull() {
   pulled_id="$(_remote_json_field "$result" '$.team_id')"
   pulled_name="$(_remote_json_field "$result" '$.team_name')"
   imported="$(_remote_json_field "$result" '$.imported')"
+  pulled_m="$(_remote_json_field "$result" '$.pulled_messages')"
+  pulled_r="$(_remote_json_field "$result" '$.pulled_roster')"
+  pulled_s="$(_remote_json_field "$result" '$.pulled_sealed')"
   pulled_sid="$(_remote_json_field "$result" '$.server_instance_id')"
   pulled_protocol="$(_remote_json_field "$result" '$.protocol_version')"
   pulled_caps="$(_remote_json_field "$result" '$.capabilities')"
@@ -2982,12 +3011,13 @@ cmd_pull() {
   if [ "$needs_key" -eq 1 ] && { [ "$escrow_refused" -eq 1 ] || ! _remote_holds_current_key "$team" "$cfg"; }; then
     cannot_read=1
   fi
+  pulled_phrase="$(_remote_count_phrase "$imported" "$pulled_m" "$pulled_r" "$pulled_s" "$(( 1 - cannot_read ))")"
   # The binding is recorded, so the saved copy of the approved address has done
   # its job.
   [ "$device_pulled" -eq 0 ] || rm -f "$(_remote_device_pending_file "$device_origin" "$team")"
 
   if [ "$cannot_read" -ne 0 ]; then
-    echo "Pulled '$pulled_name' into local team '$team' ($imported message(s))."
+    echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase)."
     echo "This team is encrypted and this machine does not hold the key for its current epoch, so its sync engine is halted."
   else
     # Whether a start failure should end the command depends on what the command
@@ -3008,10 +3038,10 @@ cmd_pull() {
       # Says what was checked, and stops there. The identity for the current
       # epoch is here; messages sealed to an earlier key are a different
       # question and this did not ask it.
-      echo "Pulled '$pulled_name' into local team '$team' ($imported message(s)).$engine_note"
+      echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase).$engine_note"
       echo "This team is encrypted; this machine holds the key for its current epoch."
     else
-      echo "Pulled '$pulled_name' into local team '$team' ($imported message(s)).$engine_note"
+      echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase).$engine_note"
     fi
   fi
   if [ "$cannot_read" -ne 0 ]; then
@@ -3200,6 +3230,13 @@ _remote_keyfile_put_team_key() {
     echo "agmsg: the team key was not saved in the key file (${err:-no detail}); nothing was acknowledged. $ways" >&2
     return 1
   }
+}
+
+# _remote_unlock_split <messages> <roster> -> " (M message(s), R roster record(s))", or nothing when the
+# engine that answered did not tell them apart. Roster records are who is on the team; they carry no text.
+_remote_unlock_split() {
+  case "$1$2" in ''|*[!0-9]*) return 0 ;; esac
+  printf ' (%s message(s), %s roster record(s))' "$1" "$2"
 }
 
 cmd_unlock() {
@@ -3419,7 +3456,7 @@ EOF
     identity_tmp=""
   fi
 
-  local endpoint remote_team_id configure_out reprocess_out reprocess_result imported blocking
+  local endpoint remote_team_id configure_out reprocess_out reprocess_result imported unlock_split blocking
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
   remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
   configure_out="$(AGMSG_REMOTE_ENDPOINT="$endpoint" bash "$SCRIPT_DIR/remote-sync.sh" configure \
@@ -3440,6 +3477,7 @@ EOF
     exit 1
   }
   imported="$(_remote_json_field "$reprocess_result" '$.imported_count')"
+  unlock_split="$(_remote_unlock_split "$(_remote_json_field "$reprocess_result" '$.imported_messages')" "$(_remote_json_field "$reprocess_result" '$.imported_roster')")"
   blocking="$(_remote_json_field "$reprocess_result" '$.blocking_remaining')"
   if [ "$blocking" != "0" ]; then
     echo "agmsg: encrypted envelopes remain blocked after reprocessing; no sync engine was started" >&2
@@ -3477,7 +3515,7 @@ EOF
     _remote_set_catch_up_owed "$team" 0 || true
     [ -z "$catch_up_err" ] || printf '%s\n' "$catch_up_err" >&2
     [ -n "$catch_up_out" ] && printf '%s\n' "$catch_up_out"
-    echo "Unlocked '$team': imported $imported envelope(s); this team syncs on demand, so no sync engine was started."
+    echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; this team syncs on demand, so no sync engine was started."
     echo "This team is now local and ready for normal use."
     [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
     trap - EXIT INT TERM HUP
@@ -3490,7 +3528,7 @@ EOF
   # to start made a good key install look like a failed one.
   if [ "$(_remote_sync_mode)" = agmsgd ]; then
     _remote_sync_view request-restart "$team" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
-    echo "Unlocked '$team': imported $imported envelope(s); agmsgd runs the sync engine for this team."
+    echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; agmsgd runs the sync engine for this team."
     echo "This team is now local and ready for normal use."
     [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
     trap - EXIT INT TERM HUP
@@ -3536,7 +3574,7 @@ EOF
     echo "agmsg: encrypted sync was configured, but the sync engine did not become ready" >&2
     exit 1
   fi
-  echo "Unlocked '$team': imported $imported envelope(s); engine running (pid $pid)."
+  echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; engine running (pid $pid)."
   echo "This team is now local and ready for normal use."
   [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
   trap - EXIT INT TERM HUP
@@ -4531,6 +4569,20 @@ cmd_connect() {
   if [ "$with_history" -eq 0 ] && [ "$resume_escrow" -eq 0 ]; then
     history_pos="$(_remote_history_mark "$team")" || {
       _remote_history_cannot_start_from_now; exit 1; }
+    # Said BEFORE the approval, while the connect can still be run again with --with-history: once
+    # the team is connected, a second connect leaves it as it is and sends nothing more.
+    if [ "$use_device" -eq 1 ]; then
+      local held_count
+      held_count="$(_remote_history_count "$team")" || held_count=""
+      case "$held_count" in ''|0|*[!0-9]*) ;; *)
+        echo "agmsg: $held_count earlier message(s) of this team stay on this computer and are not sent; a connect by approval starts from now." >&2
+        # Under a caller that gives its own guidance (agmsg cloud) the way to send them is the
+        # caller's to name, and only if it has one; this core names only its own command.
+        if agmsg_operator_guidance_is_ours; then
+          echo "agmsg: to send them too, stop here, before you approve, and run the same connect again with --with-history." >&2
+        fi ;;
+      esac
+    fi
   fi
   if [ "$use_device" -eq 1 ] && [ "$resume_escrow" -eq 0 ]; then
     if [ -n "$live_endpoint" ] && [ "$live_endpoint" != "null" ] \

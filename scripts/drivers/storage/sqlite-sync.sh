@@ -742,6 +742,16 @@ storage_sync_history_position() {
   printf '%s\n' "$pos"
 }
 
+# How many messages the team holds on this machine (the ones a connect that starts from now leaves here).
+storage_sync_history_count() {
+  local team="$1" db tl n
+  _sqlite_sync_schema "$team" || return $?
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  n="$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM events WHERE type='message_sent' AND team='$tl';" 2>/dev/null)" || { _sqlite_sync_why; return 13; }
+  case "$n" in ''|*[!0-9]*) _sqlite_sync_why; return 13 ;; esac
+  printf '%s\n' "$n"
+}
+
 # Where this binding's local history begins, for `history --before`: the
 # transport cursor, the lowest server sequence this machine holds (pulled or
 # pushed, importable or quarantined) with the date it carries, and the lowest

@@ -5139,6 +5139,7 @@ export async function reprocessCycle(config, limit, dependencies = {}, scope = "
   let stableState = null;
   let total = 0;
   let imported = 0;
+  let importedMessages = 0;
   let pageCount = 0n;
   const retentionFloor = BigInt(capabilities.min_available_seq);
   // Locally retained quarantine may cover both the server-retained suffix and
@@ -5279,10 +5280,14 @@ export async function reprocessCycle(config, limit, dependencies = {}, scope = "
       await logApplyCall(config, messageRecords, applied.filter((record) =>
         record.type !== "sync_apply_outcome" || messageIds.has(record.id)));
       const candidateIds = new Set(candidates.map((candidate) => candidate.id));
-      imported += applied.filter((record) =>
+      const importedHere = applied.filter((record) =>
         record.type === "sync_apply_outcome" &&
         candidateIds.has(record.id) &&
-        ["imported", "reconciled"].includes(record.status)).length;
+        ["imported", "reconciled"].includes(record.status));
+      imported += importedHere.length;
+      // What a person can read afterwards is a message; a roster record changes who is on the team
+      // and shows up as no text. The two are told apart so the count is not read as mail.
+      importedMessages += importedHere.filter((record) => messageIds.has(record.id)).length;
       total += candidates.length;
     }
     if (!page.has_more) break;
@@ -5297,6 +5302,8 @@ export async function reprocessCycle(config, limit, dependencies = {}, scope = "
   const result = {
     count: total,
     imported_count: imported,
+    imported_messages: importedMessages,
+    imported_roster: imported - importedMessages,
     blocking_remaining: remaining.candidates.length > 0,
     transport_cursor: stableState.transport_cursor,
   };
@@ -6062,6 +6069,9 @@ export async function pullBootstrap(args, dependencies = {}) {
 
   let cursor = String(teamSnapshot.min_available_seq ?? "0");
   let imported = 0;
+  let pulledMessages = 0;
+  let pulledRoster = 0;
+  let pulledSealed = 0;
   let ageV1Envelopes = 0;
   if (fetchStart !== null) {
     // From now: no message is read. The next fetch continues after this cursor.
@@ -6152,6 +6162,11 @@ export async function pullBootstrap(args, dependencies = {}) {
       roster_result: rosterApplied[0] ?? null,
     });
     imported += page.messages.length;
+    // Told apart for the caller's count: a record that opens as a message, one that opens as a roster
+    // change (no text), and one that stays sealed (no key yet, so what it is is not known).
+    pulledRoster += rosterRecords.length;
+    pulledMessages += messageRecords.filter((record) => record.status === "importable").length;
+    pulledSealed += messageRecords.filter((record) => record.status !== "importable").length;
     cursor = page.next_after;
     if (!page.has_more) break;
   }
@@ -6166,6 +6181,9 @@ export async function pullBootstrap(args, dependencies = {}) {
     protocol_version: config.protocol_version,
     capabilities: teamSnapshot,
     imported,
+    pulled_messages: pulledMessages,
+    pulled_roster: pulledRoster,
+    pulled_sealed: pulledSealed,
     age_v1_envelopes: ageV1Envelopes,
     ...(wantFetch ? { from_now: fetchStart !== null, cursor: fetchStart !== null ? String(fetchStart) : null } : {}),
   };

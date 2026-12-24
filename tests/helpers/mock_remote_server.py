@@ -1137,7 +1137,7 @@ class Handler(BaseHTTPRequestHandler):
             if wanted == "pulled-team":
                 teams = [{"team_id": PULL_TEAM_ID, "team_name": wanted,
                           "registered_at": "2026-07-29T00:00:00.000000Z",
-                          "current_seq": str(len(PULL_MESSAGES))}]
+                          "current_seq": str(len(_log_for(PULL_TEAM_ID)))}]
             self._send_json(200, {
                 "protocol_version": 1,
                 "server_instance_id": PULL_SERVER_ID,
@@ -1168,7 +1168,7 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if route == "/v1/teams/%s/messages" % PULL_TEAM_ID:
-            status, page = _page(PULL_MESSAGES, query)
+            status, page = _page(_log_for(PULL_TEAM_ID), query)
             if status != 200:
                 self._send_json(status, page)
                 return
