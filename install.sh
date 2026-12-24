@@ -288,35 +288,64 @@ agmsg_install_pin_sync_mode() {
 # agmsgd runs the engine and starts it itself: nothing is restarted by hand and nothing is said
 # about a team that is running. A line is printed only for a team that is still not running at the
 # end, with what to run.
-agmsg_install_engine_up() {   # <skill> <team>
-  local out
-  out="$(bash "$1/scripts/remote.sh" status "$2" 2>/dev/null)" || return 1
-  case "$out" in *"engine running"*) return 0 ;; esac
-  return 1
+# One `remote.sh status` for every team (one process tree, however many teams). Prints the teams
+# that are up: standalone says `engine running`; under agmsgd the team's row carries the
+# supervisor's `state running` or `state held_elsewhere` (an engine the user started runs it).
+agmsg_install_teams_up() {   # <skill>
+  local skill="$1" line team="" row_team
+  bash "$skill/scripts/remote.sh" status 2>/dev/null | while IFS= read -r line; do
+    case "$line" in
+      "$(printf '\t')"*)
+        # a continuation row of the team above
+        case "$line" in
+          *"state running"*|*"state held_elsewhere"*) [ -z "$team" ] || printf '%s\n' "$team" ;;
+        esac
+        ;;
+      *"connected (engine running"*) row_team="${line%%$'\t'*}"; printf '%s\n' "$row_team"; team="" ;;
+      *"$(printf '\t')"*) team="${line%%$'\t'*}" ;;
+      *) team="" ;;
+    esac
+  done
 }
 agmsg_install_restart_running_engines() {   # <skill> <teams, one per line>
-  local skill="$1" teams="$2" team mode="" waited
+  local skill="$1" teams="$2" team mode="" waited=0 up pending=""
   [ -n "$teams" ] || { echo "  ~ no sync engine was running before this update; nothing to restart"; return 0; }
   [ ! -f "$skill/run/sync-mode" ] || { IFS= read -r mode < "$skill/run/sync-mode" 2>/dev/null || true; mode="${mode//[ $'\r']/}"; }
+  pending="$teams"
+  if [ "$mode" != agmsgd ]; then
+    while IFS= read -r team; do
+      [ -n "$team" ] || continue
+      bash "$skill/scripts/remote.sh" sync restart "$team" >/dev/null 2>&1 || true
+    done <<< "$teams"
+  fi
+  # One bounded wait for the whole update (not one per team): up to 10 s, a `status` of every team
+  # per round, and only the teams not yet up stay in the list.
+  while :; do
+    up="$(agmsg_install_teams_up "$skill")"
+    local left="" t
+    while IFS= read -r t; do
+      [ -n "$t" ] || continue
+      case "
+$up
+" in *"
+$t
+"*) ;; *) left="$left$t
+" ;; esac
+    done <<< "$pending"
+    pending="$left"
+    [ -n "$pending" ] || return 0
+    waited=$((waited + 2))
+    [ "$waited" -le 10 ] || break
+    sleep 2
+  done
   while IFS= read -r team; do
     [ -n "$team" ] || continue
-    if [ "$mode" != agmsgd ]; then
-      bash "$skill/scripts/remote.sh" sync restart "$team" >/dev/null 2>&1 || true
+    if [ "$mode" = agmsgd ]; then
+      echo "  ! the sync engine for '$team' is not running yet; agmsgd starts it; check: bash $skill/scripts/remote.sh status $team" >&2
+    else
+      echo "  ! the sync engine for '$team' is not running; run: bash $skill/scripts/remote.sh sync restart $team" >&2
     fi
-    waited=0
-    until agmsg_install_engine_up "$skill" "$team"; do
-      waited=$((waited + 2))
-      if [ "$waited" -gt 10 ]; then
-        if [ "$mode" = agmsgd ]; then
-          echo "  ! the sync engine for '$team' is not running yet; agmsgd starts it; check: bash $skill/scripts/remote.sh status $team" >&2
-        else
-          echo "  ! the sync engine for '$team' is not running; run: bash $skill/scripts/remote.sh sync restart $team" >&2
-        fi
-        break
-      fi
-      sleep 2
-    done
-  done <<< "$teams"
+  done <<< "$pending"
 }
 
 # An install that syncs its teams with engines it starts itself (sync mode standalone) is moved

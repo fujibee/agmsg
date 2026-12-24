@@ -800,3 +800,15 @@ test('update and fresh install write standalone for an install with a connected 
   pin(connected);
   assert.equal(readFileSync(path.join(connected, 'run', 'sync-mode'), 'utf8'), 'agmsgd\n', 'an existing choice is never overwritten');
 });
+
+test('the update reads the real `remote.sh status` output: a team agmsgd runs, or an engine the user started holds, is up; a refused one is not', (t) => {
+  const source = readFileSync(path.join(REPO, 'install.sh'), 'utf8');
+  const start = source.indexOf('agmsg_install_teams_up() {');
+  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  for (const [patch, up] of [[{ state: 'running' }, true], [{ state: 'held_elsewhere', reason: 'an engine started outside agmsgd' }, true], [{ state: 'refused', reason: 'why' }, false]]) {
+    const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
+    writeState(root, patch);
+    const out = spawnSync('bash', ['-c', `${body}\nagmsg_install_teams_up "$1"`, 'bash', root], { env: cleanEnv({}), encoding: 'utf8' });
+    assert.equal(out.stdout.trim(), up ? 'alpha' : '', `${patch.state}: ${out.stdout}${out.stderr}`);
+  }
+});
