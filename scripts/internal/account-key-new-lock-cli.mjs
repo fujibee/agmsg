@@ -1,0 +1,146 @@
+// The real transport for `remote.sh account new-lock <team>`: reads this device's own identity
+// and the team's cloud binding, then drives runNewLock (account-key-new-lock.mjs) over the
+// actual account-key routes on the api host, a real TTY confirmation, and a real browser open.
+//
+// Invocation (from remote.sh, which resolves these paths): node account-key-new-lock-cli.mjs
+// <team-config-path> <key-file-path> [--print-link]
+//
+// AGMSG_SYNC_CONNECTION_DIR (or SKILL_DIR) must be set in the environment, the same as every
+// other command here that reaches the network through remote-sync.mjs's bearer-token path.
+import { createReadStream, openSync, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { spawn } from "node:child_process";
+import { apiOriginOf, infoFor } from "./device-token.mjs";
+import { keyFileMaterial } from "./key-file.mjs";
+import { requestUnbound } from "./remote-sync.mjs";
+import { accountKeyShortCode, runNewLock } from "./account-key-new-lock.mjs";
+
+function refuse(message) {
+  process.stderr.write(`agmsg: ${message}\n`);
+  process.exitCode = 1;
+}
+
+// Strict: the y/N read comes only from the controlling terminal device, never stdin or an
+// argument. Opening /dev/tty fails (ENXIO/ENOENT/EACCES) when there is none, and that failure is
+// the refusal -- there is no fallback to fd 0 here, unlike _remote_prompt_read's non-interactive
+// path, because a new-lock confirmation signed on the strength of a redirected file or a piped
+// answer is exactly the thing this command exists to prevent.
+async function confirmFromTty(promptText) {
+  let fd;
+  try {
+    fd = openSync("/dev/tty", "r+");
+  } catch {
+    throw new Error("this needs a terminal to confirm the short code; refusing to read from a pipe, a file, or an argument");
+  }
+  process.stderr.write(promptText);
+  const input = createReadStream(null, { fd, autoClose: true });
+  const rl = createInterface({ input, terminal: true });
+  try {
+    const answer = await new Promise((resolve) => rl.once("line", resolve));
+    return /^y(es)?$/iu.test(answer.trim());
+  } finally {
+    rl.close();
+  }
+}
+
+// Opens the fragment URL in whatever the platform's own command is. Always attempted,
+// independent of --print-link, which only controls whether the link is also printed.
+function openBrowser(url) {
+  const platform = process.platform;
+  const [cmd, args] = platform === "darwin" ? ["open", [url]]
+    : platform === "win32" ? ["cmd", ["/c", "start", "", url]]
+    : ["xdg-open", [url]];
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+      child.on("error", () => resolve(false));
+      child.on("spawn", () => { child.unref(); resolve(true); });
+    } catch { resolve(false); }
+  });
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const printLink = args.includes("--print-link");
+  const [teamConfigPath, keyFilePath] = args.filter((a) => a !== "--print-link");
+  if (!teamConfigPath || !keyFilePath) {
+    refuse("account new-lock needs the team's config and this device's key file");
+    return;
+  }
+
+  const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installDir) { refuse("no install directory to read this device's identity from"); return; }
+
+  const cfg = JSON.parse(readFileSync(teamConfigPath, "utf8"));
+  const binding = cfg.remote_binding;
+  if (!binding?.endpoint || !binding?.remote_team_id) {
+    refuse("this team is not connected to a server; there is no account to renew a lock for");
+    return;
+  }
+
+  const origin = apiOriginOf(installDir, binding.endpoint);
+  const apiBinding = { server_url: origin.origin, remote_team_id: binding.remote_team_id,
+    server_instance_id: binding.server_instance_id };
+
+  let material;
+  try {
+    material = keyFileMaterial(keyFilePath);
+  } catch (error) {
+    refuse(error?.message ?? "this device's key file could not be read");
+    return;
+  }
+  const orgId = material.agent.org;
+  if (!orgId) { refuse("this device's key file has no organization on it yet"); return; }
+
+  let current;
+  try {
+    current = await requestUnbound(apiBinding, "/v1/account/key", { method: "GET" });
+  } catch (error) {
+    refuse(`could not read this account's current key; nothing was sent (${error?.message ?? error})`);
+    return;
+  }
+  if (!Number.isInteger(current?.account_key_version) || current.account_key_version < 1) {
+    refuse("this account has no key yet; there is nothing to renew a lock for");
+    return;
+  }
+
+  // device_id: the same one already adopted for this team's own cloud endpoint (its data-plane
+  // audience). new-lock invents no separate identity -- the team argument only picks which
+  // binding supplies the account; any team of this org on this machine gives the same answer.
+  const deviceId = infoFor(installDir, binding.endpoint).device_id;
+  if (!deviceId) {
+    refuse("this machine has no device id at this server yet; approve it first with `remote.sh reapprove <team>`");
+    return;
+  }
+
+  let result;
+  try {
+    result = await runNewLock({
+      orgId, deviceId, oldVersion: current.account_key_version, signPem: material.sign_pem,
+      postJson: (path, body) => requestUnbound(apiBinding, path, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      }),
+      getJson: (path) => requestUnbound(apiBinding, path, { method: "GET" }),
+      waitMs: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      openLink: async ({ requestId, nonceB64url }) => {
+        const url = `${origin.origin}/reset#r=${encodeURIComponent(requestId)}&n=${nonceB64url}`;
+        if (printLink) process.stderr.write(`Open this link to continue: ${url}\n`);
+        const opened = await openBrowser(url);
+        if (!opened) process.stderr.write("Could not open a browser automatically; open the link printed above.\n");
+      },
+      confirmShortCode: (shortCode) => confirmFromTty(
+        `This device and the browser page must show the SAME code: ${shortCode}\nType y to confirm, anything else to cancel: `),
+    });
+  } catch (error) {
+    if (error?.name === "NewLockRefused") {
+      refuse(`${error.message} (${error.code})`);
+      return;
+    }
+    refuse(error?.message ?? String(error));
+    return;
+  }
+
+  process.stdout.write(`account key renewed to version ${result.version} (${accountKeyShortCode(result.pub)})\n`);
+}
+
+main();
