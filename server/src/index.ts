@@ -1,6 +1,7 @@
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createPool, migrate } from "./db.js";
+import { assertGuardFunction } from "./read-mark-guard.js";
 import { EscrowConfigError, type EscrowBackend, loadEscrowBackend } from "./escrow.js";
 
 const config = loadConfig();
@@ -16,6 +17,12 @@ try {
 }
 const pool = createPool(config.databaseUrl);
 await migrate(pool);
+try {
+  await assertGuardFunction(pool, config.readMarkGuardFn);
+} catch (error) {
+  console.error(`agmsg server: ${(error as Error).message}`);
+  process.exit(1);
+}
 
 const app = createApp(pool, config, { escrow });
 const shutdown = async () => {
