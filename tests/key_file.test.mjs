@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createPrivateKey, sign, verify, createPublicKey } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, readdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -185,4 +185,35 @@ test("without AGMSG_KEY_FILE the old loose files are made as before", () => {
     if (saved !== undefined) process.env.AGMSG_KEY_FILE = saved;
     rmSync(install, { recursive: true, force: true });
   }
+});
+
+test("an existing parent directory keeps its mode; a directory made here is private", () => {
+  const t = place();
+  try {
+    const shared = join(t.dir, "shared");
+    mkdirSync(shared, { mode: 0o755 });
+    chmodSync(shared, 0o755);
+    createKeyFile(join(shared, "keys.json"));
+    assert.equal(statSync(shared).mode & 0o777, 0o755);
+    createKeyFile(join(t.dir, "fresh", "keys.json"));
+    assert.equal(statSync(join(t.dir, "fresh")).mode & 0o777, 0o700);
+  } finally { t.done(); }
+});
+
+test("an aged lock that cannot be removed ends at the deadline with a refusal, not a busy loop", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    // A directory in the lock's place: it has an old mtime and unlink on it fails every time.
+    mkdirSync(`${t.file}.lock`);
+    writeFileSync(join(`${t.file}.lock`, "x"), "x");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(`${t.file}.lock`, old, old);
+    const started = Date.now();
+    refused(() => replaceKeyFile(t.file, 1, () => {}), "busy");
+    const took = Date.now() - started;
+    assert.ok(took >= 4_000 && took < 15_000, `ended after ${took} ms`);
+    assert.equal(readKeyFile(t.file).revision, 1);
+    rmSync(`${t.file}.lock`, { recursive: true, force: true });
+  } finally { t.done(); }
 });

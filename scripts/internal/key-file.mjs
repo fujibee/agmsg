@@ -161,9 +161,13 @@ export function keyFileMaterial(path) {
 
 // ---- write ---------------------------------------------------------------------------------------
 
+// Private mode goes only on a directory this code makes. An existing directory (a shared mount,
+// a parent somebody else owns) keeps its permissions as they are.
 function ensurePrivateDir(dir) {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try { chmodSync(dir, 0o700); } catch { /* a mount without permission bits */ }
+  const made = mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (made !== undefined) {
+    try { chmodSync(dir, 0o700); } catch { /* a mount without permission bits */ }
+  }
 }
 
 function stageAndSync(dir, text) {
@@ -196,7 +200,11 @@ function withLock(path, work) {
       }
       try {
         if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) { unlinkSync(lock); continue; }
-      } catch { continue; }
+      } catch (error) {
+        // The lock vanished between the link and the look: try again at once. Any other error
+        // (cannot stat it, cannot remove an aged one) is not transient: it waits and ends at the deadline.
+        if (error.code === "ENOENT") continue;
+      }
       if (Date.now() > deadline) refuse("busy", "another writer holds the key file; the file was left untouched, try again");
       sleepMs(25);
     }
