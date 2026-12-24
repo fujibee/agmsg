@@ -8137,7 +8137,7 @@ cmd_account_new_lock() {
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
   [ -n "${AGMSG_KEY_FILE:-}" ] || { echo "agmsg: this install has no device key file; there is no identity to renew the account's lock with" >&2; exit 1; }
   AGMSG_SYNC_CONNECTION_DIR="$CONNECTION_ROOT" \
-    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/account-key-new-lock-cli.mjs" "$cfg" "$AGMSG_KEY_FILE" \
+    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/account-key-new-lock-cli-entry.mjs" "$cfg" "$AGMSG_KEY_FILE" \
     ${node_args[@]+"${node_args[@]}"}
 }
 

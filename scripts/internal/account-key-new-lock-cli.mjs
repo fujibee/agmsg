@@ -13,10 +13,15 @@
 //
 // Windows is not supported yet (refused up front, before any of this runs): there is no
 // /dev/tty there for the strict terminal-only confirmation this command requires.
+//
+// This module exports main() but never calls it itself -- see account-key-new-lock-cli-entry.mjs
+// for why: a "run only when executed directly" guard comparing import.meta.url (symlinks
+// resolved by Node) against argv[1] (symlinks NOT resolved) silently does nothing, exit 0, on
+// any install reached through a linked directory. Moving the call out to a file nothing imports
+// removes the comparison instead of trying to get it right.
 import { closeSync, createReadStream, openSync, readFileSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
 import { apiOriginOf, infoFor } from "./device-token.mjs";
 import { keyFileMaterial } from "./key-file.mjs";
 import { requestUnbound } from "./remote-sync.mjs";
@@ -123,7 +128,7 @@ export function openBrowser(url, { platform = process.platform, spawnFn = spawn 
   });
 }
 
-async function main() {
+export async function main() {
   const args = process.argv.slice(2);
   const printLink = args.includes("--print-link");
   const [teamConfigPath, keyFilePath] = args.filter((a) => a !== "--print-link");
@@ -227,8 +232,3 @@ async function main() {
 
   process.stdout.write(`account key renewed to version ${result.version}\n`);
 }
-
-// Run only when executed directly (remote.sh invokes this as `node account-key-new-lock-cli.mjs
-// ...`), not when the test suite imports it to exercise the functions above without a network,
-// a browser, or a terminal.
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) main();

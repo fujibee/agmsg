@@ -42,6 +42,24 @@ teardown() {
   [[ "$output" == *"no device key file"* ]]
 }
 
+# account-key-new-lock-cli-entry.mjs is invoked here through a real symlink to the real file,
+# the same way a linked skills install or a Homebrew-style layout would reach it. An earlier
+# version put a "run only when executed directly" guard inside the CLI module itself, comparing
+# import.meta.url (Node resolves a symlink before computing this) against argv[1] (Node does
+# NOT resolve it there) -- through a link that comparison is always false, so main() ran zero
+# times and the process exited 0 silently: a command that does nothing and reports success. The
+# entry file has no such guard -- it is the only caller of main(), so there is nothing to compare.
+@test "account new-lock: the entry file still runs main() when reached through a symlink" {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  [ -f "$cfg" ] || cfg="$(find "$TEST_SKILL_DIR" -name 'config.json' -path '*testteam*' | head -1)"
+  local link="$BATS_TEST_TMPDIR/entry-link.mjs"
+  ln -s "$SCRIPTS/internal/account-key-new-lock-cli-entry.mjs" "$link"
+  run env AGMSG_SYNC_CONNECTION_DIR="$TEST_SKILL_DIR" node "$link" "$cfg" "$AGMSG_KEY_FILE"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"agmsg:"* ]]
+  [[ "$output" != "" ]]
+}
+
 # The no-controlling-terminal path (hasControllingTty, called first in main() before anything is
 # posted or a browser opened) is covered at the unit level in account_key_new_lock_cli.test.mjs
 # with an injected opener, not here: a real `setsid`-detached run was verified by hand (both
