@@ -6173,10 +6173,10 @@ cmd_sync_mode() {
 }
 
 cmd_sync_start() {
+  [ -z "${1:-}" ] || agmsg_note_jq "$1"
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
   fi
-  [ -z "${1:-}" ] || agmsg_note_jq "$1"
   if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view start "${1:-}"; return; fi
   local team="${1:?Usage: remote.sh sync start <team>}" cfg connected_at disconnected_at \
     engine_state engine_pid started_pid ready_pid startup_nonce ready=0 i=0 \

@@ -641,7 +641,7 @@ agmsg_install_restart_daemon() {   # <skill_dir>
   # files yet; up to 25 s) and "stopping" (it noticed and is ending its engines; up to 30 s
   # more) both mean it still holds the install. Starting while it was "stopping" made the new
   # one wait out its own timeout against a process that was about to exit (Muse, rc.11 walk).
-  local stopping_waited=0
+  local stopping_waited=0 intent_now
   while :; do
     state="$(sqlite3 "$db" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
     case "$state" in
@@ -675,15 +675,11 @@ agmsg_install_restart_daemon() {   # <skill_dir>
         start_rc=0
         start_output="$(bash "$skill/scripts/daemon.sh" start ${guard[@]+"${guard[@]}"} 2>&1)" || start_rc=$?
         ;;
-    esac
-  fi
-  # The old agmsgd can still be on its way out when the first start gives up (a slow stop):
-  # one more start, after waiting out a record that still says "stopping".
-  if [ "$start_rc" -ne 0 ]; then
-    case "$start_output" in
       *"did not become ready in time"*)
+        # The old agmsgd can still be on its way out when the first start gives up (a slow
+        # stop): one more start, after waiting out a record that still says "stopping".
         printf '%s\n' "$start_output" >&2
-        echo "  ~ agmsgd was not ready in time (the previous one may have been shutting down); trying once more" >&2
+        echo "  ~ agmsgd was not ready in time (the previous one may have been shutting down)" >&2
         stopping_waited=0
         while [ "$stopping_waited" -lt 30 ]; do
           state="$(sqlite3 "$db" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
@@ -691,8 +687,20 @@ agmsg_install_restart_daemon() {   # <skill_dir>
           stopping_waited=$((stopping_waited + 1))
           sleep 1
         done
-        start_rc=0
-        start_output="$(bash "$skill/scripts/daemon.sh" start --only-if-op-gen "$op_gen" 2>&1)" || start_rc=$?
+        # The first start already wrote its own intent (op_gen + 1, set_by "start:<token>") before it
+        # waited, so the original guard can no longer match and would be skipped as "changed". Retry
+        # only while that intent still stands untouched (on, the next generation, written by a
+        # guarded start): guarded at that generation, so a stop, a disable or another start made in
+        # between still wins. Otherwise keep the first attempt's failure, which is then reported.
+        intent_now="$(sqlite3 "$db" "SELECT COALESCE(desired, '') || '|' || op_gen || '|' || COALESCE(set_by, '') FROM daemon_intent;" 2>/dev/null || true)"
+        case "$intent_now" in
+          on\|"$((op_gen + 1))"\|start:*)
+            echo "  ~ trying once more" >&2
+            start_rc=0
+            start_output="$(bash "$skill/scripts/daemon.sh" start --only-if-op-gen "$((op_gen + 1))" 2>&1)" || start_rc=$?
+            ;;
+          *) echo "  ~ agmsgd was changed meanwhile (stopped, turned off or started again); not trying again" >&2 ;;
+        esac
         ;;
     esac
   fi

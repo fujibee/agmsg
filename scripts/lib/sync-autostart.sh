@@ -94,6 +94,10 @@ agmsg_agmsgd_bring_back() {   # <remote.sh path>
     . "${BASH_SOURCE[0]%/*}/daemon-state.sh"
   fi
   agmsg_daemon_read_state
+  # Test-only stand-in for the health this machine would read (a sandbox's "unchecked").
+  [ -z "${AGMSG_TEST_SESSION_DAEMON_HEALTH:-}" ] || AGMSGD_HEALTH="$AGMSG_TEST_SESSION_DAEMON_HEALTH"
+  # A state that cannot be read from here is not called down: no line, no start.
+  [ "${AGMSGD_HEALTH:-unknown}" != unchecked ] || return 0
   local _root="${remote_sh%/scripts/remote.sh}"
   if [ "${AGMSGD_HEALTH:-unknown}" = ready ]; then
     # Up again: a record of an earlier failed start is stale now, so a later crash does not
