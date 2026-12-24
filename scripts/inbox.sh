@@ -130,7 +130,8 @@ _agmsg_wait_for_message() {
       case "$result" in
         *'"stale":true'*)
           reason="$(printf '%s' "$result" | sed -n 's/.*"checked_at":"[0-9-]*T\([0-9:]*\).*/\1/p')"
-          echo "agmsg: not checked with the server${reason:+ since ${reason} UTC}${reason:- yet}; these are the messages already on this machine." ;;
+          if [ -n "$reason" ]; then reason="since $reason UTC"; else reason="yet"; fi
+          echo "agmsg: not checked with the server ${reason}; these are the messages already on this machine." ;;
       esac
       return 0 ;;
     server_synced)
@@ -141,7 +142,8 @@ _agmsg_wait_for_message() {
       case "$result" in
         *'"stale":true'*)
           reason="$(printf '%s' "$result" | sed -n 's/.*"checked_at":"[0-9-]*T\([0-9:]*\).*/\1/p')"
-          echo "agmsg: not checked with the server${reason:+ since ${reason} UTC}${reason:- yet}." ;;
+          if [ -n "$reason" ]; then reason="since $reason UTC"; else reason="yet"; fi
+          echo "agmsg: not checked with the server ${reason}." ;;
       esac
       return 1 ;;
     busy) return 2 ;;

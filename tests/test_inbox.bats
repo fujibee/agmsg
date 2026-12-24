@@ -855,7 +855,7 @@ EOF
   wait_stub '{"type":"messages","messages":[],"stale":true,"checked_at":"2026-12-24T10:00:00.000Z"}' "bash '$SCRIPTS/send.sh' testteam alice bob 'cached one' >/dev/null"
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
   [ "$status" -eq 0 ]
-  [[ "$output" == *"not checked with the server since 10:00:00 UTC"* ]]
+  [[ "$output" == *"agmsg: not checked with the server since 10:00:00 UTC; these are the messages already on this machine."* ]]
   [[ "$output" == *"cached one"* ]]
 }
 
@@ -863,7 +863,7 @@ EOF
   wait_stub '{"type":"nothing","checked_at":"2026-12-24T09:59:50.000Z","stale":true}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
   [ "$status" -eq 0 ]
-  [[ "$output" == *"not checked with the server since 09:59:50 UTC"* ]]
+  [[ "$output" == *"agmsg: not checked with the server since 09:59:50 UTC."* ]]
   [[ "$output" == *"No new messages."* ]]
 }
 
@@ -871,6 +871,6 @@ EOF
   wait_stub '{"type":"messages","messages":[],"stale":true}' "bash '$SCRIPTS/send.sh' testteam alice bob 'cached two' >/dev/null"
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
   [ "$status" -eq 0 ]
-  [[ "$output" == *"not checked with the server yet; these are the messages already on this machine"* ]]
+  [[ "$output" == *"agmsg: not checked with the server yet; these are the messages already on this machine."* ]]
   [[ "$output" != *" UTC"* ]]
 }
