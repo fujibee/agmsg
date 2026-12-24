@@ -66,11 +66,14 @@ export async function runNewLock(deps) {
   const nonceSha256Hex = createHash("sha256").update(nonce).digest("hex");
   const resetFields = { orgId, deviceId, requestId, nonceSha256Hex, expiresAt };
   const resetSig = signResetRequest(signPem, resetFields);
-  await postJson("/v1/account-key/rekey", {
+  const resetAnswer = await postJson("/v1/account-key/rekey", {
     request_id: requestId, nonce_sha256: nonceSha256Hex, expires_at: expiresAtDecimal, sig: resetSig,
   });
 
-  await openLink({ requestId, nonceB64url: nonce.toString("base64url") });
+  // pageUrl: the server's own answer to the request this device just signed, not a value this
+  // module builds -- the caller (the CLI) checks it against the address it actually asked before
+  // opening anything there.
+  await openLink({ requestId, nonceB64url: nonce.toString("base64url"), pageUrl: resetAnswer?.page_url });
 
   const deadline = now() + Math.ceil(pollTimeoutMs / 1000);
   let pending = null;

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { hasControllingTty, openBrowser, openerArgvFor, resetUrlFor } from "../scripts/internal/account-key-new-lock-cli.mjs";
+import { hasControllingTty, openBrowser, openerArgvFor, pageUrlIsTrusted, resetUrlFor } from "../scripts/internal/account-key-new-lock-cli.mjs";
 
 test("hasControllingTty is false when opening /dev/tty fails (no controlling terminal)", () => {
   const openTty = () => { const err = new Error("ENXIO"); err.code = "ENXIO"; throw err; };
@@ -21,9 +21,35 @@ test("hasControllingTty is true when opening /dev/tty succeeds, and closes the f
   assert.equal(hasControllingTty({ openTty }), true);
 });
 
-test("resetUrlFor builds the fragment with the request id and nonce, request id percent-encoded", () => {
-  const url = resetUrlFor("https://app.agmsg.cloud", "req id/with?chars", "abc123_-");
+test("resetUrlFor adds the fragment to the server's own page_url, request id percent-encoded", () => {
+  const url = resetUrlFor("https://app.agmsg.cloud/reset", "req id/with?chars", "abc123_-");
   assert.equal(url, "https://app.agmsg.cloud/reset#r=req%20id%2Fwith%3Fchars&n=abc123_-");
+});
+
+test("pageUrlIsTrusted: accepts the exact same host as the api origin", () => {
+  assert.equal(pageUrlIsTrusted("https://api.agmsg.cloud/reset", "https://api.agmsg.cloud"), true);
+});
+
+test("pageUrlIsTrusted: accepts a page host differing only in its left-most label (app. vs api.)", () => {
+  assert.equal(pageUrlIsTrusted("https://app.agmsg.cloud/reset", "https://api.agmsg.cloud"), true);
+});
+
+test("pageUrlIsTrusted: refuses a different domain entirely, even one ending the same way", () => {
+  assert.equal(pageUrlIsTrusted("https://evil-agmsg.cloud/reset", "https://api.agmsg.cloud"), false);
+  assert.equal(pageUrlIsTrusted("https://not-agmsg.cloud/reset", "https://api.agmsg.cloud"), false);
+});
+
+test("pageUrlIsTrusted: refuses a non-https page url, even on the trusted host", () => {
+  assert.equal(pageUrlIsTrusted("http://api.agmsg.cloud/reset", "https://api.agmsg.cloud"), false);
+});
+
+test("pageUrlIsTrusted: refuses a malformed url rather than throwing", () => {
+  assert.equal(pageUrlIsTrusted("not a url", "https://api.agmsg.cloud"), false);
+  assert.equal(pageUrlIsTrusted(undefined, "https://api.agmsg.cloud"), false);
+});
+
+test("pageUrlIsTrusted: accepts a single-origin self-hosted server (page host equals api host exactly)", () => {
+  assert.equal(pageUrlIsTrusted("https://agmsg.example.com/reset", "https://agmsg.example.com"), true);
 });
 
 test("openerArgvFor: win32 never goes through cmd, so a fragment's & cannot be parsed as a command separator", () => {

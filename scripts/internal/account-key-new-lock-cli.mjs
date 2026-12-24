@@ -6,7 +6,13 @@
 // <team-config-path> <key-file-path> [--print-link]
 //
 // AGMSG_SYNC_CONNECTION_DIR (or SKILL_DIR) must be set in the environment, the same as every
-// other command here that reaches the network through remote-sync.mjs's bearer-token path.
+// other command here that reaches the network through remote-sync.mjs's bearer-token path. The
+// same bearer token names this device's own device id to the server, so the device_id in the
+// signed texts below (read once from infoFor, never from a second lookup) already has to be the
+// one the server reads from that token's grant -- there is nothing further to check here.
+//
+// Windows is not supported yet (refused up front, before any of this runs): there is no
+// /dev/tty there for the strict terminal-only confirmation this command requires.
 import { closeSync, createReadStream, openSync, readFileSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
@@ -14,7 +20,7 @@ import { pathToFileURL } from "node:url";
 import { apiOriginOf, infoFor } from "./device-token.mjs";
 import { keyFileMaterial } from "./key-file.mjs";
 import { requestUnbound } from "./remote-sync.mjs";
-import { accountKeyShortCode, runNewLock } from "./account-key-new-lock.mjs";
+import { runNewLock } from "./account-key-new-lock.mjs";
 
 function refuse(message) {
   process.stderr.write(`agmsg: ${message}\n`);
@@ -73,8 +79,32 @@ export function openerArgvFor(platform, url) {
   return ["xdg-open", [url]];
 }
 
-export function resetUrlFor(origin, requestId, nonceB64url) {
-  return `${origin}/reset#r=${encodeURIComponent(requestId)}&n=${nonceB64url}`;
+export function resetUrlFor(pageUrl, requestId, nonceB64url) {
+  return `${pageUrl}#r=${encodeURIComponent(requestId)}&n=${nonceB64url}`;
+}
+
+// The CLI never builds the reset page's origin itself -- it comes back in the answer to the
+// reset request this device just signed (page_url), the same way remote.sh already treats a
+// device-flow answer's complete_uri: checked against the server it actually asked, never opened
+// on the strength of the field's mere presence. "Same server family" here means the hostname is
+// either identical to the api host this device is already talking to, or differs only in its
+// left-most label (api.agmsg.cloud / app.agmsg.cloud) while sharing every label after that --
+// not a suffix match against an arbitrary domain, which would accept any host ending the right
+// way. https only; no port or path games are allowed to change that.
+export function pageUrlIsTrusted(pageUrl, apiOrigin) {
+  let page, api;
+  try {
+    page = new URL(pageUrl);
+    api = new URL(apiOrigin);
+  } catch {
+    return false;
+  }
+  if (page.protocol !== "https:") return false;
+  if (page.hostname === api.hostname) return true;
+  const pageLabels = page.hostname.split(".");
+  const apiLabels = api.hostname.split(".");
+  if (pageLabels.length < 2 || apiLabels.length < 2) return false;
+  return pageLabels.slice(1).join(".") === apiLabels.slice(1).join(".");
 }
 
 // Opens the fragment URL. Always attempted, independent of --print-link, which only controls
@@ -102,8 +132,15 @@ async function main() {
     return;
   }
 
+  // Windows has no /dev/tty; saying "this needs a terminal" there would be false for someone
+  // sitting at a real console. Say the actual limitation instead of a misleading refusal.
+  if (process.platform === "win32") {
+    refuse("account new-lock is not available on Windows yet");
+    return;
+  }
+
   if (!hasControllingTty()) {
-    refuse("this needs a terminal to confirm the short code; refusing before sending anything or opening a browser");
+    refuse("this needs a terminal to confirm; refusing before sending anything or opening a browser");
     return;
   }
 
@@ -161,8 +198,11 @@ async function main() {
       }),
       getJson: (path) => requestUnbound(apiBinding, path, { method: "GET" }),
       waitMs: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-      openLink: async ({ requestId, nonceB64url }) => {
-        const url = resetUrlFor(origin.origin, requestId, nonceB64url);
+      openLink: async ({ requestId, nonceB64url, pageUrl }) => {
+        if (!pageUrlIsTrusted(pageUrl, origin.origin)) {
+          throw new Error("the server's answer named a page this device did not ask for; nothing was opened");
+        }
+        const url = resetUrlFor(pageUrl, requestId, nonceB64url);
         if (printLink) process.stderr.write(`Open this link to continue: ${url}\n`);
         const opened = await openBrowser(url);
         if (!opened) {
@@ -171,8 +211,10 @@ async function main() {
             : "Could not open a browser automatically; rerun with --print-link to get the link.\n");
         }
       },
-      confirmShortCode: (shortCode) => confirmFromTty(
-        `This device and the browser page must show the SAME code: ${shortCode}\nType y to confirm, anything else to cancel: `),
+      // The short code is not shown or compared: the HMAC binding, checked with the nonce only
+      // this device holds, already proves the page answering is the one this device opened.
+      confirmShortCode: () => confirmFromTty(
+        "This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "),
     });
   } catch (error) {
     if (error?.name === "NewLockRefused") {
@@ -183,7 +225,7 @@ async function main() {
     return;
   }
 
-  process.stdout.write(`account key renewed to version ${result.version} (${accountKeyShortCode(result.pub)})\n`);
+  process.stdout.write(`account key renewed to version ${result.version}\n`);
 }
 
 // Run only when executed directly (remote.sh invokes this as `node account-key-new-lock-cli.mjs

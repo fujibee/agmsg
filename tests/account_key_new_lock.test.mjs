@@ -39,7 +39,7 @@ function makeStub({ nonce, newVersion, newPub, wrongBinding = false, wrongNonceF
   return {
     commits,
     async postJson(path, body) {
-      if (path === "/v1/account-key/rekey") { resetSeen = body; return { ok: true }; }
+      if (path === "/v1/account-key/rekey") { resetSeen = body; return { ok: true, page_url: "https://app.example/reset" }; }
       if (path.endsWith("/commit")) { commits.push(body); return { ok: true }; }
       throw new Error(`stub: unexpected POST ${path}`);
     },
@@ -74,6 +74,7 @@ test("runNewLock: happy path signs the reset request, waits for the real binding
   assert.equal(shownCode, result.shortCode);
   assert.equal(openedLink.requestId, "req_fixed");
   assert.equal(openedLink.nonceB64url, nonce.toString("base64url"));
+  assert.equal(openedLink.pageUrl, "https://app.example/reset");
 
   const reset = stub.resetSeen();
   assert.ok(verifyResetRequest(device.publicPem, {
