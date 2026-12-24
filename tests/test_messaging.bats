@@ -370,7 +370,7 @@ EOF
   bash "$SCRIPTS/send.sh" legendteam alice bob "hello" >/dev/null
   run bash "$SCRIPTS/history.sh" legendteam
   [ "$status" -eq 0 ]
-  [[ "$output" == *"● = not yet read by its recipient, ○ = read"* ]]
+  printf '%s\n' "$output" | grep -qF "● = not yet read by its recipient, ○ = read"
   run bash -c "bash '$SCRIPTS/history.sh' legendteam 2>/dev/null"
-  [[ "$output" != *"= read"* ]]
+  refute bash -c 'printf "%s\n" "$1" | grep -qF "= read"' _ "$output"
 }
