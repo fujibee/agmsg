@@ -40,7 +40,9 @@ agmsg_self_rename_on_action "$TEAM" "$AGENT"
 # few seconds. A hook's --quiet check reads only what this machine has. When the
 # server cannot be reached the cached unread is shown, with one line saying so.
 _agmsg_fetch_note=""
-if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
+# AGMSG_INBOX_SKIP_FETCH=1 (set by entry.sh, which has just run its own round trip) skips this
+# read of the server so one entry is one round trip. Internal: not an option, not documented.
+if [ "$QUIET" != true ] && [ "${AGMSG_INBOX_SKIP_FETCH:-}" != 1 ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
   # shellcheck source=scripts/lib/fetch-team.sh
   . "$SCRIPT_DIR/lib/fetch-team.sh"
   if agmsg_team_syncs_on_demand "$TEAM"; then
