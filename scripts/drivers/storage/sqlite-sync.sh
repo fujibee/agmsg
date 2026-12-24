@@ -856,6 +856,11 @@ storage_sync_message_on_server() {   # <team> <local id>
   case "$id" in ''|*[!0-9A-Fa-f-]*) return 13 ;; esac
   db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
   [ -f "$db" ] || { echo no; return 0; }
+  # No sync table yet means nothing of this store has reached a server: a plain "no".
+  # (Asked first: sqlite prepares a subquery on a missing table even under CASE.)
+  n=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sync_messages';" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  [ "$n" = 0 ] && { echo no; return 0; }
   n=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_messages WHERE local_team='$tl'
     AND local_id='$id' AND direction='push' AND server_seq IS NOT NULL;" 2>/dev/null | LC_ALL=C tr -d '\r') || return 13
   case "$n" in ''|*[!0-9]*) return 13 ;; 0) echo no ;; *) echo yes ;; esac

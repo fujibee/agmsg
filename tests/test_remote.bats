@@ -4598,6 +4598,25 @@ pushed_with() {
   refute grep -qF "queued on this machine" <<<"$output"
 }
 
+@test "send on a fetch team says unknown, not on the server, when its own acknowledgement cannot be read" {
+  fetch_team
+  local real; real="$(command -v sqlite3)"
+  mkdir -p "$BATS_TEST_TMPDIR/shim"
+  # Fails only the acknowledgement lookup (its SQL travels as an argument); every other
+  # call goes to the real sqlite3 with its own stdin.
+  cat > "$BATS_TEST_TMPDIR/shim/sqlite3" <<SHIM
+#!/bin/bash
+for a in "\$@"; do case "\$a" in *"direction='push' AND server_seq IS NOT NULL"*) exit 1 ;; esac; done
+exec "$real" "\$@"
+SHIM
+  chmod +x "$BATS_TEST_TMPDIR/shim/sqlite3"
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/send.sh" testteam alice bob "ack unreadable"
+  [ "$status" -eq 0 ]
+  [ "$(pushed_with "ack unreadable")" -eq 1 ]
+  grep -qF "whether the server has it is unknown" <<<"$output"
+  refute grep -qF "(on the server)" <<<"$output"
+}
+
 @test "send on a fetch team does not take agmsgd's background 'nothing queued' as its own acknowledgement" {
   # The background round trip counted nothing unsent before this message was stored,
   # then finished while this send waited for its lock: the message is still only here.
