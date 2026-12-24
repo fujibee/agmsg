@@ -109,6 +109,9 @@ _agmsg_wait_for_message() {
   kind="$(printf '%s' "$result" | sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p')"
   case "$kind" in
     messages) return 0 ;;
+    server_synced)
+      echo "agmsg: waiting for a message is not available for a team that syncs from a server yet; this is the ordinary check."
+      return 1 ;;
     busy) return 2 ;;
     failed)
       # The wait was sent and did not finish (error answer, socket error, no answer in time):

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { createConnection } from "node:net";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,7 @@ import test from "node:test";
 import { createControlServer, PROTOCOL_VERSION } from "../scripts/daemon/control.mjs";
 import { createWaitRegistry } from "../scripts/daemon/agent-wait.mjs";
 import { createCheckHandler, createCheckRequestHandler } from "../scripts/daemon/agent-check.mjs";
-import { waitViaDaemon } from "../scripts/daemon/agent-wait-client.mjs";
+import { waitViaDaemon, hasServerBinding } from "../scripts/daemon/agent-wait-client.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -161,4 +161,21 @@ test("PCs unchanged: the hook and monitor paths never use the wait client", () =
     if (!existsSync(p)) continue;
     assert.doesNotMatch(readFileSync(p, "utf8"), /agent-wait-client/, `${f} must not wait through agmsgd`);
   }
+});
+
+test("a team with a live server binding is gated whatever its sync mode, and a local-only team is not", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agmsgd-wait-bound-"));
+  try {
+    const put = (team, binding) => {
+      mkdirSync(join(dir, "teams", team), { recursive: true });
+      writeFileSync(join(dir, "teams", team, "config.json"), JSON.stringify(binding === undefined ? {} : { remote_binding: binding }));
+    };
+    put("local");
+    put("bound", { endpoint: "https://example.invalid/x", disconnected_at: null, connected_at: "2026-12-24T00:00:00Z" });
+    put("gone", { endpoint: "https://example.invalid/x", disconnected_at: "2026-12-24T01:00:00Z", connected_at: "2026-12-24T00:00:00Z" });
+    assert.equal(hasServerBinding(dir, "local", {}), false);
+    assert.equal(hasServerBinding(dir, "bound", {}), true);
+    assert.equal(hasServerBinding(dir, "gone", {}), false);
+    assert.equal(hasServerBinding(dir, "missing", {}), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

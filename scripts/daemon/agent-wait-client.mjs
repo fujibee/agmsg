@@ -10,6 +10,7 @@
 //   | {"type":"unavailable","reason":...}   BEFORE the wait was sent: agmsgd is not running, is
 //                                            too old to know the agent role, or the socket
 //                                            could not be used.
+//   | {"type":"server_synced"}              the team has a live server binding: no wait yet (stage gate).
 //   | {"type":"failed","reason":...}        AFTER the wait was sent: an error answer, a socket
 //                                            error, or no answer in time.
 // "unavailable" is the caller's cue to fall back to today's plain check; "failed" is a wait that
@@ -20,6 +21,8 @@
 import { createConnection } from "node:net";
 import { pathToFileURL } from "node:url";
 import { PROTOCOL_VERSION } from "./control.mjs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { readLivenessRecord } from "./heartbeat.mjs";
 
 export function waitViaDaemon({ socketPath, team, member, seconds, session, check = false, connectMs = 3000, extraMs = 10000 }) {
@@ -73,6 +76,19 @@ export function waitViaDaemon({ socketPath, team, member, seconds, session, chec
   });
 }
 
+// Stage gate: agmsgd's wait reads only this machine's store, so a team with a live server binding
+// (fetch mode OR engine mode, whatever the engine is doing right now) must not wait yet. The same
+// facts listConnectedTeams uses: an endpoint, no disconnect, a connect time. The endpoint is never
+// returned or printed.
+export function hasServerBinding(installRoot, team, env = process.env) {
+  try {
+    const root = env.AGMSG_SYNC_CONNECTION_DIR || installRoot;
+    const binding = JSON.parse(readFileSync(join(root, "teams", team, "config.json"), "utf8"))?.remote_binding;
+    return Boolean(binding && typeof binding.endpoint === "string" && binding.endpoint.length > 0 &&
+      binding.disconnected_at === null && typeof binding.connected_at === "string");
+  } catch { return false; }
+}
+
 export function ownerSocket(installRoot) {
   try {
     const { owner } = readLivenessRecord(installRoot);
@@ -91,6 +107,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let result;
   if (!installRoot || !team || !member || !Number.isInteger(seconds) || seconds <= 0 || seconds > 3600) {
     result = { type: "unavailable", reason: "usage: agent-wait-client.mjs <installRoot> <team> <member> <seconds 1..3600> [session]" };
+  } else if (!check && hasServerBinding(installRoot, team)) {
+    result = { type: "server_synced" };
   } else {
     const socketPath = ownerSocket(installRoot);
     result = socketPath

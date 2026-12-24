@@ -781,3 +781,11 @@ make_host() {
   [ "$status" -eq 0 ]
   ! grep -q -- "--check" "$TEST_SKILL_DIR/stub-args"
 }
+
+@test "inbox --wait: a team with a server binding takes the ordinary check, said in one line" {
+  wait_stub '{"type":"server_synced"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not available for a team that syncs from a server yet"* ]]
+  [[ "$output" == *"No new messages."* ]]
+}
