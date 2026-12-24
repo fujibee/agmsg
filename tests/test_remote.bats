@@ -4588,6 +4588,52 @@ pushed_with() {
   [ "${output#*"agsy_"}" = "$output" ]
 }
 
+@test "send on a fetch team says on the server when the server took it, even if a later step of the round trip failed" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/fail-next?route=read-state" >/dev/null
+  run bash "$SCRIPTS/send.sh" testteam alice bob "taken, then a later step failed"
+  [ "$status" -eq 0 ]
+  [ "$(pushed_with "taken, then a later step failed")" -eq 1 ]
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  refute grep -qF "queued on this machine" <<<"$output"
+}
+
+@test "send on a fetch team says on the server when agmsgd's background round trip carried it and left nothing queued" {
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 2\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam","by":"agmsgd"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  printf '{"last_success_at":"2026-12-01T00:00:00Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+  ( while kill -0 "$HOLDER" 2>/dev/null; do sleep 0.2; done; printf '{"last_success_at":"2026-12-01T00:00:05Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+    printf '{"event":"fetch.summary","sent":1,"queued":0,"pulled":0}\n' >> "$TEST_SKILL_DIR/run/remote-sync.testteam.log" ) &
+  AGMSG_SEND_FETCH_SECONDS=20 run bash "$SCRIPTS/send.sh" testteam alice bob "carried by agmsgd"
+  wait "$HOLDER" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  refute grep -qF "did not confirm that nothing is left unsent" <<<"$output"
+}
+
+@test "remote fetch: agmsgd's background round trip with something still queued does not claim queued here: 0" {
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 1\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam","by":"agmsgd"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  printf '{"last_success_at":"2026-12-01T00:00:00Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+  ( while kill -0 "$HOLDER" 2>/dev/null; do sleep 0.2; done; printf '{"last_success_at":"2026-12-01T00:00:05Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+    printf '{"event":"fetch.summary","sent":0,"queued":2,"pulled":1}\n' >> "$TEST_SKILL_DIR/run/remote-sync.testteam.log" ) &
+  run bash "$SCRIPTS/remote.sh" fetch testteam --bound 20
+  wait "$HOLDER" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  grep -qF "by the background round trip just now: received 1 message(s)" <<<"$output"
+  refute grep -qF "queued here: 0." <<<"$output"
+}
+
 @test "send on a fetch team is queued, not sent, while another fetch holds the team" {
   fetch_team
   hold_fetch_lock

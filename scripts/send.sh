@@ -182,6 +182,11 @@ fi
 if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_demand "$TEAM"; then
   if agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_SEND_FETCH_SECONDS 10)"; then
     echo "Sent to $TO in team $TEAM (on the server)"
+  elif declare -F storage_sync_message_on_server >/dev/null 2>&1 \
+    && [ "$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" = yes ]; then
+    # The round trip did not finish cleanly, but the server took this message (a later
+    # step failed, or another process's round trip carried it): say what happened to it.
+    echo "Sent to $TO in team $TEAM (on the server)"
   else
     [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"
     echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON"

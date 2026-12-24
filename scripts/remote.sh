@@ -6263,7 +6263,7 @@ _remote_fetch_lock_release() {   # <lock> <token>
 # bound was given) and report what it did; otherwise say that what arrives will be delivered. The exit
 # code stays 75 for the busy answer; a finished background round trip is a success (0).
 _remote_fetch_busy() {   # <team> <lock> <bound>
-  local team="$1" lock="$2" bound="${3:-60}" doc="" before after t0 pulled="" l
+  local team="$1" lock="$2" bound="${3:-60}" doc="" before after t0 pulled="" queued="" l
   if [ "$_REMOTE_FETCH_BUSY" = running ]; then
     [ -f "$lock" ] && { IFS= read -r doc < "$lock" || true; }
     case "$doc" in *'"by":"agmsgd"'*)
@@ -6277,9 +6277,20 @@ _remote_fetch_busy() {   # <team> <lock> <bound>
         after="$(_remote_fetch_last_success "$team")"
         if [ -n "$after" ] && [ "$after" != "$before" ]; then
           while IFS= read -r l || [ -n "$l" ]; do
-            case "$l" in *'"event":"fetch.summary"'*) [[ "$l" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}" ;; esac
+            case "$l" in *'"event":"fetch.summary"'*)
+              pulled=""; queued=""
+              [[ "$l" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}"
+              [[ "$l" =~ \"queued\":([0-9]+) ]] && queued="${BASH_REMATCH[1]}"
+              [[ "$l" =~ \"more_waiting\":true ]] && queued="${queued:-0}+"
+              [[ "$l" =~ \"blocked\":\"[^\"]+\" ]] && queued="${queued:-0}+" ;;
+            esac
           done < "$CONNECTION_ROOT/run/remote-sync.$team.log" 2>/dev/null
-          echo "Fetched team '$team' by the background round trip just now: received ${pulled:-an unknown number of} message(s)."
+          # The queued count from the same summary, so a caller that needs "nothing left
+          # unsent" (send.sh) gets it from the background round trip too.
+          case "$queued" in
+            0) echo "Fetched team '$team' by the background round trip just now: received ${pulled:-an unknown number of} message(s), queued here: 0." ;;
+            *) echo "Fetched team '$team' by the background round trip just now: received ${pulled:-an unknown number of} message(s)." ;;
+          esac
           return 0
         fi
       fi ;;

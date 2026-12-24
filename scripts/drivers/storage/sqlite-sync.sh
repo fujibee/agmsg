@@ -846,6 +846,21 @@ storage_sync_queued_count() {
   esac
 }
 
+# Whether one local message has been acknowledged by the server: prints "yes" when a
+# pushed row of it carries a server sequence, "no" otherwise. Read only. send.sh asks
+# this after a round trip that did not finish cleanly, so a message the server did take
+# is never reported as still queued (the round trip can fail on a later step, or another
+# process's round trip can carry it).
+storage_sync_message_on_server() {   # <team> <local id>
+  local team="$1" id="$2" db tl n
+  case "$id" in ''|*[!0-9A-Fa-f-]*) return 13 ;; esac
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  [ -f "$db" ] || { echo no; return 0; }
+  n=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_messages WHERE local_team='$tl'
+    AND local_id='$id' AND direction='push' AND server_seq IS NOT NULL;" 2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  case "$n" in ''|*[!0-9]*) return 13 ;; 0) echo no ;; *) echo yes ;; esac
+}
+
 # Starts this binding's push after <position>: every local message at or before
 # it is left out of what this binding sends, and stays local. The position is
 # recorded under the binding so that the legacy-history rewind in prepare does

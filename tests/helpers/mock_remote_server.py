@@ -1549,6 +1549,10 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if self.path == "/v1/read-state/sync" and "read-state" in FAIL_NEXT:
+            # A round trip that pushed and then failed on its last step.
+            self._send_json(503, {"error": {"code": "server-error"}})
+            return
         if self.path == "/v1/read-state/sync":
             # Per team, like the pull side: the binding the client checks is
             # the caller's own, and the frontier stream must name exactly that
