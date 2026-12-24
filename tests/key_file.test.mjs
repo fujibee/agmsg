@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createPrivateKey, sign, verify, createPublicKey } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  KeyFileError, createKeyFile, keyFileMaterial, putTeamKey, readKeyFile, replaceKeyFile, setNamespace,
+} from "../scripts/internal/key-file.mjs";
+import { codeBody, ensureDevice, signNonce } from "../scripts/internal/device-token.mjs";
+
+const CLI = new URL("../scripts/internal/key-file-cli.mjs", import.meta.url).pathname;
+
+function place() {
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-keyfile-"));
+  return { dir, file: join(dir, "key-file", "agmsg-keys.json"), done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+function refused(fn, code) {
+  assert.throws(fn, (e) => e instanceof KeyFileError && (code === undefined || e.code === code));
+}
+
+test("create writes the file, reads it back and sets mode 0600", () => {
+  const t = place();
+  try {
+    const r = createKeyFile(t.file);
+    assert.deepEqual(r, { created: true, revision: 1 });
+    assert.equal(statSync(t.file).mode & 0o777, 0o600);
+    assert.equal(statSync(join(t.file, "..")).mode & 0o777, 0o700);
+    const m = keyFileMaterial(t.file);
+    assert.match(m.age_secret, /^AGE-SECRET-KEY-1/);
+    assert.match(m.recipient, /^age1/);
+    assert.equal(m.sign_pub.length, 43);
+    assert.deepEqual(m.agent, { org: null, agent: null });
+    assert.deepEqual(readdirSync(join(t.file, "..")).sort(), ["agmsg-keys.json"]);
+  } finally { t.done(); }
+});
+
+test("create never replaces an existing file: a rerun finds the same key", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    const before = readFileSync(t.file, "utf8");
+    assert.deepEqual(createKeyFile(t.file), { created: false, revision: 1 });
+    assert.equal(readFileSync(t.file, "utf8"), before);
+  } finally { t.done(); }
+});
+
+test("a stale writer is refused and the newer file is untouched", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    replaceKeyFile(t.file, 1, (d) => { d.agent = { org: "o1", agent: "a1" }; });
+    const newer = readFileSync(t.file, "utf8");
+    refused(() => replaceKeyFile(t.file, 1, (d) => { d.agent = { org: "x", agent: "x" }; }), "stale");
+    assert.equal(readFileSync(t.file, "utf8"), newer);
+    assert.equal(readKeyFile(t.file).revision, 2);
+  } finally { t.done(); }
+});
+
+test("two writers holding the same revision: exactly one wins", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    const rev = readKeyFile(t.file).revision;
+    const a = () => replaceKeyFile(t.file, rev, (d) => { d.agent = { org: "A", agent: "a" }; });
+    const b = () => replaceKeyFile(t.file, rev, (d) => { d.agent = { org: "B", agent: "b" }; });
+    a();
+    refused(b, "stale");
+    assert.equal(readKeyFile(t.file).agent.org, "A");
+  } finally { t.done(); }
+});
+
+test("a fresh lock is respected; a lock older than the bound is cleared by age only", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    writeFileSync(`${t.file}.lock`, "held\n");
+    // A lock owned by a live-looking writer (just made): the writer waits and gives up.
+    refused(() => replaceKeyFile(t.file, 1, () => {}), "busy");
+    assert.equal(readKeyFile(t.file).revision, 1);
+    // The same lock aged past the bound: cleared, the write goes through.
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(`${t.file}.lock`, old, old);
+    assert.equal(replaceKeyFile(t.file, 1, () => {}).revision, 2);
+    assert.equal(existsSync(`${t.file}.lock`), false);
+  } finally { t.done(); }
+});
+
+test("a foreign, damaged or unreadable file is a refusal and is never overwritten", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    for (const bad of ["{not json", JSON.stringify({ format: "other", revision: 1 }),
+      JSON.stringify({ format: "agmsg-key-file-v1", revision: 1, agent: {}, device: {}, teams: {} })]) {
+      writeFileSync(t.file, bad);
+      refused(() => readKeyFile(t.file));
+      refused(() => createKeyFile(t.file));
+      refused(() => replaceKeyFile(t.file, 1, () => {}));
+      assert.equal(readFileSync(t.file, "utf8"), bad);
+    }
+  } finally { t.done(); }
+});
+
+test("an absent file reads as null, a missing one cannot be replaced", () => {
+  const t = place();
+  try {
+    assert.equal(readKeyFile(t.file), null);
+    refused(() => keyFileMaterial(t.file), "missing");
+    refused(() => replaceKeyFile(t.file, 1, () => {}), "missing");
+  } finally { t.done(); }
+});
+
+test("namespace and team keys are written through the same conditional replace", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    setNamespace(t.file, { org: "org-1", agent: "dots" });
+    putTeamKey(t.file, 2, "team-1", "own-key", "k1", "AGE-SECRET-KEY-1TEST");
+    const m = keyFileMaterial(t.file);
+    assert.deepEqual(m.agent, { org: "org-1", agent: "dots" });
+    assert.equal(m.teams["team-1"].keys.k1, "AGE-SECRET-KEY-1TEST");
+    assert.equal(m.revision, 3);
+    // same namespace again: no write
+    assert.equal(setNamespace(t.file, { org: "org-1", agent: "dots" }).revision, 3);
+    refused(() => putTeamKey(t.file, 2, "team-1", "own-key", "k2", "x"), "stale");
+    refused(() => putTeamKey(t.file, 3, "team-1", "bogus", "k2", "x"), "shape");
+  } finally { t.done(); }
+});
+
+test("the CLI never prints key text, even on a refusal", () => {
+  const t = place();
+  try {
+    const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+    const made = run("create", t.file);
+    const m = keyFileMaterial(t.file);
+    const text = [made.stdout, made.stderr];
+    text.push(run("status", t.file).stdout);
+    writeFileSync(t.file, readFileSync(t.file, "utf8") + "garbage");
+    const bad = run("status", t.file);
+    text.push(bad.stdout, bad.stderr);
+    for (const out of text) {
+      assert.ok(!out.includes(m.age_secret) && !out.includes("PRIVATE KEY") && !out.includes(t.dir));
+    }
+    assert.equal(bad.status, 2);
+  } finally { t.done(); }
+});
+
+test("device-token signs and answers from the key file when AGMSG_KEY_FILE is set", () => {
+  const t = place();
+  const install = mkdtempSync(join(tmpdir(), "agmsg-install-"));
+  const saved = process.env.AGMSG_KEY_FILE;
+  try {
+    process.env.AGMSG_KEY_FILE = t.file;
+    assert.throws(() => ensureDevice(install, "https://s.example"), (e) => e.code === "EKEYFILE_MISSING" || e.code === "EKEY");
+    createKeyFile(t.file);
+    const d = ensureDevice(install, "https://s.example");
+    assert.equal(d.age_identity_file, null);
+    const m = keyFileMaterial(t.file);
+    assert.equal(d.sign_pub, m.sign_pub);
+    assert.equal(d.recipient, m.recipient);
+    assert.equal(codeBody(install).device_sign_key, m.sign_pub);
+    const sig = signNonce(install, "https://s.example", "dev-1", "nonce-1");
+    const pub = createPublicKey(createPrivateKey(m.sign_pem));
+    assert.ok(verify(null, Buffer.from("agmsg-token-v1\nhttps://s.example\ndev-1\nnonce-1"), pub, Buffer.from(sig, "base64url")));
+    // nothing but the metadata cache dir came into the install: no sign.key, no age.key
+    assert.equal(existsSync(join(install, "run", "device", "sign.key")), false);
+    assert.equal(existsSync(join(install, "run", "device", "age.key")), false);
+  } finally {
+    if (saved === undefined) delete process.env.AGMSG_KEY_FILE; else process.env.AGMSG_KEY_FILE = saved;
+    rmSync(install, { recursive: true, force: true });
+    t.done();
+  }
+});
+
+test("without AGMSG_KEY_FILE the old loose files are made as before", () => {
+  const install = mkdtempSync(join(tmpdir(), "agmsg-install-"));
+  const saved = process.env.AGMSG_KEY_FILE;
+  try {
+    delete process.env.AGMSG_KEY_FILE;
+    const d = ensureDevice(install);
+    assert.ok(existsSync(join(install, "run", "device", "sign.key")));
+    assert.equal(d.age_identity_file, join(install, "run", "device", "age.key"));
+  } finally {
+    if (saved !== undefined) process.env.AGMSG_KEY_FILE = saved;
+    rmSync(install, { recursive: true, force: true });
+  }
+});
