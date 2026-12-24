@@ -5325,6 +5325,47 @@ test("pull bootstrap in fetch mode bounds the gap-closing walk by page count, an
   assert.equal(historyPageCalls, 20, `expected exactly the 20-page bound, got ${historyPageCalls}`);
 });
 
+test("pull bootstrap in fetch mode treats an incomplete read-state stream as a visible failure, not a silent 'nothing to walk for'", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 5 });
+  // Every member already in the pulled roster must be answered: a server
+  // that silently omits one -- here, by answering with ZERO items even
+  // though this member is listed and seeded -- must not be read as "no
+  // frontier, no walk" (that reading is only for a member genuinely outside
+  // the pulled roster). It must stop the lookup outright, visibly, so the
+  // from-now cursor is kept rather than a real gap being missed quietly.
+  const stderr = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (text) => { stderr.push(text); return true; };
+  try {
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+      ...deps,
+      requestCall: async (_cfg, path, init) => {
+        if (path === "/v1/read-state/sync") {
+          return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+            min_available_seq: "0", current_seq: "20", items: [], has_more: false, next_page_after: null };
+        }
+        return deps.requestCall(_cfg, path, init);
+      },
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "0", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_cfg, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+        throw new Error(`unexpected public call ${path}`);
+      },
+    });
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.ok(stderr.some((line) => line.includes("could not check this member's read position") &&
+    line.includes("omitted a member frontier")), stderr.join(""));
+});
+
 test("pull bootstrap seeds from a roster snapshot even when retention has cut the mutation that is already in it", async () => {
   // min_available_seq "6" is AFTER the snapshot's own sequence "5" -- the
   // server has already dropped everything at or before 5, so a plain replay

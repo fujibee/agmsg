@@ -5678,12 +5678,25 @@ async function committedReadPosition(config, memberIds, known, seededMemberIds, 
     : { updates: [], page_after: pageAfter, page_limit: pageLimit });
 
   const frontiers = new Map();
+  const seenFrontiers = new Set();
   let pageAfter = null;
   let pageCount = 0;
   for (;;) {
     const page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
       headers: { "Content-Type": "application/json" }, body: pageRequest(pageAfter) });
     validateReadStatePage(config, page, pageLimit, pageAfter);
+    // The same stream-integrity checks `readStateCycle` already runs:
+    // `validateReadStatePage` only validates ONE page at a time, not that
+    // the whole stream is coherent or complete. A member repeated across
+    // pages, or a listed member the stream never answers at all, must stop
+    // this with a visible error -- never a silent "nothing to walk for",
+    // which would quietly drop the unread recovery this function exists for.
+    for (const item of page.items) {
+      if (item.kind === "frontier" && seenFrontiers.has(item.member_id)) {
+        throw new Error("read-state stream repeated a member frontier");
+      }
+      if (item.kind === "frontier") seenFrontiers.add(item.member_id);
+    }
     const records = [{ type: "sync_read_snapshot",
       min_available_seq: page.min_available_seq, current_seq: page.current_seq },
     ...page.items.filter((item) => readMemberIds.has(item.member_id)).map((item) => item.kind === "frontier" ?
@@ -5699,6 +5712,15 @@ async function committedReadPosition(config, memberIds, known, seededMemberIds, 
     if (pageCount > 65_536) throw new Error("read-state pagination exceeded the bounded stream size");
     if (!page.has_more) break;
     pageAfter = page.next_page_after;
+  }
+  // Every member this call asked about (listed or negotiated-unlisted) must
+  // have been answered. The stream may carry more than that set when
+  // unlisted members were asked for (other machines' late joiners too), so
+  // only the per-member presence check applies in that case -- the same
+  // split `readStateCycle` makes.
+  if ((!askUnlisted && seenFrontiers.size !== readMembers.length) ||
+      readMembers.some((member) => !seenFrontiers.has(member.member_id))) {
+    throw new Error("read-state stream omitted a member frontier");
   }
   let lowest = null;
   for (const id of walkable) {
