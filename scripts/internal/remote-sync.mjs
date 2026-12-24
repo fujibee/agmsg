@@ -2282,11 +2282,16 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
         stdin = "ignore";
       }
       // windowsHide: the same disconnect fails every child created without it.
+      // On POSIX the driver leads its own process group, so a timeout or a stopped engine can end the
+      // whole group: a sqlite3 started by the driver is a grandchild, and killing only the driver's pid
+      // left it running (and holding the store's writer lock) after the engine had given up on it.
       child = spawn("bash", childArgs, {
         stdio: [stdin, "pipe", "pipe"],
         env: childEnvironment,
         windowsHide: true,
+        detached: process.platform !== "win32",
       });
+      if (process.platform !== "win32" && child.pid) liveDriverGroups.add(child.pid);
       if (inputSupplied && process.platform === "win32") {
         // The child opens the file by name; this handle was only for the
         // unlink attempt in stageInput.
@@ -2338,7 +2343,7 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
           // exit". What changed is only who can be on that path -- a driver
           // holding the registry lock is handed a file instead, so it is never
           // the one being killed. See the note on stageInput.
-          child.kill("SIGKILL");
+          killDriverGroup(child);
           return;
         } catch { /* already gone; fall through and settle now */ }
       }
@@ -2433,6 +2438,7 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
       fail(error);
     });
     child.on("close", () => {
+      if (child.pid) liveDriverGroups.delete(child.pid);
       if (failure) { settle(failure, null); return; }
       // Order-independent with the exit above: whichever of them ran, a stdin
       // write that lost its reader means the child cannot have received the
@@ -3257,6 +3263,19 @@ export async function rosterSequencesFor(config, dependencies = {}) {
   const rosterFile = dependencies.rosterFile ?? rosterFileFor(config.local_team);
   if (!rosterFile) return [];
   const journalPath = join(dirname(rosterFile), "roster.jsonl");
+  // The journal only grows, and every cycle used to read and parse all of it. Its size, modification
+  // time and inode name the content closely enough to reuse the answer; any change reads it again,
+  // and only an answer from a journal that parsed whole is kept. Injected readers (tests) skip it.
+  const cacheKey = dependencies.readFileCall ? null : `${journalPath}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`;
+  let signature = null;
+  if (cacheKey) {
+    try {
+      const info = await (dependencies.statCall ?? stat)(journalPath);
+      signature = `${info.size}:${info.mtimeMs}:${info.ino}`;
+      const kept = rosterSequenceCache.get(cacheKey);
+      if (kept && kept.signature === signature) return [...kept.sequences];
+    } catch { signature = null; }
+  }
   let text;
   try { text = await readFileCall(journalPath, "utf8"); }
   catch (error) {
@@ -3301,8 +3320,29 @@ export async function rosterSequencesFor(config, dependencies = {}) {
     }
     sequences.add(record.server_seq);
   }
-  return [...sequences].sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1);
+  const sorted = [...sequences].sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1);
+  if (cacheKey && signature) rosterSequenceCache.set(cacheKey, { signature, sequences: sorted });
+  return sorted;
 }
+const rosterSequenceCache = new Map();
+
+// Driver processes this engine started that lead their own process group (POSIX). Killing the group
+// ends the driver and anything it started, which killing the driver's pid alone does not.
+export const liveDriverGroups = new Set();
+export function killDriverGroup(child) {
+  if (process.platform !== "win32" && child.pid) {
+    try { process.kill(-child.pid, "SIGKILL"); liveDriverGroups.delete(child.pid); return; }
+    catch { /* the group is gone, or never existed; fall back to the pid */ }
+  }
+  child.kill("SIGKILL");
+}
+export function killAllDriverGroups() {
+  for (const pid of liveDriverGroups) {
+    try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ }
+  }
+  liveDriverGroups.clear();
+}
+process.on("exit", killAllDriverGroups);
 
 // The member ids in this team's local roster, and the ids its roster journal
 // records as having left. Null when either cannot be read, so the caller
@@ -4977,7 +5017,15 @@ function takeEngineLifetimeLock(team) {
   const supervisor = process.env.AGMSG_SYNC_SUPERVISED === "agmsgd" && /^[0-9]+$/u.test(by[0] ?? "") && /^[0-9]+$/u.test(by[1] ?? "")
     ? { pid: Number(by[0]), started_at: new Date(Number(by[1])).toISOString() } : null;
   const lock = acquireEngineLock({ runDir: join(root, "run"), team, supervisor });
-  if (lock.held) { process.on("exit", () => lock.release()); return; }
+  if (lock.held) {
+    process.on("exit", () => lock.release());
+    // A stopped engine ends the drivers it started too (their whole process groups), so a sqlite3
+    // under a driver cannot outlive the engine and keep the store's writer lock.
+    for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]]) {
+      process.on(signal, () => { killAllDriverGroups(); process.exit(code); });
+    }
+    return;
+  }
   const who = lock.holder ? `pid ${lock.holder.pid}${lock.holder.supervisor ? " (started by agmsgd)" : ""}` : "another process";
   process.stderr.write(`agmsg: an engine for team '${team}' is already running (${who}); this one is ending so two engines never write at once.\n  See: remote.sh sync status ${team}\n`);
   process.exit(EXIT_SYNC_HELD);
