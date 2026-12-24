@@ -890,26 +890,45 @@ EOF
   [ "$(cat "$fake/seen-state")" = none ]
 }
 
-@test "agmsg_install_restart_daemon: a start that was not ready in time is tried once more, and a second success leaves no down record" {
-  local fns fake="$FAKE_HOME/fake-skill-slow"
-  mkdir -p "$fake/run" "$fake/scripts"
-  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',9); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
-  fns="$(_install_fns)"
+# A stand-in for daemon.sh start that moves the intent the way the real one does: a guarded start
+# writes op_gen + 1 and its own set_by only while the intent is still "on" at the generation it was
+# given, and says it was skipped otherwise. Arguments: the fake skill dir, what the first start does
+# and what a later one does ("timeout": applies, then does not become ready; "ok": applies, runs),
+# and optional SQL run after a first start that timed out (a stop or another start in between).
+_guarded_start_stub() {
+  local fake="$1" first="$2" later="$3" between="${4:-}"
   cat > "$fake/scripts/daemon.sh" <<EOF
 #!/usr/bin/env bash
 n=0; [ -f "$fake/tries" ] && n="\$(cat "$fake/tries")"
 n=\$((n + 1)); printf '%s\n' "\$n" > "$fake/tries"
-if [ "\$n" = 1 ]; then
+gen="\${3:-}"
+applied="\$(sqlite3 "$fake/run/install.db" "UPDATE daemon_intent SET op_gen = op_gen + 1, set_by = 'start:'||\$n||'.1' WHERE desired = 'on' AND op_gen = \$gen; SELECT changes();")"
+if [ "\$applied" != 1 ]; then
+  echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
+  exit 0
+fi
+if [ "\$n" = 1 ]; then outcome="$first"; else outcome="$later"; fi
+if [ "\$outcome" = timeout ]; then
   echo "agmsg daemon start: did not become ready in time -- check 'agmsg daemon status'" >&2
+  [ -z "$between" ] || sqlite3 "$fake/run/install.db" "$between"
   exit 1
 fi
 echo "agmsg daemon start: running"
 EOF
   chmod +x "$fake/scripts/daemon.sh"
+}
+
+@test "agmsg_install_restart_daemon: a start that was not ready in time is tried once more at the generation it wrote, and a second success leaves no down record" {
+  local fns fake="$FAKE_HOME/fake-skill-slow"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',9,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout ok
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
   [ "$status" -eq 0 ]
   [ "$(cat "$fake/tries")" = 2 ]
   [ "${output#*trying once more}" != "$output" ]
+  [ "${output#*agmsg daemon start: running}" != "$output" ]
   [ "${output#*did not start after the update}" = "$output" ]
   [ ! -f "$fake/run/down/agmsgd.json" ]
 }
@@ -917,19 +936,36 @@ EOF
 @test "agmsg_install_restart_daemon: a start that is never ready is tried twice and then recorded down with the recovery command" {
   local fns fake="$FAKE_HOME/fake-skill-never"
   mkdir -p "$fake/run" "$fake/scripts"
-  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',2); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',2,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
   fns="$(_install_fns)"
-  cat > "$fake/scripts/daemon.sh" <<EOF
-#!/usr/bin/env bash
-n=0; [ -f "$fake/tries" ] && n="\$(cat "$fake/tries")"
-printf '%s\n' "\$((n + 1))" > "$fake/tries"
-echo "agmsg daemon start: did not become ready in time -- check 'agmsg daemon status'" >&2
-exit 1
-EOF
-  chmod +x "$fake/scripts/daemon.sh"
+  _guarded_start_stub "$fake" timeout timeout
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
   [ "$(cat "$fake/tries")" = 2 ]
   [ "${output#*agmsgd did not start after the update; run:}" != "$output" ]
+}
+
+@test "agmsg_install_restart_daemon: a stop made while the first start waited is not undone, and the failure is still recorded" {
+  local fns fake="$FAKE_HOME/fake-skill-stopped-between"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',4,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout ok "UPDATE daemon_intent SET desired='off', op_gen=op_gen+1, set_by='stop';"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$(cat "$fake/tries")" = 1 ]
+  [ "$(sqlite3 "$fake/run/install.db" "SELECT desired FROM daemon_intent;")" = off ]
+  [ "${output#*not trying again}" != "$output" ]
+  [ "${output#*agmsgd did not start after the update; run:}" != "$output" ]
+}
+
+@test "agmsg_install_restart_daemon: another start made while the first waited is not repeated over" {
+  local fns fake="$FAKE_HOME/fake-skill-started-between"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',6,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout ok "UPDATE daemon_intent SET op_gen=op_gen+1, set_by='start:other.9';"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$(cat "$fake/tries")" = 1 ]
+  [ "${output#*not trying again}" != "$output" ]
 }
 
 @test "agmsg_install_restart_daemon: a permanent failure (no usable Node) is NOT retried" {
