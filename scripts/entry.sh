@@ -84,6 +84,14 @@ host_tail() {
   esac
 }
 
+# An approval the user needs is always shown. Each team that needs one gets its link from its own
+# `reapprove --link-only` run; the saved request is reused, so a repeated entry shows the link again
+# and opens no new request. Nothing is remembered between runs and no link is merged with another
+# team's: which organisation an approval covers is not known here.
+approve_tail() {   # <lead-in> -> what to do next, in one clause
+  printf '%s Open the approval link below, then run: %s (it finishes the same approval).' "$1" "$reapprove"
+}
+
 sentence=""
 case "${ENTRY_STATE:-}" in
   ok|local)
@@ -105,13 +113,13 @@ case "${ENTRY_STATE:-}" in
   old)
     sentence="agmsg here is too old for this server. Update with: $(agmsg_update_command "$SKILL_DIR")" ;;
   revoked)
-    sentence="This machine was removed from your agmsg cloud, so it cannot read mail. Approve it again with: $reapprove" ;;
+    sentence="$(approve_tail "This machine was removed from your agmsg cloud, so it cannot read mail.")" ;;
   expired)
-    sentence="This machine was not used for 90 days and its approval ran out. Approve it again with: $reapprove" ;;
+    sentence="$(approve_tail "This machine was not used for 90 days and its approval ran out.")" ;;
   replaced)
-    sentence="This machine was signed in again elsewhere; this copy no longer reads mail. If this copy should be the machine, run: $reapprove" ;;
+    sentence="$(approve_tail "This machine was signed in again elsewhere; this copy no longer reads mail. If this copy should be the machine:")" ;;
   unapproved)
-    sentence="This machine is not signed in yet. Approve it with: $reapprove (it shows one link and waits for the approval)." ;;
+    sentence="$(approve_tail "This machine is not signed in yet.")" ;;
   not_allowed)
     sentence="This machine is not allowed to use this team on that server; ask the team owner, then run: bash $(agmsg_shq "$SCRIPT_DIR/remote.sh") grant-add $(agmsg_shq "$TEAM")" ;;
   unfinished)
@@ -125,6 +133,17 @@ if [ "$inbox_rc" -ne 0 ]; then
 fi
 printf '%s%s\n' "$lead" "$sentence"
 if [ "$inbox_rc" -eq 0 ] && [ "$unread" -gt 0 ] && [ -n "$inbox_text" ]; then printf '%s\n' "$inbox_text"; fi
+
+# ---- the approval link, right after the answer (one request, one poll, then it returns) ----
+case "${ENTRY_STATE:-}" in
+  revoked|expired|replaced|unapproved)
+    if link_err="$(bash "$SCRIPT_DIR/remote.sh" reapprove --link-only "$TEAM" 2>&1 </dev/null)"; then
+      printf '%s\n' "$link_err"
+    else
+      last=""; while IFS= read -r l || [ -n "$l" ]; do [ -z "$l" ] || last="$l"; done <<< "$link_err"
+      printf 'I could not open an approval: %s\n' "${last#agmsg: }"
+    fi ;;
+esac
 
 # ---- repairs, after the answer ----
 repaired=""

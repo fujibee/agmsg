@@ -13,9 +13,14 @@ setup() {
   # A stand-in remote.sh: records each call, answers what the test set.
   cat > "$SCRIPTS/remote.sh" <<STUB
 #!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$CALLS"
-[ -z "\${STUB_ERR:-}" ] || printf '%s\n' "\$STUB_ERR" >&2
-[ -z "\${STUB_OUT:-}" ] || printf '%s\n' "\$STUB_OUT"
+printf '%s\\n' "\$*" >> "$CALLS"
+if [ "\${1:-}" = reapprove ]; then
+  [ -z "\${STUB_LINK_OUT:-}" ] || printf '%s\\n' "\$STUB_LINK_OUT" >&2
+  [ -z "\${STUB_LINK_ERR:-}" ] || printf '%s\\n' "\$STUB_LINK_ERR" >&2
+  exit "\${STUB_LINK_RC:-0}"
+fi
+[ -z "\${STUB_ERR:-}" ] || printf '%s\\n' "\$STUB_ERR" >&2
+[ -z "\${STUB_OUT:-}" ] || printf '%s\\n' "\$STUB_OUT"
 exit "\${STUB_RC:-0}"
 STUB
   mkdir -p "$TEST_SKILL_DIR/run"
@@ -62,13 +67,13 @@ calls() { grep -c . "$CALLS" || true; }
 @test "each refusal is its own sentence and names the one command" {
   fetch_mode
   STUB_RC=1 STUB_ERR="agmsg: this machine was removed from the account; it will not sync again until it is approved again." entry testteam alice
-  like "${lines[0]}" "This machine was removed from your agmsg cloud*reapprove 'testteam'"
+  like "${lines[0]}" "This machine was removed from your agmsg cloud*Open the approval link below, then run: *reapprove 'testteam'*"
   STUB_RC=1 STUB_ERR="agmsg: this machine's approval expired from disuse; approve it again with: remote.sh reapprove <team>" entry testteam alice
-  like "${lines[0]}" "This machine was not used for 90 days*reapprove 'testteam'"
+  like "${lines[0]}" "This machine was not used for 90 days*Open the approval link below*reapprove 'testteam'*"
   STUB_RC=1 STUB_ERR="agmsg: this machine was signed in again elsewhere or reinstalled; this copy no longer syncs." entry testteam alice
-  like "${lines[0]}" "This machine was signed in again elsewhere*reapprove 'testteam'"
+  like "${lines[0]}" "This machine was signed in again elsewhere*Open the approval link below*reapprove 'testteam'*"
   STUB_RC=1 STUB_ERR="agmsg: this machine must be approved again on that server: remote.sh reapprove testteam" entry testteam alice
-  like "${lines[0]}" "This machine is not signed in yet.*reapprove 'testteam'*"
+  like "${lines[0]}" "This machine is not signed in yet. Open the approval link below*reapprove 'testteam'*"
   STUB_RC=1 STUB_ERR="agmsg: this machine is not approved for this team; run: remote.sh grant-add <team>" entry testteam alice
   like "${lines[0]}" "This machine is not allowed to use this team*grant-add 'testteam'"
 }
@@ -255,4 +260,44 @@ STUB
   PATH="$TEST_SKILL_DIR/shim:$PATH" run bash "$SCRIPTS/entry.sh" testteam alice
   like "${lines[0]}" "1 message waiting.*"
   like "${lines[0]}" "*I could not tell whether the read mark was sent."
+}
+
+@test "a state that needs an approval prints the sentence, then the link from one link-only run" {
+  fetch_mode
+  STUB_RC=1 STUB_ERR="agmsg: this machine was removed from the account; it will not sync again until it is approved again." \
+    STUB_LINK_OUT="  http://approve.example/device" entry testteam alice
+  like "${lines[0]}" "This machine was removed*"
+  like "${lines[1]}" "  http://approve.example/device"
+  [ "$(grep -c '^reapprove --link-only' "$CALLS")" -eq 1 ]
+}
+
+@test "no link run for not-allowed, too-old, unreachable or healthy" {
+  fetch_mode
+  STUB_RC=1 STUB_ERR="agmsg: this machine is not approved for this team; run: remote.sh grant-add <team>" entry testteam alice
+  STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
+  STUB_RC=7 STUB_ERR="agmsg: could not connect" entry testteam alice
+  STUB_OUT="queued here: 0." entry testteam alice
+  [ "$(grep -c '^reapprove' "$CALLS")" -eq 0 ]
+}
+
+@test "a link-only run that fails says so in one line and the command stays named" {
+  fetch_mode
+  STUB_RC=1 STUB_ERR="agmsg: this machine's approval expired from disuse" STUB_LINK_RC=1 \
+    STUB_LINK_ERR="agmsg: the server did not open an approval (HTTP 503); nothing was changed" entry testteam alice
+  like "${lines[0]}" "*reapprove 'testteam'*"
+  like "$output" "*I could not open an approval: the server did not open an approval (HTTP 503); nothing was changed*"
+}
+
+@test "every team that needs an approval gets its own link; nothing is remembered between runs" {
+  fetch_mode
+  printf 'fetch\nfrom-now\n' > "$TEST_SKILL_DIR/run/remote-sync.otherteam.mode"
+  bash "$SCRIPTS/join.sh" otherteam alice claude-code /tmp/project-a >/dev/null
+  export STUB_RC=1 STUB_ERR="agmsg: this machine was signed in again elsewhere or reinstalled" STUB_LINK_OUT="  http://approve.example/device"
+  entry testteam alice
+  entry otherteam alice
+  like "${lines[0]}" "*Open the approval link below*"
+  like "${lines[1]}" "  http://approve.example/device"
+  entry testteam alice
+  [ "$(grep -c '^reapprove --link-only' "$CALLS")" -eq 3 ]
+  [ ! -e "$TEST_SKILL_DIR/run/entry-approval-link" ]
 }
