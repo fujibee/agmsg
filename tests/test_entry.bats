@@ -23,6 +23,16 @@ fi
 [ -z "\${STUB_OUT:-}" ] || printf '%s\\n' "\$STUB_OUT"
 exit "\${STUB_RC:-0}"
 STUB
+  # The read mark goes out through remote-sync.sh read-flush (the read-state step alone), not
+  # through a second remote.sh round trip: stand it in and record its calls apart.
+  FLUSHES="$TEST_SKILL_DIR/stub-flush-calls"
+  : > "$FLUSHES"
+  cat > "$SCRIPTS/remote-sync.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$FLUSHES"
+[ -z "\${STUB_FLUSH_ERR:-}" ] || printf '%s\n' "\$STUB_FLUSH_ERR" >&2
+exit "\${STUB_FLUSH_RC:-0}"
+STUB
   mkdir -p "$TEST_SKILL_DIR/run"
 }
 
@@ -34,6 +44,7 @@ entry() { run bash "$SCRIPTS/entry.sh" "$@"; }
 like() { case "$1" in $2) return 0 ;; esac; return 1; }
 unlike() { case "$1" in $2) return 1 ;; esac; return 0; }
 calls() { grep -c . "$CALLS" || true; }
+flushes() { grep -c . "$FLUSHES" || true; }
 
 @test "a local team: one sentence, no round trip" {
   entry testteam alice
@@ -49,14 +60,15 @@ calls() { grep -c . "$CALLS" || true; }
   [ "$(calls)" -eq 1 ]
 }
 
-@test "mail waiting: the sentence comes first, then the inbox text, one round trip to look, one to send the read mark" {
+@test "mail waiting: the sentence comes first, then the inbox text, one round trip to look, one read-state upload for the read mark" {
   bash "$SCRIPTS/send.sh" testteam bob alice "hello there" >/dev/null
   fetch_mode
   STUB_OUT="queued here: 0." entry testteam alice
   [ "${lines[0]}" = "1 message waiting. The sender sees them as read." ]
   like "${lines[1]}" "1 new message(s):"
   like "$output" "*hello there*"
-  [ "$(calls)" -eq 2 ]
+  [ "$(calls)" -eq 1 ]
+  [ "$(flushes)" -eq 1 ]
 }
 
 @test "several teams: --many starts the sentence with the team" {
@@ -176,22 +188,16 @@ calls() { grep -c . "$CALLS" || true; }
   done
 }
 
-@test "mail read while the round trip for the read mark does not finish says so once, in the sentence" {
+@test "mail read while the upload of the read mark does not finish says so once, in the sentence" {
   bash "$SCRIPTS/send.sh" testteam bob alice "hello there" >/dev/null
   fetch_mode
-  # first round answers; the mark round (the second call) times out
-  cat > "$SCRIPTS/remote.sh" <<STUB
-#!/usr/bin/env bash
-n=\$(grep -c . "$CALLS" || true)
-printf '%s\n' "\$*" >> "$CALLS"
-if [ "\$n" -eq 0 ]; then echo "queued here: 0."; exit 0; fi
-echo "timed out" >&2; exit 14
-STUB
-  entry testteam alice
+  # the look answers; the read-state upload times out
+  STUB_OUT="queued here: 0." STUB_FLUSH_RC=14 STUB_FLUSH_ERR="timed out" entry testteam alice
   like "${lines[0]}" "1 message waiting. Read here, not confirmed to the sender yet; it is sent at the next check."
   like "$output" "*hello there*"
   [ "$(printf '%s\n' "$output" | grep -c 'not confirmed')" -eq 1 ]
-  [ "$(calls)" -eq 2 ]
+  [ "$(calls)" -eq 1 ]
+  [ "$(flushes)" -eq 1 ]
 }
 
 @test "mail read after a lookup that failed does not repeat the failing round" {
@@ -200,6 +206,8 @@ STUB
   STUB_RC=7 STUB_ERR="agmsg: could not connect" entry testteam alice
   like "${lines[0]}" "I could not check: could not connect. This machine had 1 message waiting."
   [ "$(calls)" -eq 1 ]
+  # The look already failed: the read mark does not try the server again either.
+  [ "$(flushes)" -eq 0 ]
 }
 
 @test "a local mark failure is said, not 'the sender sees them as read'" {
