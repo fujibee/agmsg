@@ -25,7 +25,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLivenessRecord } from "./heartbeat.mjs";
 
-export function waitViaDaemon({ socketPath, team, member, seconds, session, check = false, connectMs = 3000, extraMs = 10000 }) {
+export function waitViaDaemon({ socketPath, team, member, seconds, session, check = false, serverBound = false, connectMs = 3000, extraMs = 10000 }) {
   return new Promise((resolve) => {
     let finished = false;
     let helloDone = false;
@@ -56,6 +56,10 @@ export function waitViaDaemon({ socketPath, team, member, seconds, session, chec
         if (!helloDone) {
           if (msg?.type !== "hello_ok") return done({ type: "unavailable", reason: msg?.reason ?? "agmsgd refused the agent role" });
           helloDone = true;
+          // A team with a server binding waits only on an agmsgd that answers it from sync rounds
+          // (hello_ok.wait_server). An older agmsgd reads only the local store, and its "nothing"
+          // would not be true for such a team: the ordinary check is used instead.
+          if (serverBound && !check && msg.wait_server !== true) return done({ type: "server_synced" });
           clearTimeout(timer);
           timer = setTimeout(() => fail("agmsgd did not answer the wait"), seconds * 1000 + extraMs);
           // check: one plain `check` instead of a wait. Used by a plain inbox on an always-on
@@ -116,12 +120,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let result;
   if (!installRoot || !team || !member || !Number.isInteger(seconds) || seconds <= 0 || seconds > 3600) {
     result = { type: "unavailable", reason: "usage: agent-wait-client.mjs <installRoot> <team> <member> <seconds 1..3600> [session]" };
-  } else if (!check && hasServerBinding(installRoot, team)) {
-    result = { type: "server_synced" };
   } else {
     const socketPath = ownerSocket(installRoot);
     result = socketPath
-      ? await waitViaDaemon({ socketPath, team, member, seconds, session, check })
+      ? await waitViaDaemon({ socketPath, team, member, seconds, session, check, serverBound: hasServerBinding(installRoot, team) })
       : { type: "unavailable", reason: "agmsgd is not running" };
   }
   process.stdout.write(JSON.stringify(result) + "\n");

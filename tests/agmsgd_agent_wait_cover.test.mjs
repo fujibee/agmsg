@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createServerAwareWait } from "../scripts/daemon/agent-wait-cover.mjs";
+import { createWaitRegistry, PENDING } from "../scripts/daemon/agent-wait.mjs";
+
+const NOTHING = { type: "nothing", checked_at: "2026-12-24T10:00:00Z" };
+const MESSAGES = { type: "messages", messages: [{ id: "m1", body: "x" }] };
+
+function fakeSync({ rounds = () => ({ ok: false, reason: "no completed sync round on record yet" }) } = {}) {
+  const holds = [];
+  return { holds, holdEngine: (team) => { holds.push(`hold ${team}`); return () => holds.push(`release ${team}`); }, roundSince: (team, sinceMs) => rounds(team, sinceMs) };
+}
+
+test("a team with no server binding is answered exactly as the plain check does, and holds nothing", async () => {
+  const sync = fakeSync();
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => false, sync: () => sync });
+  assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), NOTHING);
+  assert.equal(w.hold("t", "m"), null);
+  assert.deepEqual(sync.holds, []);
+});
+
+test("a server-bound team: nothing is pending until a round that began after the question has completed", async () => {
+  let covered = false;
+  const sync = fakeSync({ rounds: (_t, since) => (covered ? { ok: true, since } : { ok: false, reason: "no completed sync round on record yet" }) });
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => sync });
+  assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), { type: "pending", reason: "no completed sync round on record yet" });
+  covered = true;
+  assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), NOTHING);
+});
+
+test("the round is asked about from the time of the question", async () => {
+  let asked = null;
+  const sync = fakeSync({ rounds: (_t, since) => { asked = since; return { ok: true }; } });
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => sync });
+  await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00.000Z" });
+  assert.equal(asked, Date.parse("2026-12-24T10:00:00.000Z"));
+});
+
+test("a server-bound team: cached messages are answered at once but marked stale until a round has covered them", async () => {
+  let covered = false;
+  const sync = fakeSync({ rounds: () => (covered ? { ok: true } : { ok: false, reason: "r" }) });
+  const w = createServerAwareWait({ check: async () => MESSAGES, isServerBound: () => true, sync: () => sync });
+  assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), { ...MESSAGES, stale: true });
+  covered = true;
+  assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), MESSAGES);
+});
+
+test("a check that could not run is passed through, never turned into nothing or pending", async () => {
+  const failed = { type: "could_not_check", reason: "storage is jsonl" };
+  const w = createServerAwareWait({ check: async () => failed, isServerBound: () => true, sync: () => fakeSync() });
+  assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), failed);
+});
+
+test("no sync supervisor at all means no covering round: pending, never nothing", async () => {
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => null });
+  const r = await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" });
+  assert.equal(r.type, "pending");
+  assert.equal(w.hold("t", "m"), null);
+});
+
+test("hold keeps the engine of a server-bound team for as long as the wait is open", () => {
+  const sync = fakeSync();
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => sync });
+  const release = w.hold("t", "m");
+  release();
+  assert.deepEqual(sync.holds, ["hold t", "release t"]);
+});
+
+// The whole chain through the real registry: an engine that never completes a round ends the wait
+// with could_not_check; a round that began before the wait and ended after it does not count.
+function clock() {
+  let t = 1_000_000;
+  return { now: () => t, isoNow: () => new Date(t).toISOString(), sleep: async (ms) => { t += ms; await Promise.resolve(); }, at: () => t };
+}
+function fakeCtx() {
+  const answers = [];
+  const ctx = { closed: false, respond: (o) => answers.push(o), onClose() { return () => {}; } };
+  return { ctx, answers };
+}
+const until = async (fn) => { for (let i = 0; i < 400 && !fn(); i += 1) await new Promise((r) => setImmediate(r)); assert.ok(fn(), "condition"); };
+
+test("through the registry: an engine that never completes a round ends the wait with could_not_check, not nothing", async () => {
+  const c = clock();
+  const sync = fakeSync();
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => sync });
+  const reg = createWaitRegistry({ ...c, pollMs: 1000, check: w.check, hold: w.hold });
+  const { ctx, answers } = fakeCtx();
+  assert.equal(await reg.onWait({ team: "t", member: "m", timeout_ms: 20_000 }, ctx), PENDING);
+  await until(() => answers.length === 1);
+  assert.equal(answers[0].type, "could_not_check");
+  assert.match(answers[0].reason, /no completed sync round/);
+  assert.deepEqual(sync.holds, ["hold t", "release t"]);
+});
+
+test("through the registry: a round that began before the wait and ended after it gives could_not_check", async () => {
+  const c = clock();
+  // The only round on record began 3 s before the question and ended 1 s after it.
+  const askedAt = c.at();
+  const sync = fakeSync({ rounds: (_t, since) => (askedAt - 3000 >= since ? { ok: true } : { ok: false, reason: "the last completed round began before the question" }) });
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => sync });
+  const reg = createWaitRegistry({ ...c, pollMs: 1000, check: w.check, hold: w.hold });
+  const { ctx, answers } = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 10_000 }, ctx);
+  await until(() => answers.length === 1);
+  assert.equal(answers[0].type, "could_not_check");
+  assert.match(answers[0].reason, /began before the question/);
+});
+
+test("through the registry: a round that begins after the question and completes lets the wait say nothing", async () => {
+  const c = clock();
+  let completedAfter = false;
+  let calls = 0;
+  const sync = fakeSync({ rounds: () => (++calls > 3 || completedAfter ? { ok: true } : { ok: false, reason: "no completed sync round on record yet" }) });
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => sync });
+  const reg = createWaitRegistry({ ...c, pollMs: 1000, check: w.check, hold: w.hold });
+  const { ctx, answers } = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 10_000 }, ctx);
+  await until(() => answers.length === 1);
+  assert.equal(answers[0].type, "nothing");
+});

@@ -36,6 +36,8 @@ import { homedir } from "node:os";
 import { createCheckHandler, createCheckRequestHandler } from "./agent-check.mjs";
 import { createShownHandler, createShownRequestHandler } from "./agent-shown.mjs";
 import { createWaitRegistry } from "./agent-wait.mjs";
+import { createServerAwareWait } from "./agent-wait-cover.mjs";
+import { hasServerBinding } from "./agent-wait-client.mjs";
 
 import { withDeadline, PollDeadlineError, CHANNEL_DEADLINE_MS, CYCLE_DEADLINE_MS, STOP_DEADLINE_MS } from './poll-deadline.mjs';
 
@@ -256,7 +258,11 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
   const readTeamConfig = readTeamConfigJson(teamsDir, configPath);
   const check = createCheckHandler({ storageDir, readTeamConfig });
   const shown = createShownHandler({ storageDir, readTeamConfig });
-  const waits = createWaitRegistry({ check });
+  // A wait on a server-bound team needs sync rounds: the sync supervisor (one of the channels) keeps
+  // that team's engine running while a wait is open and says whether a round began after the question.
+  const syncHook = () => channelHooks.find((hook) => hook.name === "sync") ?? null;
+  const serverAware = createServerAwareWait({ check, isServerBound: (team) => hasServerBinding(installRoot, team), sync: syncHook });
+  const waits = createWaitRegistry({ check: serverAware.check, hold: serverAware.hold });
 
   async function doStop(reason) {
     if (stopping) return;
@@ -307,6 +313,8 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
         return out;
       },
       onStatus: async () => classify({ owner: { gen, state: "ready", version }, intent: {}, alive: true, reachable: true }),
+      // wait_server: a wait on a server-bound team is answered from sync rounds (agent-wait-cover.mjs).
+      agentFeatures: { wait_server: true },
       requests: {
         check: createCheckRequestHandler({ check, waits }),
         shown: createShownRequestHandler({ shown }),

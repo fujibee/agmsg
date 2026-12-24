@@ -14,7 +14,7 @@ import { waitViaDaemon, hasServerBinding } from "../scripts/daemon/agent-wait-cl
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 // A real control server on a real socket, a real sqlite store, the real check.
-async function rig({ withRequests = true } = {}) {
+async function rig({ withRequests = true, features = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agmsgd-wait-e2e-"));
   writeFileSync(join(dir, "config.json"), JSON.stringify({ storage: "sqlite" }));
   const db = new DatabaseSync(join(dir, "messages.db"));
@@ -32,6 +32,7 @@ async function rig({ withRequests = true } = {}) {
   const handlers = {
     onStop: async () => ({}),
     onStatus: async () => ({}),
+    ...(features ? { agentFeatures: features } : {}),
     ...(withRequests ? { requests: { check: createCheckRequestHandler({ check, waits }), wait: waits.onWait } } : {}),
   };
   const socketPath = join(dir, "c.sock");
@@ -221,4 +222,20 @@ test("a check that agmsgd receives and closes on without a reply is failed; a wa
     assert.equal((await waitViaDaemon({ socketPath, team: "t", member: "me", seconds: 1, check: true })).type, "failed");
     assert.equal((await waitViaDaemon({ socketPath, team: "t", member: "me", seconds: 1 })).type, "ended");
   } finally { server.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a server-bound team waits only on an agmsgd that says it answers from sync rounds (hello_ok.wait_server)", async () => {
+  const old = await rig();
+  try {
+    const result = await waitViaDaemon({ socketPath: old.socketPath, team: "t", member: "me", seconds: 1, serverBound: true });
+    assert.deepEqual(result, { type: "server_synced" });
+  } finally { await old.close(); }
+  const current = await rig({ features: { wait_server: true } });
+  try {
+    const result = await waitViaDaemon({ socketPath: current.socketPath, team: "t", member: "me", seconds: 1, serverBound: true });
+    assert.equal(result.type, "nothing");
+    // A team without a binding is not affected by the capability either way.
+    const local = await waitViaDaemon({ socketPath: current.socketPath, team: "t", member: "me", seconds: 1 });
+    assert.equal(local.type, "nothing");
+  } finally { await current.close(); }
 });
