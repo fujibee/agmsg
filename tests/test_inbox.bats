@@ -874,3 +874,14 @@ EOF
   [[ "$output" == *"agmsg: not checked with the server yet; these are the messages already on this machine."* ]]
   [[ "$output" != *" UTC"* ]]
 }
+
+@test "inbox --wait on a team that syncs on demand still asks agmsgd to wait, it does not fall back before asking" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'fetch\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  wait_stub '{"type":"nothing","checked_at":"2026-12-24T09:59:50.000Z"}' ''
+  run env AGMSG_INBOX_SKIP_FETCH=1 PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  [ -e "$TEST_SKILL_DIR/stub-args" ]
+  grep -q "testteam bob 5" "$TEST_SKILL_DIR/stub-args"
+  [[ "$output" != *"not available for a team that syncs from a server"* ]]
+}

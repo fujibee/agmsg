@@ -92,13 +92,9 @@ fi
 # agmsgd, an old one, or no node: returns 1 quietly and the caller's plain "nothing new" stands.
 _agmsg_wait_for_message() {
   [ -n "$WAIT_SECONDS" ] && [ "$QUIET" != true ] || return 1
-  # A team that syncs from a server: agmsgd's wait reads only this machine's store, so a message
-  # sent during the wait would never arrive and the wait would end with a false "nothing". Until
-  # the wait can cover the server, this is the ordinary check, said in one line.
-  if [ "$_agmsg_on_demand" = true ]; then
-    echo "agmsg: waiting for a message is not available for a team that syncs from a server yet; this is the ordinary check."
-    return 1
-  fi
+  # A team that syncs on demand is waited on like any other: agmsgd holds the team's sync engine for
+  # the wait and answers nothing only after a round that began after the question. An agmsgd that
+  # cannot do that says so at its hello (server_synced below) and this is the ordinary check.
   local secs="$WAIT_SECONDS" node_path result kind reason
   if [ "$secs" = default ]; then secs="$("$SCRIPT_DIR/config.sh" get delivery.agent.wait_seconds 600 2>/dev/null || echo 600)"; fi
   case "$secs" in ''|*[!0-9]*) echo "agmsg: --wait takes a whole number of seconds" >&2; return 1 ;; esac
