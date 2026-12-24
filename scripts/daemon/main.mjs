@@ -11,6 +11,7 @@
 // channelHooks are polled from the daemon's single event loop and stopped
 // before the control socket closes.
 
+import { createDeliverHandler } from "./deliver.mjs";
 import { takeOwnership, markReady, markStopping, revertToNone, stopNormally } from "./owner.mjs";
 import { createControlServer } from "./control.mjs";
 import { captureWatchState, watchForDrift } from "./lifecycle.mjs";
@@ -259,6 +260,10 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
         return out;
       },
       onStatus: async () => classify({ owner: { gen, state: "ready", version }, intent: {}, alive: true, reachable: true }),
+      // Agent-role requests (always-on hosts): one handler per request type.
+      requests: {
+        deliver: createDeliverHandler({ installRoot }),
+      },
     },
   });
   db = started.db ?? db;

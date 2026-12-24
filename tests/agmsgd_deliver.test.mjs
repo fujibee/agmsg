@@ -116,3 +116,19 @@ test("agent client: no socket, or no answer in time, is exit 11", async () => {
   const silent = await agmsgd(step => step === 0 ? { type: "hello_ok" } : null);
   try { assert.equal((await requestAgent(silent.path, req(), 300)).code, 11); } finally { silent.close(); }
 });
+
+import { createControlServer } from "../scripts/daemon/control.mjs";
+
+test("deliver over the agent role: hello, one deliver request, one answer; an oversize request cuts the connection", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agmsgd-deliver-ctl-"));
+  const path = join(dir, "c.sock");
+  const deliver = createDeliverHandler({ installRoot: "/r", spawnProcess: fakeSpawn(`{"type":"delivered","id":"${ID}","server_seq":3}`, []) });
+  const handle = await createControlServer(path, { onStop: async () => ({}), onStatus: async () => ({}), requests: { deliver } });
+  try {
+    const r = await requestAgent(path, req(), 2000);
+    assert.equal(r.code, 0);
+    assert.deepEqual(JSON.parse(r.line), { type: "delivered", id: ID, server_seq: 3 });
+    const big = await requestAgent(path, req({ pad: "x".repeat(1024 * 1024 + 10) }), 2000);
+    assert.equal(big.code, 11);
+  } finally { await handle.close(); rmSync(dir, { recursive: true, force: true }); }
+});
