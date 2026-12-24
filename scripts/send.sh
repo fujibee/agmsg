@@ -187,14 +187,14 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
   case "$FROM$MSG_ID" in *[!A-Za-z0-9._-]*) _agmsg_plain=0 ;; *) _agmsg_plain=1 ;; esac
   if [ "$_agmsg_plain" = 1 ] && agmsg_unattended_host && [ -r "$SCRIPT_DIR/internal/agent-request.mjs" ] && command -v node >/dev/null 2>&1; then
     _agmsg_ans="$(node "$SCRIPT_DIR/internal/agent-request.mjs" "$SCRIPT_DIR/.." "$((_agmsg_total * 1000))" \
-      "{\"type\":\"deliver\",\"team\":\"$TEAM\",\"member\":\"$FROM\",\"id\":\"$MSG_ID\",\"timeout_ms\":$((_agmsg_total * 1000))}" 2>/dev/null </dev/null)" && _agmsg_ans_rc=0 || _agmsg_ans_rc=$?
+      "{\"type\":\"deliver\",\"team\":\"$TEAM\",\"member\":\"$FROM\",\"id\":\"$MSG_ID\",\"timeout_ms\":$(( (_agmsg_total > 3 ? _agmsg_total - 2 : 1) * 1000 ))}" 2>/dev/null </dev/null)" && _agmsg_ans_rc=0 || _agmsg_ans_rc=$?
     if [ "$_agmsg_ans_rc" -eq 0 ] && [[ "$_agmsg_ans" == *"\"id\":\"$MSG_ID\""* ]]; then
       case "$_agmsg_ans" in
         '{"type":"delivered"'*) _agmsg_by_agmsgd=yes ;;
         '{"type":"queued"'*) _agmsg_by_agmsgd=no ;;
-        '{"type":"unknown"'*) _agmsg_by_agmsgd=failed ;;
+        '{"type":"unknown"'*) _agmsg_by_agmsgd=lookup ;;   # the store's own lookup below says the truth
       esac
-      if [ "$_agmsg_by_agmsgd" = no ]; then
+      if [ "$_agmsg_by_agmsgd" = no ] || [ "$_agmsg_by_agmsgd" = lookup ]; then
         AGMSG_FETCH_REASON=""
         [[ "$_agmsg_ans" =~ \"reason\":\"([^\"]*)\" ]] && AGMSG_FETCH_REASON="${BASH_REMATCH[1]}"
         _agmsg_round_ok=1
@@ -204,7 +204,13 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
   if [ "$_agmsg_by_agmsgd" = 0 ]; then
     # Same id, looked up before anything is said: agmsgd may have taken it before the answer was lost.
     _agmsg_left=$((_agmsg_total - (SECONDS - _agmsg_t0)))
-    if [ "$_agmsg_left" -ge 1 ]; then
+    _agmsg_pre=none
+    if [ "${_agmsg_ans_rc:-0}" -ne 0 ] && declare -F storage_sync_message_on_server >/dev/null 2>&1; then
+      _agmsg_pre="$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" || _agmsg_pre=none
+    fi
+    if [ "$_agmsg_pre" = yes ]; then
+      :   # agmsgd took it before its answer was lost: no second round trip
+    elif [ "$_agmsg_left" -ge 1 ]; then
       agmsg_fetch_round "$TEAM" "$_agmsg_left" || _agmsg_round_ok=$?
     else
       AGMSG_FETCH_REASON="agmsgd did not answer in time"; _agmsg_round_ok=1

@@ -5146,10 +5146,17 @@ STUB
   grep -qF "Stored for bob in team testteam: queued on this machine, not sent yet: server unreachable" <<<"$output"
   [ "$(pushed_with "agmsgd says queued")" -eq 0 ]
   _agent_stub 0 "'{\"type\":\"unknown\",\"id\":\"@ID@\",\"reason\":\"x\"}'"
-  run bash "$SCRIPTS/send.sh" testteam alice bob "agmsgd says unknown"
+  # An unknown answer is settled by this machine's own record of the id: unreadable stays unknown.
+  run bash "$SCRIPTS/remote.sh" fetch testteam   # the store gets its sync table
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/send.sh" testteam alice bob "agmsgd says unknown"
   grep -qF "whether the server has it is unknown" <<<"$output"
   refute grep -qF "(on the server)" <<<"$output"
   [ "$(pushed_with "agmsgd says unknown")" -eq 0 ]
+  # Readable and not acknowledged: queued, with agmsgd's reason, no second round trip.
+  run bash "$SCRIPTS/send.sh" testteam alice bob "agmsgd unknown, not on server"
+  grep -qF "queued on this machine, not sent yet: x" <<<"$output"
+  [ "$(pushed_with "agmsgd unknown, not on server")" -eq 0 ]
 }
 
 @test "send on an always-on host: an old agmsgd, none running, or an answer for another id runs today's round trip" {
@@ -5166,6 +5173,24 @@ STUB
   run bash "$SCRIPTS/send.sh" testteam alice bob "other id"
   grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
   [ "$(pushed_with "other id")" -eq 1 ]
+}
+
+@test "send on an always-on host: a lost answer for an id the server already took starts no round trip" {
+  fetch_team
+  _dot_backup_fixture
+  # The stand-in takes the message to the server itself, then loses its answer (exit 11).
+  cat > "$SCRIPTS/internal/agent-request.mjs" <<STUB
+import { execFileSync } from "node:child_process";
+const m = JSON.parse(process.argv[4]);
+execFileSync("bash", ["$SCRIPTS/internal/deliver-one.sh", m.team, m.id, "10"]);
+process.exit(11);
+STUB
+  # Any round trip started after that would call remote.sh fetch: make that visible.
+  mv "$SCRIPTS/remote.sh" "$SCRIPTS/remote.real.sh"
+  printf '#!/bin/bash\necho "$*" >> "%s/rounds.log"\nexec bash "%s/remote.real.sh" "$@"\n' "$BATS_TEST_TMPDIR" "$SCRIPTS" > "$SCRIPTS/remote.sh"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "answer lost"
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  [ "$(grep -c fetch "$BATS_TEST_TMPDIR/rounds.log")" -eq 1 ]
 }
 
 @test "send on a PC never asks agmsgd to deliver" {
