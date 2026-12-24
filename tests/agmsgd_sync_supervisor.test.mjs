@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -429,4 +429,19 @@ test('a mode switch or a disconnect that happens while a start waits for the loc
   rmSync(lockDir, { recursive: true, force: true });
   await polling;
   assert.equal(h.spawned.length, 0);
+});
+
+test('an engine that ends with a stated error: status shows that line; a line with a URL or a secret-shaped word is not copied', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  const log = path.join(h.root, 'run', 'remote-sync.alpha.log');
+  appendFileSync(log, 'connected team selected age-v1 but its authenticated sync configuration is missing\n');
+  h.spawned[0].child.die(1);
+  assert.match(h.state().reason, /exit 1\): connected team selected age-v1 but its authenticated sync configuration is missing; again in 5s/);
+  h.advance(10_000);
+  await h.supervisor.pollOnce();
+  appendFileSync(log, `could not reach ${SECRET_ENDPOINT}\n`);
+  h.spawned[1].child.die(1);
+  assert.doesNotMatch(h.state().reason, /could not reach|:\/\//);
+  assert.match(h.state().reason, /exit 1\); again in/);
 });

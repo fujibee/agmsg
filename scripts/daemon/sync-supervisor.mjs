@@ -138,6 +138,19 @@ export function classifyRefusal(refusal) {
   return { state: "refused", reason: `the server answered ${said || "an answer this client does not name"}` };
 }
 
+// The last line an engine said on its own, for a status that would otherwise only read "the engine
+// ended". Only plain, short text is taken: a line with a URL, a secret-shaped word or a control
+// character is shown as nothing, never copied (the log may hold what a server said).
+export function lastEngineSaying(logPath) {
+  let text = "";
+  try { text = readFileSync(logPath, "utf8").slice(-4096); } catch { return ""; }
+  const lines = text.split(/\r?\n/u).map((l) => l.trim()).filter((l) => l && !l.startsWith("{"));
+  const line = lines.at(-1) ?? "";
+  if (line.length === 0 || line.length > 200) return "";
+  if (/[\u0000-\u001f\u007f]|:\/\/|agsy|secret|token|bearer|authorization/iu.test(line)) return "";
+  return line;
+}
+
 export function createSyncSupervisor({
   installRoot,
   now = Date.now,
@@ -388,7 +401,8 @@ export function createSyncSupervisor({
     entry.failures += 1;
     const delay = backoff(entry.failures);
     entry.nextRetryAt = now() + delay;
-    setState(entry, "backoff", `the engine ended (${signal ? `signal ${signal}` : `exit ${code}`}); again in ${Math.round(delay / 1000)}s`);
+    const said = lastEngineSaying(logfileOf(entry.team));
+    setState(entry, "backoff", `the engine ended (${signal ? `signal ${signal}` : `exit ${code}`})${said ? `: ${said}` : ""}; again in ${Math.round(delay / 1000)}s`);
   }
 
   // Asks the engine to end, once: the deadline for a kill is set by the first request
