@@ -7,9 +7,10 @@
 //
 // AGMSG_SYNC_CONNECTION_DIR (or SKILL_DIR) must be set in the environment, the same as every
 // other command here that reaches the network through remote-sync.mjs's bearer-token path.
-import { closeSync, createReadStream, openSync, readFileSync } from "node:fs";
+import { closeSync, createReadStream, openSync, readFileSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { apiOriginOf, infoFor } from "./device-token.mjs";
 import { keyFileMaterial } from "./key-file.mjs";
 import { requestUnbound } from "./remote-sync.mjs";
@@ -29,10 +30,10 @@ function refuse(message) {
 // Checked once, before the reset request is even sent (hasControllingTty), so a run with no
 // terminal refuses before anything is posted, a browser is opened, or a poll starts -- not only
 // at the moment the short code would otherwise be shown.
-export function hasControllingTty() {
+export function hasControllingTty({ openTty = openSync } = {}) {
   let fd;
   try {
-    fd = openSync("/dev/tty", "r+");
+    fd = openTty("/dev/tty", "r+");
   } catch {
     return false;
   }
@@ -47,7 +48,9 @@ async function confirmFromTty(promptText) {
   } catch {
     throw new Error("this needs a terminal to confirm the short code; refusing to read from a pipe, a file, or an argument");
   }
-  process.stderr.write(promptText);
+  // Prompt AND the read go to the same terminal handle: writing the prompt to stderr instead
+  // means a person whose stderr is redirected to a file sees nothing and the read waits forever.
+  writeSync(fd, promptText);
   const input = createReadStream(null, { fd, autoClose: true });
   const rl = createInterface({ input, terminal: true });
   try {
@@ -58,19 +61,35 @@ async function confirmFromTty(promptText) {
   }
 }
 
-// Opens the fragment URL in whatever the platform's own command is. Always attempted,
-// independent of --print-link, which only controls whether the link is also printed.
-function openBrowser(url) {
-  const platform = process.platform;
-  const [cmd, args] = platform === "darwin" ? ["open", [url]]
-    : platform === "win32" ? ["cmd", ["/c", "start", "", url]]
-    : ["xdg-open", [url]];
+// The platform's own way to open a URL in the default browser, as an argv (importable and
+// testable with no network and no real spawn). On win32 this is deliberately NOT `cmd /c start`:
+// cmd parses `&` as a command separator, so a fragment URL's `#r=<id>&n=<nonce>` would open the
+// page with no nonce at all and run "n=<nonce>" as a second, failing command -- putting the
+// nonce into a visible error line. rundll32's url handler takes the whole string as one argument
+// and never parses it.
+export function openerArgvFor(platform, url) {
+  if (platform === "darwin") return ["open", [url]];
+  if (platform === "win32") return ["rundll32", ["url.dll,FileProtocolHandler", url]];
+  return ["xdg-open", [url]];
+}
+
+export function resetUrlFor(origin, requestId, nonceB64url) {
+  return `${origin}/reset#r=${encodeURIComponent(requestId)}&n=${nonceB64url}`;
+}
+
+// Opens the fragment URL. Always attempted, independent of --print-link, which only controls
+// whether the link is also printed. Resolves true only once the opener process itself has exited
+// 0 -- a spawn that starts and then fails (no display reachable, as over a bare SSH session) must
+// not be read as "opened", or the only trace of the link is a message nobody asked for.
+export function openBrowser(url, { platform = process.platform, spawnFn = spawn } = {}) {
+  const [cmd, args] = openerArgvFor(platform, url);
   return new Promise((resolve) => {
+    let child;
     try {
-      const child = spawn(cmd, args, { stdio: "ignore", detached: true });
-      child.on("error", () => resolve(false));
-      child.on("spawn", () => { child.unref(); resolve(true); });
-    } catch { resolve(false); }
+      child = spawnFn(cmd, args, { stdio: "ignore" });
+    } catch { resolve(false); return; }
+    child.on("error", () => resolve(false));
+    child.on("exit", (code) => resolve(code === 0));
   });
 }
 
@@ -143,7 +162,7 @@ async function main() {
       getJson: (path) => requestUnbound(apiBinding, path, { method: "GET" }),
       waitMs: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       openLink: async ({ requestId, nonceB64url }) => {
-        const url = `${origin.origin}/reset#r=${encodeURIComponent(requestId)}&n=${nonceB64url}`;
+        const url = resetUrlFor(origin.origin, requestId, nonceB64url);
         if (printLink) process.stderr.write(`Open this link to continue: ${url}\n`);
         const opened = await openBrowser(url);
         if (!opened) {
@@ -167,4 +186,7 @@ async function main() {
   process.stdout.write(`account key renewed to version ${result.version} (${accountKeyShortCode(result.pub)})\n`);
 }
 
-main();
+// Run only when executed directly (remote.sh invokes this as `node account-key-new-lock-cli.mjs
+// ...`), not when the test suite imports it to exercise the functions above without a network,
+// a browser, or a terminal.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) main();
