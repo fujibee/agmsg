@@ -207,22 +207,28 @@ function sweepStale(path) {
 // Removing an aged lock is itself serialized by a second lock (the break lock, taken the same way),
 // and the lock is looked at again under it: only the very file that was judged aged is removed.
 // A fresh lock a faster waiter has just taken is never removed, and no lock name is ever free
-// while somebody holds it. (A holder that works longer than the bound is treated as dead; the
-// revision check inside the lock still refuses its second writer.)
+// while somebody holds it. A holder that works longer than the bound is treated as dead and its
+// lock is removed; its commit then finds its token gone (owns() is false) and is refused, see
+// replaceKeyFile. The check and the rename are separate steps, so this is a fence, not a proof:
+// an eviction needs the holder to stall for the whole bound inside that gap.
 function breakStale(path, lock, seen) {
   const breaker = `${lock}.break`;
   let staged;
-  try { staged = stageAndSync(path, "break\n"); } catch { return; }
+  try { staged = stageAndSync(path, "break\n"); } catch { return false; }
   try {
     try { linkSync(staged.staged, breaker); } catch (error) {
-      if (error.code !== "EEXIST") return;
+      if (error.code !== "EEXIST") return false;
       try { if (Date.now() - statSync(breaker).mtimeMs > LOCK_STALE_MS) unlinkSync(breaker); } catch { /* gone */ }
-      return;
+      return false;
     }
     try {
       const now = statSync(lock);
-      if (now.ino === seen.ino && now.dev === seen.dev && Date.now() - now.mtimeMs > LOCK_STALE_MS) unlinkSync(lock);
-    } catch { /* already gone */ }
+      if (now.ino === seen.ino && now.dev === seen.dev && Date.now() - now.mtimeMs > LOCK_STALE_MS) {
+        unlinkSync(lock);
+        return true;
+      }
+      return false;
+    } catch (error) { return error.code === "ENOENT"; }
     finally { try { unlinkSync(breaker); } catch { /* gone */ } }
   } finally { rmSync(staged.scratch, { recursive: true, force: true }); }
 }
@@ -247,8 +253,8 @@ function withLock(path, work) {
         const seen = statSync(lock);
         if (Date.now() - seen.mtimeMs > LOCK_STALE_MS) {
           if (!seen.isFile()) throw Object.assign(new Error("lock is not a file"), { code: "ENOTFILE" });
-          breakStale(path, lock, seen);
-          continue;
+          // Only a removal that happened retries at once; every failed attempt waits and meets the deadline.
+          if (breakStale(path, lock, seen)) continue;
         }
       } catch (error) {
         // The lock vanished between the link and the look: try again at once. Any other error
@@ -259,7 +265,8 @@ function withLock(path, work) {
       sleepMs(25);
     }
     // Released only when it is still this writer's own lock (its token inside).
-    try { return work(); } finally {
+    const owns = () => { try { return readFileSync(lock, "utf8") === token; } catch { return false; } };
+    try { return work(owns); } finally {
       try { if (readFileSync(lock, "utf8") === token) unlinkSync(lock); } catch { /* already gone or not ours */ }
     }
   } finally { rmSync(scratch, { recursive: true, force: true }); }
@@ -295,7 +302,7 @@ export function createKeyFile(path, { agent = null, org = null } = {}) {
 // revision is still `expectedRevision`. A stale writer is refused and the file stays as it was.
 export function replaceKeyFile(path, expectedRevision, change) {
   if (!readKeyFile(path)) refuse("missing", "there is no key file at the given place");
-  return withLock(path, () => {
+  return withLock(path, (owns) => {
     const current = readKeyFile(path);
     if (!current) refuse("missing", "there is no key file at the given place");
     if (current.revision !== expectedRevision) {
@@ -305,6 +312,10 @@ export function replaceKeyFile(path, expectedRevision, change) {
     change(next);
     next.revision = current.revision + 1;
     validate(next);
+    // Fence: a writer evicted while it worked (its lock aged out and was taken over) must not commit.
+    if (!owns() || readKeyFile(path)?.revision !== expectedRevision) {
+      refuse("stale", "a newer key file is there; read it again and retry. The file was left untouched");
+    }
     writeNew(path, next);
     const back = readKeyFile(path);
     if (!sameDoc(back, next)) refuse("readback", "the key file was written but did not read back the same");

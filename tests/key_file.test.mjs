@@ -254,11 +254,13 @@ test("a writer releases only its own lock: another writer's lock in its place is
   const t = place();
   try {
     createKeyFile(t.file);
-    replaceKeyFile(t.file, 1, () => {
-      // while this writer works, its lock is replaced by someone else's (as after a stale clear)
+    // while this writer works its lock is replaced by someone else's (as after an eviction): its
+    // commit is refused, and its release leaves the other lock alone
+    refused(() => replaceKeyFile(t.file, 1, () => {
       unlinkSync(`${t.file}.lock`);
       writeFileSync(`${t.file}.lock`, "someone-else\n");
-    });
+    }), "stale");
+    assert.equal(readKeyFile(t.file).revision, 1);
     assert.equal(readFileSync(`${t.file}.lock`, "utf8"), "someone-else\n");
   } finally { t.done(); }
 });
@@ -291,5 +293,37 @@ test("many writers meeting an aged lock at once lose no update and never hold it
     const doc = readKeyFile(t.file);
     assert.equal(Object.keys(doc.teams.t.keys).length, 6);
     assert.equal(doc.revision, 7);
+  } finally { t.done(); }
+});
+
+test("a break that cannot succeed (the break lock is held) ends at the deadline with busy, not a spin", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    writeFileSync(`${t.file}.lock`, "dead\n");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(`${t.file}.lock`, old, old);
+    writeFileSync(`${t.file}.lock.break`, "held\n");
+    const started = Date.now();
+    refused(() => replaceKeyFile(t.file, 1, () => {}), "busy");
+    const took = Date.now() - started;
+    assert.ok(took >= 4_000 && took < 15_000, `ended after ${took} ms`);
+    assert.equal(readKeyFile(t.file).revision, 1);
+  } finally { t.done(); }
+});
+
+test("a writer evicted while it works cannot overwrite the writer that took over", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    refused(() => replaceKeyFile(t.file, 1, (doc) => {
+      doc.agent = { org: "A", agent: "a" };
+      // While A works its lock ages out and B takes over: B's whole update lands (revision 2).
+      unlinkSync(`${t.file}.lock`);
+      replaceKeyFile(t.file, 1, (d) => { d.agent = { org: "B", agent: "b" }; });
+    }), "stale");
+    const doc = readKeyFile(t.file);
+    assert.equal(doc.revision, 2);
+    assert.deepEqual(doc.agent, { org: "B", agent: "b" });
   } finally { t.done(); }
 });
