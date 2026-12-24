@@ -5366,6 +5366,56 @@ test("pull bootstrap in fetch mode treats an incomplete read-state stream as a v
     line.includes("omitted a member frontier")), stderr.join(""));
 });
 
+test("pull bootstrap in fetch mode recovers a walkable member's gap on an older server that lists a non-walkable member too", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const otherId = "018f3f7e-0000-7000-8000-000000000011";
+  // Only `memberId` is in the pulled roster (seeded) and is this install's
+  // own local member -- `otherId` is listed on the server (a departed
+  // member, or one outside the pulled snapshot) but not walkable here.
+  // Without `unlisted-member-read-state`, the server answers for every
+  // LISTED member regardless of which ones this lookup cares about, so the
+  // stream legitimately carries a frontier for `otherId` too. The
+  // completeness check must not read that as "incomplete" just because the
+  // stream is bigger than the walkable set -- it must still recover the
+  // gap for the member it IS walkable for.
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { state, deps } = fetchGapWorld({
+    teamId, serverId, memberId, floor: 0, frontier: 5,
+    features: ["roster-snapshot"], // no unlisted-member-read-state: an older server
+  });
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+    ...deps,
+    requestCall: async (_cfg, path, init) => {
+      if (path === "/v1/members") {
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+          min_available_seq: "0", members_revision: "1",
+          members: [{ member_id: memberId, name: "agentA", registrations: [] },
+            { member_id: otherId, name: "agentB", registrations: [] }] };
+      }
+      if (path === "/v1/read-state/sync") {
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+          min_available_seq: "0", current_seq: "20",
+          items: [{ kind: "frontier", member_id: memberId, server_seq: "5" },
+            { kind: "frontier", member_id: otherId, server_seq: "8" }],
+          has_more: false, next_page_after: null };
+      }
+      return deps.requestCall(_cfg, path, init);
+    },
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  assert.ok(state.messagePaths.length > 0,
+    "the walkable member's own gap (frontier 5, from-now 20) must still be recovered");
+});
+
 test("pull bootstrap seeds from a roster snapshot even when retention has cut the mutation that is already in it", async () => {
   // min_available_seq "6" is AFTER the snapshot's own sequence "5" -- the
   // server has already dropped everything at or before 5, so a plain replay

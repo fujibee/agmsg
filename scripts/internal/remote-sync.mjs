@@ -5713,12 +5713,18 @@ async function committedReadPosition(config, memberIds, known, seededMemberIds, 
     if (!page.has_more) break;
     pageAfter = page.next_page_after;
   }
-  // Every member this call asked about (listed or negotiated-unlisted) must
-  // have been answered. The stream may carry more than that set when
-  // unlisted members were asked for (other machines' late joiners too), so
-  // only the per-member presence check applies in that case -- the same
-  // split `readStateCycle` makes.
-  if ((!askUnlisted && seenFrontiers.size !== readMembers.length) ||
+  // The size check is against the FULL listed roster (`members`), not the
+  // `readMembers` this call happens to care about: without
+  // `include_unlisted_members` the server answers for every listed member
+  // regardless of which ones this lookup is walkable for, exactly as
+  // `readStateCycle`'s own check (`members.length`) assumes. Comparing
+  // against the filtered `readMembers` instead made a perfectly complete
+  // stream from an older server -- one with a departed member, or a member
+  // outside the pulled snapshot, neither of them walkable here -- fail this
+  // check on every first pull. The presence check stays scoped to
+  // `readMembers`: those are the only members this call actually depends on
+  // an answer for.
+  if ((!askUnlisted && seenFrontiers.size !== members.length) ||
       readMembers.some((member) => !seenFrontiers.has(member.member_id))) {
     throw new Error("read-state stream omitted a member frontier");
   }
