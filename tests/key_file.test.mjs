@@ -80,7 +80,7 @@ test("a fresh lock is respected; a lock older than the bound is cleared by age o
     refused(() => replaceKeyFile(t.file, 1, () => {}), "busy");
     assert.equal(readKeyFile(t.file).revision, 1);
     // The same lock aged past the bound: cleared, the write goes through.
-    const old = new Date(Date.now() - 60_000);
+    const old = new Date(Date.now() - 120_000);
     utimesSync(`${t.file}.lock`, old, old);
     assert.equal(replaceKeyFile(t.file, 1, () => {}).revision, 2);
     assert.equal(existsSync(`${t.file}.lock`), false);
@@ -207,7 +207,7 @@ test("an aged lock that cannot be removed ends at the deadline with a refusal, n
     // A directory in the lock's place: it has an old mtime and unlink on it fails every time.
     mkdirSync(`${t.file}.lock`);
     writeFileSync(join(`${t.file}.lock`, "x"), "x");
-    const old = new Date(Date.now() - 60_000);
+    const old = new Date(Date.now() - 120_000);
     utimesSync(`${t.file}.lock`, old, old);
     const started = Date.now();
     refused(() => replaceKeyFile(t.file, 1, () => {}), "busy");
@@ -227,7 +227,7 @@ test("a scratch directory left by a dead writer is swept; a fresh one is left al
     writeFileSync(join(dir, ".agmsg-keys.json.stage.old", "k"), "copy");
     mkdirSync(join(dir, ".agmsg-keys.json.stage.new"));
     mkdirSync(join(dir, ".other.stage.old"));
-    const old = new Date(Date.now() - 60_000);
+    const old = new Date(Date.now() - 120_000);
     utimesSync(join(dir, ".agmsg-keys.json.stage.old"), old, old);
     utimesSync(join(dir, ".other.stage.old"), old, old);
     replaceKeyFile(t.file, 1, () => {});
@@ -242,7 +242,7 @@ test("two waiters that saw the same aged lock cannot both take it", () => {
   try {
     createKeyFile(t.file);
     writeFileSync(`${t.file}.lock`, "A\n");
-    const old = new Date(Date.now() - 60_000);
+    const old = new Date(Date.now() - 120_000);
     utimesSync(`${t.file}.lock`, old, old);
     // one writer clears the aged lock and writes; the lock it held is gone and nothing is left behind
     assert.equal(replaceKeyFile(t.file, 1, () => {}).revision, 2);
@@ -270,7 +270,7 @@ test("many writers meeting an aged lock at once lose no update and never hold it
   try {
     createKeyFile(t.file);
     writeFileSync(`${t.file}.lock`, "dead\n");
-    const old = new Date(Date.now() - 60_000);
+    const old = new Date(Date.now() - 120_000);
     utimesSync(`${t.file}.lock`, old, old);
     const body = `
       import { readKeyFile, replaceKeyFile } from ${JSON.stringify(new URL("../scripts/internal/key-file.mjs", import.meta.url).href)};
@@ -301,7 +301,7 @@ test("a break that cannot succeed (the break lock is held) ends at the deadline 
   try {
     createKeyFile(t.file);
     writeFileSync(`${t.file}.lock`, "dead\n");
-    const old = new Date(Date.now() - 60_000);
+    const old = new Date(Date.now() - 120_000);
     utimesSync(`${t.file}.lock`, old, old);
     writeFileSync(`${t.file}.lock.break`, "held\n");
     const started = Date.now();
@@ -339,5 +339,20 @@ test("a creator that was evicted before it wrote cannot overwrite the file anoth
     // a second creator, as an evicted one resuming would be, finds the file and never replaces it
     assert.deepEqual(createKeyFile(t.file), { created: false, revision: 1 });
     assert.equal(readFileSync(t.file, "utf8"), b);
+  } finally { t.done(); }
+});
+
+test("a writer whose lock aged past half the stale age before its last check aborts without renaming", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    const before = readFileSync(t.file, "utf8");
+    refused(() => replaceKeyFile(t.file, 1, () => {
+      const aged = new Date(Date.now() - 40_000);
+      utimesSync(`${t.file}.lock`, aged, aged);
+    }), "stale");
+    assert.equal(readFileSync(t.file, "utf8"), before);
+    // a fresh start from the top works
+    assert.equal(replaceKeyFile(t.file, 1, () => {}).revision, 2);
   } finally { t.done(); }
 });

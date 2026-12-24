@@ -25,7 +25,7 @@ import {
 import { basename, dirname, join } from "node:path";
 
 export const KEY_FILE_FORMAT = "agmsg-key-file-v1";
-export const LOCK_STALE_MS = 30_000;
+export const LOCK_STALE_MS = 60_000;
 const LOCK_WAIT_MS = 5_000;
 const TEAM_KINDS = ["own-key", "service-key"];
 const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -208,9 +208,8 @@ function sweepStale(path) {
 // and the lock is looked at again under it: only the very file that was judged aged is removed.
 // A fresh lock a faster waiter has just taken is never removed, and no lock name is ever free
 // while somebody holds it. A holder that works longer than the bound is treated as dead and its
-// lock is removed; its commit then finds its token gone (owns() is false) and is refused, see
-// replaceKeyFile. The check and the rename are separate steps, so this is a fence, not a proof:
-// an eviction needs the holder to stall for the whole bound inside that gap.
+// lock is removed; its commit then finds its token gone (owns() is false) or its lock older than
+// half the bound, and is refused, see replaceKeyFile and publishReplace for the remaining limit.
 function breakStale(path, lock, seen) {
   const breaker = `${lock}.break`;
   let staged;
@@ -266,7 +265,8 @@ function withLock(path, work) {
     }
     // Released only when it is still this writer's own lock (its token inside).
     const owns = () => { try { return readFileSync(lock, "utf8") === token; } catch { return false; } };
-    try { return work(owns); } finally {
+    const lockAge = () => { try { return Date.now() - statSync(lock).mtimeMs; } catch { return Infinity; } };
+    try { return work(owns, lockAge); } finally {
       try { if (readFileSync(lock, "utf8") === token) unlinkSync(lock); } catch { /* already gone or not ours */ }
     }
   } finally { rmSync(scratch, { recursive: true, force: true }); }
@@ -285,9 +285,11 @@ function publishNew(path, stagedDoc) {
   }
 }
 
-// Replace: checks, then renames at once. Rename replaces by name, so this is a fence with a gap of
-// one system call, not an exclusion proof; only a holder stalled for the whole lock bound inside
-// that call can lose it, and the revision recorded in the file still shows the lost update.
+// Replace: checks, then renames at once. Rename replaces by name, so this is a bounded gap, not an
+// exclusion proof. The writer renames only while it still owns the lock AND its lock is younger
+// than half the stale age. The remaining limit: a writer paused for longer than half the stale age
+// AFTER that check can overwrite a newer write, and nothing detects it afterwards. Accepted and
+// stated in the PR; checking after the rename cannot see it (the writer reads back its own file).
 function publishReplace(path, stagedDoc, stillMine) {
   if (!stillMine()) refuse("stale", "a newer key file is there; read it again and retry. The file was left untouched");
   renameSync(stagedDoc.staged, path);
@@ -318,7 +320,7 @@ export function createKeyFile(path, { agent = null, org = null } = {}) {
 // revision is still `expectedRevision`. A stale writer is refused and the file stays as it was.
 export function replaceKeyFile(path, expectedRevision, change) {
   if (!readKeyFile(path)) refuse("missing", "there is no key file at the given place");
-  return withLock(path, (owns) => {
+  return withLock(path, (owns, lockAge) => {
     const current = readKeyFile(path);
     if (!current) refuse("missing", "there is no key file at the given place");
     if (current.revision !== expectedRevision) {
@@ -330,7 +332,8 @@ export function replaceKeyFile(path, expectedRevision, change) {
     validate(next);
     const stagedDoc = stageDoc(path, next);
     try {
-      publishReplace(path, stagedDoc, () => owns() && readKeyFile(path)?.revision === expectedRevision);
+      publishReplace(path, stagedDoc, () => owns() && lockAge() < LOCK_STALE_MS / 2
+        && readKeyFile(path)?.revision === expectedRevision);
     } finally { rmSync(stagedDoc.scratch, { recursive: true, force: true }); }
     const back = readKeyFile(path);
     if (!sameDoc(back, next)) refuse("readback", "the key file was written but did not read back the same");
