@@ -3668,24 +3668,26 @@ _remote_load_ps_table() {
 
 # Whether a command line is this install's engine (script as a whole word) run for exactly this team.
 _remote_cmdline_is_engine_of() {   # <command line> <script path> <team>
-  local command="$1" script="$2" team="$3" word native="" found_script=0 want_team=0 ok=1
+  # ps prints the arguments joined by single spaces, so a path with a space cannot be split back
+  # into words. Nothing is split here (no word splitting, no pathname expansion): the script path
+  # is looked for as text between spaces, and what follows it must hold `--team <team>` or
+  # `--team=<team>` as whole tokens. Every pattern is quoted, so a glob character in a path or an
+  # argument is only itself.
+  local command="$1" script="$2" team="$3" native="" candidate padded rest
   if command -v cygpath >/dev/null 2>&1; then native="$(cygpath -m "$script" 2>/dev/null || true)"; fi
-  # shellcheck disable=SC2206
-  local -a words=($command)
-  for word in "${words[@]}"; do
-    if [ "$want_team" -eq 1 ]; then
-      [ "$word" = "$team" ] && ok=0
-      want_team=0
-      continue
-    fi
-    case "$word" in
-      "$script") found_script=1 ;;
-      "$native") [ -z "$native" ] || found_script=1 ;;
-      --team) want_team=1 ;;
-      --team=*) [ "${word#--team=}" = "$team" ] && ok=0 ;;
+  padded=" $command "
+  for candidate in "$script" "$native"; do
+    [ -n "$candidate" ] || continue
+    case "$padded" in
+      *" $candidate "*)
+        rest=" ${padded#*" $candidate "}"
+        case "$rest" in
+          *" --team $team "*|*" --team=$team "*) return 0 ;;
+        esac
+        ;;
     esac
   done
-  [ "$found_script" -eq 1 ] && [ "$ok" -eq 0 ]
+  return 1
 }
 
 _remote_handover_team() {
@@ -3880,7 +3882,9 @@ cmd_sync_mode() {
       # and moves one that was only the default for an install that already synced a team.
       if ! printf 'standalone\n' > "$SKILL_DIR/run/sync-mode-chosen" 2>/dev/null; then
         echo "agmsg: the sync mode is standalone, but the choice could not be recorded ($SKILL_DIR/run/sync-mode-chosen is not writable), so the next update would hand this install over to agmsgd again. Make the run directory writable and run: remote.sh sync mode standalone" >&2
-        return 1
+        # The mode is already standalone, so agmsgd ends its engines: they are started again below
+        # all the same, and the command still ends non-zero.
+        unmarked=1
       fi
       echo "Sync mode: standalone. agmsgd ends the engines it started; the engines agmsg ran are started again here."
       _remote_standalone_resume "$prev_mode"

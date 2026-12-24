@@ -693,6 +693,36 @@ test('a team with an engine the user started is left as it is and the switch to 
   assert.doesNotThrow(() => process.kill(foreign.pid, 0));
 });
 
+test('sync mode standalone: when the choice cannot be recorded the engines are still started again, and the command ends non-zero', (t) => {
+  const root = install(t, 'agmsgd');
+  mkdirSync(path.join(root, 'run', 'sync-mode-chosen'));   // a directory where the marker file goes: the write fails
+  const node = fakeNode(root, t);
+  const result = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'standalone'], { env: cleanEnv({ AGMSG_NODE: node, AGMSG_SYSTEMCTL: fakeSystemctl(root) }), encoding: 'utf8' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /the choice could not be recorded/);
+  assert.match(result.stdout, /alpha: its sync engine is running \(standalone\)/, 'sync keeps running');
+  assert.equal(readFileSync(path.join(root, 'run', 'sync-mode'), 'utf8'), 'standalone\n');
+});
+
+test('the engine match reads a command line as text: a spaced install path matches, a glob character is only itself, other teams and options do not', () => {
+  const source = readFileSync(path.join(REPO, 'scripts', 'remote.sh'), 'utf8');
+  const start = source.indexOf('_remote_cmdline_is_engine_of() {');
+  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  const match = (command, script, team) => spawnSync('bash', ['-c', `${body}\n_remote_cmdline_is_engine_of "$1" "$2" "$3"`, 'bash', command, script, team], { env: cleanEnv({}), encoding: 'utf8' }).status === 0;
+  const spaced = '/Users/some one/.agents/skills/agmsg/scripts/internal/remote-sync.mjs';
+  assert.ok(match(`/usr/bin/node ${spaced} run --team alpha`, spaced, 'alpha'), 'a path with spaces');
+  assert.ok(match(`/usr/bin/node ${spaced} run --interval 5 --team=alpha --verbose`, spaced, 'alpha'), '--team= among other options');
+  assert.ok(!match(`/usr/bin/node ${spaced} run --team alphabet`, spaced, 'alpha'), 'a longer team name');
+  assert.ok(!match(`/usr/bin/node ${spaced}-copy run --team alpha`, spaced, 'alpha'), 'a similar path');
+  assert.ok(!match(`/usr/bin/node /other/remote-sync.mjs run --team alpha`, spaced, 'alpha'), 'another install');
+  const glob = '/tmp/in*stall/scripts/internal/remote-sync.mjs';
+  assert.ok(match(`/usr/bin/node ${glob} run --team alpha`, glob, 'alpha'), 'a glob character in the path is literal');
+  assert.ok(!match('/usr/bin/node /tmp/inXstall/scripts/internal/remote-sync.mjs run --team alpha', glob, 'alpha'), 'and matches nothing else');
+  assert.ok(!match(`/usr/bin/node ${spaced} run --team *`, spaced, 'alpha'), 'a glob in an argument is not a team');
+  assert.ok(match(`/usr/bin/node ${spaced} run --team a.b`, spaced, 'a.b'), 'a dot is a dot');
+  assert.ok(!match(`/usr/bin/node ${spaced} run --team axb`, spaced, 'a.b'));
+});
+
 test('sync mode standalone starts the engines agmsg ran and says per team what runs; a stopped-on-request team stays stopped; a user unit is not touched', (t) => {
   const root = install(t, 'agmsgd');
   mkdirSync(path.join(root, 'teams', 'beta'), { recursive: true });
