@@ -163,7 +163,7 @@ export async function pollCycle(db, installRoot, context, channelHooks) {
 // normal stop. `reason` becomes daemon_owner.last_end_reason (status.mjs
 // pattern-matches "stepped_aside_for_update" specifically; anything else
 // falls through to its generic "stopped" text).
-export async function gracefulStop(db, installRoot, gen, controlHandle, channelHooks, reason, { timeoutMs = STOP_DEADLINE_MS } = {}) {
+export async function gracefulStop(db, installRoot, gen, controlHandle, channelHooks, reason, { timeoutMs = STOP_DEADLINE_MS, waits } = {}) {
   markStopping(db, gen);
   try { clearHeartbeat(db, installRoot, gen); }
   catch (error) { logLine(installRoot, `heartbeat: could not remove stopped owner's record: ${error.message}`); }
@@ -174,6 +174,10 @@ export async function gracefulStop(db, installRoot, gen, controlHandle, channelH
       logLine(installRoot, `shutdown: a channel's stop() threw: ${error.message}`);
     }
   }
+  // Open agent waits end first, so each waiting client is answered (could_not_check)
+  // before the socket goes away rather than seeing a dropped connection.
+  try { waits?.closeAll(); }
+  catch (error) { logLine(installRoot, `shutdown: closing open waits failed: ${error.message}`); }
   try {
     await withDeadline(() => controlHandle.close(), { timeoutMs, signal: null, reason: 'control_stop_deadline' });
   } catch (error) { logLine(installRoot, `shutdown: control close failed: ${error.message}`); }
