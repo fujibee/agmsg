@@ -2261,3 +2261,70 @@ start_one_origin_device_mock() {
   lacks "$output" "code:"
   [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
 }
+
+# --- reapprove --link-only: open the request, show the one link, keep it, return ---------------
+
+_revoked_and_waiting() {   # a connected team whose approval was removed; every poll now says pending
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ID_PER_APPROVAL=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine
+  curl -sS "$ENDPOINT/_test/revoke-device" >/dev/null
+  curl -sS "$ENDPOINT/_test/device-pending" >/dev/null
+}
+
+@test "device reapprove --link-only: shows the link, exits 0, keeps the request; the plain command then finishes that same grant" {
+  _revoked_and_waiting
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  has "$output" "The approval link is above. When it is approved, run: remote.sh reapprove 'testteam'"
+  has "$output" "approve.example/device"
+  has "$output" "code: "
+  lacks "$output" "Waiting for approval"
+  lacks "$output" "mockdevicecode"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  [ -n "$(_grant_records)" ]
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "approved again on"
+  # the same request was polled and finished: no third code
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  [ -z "$(_grant_records)" ]
+}
+
+@test "device reapprove --link-only: run again before the approval, it shows the same link and opens no new request" {
+  _revoked_and_waiting
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  has "$output" "The approval link is above."
+  has "$output" "approve.example/device"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+@test "device reapprove --link-only: a request that was already approved is finished by the option itself" {
+  _revoked_and_waiting
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  has "$output" "approved again on"
+  lacks "$output" "The approval link is above."
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+@test "device reapprove --link-only: no other command stops at a link (connect waits for the approval as before)" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1 MOCK_DEVICE_INTERVAL=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "The approval link is above."
+  stop_engine
+}
+
+@test "device reapprove --link-only: not with --all" {
+  run bash "$SCRIPTS/remote.sh" reapprove --all --link-only
+  [ "$status" -ne 0 ]
+  has "$output" "--link-only works on one team"
+}

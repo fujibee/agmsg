@@ -6920,7 +6920,8 @@ _remote_device_flow_show() {
   if [ "$resumed" -eq 1 ]; then
     echo "(This is the request an earlier run opened; if you already approved it, this finishes now.)" >&2
   fi
-  echo "Waiting for approval (up to $(( (expires + 59) / 60 )) minutes)..." >&2
+  # --link-only returns right after this, so it does not say it is waiting.
+  [ "${REMOTE_DEVICE_LINK_ONLY:-0}" = 1 ] || echo "Waiting for approval (up to $(( (expires + 59) / 60 )) minutes)..." >&2
 }
 
 # _remote_device_flow <origin> <what> <body-file> -> sets REMOTE_DEVICE_ID and REMOTE_DEVICE_NONCE
@@ -7156,6 +7157,15 @@ _remote_device_flow_run() {
     if [ "$shown" -eq 0 ]; then
       _remote_device_flow_show "$what" "$uri" "$complete_uri" "$user_code" 1 "$(( deadline - $(date +%s) ))"
       shown=1
+    fi
+    # `reapprove --link-only` (REMOTE_DEVICE_LINK_ONLY=1): the request is open and its link has been
+    # shown; stop here and keep the saved request, so the same command without the option polls this
+    # very grant and finishes it. Reached only when the answer was still pending (an approved or
+    # refused grant left the loop above), and only the one caller sets the variable.
+    if [ "${REMOTE_DEVICE_LINK_ONLY:-0}" = 1 ]; then
+      rm -f "$out" "$pollbody"
+      REMOTE_DEVICE_KEEP_GRANT=1
+      return 4
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
       rm -f "$out" "$pollbody"
@@ -7549,7 +7559,7 @@ _remote_reapprove_all_check() {
 }
 
 cmd_reapprove() {
-  local team="" machine team_id endpoint device_endpoint origin cfg body device_endpoint_arg="" legacy_origin="" all=0 reuse_rc
+  local team="" machine team_id endpoint device_endpoint origin cfg body device_endpoint_arg="" legacy_origin="" all=0 reuse_rc link_only=0 flow_rc=0
   local -a pass=()
   REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
@@ -7559,21 +7569,23 @@ cmd_reapprove() {
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; pass+=("$1"); shift ;;
       --agent-name) REMOTE_DEVICE_AGENT_NAME="${2-}"; REMOTE_DEVICE_AGENT_NAME_SET=1; pass+=("--agent-name=${2-}"); shift $(( $# > 1 ? 2 : 1 )) ;;
       --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; REMOTE_DEVICE_AGENT_NAME_SET=1; pass+=("$1"); shift ;;
+      --link-only) link_only=1; shift ;;
       --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; pass+=(--org "$2"); shift 2 ;;
       --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; pass+=("$1"); shift ;;
       --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
       --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
-      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1 ;;
-      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }; team="$1"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team>|--all [--link-only] [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--link-only] [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }; team="$1"; shift ;;
     esac
   done
   if [ "$all" -eq 1 ]; then
+    [ "$link_only" -eq 0 ] || { echo "agmsg: --link-only works on one team; use it with a team name" >&2; exit 1; }
     [ -z "$team" ] || { echo "agmsg: --all takes no team name" >&2; exit 1; }
     [ -z "$device_endpoint_arg" ] || { echo "agmsg: --device-endpoint names one team's server; use it with a team name" >&2; exit 1; }
     _remote_reapprove_all ${pass[@]+"${pass[@]}"}
     exit $?
   fi
-  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--link-only] [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
@@ -7645,7 +7657,17 @@ cmd_reapprove() {
   _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
     [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
     rm -f "$body"; exit 1; }
-  if ! _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body" "$team_id" "$machine"; then
+  [ "$link_only" -eq 0 ] || REMOTE_DEVICE_LINK_ONLY=1
+  _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body" "$team_id" "$machine" || flow_rc=$?
+  REMOTE_DEVICE_LINK_ONLY=0
+  if [ "$flow_rc" -eq 4 ]; then
+    # Link only: the request is open and kept. Not a stop and not a failure; the same command
+    # without the option finishes this grant once the owner has approved.
+    rm -f "$body"
+    echo "The approval link is above. When it is approved, run: remote.sh reapprove $(agmsg_shq "$team") (it finishes this same request)."
+    exit 0
+  fi
+  if [ "$flow_rc" -ne 0 ]; then
     rm -f "$body"
     # No recorded device_endpoint (a binding made by something that adopted the
     # device itself, such as agmsg cloud's own CLI, without ever telling this

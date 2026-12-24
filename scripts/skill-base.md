@@ -118,7 +118,7 @@ Asked about a *teammate's* placement or status, or what can be done to one, that
 
 **If no arguments provided (DEFAULT action — always do this when the command is invoked without arguments):**
 1. **IMMEDIATELY** run the entry for each TEAM: `~/.agents/skills/__SKILL_NAME__/scripts/entry.sh $TEAM $AGENT` (add `--many` before the team when you are in more than one team). It looks once, prints one sentence about the team, then the mail text when there is any, and puts back what it found stopped (agmsgd, the Muse hook) after the answer. Do not run `inbox.sh` yourself for this.
-2. Do NOT ask the user what to do — just run the entry. Say its first sentence to the user in your own words, keeping what it names: a command to run, a link to open, "I could not check". Never turn "I could not check" into "nothing waiting". When the sentence names an approval command, run it and wait for it; do not rerun it.
+2. Do NOT ask the user what to do — just run the entry. Say its first sentence to the user in your own words, keeping what it names: a command to run, a link to open, "I could not check". Never turn "I could not check" into "nothing waiting". When the sentence says to open an approval link, show that link (printed right after the sentence) to the user as the one thing to do, then run the command the sentence names and wait for it; do not rerun it.
 3. If there are messages, read and respond appropriately. To reply:
    `~/.agents/skills/__SKILL_NAME__/scripts/send.sh $TEAM $AGENT <to_agent> "<message>"`
 

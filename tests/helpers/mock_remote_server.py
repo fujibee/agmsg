@@ -740,6 +740,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         # Knobs a test turns while the server runs: a restart moves the port,
         # and the client has already recorded the old one.
+        if self.path == "/_test/device-pending":
+            # From now on every token poll answers authorization_pending until /_test/device-approve.
+            DEVICE_PENDING = 10 ** 9
+            self._send_json(200, {"pending": True})
+            return
         if self.path == "/_test/device-approve":
             DEVICE_PENDING = 0
             self._send_json(200, {"approved": True})
