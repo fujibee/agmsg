@@ -6558,6 +6558,28 @@ cmd_fetch() {
   [[ "$line" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"blocked\":\"([^\"]*)\" ]] && blocked="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"more_waiting\":true ]] && more=true
+  # Owed takes priority over every other successful-round outcome below,
+  # including the ordinary "something queued for the next round trip" case:
+  # a caller that reads exit 3 (unlike 1/12/14) as "the check still counts,
+  # just with a sender-side note" would otherwise see that same reading on
+  # a round whose older roster/read-position gap was never actually
+  # confirmed closed, and say "nothing new" on an empty local inbox when it
+  # cannot know that (#2350 review). So this is checked and exits FIRST,
+  # before blocked/unsent are allowed to produce their own exit 3 -- the
+  # queued/blocked fact is still stated, inside the same exit-13 line,
+  # rather than lost.
+  if [ "$catch_up_still_owed" -eq 1 ]; then
+    local owed_detail="queued here: 0"
+    if [ -n "$blocked" ]; then
+      owed_detail="nothing was sent: $blocked"
+    elif [ -z "$unsent" ]; then
+      owed_detail="whether anything is still queued could not be read"
+    elif [ "$unsent" -gt 0 ] || [ "$more" = true ]; then
+      owed_detail="$unsent still queued for the next round trip"
+    fi
+    echo "Fetched team '$team': sent $sent, received $pulled message(s), $owed_detail -- the roster/read-position gap from before unlock is still owed." >&2
+    exit 13
+  fi
   if [ -n "$blocked" ]; then
     echo "agmsg: team '$team' fetched $pulled message(s); nothing was sent: $blocked" >&2
     exit 3
@@ -6569,18 +6591,6 @@ cmd_fetch() {
   if [ "$unsent" -gt 0 ] || [ "$more" = true ]; then
     echo "agmsg: team '$team' fetched $pulled message(s); sent $sent, $unsent still queued for the next round trip" >&2
     exit 3
-  fi
-  # The round trip itself went fine -- say so, with the real counts, the same
-  # as any other clean fetch -- but when the roster/read-position gap from
-  # before unlock is still not confirmed closed, this is not the same as
-  # "nothing queued" overall: that older gap was never actually checked. Exit
-  # 13 instead of 0 says exactly that to every caller (entry-lookup.sh maps it
-  # to the same "unfinished" state rc 14 already uses; sync-supervisor.mjs and
-  # dots-wake.sh read it as "done, with a note" rather than "failed" or
-  # "not fetched yet" -- see their own comments at the rc-13 branch).
-  if [ "$catch_up_still_owed" -eq 1 ]; then
-    echo "Fetched team '$team': sent $sent, received $pulled message(s), queued here: 0 -- the roster/read-position gap from before unlock is still owed." >&2
-    exit 13
   fi
   echo "Fetched team '$team': sent $sent, received $pulled message(s), queued here: 0."
 }

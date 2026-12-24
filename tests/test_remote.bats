@@ -3344,6 +3344,39 @@ PY_BIND
   [ ! -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
 }
 
+@test "remote fetch: a still-owed catch-up overrides the ordinary 'something queued' outcome too, not just a clean round" {
+  # Review finding: the owed check used to run only after blocked/unsent had
+  # already decided the exit code, so an owed catch-up alongside a queued
+  # send fell through to the ordinary exit 3 with no mention of the gap --
+  # and exit 3, unlike this fix's exit 13, is read by inbox.sh and
+  # entry-lookup.sh as "the check still counts". No age/e2ee needed: this is
+  # about cmd_fetch's own exit-code priority, so a plain pulled team with a
+  # hand-set marker and a stand-in remote-sync.sh exercise it directly.
+  MOCK_PULL_MIXED=1
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch ownedtest
+  [ "$status" -eq 0 ]
+
+  mkdir -p "$TEST_SKILL_DIR/run"
+  : > "$TEST_SKILL_DIR/run/remote-sync.ownedtest.catch-up-owed"
+
+  cat > "$SCRIPTS/remote-sync.sh" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  unlock-catch-up) echo "agmsg: still broken" >&2; exit 1 ;;
+  once) echo '{"event":"fetch.summary","sent":0,"queued":2,"pulled":0,"more_waiting":false}'; exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x "$SCRIPTS/remote-sync.sh"
+
+  run bash "$SCRIPTS/remote.sh" fetch ownedtest --no-keys
+  # Owed, not "just queued": the whole-round reading this test pins.
+  [ "$status" -eq 13 ]
+  grep -qF "2 still queued for the next round trip -- the roster/read-position gap from before unlock is still owed" <<<"$output"
+  refute grep -qF "failed" <<<"$output"
+}
+
 @test "remote unlock --authenticated-bundle-stdin: takes exact bytes, refuses everything else" {
   skip_if_no_age
 
