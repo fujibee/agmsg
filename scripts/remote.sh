@@ -1536,7 +1536,7 @@ _remote_escrow_install_bundle() {
   if ! _remote_escrow_open_bundle "$1" "$2" "$3" "$4" "$opened_dir/bundle"; then
     rm -rf "$opened_dir"; return 1
   fi
-  bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
+  AGMSG_UNLOCK_KEY_KIND=service-key bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
   rm -rf "$opened_dir"
   return "$rc"
 }
@@ -3155,6 +3155,25 @@ cmd_escrow_install() {
   }
 }
 
+# Under a key file the team key is saved there and read back BEFORE anything reports success or
+# configure runs. Reads the secret on stdin; prints nothing but a failure sentence on stderr.
+# No key file in the environment: nothing to do (the older path alone applies).
+_remote_keyfile_put_team_key() {
+  local team_id="$1" kind="$2" key_id="$3" err ways
+  [ -n "${AGMSG_KEY_FILE:-}" ] || { cat >/dev/null; return 0; }
+  err="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" put-team-key "$AGMSG_KEY_FILE" \
+    --team "$team_id" --kind "$kind" --key-id "$key_id" 2>&1 >/dev/null)" || {
+    err="${err#agmsg: }"
+    if [ "$kind" = service-key ]; then
+      ways="Fix the file and fetch the key bundle again (escrow-install), or use the recovery key."
+    else
+      ways="Fix the file and unlock again, or ask a holder for a fresh handoff, or use the recovery key."
+    fi
+    echo "agmsg: the team key was not saved in the key file (${err:-no detail}); nothing was acknowledged. $ways" >&2
+    return 1
+  }
+}
+
 cmd_unlock() {
   local team="" identity_file="" identity_stdin=0 confirm_digest="" bundle="" \
     authenticated_stdin=0 snapshots=()
@@ -3330,6 +3349,8 @@ EOF
     for mapping in "${identity_args[@]}"; do
       mapping_key="${mapping%%=*}"
       mapping_path="${mapping#*=}"
+      grep '^AGE-SECRET-KEY-' "$mapping_path" |
+        _remote_keyfile_put_team_key "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" "${AGMSG_UNLOCK_KEY_KIND:-own-key}" "$mapping_key" || exit 1
       # The chain's first epoch starts the team's key record, as before. The
       # later ones are kept by one operation that verifies the bundle again.
       if [ "$mapping_key" = "$first_key_id" ] && [ -z "$have_current" ]; then
@@ -3359,6 +3380,8 @@ EOF
       echo "agmsg: handed identity does not match the authority-confirmed snapshot" >&2
       exit 1
     fi
+    grep '^AGE-SECRET-KEY-' "$identity_tmp" |
+      _remote_keyfile_put_team_key "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" "${AGMSG_UNLOCK_KEY_KIND:-own-key}" "$key_id" || exit 1
     grep '^AGE-SECRET-KEY-' "$identity_tmp" |
       bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$key_id" \
         --identity-stdin || exit 1

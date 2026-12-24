@@ -2,8 +2,10 @@
 //   create <path>                         make the file if it is not there (never replaces); prints {status, created, revision}
 //   status <path>                         {status, revision, org, agent, teams} (no key bytes); exit 1 when absent
 //   set-namespace <path> --org <o> --agent <a>   record the server-assigned organisation and agent name
+//   put-team-key <path> --team <id> --kind own-key|service-key --key-id <k>   secret on stdin; written, then read back
 import process from "node:process";
-import { KeyFileError, createKeyFile, readKeyFile, setNamespace } from "./key-file.mjs";
+import { readFileSync } from "node:fs";
+import { KeyFileError, createKeyFile, keyFileMaterial, putTeamKey, readKeyFile, setNamespace } from "./key-file.mjs";
 
 const [command, path, ...rest] = process.argv.slice(2);
 const pick = (flag) => { const i = rest.indexOf(flag); return i >= 0 ? rest[i + 1] : undefined; };
@@ -22,8 +24,22 @@ try {
     const agent = pick("--agent");
     if (!org || !agent) throw new KeyFileError("usage", "set-namespace needs --org and --agent");
     out({ status: "ok", ...setNamespace(path, { org, agent }) });
+  } else if (command === "put-team-key") {
+    const team = pick("--team");
+    const kind = pick("--kind");
+    const keyId = pick("--key-id");
+    if (!team || !kind || !keyId) throw new KeyFileError("usage", "put-team-key needs --team, --kind and --key-id");
+    const secret = readFileSync(0, "utf8").split("\n").map((l) => l.trim()).find((l) => l.startsWith("AGE-SECRET-KEY-"));
+    if (!secret) throw new KeyFileError("shape", "no team key was given on stdin; the file was left untouched");
+    const doc = readKeyFile(path);
+    if (!doc) throw new KeyFileError("missing", "the key file is not there; the team key was not saved");
+    const done = putTeamKey(path, doc.revision, team, kind, keyId, secret);
+    // Read back from disk: success is what a fresh reader sees, not what this process wrote.
+    const back = keyFileMaterial(path).teams?.[team];
+    if (!back || back.keys?.[keyId] !== secret) throw new KeyFileError("readback", "the team key was written but could not be read back; it was not saved");
+    out({ status: "ok", revision: done.revision ?? readKeyFile(path).revision });
   } else {
-    throw new KeyFileError("usage", "usage: key-file-cli.mjs create|status|set-namespace <path> ...");
+    throw new KeyFileError("usage", "usage: key-file-cli.mjs create|status|set-namespace|put-team-key <path> ...");
   }
 } catch (error) {
   const code = error instanceof KeyFileError ? error.code : "error";
