@@ -53,15 +53,15 @@ setup() {
 }
 
 @test "agmsg_sqlite_capture_ro: exactly one sqlite3 invocation on the failure path -- no second call to race with a transient recovery" {
-  # co1's finding (PR #2361, 10:48Z): a first failing call plus a second
-  # call made only to re-fetch the error text can disagree -- the first
-  # fails (the real condition), the retry succeeds (exactly the WAL-
-  # recovery race this helper exists for), and the second call's empty
-  # stderr then overwrites the real failure with nothing, which every
-  # caller's "is the reason non-empty" guard then swallows back into
-  # silence. Fixed by making exactly one sqlite3 call, ever. This test
-  # counts the calls directly: if a regression reintroduces the second
-  # call, this goes from 1 to 2 and fails.
+  # A first failing call plus a second call made only to re-fetch the
+  # error text can disagree -- the first fails (the real condition), the
+  # retry succeeds (exactly the WAL-recovery race this helper exists
+  # for), and the second call's empty stderr then overwrites the real
+  # failure with nothing, which every caller's "is the reason non-empty"
+  # guard then swallows back into silence. Fixed by making exactly one
+  # sqlite3 call, ever. This test counts the calls directly: if a
+  # regression reintroduces the second call, this goes from 1 to 2 and
+  # fails.
   local db="$TEST_SKILL_DIR/install.db"
   local stubbin="$TEST_SKILL_DIR/stubbin"
   local callcount="$TEST_SKILL_DIR/sqlite3-calls"
@@ -82,6 +82,27 @@ STUB
   grep -qF "database is locked" <<<"$output"
   refute grep -qF "out=[]" <<<"$output"
   [ "$(wc -c < "$callcount" | tr -d ' ')" -eq 1 ]
+}
+
+@test "agmsg_sqlite_capture_ro: a tty stdin with an interactive init file never leaks its banner into the value" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  command -v script >/dev/null || skip "no script (pty helper)"
+  local db="$TEST_SKILL_DIR/install.db"
+  sqlite3 "$db" "CREATE TABLE daemon_intent (desired TEXT); INSERT INTO daemon_intent VALUES ('on');"
+  local initfile="$TEST_SKILL_DIR/sqliterc-init"
+  : > "$initfile"
+
+  # A real sqlite3, a real tty (via `script`, the portable pty allocator),
+  # and -init standing in for an interactive user's ~/.sqliterc: with an
+  # init file and a tty stdin, sqlite3 itself prints "-- Loading
+  # resources from <path>" to stderr before running any SQL, whether or
+  # not -batch is given a -init file at all. Without stderr split into
+  # its own file, that banner line lands IN the captured value ahead of
+  # the real row.
+  run script -q /dev/null bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; agmsg_sqlite_capture_ro "'"$db"'" -init "'"$initfile"'" "SELECT desired FROM daemon_intent;"'
+  [ "$status" -eq 0 ]
+  grep -qF "on" <<<"$output"
+  refute grep -qF "Loading resources" <<<"$output"
 }
 
 @test "agmsg_sqlite_capture_ro never passes -readonly to sqlite3, where a plain -readonly open fails against the killed-writer stub" {

@@ -42,18 +42,24 @@ agmsg_sqlite_capture() {
 # exit code cross that boundary. Check the exit code; `$out` (or whatever the
 # caller named it) IS the reason on failure, already one line.
 #
-# ONE sqlite3 invocation, stdout and stderr merged into the same capture --
-# not a first call for the result and a second, on failure, to re-fetch the
-# error text. A second, separate invocation races the thing this helper
-# exists to handle: install.db recovering from a killed writer is exactly a
-# condition that can fail once and succeed on an immediate retry, so a
-# second call made only after the first failed can succeed itself, hand
-# back an empty error string for a failure that really happened, and have
-# every caller's "is this reason non-empty" guard swallow it right back into
-# silence. Capturing everything from the one call that actually failed
-# removes the chance of the two calls disagreeing: there is only one.
+# ONE sqlite3 invocation, ever -- not a first call for the result and a
+# second, on failure, to re-fetch the error text. A second, separate
+# invocation races the thing this helper exists to handle: install.db
+# recovering from a killed writer is exactly a condition that can fail
+# once and succeed on an immediate retry, so a second call made only
+# after the first failed can succeed itself, hand back an empty error
+# string for a failure that really happened, and have every caller's "is
+# this reason non-empty" guard swallow it right back into silence.
+#
+# stderr is captured to a file, read only when sqlite3's own exit code is
+# non-zero, and never merged into the captured value (no `2>&1`): sqlite3
+# writes to stderr on a SUCCESSFUL run too, under an interactive stdin --
+# "-- Loading resources from ~/.sqliterc" when stdin is a tty and the user
+# has one. `-batch` turns that off regardless of the caller's stdin, as a
+# second line of defense; the file split means even an stderr write
+# `-batch` does not cover never reaches the value on the success path.
 agmsg_sqlite_capture_ro() {
-  local db="$1" n sql out rc
+  local db="$1" n sql out rc errf
   shift
   if [ ! -f "$db" ]; then
     printf '%s is not there' "$db"
@@ -62,12 +68,19 @@ agmsg_sqlite_capture_ro() {
   n=$#
   sql="${!n}"
   set -- "${@:1:$((n-1))}"
+  errf="${TMPDIR:-/tmp}/.agmsg-sqlite-ro.$$-$RANDOM"
   rc=0
-  out="$(sqlite3 "$@" "$db" "pragma query_only=1; $sql" 2>&1)" || rc=$?
+  out="$(sqlite3 -batch "$@" "$db" "pragma query_only=1; $sql" 2>"$errf")" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    printf '%s' "${out%%$'\n'*}"
+    local err
+    err="$(<"$errf")" 2>/dev/null
+    rm -f "$errf"
+    err="${err%%$'\n'*}"
+    [ -n "$err" ] || err="sqlite3 exited $rc with no message"
+    printf '%s' "$err"
     return "$rc"
   fi
+  rm -f "$errf"
   out="${out%$'\r'}"
   printf '%s' "$out"
 }
