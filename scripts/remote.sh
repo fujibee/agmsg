@@ -1497,10 +1497,10 @@ _remote_escrow_open_bundle() {
       # A copy a killed run left behind (kill -9, power loss) is removed here once it is older than
       # ten minutes. That is an age policy, not proof that nothing uses it: an open lasts seconds,
       # and a process suspended for longer than that would find its copy gone and fail to open the
-      # bundle, which the next run repeats. Paths are read a line at a time, so a space in the
-      # install path never splits one.
-      find "$CONNECTION_ROOT/run" -maxdepth 1 -type d -name 'escrow-key.*' -mmin +10 2>/dev/null |
-        while IFS= read -r stale_dir; do
+      # bundle, which the next run repeats. Paths are read whole (NUL-delimited), so a space or a
+      # newline in the install path never splits one.
+      find "$CONNECTION_ROOT/run" -maxdepth 1 -type d -name 'escrow-key.*' -mmin +10 -print0 2>/dev/null |
+        while IFS= read -r -d '' stale_dir; do
           rm -f "$stale_dir/identity"; rmdir "$stale_dir" 2>/dev/null
         done
       kf_dir="$(mktemp -d "$CONNECTION_ROOT/run/escrow-key.XXXXXX")" || exit 1
