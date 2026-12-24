@@ -103,7 +103,7 @@ case "${ENTRY_STATE:-}" in
     fi
     sentence="$sentence$(host_tail)" ;;
   old)
-    sentence="agmsg here is too old for this server. Update with: $(agmsg_update_command "$SKILL_DIR")" ;;
+    sentence="agmsg here is too old for this server. Update with: $(bash "$SCRIPT_DIR/update-command.sh" --newest 2>/dev/null || agmsg_update_command "$SKILL_DIR")" ;;
   revoked)
     sentence="This machine was removed from your agmsg cloud, so it cannot read mail. Approve it again with: $reapprove" ;;
   expired)
