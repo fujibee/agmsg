@@ -1394,6 +1394,25 @@ team_stays_unregistered() {
   [ "$(find "$TEST_SKILL_DIR/run" 2>/dev/null | sort | md5sum)" = "$before" ]
 }
 
+@test "encrypted-only: --help is answered only as the first argument, never as a value of another option" {
+  run bash "$SCRIPTS/remote.sh" connect --agent-name --help --endpoint http://127.0.0.1:1 testteam
+  lacks "$output" "Usage: remote.sh connect --endpoint <url> [--device-endpoint"
+}
+
+@test "encrypted-only: a record of an unfinished connect with no approved device here stops with a command that does not stop again" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  # same address, but the approval is gone
+  command rm -f "$TEST_SKILL_DIR/run/device/device.json"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
+  [ "$status" -ne 0 ]
+  lacks "$output" "recorded for another address"
+  has "$output" "--e2ee"
+  has "$output" "no approved device"
+}
+
 @test "encrypted-only: the missing-team line lists the option too" {
   run bash "$SCRIPTS/remote.sh" connect --endpoint http://127.0.0.1:1
   [ "$status" -ne 0 ]

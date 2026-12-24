@@ -4185,7 +4185,7 @@ _remote_configure_keyed_team() {
 # _remote_encrypted_only_stop <why> <command> [<what stays>]: --encrypted-only found no way to keep the team
 # encrypted. One plain sentence and a command that works; the team is never registered. <what stays> names any earlier step that was already done and is kept.
 _remote_encrypted_only_stop() {
-  echo "agmsg: --encrypted-only: $1, so the team was not connected; the team was not registered and nothing was stored unencrypted.${3:+ $3}" >&2
+  echo "agmsg: --encrypted-only: $1. The team was not registered and nothing was stored unencrypted.${3:+ $3}" >&2
   echo "agmsg: to connect it with a key of its own instead, run: ${2}" >&2
   exit 1
 }
@@ -4193,9 +4193,6 @@ _remote_encrypted_only_stop() {
 _REMOTE_CONNECT_USAGE='remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--encrypted-only] [--with-history] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>'
 
 cmd_connect() {
-  # --help: the usage line on stdout, exit 0, before anything is parsed or touched. The cloud
-  # CLI probes for the options a core knows by reading this line.
-  case " $* " in *" --help "*) printf 'Usage: %s\n' "$_REMOTE_CONNECT_USAGE"; exit 0 ;; esac
   # Register a team you already own with a remote, then move it to its own
   # store and start syncing. No token, no credential: reaching the server is
   # the permission (docs/design/remote-sync.md). The team_id and every
@@ -4307,8 +4304,26 @@ cmd_connect() {
          && _remote_has_device "$REMOTE_ESCROW_PENDING_DATA"; then
         resume_escrow=1
       elif [ "$encrypted_only" -eq 1 ]; then
-        _remote_encrypted_only_stop "an unfinished connect of this team is recorded for another address ($(_remote_endpoint_display "${REMOTE_ESCROW_PENDING_DATA%/}")), so it cannot be finished here" \
-          "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "${REMOTE_ESCROW_PENDING_DATA%/}") --encrypted-only $(agmsg_shq "$team")"
+        # Which part of the resume test failed decides the reason and the way out; a command that
+        # would stop again for the same cause is never offered.
+        local why_no_resume cmd_no_resume rbase
+        rbase="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect"
+        if [ "$endpoint" != "${REMOTE_ESCROW_PENDING_DATA%/}" ] && [ "$endpoint" != "${REMOTE_ESCROW_PENDING_CONTROL%/}" ]; then
+          why_no_resume="an unfinished connect of this team is recorded for another address ($(_remote_endpoint_display "${REMOTE_ESCROW_PENDING_DATA%/}")), so it cannot be finished here"
+          cmd_no_resume="$rbase --endpoint $(agmsg_shq "${REMOTE_ESCROW_PENDING_DATA%/}") --encrypted-only $(agmsg_shq "$team")"
+        elif [ -n "$device_endpoint_arg" ] && [ "$device_endpoint_arg" != "${REMOTE_ESCROW_PENDING_CONTROL%/}" ]; then
+          why_no_resume="an unfinished connect of this team was started with another --device-endpoint ($(_remote_endpoint_display "${REMOTE_ESCROW_PENDING_CONTROL%/}")), so it cannot be finished with the one given"
+          cmd_no_resume="$rbase --endpoint $(agmsg_shq "$endpoint") --device-endpoint $(agmsg_shq "${REMOTE_ESCROW_PENDING_CONTROL%/}") --encrypted-only $(agmsg_shq "$team")"
+        elif [ -n "$live_endpoint" ] && [ "$live_endpoint" != "null" ] \
+             && { [ "${live_endpoint%/}" != "${REMOTE_ESCROW_PENDING_DATA%/}" ] \
+                  || { [ -n "$live_disconnected" ] && [ "$live_disconnected" != "null" ]; }; }; then
+          why_no_resume="this team's binding is not live at the address of its unfinished connect, so that connect cannot be finished"
+          cmd_no_resume="$rbase --endpoint $(agmsg_shq "$endpoint") --e2ee $(agmsg_shq "$team")"
+        else
+          why_no_resume="this machine has no approved device for the address of this team's unfinished connect (the approval is gone or was replaced)"
+          cmd_no_resume="$rbase --endpoint $(agmsg_shq "$endpoint") --e2ee $(agmsg_shq "$team")"
+        fi
+        _remote_encrypted_only_stop "$why_no_resume" "$cmd_no_resume"
       fi
     fi
   fi
@@ -7885,7 +7900,9 @@ case "${1:-}" in
     unset _a ;;
 esac
 case "${1:-}" in
-  connect) shift; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
+  # connect --help (first argument only): the usage line on stdout, exit 0, ahead of python3, the gates and
+  # the backup wrapper, so a probe touches nothing and never counts as a connect.
+  connect) shift; if [ "${1:-}" = "--help" ]; then printf 'Usage: %s\n' "$_REMOTE_CONNECT_USAGE"; exit 0; fi; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
   pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_require_jq "remote pull" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;
   unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_unlock "$@" ;;
   escrow-publish) shift; cmd_escrow_publish "$@" ;;
