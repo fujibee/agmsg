@@ -5811,10 +5811,20 @@ async function committedReadPosition(config, memberIds, known, seededMemberIds, 
   const readMemberIds = new Set(readMembers.map((member) => member.member_id));
 
   const rosterSeqs = await rosterSequencesCall(config, dependencies);
-  await driverCall("read-prepare", config, [{ type: "sync_read_context",
-    min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
-    members: readMembers, local_agents: [...new Set(readMembers.map((member) => member.name))],
-    roster_seqs: rosterSeqs }]);
+  // The driver may answer "skipped" (what it read changed under it) and then wrote nothing: no
+  // member row is activated, so the apply below would be refused or silently record nothing for
+  // them. This is a one-shot, not a cycle that tries again soon, so ask again a few times, and when
+  // it still will not settle say so (the callers state it and the unread gap stays open) rather
+  // than apply against rows this call never wrote.
+  let prepared = null;
+  for (let attempt = 0; attempt < 4 && prepared === null; attempt += 1) {
+    const answer = await driverCall("read-prepare", config, [{ type: "sync_read_context",
+      min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
+      members: readMembers, local_agents: [...new Set(readMembers.map((member) => member.name))],
+      roster_seqs: rosterSeqs }]);
+    if (!Array.isArray(answer) || !answer.some((record) => record?.type === "sync_read_skipped")) prepared = answer ?? [];
+  }
+  if (prepared === null) throw new Error("the read state would not settle (it kept changing while it was read)");
 
   const pageRequest = (pageAfter) => JSON.stringify(askUnlisted
     ? { updates: [], page_after: pageAfter, page_limit: pageLimit, include_unlisted_members: true }
