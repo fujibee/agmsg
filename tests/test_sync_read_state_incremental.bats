@@ -398,10 +398,12 @@ UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB' AND 
     storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
   refute grep -q sync_read_skipped <<<"$out"
   [ "$(printf '%s\n' "$out" | _frontier "$M_BOB")" = 0 ]
-  # and the count starts over
-  out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+  # the locked cycle wrote, so the count started over
+  [ "$(sqlite3 "$(agmsg_db_path demo)" "SELECT skips FROM sync_read_dirty;")" = 0 ]
+  out=$(_context 2 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
     storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
-  grep -q sync_read_skipped <<<"$out" || true
+  grep -q sync_read_skipped <<<"$out"
+  [ "$(sqlite3 "$(agmsg_db_path demo)" "SELECT skips FROM sync_read_dirty;")" = 1 ]
 }
 
 @test "read state: a row whose team key is changed by a plain write counts for the team it left" {
