@@ -1,0 +1,89 @@
+#!/usr/bin/env node
+// One `wait` request to a running agmsgd, for `inbox.sh --wait N`.
+//
+//   node agent-wait-client.mjs <installRoot> <team> <member> <seconds> [session]
+//
+// Prints ONE line of JSON on stdout and exits 0:
+//   {"type":"messages",...} | {"type":"nothing",...} | {"type":"could_not_check",...}
+//   | {"type":"busy"} | {"type":"ended"}
+//   | {"type":"unavailable","reason":...}   agmsgd is not running, is too old to know the
+//                                            agent role, or the socket could not be used.
+// "unavailable" is the caller's cue to fall back to today's plain check; it is never an
+// answer about messages. "ended" is a connection that closed with no answer (the wait was
+// replaced, or agmsgd went away).
+
+import { createConnection } from "node:net";
+import { pathToFileURL } from "node:url";
+import { PROTOCOL_VERSION } from "./control.mjs";
+import { readLivenessRecord } from "./heartbeat.mjs";
+
+export function waitViaDaemon({ socketPath, team, member, seconds, session, connectMs = 3000, extraMs = 10000 }) {
+  return new Promise((resolve) => {
+    let finished = false;
+    let helloDone = false;
+    let buffer = "";
+    const socket = createConnection(socketPath);
+    const done = (result) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(result);
+    };
+    // Before the daemon answers hello it should be quick; after the wait request the
+    // answer may take the whole wait, plus a little slack for the last poll round.
+    let timer = setTimeout(() => done({ type: "unavailable", reason: "agmsgd did not answer" }), connectMs);
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, role: "agent" }) + "\n");
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      let nl;
+      while ((nl = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        let msg;
+        try { msg = JSON.parse(line); } catch { return done({ type: "unavailable", reason: "agmsgd sent something that is not JSON" }); }
+        if (!helloDone) {
+          if (msg?.type !== "hello_ok") return done({ type: "unavailable", reason: msg?.reason ?? "agmsgd refused the agent role" });
+          helloDone = true;
+          clearTimeout(timer);
+          timer = setTimeout(() => done({ type: "unavailable", reason: "agmsgd did not answer the wait" }), seconds * 1000 + extraMs);
+          const request = { type: "wait", team, member, timeout_ms: seconds * 1000 };
+          if (session) request.session = session;
+          socket.write(JSON.stringify(request) + "\n");
+          continue;
+        }
+        if (msg?.type === "error") return done({ type: "unavailable", reason: msg.reason ?? "agmsgd refused the wait" });
+        return done(msg);
+      }
+    });
+    socket.on("error", (error) => done({ type: "unavailable", reason: error.code ?? error.message }));
+    socket.on("end", () => done(helloDone ? { type: "ended" } : { type: "unavailable", reason: "agmsgd closed the connection" }));
+    socket.on("close", () => done(helloDone ? { type: "ended" } : { type: "unavailable", reason: "agmsgd closed the connection" }));
+  });
+}
+
+export function ownerSocket(installRoot) {
+  try {
+    const { owner } = readLivenessRecord(installRoot);
+    return owner?.state === "ready" && owner.socket ? owner.socket : null;
+  } catch {
+    return null;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [installRoot, team, member, secondsText, session] = process.argv.slice(2);
+  const seconds = Number(secondsText);
+  let result;
+  if (!installRoot || !team || !member || !Number.isInteger(seconds) || seconds <= 0 || seconds > 3600) {
+    result = { type: "unavailable", reason: "usage: agent-wait-client.mjs <installRoot> <team> <member> <seconds 1..3600> [session]" };
+  } else {
+    const socketPath = ownerSocket(installRoot);
+    result = socketPath
+      ? await waitViaDaemon({ socketPath, team, member, seconds, session })
+      : { type: "unavailable", reason: "agmsgd is not running" };
+  }
+  process.stdout.write(JSON.stringify(result) + "\n");
+}
