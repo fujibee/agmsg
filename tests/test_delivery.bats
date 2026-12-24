@@ -2385,7 +2385,8 @@ JSON
   chmod +x "$emit"
   local ps1="$TEST_PROJECT/wrap-utf8.ps1"
   windows_wrap "sh '$emit'" > "$ps1"
-  cmd.exe /c "chcp 932 >nul & powershell -NoProfile -ExecutionPolicy Bypass -File $(cygpath -w "$ps1") > $(cygpath -w "$TEST_PROJECT/out.bin")"
+  # MSYS rewrites a bare /c argument into a path, which leaves cmd.exe interactive.
+  MSYS2_ARG_CONV_EXCL="*" cmd.exe /c "chcp 932 >nul & powershell -NoProfile -ExecutionPolicy Bypass -File $(cygpath -w "$ps1") > $(cygpath -w "$TEST_PROJECT/out.bin")"
   printf '{"reason":"\xe8\xa8\x8e\xe8\xab\x96 1"}' > "$TEST_PROJECT/expected.bin"
   cmp "$TEST_PROJECT/expected.bin" "$TEST_PROJECT/out.bin"
 }
