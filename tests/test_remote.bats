@@ -4903,3 +4903,51 @@ read_frontiers_advanced_in_last_post() {
   refute grep -qF "not confirmed to the sender" <<<"$output"
   [ "$(read_frontiers_advanced_in_last_post)" -ge 1 ]
 }
+
+# What a reader on another machine does when it shows a message: it posts its read frontier.
+other_machine_reads_everything_for() {
+  local member="$1" mid cur tid cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  mid="$(jq -r --arg m "$member" '.agents[$m].member_id' "$cfg")"
+  tid="$(jq -r '.remote_binding.remote_team_id' "$cfg")"
+  cur="$(curl -sS -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $tid" "$ENDPOINT/v1/capabilities" | jq -r '.current_seq')"
+  curl -sS -X POST -H 'Content-Type: application/json' -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $tid" \
+    -d "{\"updates\":[{\"member_id\":\"$mid\",\"server_seq\":\"$cur\",\"exact_wire_ids\":[]}],\"page_after\":null,\"page_limit\":1000}" \
+    "$ENDPOINT/v1/read-state/sync" >/dev/null
+}
+
+@test "history on a fetch team shows a message the recipient read elsewhere as read, with no other command in between" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam alice bob "did bob read this" >/dev/null
+  bash "$SCRIPTS/remote.sh" fetch testteam >/dev/null
+  run bash "$SCRIPTS/history.sh" testteam
+  grep -qE "● .*did bob read this" <<<"$output"
+  other_machine_reads_everything_for bob
+  run bash "$SCRIPTS/history.sh" testteam
+  [ "$status" -eq 0 ]
+  grep -qE "○ .*did bob read this" <<<"$output"
+  refute grep -qF "could not be refreshed" <<<"$output"
+}
+
+@test "history on a fetch team shows ? and says the marks could not be refreshed when the server does not answer" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam alice bob "while the server is away" >/dev/null
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/history.sh" testteam
+  [ "$status" -eq 0 ]
+  grep -qE "\? .*while the server is away" <<<"$output"
+  refute grep -qE "[●○] .*while the server is away" <<<"$output"
+  grep -qF "the read marks could not be refreshed from the server" <<<"$output"
+}
+
+@test "history on a team that is not synced on demand does not touch the server" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice bob "engine team" >/dev/null
+  local before; before="$(curl -sS "$ENDPOINT/_test/requests" | jq '.requests | length')"
+  run bash "$SCRIPTS/history.sh" testteam
+  [ "$status" -eq 0 ]
+  grep -qE "● .*engine team" <<<"$output"
+  [ "$(curl -sS "$ENDPOINT/_test/requests" | jq '.requests | length')" -eq "$before" ]
+}

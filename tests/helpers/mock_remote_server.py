@@ -425,6 +425,8 @@ if PULL_FILE:
 PUSHED_MESSAGES = []
 # Every POST /v1/read-state/sync body, read back via GET /_test/read-state-posts.
 READ_STATE_POSTS = []
+# Per (team id, member id): the highest read frontier any client posted, handed back to the next read-state request.
+READ_FRONTIERS = {}
 # Every request's method and path in arrival order, read back via GET /_test/requests.
 REQUEST_LOG = []
 
@@ -1571,6 +1573,13 @@ class Handler(BaseHTTPRequestHandler):
                 READ_STATE_POSTS.append(json.loads(raw))
             except Exception:
                 READ_STATE_POSTS.append(None)
+            try:
+                _posted_team = self.headers.get("Agmsg-Team-ID", "") or PULL_TEAM_ID
+                for _update in (json.loads(raw).get("updates") or []):
+                    _key = (_posted_team, _update["member_id"])
+                    READ_FRONTIERS[_key] = max(READ_FRONTIERS.get(_key, 0), int(_update["server_seq"]))
+            except Exception:
+                pass
             # Per team, like the pull side: the binding the client checks is
             # the caller's own, and the frontier stream must name exactly that
             # team's members (readStateCycle fails on an omitted frontier), so
@@ -1588,7 +1597,7 @@ class Handler(BaseHTTPRequestHandler):
                 "current_seq": str(len(_log_for(team_id))),
                 "items": [
                     {"kind": "frontier", "member_id": member["member_id"],
-                     "server_seq": "0"}
+                     "server_seq": str(READ_FRONTIERS.get((team_id, member["member_id"]), 0))}
                     for member in members
                 ],
                 "next_page_after": None,
