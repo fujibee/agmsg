@@ -144,5 +144,5 @@ For `delivery agmsgd|monitor|turn|both|off` (and the same values after the alias
 <!-- /agmsg:slot mode -->
 
 <!-- agmsg:slot always-on -->
-Claude Code on a claude-code-remote host (Claude Duet): `host-setup.sh` in step 5 does the host steps and prints the per-turn line for `CLAUDE.md` and the setup script to show the user.
+Claude Code on a claude-code-remote host (Claude Duet): `host-setup.sh` in step 5 does the host steps and prints the per-turn line for `CLAUDE.md` (it also brings agmsg back after a rebuild) and the setup script to show the user.
 <!-- /agmsg:slot always-on -->

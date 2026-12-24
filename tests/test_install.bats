@@ -1532,7 +1532,81 @@ _connect_testteam_for_handover() {
 # /mnt/project-files (AGMSG_DUET_BACKUP_ROOT stands in for that mount here).
 _duet_install_env() {   # <home>  (prints nothing; runs the fresh install)
   run env HOME="$1" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
-    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" bash "$REPO_ROOT/install.sh" --cmd agmsg
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" AGMSG_DUET_SETUP_PATH="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg
+}
+
+# A stand-in for npx: "npx -y agmsg@<v> install <args>" runs this checkout's install.sh <args>.
+_duet_fake_npx() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat > "$BATS_TEST_TMPDIR/bin/npx" <<EOF
+#!/usr/bin/env bash
+echo "npx \$*" >> "$BATS_TEST_TMPDIR/npx-calls"
+[ "\$1" = -y ] && shift
+shift   # agmsg@<version>
+[ "\$1" = install ] && shift
+exec bash "$REPO_ROOT/install.sh" "\$@"
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/bin/npx"
+}
+
+@test "install on a Duet container: the setup script follows the installed version and is never moved to an older one" {
+  mkdir -p "$BATS_TEST_TMPDIR/mnt"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  local setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" v
+  v="$(cat "$REPO_ROOT/VERSION")"
+  grep -Fq "if npx -y agmsg@$v install --terminal claude-code-remote" "$setup"
+  grep -Fq "setup script at $setup installs agmsg $v" <<<"$output"
+  # A script that already installs a newer agmsg is kept by an update.
+  sed -i.bak "s/agmsg@$v /agmsg@99.0.0 /" "$setup"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
+    AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'if npx -y agmsg@99.0.0 install' "$setup"
+  grep -Fq "setup script at $setup installs agmsg 99.0.0" <<<"$output"
+  grep -Fq 'scripts/host-setup.sh <team> <member>  once' <<<"$output"
+  # One from an older agmsg is raised to this one.
+  sed -i.bak "s/agmsg@99.0.0 /agmsg@1.0.0 /" "$setup"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
+    AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq "if npx -y agmsg@$v install" "$setup"
+}
+
+@test "install on a Duet container: after a rebuild the per-turn line brings agmsg back from the mount and reads; a failed restore says so and runs nothing else" {
+  local oldhome="$BATS_TEST_TMPDIR/old" setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh"
+  mkdir -p "$oldhome" "$BATS_TEST_TMPDIR/mnt"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  [ -f "$setup" ]
+  # The rebuilt container: an empty HOME. The per-turn line's first part, as host-setup writes it.
+  _duet_fake_npx
+  local S="$SK/scripts"
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" CLAUDE_CODE_REMOTE=1 \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" AGMSG_DUET_SETUP_PATH="$setup" \
+    bash -c "[ -f $S/agmsg ] || bash $setup --turn && { echo READ-RAN ; }"
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsg setup: installing agmsg' <<<"$output"
+  grep -q 'restored this machine from the backup' <<<"$output"
+  grep -Fq 'READ-RAN' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  # A restore that fails: the setup script says so, exits 1 with --turn, and the read does not run.
+  rm -rf "$SK"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/npx"
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    bash -c "[ -f $S/agmsg ] || bash $setup --turn && { echo READ-RAN ; }"
+  [ "$status" -eq 1 ]
+  grep -Fq 'agmsg could not be installed and restored' <<<"$output"
+  refute grep -Fq 'READ-RAN' <<<"$output"
+  # As the environment's Setup script (no --turn) the same failure does not fail the environment.
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$setup"
+  [ "$status" -eq 0 ]
 }
 
 @test "install on a Duet container: a fresh install with a backup under the mount restores it before anything else, keys included" {

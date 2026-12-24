@@ -316,6 +316,28 @@ agmsg_install_duet_preflight() {   # <skill_dir>
   return 0
 }
 
+# On a Duet container: keep the setup script on the mount in step with this install's
+# version (never moved to an older one; scripts/lib/duet-backup.sh), and on an update ask
+# the agent to refresh its per-turn line, which is what runs that script after a rebuild.
+agmsg_install_duet_setup_script() {   # <skill_dir> <fresh|update>
+  local skill="$1" v path
+  [ -f "$skill/scripts/lib/duet-backup.sh" ] || return 0
+  # shellcheck source=/dev/null
+  source "$skill/scripts/lib/duet-backup.sh" || return 0
+  agmsg_duet_terminal_active "$skill" || return 0
+  v="$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null)"; v="${v#v}"
+  case "$v" in ''|*[!0-9A-Za-z.-]*) return 0 ;; esac
+  path="$(agmsg_duet_setup_path)"
+  if agmsg_duet_write_setup "$skill" "$v"; then
+    echo "  ✓ setup script at $path installs agmsg $(agmsg_duet_setup_version "$path")"
+  else
+    echo "  ! could not write the setup script to $path; after a rebuild this agent cannot bring agmsg back by itself until it is (run: bash $skill/scripts/host-setup.sh <team> <member>)" >&2
+  fi
+  if [ "$2" = update ]; then
+    echo "  agent: run  bash $skill/scripts/host-setup.sh <team> <member>  once, with the team and member from the agmsg line in this project's CLAUDE.md, and do what it prints: it refreshes that line."
+  fi
+}
+
 # On a Claude Duet container /root is wiped on a rebuild, so this install keeps
 # a copy under /mnt/project-files (scripts/lib/duet-backup.sh). A fresh install
 # there, with no teams and no device of its own yet, restores that copy before
@@ -2135,6 +2157,7 @@ $_agmsg_running_team"
     agmsg_install_muse_hook "$SKILL_DIR"
   fi
   agmsg_install_pin_sync_mode "$SKILL_DIR" update
+  agmsg_install_duet_setup_script "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
   agmsg_install_hand_over_to_agmsgd "$SKILL_DIR"
   echo "  ✓ Update complete"
@@ -2379,6 +2402,7 @@ fi
 AGMSG_INSTALL_RESTORE_STOP=""
 agmsg_install_duet_restore "$SKILL_DIR"
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
+[ -n "$AGMSG_INSTALL_RESTORE_STOP" ] || agmsg_install_duet_setup_script "$SKILL_DIR" fresh
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
