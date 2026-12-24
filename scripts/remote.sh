@@ -1362,6 +1362,25 @@ _remote_escrow_publish_epoch() {
     echo "agmsg: could not ask the server which team key epochs it holds; nothing was sent." >&2; return 1; }
   next=$((server_epoch + 1))
   if [ "$next" -gt "$local_epoch" ]; then next="$local_epoch"; fi
+  # A rotation seals every epoch 1..N. Once per run, before any sealing, an account-key team fetches
+  # this machine's own bundle and imports it (it may hold epochs this machine lacks); the body is then
+  # refused only if an epoch is still missing, which is stated with its number. The probe must answer
+  # exactly v1 or v2: a failed or odd answer is stated and nothing is sent.
+  if [ "$local_epoch" -gt 1 ]; then
+    local body_kind
+    body_kind="$(bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$local_epoch" --team-id "$remote_team_id" --probe-v2 1 2>/dev/null)" || body_kind=""
+    case "$body_kind" in
+      v1) ;;
+      v2)
+        # Best effort: a bundle that holds no more than this machine already has is refused by the
+        # import as a truncation, which is the normal case on the machine that rotated. What keeps
+        # the registration safe is the body build, which refuses unless epochs 1..N-1 are all here.
+        _remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" >/dev/null 2>&1 || true ;;
+      *)
+        echo "agmsg: could not tell which form of the team key the server takes; the key was not sent. It stays queued here and is tried again later." >&2
+        return 1 ;;
+    esac
+  fi
   while [ "$next" -le "$local_epoch" ]; do
     _remote_escrow_send_epoch "$team" "$address" "$remote_team_id" "$next" || return 1
     next=$((next + 1))
@@ -1385,15 +1404,6 @@ _remote_escrow_send_epoch() {
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
   chmod 600 "$body"
-  # A rotation seals every epoch 1..N, so before sealing, an account-key team fetches this machine's
-  # own bundle and imports it (it may hold epochs this machine lacks). The body is then refused only
-  # if an epoch is still missing, and that is stated with its number.
-  if [ "$epoch" -gt 1 ] && [ "$(bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" --probe-v2 1 2>/dev/null)" = "v2" ]; then
-    _remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" >/dev/null 2>&1 || {
-      rm -f "$body" "$out"
-      echo "agmsg: could not fetch this computer's own copy of the team key history before rotating; the key was not sent. It stays queued here." >&2
-      return 1; }
-  fi
   ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
     rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
   # The body holds the private key, so it is only ever read by the file the

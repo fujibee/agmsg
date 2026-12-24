@@ -1797,7 +1797,7 @@ account_server() {
 
 # connect with no account key (v1 registers epoch 1), then the account gets a key: a repeat send is v2.
 account_after_connect() {
-  local covers_less="$1" ids
+  local covers_less="$1" fail_reads="${2:-0}" ids
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
@@ -1806,7 +1806,7 @@ account_after_connect() {
     const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
     console.log([a.recipient, d.recipient].join(" "));')"
   set -- $ids
-  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":$covers_less}" >/dev/null
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":$covers_less,\"fail_reads\":$fail_reads}" >/dev/null
 }
 
 @test "account key: copy_covers_less fetches this computer's own bundle once and sends again, nothing shown" {
@@ -1825,4 +1825,18 @@ account_after_connect() {
   [ "$status" -ne 0 ]
   has "$output" "still holds more of this team's key history"
   [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
+}
+
+@test "account key: a rotation whose first account-key read fails sends nothing, and the next run fetches its bundle, then registers v2" {
+  skip_if_no_age
+  account_after_connect 0 1
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -ne 0 ]
+  has "$output" "could not tell which form of the team key the server takes"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq -c '.posts[-1].account.epochs')" = "[1,2]" ]
 }
