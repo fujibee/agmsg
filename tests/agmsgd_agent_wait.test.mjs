@@ -347,3 +347,14 @@ test("wait: once a covering check says nothing, that nothing is the deadline ans
   await until(() => answers.length === 1, "answered");
   assert.deepEqual(answers[0], NOTHING("covered"));
 });
+
+test("wait: a covered nothing followed by lost coverage stays the deadline answer, marked stale, with its own covering time", async () => {
+  const c = clock();
+  let calls = 0;
+  const covered = { type: "nothing", checked_at: "2026-12-24T09:59:50.000Z" };
+  const reg = createWaitRegistry({ ...c, pollMs: 1000, check: async () => (++calls < 3 ? covered : { type: "pending", reason: "the last completed round was not written by this engine process" }) });
+  const { ctx, answers } = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 8000 }, ctx);
+  await until(() => answers.length === 1, "answered");
+  assert.deepEqual(answers[0], { ...covered, stale: true });
+});

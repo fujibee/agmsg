@@ -145,3 +145,46 @@ test("messages read before the covering round completed are stale, and certified
   assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), { ...MESSAGES, stale: true });
   assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), MESSAGES);
 });
+
+test("a covered nothing carries the time the covering round began, not the local read time", async () => {
+  const sync = fakeSync({ rounds: () => ({ ok: true, completed_at: "2026-12-24T10:05:00.000Z", began_at: "2026-12-24T10:04:58.000Z" }) });
+  const w = createServerAwareWait({ check: async () => ({ type: "nothing", checked_at: "2026-12-24T10:06:00.000Z" }), isServerBound: () => true, sync: () => sync });
+  const r = await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" });
+  assert.equal(r.checked_at, "2026-12-24T10:04:58.000Z");
+});
+
+test("cached messages carry the start of the last round this engine finished, and stay stale", async () => {
+  const sync = fakeSync({ rounds: () => ({ ok: false, reason: "the last completed round began before the question", last_began_at: "2026-12-24T09:59:50.000Z" }) });
+  const w = createServerAwareWait({ check: async () => ({ ...MESSAGES, checked_at: "2026-12-24T10:06:00.000Z" }), isServerBound: () => true, sync: () => sync });
+  const r = await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" });
+  assert.equal(r.stale, true);
+  assert.equal(r.checked_at, "2026-12-24T09:59:50.000Z");
+});
+
+test("a holder move while the same engine keeps running: the old holder's wait is superseded silently, the new holder's nothing needs a round that began after the new request", async () => {
+  let clockMs = Date.parse("2026-12-24T10:00:00Z");
+  let lastRoundBegan = clockMs - 5_000; // a round from before either request
+  let sleeps = 0;
+  const sync = fakeSync({ rounds: (_t, since) => (lastRoundBegan >= since
+    ? { ok: true, completed_at: new Date(lastRoundBegan + 1000).toISOString(), began_at: new Date(lastRoundBegan).toISOString() }
+    : { ok: false, reason: "the last completed round began before the question" }) });
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => sync });
+  const reg = createWaitRegistry({
+    now: () => clockMs, isoNow: () => new Date(clockMs).toISOString(), pollMs: 1000, check: w.check, hold: w.hold,
+    // The engine's next round begins after the new holder's request, on the second wait of the poll loop.
+    sleep: async () => { clockMs += 1000; sleeps += 1; if (sleeps === 2) lastRoundBegan = clockMs; },
+  });
+  const open = () => { const answers = []; return { answers, ctx: { respond: (a) => answers.push(a), onClose: () => () => {}, closed: false } }; };
+  const oldHolder = open();
+  const pending = [];
+  pending.push(reg.onWait({ team: "t", member: "m", timeout_ms: 3000, session: "old" }, oldHolder.ctx));
+  const newHolder = open();
+  pending.push(reg.onWait({ team: "t", member: "m", timeout_ms: 3000, session: "new" }, newHolder.ctx));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(oldHolder.answers, [{ type: "ended", reason: "superseded" }]);
+  // The new holder's nothing is the one from the round that began after its request.
+  assert.equal(newHolder.answers.length, 1);
+  assert.equal(newHolder.answers[0].type, "nothing");
+  assert.equal(newHolder.answers[0].checked_at, new Date(lastRoundBegan).toISOString());
+  assert.ok(Date.parse(newHolder.answers[0].checked_at) >= Date.parse("2026-12-24T10:00:00Z"));
+});

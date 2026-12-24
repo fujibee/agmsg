@@ -605,8 +605,10 @@ export function createSyncSupervisor({
     // engine): only a round this engine process wrote itself counts.
     if (!entry.engineId || stamp?.engine_id !== entry.engineId) return { ok: false, reason: "the last completed round was not written by this engine process" };
     if (completed < (entry.startedAt ?? 0)) return { ok: false, reason: "the last completed round is from an earlier engine process" };
-    if (completed - duration < sinceMs) return { ok: false, reason: "the last completed round began before the question" };
-    return { ok: true, completed_at: iso(completed) };
+    // When this engine's last round began: what a cached answer can honestly say it was checked as of.
+    const began = iso(completed - duration);
+    if (completed - duration < sinceMs) return { ok: false, reason: "the last completed round began before the question", last_began_at: began };
+    return { ok: true, completed_at: iso(completed), began_at: began };
   }
 
   async function tick(team) {

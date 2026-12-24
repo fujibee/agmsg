@@ -28,8 +28,14 @@ export function createServerAwareWait({ check, isServerBound, sync }) {
     const result = await check(team, member, opts);
     if (!isServerBound(team)) return result;
     if (result?.type !== "messages" && result?.type !== "nothing") return result;
-    if (result.type === "messages") return covered.ok ? result : { ...result, stale: true };
-    return covered.ok ? result : { type: "pending", reason: covered.reason };
+    // checked_at is when the covering round BEGAN: the server was read from then on, not when the local
+    // store was read. A cached answer carries the start of the last round this engine finished, if any.
+    const began = covered.began_at ?? covered.last_began_at;
+    if (result.type === "messages") {
+      if (covered.ok) return { ...result, ...(began ? { checked_at: began } : {}) };
+      return { ...result, stale: true, ...(began ? { checked_at: began } : {}) };
+    }
+    return covered.ok ? { ...result, checked_at: began ?? result.checked_at } : { type: "pending", reason: covered.reason };
   }
 
   function hold(team) {

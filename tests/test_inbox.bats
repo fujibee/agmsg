@@ -850,3 +850,19 @@ EOF
   [[ "$output" != *"did not come up"* ]]
   [ ! -e "$TEST_SKILL_DIR/stub-args" ]
 }
+
+@test "inbox --wait: messages answered before the server was checked say so, with the last check time" {
+  wait_stub '{"type":"messages","messages":[],"stale":true,"checked_at":"2026-12-24T10:00:00.000Z"}' "bash '$SCRIPTS/send.sh' testteam alice bob 'cached one' >/dev/null"
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not checked with the server since 10:00:00 UTC"* ]]
+  [[ "$output" == *"cached one"* ]]
+}
+
+@test "inbox --wait: a nothing that a later round could not confirm says how old the server check is" {
+  wait_stub '{"type":"nothing","checked_at":"2026-12-24T09:59:50.000Z","stale":true}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not checked with the server since 09:59:50 UTC"* ]]
+  [[ "$output" == *"No new messages."* ]]
+}
