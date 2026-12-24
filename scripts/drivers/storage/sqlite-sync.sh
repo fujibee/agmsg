@@ -957,7 +957,8 @@ storage_sync_prepare_push() {
     | (.recipients // []) as $r
     | (if .cipher=="none" then (.key_id==null and $r==[])
        elif .cipher=="age-v1" then
-         ((.key_id|type)=="string" and (.key_id|test("^[a-z0-9][a-z0-9._-]{0,63}$"))
+         ((.key_id|type)=="string" and (.key_id|test("[\r\n]")|not)
+          and (.key_id|test("^[a-z0-9][a-z0-9._-]{0,63}$"))
           and ($r|type)=="array" and ($r|length)>=1 and ($r|length)<=256
           and ($r|all(.[]; type=="string")))
        else false end) as $ok
