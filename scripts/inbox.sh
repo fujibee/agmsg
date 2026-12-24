@@ -40,10 +40,12 @@ agmsg_self_rename_on_action "$TEAM" "$AGENT"
 # few seconds. A hook's --quiet check reads only what this machine has. When the
 # server cannot be reached the cached unread is shown, with one line saying so.
 _agmsg_fetch_note=""
+_agmsg_on_demand=false
 if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
   # shellcheck source=scripts/lib/fetch-team.sh
   . "$SCRIPT_DIR/lib/fetch-team.sh"
   if agmsg_team_syncs_on_demand "$TEAM"; then
+    _agmsg_on_demand=true
     _agmsg_fetch_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     _agmsg_fetch_rc=0
     agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_fetch_rc=$?
@@ -55,6 +57,17 @@ if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
   fi
 fi
 
+# A check that did not finish must not read as "nothing new": when the server could
+# not be asked, say so (what this machine had at that time was empty), and keep
+# "No new messages." for a check that did run.
+_agmsg_say_none() {
+  if [ -n "$_agmsg_fetch_note" ]; then
+    echo "agmsg: I could not check for new messages: $_agmsg_fetch_note (nothing was waiting on this machine)"
+  else
+    echo "No new messages."
+  fi
+}
+
 # An inbox check must not create the store, so a team that has never been
 # written to has no file yet. Since the stores split per team that is the
 # ORDINARY state of a freshly joined team, not a broken install — before the
@@ -63,8 +76,7 @@ fi
 # Driver-level, so it covers jsonl's events.jsonl as well as sqlite's file.
 if ! storage_store_exists "$TEAM"; then
   if [ "$QUIET" = true ]; then exit 0; fi
-  [ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
-  echo "No new messages."
+  _agmsg_say_none
   exit 0
 fi
 
@@ -76,8 +88,7 @@ UNREAD_JSONL=$(storage_list_unread "$TEAM" "$AGENT")
 
 if [ -z "$UNREAD_JSONL" ]; then
   if [ "$QUIET" = true ]; then exit 0; fi
-  [ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
-  echo "No new messages."
+  _agmsg_say_none
   exit 0
 fi
 
@@ -155,5 +166,23 @@ fi
 if [ "${#IDS[@]}" -gt 0 ]; then
   if ! storage_mark_read_batch "$TEAM" "$AGENT" "${IDS[@]}" >/dev/null 2>&1; then
     echo "agmsg: failed to record read state for ${#IDS[@]} displayed message(s); some or all may be shown again (#1011)" >&2
+  elif [ "$_agmsg_on_demand" = true ]; then
+    # A team that syncs on demand has no engine to carry the read mark to the server
+    # later, so one more bounded round trip sends it before this command returns. A
+    # round that did not finish leaves the mark here only, and the sender still
+    # sees the message as unread: say so instead of implying it was confirmed.
+    # The first round of this call already failed: another bounded wait would only
+    # repeat it, so the reason is that round's.
+    _agmsg_mark_rc=0
+    if [ -n "$_agmsg_fetch_note" ]; then
+      _agmsg_mark_rc=1 # AGMSG_FETCH_REASON still holds that round's reason
+    else
+      agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_mark_rc=$?
+      # 3: the round trip finished; only an unsent message is left, which is not the mark.
+      [ "$_agmsg_mark_rc" -ne 3 ] || _agmsg_mark_rc=0
+    fi
+    if [ "$_agmsg_mark_rc" -ne 0 ]; then
+      echo "agmsg: read here, not confirmed to the sender yet (${AGMSG_FETCH_REASON:-the round trip did not finish}); it is sent at the next check"
+    fi
   fi
 fi

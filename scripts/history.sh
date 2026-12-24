@@ -138,10 +138,24 @@ RECIPIENTS=$(while IFS=$'\x1f' read -r _f to _rest; do
   [ -n "$to" ] && printf '%s\n' "$to"
 done <<< "$ROWS" | sort -u)
 
+# The one place the read state of a recipient is looked up. A lookup that fails
+# marks the recipient unknown rather than leaving its messages looking read; the
+# server-backed lookup that will replace this keeps the same contract: it prints the
+# recipient's unread ids and returns non-zero when the answer is not known.
+_history_unread_jsonl() {
+  # Test seam, like inbox.sh's mark barrier: make one recipient's lookup fail.
+  if [ -n "${AGMSG_TEST_UNREAD_LOOKUP_FAIL:-}" ] && [ "${AGMSG_TEST_UNREAD_LOOKUP_FAIL}" = "$2" ]; then return 1; fi
+  storage_list_unread "$1" "$2"
+}
+
 UNREAD_IDS=""
+UNKNOWN_RECIPIENTS=""
 while IFS= read -r r; do
   [ -n "$r" ] || continue
-  u=$(storage_list_unread "$TEAM" "$r") || continue
+  if ! u=$(_history_unread_jsonl "$TEAM" "$r"); then
+    UNKNOWN_RECIPIENTS+="$r"$'\n'
+    continue
+  fi
   [ -n "$u" ] || continue
   uarr="[$(printf '%s' "$u" | LC_ALL=C paste -sd, -)]"
   # #777: a recipient's unread backlog grows independently of the display limit, so
@@ -173,11 +187,14 @@ done <<< "$RECIPIENTS"
 
 while IFS=$'\x1f' read -r from to body ts id; do
   [ -n "$ts$from$to$body" ] || continue
-  if printf '%s\n' "$UNREAD_IDS" | grep -Fxq "$id"; then status='●'; else status='○'; fi
+  # Builtin match, not another grep per row: the listing already spawns one.
+  if [[ $'\n'"$UNKNOWN_RECIPIENTS" == *$'\n'"$to"$'\n'* ]]; then status='?'; _history_unknown=1
+  elif printf '%s\n' "$UNREAD_IDS" | grep -Fxq "$id"; then status='●'; else status='○'; fi
   # A body's line breaks arrive as \x1e (one row per message); show them as
   # line breaks, indented under the header (#1780).
   echo "  $status [$ts] $from → $to: ${body//$'\x1e'/$'\n'      }"
 done <<< "$ROWS"
+[ "${_history_unknown:-0}" != 1 ] || echo "agmsg: ? = the read state could not be looked up, so it is not known whether it was read" >&2
 # A fetch that failed was reported above; the listing is still complete for what
 # is local, so say so with the exit status rather than hiding it.
 exit "$FETCH_RC"

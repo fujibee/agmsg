@@ -423,6 +423,8 @@ if PULL_FILE:
     with open(PULL_FILE, encoding="utf-8") as handle:
         PULL_MESSAGES = [json.loads(line) for line in handle if line.strip()]
 PUSHED_MESSAGES = []
+# Every POST /v1/read-state/sync body, read back via GET /_test/read-state-posts.
+READ_STATE_POSTS = []
 
 # MOCK_PUSH_GATE=<n> (test only): every POST /v1/messages waits until <n> of them are in
 # flight at once (or 20 s), so a test can prove its clients really overlapped. The server
@@ -877,6 +879,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/_test/push-gate":
             with STORE_LOCK:
                 self._send_json(200, dict(PUSH_GATE_STATE))
+            return
+        if self.path == "/_test/read-state-posts":
+            self._send_json(200, {"posts": READ_STATE_POSTS})
             return
         if self.path == "/_test/pushed":
             self._send_json(200, {"messages": PUSHED_MESSAGES})
@@ -1550,6 +1555,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/v1/read-state/sync":
+            try:
+                READ_STATE_POSTS.append(json.loads(raw))
+            except Exception:
+                READ_STATE_POSTS.append(None)
             # Per team, like the pull side: the binding the client checks is
             # the caller's own, and the frontier stream must name exactly that
             # team's members (readStateCycle fails on an omitted frontier), so

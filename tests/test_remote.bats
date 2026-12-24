@@ -4643,7 +4643,27 @@ pushed_with() {
   release_holder
   [ "$status" -eq 0 ]
   grep -qF "could not reach the server (another fetch of this team is running)" <<<"$output"
+  # A check that did not finish never reads as "nothing new".
+  grep -qF "I could not check for new messages" <<<"$output"
+  refute grep -qF "No new messages." <<<"$output"
+}
+
+@test "inbox on a fetch team whose fetch timed out says it could not check, not that there are no new messages" {
+  fetch_team
+  mock_signal STOP
+  AGMSG_INBOX_FETCH_SECONDS=1 run bash "$SCRIPTS/inbox.sh" testteam alice
+  mock_signal CONT
+  [ "$status" -eq 0 ]
+  grep -qF "I could not check for new messages: could not reach the server (timed out after 1 s (bound 1 s))" <<<"$output"
+  refute grep -qF "No new messages." <<<"$output"
+}
+
+@test "inbox on a fetch team whose check finished and found nothing still says no new messages" {
+  fetch_team
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
   grep -qF "No new messages." <<<"$output"
+  refute grep -qF "could not check" <<<"$output"
 }
 
 @test "inbox on a fetch team fetches first, and shows what it had with one line when the server is unreachable" {
@@ -4728,4 +4748,48 @@ pushed_with() {
   [ "$status" -ne 0 ]
   grep -qF "fetch failed (ECONNREFUSED)" <<<"$output"
   refute grep -qF "$ENDPOINT" <<<"$output"
+}
+
+
+# Read marks reach the server as a member's read frontier in a read-state post. Prints
+# how many members' frontiers in the LAST post are past everything an earlier post said.
+read_frontiers_advanced_in_last_post() {
+  curl -sS "$ENDPOINT/_test/read-state-posts" | jq '
+    [.posts[] | select(. != null)] as $p
+    | if ($p | length) < 2 then 0 else
+        ($p[-1].updates // []) as $last
+        | [$p[:-1][] | (.updates // [])[]] as $earlier
+        | [$last[] | . as $u
+            | select(($u.server_seq | tonumber) > ([$earlier[] | select(.member_id == $u.member_id) | (.server_seq | tonumber)] | max // -1))]
+        | length
+      end'
+}
+
+@test "inbox on a fetch team has sent the read mark to the server before it returns" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "for the read mark" >/dev/null
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  grep -qF "for the read mark" <<<"$output"
+  refute grep -qF "not confirmed to the sender" <<<"$output"
+  # Already on the server when the command returned, with no later fetch to carry it.
+  [ "$(read_frontiers_advanced_in_last_post)" -ge 1 ]
+}
+
+@test "inbox on a fetch team says the read mark is not confirmed when the round that carries it fails" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "read while the server is away" >/dev/null
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  grep -qF "read while the server is away" <<<"$output"
+  grep -qF "read here, not confirmed to the sender yet" <<<"$output"
+}
+
+@test "inbox on a fetch team with nothing unread runs one round, not two" {
+  fetch_team
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  refute grep -qF "not confirmed" <<<"$output"
+  [ "$(curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | length')" -eq 1 ]
 }
