@@ -61,13 +61,13 @@ teardown() { teardown_test_env; }
   [ ! -s "$AGMSG_READY_TEST_LOG" ]
 }
 
-@test "a host terminal not running, intent off: returns 1 at once, never starts, writes a backoff stamp" {
+@test "a host terminal not running, intent off: returns 2 (not 1), never starts, writes no backoff stamp" {
   printf '%s\n' claude-code-remote > "$SKILL/run/install-terminal"
   sqlite3 "$SKILL/run/install.db" "UPDATE daemon_intent SET desired='off';"
   run agmsg_agent_role_ready "$SKILL"
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 2 ]
   [ ! -s "$AGMSG_READY_TEST_LOG" ]
-  [ -s "$SKILL/run/agent-ready-backoff" ]
+  [ ! -e "$SKILL/run/agent-ready-backoff" ]
 }
 
 @test "a host terminal not running, intent on, agmsgd never comes up: one start attempt, returns 1, writes a backoff stamp" {

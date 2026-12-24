@@ -835,3 +835,18 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"still delivered"* ]]
 }
+
+@test "plain inbox on an always-on host: agmsgd off on purpose reads directly, with no false fallback line" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  cat > "$TEST_SKILL_DIR/scripts/lib/agent-ready.sh" <<'EOF'
+agmsg_agent_role_ready() { return 2; }
+EOF
+  bash "$SCRIPTS/send.sh" testteam alice bob "still delivered, intent off"
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"still delivered, intent off"* ]]
+  [[ "$output" != *"did not come up"* ]]
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
