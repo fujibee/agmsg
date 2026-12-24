@@ -116,6 +116,13 @@ _dirty() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE((SELECT n FROM sync_
 _prepared_runs() { _prepared_rowids; }
 _prepared_rowids() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE((SELECT runs FROM sync_read_mark),0);"; }  # how many times the answer was worked out
 
+# a new store for each round of a loop, in the test's own directory (the old one is simply left behind)
+_fresh_stores() {
+  AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/store-$1"; export AGMSG_STORAGE_PATH
+  _AGMSG_STORAGE_DIR_CACHE=""
+  storage_init demo >/dev/null; storage_init ref >/dev/null
+}
+
 # --- equivalence ----------------------------------------------------------------------------
 
 @test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories" {
@@ -123,7 +130,7 @@ _prepared_rowids() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE((SELECT ru
   for seed in 11 23 37 41 59 67 73 89; do
     RANDOM=$seed
     # fresh stores per seed
-    rm -rf "$AGMSG_STORAGE_PATH"; storage_init demo >/dev/null; storage_init ref >/dev/null
+    _fresh_stores "$seed"
     n=$((18 + RANDOM % 14)); roster=""; page=""
     for seq in $(seq 1 "$n"); do
       r=$((RANDOM % 10)); to=""
@@ -398,10 +405,12 @@ UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB' AND 
     storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
   refute grep -q sync_read_skipped <<<"$out"
   [ "$(printf '%s\n' "$out" | _frontier "$M_BOB")" = 0 ]
-  # and the count starts over
-  out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+  # the locked cycle wrote, so the count started over
+  [ "$(sqlite3 "$(agmsg_db_path demo)" "SELECT skips FROM sync_read_dirty;")" = 0 ]
+  out=$(_context 2 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
     storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
-  grep -q sync_read_skipped <<<"$out" || true
+  grep -q sync_read_skipped <<<"$out"
+  [ "$(sqlite3 "$(agmsg_db_path demo)" "SELECT skips FROM sync_read_dirty;")" = 1 ]
 }
 
 @test "read state: a row whose team key is changed by a plain write counts for the team it left" {
@@ -419,4 +428,155 @@ UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB' AND 
   before=$(_dirty)
   sqlite3 "$db" "UPDATE sync_messages SET local_team='elsewhere' WHERE server_seq='2';"
   [ "$(sqlite3 "$db" "SELECT n_low FROM sync_read_dirty WHERE local_team='demo';")" -gt "${before#*/}" ]
+}
+
+# --- the pin cache -------------------------------------------------------------------------------
+
+_pins() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE(group_concat(agent||':'||bad||':'||kind,' '),'') FROM (SELECT * FROM sync_read_pin ORDER BY agent);"; }
+
+@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step" {
+  local seed seq n r to roster page cur op holes hole rename pinned_seen=0 global_seen=0 own_seen=0 i p
+  for seed in 5 17 29 43 61 77; do
+    RANDOM=$seed
+    _fresh_stores "$seed"
+    n=$((20 + RANDOM % 10)); roster=""; page=""; holes=""
+    for seq in $(seq 1 "$n"); do
+      r=$((RANDOM % 12)); to=""
+      case $r in
+        0) holes="$holes $seq"; continue ;;                           # a hole, filled later
+        1) roster="${roster:+$roster,}$seq"; continue ;;
+        2) page="$page$(_rec "$seq" none malformed)"$'\n' ;;
+        *) case $((RANDOM % 4)) in 0) to=alice ;; 1) to=bob ;; 2) to=carol ;; *) to=dave ;; esac
+           page="$page$(_rec "$seq" "$to" importable)"$'\n' ;;
+      esac
+    done
+    page="$page"$(printf '{"type":"sync_pull_cursor","next_after":"%s"}' "$n")
+    printf '%s\n' "$page" | _pull_both
+    cur=$n; rename=""
+    _same "$cur" "$roster" $rename
+    for i in $(seq 1 14); do
+      op=$((RANDOM % 7))
+      case $op in
+        0) cur=$((cur + 1))                                            # a new message above the tip
+           case $((RANDOM % 4)) in 0) to=alice ;; 1) to=bob ;; 2) to=carol ;; *) to=dave ;; esac
+           { _rec "$cur" "$to" importable; printf '{"type":"sync_pull_cursor","next_after":"%s"}\n' "$cur"; } | _pull_both ;;
+        1) _read_first bob $((1 + RANDOM % 3)) ;;                      # bob and dave read; alice and carol never do
+        2) _read_first dave $((1 + RANDOM % 3)) ;;
+        3) _remote_frontier "$M_BOB" $((RANDOM % (cur + 1))) "$cur" ;;
+        4) set -- $holes                                                # a late arrival into a hole
+           if [ "$#" -gt 0 ]; then
+             hole=$1; shift; holes="$*"
+             { _rec "$hole" carol importable; printf '{"type":"sync_pull_cursor","next_after":"%s"}\n' "$cur"; } | _pull_both
+           fi ;;
+        5) if [ -z "$rename" ]; then rename=rename-bob; else rename=""; fi ;;
+        *) : ;;                                                         # nothing: an idle cycle
+      esac
+      _same "$cur" "$roster" $rename
+      p=$(_pins); [ -z "$p" ] || pinned_seen=1
+      case "$p" in *:global*) global_seen=1 ;; esac
+      case "$p" in *:own*) own_seen=1 ;; esac
+    done
+  done
+  # the walk did keep pins for the members that never read, so the comparison covered them
+  [ "$pinned_seen" = 1 ]
+  [ "$global_seen" = 1 ]
+  [ "$own_seen" = 1 ]
+}
+
+@test "read state: a pin is dropped when its message is read, when a late row arrives below it, and when its member is renamed or removed" {
+  { _rec 1 bob importable; _rec 2 carol importable; _rec 3 carol importable; _rec 5 alice importable
+    printf '{"type":"sync_pull_cursor","next_after":"5"}\n'; } | _pull_both
+  # seq 4 is a hole: everyone is held at 3, and carol is also held by her own unread message at 2
+  _same 5 ""
+  _context 5 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ -n "$(_pins)" ]
+  # the message is read: carol's pin must go and her frontier moves with the others
+  _read_first carol 2
+  _same 5 ""
+  # a late arrival fills the hole: every pin below it must be recomputed
+  { _rec 4 dave importable; printf '{"type":"sync_pull_cursor","next_after":"5"}\n'; } | _pull_both
+  _same 5 ""
+  # a rename and a removal of a pinned member
+  _same 5 "" rename-bob
+  _same 5 ""
+  _context 5 "" | jq -c '.members|=map(select(.name!="carol"))|.local_agents|=map(select(.!="carol"))' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(sqlite3 "$(agmsg_db_path demo)" "SELECT count(*) FROM sync_read_pin WHERE agent='carol';")" = 0 ]
+  # one row per member, whatever happened
+  [ "$(sqlite3 "$(agmsg_db_path demo)" "SELECT count(*)-count(DISTINCT member_id) FROM sync_read_pin;")" = 0 ]
+}
+
+@test "read state: a cycle with pinned members holds only the sequences above the members that are walked" {
+  local seq page="" db held
+  for seq in $(seq 1 40); do
+    # carol never reads: her first message pins her at the start; alice reads everything she is sent
+    case $((seq % 2)) in 0) page="$page$(_rec "$seq" carol importable)"$'\n' ;; *) page="$page$(_rec "$seq" alice importable)"$'\n' ;; esac
+  done
+  page="$page"$(printf '{"type":"sync_pull_cursor","next_after":"40"}')
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db=$(agmsg_db_path demo)
+  _read_first alice 100 2>/dev/null || true
+  _context 40 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ -n "$(_pins)" ]
+  # the confirmed bases of the members who can advance are at the tip; carol's is not
+  sqlite3 "$db" "UPDATE sync_read_members SET remote_server_seq='39' WHERE member_id IN ('$M_ALICE','$M_BOB','$M_DAVE');"
+  # one new message above the tip: the next cycle works the answer out, and carol's pin is reused
+  { _rec 41 alice importable; printf '{"type":"sync_pull_cursor","next_after":"41"}\n'; } | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  held="$BATS_TEST_TMPDIR/held.out"
+  _context 41 "" | AGMSG_TEST_READ_PREPARE_DURING=".output $held
+SELECT count(*) FROM read_held;
+.output stdout" storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # only the sequences above 39 are held, not the 40 messages of carol's span
+  [ "$(cat "$held")" -le 3 ]
+}
+
+# --- a store left by the build that only had the idle skip, and pins with nothing of the member's own ---
+
+@test "read state: a store whose mark table was made without the roster column is upgraded by one full cycle" {
+  { _rec 1 alice importable; _rec 2 bob importable; printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } | _pull_both
+  local db
+  db=$(agmsg_db_path demo)
+  _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # the exact table the landed build created: no roster column, and a row written under its algorithm tag
+  sqlite3 "$db" "DROP TABLE sync_read_mark;
+    CREATE TABLE sync_read_mark (
+      local_team TEXT NOT NULL, server_instance_id TEXT NOT NULL, remote_team_id TEXT NOT NULL,
+      protocol_version INTEGER NOT NULL, driver_generation TEXT NOT NULL, algo TEXT NOT NULL,
+      n INTEGER NOT NULL, n_low INTEGER NOT NULL, ctx TEXT NOT NULL, ctx_raw TEXT NOT NULL DEFAULT '',
+      runs INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation));
+    DROP TABLE sync_read_pin;
+    INSERT INTO sync_read_mark SELECT '"demo"','$SERVER_ID','$TEAM_ID',1,
+      (SELECT generation FROM sync_store_metadata),'read-v2',0,0,'x','x',5;"
+  local out
+  out=$(_context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ "$(printf '%s\n' "$out" | _frontier "$M_BOB")" = 1 ]
+  [ "$(sqlite3 "$db" "SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';")" = 1 ]
+  [ "$(sqlite3 "$db" "SELECT algo FROM sync_read_mark;")" = read-v3 ]
+}
+
+@test "read state: a pin that is not the member's own unread message is kept and reused after a message above the tip" {
+  local seq page="" db held
+  # nobody here is addressed, so no member has an unread message of their own; a failed row at 11 stops everyone
+  for seq in $(seq 1 40); do
+    if [ "$seq" = 11 ]; then page="$page$(_rec "$seq" none malformed)"$'\n'
+    else page="$page$(_rec "$seq" zed importable)"$'\n'; fi
+  done
+  page="$page"$(printf '{"type":"sync_pull_cursor","next_after":"40"}')
+  printf '%s\n' "$page" | _pull_both
+  db=$(agmsg_db_path demo)
+  _same 40 ""
+  [ "$(sqlite3 "$db" "SELECT count(*) FROM sync_read_pin WHERE kind='global' AND bad=11;")" = 4 ]
+  local runs
+  runs=$(_prepared_runs)
+  { _rec 41 zed importable; printf '{"type":"sync_pull_cursor","next_after":"41"}\n'; } | _pull_both
+  held="$BATS_TEST_TMPDIR/held-global.out"
+  _context 41 "" | AGMSG_TEST_READ_PREPARE_DURING=".output $held
+SELECT count(*) FROM read_held;
+.output stdout" storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # the cycle worked the answer out again, kept the four pins, and held nothing: all four were reused
+  [ "$(_prepared_runs)" -gt "$runs" ]
+  [ "$(sqlite3 "$db" "SELECT count(*) FROM sync_read_pin WHERE kind='global' AND bad=11;")" = 4 ]
+  [ "$(cat "$held")" = 0 ]
+  _same 41 ""
 }
