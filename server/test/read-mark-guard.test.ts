@@ -3,6 +3,7 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { migrate } from "../src/db.js";
+import { assertGuardFunction } from "../src/read-mark-guard.js";
 import { testConfig } from "./helpers/config.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -43,17 +44,17 @@ describeDatabase("read-mark guard on the read-state commit", () => {
     await pool.query("INSERT INTO members (team_id, member_id, name) VALUES ($1, $2, 'fresh'), ($1, $3, 'stale')", [teamId, fresh, stale]);
     // A guard that treats a mark as stale when its counter is below the member's floor. It also counts its calls.
     await pool.query(`
-      CREATE TABLE guard_floor (member_id uuid PRIMARY KEY, floor bigint NOT NULL);
-      CREATE TABLE guard_calls (device uuid NOT NULL, members uuid[] NOT NULL);
-      CREATE FUNCTION guard_stale(d uuid, members uuid[], counters bigint[]) RETURNS SETOF uuid
+      CREATE TABLE guard_floor (team_id uuid NOT NULL, member_id uuid NOT NULL, floor bigint NOT NULL, PRIMARY KEY (team_id, member_id));
+      CREATE TABLE guard_calls (team uuid NOT NULL, device uuid NOT NULL, members uuid[] NOT NULL);
+      CREATE FUNCTION guard_stale(t uuid, d uuid, members uuid[], counters bigint[]) RETURNS SETOF uuid
       LANGUAGE plpgsql AS $$
       BEGIN
-        INSERT INTO guard_calls VALUES (d, members);
+        INSERT INTO guard_calls VALUES (t, d, members);
         RETURN QUERY SELECT m FROM unnest(members, counters) AS x(m, c)
-          JOIN guard_floor f ON f.member_id = m WHERE c IS NULL OR c < f.floor;
+          JOIN guard_floor f ON f.member_id = m AND f.team_id = t WHERE c IS NULL OR c < f.floor;
       END $$;
     `);
-    await pool.query("INSERT INTO guard_floor VALUES ($1, 5)", [stale]);
+    await pool.query("INSERT INTO guard_floor VALUES ($1, $2, 5)", [teamId, stale]);
     guardedApp = createApp(pool, testConfig({ databaseUrl: databaseUrl ?? "", readMarkGuardFn: "guard_stale" }));
     plainApp = createApp(pool, testConfig({ databaseUrl: databaseUrl ?? "" }));
     await guardedApp.ready();
@@ -87,8 +88,9 @@ describeDatabase("read-mark guard on the read-state commit", () => {
     expect(await frontier(stale)).toBeNull();
     const items = response.json().items as Array<{ member_id: string }>;
     expect(items.map((i) => i.member_id).sort()).toEqual([fresh, stale].sort());
-    const calls = await pool.query<{ device: string; members: string[] }>("SELECT device::text, members::text[] FROM guard_calls");
+    const calls = await pool.query<{ team: string; device: string; members: string[] }>("SELECT team::text, device::text, members::text[] FROM guard_calls");
     expect(calls.rows).toHaveLength(1);
+    expect(calls.rows[0]!.team).toBe(teamId);
     expect(calls.rows[0]!.device).toBe(device);
     expect(calls.rows[0]!.members).toEqual([fresh, stale].sort());
   });
@@ -114,12 +116,34 @@ describeDatabase("read-mark guard on the read-state commit", () => {
     expect(plain.statusCode).toBe(400);
   });
 
-  it("a member named twice is judged by its lowest counter", async () => {
-    await sync(guardedApp, guarded(), [
+  it("a member named twice is refused by the protocol before the guard is asked", async () => {
+    const response = await sync(guardedApp, guarded(), [
       { member_id: stale, server_seq: "20", exact_wire_ids: [], holder_counter: 9 },
       { member_id: stale, server_seq: "21", exact_wire_ids: [], holder_counter: 2 },
     ]);
+    expect(response.statusCode).toBe(400);
+    expect((await pool.query("SELECT 1 FROM guard_calls")).rowCount).toBe(0);
+  });
+
+  it("judges the same member id and device separately in two teams", async () => {
+    const other = "018f3f7e-0000-7000-8000-0000000000b1";
+    await pool.query("INSERT INTO teams (team_id, team_name, current_seq) VALUES ($1, 'other-team', 50)", [other]);
+    await pool.query("INSERT INTO members (team_id, member_id, name) VALUES ($1, $2, 'stale')", [other, stale]);
+    // The floor of `stale` is 5 in the first team and none in the second.
+    const second = await sync(guardedApp, { ...guarded(), "agmsg-team-id": other }, [
+      { member_id: stale, server_seq: "20", exact_wire_ids: [], holder_counter: 1 },
+    ]);
+    expect(second.statusCode).toBe(200);
+    expect((await pool.query("SELECT server_seq::text FROM read_frontiers WHERE team_id=$1 AND member_id=$2", [other, stale])).rows[0]?.server_seq).toBe("20");
+    await sync(guardedApp, guarded(), [{ member_id: stale, server_seq: "20", exact_wire_ids: [], holder_counter: 1 }]);
     expect(await frontier(stale)).toBeNull();
+    await pool.query("DELETE FROM read_frontiers WHERE team_id=$1", [other]);
+  });
+
+  it("refuses at boot a configured function that does not exist, and accepts the real one", async () => {
+    await expect(assertGuardFunction(pool, "no_such_guard")).rejects.toThrow(/READ_MARK_GUARD_FN/);
+    await expect(assertGuardFunction(pool, "guard_stale")).resolves.toBeUndefined();
+    await expect(assertGuardFunction(pool, null)).resolves.toBeUndefined();
   });
 
   it("changes nothing without the device header, without the function, or with an empty list", async () => {

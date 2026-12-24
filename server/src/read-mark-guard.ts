@@ -14,9 +14,10 @@ import { ProtocolError } from "./errors.js";
 // The function is called once per request, inside the commit's transaction,
 // after the team lock and before any validation of the updates:
 //
-//   fn(device uuid, members uuid[], counters bigint[]) -> setof uuid
+//   fn(team uuid, device uuid, members uuid[], counters bigint[]) -> setof uuid
 //
-// `members` is sorted, `counters[i]` is the holder counter the client stamped
+// `team` is the team the commit has locked (a member id is only meaningful
+// inside its team). `members` is sorted, `counters[i]` is the holder counter the client stamped
 // on the mark of `members[i]` when it was queued (NULL when it stamped none).
 // The rows it returns are members whose marks are stale; those updates are
 // dropped whole (frontier and exact ids), they do not fail validation and do
@@ -58,26 +59,39 @@ export type MarkUpdate = { member_id: string; holder_counter?: number | undefine
 export async function staleMarkMembers(
   client: PoolClient,
   guardFunction: string | null,
+  teamId: string,
   updates: ReadonlyArray<MarkUpdate>,
 ): Promise<Set<string>> {
   const deviceId = currentReadDevice();
   if (guardFunction === null || deviceId === null || updates.length === 0) return new Set();
   if (!GUARD_FUNCTION.test(guardFunction)) throw new Error("READ_MARK_GUARD_FN is not a plain function name");
-  // One counter per member: where a member is named twice, the lowest one
-  // decides (a mark queued earlier cannot be fresher than a later one).
-  const lowest = new Map<string, number | null>();
-  for (const update of updates) {
-    const counter = update.holder_counter ?? null;
-    const known = lowest.get(update.member_id);
-    if (known === undefined) lowest.set(update.member_id, counter);
-    else if (counter === null || known === null) lowest.set(update.member_id, known === null ? counter : null);
-    else lowest.set(update.member_id, Math.min(known, counter));
-  }
-  const members = [...lowest.keys()].sort();
-  const counters = members.map((member) => lowest.get(member) ?? null);
+  // The protocol refuses a request that names a member twice, so each member is
+  // here once. Sorted, so a function that locks per member does so in one order.
+  const sorted = [...updates].sort((x, y) => (x.member_id < y.member_id ? -1 : x.member_id > y.member_id ? 1 : 0));
+  const members = sorted.map((update) => update.member_id);
+  const counters = sorted.map((update) => update.holder_counter ?? null);
   const result = await client.query<{ member_id: string }>(
-    `SELECT m::text AS member_id FROM ${guardFunction}($1::uuid, $2::uuid[], $3::bigint[]) AS m`,
-    [deviceId, members, counters],
+    `SELECT m::text AS member_id FROM ${guardFunction}($1::uuid, $2::uuid, $3::uuid[], $4::bigint[]) AS m`,
+    [teamId, deviceId, members, counters],
   );
   return new Set(result.rows.map((row) => row.member_id));
+}
+
+// At boot, when a function is configured: it must exist with the three argument
+// types, or the server refuses to start naming the setting. Otherwise every
+// read-state sync that carries the header would fail with a 500.
+export async function assertGuardFunction(
+  pool: { query: (text: string, values?: unknown[]) => Promise<{ rows: Array<{ found: boolean }> }> },
+  guardFunction: string | null,
+): Promise<void> {
+  if (guardFunction === null) return;
+  const result = await pool.query(
+    "SELECT to_regprocedure($1) IS NOT NULL AS found",
+    [`${guardFunction}(uuid, uuid, uuid[], bigint[])`],
+  );
+  if (result.rows[0]?.found !== true) {
+    throw new Error(
+      `READ_MARK_GUARD_FN names ${guardFunction}, which does not exist with the arguments (uuid, uuid, uuid[], bigint[]). ` +
+      "Create the function first, or unset READ_MARK_GUARD_FN.");
+  }
 }

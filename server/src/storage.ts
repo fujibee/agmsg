@@ -430,7 +430,7 @@ export async function syncReadState(
     // The read-mark guard (read-mark-guard.ts): asked once, here, before any
     // validation, so a stale mark neither fails it nor counts toward a limit.
     // Without a device header or a configured function this changes nothing.
-    const stale = await staleMarkMembers(client, guardFunction, rawInput.updates);
+    const stale = await staleMarkMembers(client, guardFunction, teamId, rawInput.updates);
     const input = stale.size === 0
       ? rawInput
       : { ...rawInput, updates: rawInput.updates.filter((update) => !stale.has(update.member_id)) };
