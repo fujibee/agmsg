@@ -5036,6 +5036,147 @@ SHIM
   chmod +x "$BATS_TEST_TMPDIR/shim/sqlite3"
 }
 
+# --- deliver: an always-on host asks agmsgd to bring the one id up -------------------------
+
+_ack_seq_shim() {   # a sqlite3 whose server-sequence lookup (deliver's) fails
+  local real; real="$(command -v sqlite3)"
+  mkdir -p "$BATS_TEST_TMPDIR/shim"
+  cat > "$BATS_TEST_TMPDIR/shim/sqlite3" <<SHIM
+#!/bin/bash
+for a in "\$@"; do case "\$a" in *"MAX(CAST(server_seq"*) exit 1 ;; esac; done
+exec "$real" "\$@"
+SHIM
+  chmod +x "$BATS_TEST_TMPDIR/shim/sqlite3"
+}
+
+_stored_id() {   # the id of the newest stored message
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  storage_sync_message_server_seq testteam "$1"
+}
+
+_send_stored() {   # store one message without any round trip; prints its id
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  storage_send testteam alice bob "$1"
+}
+
+# A stand-in for the client: answers with the canned line and exit code, and logs each call.
+_agent_stub() {   # <exit code> [answer line template with @ID@]
+  cat > "$SCRIPTS/internal/agent-request.mjs" <<STUB
+import { appendFileSync } from "node:fs";
+appendFileSync("$BATS_TEST_TMPDIR/agent.calls", process.argv.slice(2).join(" ") + "\\n");
+const m = JSON.parse(process.argv[4]);
+const line = ${2:-"''"}.replace("@ID@", m.id);
+if (line) process.stdout.write(line + "\\n");
+process.exit($1);
+STUB
+  rm -f "$BATS_TEST_TMPDIR/agent.calls"
+}
+
+@test "deliver: the id's own server sequence is delivered, and a retry of the same id finds it without a second round trip" {
+  fetch_team
+  local id; id="$(_send_stored "deliver me")"
+  run bash "$SCRIPTS/internal/deliver-one.sh" testteam "$id" 10
+  [ "$status" -eq 0 ]
+  [ "${output#'{"type":"delivered","id":"'"$id"'","server_seq":'}" != "$output" ]
+  [ "$(pushed_with "deliver me")" -eq 1 ]
+  # The answer is lost; the server goes away; the same id is asked again.
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/internal/deliver-one.sh" testteam "$id" 10
+  [ "${output#'{"type":"delivered","id":"'"$id"'","server_seq":'}" != "$output" ]
+}
+
+@test "deliver: queued with the reason, no address, when the server cannot be reached; the message stays stored" {
+  fetch_team
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  local id; id="$(_send_stored "server is down")"
+  run bash "$SCRIPTS/internal/deliver-one.sh" testteam "$id" 5
+  [ "$status" -eq 0 ]
+  [ "${output#'{"type":"queued","id":"'"$id"'","reason":"'}" != "$output" ]
+  [ "${output#*agsy_}" = "$output" ]
+  [ "$(_stored_id "$id")" = none ]
+}
+
+@test "deliver: unknown, never delivered, when the record of the id cannot be read or the id is not valid" {
+  fetch_team
+  # One round trip first, so the store has its sync table; then the server goes away.
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  local id; id="$(_send_stored "unreadable")"
+  _ack_seq_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/internal/deliver-one.sh" testteam "$id" 5
+  [ "${output#'{"type":"unknown","id":"'"$id"'"'}" != "$output" ]
+  [ "$(_stored_id "$id")" = none ]
+  run bash "$SCRIPTS/internal/deliver-one.sh" testteam "not an id" 5
+  [ "${output#'{"type":"unknown"'}" != "$output" ]
+}
+
+@test "deliver: an encrypted team brings its own id up like a plain one" {
+  skip_if_no_age
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch --e2ee testteam
+  [ "$status" -eq 0 ]
+  local before; before="$(pushed_count)"
+  local id; id="$(_send_stored "sealed message")"
+  run bash "$SCRIPTS/internal/deliver-one.sh" testteam "$id" 10
+  [ "${output#'{"type":"delivered","id":"'"$id"'","server_seq":'}" != "$output" ]
+  [ "$(pushed_count)" -gt "$before" ]
+}
+
+@test "send on an always-on host: agmsgd's delivered answer is what says on the server" {
+  fetch_team
+  _dot_backup_fixture
+  _agent_stub 0 "'{\"type\":\"delivered\",\"id\":\"@ID@\",\"server_seq\":7}'"
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/send.sh" testteam alice bob "through agmsgd"
+  [ "$status" -eq 0 ]
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  [ "$(grep -c deliver "$BATS_TEST_TMPDIR/agent.calls")" -eq 1 ]
+  [ ! -e "$BATS_TEST_TMPDIR/dots-wake.calls" ]
+}
+
+@test "send on an always-on host: queued and unknown answers keep today's sentences and run no second round trip" {
+  fetch_team
+  _dot_backup_fixture
+  _agent_stub 0 "'{\"type\":\"queued\",\"id\":\"@ID@\",\"reason\":\"server unreachable\"}'"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "agmsgd says queued"
+  grep -qF "Stored for bob in team testteam: queued on this machine, not sent yet: server unreachable" <<<"$output"
+  [ "$(pushed_with "agmsgd says queued")" -eq 0 ]
+  _agent_stub 0 "'{\"type\":\"unknown\",\"id\":\"@ID@\",\"reason\":\"x\"}'"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "agmsgd says unknown"
+  grep -qF "whether the server has it is unknown" <<<"$output"
+  refute grep -qF "(on the server)" <<<"$output"
+  [ "$(pushed_with "agmsgd says unknown")" -eq 0 ]
+}
+
+@test "send on an always-on host: an old agmsgd, none running, or an answer for another id runs today's round trip" {
+  fetch_team
+  _dot_backup_fixture
+  local code line
+  for code in 10 11; do
+    _agent_stub "$code"
+    run bash "$SCRIPTS/send.sh" testteam alice bob "fallback $code"
+    grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+    [ "$(pushed_with "fallback $code")" -eq 1 ]
+  done
+  _agent_stub 0 "'{\"type\":\"delivered\",\"id\":\"deadbeef\",\"server_seq\":1}'"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "other id"
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  [ "$(pushed_with "other id")" -eq 1 ]
+}
+
+@test "send on a PC never asks agmsgd to deliver" {
+  fetch_team
+  _agent_stub 0 "'{\"type\":\"delivered\",\"id\":\"@ID@\",\"server_seq\":7}'"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "pc send"
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  [ "$(pushed_with "pc send")" -eq 1 ]
+  [ ! -e "$BATS_TEST_TMPDIR/agent.calls" ]
+}
+
 @test "send on a Dot asks for a backup when the state is unknown or queued, and not when it is on the server" {
   fetch_team
   _dot_backup_fixture
