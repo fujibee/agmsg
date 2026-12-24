@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, mkdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classify, readOwnerAndIntentReadOnly } from "../scripts/daemon/status.mjs";
+import { classify, readOwnerAndIntentReadOnly, installUpdateCommand } from "../scripts/daemon/status.mjs";
 import { openInstallDb } from "../scripts/daemon/db.mjs";
 
 const baseOwner = { gen: 1, version: "1.6.0", socket: "/tmp/x.sock" };
@@ -24,8 +24,25 @@ test("a digest-mismatch start failure advises --update instead of daemon start (
     lastAttempt: { reason: "digest verification failed: digest mismatch: scripts/daemon/schema.sql" } });
   assert.equal(r.exitCode, 1);
   assert.match(r.text, /install\.sh --update/);
-  assert.match(r.text, /npx agmsg@latest install --update/);
+  assert.match(r.text, /npx -y agmsg@latest install --update/);
   assert.doesNotMatch(r.text, /\(recommended\)/);
+});
+
+test("the digest advice names the install's own update command: a prerelease keeps its version", () => {
+  const r = classify({ owner: { ...baseOwner, state: "none" }, intent: { desired: "on" }, alive: false, reachable: true,
+    lastAttempt: { reason: "digest verification failed" }, updateCommand: "npx -y agmsg@1.11.0-rc.1 install --update" });
+  assert.match(r.text, /npx -y agmsg@1\.11\.0-rc\.1 install --update/);
+  assert.doesNotMatch(r.text, /agmsg@latest/);
+});
+
+test("installUpdateCommand: release -> @latest, prerelease -> its own version, named install -> --cmd", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-upd-"));
+  const a = join(dir, "agmsg"); const b = join(dir, "agmsg-side");
+  mkdirSync(a); mkdirSync(b);
+  writeFileSync(join(a, "VERSION"), "1.9.5\n");
+  writeFileSync(join(b, "VERSION"), "1.11.0-rc.1-3-gabc1234\n");
+  assert.equal(installUpdateCommand(a), "npx -y agmsg@latest install --update");
+  assert.equal(installUpdateCommand(b), "npx -y agmsg@1.11.0-rc.1 install --update --cmd agmsg-side");
 });
 
 test("ready + reachable -> running, exit 0", () => {
