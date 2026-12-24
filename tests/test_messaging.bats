@@ -300,6 +300,27 @@ EOF
   [[ "$output" == *"● "*"batch-required"* ]]
 }
 
+@test "history: a failed read-state lookup shows unknown, not the hollow read circle" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "to bob" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam bob alice "to alice" >/dev/null
+  # bob's lookup works (unread, filled circle); alice's fails (unknown, never read-looking)
+  AGMSG_TEST_UNREAD_LOOKUP_FAIL=alice run bash "$SCRIPTS/history.sh" testteam
+  [ "$status" -eq 0 ]
+  grep -qE "● .*to bob" <<<"$output"
+  grep -qE "\? .*to alice" <<<"$output"
+  refute grep -qE "○ .*to alice" <<<"$output"
+  grep -qF "the read state could not be looked up" <<<"$output"
+}
+
+@test "history: a working lookup shows the usual markers and no unknown line" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "to bob" >/dev/null
+  bash "$SCRIPTS/inbox.sh" testteam bob >/dev/null
+  run bash "$SCRIPTS/history.sh" testteam
+  [ "$status" -eq 0 ]
+  grep -qE "○ .*to bob" <<<"$output"
+  refute grep -qF "could not be looked up" <<<"$output"
+}
+
 @test "history: filters by agent" {
   bash "$SCRIPTS/send.sh" testteam alice bob "for bob"
   bash "$SCRIPTS/send.sh" testteam bob alice "for alice"

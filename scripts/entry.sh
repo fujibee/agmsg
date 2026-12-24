@@ -52,11 +52,11 @@ terminal="${terminal%$'\r'}"
 agmsg_entry_lookup "$TEAM"
 
 # The local read: what this machine holds, not read from the server again.
-inbox_text="$(AGMSG_INBOX_SKIP_FETCH=1 bash "$SCRIPT_DIR/inbox.sh" "$TEAM" "$AGENT" 2>&1)" || true
+inbox_text="$(AGMSG_INBOX_SKIP_FETCH=1 AGMSG_INBOX_SKIP_FETCH_NOTE="$([ "${ENTRY_STATE:-}" = ok ] || [ "${ENTRY_STATE:-}" = local ] || printf '%s' "${ENTRY_REASON:-no answer}")" bash "$SCRIPT_DIR/inbox.sh" "$TEAM" "$AGENT" 2>&1)" || true
 unread=0
-case "$inbox_text" in
-  [0-9]*" new message(s):"*) unread="${inbox_text%% *}" ;;
-esac
+while IFS= read -r l || [ -n "$l" ]; do
+  case "$l" in [0-9]*" new message(s):"*) unread="${l%% *}"; break ;; esac
+done <<< "$inbox_text"
 case "$unread" in ''|*[!0-9]*) unread=0 ;; esac
 
 lead=""
@@ -76,12 +76,19 @@ host_tail() {
 }
 
 sentence=""
-healthy=false
 case "${ENTRY_STATE:-}" in
   ok|local)
-    healthy=true
     if [ "$unread" -gt 0 ]; then
       sentence="$(waiting "$unread")."
+      # The read mark is sent before inbox.sh returns (a team that syncs on demand); its own line
+      # says when that round did not finish. Said here once, not twice.
+      if [ "${ENTRY_STATE:-}" = ok ]; then
+        case "$inbox_text" in
+          *"agmsg: read here, not confirmed to the sender yet"*)
+            sentence="$sentence Read here, not confirmed to the sender yet; it is sent at the next check." ;;
+          *) sentence="$sentence The sender sees them as read." ;;
+        esac
+      fi
     elif [ "${ENTRY_STATE:-}" = ok ]; then
       sentence="agmsg is working: signed in, checked just now, nothing waiting."
     else
@@ -106,7 +113,13 @@ case "${ENTRY_STATE:-}" in
     sentence="I could not check: ${ENTRY_REASON:-the server did not answer}. This machine had $(waiting "$unread")." ;;
 esac
 printf '%s%s\n' "$lead" "$sentence"
-if [ "$unread" -gt 0 ] && [ -n "$inbox_text" ]; then printf '%s\n' "$inbox_text"; fi
+if [ "$unread" -gt 0 ] && [ -n "$inbox_text" ]; then
+  while IFS= read -r l || [ -n "$l" ]; do
+    # Its own sentence says both of these once; not repeated in the mail text.
+    case "$l" in "agmsg: read here, not confirmed to the sender yet"*|"agmsg: could not reach the server"*) continue ;; esac
+    printf '%s\n' "$l"
+  done <<< "$inbox_text"
+fi
 
 # ---- repairs, after the answer ----
 repaired=""

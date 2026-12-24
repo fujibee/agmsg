@@ -44,14 +44,14 @@ calls() { grep -c . "$CALLS" || true; }
   [ "$(calls)" -eq 1 ]
 }
 
-@test "mail waiting: the sentence comes first, then the inbox text, still one round trip" {
+@test "mail waiting: the sentence comes first, then the inbox text, one round trip to look, one to send the read mark" {
   bash "$SCRIPTS/send.sh" testteam bob alice "hello there" >/dev/null
   fetch_mode
   STUB_OUT="queued here: 0." entry testteam alice
-  [ "${lines[0]}" = "1 message waiting." ]
+  [ "${lines[0]}" = "1 message waiting. The sender sees them as read." ]
   like "${lines[1]}" "1 new message(s):"
   like "$output" "*hello there*"
-  [ "$(calls)" -eq 1 ]
+  [ "$(calls)" -eq 2 ]
 }
 
 @test "several teams: --many starts the sentence with the team" {
@@ -169,4 +169,30 @@ calls() { grep -c . "$CALLS" || true; }
     if LC_ALL=C grep -n '[^ -~	]' "$BATS_TEST_DIRNAME/../$f"; then return 1; fi
     if grep -nE "$names" "$BATS_TEST_DIRNAME/../$f"; then return 1; fi
   done
+}
+
+@test "mail read while the round trip for the read mark does not finish says so once, in the sentence" {
+  bash "$SCRIPTS/send.sh" testteam bob alice "hello there" >/dev/null
+  fetch_mode
+  # first round answers; the mark round (the second call) times out
+  cat > "$SCRIPTS/remote.sh" <<STUB
+#!/usr/bin/env bash
+n=\$(grep -c . "$CALLS" || true)
+printf '%s\n' "\$*" >> "$CALLS"
+if [ "\$n" -eq 0 ]; then echo "queued here: 0."; exit 0; fi
+echo "timed out" >&2; exit 14
+STUB
+  entry testteam alice
+  like "${lines[0]}" "1 message waiting. Read here, not confirmed to the sender yet; it is sent at the next check."
+  like "$output" "*hello there*"
+  [ "$(printf '%s\n' "$output" | grep -c 'not confirmed')" -eq 1 ]
+  [ "$(calls)" -eq 2 ]
+}
+
+@test "mail read after a lookup that failed does not repeat the failing round" {
+  bash "$SCRIPTS/send.sh" testteam bob alice "hello there" >/dev/null
+  fetch_mode
+  STUB_RC=7 STUB_ERR="agmsg: could not connect" entry testteam alice
+  like "${lines[0]}" "I could not check: could not connect. This machine had 1 message waiting."
+  [ "$(calls)" -eq 1 ]
 }
