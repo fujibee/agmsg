@@ -737,6 +737,154 @@ EOF
   [ "${output#*left as it is now}" != "$output" ]
 }
 
+@test "daemon.sh start --unless-off-at-op-gen: an intent never written is started; an off, or a stop after that op_gen, is not undone" {
+  _seed_install_db
+  _write_completion_record
+  local db="$TEST_SKILL_DIR/run/install.db"
+  # stop made after the update read op_gen 0 with the intent empty: no start, intent stays off
+  sqlite3 "$db" "UPDATE daemon_intent SET desired = 'off', op_gen = op_gen + 1, set_by = 'stop';"
+  _run_with_deadline 15 bash "$DAEMON" start --unless-off-at-op-gen 0
+  [ "$status" -eq 0 ]
+  [ "$(sqlite3 "$db" "SELECT desired FROM daemon_intent;")" = "off" ]
+  [ "$(sqlite3 "$db" "SELECT state FROM daemon_owner;")" = "none" ]
+  [ "${output#*left as it is now}" != "$output" ]
+  # an explicit off at the same generation is kept too
+  sqlite3 "$db" "UPDATE daemon_intent SET desired = 'off', op_gen = 4;"
+  _run_with_deadline 15 bash "$DAEMON" start --unless-off-at-op-gen 4
+  [ "$(sqlite3 "$db" "SELECT desired FROM daemon_intent;")" = "off" ]
+  [ "${output#*left as it is now}" != "$output" ]
+}
+
+# Session start under sync mode agmsgd brings a down agmsgd back (the start is decided under the
+# operation lock) unless it was turned off. The launcher is a counting stand-in that never reports
+# ready, so a start that goes through is exactly one line in $TEST_SKILL_DIR/launches.
+_session_start_fixture() {
+  _seed_install_db
+  _write_completion_record
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  printf '#!/usr/bin/env bash\necho x >> "%s/launches"\n' "$TEST_SKILL_DIR" > "$SCRIPTS/daemon/agmsgd-launch.sh"
+  chmod +x "$SCRIPTS/daemon/agmsgd-launch.sh" "$SCRIPTS/remote.sh"
+}
+_session_start() {
+  bash -c '. "$1/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "$1/scripts/remote.sh" alpha' _ "$TEST_SKILL_DIR"
+}
+_launches() { if [ -f "$TEST_SKILL_DIR/launches" ]; then wc -l < "$TEST_SKILL_DIR/launches" | tr -d ' '; else echo 0; fi; }
+_wait_for_launches() {   # <at least>
+  local i=0
+  while [ "$i" -lt 100 ] && [ "$(_launches)" -lt "$1" ]; do sleep 0.1; i=$((i + 1)); done
+}
+
+@test "session start under agmsgd mode: an agmsgd that is down with an intent never written is started, and nothing is said" {
+  _session_start_fixture
+  run _session_start
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  _wait_for_launches 1
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: an agmsgd turned off is not started, and the line says it is not running" {
+  _session_start_fixture
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'off', op_gen = op_gen + 1, set_by = 'disable';"
+  run _session_start
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"agmsgd is not running"* ]]
+  sleep 1
+  [ "$(_launches)" = 0 ]
+}
+
+@test "session start under agmsgd mode: ten sessions opening at once start exactly one agmsgd" {
+  _session_start_fixture
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do _session_start >/dev/null 2>&1 & done
+  wait
+  _wait_for_launches 1
+  sleep 3
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: a starting or stopping record whose executor is gone, or that is old, is recovered by a guarded start" {
+  _session_start_fixture
+  local db="$TEST_SKILL_DIR/run/install.db" state
+  for state in starting stopping; do
+    rm -f "$TEST_SKILL_DIR/launches"
+    sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = 99999999, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+    run _session_start
+    _wait_for_launches 1
+    [ "$(_launches)" = 1 ]
+    # an old record whose pid is alive is not believed either
+    rm -f "$TEST_SKILL_DIR/launches"
+    sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, op_gen = op_gen + 1, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = $$, started_at = '2020-01-01T00:00:00Z';"
+    run _session_start
+    _wait_for_launches 1
+    [ "$(_launches)" = 1 ]
+  done
+}
+
+@test "session start under agmsgd mode: a young starting record with a live executor is left alone (no second start)" {
+  _session_start_fixture
+  local db="$TEST_SKILL_DIR/run/install.db"
+  sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = 'starting', executor_pid = $$, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run _session_start
+  [ "$status" -eq 0 ]
+  sleep 2
+  [ "$(_launches)" = 0 ]
+}
+
+@test "session start under agmsgd mode: while an update is restarting agmsgd (fresh marker) nothing is started; a stale marker is not believed" {
+  _session_start_fixture
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 3, set_by = 'x', set_at = '2020-01-01T00:00:00Z';"
+  date +%s > "$TEST_SKILL_DIR/run/agmsgd-updating"
+  run _session_start
+  [ "$status" -eq 0 ]
+  sleep 2
+  [ "$(_launches)" = 0 ]
+  echo $(( $(date +%s) - 600 )) > "$TEST_SKILL_DIR/run/agmsgd-updating"
+  run _session_start
+  _wait_for_launches 1
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: a start refused because an install or update holds the operation is not a failure and records nothing" {
+  _session_start_fixture
+  printf '#!/usr/bin/env bash\necho "agmsg daemon: another agmsg install or update is running; agmsgd will start when it finishes." >&2\nexit 1\n' > "$SCRIPTS/daemon.sh"
+  chmod +x "$SCRIPTS/daemon.sh"
+  run _session_start
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  sleep 2
+  [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+  # any other refusal is recorded
+  printf '#!/usr/bin/env bash\necho "agmsg daemon start: no usable Node found" >&2\nexit 1\n' > "$SCRIPTS/daemon.sh"
+  run _session_start
+  local i=0
+  while [ "$i" -lt 100 ] && [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]; do sleep 0.1; i=$((i + 1)); done
+  [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+}
+
+@test "session start under agmsgd mode: once agmsgd is up again the record of an earlier failed start is cleared" {
+  _session_start_fixture
+  ( . "$SCRIPTS/lib/down-notice.sh"; AGMSG_DOWN_NOTICE_ROOT="$TEST_SKILL_DIR" down_notice_set agmsgd down "earlier failure" "x" )
+  [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+  run bash -c '. "$1/scripts/lib/down-notice.sh"; agmsg_daemon_read_state() { AGMSGD_HEALTH=ready; AGMSGD_DESIRED=on; AGMSGD_REASON=""; }; . "$1/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "$1/scripts/remote.sh" alpha' _ "$TEST_SKILL_DIR"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+}
+
+@test "session start under agmsgd mode: a start that failed leaves the notice, and the next session start says it with the one command" {
+  _session_start_fixture
+  run _session_start
+  [ -z "$output" ]
+  local i=0
+  while [ "$i" -lt 200 ] && [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]; do sleep 0.1; i=$((i + 1)); done
+  [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+  run _session_start
+  [[ "$output" == *"agmsgd could not be started"* ]]
+  [[ "$output" == *"scripts/agmsg"*"daemon start"* ]]
+}
+
 @test "daemon.sh Windows registration writes the declared UTF-16 task XML" {
   _seed_install_db
   _write_completion_record

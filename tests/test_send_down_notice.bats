@@ -47,3 +47,16 @@ teardown() { teardown_test_env; }
   # The record itself keeps the full text for doctor and session start.
   down_notice_list | grep -qF "; messages are stored but not delivered"
 }
+
+@test "a down record for agmsgd itself adds one line with the command that starts it; no record, no line" {
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$output" = "Sent to bob in team team" ]
+  down_notice_set agmsgd down "agmsgd could not be started at session start" "'/x/scripts/agmsg' daemon start"
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  printf '%s\n' "$output" | grep -qF "Note: agmsgd has been down since"
+  printf '%s\n' "$output" | grep -qF "Start it: '/x/scripts/agmsg' daemon start"
+  down_notice_clear agmsgd
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$output" = "Sent to bob in team team" ]
+}

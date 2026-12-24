@@ -229,6 +229,7 @@ agmsg_install_stop_daemon() {   # <skill_dir>
   [ -f "$db" ] || return 0
   state="$(sqlite3 -cmd '.timeout 1000' "$db" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
   case "${state%$'\r'}" in ready|starting|stopping) ;; *) return 0 ;; esac
+  AGMSG_DAEMON_STOPPED_BY_UPDATE=1
   # Tells the "stopped while enabled" warning that this gap is the update's own;
   # it expires by age, so a killed update cannot silence it for good.
   date +%s > "$skill/run/agmsgd-updating" 2>/dev/null || true
@@ -392,10 +393,19 @@ agmsg_install_duet_restore() {   # <skill_dir>
 agmsg_install_pin_sync_mode() {
   local skill_dir="$1" kind="${2:-update}" chosen="" why=""
   if [ -f "$skill_dir/run/sync-mode" ]; then
-    echo "  ~ sync mode: $(head -n 1 "$skill_dir/run/sync-mode" 2>/dev/null | tr -d ' \r') (kept as it was)"
+    local _kept=""
+    IFS= read -r _kept < "$skill_dir/run/sync-mode" 2>/dev/null || true
+    echo "  ~ sync mode: ${_kept//[ $'\r']/} (kept as it was)"
     return 0
   fi
-  if grep -qsE '"connected_at"[[:space:]]*:[[:space:]]*"' "$skill_dir"/teams/*/config.json 2>/dev/null ||
+  # A team counts when it has a binding that was connected and not disconnected (builtins only).
+  local _cfg _body _syncs=0
+  for _cfg in "$skill_dir"/teams/*/config.json; do
+    [ -f "$_cfg" ] || continue
+    _body="$(<"$_cfg")" || continue
+    if [[ "$_body" =~ \"connected_at\"[[:space:]]*:[[:space:]]*\" ]] && ! [[ "$_body" =~ \"disconnected_at\"[[:space:]]*:[[:space:]]*\" ]]; then _syncs=1; break; fi
+  done
+  if [ "$_syncs" -eq 1 ] ||
      ls "${HOME:-/nonexistent}"/.config/systemd/user/agmsg-remote-sync-*.service >/dev/null 2>&1; then
     chosen=standalone; why="this install already syncs a team; move it with: remote.sh sync mode agmsgd"
   elif [ "$kind" = fresh ]; then
@@ -470,9 +480,9 @@ $t
   while IFS= read -r team; do
     [ -n "$team" ] || continue
     if [ "$mode" = agmsgd ]; then
-      echo "  ! the sync engine for '$team' is not running yet; agmsgd starts it; check: bash $skill/scripts/remote.sh status $team" >&2
+      echo "  ! the sync engine for '$team' is not running yet; agmsgd starts it; check: bash $(printf '%q' "$skill/scripts/remote.sh") status $team" >&2
     else
-      echo "  ! the sync engine for '$team' is not running; run: bash $skill/scripts/remote.sh sync restart $team" >&2
+      echo "  ! the sync engine for '$team' is not running; run: bash $(printf '%q' "$skill/scripts/remote.sh") sync restart $team" >&2
     fi
   done <<< "$pending"
 }
@@ -497,23 +507,39 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   fi
   # agmsgd was restarted just above; give it a moment to report ready, but only when it is turned
   # on (an install that never turned it on has nothing to wait for).
-  local tries=1 attempt=1 intent=""
-  intent="$(sqlite3 "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r' || true)"
+  local tries=1 attempt=1 intent="" read_ok=0
+  # Only an install record that exists is read, and read-only: a plain open would create an empty
+  # file where there was none, which later checks take for a real record. A read that FAILED is
+  # not taken for "never turned on": nothing is started on it.
+  if [ -f "$skill/run/install.db" ]; then
+    if intent="$(sqlite3 -readonly "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null)"; then
+      read_ok=1; intent="${intent//$'\r'/}"
+    else
+      intent=""
+    fi
+  fi
   if [ "$intent" = off ]; then
     # Turned off by an explicit stop or disable: that choice is kept, and the line says how to undo it.
     echo "  ~ sync mode: standalone (agmsgd was turned off on purpose; to let it run the engines: bash $(printf '%q' "$skill/scripts/agmsg") daemon start, then bash $(printf '%q' "$skill/scripts/remote.sh") sync mode agmsgd)"
     return 0
   fi
-  if [ -z "$intent" ] && [ -x "$skill/scripts/agmsg" ]; then
+  if [ -z "$intent" ] && [ "$read_ok" -eq 1 ] && [ -x "$skill/scripts/agmsg" ]; then
     # agmsgd was never turned on here: start it for this hand-over (no service is registered).
     # AGMSG_TEST_DAEMON_START names a stand-in for that start; with only a simulated health
     # (AGMSG_TEST_DAEMON_HEALTH) nothing is started.
-    if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
-      bash "$AGMSG_TEST_DAEMON_START" >/dev/null 2>&1 || true
-    elif [ -z "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
-      bash "$skill/scripts/agmsg" daemon start >/dev/null 2>&1 || true
-    fi
-    intent="$(sqlite3 "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r' || true)"
+    # The start is conditional under the install operation lock: it does nothing when the intent
+    # is off now or any operation (a stop, a disable) moved op_gen since the read below.
+    local gen=""
+    gen="$(sqlite3 -readonly "$skill/run/install.db" "SELECT op_gen FROM daemon_intent;" 2>/dev/null)" || gen=""
+    gen="${gen//$'\r'/}"
+    case "$gen" in ''|*[!0-9]*) ;; *)
+      if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
+        bash "$AGMSG_TEST_DAEMON_START" start --unless-off-at-op-gen "$gen" >/dev/null 2>&1 || true
+      elif [ -z "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
+        bash "$skill/scripts/daemon.sh" start --unless-off-at-op-gen "$gen" >/dev/null 2>&1 || true
+      fi ;;
+    esac
+    if intent="$(sqlite3 -readonly "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null)"; then intent="${intent//$'\r'/}"; else intent=""; fi
   fi
   [ "$intent" != on ] || tries=8
   while :; do
@@ -593,8 +619,21 @@ agmsg_install_restart_daemon() {   # <skill_dir>
   [ -f "$db" ] || return 0
   # The intent as the update saw it; the start below only goes ahead if it is
   # still this one, so a stop or disable during the wait is not undone.
-  intent="$(sqlite3 "$db" "SELECT desired || '|' || op_gen FROM daemon_intent;" 2>/dev/null || true)"
-  case "$intent" in on\|[0-9]*) op_gen="${intent#on|}" ;; *) return 0 ;; esac
+  intent="$(sqlite3 "$db" "SELECT COALESCE(desired, '') || '|' || op_gen FROM daemon_intent;" 2>/dev/null || true)"
+  local -a guard=()
+  case "$intent" in
+    on\|[0-9]*) op_gen="${intent#on|}"; guard=(--only-if-op-gen "$op_gen") ;;
+    off\|*) return 0 ;;
+    \|[0-9]*)
+      # An agmsgd that ran while its intent was not on (never written): this update stopped it, so
+      # this update starts it again. Only an explicit off keeps it down, and the start itself is
+      # conditional on that under the install operation lock (a stop or disable made after this
+      # read moves op_gen, and the start, retry included, then does nothing).
+      [ "${AGMSG_DAEMON_STOPPED_BY_UPDATE:-0}" = 1 ] || return 0
+      op_gen="${intent#|}"; guard=(--unless-off-at-op-gen "$op_gen")
+      ;;
+    *) return 0 ;;
+  esac
   # Tells the "stopped while enabled" warning that this gap is the update's own
   # restart. It expires by age, so a killed update cannot silence it for good.
   date +%s > "$skill/run/agmsgd-updating" 2>/dev/null || true
@@ -613,7 +652,11 @@ agmsg_install_restart_daemon() {   # <skill_dir>
     waited=$((waited + 1))
     sleep 1
   done
-  echo "  ~ agmsgd is turned on; starting the updated version"
+  if [ "${guard[0]}" = --only-if-op-gen ]; then
+    echo "  ~ agmsgd is turned on; starting the updated version"
+  else
+    echo "  ~ agmsgd was running before the update; starting the updated version"
+  fi
   # A transient lock contention (another agmsg command or install holds
   # the install operation lock right now) is worth one more try after a
   # short wait -- the op_gen is unchanged (the guarded UPDATE never
@@ -622,7 +665,7 @@ agmsg_install_restart_daemon() {   # <skill_dir>
   # usable Node, a bind failure, ...) is not: retrying it immediately
   # would only repeat the same error.
   local start_output start_rc=0
-  start_output="$(bash "$skill/scripts/daemon.sh" start --only-if-op-gen "$op_gen" 2>&1)" || start_rc=$?
+  start_output="$(bash "$skill/scripts/daemon.sh" start ${guard[@]+"${guard[@]}"} 2>&1)" || start_rc=$?
   if [ "$start_rc" -ne 0 ]; then
     case "$start_output" in
       *"could not acquire the install operation lock"*)
@@ -630,7 +673,7 @@ agmsg_install_restart_daemon() {   # <skill_dir>
         echo "  ~ the install operation lock was busy; trying once more" >&2
         sleep 2
         start_rc=0
-        start_output="$(bash "$skill/scripts/daemon.sh" start --only-if-op-gen "$op_gen" 2>&1)" || start_rc=$?
+        start_output="$(bash "$skill/scripts/daemon.sh" start ${guard[@]+"${guard[@]}"} 2>&1)" || start_rc=$?
         ;;
     esac
   fi
@@ -856,6 +899,10 @@ _agmsg_install_engine_stop_locked() {   # <skill_dir> <team>
 # changes nothing about how or where the update ends: errexit, `exit 1` and every
 # return keep their own status, and nothing here is part of a condition.
 AGMSG_UPDATE_STEP=""
+# Set to 1 by agmsg_install_stop_daemon when this update stops a running agmsgd. That function can
+# run more than once in one update (the state move calls it first), so it only ever sets 1; the
+# restart at the end reads it. A shell variable of this one run, so nothing outlives the update.
+AGMSG_DAEMON_STOPPED_BY_UPDATE=0
 agmsg_install_update_exit_note() {   # <exit status>
   [ "$1" -ne 0 ] && [ "$1" -ne 130 ] && [ "$1" -ne 143 ] || return 0
   [ -n "$AGMSG_UPDATE_STEP" ] || return 0
@@ -937,7 +984,7 @@ $team"
         while IFS= read -r team; do
           [ -n "$team" ] || continue
           bash "$skill/scripts/remote.sh" sync restart "$team" >/dev/null 2>&1 \
-            || echo "  ! could not restart the sync engine for '$team'; run: bash $skill/scripts/remote.sh sync restart $team" >&2
+            || echo "  ! could not restart the sync engine for '$team'; run: bash $(printf '%q' "$skill/scripts/remote.sh") sync restart $team" >&2
         done <<< "$stopped"
       fi
       [ ! -f "$skill/.agmsg" ] || agmsg_state_marker_write "$skill" || true
@@ -2250,7 +2297,6 @@ for line in sys.stdin:
   if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
     agmsg_install_muse_hook "$SKILL_DIR"
   fi
-  agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_duet_setup_script "$SKILL_DIR" update
   if [ -n "$AGMSG_RESUME_TEAMS" ]; then
     while IFS= read -r _agmsg_team; do
@@ -2263,6 +2309,7 @@ for line in sys.stdin:
     done <<< "$AGMSG_RESUME_TEAMS"
     unset _agmsg_team
   fi
+  agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
   agmsg_install_hand_over_to_agmsgd "$SKILL_DIR"
   agmsg_install_restart_running_engines "$SKILL_DIR" "$AGMSG_RUNNING_TEAMS"

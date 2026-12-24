@@ -297,122 +297,6 @@ test('a fresh `sync mode standalone` process reads the mode from the file: it wa
   assert.doesNotMatch(result.stdout, /an engine is still running/);
 });
 
-test('session-start autostart under agmsgd mode starts nothing and says so only when agmsgd is down', (t) => {
-  const root = install(t, 'agmsgd');
-  const run = (health) => spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_DAEMON_HEALTH: health }), encoding: 'utf8' });
-  // the helper reads real daemon state; with no install.db that is not "ready"
-  const down = run('ready');
-  assert.match(down.stdout, /sync mode is agmsgd but agmsgd is not running/);
-  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false);
-});
-
-// The minimal install.db the daemon state reader asks: intent, owner, meta.
-function writeDaemonState(root, desired, ownerState) {
-  const db = path.join(root, 'run', 'install.db');
-  const sql = `CREATE TABLE IF NOT EXISTS daemon_intent(desired TEXT); CREATE TABLE IF NOT EXISTS daemon_owner(state TEXT, executor_pid INTEGER, executor_boot_id TEXT, executor_started_at TEXT, last_end_at TEXT, started_at TEXT, last_end_reason TEXT);
-CREATE TABLE IF NOT EXISTS meta(node_path TEXT); CREATE TABLE IF NOT EXISTS daemon_start_attempts(at TEXT, reason TEXT);
-DELETE FROM daemon_intent; DELETE FROM daemon_owner; DELETE FROM meta;
-INSERT INTO daemon_intent VALUES('${desired}'); INSERT INTO daemon_owner(state) VALUES('${ownerState}'); INSERT INTO meta VALUES('-');`;
-  const r = spawnSync('sqlite3', [db, sql], { encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stderr);
-}
-
-test('session-start under agmsgd mode starts agmsgd again when it was turned on and is down, and says how to keep it', async (t) => {
-  const root = install(t, 'agmsgd');
-  writeDaemonState(root, 'on', 'none');
-  const marker = path.join(root, 'started');
-  const stub = path.join(root, 'start-stub.sh');
-  writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
-  const run = () => spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_SESSION_DAEMON_START: stub }), encoding: 'utf8' });
-  const first = run();
-  assert.match(first.stdout, /agmsgd was not running; it is being started now/);
-  assert.match(first.stdout, /agmsg daemon enable/);
-  for (let i = 0; i < 50 && !existsSync(marker); i++) await new Promise(r => setTimeout(r, 100));
-  assert.ok(existsSync(marker), 'the start ran');
-  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false, 'no engine is started here');
-  const second = run();
-  assert.match(second.stdout, /being started now/);
-  assert.doesNotMatch(second.stdout, /daemon enable/, 'the enable line is said once per install');
-});
-
-test('session-start under agmsgd mode leaves agmsgd that was turned off, or never on, as it is', (t) => {
-  const root = install(t, 'agmsgd');
-  const marker = path.join(root, 'started');
-  const stub = path.join(root, 'start-stub.sh');
-  writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
-  for (const desired of ['off', 'unset']) {
-    writeDaemonState(root, desired, 'none');
-    const out = spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_SESSION_DAEMON_START: stub }), encoding: 'utf8' });
-    assert.match(out.stdout, /sync mode is agmsgd but agmsgd is not running/, desired);
-  }
-  spawnSync('sleep', ['0.5']);
-  assert.equal(existsSync(marker), false, 'nothing was started');
-});
-
-test('session-start under agmsgd mode does not call a state it cannot read down, and starts nothing for it', (t) => {
-  const root = install(t, 'agmsgd');
-  writeDaemonState(root, 'on', 'none');
-  const marker = path.join(root, 'started');
-  const stub = path.join(root, 'start-stub.sh');
-  writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
-  const out = spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`],
-    { env: cleanEnv({ AGMSG_TEST_SESSION_DAEMON_START: stub, AGMSG_TEST_SESSION_DAEMON_HEALTH: 'unchecked' }), encoding: 'utf8' });
-  assert.doesNotMatch(out.stdout, /being started|not running/);
-  spawnSync('sleep', ['0.5']);
-  assert.equal(existsSync(marker), false, 'nothing was started');
-});
-
-test('the installer picks the sync mode: agmsgd for a new install with nothing connected, standalone for an existing one, nothing for an update with nothing connected, and it says which', (t) => {
-  const source = readFileSync(path.join(REPO, 'install.sh'), 'utf8');
-  const start = source.indexOf('agmsg_install_pin_sync_mode() {');
-  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
-  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" update\n[\s\S]*?\n\s+agmsg_install_restart_daemon "\$SKILL_DIR"\n/.test(source), 'called on the --update path');
-  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" fresh\n[^\n]*\n\n# --- Done ---/.test(source), 'called on the fresh path');
-  const home = mkdtempSync(path.join(tmpdir(), 'agmsg-home-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const pin = (dir, kind, homeDir = home) => spawnSync('bash', ['-c', `${body}\nagmsg_install_pin_sync_mode "$1" "$2"`, 'bash', dir, kind], { env: cleanEnv({ HOME: homeDir, CODEX_HOME: path.join(homeDir, '.codex') }), encoding: 'utf8' });
-  const modeOf = (dir) => { try { return readFileSync(path.join(dir, 'run', 'sync-mode'), 'utf8').trim(); } catch { return null; } };
-  const bare = () => { const d = mkdtempSync(path.join(tmpdir(), 'agmsg-bare-')); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
-
-  // new install, nothing connected -> agmsgd, said
-  let dir = bare();
-  let out = pin(dir, 'fresh');
-  assert.equal(modeOf(dir), 'agmsgd');
-  assert.match(out.stdout, /sync mode: agmsgd \(new install/);
-  // a team that is joined locally but not connected to a server does not count as connected
-  dir = bare();
-  mkdirSync(path.join(dir, 'teams', 'local'), { recursive: true });
-  writeFileSync(path.join(dir, 'teams', 'local', 'config.json'), JSON.stringify({ name: 'local', remote_binding: { connected_at: null } }));
-  pin(dir, 'fresh');
-  assert.equal(modeOf(dir), 'agmsgd');
-  // existing install (a connected team; no engine is running in this test, like after a reboot) -> standalone
-  dir = install(t, null);
-  out = pin(dir, 'fresh');
-  assert.equal(modeOf(dir), 'standalone');
-  assert.match(out.stdout, /sync mode: standalone \(this install already syncs a team/);
-  dir = install(t, null);
-  pin(dir, 'update');
-  assert.equal(modeOf(dir), 'standalone');
-  // one of our systemd units alone also marks an existing install
-  const unitHome = mkdtempSync(path.join(tmpdir(), 'agmsg-unithome-'));
-  t.after(() => rmSync(unitHome, { recursive: true, force: true }));
-  mkdirSync(path.join(unitHome, '.config', 'systemd', 'user'), { recursive: true });
-  writeFileSync(path.join(unitHome, '.config', 'systemd', 'user', 'agmsg-remote-sync-alpha.service'), '[Service]\n');
-  dir = bare();
-  pin(dir, 'fresh', unitHome);
-  assert.equal(modeOf(dir), 'standalone');
-  // an update with nothing connected writes nothing and says so
-  dir = bare();
-  out = pin(dir, 'update');
-  assert.equal(modeOf(dir), null);
-  assert.match(out.stdout, /sync mode: not set/);
-  // an existing choice is kept, whatever it is
-  dir = install(t, 'agmsgd');
-  out = pin(dir, 'update');
-  assert.equal(modeOf(dir), 'agmsgd');
-  assert.match(out.stdout, /sync mode: agmsgd \(kept as it was\)/);
-});
-
 // ---- hand-over ----
 
 function fakeSystemctl(root, { unit = false } = {}) {
@@ -742,6 +626,57 @@ function health(t, mode, { desired, healthy, startFails = false, lateState = fal
     : `echo start >> "$(dirname "$0")/../run/daemon-start.log"\nmkdir -p "$(dirname "$0")/../run/sync-supervisor"\nprintf '%s\\n' '${stateJson.replace('}', ',"updated_at":"NOW"}')}' | sed "s/NOW/$(date -u +%Y-%m-%dT%H:%M:%S.000Z)/" > "$(dirname "$0")/../run/sync-supervisor/alpha.json"\n`);
   return root;
 }
+
+test('the installer picks the sync mode: agmsgd for a new install with nothing connected, standalone for an existing one, nothing for an update with nothing connected, and it says which', (t) => {
+  const source = readFileSync(path.join(REPO, 'install.sh'), 'utf8');
+  const start = source.indexOf('agmsg_install_pin_sync_mode() {');
+  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" update\n\s+agmsg_install_restart_daemon/.test(source), 'called on the --update path');
+  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" fresh\n(\[ -n "\$AGMSG_INSTALL_RESTORE_STOP" \] \|\| agmsg_install_duet_setup_script "\$SKILL_DIR" fresh\n)?\n# --- Done ---/.test(source), 'called on the fresh path');
+  const home = mkdtempSync(path.join(tmpdir(), 'agmsg-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const pin = (dir, kind, homeDir = home) => spawnSync('bash', ['-c', `${body}\nagmsg_install_pin_sync_mode "$1" "$2"`, 'bash', dir, kind], { env: cleanEnv({ HOME: homeDir, CODEX_HOME: path.join(homeDir, '.codex') }), encoding: 'utf8' });
+  const modeOf = (dir) => { try { return readFileSync(path.join(dir, 'run', 'sync-mode'), 'utf8').trim(); } catch { return null; } };
+  const bare = () => { const d = mkdtempSync(path.join(tmpdir(), 'agmsg-bare-')); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
+
+  // new install, nothing connected -> agmsgd, said
+  let dir = bare();
+  let out = pin(dir, 'fresh');
+  assert.equal(modeOf(dir), 'agmsgd');
+  assert.match(out.stdout, /sync mode: agmsgd \(new install/);
+  // a team that is joined locally but not connected to a server does not count as connected
+  dir = bare();
+  mkdirSync(path.join(dir, 'teams', 'local'), { recursive: true });
+  writeFileSync(path.join(dir, 'teams', 'local', 'config.json'), JSON.stringify({ name: 'local', remote_binding: { connected_at: null } }));
+  pin(dir, 'fresh');
+  assert.equal(modeOf(dir), 'agmsgd');
+  // existing install (a connected team; no engine is running in this test, like after a reboot) -> standalone
+  dir = install(t, null);
+  out = pin(dir, 'fresh');
+  assert.equal(modeOf(dir), 'standalone');
+  assert.match(out.stdout, /sync mode: standalone \(this install already syncs a team/);
+  dir = install(t, null);
+  pin(dir, 'update');
+  assert.equal(modeOf(dir), 'standalone');
+  // one of our systemd units alone also marks an existing install
+  const unitHome = mkdtempSync(path.join(tmpdir(), 'agmsg-unithome-'));
+  t.after(() => rmSync(unitHome, { recursive: true, force: true }));
+  mkdirSync(path.join(unitHome, '.config', 'systemd', 'user'), { recursive: true });
+  writeFileSync(path.join(unitHome, '.config', 'systemd', 'user', 'agmsg-remote-sync-alpha.service'), '[Service]\n');
+  dir = bare();
+  pin(dir, 'fresh', unitHome);
+  assert.equal(modeOf(dir), 'standalone');
+  // an update with nothing connected writes nothing and says so
+  dir = bare();
+  out = pin(dir, 'update');
+  assert.equal(modeOf(dir), null);
+  assert.match(out.stdout, /sync mode: not set/);
+  // an existing choice is kept, whatever it is
+  dir = install(t, 'agmsgd');
+  out = pin(dir, 'update');
+  assert.equal(modeOf(dir), 'agmsgd');
+  assert.match(out.stdout, /sync mode: agmsgd \(kept as it was\)/);
+});
 
 test('the update reads the real `remote.sh status` output: a team agmsgd runs, or an engine the user started holds, is up; a refused one is not', (t) => {
   const source = readFileSync(path.join(REPO, 'install.sh'), 'utf8');
