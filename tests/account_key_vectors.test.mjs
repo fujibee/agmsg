@@ -20,7 +20,6 @@ const RECIPIENT = /^age1[0-9a-z]{58}$/u;
 
 test("the vectors file is exactly what the builder makes from the fixed inputs (K is taken from the file on a Node without Argon2)", () => {
   assert.equal(readFileSync(FILE, "utf8"), `${JSON.stringify(buildVectors({ committedK: vectors.V8.digits.k_hex }), null, 2)}\n`);
-  assert.equal(vectors.V7, null);
 });
 
 test("V1, V2 and the epoch key: the identity and the recipient agree with the product's age code", async () => {

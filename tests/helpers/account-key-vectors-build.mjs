@@ -8,6 +8,7 @@ import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { canonicalJson, ageSnapshotDigest } from "../../scripts/internal/remote-sync.mjs";
 import { ageIdentity, ageRecipient, ageSealFixed, sha256Hex, x25519Public } from "./age-vector-lib.mjs";
+import { deriveAccountSignSeed, ed25519RawPublicFromSeed, signChangeRecord } from "../../scripts/internal/account-key-chain.mjs";
 
 const hex = (byte, n) => byte.repeat(n);
 const pair = (privateHex) => ({
@@ -68,6 +69,56 @@ function buildWraps(V1, committedK) {
     enc_wrap_b64: gcmWrap(pinEnc, dIv, scalar, aad("digits")).toString("base64"),
   };
   return { passkey, digits: digitsWrap };
+}
+
+// C8: one old-key record, one device record, and one invalid link (a tampered signature), all
+// from a fixed pin, account pairs and device sign seed -- no randomness.
+function buildChangeChainVectors(V1) {
+  const orgId = "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6";
+  const pin = { account_key_version: 3, account_pub: V1.recipient };
+  const oldSeed = deriveAccountSignSeed(Buffer.from(V1.private_hex, "hex"));
+  const oldSignPub = ed25519RawPublicFromSeed(oldSeed);
+
+  // Link 1 (old-key): version 3 -> 4, a brand-new account pair.
+  const V1b = { ...pair("0c".repeat(32)), account_key_version: 4 };
+  const link1Fields = { orgId, oldVersion: 3, newVersion: 4, newPub: V1b.recipient, deviceId: null };
+  const link1 = { kind: "old-key", org_id: orgId, old_version: 3, new_version: 4, new_pub: V1b.recipient,
+    device_id: null, sig: signChangeRecord(oldSeed, link1Fields) };
+  const newSeed = deriveAccountSignSeed(Buffer.from(V1b.private_hex, "hex"));
+  const newSignPub = ed25519RawPublicFromSeed(newSeed);
+
+  // Link 2 (device): version 4 -> 5, signed by a fixed device Ed25519 seed (not the device's age
+  // key -- the device's own sign key, copied into the record at commit).
+  const deviceSeed = Buffer.from("0d".repeat(32), "hex");
+  const deviceSignPub = ed25519RawPublicFromSeed(deviceSeed);
+  const V1c = { ...pair("0e".repeat(32)), account_key_version: 5 };
+  const deviceId = "dev_fedcba9876543210";
+  const link2Fields = { orgId, oldVersion: 4, newVersion: 5, newPub: V1c.recipient, deviceId };
+  const link2 = { kind: "device", org_id: orgId, old_version: 4, new_version: 5, new_pub: V1c.recipient,
+    device_id: deviceId, sig: signChangeRecord(deviceSeed, link2Fields) };
+
+  // Link 3: same shape as a valid old-key link, but one signature byte is flipped. The chain
+  // must stop here and the pin must land on version 5 (link 2's result), not go further.
+  const V1d = { ...pair("0f".repeat(32)), account_key_version: 6 };
+  const link3Fields = { orgId, oldVersion: 5, newVersion: 6, newPub: V1d.recipient, deviceId: null };
+  const goodSig = Buffer.from(signChangeRecord(newSeed, link3Fields), "base64url");
+  goodSig[0] ^= 0xff;
+  const link3Invalid = { kind: "old-key", org_id: orgId, old_version: 5, new_version: 6, new_pub: V1d.recipient,
+    device_id: null, sig: goodSig.toString("base64url") };
+
+  return {
+    org_id: orgId, pin,
+    old_sign_seed_hex: oldSeed.toString("hex"), old_sign_pub_hex: oldSignPub.toString("hex"),
+    new_sign_seed_hex: newSeed.toString("hex"), new_sign_pub_hex: newSignPub.toString("hex"),
+    device_sign_seed_hex: deviceSeed.toString("hex"), device_sign_pub_hex: deviceSignPub.toString("hex"),
+    records: [link1, link2, link3Invalid],
+    record_sign_pubs: [
+      { previousSignPub: oldSignPub.toString("hex"), deviceSignPub: null },
+      { previousSignPub: null, deviceSignPub: deviceSignPub.toString("hex") },
+      { previousSignPub: newSignPub.toString("hex"), deviceSignPub: null },
+    ],
+    expected: { consumed: 2, moved: true, stoppedEarly: true, final_pin: { account_key_version: 5, account_pub: V1c.recipient } },
+  };
 }
 
 export function buildVectors({ committedK } = {}) {
@@ -142,12 +193,14 @@ export function buildVectors({ committedK } = {}) {
     body: { ...body, identity: epochKey2.identity },
     expected: { status: 400, error: "bad_request" },
   };
+  const V7 = buildChangeChainVectors(V1);
+
   return {
     format: "agmsg-account-key-vectors-v1",
-    note: "Every key in this file is a fixed TEST key made from a repeated byte (01, 02, 03, 0b); none is used anywhere real, so a secret-scanner alert on an AGE-SECRET-KEY string here can be closed. Fixed inputs only. V1 account pair, V2 device pair, V3 short code, V4 handoff seals, V5 v2 body, V6 refusal, V8 account-key wraps (R0b). V7 is reserved and empty.",
+    note: "Every key in this file is a fixed TEST key made from a repeated byte (01, 02, 03, 0b); none is used anywhere real, so a secret-scanner alert on an AGE-SECRET-KEY string here can be closed. Fixed inputs only. V1 account pair, V2 device pair, V3 short code, V4 handoff seals, V5 v2 body, V6 refusal, V7 change-record chain (C8), V8 account-key wraps (R0b).",
     epoch_key: epochKey,
     epoch_key_2: epochKey2,
-    V1, V2, V3, V4, V5, V6, V7: null, V8: buildWraps(V1, committedK),
+    V1, V2, V3, V4, V5, V6, V7, V8: buildWraps(V1, committedK),
   };
 }
 
