@@ -32,8 +32,10 @@ export function createServerAwareWait({ check, isServerBound, sync }) {
     // store was read. A cached answer carries the start of the last round this engine finished, if any.
     const began = covered.began_at ?? covered.last_began_at;
     if (result.type === "messages") {
-      if (covered.ok) return { ...result, ...(began ? { checked_at: began } : {}) };
-      return { ...result, stale: true, ...(began ? { checked_at: began } : {}) };
+      // The local read time is not a server time: without a round start there is no checked_at at all.
+      const { checked_at: _localReadTime, ...rest } = result;
+      if (covered.ok) return { ...rest, ...(began ? { checked_at: began } : {}) };
+      return { ...rest, stale: true, ...(began ? { checked_at: began } : {}) };
     }
     return covered.ok ? { ...result, checked_at: began ?? result.checked_at } : { type: "pending", reason: covered.reason };
   }

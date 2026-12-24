@@ -188,3 +188,11 @@ test("a holder move while the same engine keeps running: the old holder's wait i
   assert.equal(newHolder.answers[0].checked_at, new Date(lastRoundBegan).toISOString());
   assert.ok(Date.parse(newHolder.answers[0].checked_at) >= Date.parse("2026-12-24T10:00:00Z"));
 });
+
+test("cached messages with no round on record carry no checked_at: the local read time is not a server time", async () => {
+  const sync = fakeSync({ rounds: () => ({ ok: false, reason: "no completed sync round on record yet" }) });
+  const w = createServerAwareWait({ check: async () => ({ ...MESSAGES, checked_at: "2026-12-24T10:06:00.000Z" }), isServerBound: () => true, sync: () => sync });
+  const r = await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" });
+  assert.equal(r.stale, true);
+  assert.equal("checked_at" in r, false);
+});
