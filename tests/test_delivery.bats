@@ -4914,6 +4914,12 @@ _codex_direct_bridge_run() {   # <desired|none> [delivery-choice mode]
     sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
     sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='$1';"
   fi
+  # Sync mode agmsgd: session start brings a down agmsgd back (daemon.sh stands in, recording its argv).
+  if [ -n "${GATE_SYNC_MODE:-}" ]; then
+    printf '%s\n' "$GATE_SYNC_MODE" > "$TEST_SKILL_DIR/run/sync-mode"
+    printf '#!/usr/bin/env bash\necho "$*" >> "%s/daemon-argv"\nexit "${GATE_DAEMON_RC:-0}"\n' "$TEST_SKILL_DIR" > "$SCRIPTS/daemon.sh"
+    chmod +x "$SCRIPTS/daemon.sh" "$SCRIPTS/remote.sh"
+  fi
   if [ -n "${GATE_UNVERIFIABLE:-}" ]; then
     sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE meta SET node_path='$(command -v node)';
       UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='1234567890', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
@@ -4951,6 +4957,15 @@ SH
   [ ! -f "$GATE_LOG" ]
   [ ! -e "$TEST_SKILL_DIR"/run/codex-bridge.*.thread ]
   [ "$(printf '%s\n' "$GATE_OUT" | grep -c 'agmsgd delivers notices for this session')" -eq 1 ]
+}
+
+@test "session-start.sh for codex under sync mode agmsgd: the session that launches agmsgd prints no 'not running' line" {
+  GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
+  local i=0
+  while [ "$i" -lt 50 ] && [ ! -s "$TEST_SKILL_DIR/daemon-argv" ]; do sleep 0.1; i=$((i + 1)); done
+  grep -q 'start --only-if-op-gen' "$TEST_SKILL_DIR/daemon-argv"
+  refute grep -q 'is not running' <<<"$GATE_OUT"
+  refute grep -q 'NOT delivered' <<<"$GATE_OUT"
 }
 
 @test "session-start.sh for codex: agmsgd on but stopped -> no bridge, and the line says notices are not delivered and how to start it" {

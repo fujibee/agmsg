@@ -860,6 +860,38 @@ _wait_for_launches() {   # <at least>
   [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
 }
 
+@test "session start under agmsgd mode: a start written just before a restart (its process gone) does not hold back the first session after it" {
+  _session_start_fixture
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 5, set_by = 'start:99999999.1', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run _session_start
+  _wait_for_launches 1
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: a start whose daemon.sh is still alive holds back a second one" {
+  _session_start_fixture
+  bash -c 'sleep 30; :' x "$TEST_SKILL_DIR/scripts/daemon.sh" </dev/null >/dev/null 2>&1 3>&- &
+  local pid=$!
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 5, set_by = 'start:$pid.1', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run _session_start
+  sleep 2
+  local n; n="$(_launches)"
+  kill "$pid" 2>/dev/null || true
+  [ "$n" = 0 ]
+}
+
+@test "session start under agmsgd mode: a pid that another process now holds does not count as the start under way" {
+  _session_start_fixture
+  sleep 30 </dev/null >/dev/null 2>&1 3>&- &
+  local pid=$!
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 5, set_by = 'start:$pid.1', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run _session_start
+  _wait_for_launches 1
+  local n; n="$(_launches)"
+  kill "$pid" 2>/dev/null || true
+  [ "$n" = 1 ]
+}
+
 @test "session start under agmsgd mode: once agmsgd is up again the record of an earlier failed start is cleared" {
   _session_start_fixture
   ( . "$SCRIPTS/lib/down-notice.sh"; AGMSG_DOWN_NOTICE_ROOT="$TEST_SKILL_DIR" down_notice_set agmsgd down "earlier failure" "x" )

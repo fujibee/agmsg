@@ -75,7 +75,9 @@ agmsg_session_start() {
   local stopped=0
   if [ "${AGMSGD_HEALTH:-}" != ready ]; then
     stopped=1
-    if [ "${AGMSGD_HEALTH:-}" = unchecked ]; then
+    if [ "${AGMSG_AGMSGD_START_LAUNCHED:-0}" = 1 ] && [ "${AGMSGD_HEALTH:-}" = stopped ]; then
+      : # this session start has just launched agmsgd (bring_back); nothing to report unless that fails
+    elif [ "${AGMSGD_HEALTH:-}" = unchecked ]; then
       echo "AGMSG delivery: this project's delivery is agmsgd, but agmsgd could not be checked from this session (${AGMSGD_REASON:-no reason given}). No Monitor is armed; if notices do not arrive, run: agmsg daemon status"
     else
       echo "AGMSG delivery: this project's delivery is agmsgd, but agmsgd is not running (${AGMSGD_REASON:-no reason given}). No Monitor is armed, and unread messages are kept. Start it with: agmsg daemon start"
@@ -233,7 +235,9 @@ EOF
   # top of this function, decides what this session is told.
   if [ "${SEAT_DEST_NATIVE:-0}" = 1 ] || [ "${SEAT_DEST_AGMSGD_STATE:-}" = stopped ]; then
     if [ "${SEAT_DEST_AGMSGD_STATE:-}" = stopped ]; then
-      echo "AGMSG delivery: this session's destination is recorded for $pair_agent@$pair_team; agmsgd will deliver to it directly once it is running."
+      # Silent when this session start has just launched agmsgd itself.
+      [ "${AGMSG_AGMSGD_START_LAUNCHED:-0}" = 1 ] ||
+        echo "AGMSG delivery: this session's destination is recorded for $pair_agent@$pair_team; agmsgd will deliver to it directly once it is running."
     else
       cat <<EOF
 AGMSG delivery: agmsgd is running and will deliver to this session directly (native channel). No Monitor needed.
