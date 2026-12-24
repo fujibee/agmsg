@@ -227,6 +227,12 @@ export async function main() {
     return;
   }
 
+  // Set once the page_url check passes and the browser step is actually attempted (whether or
+  // not the browser opens automatically -- the page may still be reached by hand with
+  // --print-link). From that point on, a passkey may already exist on the server's page even
+  // though this device's own confirmation is still pending, so any later refusal has to say so.
+  let browserStepReached = false;
+
   let result;
   try {
     result = await runNewLock({
@@ -240,6 +246,7 @@ export async function main() {
         if (!pageUrlIsTrusted(pageUrl, origin.origin)) {
           throw new Error("the server's answer named a page this device did not ask for; nothing was opened");
         }
+        browserStepReached = true;
         const url = resetUrlFor(pageUrl, requestId, nonceB64url);
         if (printLink) process.stderr.write(`Open this link to continue: ${url}\n`);
         const opened = await openBrowser(url);
@@ -255,13 +262,16 @@ export async function main() {
         "This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "),
     });
   } catch (error) {
+    const suffix = browserStepReached
+      ? " Your old passkey is unchanged; the new one that was just made can be deleted."
+      : "";
     if (error?.name === "NewLockRefused") {
-      refuse(`${error.message} (${error.code})`);
+      refuse(`${error.message} (${error.code})${suffix}`);
       return;
     }
-    refuse(error?.message ?? String(error));
+    refuse(`${error?.message ?? String(error)}${suffix}`);
     return;
   }
 
-  process.stdout.write(`account key renewed to version ${result.version}\n`);
+  process.stdout.write("Done. Your new passkey now opens your agmsg account.\n");
 }
