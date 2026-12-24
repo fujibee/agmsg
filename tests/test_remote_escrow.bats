@@ -1418,3 +1418,57 @@ team_stays_unregistered() {
   [ "$status" -ne 0 ]
   has "$output" "[--e2ee|--plain] [--encrypted-only] [--with-history]"
 }
+
+@test "key file: a rotation saves the new team key in the file, read back, with no loose device key" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  [ ! -e "$TEST_SKILL_DIR/run/device/age.key" ]
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "AGE-SECRET-KEY"
+  run node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const t=Object.values(d.teams)[0];process.stdout.write(String(t?Object.keys(t.keys).length:0))' "$AGMSG_KEY_FILE"
+  [ "$output" -ge 1 ]
+  [ ! -e "$TEST_SKILL_DIR/run/device/age.key" ]
+}
+
+@test "key file: a rotation stops, announcing nothing, when the file cannot take the new key" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  chmod 500 "$BATS_TEST_TMPDIR/keys"
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  chmod 700 "$BATS_TEST_TMPDIR/keys"
+  [ "$status" -ne 0 ]
+  has "$output" "was not saved in the key file"
+  lacks "$output" "Generated replacement key"
+}
+
+@test "key file: escrow-install opens the bundle with the key file's device key and saves the team key as a service key" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "AGE-SECRET-KEY"
+  [ ! -e "$TEST_SKILL_DIR/run/device/age.key" ]
+  run node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const t=Object.values(d.teams)[0];process.stdout.write(t?t.kind:"none")' "$AGMSG_KEY_FILE"
+  [ "$output" = "service-key" ]
+  run bash -c 'ls "$1"/agmsg-escrow-key.* 2>/dev/null | wc -l' _ "${TMPDIR:-/tmp}"
+  [ "$output" -eq 0 ]
+}

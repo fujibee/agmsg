@@ -1473,6 +1473,18 @@ _remote_escrow_open_bundle() {
   _REMOTE_ESCROW_NO_KEY=0
   _remote_escrow_ensure_device_key || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
+  # Under a key file the device key is read from it, through a private copy that exists only
+  # while the bundle is opened.
+  local kf_identity=""
+  if [ -n "${AGMSG_KEY_FILE:-}" ]; then
+    kf_identity="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-escrow-key.XXXXXX")" || return 1
+    chmod 700 "$kf_identity" 2>/dev/null || true
+    identity_file="$kf_identity/identity"
+    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" write-device-identity "$AGMSG_KEY_FILE" \
+      --out "$identity_file" >/dev/null || {
+      rm -f "$identity_file"; rmdir "$kf_identity" 2>/dev/null
+      echo "agmsg: this machine's device key could not be read from the key file" >&2; return 1; }
+  fi
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
   code="$(_remote_http_get_json_retrying "$address/v1/keys/bundle" "$remote_team_id" "$resp")" || code="000"
   if [ "$code" != "200" ]; then
@@ -1484,11 +1496,14 @@ _remote_escrow_open_bundle() {
     else
       _remote_escrow_error "$code" "$resp" "the server did not send the team's key bundle"
     fi
-    rm -f "$resp"; return 1
+    rm -f "$resp"
+    [ -z "$kf_identity" ] || { rm -f "$identity_file"; rmdir "$kf_identity" 2>/dev/null; }
+    return 1
   fi
   ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-open-bundle \
       --response "$resp" --identity "$identity_file" --out "$out_file" ) || rc=$?
   rm -f "$resp"
+  [ -z "$kf_identity" ] || { rm -f "$identity_file"; rmdir "$kf_identity" 2>/dev/null; }
   return "$rc"
 }
 
