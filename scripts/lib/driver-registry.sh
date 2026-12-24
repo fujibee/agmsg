@@ -33,7 +33,7 @@ case "$_agmsg_crlf_d" in */*) _agmsg_crlf_d="${_agmsg_crlf_d%/*}" ;; *) _agmsg_c
 . "$_agmsg_crlf_d/sqlite-crlf.sh"
 unset _agmsg_crlf_d
 
-_AGMSG_DRIVER_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+_AGMSG_DRIVER_LIB_DIR="$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" 2>/dev/null && pwd)"
 
 if ! declare -F agmsg_sql_readfile_path >/dev/null 2>&1; then
   # shellcheck disable=SC1091

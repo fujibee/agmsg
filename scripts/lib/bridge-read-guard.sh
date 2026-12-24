@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Type-neutral read reservation hook installed around storage readers.
-_AGMSG_BRIDGE_CORE_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_AGMSG_BRIDGE_CORE_LIB="$(_d="${BASH_SOURCE[0]}"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)"
 _AGMSG_BRIDGE_SKILL_DIR="$(cd "$_AGMSG_BRIDGE_CORE_LIB/../.." && pwd)"
 
 # shellcheck disable=SC1091
