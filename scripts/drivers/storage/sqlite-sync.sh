@@ -876,6 +876,23 @@ storage_sync_message_on_server() {   # <team> <local id>
   case "$n" in ''|*[!0-9]*) return 13 ;; 0) echo no ;; *) echo yes ;; esac
 }
 
+# The server's own sequence number for one local message: prints it when a pushed row
+# of that id carries one, prints "none" when the server has not acknowledged it, and
+# returns 13 when the record could not be read. Read only. agmsgd's deliver answers
+# "delivered" from this and from nothing else.
+storage_sync_message_server_seq() {   # <team> <local id>
+  local team="$1" id="$2" db tl n seq
+  case "$id" in ''|*[!0-9A-Fa-f-]*) return 13 ;; esac
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  [ -f "$db" ] || { echo none; return 0; }
+  n=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sync_messages';" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  [ "$n" = 0 ] && { echo none; return 0; }
+  seq=$(agmsg_sqlite "$db" "SELECT COALESCE(MAX(CAST(server_seq AS INTEGER)),'none') FROM sync_messages WHERE local_team='$tl'
+    AND local_id='$id' AND direction='push' AND server_seq GLOB '[0-9]*';" 2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  case "$seq" in none) echo none ;; ''|*[!0-9]*) return 13 ;; *) echo "$seq" ;; esac
+}
+
 # Starts this binding's push after <position>: every local message at or before
 # it is left out of what this binding sends, and stays local. The position is
 # recorded under the binding so that the legacy-history rewind in prepare does
