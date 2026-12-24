@@ -746,6 +746,16 @@ test('session-start autostart under agmsgd mode starts nothing and says so only 
   assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false);
 });
 
+test('session-start under agmsgd mode does not call a state it cannot read down, and starts nothing for it', (t) => {
+  const root = install(t, 'agmsgd');
+  const run = (env) => spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv(env), encoding: 'utf8' });
+  const unread = run({ AGMSG_TEST_SESSION_DAEMON_HEALTH: 'unchecked' });
+  assert.doesNotMatch(unread.stdout, /not running|could not be started/);
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false);
+  // the same install, read normally, still says agmsgd is not running
+  assert.match(run({}).stdout, /sync mode is agmsgd but agmsgd is not running/);
+});
+
 test('a hand-over whose record cannot be written changes nothing', (t) => {
   const root = install(t, 'agmsgd');
   const child = fakeEngine(root, t);
