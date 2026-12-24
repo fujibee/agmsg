@@ -6444,7 +6444,7 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
-        "verify-age-handoff", "install-age-handoff-identities", "once", "history", "run", "reprocess", "resync",
+        "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint",
         "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
     throw new Error(usage());
@@ -6485,7 +6485,7 @@ async function main() {
   // on a team another machine has since rotated: it fetches the newer key from the
   // server's escrow and tries again, a bounded number of times, instead of ending.
   const scriptsRootForStart = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  const config = ["once", "unblock-read", "resync", "reprocess"].includes(command)
+  const config = ["once", "read-flush", "unblock-read", "resync", "reprocess"].includes(command)
     ? await loadConfig(team)
     : await loadConfigFetchingNewerKey(team, scriptsRootForStart);
   if (command === "unblock-read") {
@@ -6505,6 +6505,32 @@ async function main() {
       throw new Error("scope must be 'malformed' when given");
     }
     await reprocessCycle(config, limit, {}, args.scope ?? "");
+    return;
+  }
+  if (command === "read-flush") {
+    // Only this machine's read marks go to the server: the read-state step of a round
+    // trip and nothing else (no push, no pull, no roster). Bounded like `once`; past
+    // the bound it ends with EXIT_ONCE_TIMEOUT. A mark the server did not take stays
+    // here and goes out with the next round trip.
+    let seconds = null;
+    if (args["max-seconds"] !== undefined) {
+      seconds = Number(args["max-seconds"]);
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("max-seconds must be 1..3600");
+    }
+    startRoundTripDeadline(seconds);
+    for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => expireRoundTrip(`the round trip was asked to stop (${signal})`));
+    try {
+      await readStateCycle(config, 1000);
+    } catch (error) {
+      if (roundTripExpired()) {
+        process.stderr.write(`${roundTrip.reason}\n`);
+        process.exitCode = EXIT_ONCE_TIMEOUT;
+        return;
+      }
+      throw error;
+    } finally {
+      stopRoundTripDeadline();
+    }
     return;
   }
   // An explicit --limit caps both push and pull; the default lets pull go large.

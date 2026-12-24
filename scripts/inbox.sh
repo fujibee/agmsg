@@ -183,7 +183,7 @@ if [ "${#IDS[@]}" -gt 0 ]; then
     echo "agmsg: failed to record read state for ${#IDS[@]} displayed message(s); some or all may be shown again (#1011)" >&2
   elif [ "$_agmsg_on_demand" = true ]; then
     # A team that syncs on demand has no engine to carry the read mark to the server
-    # later, so one more bounded round trip sends it before this command returns. A
+    # later, so the read marks alone (agmsg_read_flush: one request set, no pull or push) are sent before this command returns. A
     # round that did not finish leaves the mark here only, and the sender still
     # sees the message as unread: say so instead of implying it was confirmed.
     # The first round of this call already failed: another bounded wait would only
@@ -192,9 +192,7 @@ if [ "${#IDS[@]}" -gt 0 ]; then
     if [ -n "$_agmsg_fetch_note" ]; then
       _agmsg_mark_rc=1 # AGMSG_FETCH_REASON still holds that round's reason
     else
-      agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_mark_rc=$?
-      # 3: the round trip finished; only an unsent message is left, which is not the mark.
-      [ "$_agmsg_mark_rc" -ne 3 ] || _agmsg_mark_rc=0
+      agmsg_read_flush "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_mark_rc=$?
     fi
     if [ "$_agmsg_mark_rc" -ne 0 ]; then
       _agmsg_mark_status=not_confirmed
