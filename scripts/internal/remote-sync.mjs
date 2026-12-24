@@ -5908,24 +5908,54 @@ export async function pullBootstrap(args, dependencies = {}) {
   let fetchStart = null;
   if (Array.isArray(teamSnapshot.features) && teamSnapshot.features.includes("roster-snapshot")) {
     let opened;
+    let snapshotSequence = null;
     try {
       const snapshot = await requestPublicCall(config, "/v1/roster-snapshot");
       if (snapshot.sequence !== null) {
+        // `sequence` and `epoch` travel outside the sealed blob (see
+        // `sealRosterSnapshot`'s own comment) and are read here whether or
+        // not the blob itself can be opened: on a team that keeps its own
+        // key, this install may not have it YET (key import happens by hand,
+        // through `unlock`, not at pull time) -- `openAge` reports that
+        // distinctly as `pending_key`, below. The sequence alone is enough to
+        // start `--sync fetch` from now without ever reading the roster.
+        snapshotSequence = snapshot.sequence;
         opened = await withSnapshotIdentity(snapshot.blob, process.env.AGMSG_PULL_KEY_BUNDLE,
           (identityFile, recipients) => openSnapshotForSeed(config, snapshot, identityFile, recipients));
       }
       else if (wantFetch) fetchFallback = "the server holds no roster snapshot yet";
     } catch (error) {
-      if (wantFetch) fetchFallback = "the roster snapshot could not be read or verified";
-      if (!historyIntact) {
-        throw new Error(
-          `the server's roster snapshot could not be read or verified (${error.message}), and ` +
-          `retention has already cut the roster history this would otherwise replay; nothing ` +
-          `was written. Rerun: ${pullRerunCommand(args, serverUrl)}`);
+      // A missing key is not "the snapshot could not be read": the bytes are
+      // fine, and the plaintext sequence they carry is already in hand. Do
+      // not fall back to replaying everything just because the key has not
+      // been handed over yet (`unlock` is how that happens) -- that would
+      // pull a sealed team's entire retained history before it can even
+      // decrypt any of it, which is exactly what `--sync fetch` exists to
+      // avoid. Start from now on the sequence alone; the roster itself, and
+      // this member's own read position, wait for `unlock`.
+      if (error?.state === "pending_key" && wantFetch) {
+        const floor = teamSnapshot.min_available_seq;
+        if (typeof floor === "string" && /^[0-9]{1,20}$/.test(floor) &&
+            typeof snapshotSequence === "string" && /^[0-9]{1,20}$/.test(snapshotSequence)) {
+          fetchStart = BigInt(floor) > BigInt(snapshotSequence) ? BigInt(floor) : BigInt(snapshotSequence);
+          process.stderr.write(
+            "agmsg: this team's key is not installed yet; starting from now without the roster. " +
+            "Run 'unlock' once you have the key, which brings in this member's read position too.\n");
+        } else {
+          fetchFallback = "the server's retention floor is not a readable sequence";
+        }
+      } else {
+        if (wantFetch) fetchFallback = "the roster snapshot could not be read or verified";
+        if (!historyIntact) {
+          throw new Error(
+            `the server's roster snapshot could not be read or verified (${error.message}), and ` +
+            `retention has already cut the roster history this would otherwise replay; nothing ` +
+            `was written. Rerun: ${pullRerunCommand(args, serverUrl)}`);
+        }
+        process.stderr.write(
+          `agmsg: the server's roster snapshot could not be read or verified (${error.message}); ` +
+          "the full roster history is still on the server, so it will be replayed instead.\n");
       }
-      process.stderr.write(
-        `agmsg: the server's roster snapshot could not be read or verified (${error.message}); ` +
-        "the full roster history is still on the server, so it will be replayed instead.\n");
     }
     if (opened) {
       try {

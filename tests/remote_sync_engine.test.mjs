@@ -5416,6 +5416,42 @@ test("pull bootstrap in fetch mode recovers a walkable member's gap on an older 
     "the walkable member's own gap (frontier 5, from-now 20) must still be recovered");
 });
 
+test("pull bootstrap in fetch mode starts from now on the snapshot's own sequence when the team's key is not installed yet, without replaying anything", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  // A sealed (age-v1) roster snapshot this install has no identity for yet --
+  // the team keeps its own key (connected with --e2ee), handed over later by
+  // hand through `unlock`, not available at pull time. `openAge` reports that
+  // distinctly as the `pending_key` cipher state, before ever touching the
+  // blob's real (here, unused) ciphertext -- this is what the fix keys off of.
+  // `sequence` and `epoch` travel outside the sealed envelope, so they are
+  // read in the clear regardless.
+  const envelope = { v: 1, cipher: "age-v1", key_id: "team-key-1", blob: "unused" };
+  const blob = Buffer.from(JSON.stringify(envelope), "utf8").toString("base64");
+  const messagePaths = [];
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      messagePaths.push(path);
+      throw new Error(`unexpected message fetch ${path}`);
+    },
+    driverCall: async (operation) => {
+      if (operation === "capabilities") return [{ type: "sync_driver_capabilities", capabilities: [] }];
+      if (operation === "apply") return [{ type: "sync_apply_result" }];
+      throw new Error(`unexpected driver call ${operation}`);
+    },
+    rosterDriverCall: async () => { throw new Error("the roster must not be written without the key"); },
+    localMemberIdsCall: async () => null,
+    evaluateCall: async () => { throw new Error("no message may be evaluated: nothing should be fetched"); },
+    eventCall: async () => {},
+  });
+  assert.equal(messagePaths.length, 0, "no message page was fetched before the key is available");
+});
+
 test("pull bootstrap seeds from a roster snapshot even when retention has cut the mutation that is already in it", async () => {
   // min_available_seq "6" is AFTER the snapshot's own sequence "5" -- the
   // server has already dropped everything at or before 5, so a plain replay
