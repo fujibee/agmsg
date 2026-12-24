@@ -93,16 +93,19 @@
 # ever tested as "this head against the base it was opened on", so when several
 # PRs collect on one integration branch, the tip -- all of them together -- is a
 # tree no PR run has seen. The push leg on `integration/**` is what covers it.
-@test "tests run on integration branches, on both legs" {
+@test "tests run on integration branches, on both legs; a push to main runs nothing" {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
 
-  # Two occurrences: one under push:, one under pull_request:. Asserting the
-  # count (not merely "present somewhere") is what makes this fail if only one
-  # leg is widened -- the failure mode that leaves the merged shape untested
-  # while every summary view still reads green.
-  run bash -c "grep -c \"branches: \[main, 'integration/\*\*'\]\" '$workflow'"
+  # Pull requests to main and to integration branches run the checks.
+  run grep -c "branches: \[main, 'integration/\*\*'\]" "$workflow"
   [ "$status" -eq 0 ]
-  [ "$output" = "2" ]
+  [ "$output" = "1" ]
+  # A push runs only on integration branches. A push to main runs nothing:
+  # the pull request passed before the merge, and the daily run covers main.
+  run grep -A1 '^  push:' "$workflow"
+  [ "$status" -eq 0 ]
+  grep -Fq "branches: ['integration/**']" <<<"$output"
+  [ "$(grep -c 'main' <<<"$output")" = "0" ]
 }
 
 # #1304: main pushes used to be the one case exempt from cancellation (their

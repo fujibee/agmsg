@@ -53,6 +53,7 @@ import {
   nextLocalAgeSnapshot,
   plaintextWriteEligible,
   pullBootstrap,
+  unlockCatchUp,
   parseStrictJsonl,
   readStateCycle,
   unlistedReadMembers,
@@ -1925,6 +1926,7 @@ const readStateHarness = (members, localAgents, events) => {
     },
     eventCall: async (name, value) => { events.push([name, value]); },
     localAgentsCall: async () => localAgents,
+    rosterNoticeMemo: new Map(),
   };
 };
 
@@ -2126,6 +2128,47 @@ test("read-state compares members by id: a renamed or departed seat is not missi
   });
   await readStateCycle(config, 100, caughtUp);
   assert.deepEqual(quiet.filter(([name]) => name === "roster.incomplete"), []);
+});
+
+test("roster.incomplete is logged once per change of the missing set, not every cycle", async () => {
+  const events = [];
+  const memo = new Map();
+  const run = async (localAgents) => {
+    const harness = readStateHarness(threeMembers, localAgents, events);
+    harness.rosterNoticeMemo = memo;
+    await readStateCycle(config, 100, harness);
+  };
+  const notices = () => events.filter(([name]) =>
+    name === "roster.incomplete" || name === "roster.caught-up");
+  // The same gap for three cycles: one line.
+  await run(["masa-claude"]);
+  await run(["masa-claude"]);
+  await run(["masa-claude"]);
+  assert.equal(notices().length, 1);
+  assert.deepEqual(notices()[0], ["roster.incomplete",
+    { server_members: 3, local_members: 1, missing: ["masa-codex", "masa-grok"] }]);
+  // The set changes: one more line, with the new set.
+  await run(["masa-claude", "masa-codex"]);
+  await run(["masa-claude", "masa-codex"]);
+  assert.equal(notices().length, 2);
+  assert.deepEqual(notices()[1][1].missing, ["masa-grok"]);
+  // Caught up: one line saying so, then quiet.
+  await run(threeMembers.map((member) => member.name));
+  await run(threeMembers.map((member) => member.name));
+  assert.equal(notices().length, 3);
+  assert.deepEqual(notices()[2], ["roster.caught-up", { server_members: 3, local_members: 3 }]);
+  // A gap that comes back is reported again.
+  await run(["masa-claude"]);
+  assert.equal(notices().length, 4);
+  assert.equal(notices()[3][0], "roster.incomplete");
+});
+
+test("a machine that never had a gap never logs roster.caught-up", async () => {
+  const events = [];
+  const harness = readStateHarness(threeMembers, threeMembers.map((member) => member.name), events);
+  await readStateCycle(config, 100, harness);
+  await readStateCycle(config, 100, harness);
+  assert.deepEqual(events.filter(([name]) => name.startsWith("roster.")), []);
 });
 
 test("localMemberIds reads the roster's ids and the journal's departures, and gives up on anything unreadable", async () => {
@@ -5023,6 +5066,660 @@ test("pull bootstrap seeds from a roster snapshot, then applies only mutations a
   const pageCall = rosterInputs[1].filter((record) => record.type === "sync_pull_message");
   assert.equal(pageCall.length, 1);
   assert.equal(pageCall[0].projection.name, "carol");
+});
+
+// `--sync fetch` starts from max(snapshot sequence, retention floor), never
+// from this member's own read position, so a message sent before the
+// snapshot was rewritten but after this member last read can otherwise be
+// skipped forever. This fixture is the `historyPage` world() shape
+// from remote_sync_history.test.mjs, grown a `/v1/read-state/sync` fake and
+// a tiny stateful driver so it can answer `history-bound` honestly across
+// more than one `historyPage` call.
+function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier, listed = true,
+  features = ["roster-snapshot", "unlisted-member-read-state"], name = "agentA" }) {
+  const state = { marker: null, readPrepareCalls: [], readApplyCalls: [], readStateRequests: [],
+    messagePaths: [], driverOps: [] };
+  const message = (seq) => ({ server_seq: String(seq), id: `550e8400-e29b-41d4-a716-${String(seq).padStart(12, "0")}`,
+    server_received_at: "2026-12-20T00:00:00.000000Z", envelope: { v: 1, cipher: "none", key_id: null, blob: "x" } });
+  const deps = {
+    healthCall: async () => ({ server_instance_id: serverId, team_id: teamId }),
+    requestCall: async (_cfg, path, init = {}) => {
+      if (path === "/v1/read-state/sync") {
+        const body = JSON.parse(init.body);
+        state.readStateRequests.push(body);
+        // A member outside the server's own roster (`listed: false`, e.g.
+        // joined after the team registered) is only answered when the
+        // caller negotiated `include_unlisted_members` -- exactly the
+        // capability check `unlistedReadMembers`/`askUnlisted` exist for.
+        const answerable = listed || body.include_unlisted_members === true;
+        // Matches the real reference server's own query (server/src/storage.ts):
+        // GREATEST(COALESCE(f.server_seq, 0), floor) -- a LISTED member with
+        // no real read_frontiers row still gets a frontier item, synthesized
+        // at the floor, indistinguishable on the wire from one who read that
+        // far for real. `frontier: null` means no real row; the server still
+        // answers with the floor, never with no item at all.
+        const effective = Math.max(frontier ?? 0, floor);
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+          min_available_seq: String(floor), current_seq: "20",
+          items: answerable ? [{ kind: "frontier", member_id: memberId, server_seq: String(effective) }] : [],
+          has_more: false, next_page_after: null };
+      }
+      if (path === "/v1/capabilities") {
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1, team_name: "n",
+          min_available_seq: String(floor), current_seq: "20", next_sequence_boundary: "21",
+          accepted_envelope_versions: [1], write_allowed_ciphers: ["none"], policy_revision: "0",
+          effective_from_seq: "1", max_blob_bytes: "1048576", features,
+          policy_history: [{ policy_revision: "0", effective_from_seq: "1",
+            accepted_envelope_versions: [1], write_allowed_ciphers: ["none"] }] };
+      }
+      if (path === "/v1/members") {
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+          min_available_seq: String(floor), members_revision: "1",
+          members: listed ? [{ member_id: memberId, name, registrations: [] }] : [] };
+      }
+      state.messagePaths.push(path);
+      const [, after, limit] = path.match(/after=(\d+)&limit=(\d+)/);
+      const messages = [];
+      for (let seq = Number(after) + 1; messages.length < Number(limit); seq += 1) messages.push(message(seq));
+      return { next_after: messages.at(-1).server_seq, has_more: true, messages };
+    },
+    evaluateCall: async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0",
+      projection: { body: "b", from_agent: "a", to_agent: "b", created_at: "2026-12-20T00:00:00.000000Z" } }),
+    logApplyCall: async () => {},
+    eventCall: async () => {},
+    localMemberIdsCall: async () => ({ ids: new Set([memberId]), left: new Set(), names: new Map([[memberId, name]]) }),
+    driverCall: async (operation, _cfg, input) => {
+      state.driverOps.push(operation);
+      if (operation === "capabilities") return [{ type: "sync_driver_capabilities",
+        capabilities: ["stage1-sync", "stage1-resync", "stage2-read-state"] }];
+      if (operation === "history-bound") {
+        return [{ type: "sync_history_bound", transport_cursor: "20",
+          held_low: state.marker === null ? null : String(state.marker), held_low_at: null,
+          marker: state.marker === null ? null : String(state.marker) }];
+      }
+      if (operation === "read-prepare") { state.readPrepareCalls.push(input); return []; }
+      if (operation === "read-apply") { state.readApplyCalls.push(input); return []; }
+      if (operation === "apply") {
+        const last = input.at(-1);
+        if (last?.type === "sync_pull_cursor" && last.history_low !== undefined) {
+          state.marker = Number(last.history_low);
+        }
+        return [{ type: "sync_apply_result" }];
+      }
+      throw new Error(`unexpected ${operation}`);
+    },
+    rosterDriverCall: async () => [{ type: "roster_sync_apply_outcome", status: "imported" }],
+  };
+  return { state, deps };
+}
+
+test("pull bootstrap in fetch mode walks back to this member's own read position, not just the snapshot start", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 15 });
+  // A small page limit on purpose: the gap (16..20) fits in one page at the
+  // default, and this test exists to prove the walk STOPS once it reaches
+  // the read position rather than needing to -- it must take more than one
+  // historyPage call to show that.
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 3 }, {
+    ...deps,
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  // Covered down to the member's own read position (15): the page whose
+  // `from` reaches 16 or below is the last one fetched -- walking any
+  // further, all the way to the floor (0), would be needless.
+  assert.ok(state.marker !== null && state.marker <= 15);
+  assert.ok(state.messagePaths.length >= 2, "a small page limit must take more than one page to close this gap");
+  // The member's own frontier travelled into local storage too (B2/B3's
+  // read-apply), so a message already read before the wipe is not shown as
+  // new once it is fetched back.
+  const appliedFrontier = state.readApplyCalls.flat().find((r) => r.type === "sync_read_frontier");
+  assert.equal(appliedFrontier?.server_seq, "15");
+  // The real storage driver's read-apply refuses a member it was not told
+  // about first (the member row must already be ACTIVE); read-prepare is
+  // what makes it one, and it must name this member before any read-apply.
+  assert.equal(state.readPrepareCalls.length, 1);
+  assert.deepEqual(state.readPrepareCalls[0][0].members, [{ member_id: memberId, name: "agentA" }]);
+});
+
+test("pull bootstrap in fetch mode says when this member's read position is below retention, and does not try to fetch below the floor", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  // A real frontier (5) -- satisfying the read-state response's own floor
+  // (0), as `validateReadStatePage` requires -- against a STALE, larger
+  // floor from the earlier roster-snapshot fetch (15). Retention only grows
+  // on a real server, so the snapshot's own floor can never legitimately
+  // exceed what a later read-state call reports; this constructs the
+  // inconsistent case on purpose, as a defence against a server that is
+  // wrong or non-monotonic, not a case a correct server can produce. (A
+  // member with no frontier at all is a DIFFERENT case -- see "no frontier"
+  // below -- and no longer reaches this clamp at all: it never walks.)
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 5 });
+  const stderr = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (text) => { stderr.push(text); return true; };
+  try {
+    // A small page limit on purpose: the default (1000) would fetch this
+    // whole 20-message history in one page, overshooting straight to the
+    // real floor (0) before the clamp-to-15 stop can take effect at a page
+    // boundary -- the same reason the first test above uses a small limit.
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 2 }, {
+      ...deps,
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "15", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_cfg, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+        throw new Error(`unexpected public call ${path}`);
+      },
+    });
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.ok(stderr.some((line) => line.includes("below what the server still retains")), stderr.join(""));
+  // Clamped to the snapshot's stale floor (15): nothing below it was asked for.
+  assert.ok(state.marker === null || state.marker >= 15);
+  // The lowest message a page actually fetches is `after + 1`, not `after`
+  // itself -- a page may still walk one page-worth past 15 before the stop
+  // takes effect at a page boundary, but never past the floor (14 would be).
+  assert.ok(state.messagePaths.every((path) => {
+    const match = path.match(/after=(\d+)/);
+    return !match || Number(match[1]) + 1 >= 15;
+  }));
+});
+
+test("pull bootstrap in fetch mode never walks for a member not already in the pulled roster, even though the server synthesizes a floor frontier for it", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  // The roster snapshot seeds a DIFFERENT member -- this install's own
+  // member (`memberId`, via localMemberIdsCall) is NOT part of it, i.e. a
+  // member this install created by its own join rather than one already in
+  // the team's roster when it pulled. The real server cannot tell "never
+  // read" from "read everything through the floor" in its own response (see
+  // fetchGapWorld's synthesis comment) -- GREATEST(COALESCE(frontier,0),
+  // floor) answers with the floor regardless -- so the stop here has to come
+  // from this install's own knowledge of what it just pulled, not from the
+  // wire. A member just created by join has nothing to have missed.
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20",
+    [{ member_id: "018f3f7e-0000-7000-8000-00000000009a", name: "someoneElse" }]);
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: null });
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+    ...deps,
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  assert.equal(state.messagePaths.length, 0,
+    "no history page was fetched for a member not already in the pulled roster");
+});
+
+test("pull bootstrap in fetch mode walks for a member already in the pulled roster even when the server only synthesizes its frontier at the floor", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  // This member IS part of the roster the snapshot just seeded -- already
+  // in the team's roster when this install pulled it -- so its frontier is
+  // trusted even though the server has no real read_frontiers row for it
+  // and only synthesizes one at the floor (0). This is the case review item
+  // #1 exists to catch: treating a synthesized floor as "nothing to walk
+  // for" here would silently skip a real gap the same way the original bug
+  // did.
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: null });
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 3 }, {
+    ...deps,
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  assert.ok(state.messagePaths.length > 0,
+    "a seeded member's synthesized floor frontier must still trigger the walk");
+});
+
+test("pull bootstrap in fetch mode asks for an unlisted (post-registration) member's own read state, and applies its frontier and exact reads", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentB" }]);
+  // This member joined after the team registered with the server: it has no
+  // row in /v1/members (`listed: false`), and only answers when the caller
+  // negotiates `include_unlisted_members` the way `readStateCycle` already
+  // does. Without that negotiation this install's own member looks exactly
+  // like a member with no frontier at all -- the "no walk" case above -- even
+  // though the server does have the answer and would give it if asked right.
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 12, listed: false,
+    name: "agentB" });
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 3 }, {
+    ...deps,
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  assert.ok(state.readStateRequests.length > 0 &&
+    state.readStateRequests.every((body) => body.include_unlisted_members === true),
+    "every read-state request must negotiate include_unlisted_members for an unlisted member");
+  const appliedFrontier = state.readApplyCalls.flat().find((r) => r.type === "sync_read_frontier");
+  assert.equal(appliedFrontier?.server_seq, "12");
+  // Covered down to this member's own read position (12), not the floor (0).
+  assert.ok(state.marker !== null && state.marker <= 12);
+});
+
+test("pull bootstrap in fetch mode bounds the gap-closing walk by page count, and says incomplete rather than hang", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 0 });
+  // A server that always reports more to fetch and never lets the walk
+  // reach the read position (or the floor): an unbounded walk would run
+  // forever. `historyPageCall` is overridden directly so the test does not
+  // depend on the mock's own page arithmetic to manufacture that -- it just
+  // asserts the bound this function owns, by counting how many times it is
+  // called.
+  let historyPageCalls = 0;
+  const stderr = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (text) => { stderr.push(text); return true; };
+  try {
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+      ...deps,
+      historyPageCall: async () => { historyPageCalls += 1; return { outcome: "fetched", from: "999999", more: true }; },
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "0", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_cfg, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+        throw new Error(`unexpected public call ${path}`);
+      },
+    });
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.ok(stderr.some((line) => line.includes("bounded number of pages")), stderr.join(""));
+  assert.equal(historyPageCalls, 20, `expected exactly the 20-page bound, got ${historyPageCalls}`);
+});
+
+test("pull bootstrap in fetch mode treats an incomplete read-state stream as a visible failure, not a silent 'nothing to walk for'", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 5 });
+  // Every member already in the pulled roster must be answered: a server
+  // that silently omits one -- here, by answering with ZERO items even
+  // though this member is listed and seeded -- must not be read as "no
+  // frontier, no walk" (that reading is only for a member genuinely outside
+  // the pulled roster). It must stop the lookup outright, visibly, so the
+  // from-now cursor is kept rather than a real gap being missed quietly.
+  const stderr = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (text) => { stderr.push(text); return true; };
+  try {
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+      ...deps,
+      requestCall: async (_cfg, path, init) => {
+        if (path === "/v1/read-state/sync") {
+          return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+            min_available_seq: "0", current_seq: "20", items: [], has_more: false, next_page_after: null };
+        }
+        return deps.requestCall(_cfg, path, init);
+      },
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "0", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_cfg, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+        throw new Error(`unexpected public call ${path}`);
+      },
+    });
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.ok(stderr.some((line) => line.includes("could not check this member's read position") &&
+    line.includes("omitted a member frontier")), stderr.join(""));
+});
+
+test("pull bootstrap in fetch mode recovers a walkable member's gap on an older server that lists a non-walkable member too", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const otherId = "018f3f7e-0000-7000-8000-000000000011";
+  // Only `memberId` is in the pulled roster (seeded) and is this install's
+  // own local member -- `otherId` is listed on the server (a departed
+  // member, or one outside the pulled snapshot) but not walkable here.
+  // Without `unlisted-member-read-state`, the server answers for every
+  // LISTED member regardless of which ones this lookup cares about, so the
+  // stream legitimately carries a frontier for `otherId` too. The
+  // completeness check must not read that as "incomplete" just because the
+  // stream is bigger than the walkable set -- it must still recover the
+  // gap for the member it IS walkable for.
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { state, deps } = fetchGapWorld({
+    teamId, serverId, memberId, floor: 0, frontier: 5,
+    features: ["roster-snapshot"], // no unlisted-member-read-state: an older server
+  });
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+    ...deps,
+    requestCall: async (_cfg, path, init) => {
+      if (path === "/v1/members") {
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+          min_available_seq: "0", members_revision: "1",
+          members: [{ member_id: memberId, name: "agentA", registrations: [] },
+            { member_id: otherId, name: "agentB", registrations: [] }] };
+      }
+      if (path === "/v1/read-state/sync") {
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+          min_available_seq: "0", current_seq: "20",
+          items: [{ kind: "frontier", member_id: memberId, server_seq: "5" },
+            { kind: "frontier", member_id: otherId, server_seq: "8" }],
+          has_more: false, next_page_after: null };
+      }
+      return deps.requestCall(_cfg, path, init);
+    },
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  assert.ok(state.messagePaths.length > 0,
+    "the walkable member's own gap (frontier 5, from-now 20) must still be recovered");
+});
+
+test("pull bootstrap in fetch mode starts from now on the snapshot's own sequence when the team's key is not installed yet, without replaying anything", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  // A sealed (age-v1) roster snapshot this install has no identity for yet --
+  // the team keeps its own key (connected with --e2ee), handed over later by
+  // hand through `unlock`, not available at pull time. `openAge` reports that
+  // distinctly as the `pending_key` cipher state, before ever touching the
+  // blob's real (here, unused) ciphertext -- this is what the fix keys off of.
+  // `sequence` and `epoch` travel outside the sealed envelope, so they are
+  // read in the clear regardless.
+  const envelope = { v: 1, cipher: "age-v1", key_id: "team-key-1", blob: "unused" };
+  const blob = Buffer.from(JSON.stringify(envelope), "utf8").toString("base64");
+  const messagePaths = [];
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      messagePaths.push(path);
+      throw new Error(`unexpected message fetch ${path}`);
+    },
+    driverCall: async (operation) => {
+      if (operation === "capabilities") return [{ type: "sync_driver_capabilities", capabilities: [] }];
+      if (operation === "apply") return [{ type: "sync_apply_result" }];
+      throw new Error(`unexpected driver call ${operation}`);
+    },
+    rosterDriverCall: async () => { throw new Error("the roster must not be written without the key"); },
+    localMemberIdsCall: async () => null,
+    evaluateCall: async () => { throw new Error("no message may be evaluated: nothing should be fetched"); },
+    eventCall: async () => {},
+  });
+  assert.equal(messagePaths.length, 0, "no message page was fetched before the key is available");
+});
+
+// `unlockCatchUp` is the other half of the fix above: once `unlock` has
+// imported the key, it brings in the roster `pullBootstrap` could not read
+// and closes this member's own read gap -- without replaying any page
+// beyond it. Unlike the `pending_key` test above, the key really is
+// installed here, so opening the snapshot goes all the way through real
+// age decryption (not stubbed), the same way "a fresh age-v1 connect"
+// above seals one.
+test("unlock catch-up seeds the roster from a real sealed snapshot and closes this member's read gap, without replaying past it", async (t) => {
+  if (!realAgeAvailable()) {
+    t.skip("age is not on PATH and AGMSG_AGE_BIN is not set");
+    return;
+  }
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const keyId = "epoch-initial";
+  const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+  const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+  const alice = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealRosterSnapshot({
+    teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+    maxBlobBytes: 1_048_576, protocolVersion: 1,
+    projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+  });
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-"));
+  const identityPath = join(root, "identity");
+  await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+  try {
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    const rosterInputs = [];
+    const committedReadPositionArgs = [];
+    const fetchDownCalls = [];
+    const result = await unlockCatchUp(unlockedConfig, {
+      publicCall: async (_cfg, path) => {
+        assert.equal(path, "/v1/roster-snapshot");
+        return { sequence: "20", epoch: 0, blob };
+      },
+      rosterDriverCall: async (operation, _cfg, input) => {
+        rosterInputs.push({ operation, input });
+        return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+      },
+      localMemberIdsCall: async () => ({
+        ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+      }),
+      committedReadPositionCall: async (_cfg, memberIds, _known, seededMemberIds) => {
+        committedReadPositionArgs.push({ memberIds: new Set(memberIds), seededMemberIds: new Set(seededMemberIds) });
+        return 15n;
+      },
+      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); return { complete: true }; },
+      driverCall: async (operation) => {
+        if (operation === "history-bound") {
+          return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
+        }
+        throw new Error(`unexpected driver call ${operation}`);
+      },
+      requestCall: async (_cfg, path) => {
+        assert.equal(path, "/v1/capabilities");
+        return { min_available_seq: "0" };
+      },
+      eventCall: async () => {},
+    });
+    assert.equal(rosterInputs.length, 1);
+    const seedCall = rosterInputs[0].input.filter((record) => record.type === "sync_pull_message");
+    assert.equal(seedCall.length, 1, "the real decrypted member was seeded");
+    assert.equal(seedCall[0].projection.member_id, alice.member_id);
+    assert.equal(committedReadPositionArgs.length, 1);
+    assert.ok(committedReadPositionArgs[0].memberIds.has(alice.member_id),
+      "the newly seeded member is among the members this member's read position is checked against");
+    assert.ok(committedReadPositionArgs[0].seededMemberIds.has(alice.member_id),
+      "the newly seeded member is walkable");
+    assert.deepEqual(fetchDownCalls, [15n], "the gap down to the read position is closed, once");
+    assert.equal(result.roster_seeded, true);
+    assert.equal(result.read_position, "15");
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("unlock catch-up does not replay anything when this member is already caught up to its own cursor", async (t) => {
+  if (!realAgeAvailable()) {
+    t.skip("age is not on PATH and AGMSG_AGE_BIN is not set");
+    return;
+  }
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const keyId = "epoch-initial";
+  const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+  const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+  const alice = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealRosterSnapshot({
+    teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+    maxBlobBytes: 1_048_576, protocolVersion: 1,
+    projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+  });
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-caught-up-"));
+  const identityPath = join(root, "identity");
+  await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+  try {
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    const fetchDownCalls = [];
+    const result = await unlockCatchUp(unlockedConfig, {
+      publicCall: async () => ({ sequence: "20", epoch: 0, blob }),
+      rosterDriverCall: async () => [{ type: "roster_sync_apply_outcome", status: "imported" }],
+      localMemberIdsCall: async () => ({
+        ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+      }),
+      // Already at the cursor the next line reports as this install's own --
+      // nothing to walk back for.
+      committedReadPositionCall: async () => 20n,
+      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); return { complete: true }; },
+      driverCall: async (operation) => {
+        if (operation === "history-bound") {
+          return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
+        }
+        throw new Error(`unexpected driver call ${operation}`);
+      },
+      requestCall: async () => ({ min_available_seq: "0" }),
+      eventCall: async () => {},
+    });
+    assert.deepEqual(fetchDownCalls, [], "already caught up: no page is fetched");
+    assert.equal(result.read_position, "20");
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("unlock catch-up seeds the roster but throws, keeping the catch-up owed, when the read-position check itself fails", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-incomplete-"));
+  try {
+    if (!realAgeAvailable()) { t.skip("age is not on PATH and AGMSG_AGE_BIN is not set"); return; }
+    const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+    const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+    const identityPath = join(root, "identity.key");
+    await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+    const teamId = "018f3f7e-5555-7000-8000-000000000001";
+    const keyId = "018f3f7e-5555-7000-8000-000000000002";
+    const alice = { member_id: "018f3f7e-5555-7000-8000-000000000010", name: "alice" };
+    const blob = sealRosterSnapshot({
+      teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+    });
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    let rosterApplied = false;
+    await assert.rejects(
+      () => unlockCatchUp(unlockedConfig, {
+        publicCall: async () => ({ sequence: "20", epoch: 0, blob }),
+        rosterDriverCall: async () => {
+          rosterApplied = true;
+          return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+        },
+        localMemberIdsCall: async () => ({
+          ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+        }),
+        committedReadPositionCall: async () => { throw new Error("read-state outage"); },
+        fetchDownToReadPositionCall: async () => { throw new Error("must not be called"); },
+        driverCall: async () => { throw new Error("must not be called"); },
+        requestCall: async () => { throw new Error("must not be called"); },
+        eventCall: async () => {},
+      }),
+      /could not be fully brought in/,
+      "a caught read-position failure must not be reported as a completed catch-up",
+    );
+    assert.equal(rosterApplied, true, "the roster half still seeds even though the read-position half failed");
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("unlock catch-up seeds the roster but throws, keeping the catch-up owed, when the gap walk is incomplete", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-gap-incomplete-"));
+  try {
+    if (!realAgeAvailable()) { t.skip("age is not on PATH and AGMSG_AGE_BIN is not set"); return; }
+    const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+    const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+    const identityPath = join(root, "identity.key");
+    await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+    const teamId = "018f3f7e-6666-7000-8000-000000000001";
+    const keyId = "018f3f7e-6666-7000-8000-000000000002";
+    const alice = { member_id: "018f3f7e-6666-7000-8000-000000000010", name: "alice" };
+    const blob = sealRosterSnapshot({
+      teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+    });
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    await assert.rejects(
+      () => unlockCatchUp(unlockedConfig, {
+        publicCall: async () => ({ sequence: "20", epoch: 0, blob }),
+        rosterDriverCall: async () => [{ type: "roster_sync_apply_outcome", status: "imported" }],
+        localMemberIdsCall: async () => ({
+          ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+        }),
+        committedReadPositionCall: async () => 15n,
+        // Looks like it ran, but says the walk did not reach the read position --
+        // the shape a bounded-pages or a caught page-fetch error returns.
+        fetchDownToReadPositionCall: async () => ({ complete: false }),
+        driverCall: async (operation) => {
+          if (operation === "history-bound") {
+            return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
+          }
+          throw new Error(`unexpected driver call ${operation}`);
+        },
+        requestCall: async () => ({ min_available_seq: "0" }),
+        eventCall: async () => {},
+      }),
+      /could not be fully brought in/,
+      "an incomplete gap walk must not be reported as a completed catch-up",
+    );
+  } finally {
+    await rm(root, { recursive: true });
+  }
 });
 
 test("pull bootstrap seeds from a roster snapshot even when retention has cut the mutation that is already in it", async () => {

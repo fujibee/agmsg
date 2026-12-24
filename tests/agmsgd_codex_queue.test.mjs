@@ -1139,3 +1139,66 @@ test('one unusable team is skipped alone: the other teams are still polled and t
   assert.equal(after.some((seat) => seat[0] === 'broken' && seat[1] === ''), false, 'the reason goes away once the team is readable');
   await channel.stop();
 });
+
+// role_session_project_mismatch on a Codex seat was saved to the seat book
+// only: daemon status --all said it, doctor, session start and senders did not.
+test('a Codex seat refused for its project gets a down record after 10 minutes, cleared when it is right; a subdirectory is the project', async (t) => {
+  const { root, db, options } = executableFixture(t);
+  db.prepare('UPDATE meta SET codex_path=?, node_path=?').run(process.execPath, process.execPath);
+  let clock = Date.UTC(2026, 11, 22);
+  let project = path.dirname(root);
+  const sets = [];
+  const clears = [];
+  let nudges = 0;
+  const channel = createCodexQueueChannel({
+    ...options,
+    now: () => clock,
+    readSession: () => ({ state: 'present', record: { team: 'test', agent: 'alice', type: 'codex', project, thread, codex_home: path.join(root, 'profile') } }),
+    queue: async (request) => { nudges += 1; request.onChildStart(4242); return { kind: 'queued', queueItemId: itemId }; },
+    downSet: (key, st, reason, recovery) => { sets.push({ key, st, reason, recovery }); return true; },
+    downClear: (key) => { clears.push(key); return true; },
+  });
+  t.after(() => channel.stop());
+  await channel.pollOnce();
+  assert.equal(`${seatBrief(channel).state}/${seatBrief(channel).reason}`, 'blocked/role_session_project_mismatch');
+  clock += 9 * 60_000; await channel.pollOnce();
+  assert.equal(sets.length, 0);
+  clock += 60_000; await channel.pollOnce();
+  assert.equal(sets.length, 1);
+  assert.match(sets[0].key, /^agmsgd\.seat\.test-alice-[0-9a-f]{8}$/);
+  assert.match(sets[0].reason, /role_session_project_mismatch\); messages are stored but not delivered$/);
+  assert.equal(sets[0].recovery, 'run /agmsg actas alice in that session');
+  assert.equal(nudges, 0);
+  const clearsBefore = clears.length;
+  project = path.join(root, 'sub', 'dir');
+  clock += 60_000; await channel.pollOnce();
+  assert.notEqual(seatBrief(channel).state, 'blocked');
+  assert.ok(clears.length > clearsBefore);
+  assert.equal(nudges, 1);
+});
+
+// A seat removed or renamed while it had a down record: the record went with
+// the seat book row, or doctor kept naming a seat that no longer exists.
+test('a Codex seat that leaves the roster loses its down record; a seat of an unreadable team keeps it', async (t) => {
+  const { root, db, options } = executableFixture(t);
+  db.prepare('UPDATE meta SET codex_path=?, node_path=?').run(process.execPath, process.execPath);
+  const aliceSeat = { team: 'test', agent: 'alice', teamConfig: { agents: { alice: { registrations: [{ type: 'codex', project: root }] } } } };
+  const bobSeat = { team: 'other', agent: 'bob', teamConfig: { agents: { bob: { registrations: [{ type: 'codex', project: root }] } } } };
+  let roster = { state: 'ok', seats: [aliceSeat, bobSeat], skipped: [] };
+  const clears = [];
+  const channel = createCodexQueueChannel({
+    ...options,
+    listSeats: () => roster,
+    readSession: () => ({ state: 'present', record: { team: 'x', agent: 'y', type: 'codex', project: root, thread, codex_home: path.join(root, 'profile') } }),
+    downSet: () => true,
+    downClear: (key) => { clears.push(key); return true; },
+  });
+  t.after(() => channel.stop());
+  await channel.pollOnce();
+  clears.length = 0;
+  roster = { state: 'ok', seats: [], skipped: [{ team: 'other', reason: 'team_roster_malformed' }] };
+  await channel.pollOnce();
+  assert.equal(seatBrief(channel, JSON.stringify(['test', 'alice'])), undefined);
+  assert.equal(clears.filter((key) => /^agmsgd\.seat\.test-alice-/.test(key)).length, 1, 'the departed seat record is cleared');
+  assert.equal(clears.filter((key) => /^agmsgd\.seat\.other-bob-/.test(key)).length, 0, 'a seat of an unreadable team keeps its record');
+});

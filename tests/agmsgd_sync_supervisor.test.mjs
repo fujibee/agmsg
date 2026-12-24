@@ -677,6 +677,26 @@ test('a failed round trip is retried at the next tick with the failure in the st
   assert.equal(h.file('od').state, 'waiting');
 });
 
+// A roster/read-position gap owed since unlock (scripts/remote.sh
+// _remote_catch_up_owed) that is still not closed makes this round trip exit
+// 13, not 0 -- but it is NOT a failure: the round trip itself delivered
+// whatever was new. #2350 review: this must advance progress and clear
+// failures exactly like 0/3, and the reason must say what is owed, not
+// "the round trip failed".
+test('exit 13 (a roster/read-position gap owed since unlock) advances progress like 0/3, and is never read as a failure', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  const before = h.clock.t;
+  h.spawned[0].child.die(13);
+  const entry = h.state('od');
+  assert.equal(entry.state, 'waiting');
+  assert.equal(entry.failures, 0);
+  assert.match(entry.reason, /owed/);
+  assert.doesNotMatch(entry.reason, /failed/);
+  assert.equal(Date.parse(h.file('od').last_progress_at), before, 'progress must advance on 13, the same as on 0');
+  assert.equal(h.file('od').state, 'waiting');
+});
+
 test('a fetch team names the same states as the engine: awaiting_unlock, removed, and a server refusal', async (t) => {
   const h = fetchHarness(t);
   await h.supervisor.pollOnce();

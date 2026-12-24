@@ -67,10 +67,21 @@ agmsg_self_rename_on_action "$TEAM" "$AGENT"
 # few seconds. A hook's --quiet check reads only what this machine has. When the
 # server cannot be reached the cached unread is shown, with one line saying so.
 _agmsg_fetch_note=""
+_agmsg_on_demand=false
 if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
   # shellcheck source=scripts/lib/fetch-team.sh
   . "$SCRIPT_DIR/lib/fetch-team.sh"
   if agmsg_team_syncs_on_demand "$TEAM"; then
+    _agmsg_on_demand=true
+    if [ "${AGMSG_INBOX_SKIP_FETCH:-}" = 1 ]; then
+      # Internal (set by entry.sh, which has just run its own round trip): no second read of the
+      # server, so one entry is one round trip. A reason in AGMSG_INBOX_SKIP_FETCH_NOTE says that
+      # round did not finish; the read mark below then does not try the same round again.
+      if [ -n "${AGMSG_INBOX_SKIP_FETCH_NOTE:-}" ]; then
+        _agmsg_fetch_note="${AGMSG_INBOX_SKIP_FETCH_NOTE}"
+        AGMSG_FETCH_REASON="${AGMSG_INBOX_SKIP_FETCH_NOTE}"
+      fi
+    else
     _agmsg_fetch_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     _agmsg_fetch_rc=0
     agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_fetch_rc=$?
@@ -79,8 +90,20 @@ if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
     if [ "$_agmsg_fetch_rc" -ne 0 ] && [ "$_agmsg_fetch_rc" -ne 3 ]; then
       _agmsg_fetch_note="could not reach the server (${AGMSG_FETCH_REASON:-}); showing what this machine had at $_agmsg_fetch_started"
     fi
+    fi
   fi
 fi
+
+# A check that did not finish must not read as "nothing new": when the server could
+# not be asked, say so (what this machine had at that time was empty), and keep
+# "No new messages." for a check that did run.
+_agmsg_say_none() {
+  if [ -n "$_agmsg_fetch_note" ]; then
+    echo "agmsg: I could not check for new messages: $_agmsg_fetch_note (nothing was waiting on this machine)"
+  else
+    echo "No new messages."
+  fi
+}
 
 # An inbox check must not create the store, so a team that has never been
 # written to has no file yet. Since the stores split per team that is the
@@ -91,8 +114,7 @@ fi
 if ! storage_store_exists "$TEAM"; then
   acknowledge_notice
   if [ "$QUIET" = true ]; then exit 0; fi
-  [ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
-  echo "No new messages."
+  _agmsg_say_none
   exit 0
 fi
 
@@ -105,8 +127,7 @@ UNREAD_JSONL=$(storage_list_unread "$TEAM" "$AGENT")
 if [ -z "$UNREAD_JSONL" ]; then
   acknowledge_notice
   if [ "$QUIET" = true ]; then exit 0; fi
-  [ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
-  echo "No new messages."
+  _agmsg_say_none
   exit 0
 fi
 
@@ -144,7 +165,9 @@ ROWS=$(agmsg_sqlite ':memory:' < "$_agmsg_rows_sql")
 rm -f "$_agmsg_rows_sql"
 trap - EXIT HUP INT TERM
 
-[ -z "$_agmsg_fetch_note" ] || echo "agmsg: $_agmsg_fetch_note"
+# AGMSG_INBOX_STATUS_FILE (internal, set by entry.sh): the entry says the note and the read-mark state
+# in its own sentence, from the status written below; the lines are not printed twice.
+[ -z "$_agmsg_fetch_note" ] || [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] || echo "agmsg: $_agmsg_fetch_note"
 COUNT=$(printf '%s\n' "$ROWS" | wc -l | tr -d ' ')
 echo "$COUNT new message(s):"
 echo ""
@@ -181,11 +204,35 @@ fi
 # only the sqlite driver marks in one transaction; the jsonl driver can have
 # recorded part of the batch before the failing step. The exit status stays
 # 0: the inbox did deliver.
+_agmsg_mark_status=none
 if [ "${#IDS[@]}" -gt 0 ]; then
+  _agmsg_mark_status=local
   if ! storage_mark_read_batch "$TEAM" "$AGENT" "${IDS[@]}" >/dev/null 2>&1; then
+    _agmsg_mark_status=failed
     echo "agmsg: failed to record read state for ${#IDS[@]} displayed message(s); some or all may be shown again (#1011)" >&2
-    exit 0
+  elif [ "$_agmsg_on_demand" = true ]; then
+    # A team that syncs on demand has no engine to carry the read mark to the server
+    # later, so the read marks alone (agmsg_read_flush: one request set, no pull or push) are sent before this command returns. A
+    # round that did not finish leaves the mark here only, and the sender still
+    # sees the message as unread: say so instead of implying it was confirmed.
+    # The first round of this call already failed: another bounded wait would only
+    # repeat it, so the reason is that round's.
+    _agmsg_mark_rc=0
+    if [ -n "$_agmsg_fetch_note" ]; then
+      _agmsg_mark_rc=1 # AGMSG_FETCH_REASON still holds that round's reason
+    else
+      agmsg_read_flush "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_mark_rc=$?
+    fi
+    if [ "$_agmsg_mark_rc" -ne 0 ]; then
+      _agmsg_mark_status=not_confirmed
+      [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] || echo "agmsg: read here, not confirmed to the sender yet (${AGMSG_FETCH_REASON:-the round trip did not finish}); it is sent at the next check"
+    else
+      _agmsg_mark_status=confirmed
+    fi
   fi
 fi
+# One word for entry.sh: none (nothing displayed), local (marked here; no server round), failed,
+# not_confirmed, confirmed. A caller reads this, never the text above.
+if [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] && [ -f "$AGMSG_INBOX_STATUS_FILE" ] && [ ! -L "$AGMSG_INBOX_STATUS_FILE" ]; then printf '%s\n' "$_agmsg_mark_status" > "$AGMSG_INBOX_STATUS_FILE" 2>/dev/null || true; fi
 
-acknowledge_notice
+[ "$_agmsg_mark_status" = failed ] || acknowledge_notice

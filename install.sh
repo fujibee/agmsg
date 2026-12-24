@@ -316,6 +316,28 @@ agmsg_install_duet_preflight() {   # <skill_dir>
   return 0
 }
 
+# On a Duet container: keep the setup script on the mount in step with this install's
+# version (never moved to an older one; scripts/lib/duet-backup.sh), and on an update ask
+# the agent to refresh its per-turn line, which is what runs that script after a rebuild.
+agmsg_install_duet_setup_script() {   # <skill_dir> <fresh|update>
+  local skill="$1" v path
+  [ -f "$skill/scripts/lib/duet-backup.sh" ] || return 0
+  # shellcheck source=/dev/null
+  source "$skill/scripts/lib/duet-backup.sh" || return 0
+  agmsg_duet_terminal_active "$skill" || return 0
+  v="$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null)"; v="${v#v}"
+  case "$v" in ''|*[!0-9A-Za-z.-]*) return 0 ;; esac
+  path="$(agmsg_duet_setup_path)"
+  if agmsg_duet_write_setup "$skill" "$v"; then
+    echo "  ✓ setup script at $path installs agmsg $(agmsg_duet_setup_version "$path")"
+  else
+    echo "  ! could not write the setup script to $path; after a rebuild this agent cannot bring agmsg back by itself until it is (run: bash $skill/scripts/host-setup.sh <team> <member>)" >&2
+  fi
+  if [ "$2" = update ]; then
+    echo "  agent: run  bash $skill/scripts/host-setup.sh <team> <member>  once, with the team and member from the agmsg line in this project's CLAUDE.md, and do what it prints: it refreshes that line."
+  fi
+}
+
 # On a Claude Duet container /root is wiped on a rebuild, so this install keeps
 # a copy under /mnt/project-files (scripts/lib/duet-backup.sh). A fresh install
 # there, with no teams and no device of its own yet, restores that copy before
@@ -1800,6 +1822,47 @@ $_agmsg_running_team"
     done < <("$SKILL_DIR/scripts/remote.sh" status --json 2>/dev/null || true)
   fi
   unset _agmsg_status_line _agmsg_running_team
+  # 1.9.3 refused every age-v1 team on an internet http:// address, so its sync
+  # engine stopped on the first cycle and stayed down. This version accepts
+  # those addresses again (#1019), and nobody who was syncing should have to
+  # type anything to get it back: a connected age-v1 team whose engine is not
+  # running AND whose last fatal is exactly that refusal is started after the
+  # update. Any other stopped engine is left as its owner left it.
+  AGMSG_RESUME_TEAMS=""
+  if [ -x "$SKILL_DIR/scripts/remote.sh" ]; then
+    while IFS= read -r _agmsg_resume_team; do
+      [ -n "$_agmsg_resume_team" ] || continue
+      [ "$(python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        print((json.load(f).get("remote_binding") or {}).get("cipher_profile") or "")
+except Exception:
+    pass
+' "$SKILL_DIR/teams/$_agmsg_resume_team/config.json" 2>/dev/null)" = age-v1 ] || continue
+      # Read to the end, then match: `status | grep -q` would close the pipe at
+      # the first match, the status still writing after it would die of
+      # SIGPIPE, and under pipefail the pipeline would fail -- dropping the
+      # very team this is looking for (review).
+      _agmsg_resume_status="$("$SKILL_DIR/scripts/remote.sh" status "$_agmsg_resume_team" 2>/dev/null || true)"
+      case "$_agmsg_resume_status" in
+        *'last fatal: connected team endpoint is refused'*) ;;
+        *) continue ;;
+      esac
+      AGMSG_RESUME_TEAMS="$AGMSG_RESUME_TEAMS
+$_agmsg_resume_team"
+    done < <("$SKILL_DIR/scripts/remote.sh" status --json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        row = json.loads(line)
+    except Exception:
+        continue
+    if row.get("state") == "active" and row.get("engine_state") != "running":
+        print(row.get("local_team", ""))
+' 2>/dev/null || true)
+  fi
+  unset _agmsg_resume_team _agmsg_resume_status
   # The lock is taken first and held through the move: the lock database moves
   # with run/ by rename, so it is the same file at both paths and a second
   # install, update or uninstall waits (or refuses on the unfinished record)
@@ -2135,6 +2198,18 @@ $_agmsg_running_team"
     agmsg_install_muse_hook "$SKILL_DIR"
   fi
   agmsg_install_pin_sync_mode "$SKILL_DIR" update
+  agmsg_install_duet_setup_script "$SKILL_DIR" update
+  if [ -n "$AGMSG_RESUME_TEAMS" ]; then
+    while IFS= read -r _agmsg_team; do
+      [ -n "$_agmsg_team" ] || continue
+      echo "  ~ resuming the sync engine for '$_agmsg_team': the previous version stopped it for its http:// address, which an encrypted team may use"
+      if ! bash "$SKILL_DIR/scripts/remote.sh" sync start "$_agmsg_team"; then
+        echo "  ! could not start the sync engine for '$_agmsg_team'; run:" >&2
+        echo "      bash $SKILL_DIR/scripts/remote.sh sync start $_agmsg_team" >&2
+      fi
+    done <<< "$AGMSG_RESUME_TEAMS"
+    unset _agmsg_team
+  fi
   agmsg_install_restart_daemon "$SKILL_DIR"
   agmsg_install_hand_over_to_agmsgd "$SKILL_DIR"
   echo "  ✓ Update complete"
@@ -2379,6 +2454,7 @@ fi
 AGMSG_INSTALL_RESTORE_STOP=""
 agmsg_install_duet_restore "$SKILL_DIR"
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
+[ -n "$AGMSG_INSTALL_RESTORE_STOP" ] || agmsg_install_duet_setup_script "$SKILL_DIR" fresh
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1

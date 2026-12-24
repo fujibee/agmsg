@@ -68,8 +68,12 @@ on:
   # issue (the notify-daily-red job at the end).
   schedule:
     - cron: '0 12 * * *'
+  # A push to main runs nothing: the pull request already passed its checks
+  # before the merge, and the daily run above covers what the merge may break
+  # on main. Nothing reads a main-push run (#1304, below). A push to an
+  # integration branch still runs the fast checks.
   push:
-    branches: [main, 'integration/**']
+    branches: ['integration/**']
   pull_request:
     branches: [main, 'integration/**']
     # Default types are [opened, synchronize, reopened]; closed is added on
@@ -1713,6 +1717,9 @@ jobs:
       # this class (#1126).
       - name: No unguarded environment read
         run: .github/scripts/check-unguarded-env-reads.sh
+
+      - name: No case in a command substitution that bash 3.2 cannot parse
+        run: .github/scripts/check-bash32-case-in-substitution.sh
 
   private-names:
     name: internal names

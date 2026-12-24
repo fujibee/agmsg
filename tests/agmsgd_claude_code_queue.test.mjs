@@ -18,6 +18,7 @@ import {
   checkSocketOwnership,
 } from '../scripts/daemon/channels/claude-code-queue-io.mjs';
 import { createClaudeCodeQueueChannel } from '../scripts/daemon/channels/claude-code-queue.mjs';
+import { blockedRecovery, projectContains } from '../scripts/daemon/channels/codex-queue.mjs';
 import { ensureClaudeCodeChannelSchema, listClaudeCodeRegistrations, readClaudeRoleSession } from '../scripts/daemon/channels/claude-code-queue-store.mjs';
 import { readOwnerAndIntentReadOnly } from '../scripts/daemon/status.mjs';
 import { openInstallDb } from '../scripts/daemon/db.mjs';
@@ -946,4 +947,128 @@ test('Windows: a pipe that comes back under the same name is used again within a
   assert.deepEqual(calls.sends, ['\\\\.\\pipe\\LOCAL\\cc-msg-old', '\\\\.\\pipe\\LOCAL\\cc-msg-old']);
   assert.deepEqual(seatBrief(revived), { state: 'addressable', reason: '' });
   await revived.stop();
+});
+
+// A session's recorded project inside its registered project is the same
+// project; agmsgd refused it (role_session_project_mismatch) and said so only in
+// daemon status --all, so a seat started under a subdirectory received nothing
+// for 17 days while the sender saw "Sent".
+test('a record whose project is a subdirectory of the registered project is delivered to', async (t) => {
+  const { channel, state } = channelFixture(t);
+  state.record = { project: path.join(state.options.installRoot, '.claude', 'skills') };
+  await channel.pollOnce();
+  assert.equal(seatBrief(channel).state, 'addressable');
+  assert.equal(state.sent, 1);
+});
+
+test('a record whose project is above the registered project stays refused', async (t) => {
+  const { channel, state } = channelFixture(t);
+  state.record = { project: path.dirname(state.options.installRoot) };
+  await channel.pollOnce();
+  assert.equal(`${seatBrief(channel).state}/${seatBrief(channel).reason}`, 'blocked/role_session_project_mismatch');
+  assert.equal(state.sent, 0);
+});
+
+test('projectContains: a registration contains itself and what is under it, never a sibling, and / or home contain only themselves', () => {
+  const home = '/home/u';
+  assert.equal(projectContains('/p/web-app', '/p/web-app', home), true);
+  assert.equal(projectContains('/p/web-app', '/p/web-app/.claude/skills', home), true);
+  assert.equal(projectContains('/p/web-app/', '/p/web-app/sub', home), true);
+  assert.equal(projectContains('/p/web', '/p/web-app', home), false, 'a name that only starts the same is a sibling');
+  assert.equal(projectContains('/p/web-app', '/p', home), false, 'a parent is not the project');
+  assert.equal(projectContains('/', '/p/web-app', home), false);
+  assert.equal(projectContains(home, `${home}/work`, home), false);
+  assert.equal(projectContains(home, home, home), true);
+  assert.equal(projectContains('relative/dir', 'relative/dir/sub', home), false);
+});
+
+test('a refused seat names the command that fixes it', () => {
+  for (const reason of ['role_session_project_mismatch', 'role_session_identity_mismatch', 'role_session_type_mismatch', 'thread_archived', 'codex_home_mismatch']) {
+    assert.equal(blockedRecovery('alice', reason), 'run /agmsg actas alice in that session', reason);
+  }
+  for (const reason of ['storage_driver_unsupported', 'message_store_unreadable:EACCES', 'storage_config_unreadable:bad']) {
+    assert.equal(blockedRecovery('alice', reason, '/opt/agmsg'), 'run: bash "/opt/agmsg/scripts/doctor.sh"', reason);
+  }
+  // The agmsg CLI does not take "doctor" yet; the recovery must be runnable.
+  assert.doesNotMatch(blockedRecovery('alice', 'storage_driver_unsupported', '/opt/agmsg'), /agmsg doctor/);
+});
+
+test('a refused seat gets a down record after 10 minutes with its recovery, cleared once the record is right', async (t) => {
+  const f = missingSocketFixture(t, () => ({ state: 'unknown', reason: 'unused' }), () => ({ state: 'ok' }));
+  f.state.record = { messaging_token: 'tok-1', project: '/somewhere/else' };
+  await f.channel.pollOnce();
+  assert.equal(`${seatBrief(f.channel).state}/${seatBrief(f.channel).reason}`, 'blocked/role_session_project_mismatch');
+  f.state.minutes = 9; await f.channel.pollOnce();
+  assert.equal(f.calls.sets.length, 0);
+  f.state.minutes = 10; await f.channel.pollOnce();
+  assert.equal(f.calls.sets.length, 1);
+  assert.equal(f.calls.sets[0].st, 'down');
+  assert.match(f.calls.sets[0].key, /^agmsgd\.seat\.test-alice-[0-9a-f]{8}$/);
+  assert.match(f.calls.sets[0].reason, /role_session_project_mismatch\); messages are stored but not delivered$/);
+  assert.equal(f.calls.sets[0].recovery, 'run /agmsg actas alice in that session');
+  assert.equal(f.calls.sends.length, 0);
+  const clearsBefore = f.calls.clears.length;
+  f.state.record = { messaging_token: 'tok-1' };
+  f.state.minutes = 11; await f.channel.pollOnce();
+  assert.equal(seatBrief(f.channel).state, 'addressable');
+  assert.ok(f.calls.clears.length > clearsBefore);
+  assert.equal(f.calls.sends.length, 1);
+});
+
+test('a refused seat whose session record goes away loses its down record', async (t) => {
+  const f = missingSocketFixture(t, () => ({ state: 'unknown', reason: 'unused' }), () => ({ state: 'ok' }));
+  f.state.record = { messaging_token: 'tok-1', project: '/somewhere/else' };
+  await f.channel.pollOnce();
+  f.state.minutes = 10; await f.channel.pollOnce();
+  assert.equal(f.calls.sets.length, 1);
+  const clearsBefore = f.calls.clears.length;
+  const channel = createClaudeCodeQueueChannel({
+    ...f.state.options,
+    now: () => Date.UTC(2026, 9, 14) + 11 * 60_000,
+    readSession: () => ({ state: 'missing', reason: 'role_session_missing' }),
+    downSet: () => true,
+    downClear: (key) => { f.calls.clears.push(key); return true; },
+  });
+  await channel.pollOnce();
+  assert.equal(seatBrief(channel).reason, 'role_session_missing');
+  assert.ok(f.calls.clears.length > clearsBefore);
+});
+
+test('a seat refused for its store names the doctor script of this install', async (t) => {
+  const f = missingSocketFixture(t, () => ({ state: 'unknown', reason: 'unused' }), () => ({ state: 'ok' }));
+  const channel = createClaudeCodeQueueChannel({
+    ...f.state.options,
+    now: () => Date.UTC(2026, 9, 14) + f.state.minutes * 60_000,
+    readDriver: () => ({ state: 'ok', driver: 'postgres' }),
+    downSet: (key, st, reason, recovery) => { f.calls.sets.push({ key, st, reason, recovery }); return true; },
+    downClear: () => true,
+  });
+  await channel.pollOnce();
+  assert.equal(`${seatBrief(channel).state}/${seatBrief(channel).reason}`, 'blocked/storage_driver_unsupported');
+  f.state.minutes = 10; await channel.pollOnce();
+  assert.equal(f.calls.sets.length, 1);
+  assert.equal(f.calls.sets[0].recovery, `run: bash "${path.join(f.state.options.installRoot, 'scripts', 'doctor.sh')}"`);
+});
+
+// A seat removed or renamed while it had a down record: the record went with
+// the seat book row, or doctor kept naming a seat that no longer exists.
+test('a Claude Code seat that leaves the roster loses its down record; a seat of an unreadable team keeps it', async (t) => {
+  const { state } = channelFixture(t);
+  const [alice] = state.options.listSeats().seats;
+  const bob = { ...alice, team: 'other', agent: 'bob' };
+  let roster = { state: 'ok', seats: [alice, bob], skipped: [] };
+  const clears = [];
+  const channel = createClaudeCodeQueueChannel({
+    ...state.options, listSeats: () => roster, readSnapshot: () => ({ state: 'ok', unread: false, upTo: '{}' }),
+    downSet: () => true,
+    downClear: (key) => { clears.push(key); return true; },
+  });
+  await channel.pollOnce();
+  clears.length = 0;
+  roster = { state: 'ok', seats: [], skipped: [{ team: 'other', reason: 'team_roster_unreadable' }] };
+  await channel.pollOnce();
+  assert.equal(seatBrief(channel, JSON.stringify(['test', 'alice'])), undefined);
+  assert.equal(clears.filter((key) => /^agmsgd\.seat\.test-alice-/.test(key)).length, 1, 'the departed seat record is cleared');
+  assert.equal(clears.filter((key) => /^agmsgd\.seat\.other-bob-/.test(key)).length, 0, 'a seat of an unreadable team keeps its record');
+  await channel.stop();
 });

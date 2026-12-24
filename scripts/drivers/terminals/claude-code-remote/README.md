@@ -129,6 +129,21 @@ scripts below stay as they are.
   back to a fresh machine, because a fresh install next to a valid backup is a
   second machine. Messages written after the last backup on the old container
   are lost.
+- **Who runs the restore after a rebuild.** `/mnt/project-files/agmsg-setup.sh`,
+  written by the host step of the first start and rewritten by every install and
+  update with the installed version (never to an older one). It installs sqlite3
+  and runs `npx -y agmsg@<version> install --terminal claude-code-remote --locator <id>`.
+  Two things run it: the per-turn line in the project's `CLAUDE.md`, which starts
+  with `[ -f <scripts>/agmsg ] || bash /mnt/project-files/agmsg-setup.sh --turn`,
+  so the first turn after a rebuild brings agmsg back and then reads what arrived
+  while the container was gone; and, if the owner chose it, the environment's
+  Setup script (Edit cloud environment, Setup script), which does the same before
+  the first turn. A restore that fails prints why; with `--turn` it exits 1 and the
+  rest of the line does not run, so the agent tells the owner that line. As the
+  Setup script it exits 0, so the environment still starts and the next turn tries
+  again. A copy pasted into the Setup script field keeps the version it was pasted
+  at; after an update, paste the file from the mount again (only the mount file
+  follows the installed version).
 - **Start over as a new machine.** Move the `.agmsg/<install name>/` folder
   aside, then run the install line again.
 

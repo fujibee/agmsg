@@ -22,6 +22,21 @@ prepare_push() {
   printf '%s\n' "$PREPARE" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 "${1:-100}"
 }
 
+@test "sync contract: prepare reads a valid age-v1 record and refuses a key_id with a line break or a non-string" {
+  local ok bad
+  ok='{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch-1","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}'
+  run bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; printf "%s\n" "$2" | storage_sync_prepare_push demo "$3" "$4" 1 100' _ "$SCRIPTS" "$ok" "$SERVER_ID" "$TEAM_ID"
+  [ "$status" -eq 0 ]
+  for bad in \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch-1\n","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}' \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch\n1","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}' \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch-1\r","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}' \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":123,"recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}'; do
+    run bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; printf "%s\n" "$2" | storage_sync_prepare_push demo "$3" "$4" 1 100' _ "$SCRIPTS" "$bad" "$SERVER_ID" "$TEAM_ID"
+    [ "$status" -eq 13 ] || { printf 'accepted: %s (status %s)\n' "$bad" "$status" >&2; return 1; }
+  done
+}
+
 @test "sync contract: the builtin quote and the forking quote agree on adversarial input (#908)" {
   # storage_sync_apply_pull quotes its eleven per-message fields through
   # _sqlite_sync_lit_into (a bash expansion) where it used to fork

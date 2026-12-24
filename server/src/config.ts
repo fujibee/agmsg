@@ -29,6 +29,8 @@ const environmentSchema = z.object({
   AGMSG_LIMIT_TEAMS: positiveCount("team limit").optional(),
   AGMSG_ESCROW_BACKEND: z.enum(ESCROW_BACKENDS).default("none"),
   AGMSG_ESCROW_KEYFILE: z.string().min(1).optional(),
+  // A SQL function the read-state commit asks which members' marks are stale (read-mark-guard.ts). Unset: no guard.
+  READ_MARK_GUARD_FN: z.string().regex(/^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?$/u, "a plain, optionally schema-qualified function name").optional(),
 });
 
 export type Profile = "open" | "accounts";
@@ -50,6 +52,7 @@ export type Config = {
   retentionMaxLiveMessages: bigint | null;
   escrowBackend: EscrowBackendName;
   escrowKeyfile: string | null;
+  readMarkGuardFn: string | null;
   // null = unlimited.
   limits: { devices: bigint | null; teams: bigint | null };
 };
@@ -116,6 +119,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Config
       : BigInt(parsed.AGMSG_RETENTION_MAX_LIVE_MESSAGES),
     escrowBackend: parsed.AGMSG_ESCROW_BACKEND,
     escrowKeyfile: parsed.AGMSG_ESCROW_KEYFILE ?? null,
+    readMarkGuardFn: parsed.READ_MARK_GUARD_FN ?? null,
     limits: {
       devices: parsed.AGMSG_LIMIT_DEVICES === undefined
         ? null : BigInt(parsed.AGMSG_LIMIT_DEVICES),

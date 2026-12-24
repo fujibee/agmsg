@@ -428,3 +428,11 @@ _host_of() {
   [ "$status" -eq 12 ]
   grep -q 'unreadable manifest' <<<"$output"
 }
+
+@test "remote.sh connect --help on a Duet install prints the usage and runs no backup" {
+  _on_duet
+  run bash "$SCRIPTS/remote.sh" connect --help
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -q -- "--encrypted-only"
+  [ "$(_gens)" -eq 0 ]
+}

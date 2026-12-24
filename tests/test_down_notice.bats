@@ -444,3 +444,31 @@ print('CLEAN' if not bad else repr(bad))
   printf '%s\n' "$out" | grep -qF "recover with: bash remote.sh sync start t1"
   refute grep -qF "command not found" <<<"$out"
 }
+
+# The seat a daemon down record is about hears it at every start of its own
+# session; print_once had marked it shown at the first start of ANY session.
+@test "print_seats shows this session's own seat record every time, says this session, and print_once then skips it" {
+  key="$(down_notice_key agmsgd.seat "crew/dana")"
+  down_notice_set "$key" down "agmsgd cannot reach dana@crew (role_session_project_mismatch); messages are stored but not delivered" "run /agmsg actas dana in that session"
+  other="$(down_notice_key agmsgd.seat "agmsg/someone")"
+  down_notice_set "$other" down "agmsgd cannot reach someone@agmsg (x); messages are stored but not delivered" "run /agmsg actas someone in that session"
+  pairs="$(printf 'crew\tdana')"
+  run down_notice_print_seats "$pairs"
+  [ "$status" -eq 0 ]
+  printf '%s\n' "$output" | grep -qF "AGMSG: agmsgd is not delivering to this seat (dana@crew) since"
+  printf '%s\n' "$output" | grep -qF "(role_session_project_mismatch). Messages sent to it are stored but not delivered."
+  printf '%s\n' "$output" | grep -qF "recover with: run /agmsg actas dana in this session"
+  refute grep -qF "someone" <<<"$output"
+  run down_notice_print_seats "$pairs"
+  printf '%s\n' "$output" | grep -qF "(dana@crew)"
+  run down_notice_print_once
+  refute grep -qF "dana@crew" <<<"$output"
+  printf '%s\n' "$output" | grep -qF "someone@agmsg"
+}
+
+@test "print_seats with no pairs or no record prints nothing" {
+  run down_notice_print_seats ""
+  [ -z "$output" ]
+  run down_notice_print_seats "$(printf 'crew\tdana')"
+  [ -z "$output" ]
+}

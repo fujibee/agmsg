@@ -575,3 +575,28 @@ record_with_loaded_via_port_file() {   # <ids-file> <team> <agent> <project>
       bash "$TYPES/codex/codex-record-session.sh" team alice "$proj" )
   [ "$(recorded_uuid team alice)" = "thr-unclaimed" ]
 }
+
+# A thread recorded from a subdirectory carried that subdirectory as its
+# project, and agmsgd refused the seat (role_session_project_mismatch) without
+# telling anyone. The record carries the registered project above it.
+@test "codex record: a thread recorded from a subdirectory records the registered project" {
+  local proj phys; proj="$(mktemp -d)"
+  mkdir -p "$proj/sub/dir" "$HOME/.codex"
+  bash "$SCRIPTS/join.sh" team alice codex "$proj" >/dev/null
+  CODEX_THREAD_ID="sub-thread" bash "$TYPES/codex/codex-record-session.sh" team alice "$proj/sub/dir"
+  [ "$(recorded_uuid team alice)" = "sub-thread" ]
+  source "$SKILL_DIR/scripts/lib/role-session.sh"
+  source "$SCRIPTS/lib/resolve-project.sh"
+  phys="$(agmsg_canonical_path "$proj")"
+  [ "$(agmsg_role_session_get team alice project)" = "$phys" ]
+}
+
+@test "codex record: a directory with no registration above it is recorded as given" {
+  local proj other; proj="$(mktemp -d)"; other="$(mktemp -d)"
+  mkdir -p "$HOME/.codex"
+  bash "$SCRIPTS/join.sh" team alice codex "$proj" >/dev/null
+  CODEX_THREAD_ID="other-thread" bash "$TYPES/codex/codex-record-session.sh" team alice "$other"
+  source "$SKILL_DIR/scripts/lib/role-session.sh"
+  source "$SCRIPTS/lib/resolve-project.sh"
+  [ "$(agmsg_role_session_get team alice project)" = "$(agmsg_canonical_path "$other")" ]
+}

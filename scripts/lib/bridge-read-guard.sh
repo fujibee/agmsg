@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Type-neutral read reservation hook installed around storage readers.
-_AGMSG_BRIDGE_CORE_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_AGMSG_BRIDGE_CORE_LIB="$(_d="${BASH_SOURCE[0]}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
 _AGMSG_BRIDGE_SKILL_DIR="$(cd "$_AGMSG_BRIDGE_CORE_LIB/../.." && pwd)"
 
 # shellcheck disable=SC1091
@@ -83,8 +83,13 @@ agmsg_bridge_guard_install() {
   declare -F _bridge_original_mark >/dev/null && return 0
   declare -F storage_mark_read_batch >/dev/null || return 1
   declare -F storage_read_cursor_consume >/dev/null || return 1
-  eval "$(declare -f storage_mark_read_batch | sed '1s/storage_mark_read_batch/_bridge_original_mark/')"
-  eval "$(declare -f storage_read_cursor_consume | sed '1s/storage_read_cursor_consume/_bridge_original_consume/')"
+  # Rename by expanding the printed definition: the first match is the
+  # function name on its first line; no sed process is started.
+  local _def
+  _def=$(declare -f storage_mark_read_batch)
+  eval "${_def/storage_mark_read_batch/_bridge_original_mark}"
+  _def=$(declare -f storage_read_cursor_consume)
+  eval "${_def/storage_read_cursor_consume/_bridge_original_consume}"
   storage_mark_read_batch() {
     agmsg_bridge_guard_check "$@" || { echo runtime_error; return 13; }
     _bridge_original_mark "$@"

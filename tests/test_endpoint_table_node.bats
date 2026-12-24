@@ -44,9 +44,10 @@ endpoint_table_path() {
       // What continued sync actually calls. Everything but the endpoint is a
       // fixed, valid binding, so the only thing under test is the endpoint.
       //
-      // Once as a plain binding and once as an age-v1 one: the address decides
-      // for every team, so an encrypted binding gets exactly the same verdict
-      // (#2067; #1019 had exempted age-v1 here).
+      // Once as a plain binding and once as an age-v1 one. An age-v1 team may
+      // use any http:// address (#1019): its verdict is the "sealed" field
+      // of the row where that differs, and the plain verdict elsewhere -- a
+      // malformed endpoint is refused for every team.
       const accepts = (endpoint, cipher) => {
         try {
           connectedBinding({
@@ -70,16 +71,17 @@ endpoint_table_path() {
 
       let checked = 0, disagreed = 0;
       for (const [i, line] of lines.entries()) {
-        const { endpoint, verdict } = JSON.parse(line);
-        if (verdict !== "allow" && verdict !== "deny") {
-          console.error(`${path}:${i + 1}: verdict must be allow or deny, got ${verdict}`);
+        const { endpoint, verdict, sealed = verdict } = JSON.parse(line);
+        if (![verdict, sealed].every((v) => v === "allow" || v === "deny")) {
+          console.error(`${path}:${i + 1}: verdict and sealed must be allow or deny`);
           process.exit(1);
         }
         for (const cipher of [null, "age-v1"]) {
           const got = accepts(endpoint, cipher) ? "allow" : "deny";
+          const want = cipher === "age-v1" ? sealed : verdict;
           checked += 1;
-          if (got !== verdict) {
-            console.error(`connectedBinding(${cipher ?? "plain"}): ${endpoint} -> ${got}, table says ${verdict}`);
+          if (got !== want) {
+            console.error(`connectedBinding(${cipher ?? "plain"}): ${endpoint} -> ${got}, table says ${want}`);
             disagreed += 1;
           }
         }

@@ -91,26 +91,21 @@ case "$host" in
       # The claim's own lines stay visible, so the agent can show them.
       fail_ "this session could not be recorded for delivery (project $(pwd), member $MEMBER); actas-claim said: $(printf '%s' "$claim_out" | tr '\n' ' ')"
     fi
-    loc=""; { IFS= read -r loc < "$SKILL_DIR/run/duet-locator"; } 2>/dev/null || true
-    setup="/mnt/project-files/agmsg-setup.sh"
-    {
-      echo '#!/bin/bash'
-      echo '# agmsg: reinstall and restore after this environment is rebuilt. Set as the environment Setup script.'
-      echo 'command -v sqlite3 >/dev/null 2>&1 || { echo "agmsg setup: installing sqlite3"; apt-get update -qq && apt-get install -y -qq sqlite3; }'
-      echo "echo \"agmsg setup: installing agmsg $VERSION and restoring this agent from /mnt/project-files\""
-      echo "npx -y agmsg@$VERSION install --terminal claude-code-remote${loc:+ --locator $loc} || echo \"agmsg setup: the install did not finish; the agent runs it again at its next turn\""
-      echo 'exit 0'
-    } > "$SKILL_DIR/run/agmsg-setup.sh.tmp.$$" 2>/dev/null
-    if [ -d /mnt/project-files ] && cp "$SKILL_DIR/run/agmsg-setup.sh.tmp.$$" "$setup" 2>/dev/null; then done_ "setup script written to $setup"
-    else fail_ "the setup script could not be written to $setup; the text below is the whole script"; fi
+    # shellcheck source=scripts/lib/duet-backup.sh
+    . "$S/lib/duet-backup.sh"
+    setup="$(agmsg_duet_setup_path)"
+    if agmsg_duet_write_setup "$SKILL_DIR" "$VERSION"; then done_ "setup script at $setup installs agmsg $(agmsg_duet_setup_version "$setup")"
+    else fail_ "the setup script could not be written to $setup (is /mnt/project-files mounted?); after a rebuild this agent cannot bring agmsg back by itself until it is"; fi
     echo "agent: write this line into the project's CLAUDE.md even when the owner is in this session, replacing an earlier agmsg line if there is one:"
     # The session variable stays literal in the written line (the agent's shell expands it each
     # turn); it is passed as text so it is not read here.
-    printf '%s At the start of every turn I run: %s daemon start ; %s "$(pwd)" claude-code %s "%s" ; %s %s %s, and I answer what is there before anything else.\n' \
-      "$persist_line" "$S/agmsg" "$S/actas-claim.sh" "$MEMBER" '$''{CLAUDE_CODE_SESSION_ID}' "$S/inbox.sh" "$TEAM" "$MEMBER" | block
-    echo "agent: show the user this, in one line plus the script in a code block: to have this agent come back by itself after the environment is rebuilt, save the script below as agmsg-setup.sh and choose it in the environment settings (Edit cloud environment, Setup script). It is also saved at $setup."
-    block < "$SKILL_DIR/run/agmsg-setup.sh.tmp.$$"
-    rm -f "$SKILL_DIR/run/agmsg-setup.sh.tmp.$$"
+    # After a rebuild /root is empty: the line first brings agmsg back from the mount (the
+    # restore keeps the machine), and the inbox read that follows fetches what arrived meanwhile.
+    # A failed restore prints its own line and runs nothing after it.
+    printf '%s At the start of every turn I run: [ -f %s ] || bash %s --turn && { %s daemon start ; %s "$(pwd)" claude-code %s "%s" ; %s %s %s ; }, and I answer what is there before anything else. If it says agmsg could not be installed and restored, I tell my owner that line first.\n' \
+      "$persist_line" "$S/agmsg" "$setup" "$S/agmsg" "$S/actas-claim.sh" "$MEMBER" '$''{CLAUDE_CODE_SESSION_ID}' "$S/inbox.sh" "$TEAM" "$MEMBER" | block
+    echo "agent: show the user this, in one line plus the script in a code block: after the environment is rebuilt, this agent brings agmsg back by itself at its next turn (from $setup); saving the script below as agmsg-setup.sh and choosing it in the environment settings (Edit cloud environment, Setup script) makes it ready before the first turn."
+    if [ -f "$setup" ]; then block < "$setup"; fi
     echo "tell the user: $MEMBER reads new messages the next time it works (each turn); it does not start by itself."
     ;;
 
