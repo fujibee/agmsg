@@ -5977,8 +5977,8 @@ export async function pullBootstrap(args, dependencies = {}) {
     await driverCall("apply", config, [{ type: "sync_pull_cursor", next_after: startCursor }]);
     await eventCall("pull.bootstrap.from_now", { next_after: startCursor });
     process.stderr.write(
-      `agmsg: --sync fetch starts from now: messages after ${startCursor} are fetched later; ` +
-      "older history is not pulled.\n");
+      `agmsg: --sync fetch starts from now: older history is not pulled; ` +
+      "this member's own unread messages are checked next.\n");
     cursor = startCursor;
 
     // A fresh or emptied store starting from now can skip a message sent

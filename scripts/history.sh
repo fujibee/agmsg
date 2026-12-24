@@ -207,7 +207,11 @@ while IFS=$'\x1f' read -r from to body ts id; do
   # A body's line breaks arrive as \x1e (one row per message); show them as
   # line breaks, indented under the header (#1780).
   echo "  $status [$ts] $from → $to: ${body//$'\x1e'/$'\n'      }"
+  _history_rows=1
 done <<< "$ROWS"
+# One legend line, so nobody reads the circles the wrong way round (on stderr, like the notes
+# below, so the listing itself stays one row per message).
+[ -z "${_history_rows:-}" ] || echo "agmsg: ● = not yet read by its recipient, ○ = read" >&2
 if [ -n "$_history_refresh_failed" ]; then
   echo "agmsg: the read marks could not be refreshed from the server ($_history_refresh_failed); ? = not known whether it was read" >&2
 elif [ "${_history_unknown:-0}" = 1 ]; then

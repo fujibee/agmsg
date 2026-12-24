@@ -363,3 +363,14 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" =~ "for quote" ]]
 }
+
+@test "history ends with one legend line for the read circles" {
+  bash "$SCRIPTS/join.sh" legendteam alice claude-code /tmp/legend-a
+  bash "$SCRIPTS/join.sh" legendteam bob claude-code /tmp/legend-a
+  bash "$SCRIPTS/send.sh" legendteam alice bob "hello" >/dev/null
+  run bash "$SCRIPTS/history.sh" legendteam
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"● = not yet read by its recipient, ○ = read"* ]]
+  run bash -c "bash '$SCRIPTS/history.sh' legendteam 2>/dev/null"
+  [[ "$output" != *"= read"* ]]
+}
