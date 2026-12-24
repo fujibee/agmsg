@@ -95,3 +95,11 @@ SH
     grep -qF 'update-command.sh --newest' "$f"
   done
 }
+
+@test "a typed entry updates an old agmsg after the answer; a notice, hook or routine never does" {
+  for f in "$BATS_TEST_DIRNAME/../scripts/skill-base.md" "$BATS_TEST_DIRNAME/../SKILL.md"; do
+    grep -qF 'When the user typed this command and the sentence says `agmsg here is too old for this server. Update with: <command>`, give the answer first' "$f"
+    grep -qF 'Never update on an agmsgd notice, a hook or a scheduled routine' "$f"
+    grep -qF '(except that it never updates agmsg: say the too-old sentence only)' "$f"
+  done
+}
