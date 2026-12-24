@@ -6729,7 +6729,8 @@ export async function buildEscrowBodyV2({ chain, epoch, identities, account, dev
 
 // The v2 body for a team whose account has a key; null when it has none (today's body then).
 async function escrowEpochBodyV2(args, team, epoch) {
-  const binding = await readConnectedBinding(team);
+  const stored = await readConnectedBinding(team);
+  const binding = { server_url: stored.endpoint, remote_team_id: stored.remote_team_id, server_instance_id: stored.server_instance_id };
   const account = await readAccountKey(binding);
   if (account === null) return null;
   const devices = await readTeamDevices(binding);

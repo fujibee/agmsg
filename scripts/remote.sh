@@ -1386,6 +1386,18 @@ _remote_escrow_send_epoch() {
   key_id="$(_remote_device_field "$meta" '$.key_id')"
   recipient="$(_remote_device_field "$meta" '$.recipient')"
   code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id")" || code="000"
+  # The team's device list moved between reading it and registering: seal to the list as it is now
+  # and send once more, with nothing shown. A second refusal is stated; the epoch stays queued here.
+  if [ "$code" = "409" ] && [ "$(_remote_device_field "$(cat "$out" 2>/dev/null || true)" '$.error')" = "devices_changed" ]; then
+    ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
+      rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
+    code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id")" || code="000"
+    if [ "$code" = "409" ] && [ "$(_remote_device_field "$(cat "$out" 2>/dev/null || true)" '$.error')" = "devices_changed" ]; then
+      rm -f "$body" "$out"
+      echo "agmsg: the team's list of computers changed twice while the team key was being sent, so it was not sent; it stays queued on this machine and is tried again later." >&2
+      return 1
+    fi
+  fi
   rm -f "$body"
   case "$code" in
     201)

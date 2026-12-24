@@ -88,6 +88,11 @@ SYNC_ROLE_PREFIXES = ("/v1/health", "/v1/connect", "/v1/teams", "/v1/messages", 
 # recipient, a team's epoch keys are stored, and a bundle of every retained epoch
 # is sealed to the asking device's recipient with the real age tool.
 ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 0, "bundle_gets": 0, "health_gets": 0}
+# The account key (interface note C2-C4, C3 body v2). Set by POST /_test/account-set:
+#   {"account_pub","version","devices":[{device_id,recipient,state}],"change_after":n,"devices_next":[...]}
+# The first `change_after` v2 registrations are answered 409 devices_changed and the device list
+# then becomes devices_next. Recorded v2 bodies are read at GET /_test/account-posts.
+ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": ""}
 # MOCK_HEALTH_FAIL_AFTER=<n>: every curl health probe after the n-th is a 503.
 HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
 # MOCK_SYNC_HEALTH_FAIL_FIRST=<n>: the first n health checks made by the sync code
@@ -681,6 +686,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"value": LAST_CLIENT_VERSION})
             return
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
+        if self.path == "/_test/account-posts":
+            self._send_json(200, {"posts": ACCOUNT["posts"]})
+            return
+        if self.path == "/v1/account/key":
+            if not ACCOUNT["set"]:
+                self._send_json(404, {"error": "no_account_key"})
+                return
+            self._send_json(200, {"org_id": "org-1", "account_key_version": ACCOUNT["version"],
+                                  "account_pub": ACCOUNT["account_pub"], "fingerprint": "0" * 16, "signed_by_previous": None})
+            return
+        if self.path.startswith("/v1/teams/") and self.path.endswith("/devices"):
+            self._send_json(200, {"devices": ACCOUNT["devices"]})
+            return
         if self.path == "/v1/health":
             ESCROW["health_gets"] += 1
             # Only the shell's own probes (curl) are counted and failed; the sync
@@ -1194,6 +1212,13 @@ class Handler(BaseHTTPRequestHandler):
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        if self.path == "/_test/account-set":
+            cfg = json.loads(raw)
+            ACCOUNT.update({"set": True, "account_pub": cfg["account_pub"], "version": cfg.get("version", 1),
+                            "devices": cfg["devices"], "change_after": cfg.get("change_after", 0),
+                            "devices_next": cfg.get("devices_next", []), "posts": [], "refuse": cfg.get("refuse", "")})
+            self._send_json(200, {"ok": True})
+            return
         if self.path == "/v1/device/code":
             # Recorded even when the rate limiter below answers 429 first (never routed to the
             # handler that fills code_bodies): a test checking that a retried post was rebuilt,
@@ -1489,6 +1514,30 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "bad_request"}})
                 return
             ESCROW["last_epoch_body_keys"] = sorted(body)
+            if body.get("v") == 2:
+                if "identity" in body or ACCOUNT["refuse"] == "update_agmsg":
+                    self._send_json(409 if ACCOUNT["refuse"] == "update_agmsg" else 400,
+                                    {"error": "update_agmsg"} if ACCOUNT["refuse"] == "update_agmsg" else {"error": "bad_request"})
+                    return
+                ACCOUNT["posts"].append(body)
+                if ACCOUNT["change_after"] > 0:
+                    ACCOUNT["change_after"] -= 1
+                    ACCOUNT["devices"] = ACCOUNT["devices_next"] or ACCOUNT["devices"]
+                    self._send_json(409, {"error": "devices_changed", "devices": ACCOUNT["devices"]})
+                    return
+                import base64 as _b64
+                snap = _b64.b64decode(body["snapshot_b64"], validate=True)
+                acct = _b64.b64decode(body["account"]["sealed_b64"], validate=True)
+                signed = ("agmsg-epoch-v2\n%s\n%s\n%s\n%s\n%s\n%s" % (
+                    self.headers.get("Agmsg-Team-ID", ""), body.get("epoch"), body.get("key_id"),
+                    hashlib.sha256(snap).hexdigest(), body["account"]["account_key_version"],
+                    hashlib.sha256(acct).hexdigest())).encode()
+                if AUTHZ["approved"] and not ed25519_verify(AUTHZ["sign_key"], signed, body.get("sig", "")):
+                    self._send_json(403, {"error": {"code": "signature_invalid"}})
+                    return
+                ESCROW["epochs"].append({"epoch": body["epoch"], "key_id": body["key_id"], "recipient": body["recipient"]})
+                self._send_json(201, {"status": "registered", "epoch": body["epoch"]})
+                return
             # Strict body, as the contract pins it: the snapshot is base64 text of the
             # bytes the device signed, and an object-valued `snapshot` is refused.
             allowed = {"epoch", "key_id", "identity", "recipient", "snapshot_b64", "sig"}
