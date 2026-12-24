@@ -943,8 +943,8 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   if (agentName !== null && has("agent-name")) body.agent_name = agentName;
   // A server that lists e2ee-team-flag is told which of the requested teams keep their key only on their
   // owner's computers: the same ids as team_ids for such a team (--e2ee, or a team that already has its own
-  // key), an empty list otherwise. The empty list says this is a client that knows the flag; it does not
-  // clear one. The ids are a subset of team_ids, else the server answers 400. A server without the feature
+  // key), an empty list otherwise. The empty list says this is a client that knows the flag; after an approval
+  // with the lock, the server clears a wrong flag on the named team. The ids are a subset of team_ids, else the server answers 400. A server without the feature
   // gets no field at all (it refuses a key it does not know). Not covered by the key proof, which signs
   // origin, sign key, recipient and issued_at.
   if (has("e2ee-team-flag") && body.team_ids?.length) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
