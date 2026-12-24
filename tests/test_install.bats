@@ -4825,6 +4825,7 @@ _path_without_sqlite3() {
   [ "$status" -eq 1 ]
   grep -qF "sqlite3 is required but not found" <<<"$output"
   [ ! -e "$BATS_TEST_TMPDIR/apt.log" ]
+}
 
 # --- the update's restart of the engines it found running (quiet when agmsgd runs them) ---
 
