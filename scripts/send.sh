@@ -180,14 +180,20 @@ if [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
   . "$SCRIPT_DIR/lib/fetch-team.sh"
 fi
 if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_demand "$TEAM"; then
-  if agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_SEND_FETCH_SECONDS 10)"; then
-    echo "Sent to $TO in team $TEAM (on the server)"
-  elif declare -F storage_sync_message_on_server >/dev/null 2>&1 \
-    && [ "$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" = yes ]; then
-    # The round trip did not finish cleanly, but the server took this message (a later
-    # step failed, or another process's round trip carried it): say what happened to it.
+  _agmsg_round_ok=0
+  agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_SEND_FETCH_SECONDS 10)" || _agmsg_round_ok=$?
+  # "On the server" comes from this message's own acknowledgement (a pushed row with a
+  # server sequence), not from the round trip's outcome: a round trip can fail after the
+  # server took the message, and a background round trip's "nothing queued" can predate
+  # this message.
+  _agmsg_acked=""
+  if declare -F storage_sync_message_on_server >/dev/null 2>&1; then
+    _agmsg_acked="$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" || _agmsg_acked=""
+  fi
+  if [ "$_agmsg_acked" = yes ] || { [ -z "$_agmsg_acked" ] && [ "$_agmsg_round_ok" -eq 0 ]; }; then
     echo "Sent to $TO in team $TEAM (on the server)"
   else
+    [ "$_agmsg_round_ok" -ne 0 ] || AGMSG_FETCH_REASON="the round trip that ran did not carry this message"
     [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"
     echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON"
     # On a Dot the queued message is local until the next backup is uploaded: ask for it now.
