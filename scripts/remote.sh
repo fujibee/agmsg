@@ -4623,7 +4623,9 @@ cmd_connect() {
   if [ "$encrypted_only" -eq 1 ] && [ "$resume_escrow" -eq 0 ] && [ "$escrow" -eq 0 ] && [ "$e2ee" -eq 0 ]; then
     key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
     if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
-      e2ee=1
+      # The team connects with its own key: as much an --e2ee team as one given --e2ee, and the
+      # device code request (sent after this) says so.
+      e2ee=1; REMOTE_DEVICE_E2EE=1
     else
       _remote_encrypted_only_stop "this server does not keep a copy of the team key (key escrow), and the team has no key of its own" \
         "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$endpoint") --e2ee $(agmsg_shq "$team")"

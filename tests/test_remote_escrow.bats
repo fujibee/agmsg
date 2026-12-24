@@ -1281,6 +1281,13 @@ team_stays_unregistered() {
   stop_engine testteam
 }
 
+@test "encrypted-only: a team that connects with its own key sends e2ee true in the code request" {
+  start_mock MOCK_FEATURES=device-approval
+  jq '.remote_key = {current: {key_id: "k-own-key"}}' "$TEST_SKILL_DIR/teams/testteam/config.json" > "$TEST_SKILL_DIR/cfg.tmp" && mv "$TEST_SKILL_DIR/cfg.tmp" "$TEST_SKILL_DIR/teams/testteam/config.json"
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam >/dev/null 2>&1 || true
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.last_code_body.e2ee')" = true ]
+}
+
 @test "encrypted-only: escrow not listed -> stops before any registration, nothing stored as plain" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
