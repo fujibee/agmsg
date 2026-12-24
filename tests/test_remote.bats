@@ -3185,6 +3185,78 @@ PY_BIND
       json_extract(readfile('$(rf "$PEER_SKILL_DIR/teams/testteam/config.json")'), '\$.agents'));")" -eq 1 ]
 }
 
+@test "remote unlock on a --sync fetch own-key team: a catch-up failure says so plainly when the owed marker itself cannot be recorded" {
+  skip_if_no_age
+
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam >/dev/null
+  local source_cfg bundle key_id recipient team_id snapshot digest blob
+  source_cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  snapshot="$TEST_SKILL_DIR/handed-snapshot.json"
+  bundle="$TEST_SKILL_DIR/handed-bundle.json"
+  bash "$SCRIPTS/key.sh" show testteam --snapshot --out "$snapshot" 2>/dev/null
+  bash "$SCRIPTS/key.sh" handoff testteam --out "$bundle" >/dev/null 2>&1
+  key_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.key_id');")"
+  recipient="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.recipient');")"
+  team_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.team_id');")"
+  digest="$(shasum -a 256 "$snapshot" | awk '{print $1}')"
+
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    process.stdout.write(sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: "0", cipher: "age-v1",
+      keyId: process.argv[3], recipients: [process.argv[4]],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "0",
+        members: [{ member_id: "018f3f7e-4444-7000-8000-000000000001", name: "member-1" }] },
+    }));
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$team_id" "$key_id" "$recipient")"
+
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
+
+  MOCK_PULL_TEAM_ID="$team_id"
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" '{sequence: "0", epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+
+  PEER_SKILL_DIR="$(mktemp -d)"
+  export PEER_SKILL_DIR
+  mkdir -p "$PEER_SKILL_DIR"/{scripts,db,teams}
+  cp -R "$BATS_TEST_DIRNAME"/../scripts/. "$PEER_SKILL_DIR/scripts/"
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.sh
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.js 2>/dev/null || true
+  chmod +x "$PEER_SKILL_DIR/scripts/drivers/types/codex/"*.sh 2>/dev/null || true
+  bash "$PEER_SKILL_DIR/scripts/internal/init-db.sh"
+  local peer_scripts="$PEER_SKILL_DIR/scripts"
+
+  run bash "$peer_scripts/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$team_id" --sync fetch testteam
+  [ "$status" -eq 0 ]
+
+  run curl -sS "$ENDPOINT/_test/roster-snapshot-fail-next?count=1"
+  [ "$status" -eq 0 ]
+
+  # The marker's own path, pre-created as a directory: ": > file" cannot write
+  # into it, so the marker write genuinely fails -- without touching
+  # permissions on run/ as a whole, which unlock also uses for other things.
+  mkdir -p "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed"
+
+  run bash "$peer_scripts/remote.sh" unlock testteam --bundle "$bundle" --confirm-digest "$digest"
+  [ "$status" -ne 0 ]
+  grep -qF "bringing in the roster and this member's read position failed" <<<"$output"
+  # The false promise this test exists to catch: claiming automatic retry
+  # when the thing that makes it automatic was never actually written.
+  refute grep -qF "retries it by itself" <<<"$output"
+  grep -qF "cannot be retried automatically without a place to record" <<<"$output"
+  grep -qF "unlock-catch-up --team" <<<"$output"
+
+  rmdir "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed"
+}
+
 @test "remote fetch on a --sync fetch own-key team: a still-owed catch-up does not stop the round trip itself" {
   skip_if_no_age
 
