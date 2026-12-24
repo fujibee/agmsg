@@ -233,3 +233,26 @@ STUB
   STUB_RC=1 STUB_ERR="agmsg: the server did not accept this machine's credential" entry testteam alice
   like "${lines[0]}" "This machine is not signed in yet.*"
 }
+
+@test "the status file is made exclusively and removed; a symlink named as status is never written through" {
+  bash "$SCRIPTS/send.sh" testteam bob alice "hello there" >/dev/null
+  victim="$TEST_SKILL_DIR/victim"; echo keep > "$victim"
+  link="$TEST_SKILL_DIR/status-link"; ln -s "$victim" "$link"
+  AGMSG_INBOX_STATUS_FILE="$link" run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$(cat "$victim")" = keep ]
+  mkdir "$TEST_SKILL_DIR/tmp"
+  TMPDIR="$TEST_SKILL_DIR/tmp" run bash "$SCRIPTS/entry.sh" testteam alice
+  [ -z "$(ls -A "$TEST_SKILL_DIR/tmp")" ]
+}
+
+@test "no temporary file can be made: the read mark is said as unknown, not guessed" {
+  bash "$SCRIPTS/send.sh" testteam bob alice "hello there" >/dev/null
+  # a mktemp that refuses only the entry's own status file
+  mkdir "$TEST_SKILL_DIR/shim"
+  real="$(command -v mktemp)"
+  printf '#!/bin/sh\ncase "$*" in *agmsg-entry.*) exit 1 ;; esac\nexec "%s" "$@"\n' "$real" > "$TEST_SKILL_DIR/shim/mktemp"
+  chmod +x "$TEST_SKILL_DIR/shim/mktemp"
+  PATH="$TEST_SKILL_DIR/shim:$PATH" run bash "$SCRIPTS/entry.sh" testteam alice
+  like "${lines[0]}" "1 message waiting.*"
+  like "${lines[0]}" "*I could not tell whether the read mark was sent."
+}

@@ -53,11 +53,15 @@ agmsg_entry_lookup "$TEAM"
 
 # The local read: what this machine holds, not read from the server again. The read-mark state
 # comes back in a status file (one word), never from the text.
-status_file="${TMPDIR:-/tmp}/agmsg-entry-$$.status"
+# Allocated exclusively (mktemp), removed by the trap; if none can be made the read-mark state is
+# "unknown" and the sentence says so instead of guessing.
+status_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-entry.XXXXXX" 2>/dev/null)" || status_file=""
+[ -z "$status_file" ] || trap 'rm -f "$status_file"' EXIT
 inbox_rc=0
 inbox_text="$(AGMSG_INBOX_STATUS_FILE="$status_file" AGMSG_INBOX_SKIP_FETCH=1 AGMSG_INBOX_SKIP_FETCH_NOTE="$([ "${ENTRY_STATE:-}" = ok ] || [ "${ENTRY_STATE:-}" = local ] || printf '%s' "${ENTRY_REASON:-no answer}")" bash "$SCRIPT_DIR/inbox.sh" "$TEAM" "$AGENT" 2>&1)" || inbox_rc=$?
 mark_status=none
-if [ -f "$status_file" ]; then { IFS= read -r mark_status < "$status_file"; } 2>/dev/null || true; rm -f "$status_file"; fi
+if [ -z "$status_file" ]; then mark_status=unknown
+elif [ -s "$status_file" ]; then { IFS= read -r mark_status < "$status_file"; } 2>/dev/null || true; fi
 unread=0
 while IFS= read -r l || [ -n "$l" ]; do
   case "$l" in [0-9]*" new message(s):"*) unread="${l%% *}"; break ;; esac
@@ -90,6 +94,7 @@ case "${ENTRY_STATE:-}" in
         confirmed) sentence="$sentence The sender sees them as read." ;;
         not_confirmed) sentence="$sentence Read here, not confirmed to the sender yet; it is sent at the next check." ;;
         failed) sentence="$sentence I could not record them as read here, so they may show again." ;;
+        unknown) sentence="$sentence I could not tell whether the read mark was sent." ;;
       esac
     elif [ "${ENTRY_STATE:-}" = ok ]; then
       sentence="agmsg is working: signed in, checked just now, nothing waiting."
