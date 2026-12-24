@@ -1055,10 +1055,25 @@ storage_sync_prepare_push() {
     ((.recheck_positions // []) | map(tostring) | join(","))] | join("|")')
   recheck_positions="${allow_new##*|}"; allow_new="${allow_new%|*}"
   skip_positions="${allow_new#*|}"; allow_new="${allow_new%%|*}"
-  local position_list
+  # Both lists are interpolated into SQL below, so each element stays a whitelisted
+  # integer. A local position may be negative: projected legacy history sits under
+  # the live space, and an unsendable legacy row comes back here as a skip or
+  # recheck position from the second cycle on. Empty elements (a leading,
+  # trailing or doubled comma) and a lone minus are refused.
+  local position_list position_rest position_item
   for position_list in "$skip_positions" "$recheck_positions"; do
-    case "$position_list" in ''|[0-9]*) ;; *) _sqlite_sync_why; return 13 ;; esac
-    case "$position_list" in *[!0-9,]*|*,|*,,*) _sqlite_sync_why; return 13 ;; esac
+    [ -n "$position_list" ] || continue
+    position_rest="$position_list,"
+    while [ -n "$position_rest" ]; do
+      position_item="${position_rest%%,*}"; position_rest="${position_rest#*,}"
+      case "$position_item" in
+        '' | '-') _sqlite_sync_why; return 13 ;;
+        -*) case "${position_item#-}" in
+              *[!0-9]*) _sqlite_sync_why; return 13 ;;
+            esac ;;
+        *[!0-9]*) _sqlite_sync_why; return 13 ;;
+      esac
+    done
   done
   [ "$version" = 1 ] || { _sqlite_sync_why; return 13; }
   case "$cipher" in
