@@ -62,6 +62,8 @@ source "$SCRIPT_DIR/lib/operator-guidance.sh"
 source "$SCRIPT_DIR/lib/shquote.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/require-python3.sh"
+# shellcheck source=lib/require-jq.sh
+source "$SCRIPT_DIR/lib/require-jq.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/node.sh"
 # For _agmsg_pid_alive_local — the one piece of watch.sh's daemon plumbing that
@@ -2861,6 +2863,7 @@ cmd_connect() {
   local engine_note=" Sync engine start requested (remote.sh status $team confirms)."
   [ "$engine_started" -eq 1 ] || engine_note=" The sync engine did not start; the reason is on stderr."
   echo "Connected: team '$team'$server_side ($connection_security).$engine_note"
+  agmsg_note_jq "$team"
   if _remote_mode_is_agmsgd && [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" ]; then
     echo "agmsgd is holding sync for '$team' (it was stopped on request); run: remote.sh sync start $team"
   fi
@@ -3931,6 +3934,7 @@ _remote_agmsgd_route() {
 }
 
 cmd_sync_start() {
+  [ -z "${1:-}" ] || agmsg_note_jq "$1"
   if _remote_mode_is_agmsgd && [ -z "${_REMOTE_START_HERE:-}" ]; then
     local team_arg="${1:-}"
     [ -n "$team_arg" ] || { echo "Usage: remote.sh sync start <team>" >&2; exit 1; }
@@ -4782,7 +4786,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 _remote_prime_sync_mode
 case "${1:-}" in
   connect) shift; agmsg_require_python3 "remote connect" || exit 1; cmd_connect "$@" ;;
-  pull) shift; agmsg_require_python3 "remote pull" || exit 1; cmd_pull "$@" ;;
+  pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_require_jq "remote pull" || exit 1; cmd_pull "$@" ;;
   unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; cmd_unlock "$@" ;;
   status) shift; agmsg_require_python3 "remote status" || exit 1; cmd_status "$@" ;;
   sync) shift; cmd_sync "$@" ;;
