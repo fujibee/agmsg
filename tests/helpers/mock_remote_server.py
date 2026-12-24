@@ -92,7 +92,7 @@ ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 
 #   {"account_pub","version","devices":[{device_id,recipient,state}],"change_after":n,"devices_next":[...]}
 # The first `change_after` v2 registrations are answered 409 devices_changed and the device list
 # then becomes devices_next. Recorded v2 bodies are read at GET /_test/account-posts.
-ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": "", "read": "", "covers_less": 0, "fail_reads": 0}
+ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": "", "read": "", "covers_less": 0, "fail_reads": 0, "bundle_fail": False}
 # MOCK_HEALTH_FAIL_AFTER=<n>: every curl health probe after the n-th is a 503.
 HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
 # MOCK_SYNC_HEALTH_FAIL_FIRST=<n>: the first n health checks made by the sync code
@@ -763,6 +763,12 @@ class Handler(BaseHTTPRequestHandler):
                 "epoch_count": len(ESCROW["epochs"]),
                 "first_epoch": ESCROW["epochs"][0] if ESCROW["epochs"] else None})
             return
+        if self.path == "/v1/keys/bundle" and ACCOUNT["bundle_fail"]:
+            # the two epoch-count reads of a sync pass; the own-bundle fetch after them fails
+            ACCOUNT["bundle_gets"] = ACCOUNT.get("bundle_gets", 0) + 1
+            if ACCOUNT["bundle_gets"] > 2:
+                self._send_json(500, {"error": {"code": "internal_error"}})
+                return
         if self.path == "/v1/keys/bundle":
             ESCROW["bundle_gets"] += 1
             if not ESCROW["device_pubkey"]:
@@ -1222,12 +1228,16 @@ class Handler(BaseHTTPRequestHandler):
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        if self.path == "/_test/account-bundle-fail":
+            ACCOUNT["bundle_fail"] = True
+            self._send_json(200, {"ok": True})
+            return
         if self.path == "/_test/account-set":
             cfg = json.loads(raw)
             ACCOUNT.update({"set": True, "account_pub": cfg["account_pub"], "version": cfg.get("version", 1),
                             "devices": cfg["devices"], "change_after": cfg.get("change_after", 0),
                             "devices_next": cfg.get("devices_next", []), "posts": [], "refuse": cfg.get("refuse", ""),
-                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0)})
+                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0), "bundle_fail": bool(cfg.get("bundle_fail"))})
             self._send_json(200, {"ok": True})
             return
         if self.path == "/v1/device/code":

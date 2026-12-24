@@ -1367,15 +1367,21 @@ _remote_escrow_publish_epoch() {
   # refused only if an epoch is still missing, which is stated with its number. The probe must answer
   # exactly v1 or v2: a failed or odd answer is stated and nothing is sent.
   if [ "$local_epoch" -gt 1 ]; then
-    local body_kind
+    local body_kind bundle_err
     body_kind="$(bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$local_epoch" --team-id "$remote_team_id" --probe-v2 1 2>/dev/null)" || body_kind=""
     case "$body_kind" in
       v1) ;;
       v2)
         # Best effort: a bundle that holds no more than this machine already has is refused by the
-        # import as a truncation, which is the normal case on the machine that rotated. What keeps
-        # the registration safe is the body build, which refuses unless epochs 1..N-1 are all here.
-        _remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" >/dev/null 2>&1 || true ;;
+        # import as a truncation, which is the normal case on the machine that rotated, and is not
+        # said. Any other failure (network, unreadable bundle) is said in one line and the run goes on:
+        # what keeps the registration safe is the body build, which refuses unless epochs 1..N-1 are
+        # all here, naming the missing one.
+        bundle_err="$(_remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" 2>&1 >/dev/null)" || {
+          case "$bundle_err" in
+            *"cannot replace or truncate a confirmed age snapshot chain"*) ;;
+            *) echo "agmsg: this computer's own copy of the team key history could not be refreshed before rotating (${bundle_err##*$'\n'}); going on with the history it already holds." >&2 ;;
+          esac; } ;;
       *)
         echo "agmsg: could not tell which form of the team key the server takes; the key was not sent. It stays queued here and is tried again later." >&2
         return 1 ;;

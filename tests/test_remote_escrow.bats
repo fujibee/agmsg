@@ -1840,3 +1840,25 @@ account_after_connect() {
   [ "$status" -eq 0 ]
   [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq -c '.posts[-1].account.epochs')" = "[1,2]" ]
 }
+
+@test "account key: a rotation whose own-bundle refresh fails says so and still registers when this computer's history is complete" {
+  skip_if_no_age
+  account_after_connect 0
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  curl -sS -X POST "$ENDPOINT/_test/account-bundle-fail" -d '{}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  has "$output" "could not be refreshed before rotating"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq -c '.posts[-1].account.epochs')" = "[1,2]" ]
+}
+
+@test "account key: the normal truncation refusal of the own-bundle import is not said" {
+  skip_if_no_age
+  account_after_connect 0
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "could not be refreshed"
+}
