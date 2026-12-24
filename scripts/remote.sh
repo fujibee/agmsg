@@ -6000,9 +6000,23 @@ _REMOTE_HANDOVER_TOUCHED=""
 # engine the hand-over had stopped gets its standalone engine started again, and the state of each
 # is said. Both
 # `remote.sh sync mode agmsgd` and an update reach this through that command.
+# The team is standalone again, so its hand-over record must not go on saying the hand-over is
+# done or pending: a status read in between would call the team agmsgd's. A team with no record
+# has nothing to mark; a record that cannot be rewritten keeps its state, and that is said.
+_remote_handover_mark_reverted() {   # <team>
+  local file="$CONNECTION_ROOT/run/sync-handover/$1.json"
+  [ -f "$file" ] || return 0
+  if ! { ( umask 077; sed 's/"state":"[a-z]*"/"state":"reverted"/' "$file" > "$file.$$" ) 2>/dev/null && mv -f "$file.$$" "$file" 2>/dev/null; }; then
+    rm -f "$file.$$" 2>/dev/null
+    echo "  ! $1: its engine runs standalone again, but the hand-over record $file could not be marked reverted, so it keeps its old state." >&2
+  fi
+  return 0
+}
+
 _remote_handover_recover() {
   local team
   for team in $_REMOTE_HANDOVER_TOUCHED; do
+    _remote_handover_mark_reverted "$team"
     if bash "$SCRIPT_DIR/remote.sh" sync start "$team" >/dev/null 2>&1; then
       echo "  ~ $team: its sync engine is running (standalone), as before" >&2
     else
