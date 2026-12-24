@@ -48,6 +48,9 @@ export function createWaitRegistry({
       signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
     }),
   pollMs = WAIT_POLL_MS,
+  // hold(team, member) is called when a wait opens and returns a function that is called once when
+  // it ends (or nothing). agmsgd uses it to keep a server-bound team's engine running meanwhile.
+  hold = null,
 }) {
   const waits = new Map(); // key -> { end(responseObj|null) }
 
@@ -102,7 +105,10 @@ export function createWaitRegistry({
     const deadline = startedMs + timeoutMs;
     const abort = new AbortController();
     let lastNothing = null;
+    let staleNothing = false;
     let lastChecked = null;
+    let notCovered = null;
+    let releaseHold = null;
     let done = false;
 
     let dropOnClose = null;
@@ -112,6 +118,7 @@ export function createWaitRegistry({
       done = true;
       // The connection outlives this wait; do not leave the close callback on it.
       if (typeof dropOnClose === "function") dropOnClose();
+      if (typeof releaseHold === "function") { try { releaseHold(); } catch { /* the wait is over either way */ } }
       if (waits.get(key) === entry) waits.delete(key);
       abort.abort();
       // A closed connection has no one to answer.
@@ -120,6 +127,7 @@ export function createWaitRegistry({
     const entry = { end, lastCheckedAt: () => lastChecked };
     waits.set(key, entry);
     dropOnClose = ctx.onClose(() => end(null));
+    if (typeof hold === "function") releaseHold = hold(team, member) ?? null;
 
     (async () => {
       try {
@@ -131,14 +139,23 @@ export function createWaitRegistry({
           if (result?.type === "could_not_check") return end(result);
           if (result?.type === "nothing") {
             lastNothing = result;
+            staleNothing = false;
             lastChecked = result.checked_at ?? lastChecked;
+          } else if (result?.type === "pending") {
+            // The check ran but cannot yet answer "nothing" (a server-bound team whose engine has not
+            // finished a round that began after the question). Not an answer: ask again; at the
+            // deadline with no covering answer this ends as could_not_check with this reason.
+            notCovered = result.reason ?? "no covering check finished yet";
+            // An earlier covered nothing stays true, but a later round could not be made: it is
+            // answered at the deadline marked stale, with its own covering time.
+            staleNothing = true;
           } else {
             // A shape this wait does not know is not an answer about messages.
             return end({ type: "could_not_check", reason: "the check gave an answer this wait does not know", last_checked_at: lastChecked });
           }
           const left = deadline - now();
           if (left <= 0) {
-            return end(lastNothing ?? { type: "could_not_check", reason: "no check finished within the wait", last_checked_at: lastChecked });
+            return end(lastNothing ? (staleNothing ? { ...lastNothing, stale: true } : lastNothing) : { type: "could_not_check", reason: notCovered ?? "no check finished within the wait", last_checked_at: lastChecked });
           }
           await sleep(Math.min(pollMs, left), abort.signal);
         }

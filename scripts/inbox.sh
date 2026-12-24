@@ -124,9 +124,27 @@ _agmsg_wait_for_message() {
   result="$("$node_path" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/agent-wait-client.mjs" "${SCRIPT_DIR%/scripts}" "$TEAM" "$AGENT" "$secs" ${WAIT_SESSION:+"$WAIT_SESSION"} 2>/dev/null)" || return 1
   kind="$(printf '%s' "$result" | sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p')"
   case "$kind" in
-    messages) return 0 ;;
+    messages)
+      # Messages already on this machine, answered before any round covered the server (or with the
+      # server out of reach): say so, with the time the server was last checked when the answer has it.
+      case "$result" in
+        *'"stale":true'*)
+          reason="$(printf '%s' "$result" | sed -n 's/.*"checked_at":"[0-9-]*T\([0-9:]*\).*/\1/p')"
+          if [ -n "$reason" ]; then reason="since $reason UTC"; else reason="yet"; fi
+          echo "agmsg: not checked with the server ${reason}; these are the messages already on this machine." ;;
+      esac
+      return 0 ;;
     server_synced)
       echo "agmsg: waiting for a message is not available for a team that syncs from a server yet; this is the ordinary check."
+      return 1 ;;
+    nothing)
+      # A nothing that a later round could not confirm: say how old the server check is.
+      case "$result" in
+        *'"stale":true'*)
+          reason="$(printf '%s' "$result" | sed -n 's/.*"checked_at":"[0-9-]*T\([0-9:]*\).*/\1/p')"
+          if [ -n "$reason" ]; then reason="since $reason UTC"; else reason="yet"; fi
+          echo "agmsg: not checked with the server ${reason}." ;;
+      esac
       return 1 ;;
     busy) return 2 ;;
     failed)

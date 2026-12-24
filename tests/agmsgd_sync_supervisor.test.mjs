@@ -829,3 +829,194 @@ test('a stop signals the whole tree: the process group on POSIX, taskkill /T on 
     ['run', 'taskkill', ['/PID', '4242', '/T']], ['run', 'taskkill', ['/PID', '4242', '/T', '/F']],
   ]);
 });
+
+// ---- a wait on a server-bound fetch-mode team holds the engine ---------------
+
+const runs = (h) => h.spawned.filter((s) => s.args[1] === 'run');
+const fetchesOf = (h) => h.spawned.filter((s) => s.args[1] === 'fetch');
+// The stamp an engine writes names its process (AGMSG_SYNC_ENGINE_ID, set by the supervisor at spawn);
+// engineId: null writes one with no name, as a direct once or fetch run does.
+const writeStamp = (h, team, at, durationMs, engineId = undefined) => {
+  const latest = runs(h).filter((s) => s.args[3] === team).at(-1);
+  const id = engineId === undefined ? latest?.opts?.env?.AGMSG_SYNC_ENGINE_ID : engineId;
+  writeFileSync(path.join(h.root, 'run', `remote-sync.${team}.cycles.json`), JSON.stringify({ type: 'sync_cycle_stamp', first_success_at: at, last_success_at: at, last_duration_ms: durationMs, ...(id ? { engine_id: id } : {}) }));
+};
+
+test('an open wait runs the team engine instead of the fetch child, and never both at once', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  assert.equal(fetchesOf(h).length, 1);
+  const release = h.supervisor.holdEngine('od');
+  // The fetch child is still running: it is asked to end first, and no engine starts beside it.
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 0);
+  assert.ok(fetchesOf(h)[0].child.kills.length > 0 || h.groupSignals.length > 0, 'the running fetch child was not asked to end');
+  fetchesOf(h)[0].child.die(0);
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  assert.deepEqual(runs(h)[0].args.slice(1), ['run', '--team', 'od', '--interval', '15']);
+  assert.equal(fetchesOf(h).length, 1, 'no further fetch child while the engine is held');
+  h.advance(FETCH_TICK_MS * 3);
+  await h.supervisor.pollOnce();
+  assert.equal(fetchesOf(h).length, 1);
+  assert.equal(runs(h).length, 1);
+  release();
+});
+
+test('after the last wait ends the engine runs for the grace, then stops and the fetch ticks resume; a wait inside the grace reuses the child', async (t) => {
+  const h = fetchHarness(t);
+  const first = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  const engine = runs(h)[0].child;
+  first();
+  h.advance(10_000);
+  await h.supervisor.pollOnce();
+  assert.equal(engine.kills.length, 0, 'the engine was stopped inside the grace');
+  // A wait opening inside the grace reuses the running child.
+  const second = h.supervisor.holdEngine('od');
+  h.advance(60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  assert.equal(engine.kills.length, 0);
+  second();
+  h.advance(31_000);
+  await h.supervisor.pollOnce();
+  assert.ok(engine.kills.includes('SIGTERM'), 'the engine was not stopped after the grace');
+  engine.die(0, 'SIGTERM');
+  await h.supervisor.pollOnce();
+  assert.equal(fetchesOf(h).length, 1, 'the plain fetch ticks resume once the engine has ended');
+  assert.equal(runs(h).length, 1);
+});
+
+test('a team without a server binding or in engine mode is not affected by holdEngine', async (t) => {
+  const h = harness(t, { teams: ['alpha'] });
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  const release = h.supervisor.holdEngine('alpha');
+  release();
+  h.advance(60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h)[0].child.kills.length, 0, 'an engine-mode team keeps its engine whatever a wait does');
+  // holdEngine for a team that is not connected starts nothing.
+  const none = h.supervisor.holdEngine('nobody');
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  none();
+});
+
+test('roundSince: only a round that began after the question and completed on this engine process counts', async (t) => {
+  const h = fetchHarness(t);
+  const release = h.supervisor.holdEngine('od');
+  assert.equal(h.supervisor.roundSince('od', 0).ok, false, 'no engine yet');
+  await h.supervisor.pollOnce();
+  const startedAt = h.clock.t;
+  assert.equal(h.supervisor.roundSince('od', startedAt).ok, false, 'a running engine with no completed round');
+  const iso = (ms) => new Date(ms).toISOString();
+  // A round from before this engine process started.
+  writeStamp(h, 'od', iso(startedAt - 5_000), 1_000);
+  assert.equal(h.supervisor.roundSince('od', startedAt - 100_000).ok, false, 'a stamp from an earlier engine process');
+  // Completed after the engine started, but began before the question.
+  h.advance(20_000);
+  const asked = h.clock.t;
+  writeStamp(h, 'od', iso(asked + 2_000), 5_000);
+  const early = h.supervisor.roundSince('od', asked);
+  assert.equal(early.ok, false, 'a round that began before the question');
+  // Began after the question and completed.
+  h.advance(10_000);
+  writeStamp(h, 'od', iso(h.clock.t), 2_000);
+  const ok = h.supervisor.roundSince('od', asked);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.completed_at, iso(h.clock.t));
+  // A stamp that cannot say how long the round took proves nothing.
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.cycles.json'), JSON.stringify({ type: 'sync_cycle_stamp', last_success_at: iso(h.clock.t), engine_id: runs(h).at(-1).opts.env.AGMSG_SYNC_ENGINE_ID }));
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false);
+  // An engine that is failing (named state) completes nothing.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'), JSON.stringify({ at: iso(h.clock.t + 1), status: 429, code: 'rate_limited' }));
+  await h.supervisor.pollOnce();
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false, 'an engine in a refused state does not count');
+  release();
+});
+
+test('the wait chain with the real supervisor: the engine is held for the wait, and nothing is said only after a round that began after the question', async (t) => {
+  const { createServerAwareWait } = await import('../scripts/daemon/agent-wait-cover.mjs');
+  const { createWaitRegistry } = await import('../scripts/daemon/agent-wait.mjs');
+  const h = fetchHarness(t);
+  const NOTHING = { type: 'nothing', checked_at: 'x' };
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => h.supervisor });
+  let slept = 0;
+  const reg = createWaitRegistry({
+    check: w.check, hold: w.hold, pollMs: 1000, now: () => h.clock.t, isoNow: () => new Date(h.clock.t).toISOString(),
+    sleep: async (ms) => {
+      slept += 1; h.advance(ms);
+      await h.supervisor.pollOnce();
+      // The engine completes a round that began after the question, on its second sleep.
+      if (slept === 2) writeStamp(h, 'od', new Date(h.clock.t).toISOString(), 500);
+    },
+  });
+  const answers = [];
+  const ctx = { closed: false, respond: (o) => answers.push(o), onClose: () => () => {} };
+  await reg.onWait({ team: 'od', member: 'me', timeout_ms: 30_000 }, ctx);
+  for (let i = 0; i < 400 && answers.length === 0; i += 1) await new Promise((r) => setImmediate(r));
+  assert.equal(runs(h).length, 1, 'the engine was started for the wait');
+  assert.equal(answers[0]?.type, 'nothing');
+  // The wait is over: the engine is released and stops after the grace.
+  h.advance(40_000);
+  await h.supervisor.pollOnce();
+  assert.ok(runs(h)[0].child.kills.includes('SIGTERM'));
+});
+
+test('an engine started for a wait on an on-demand team is told to keep the read-state round to once a minute; an engine-mode team is not', async (t) => {
+  const h = fetchHarness(t);
+  addTeam(h.root, 'plain');
+  const release = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  const od = runs(h).find((s) => s.args[3] === 'od');
+  const plain = runs(h).find((s) => s.args[3] === 'plain');
+  assert.equal(od.opts.env.AGMSG_SYNC_READ_STATE_IDLE_MS, '1');
+  assert.deepEqual(od.args.slice(1), ['run', '--team', 'od', '--interval', '15']);
+  assert.deepEqual(plain.args.slice(1), ['run', '--team', 'plain']);
+  assert.equal(plain.opts.env.AGMSG_SYNC_READ_STATE_IDLE_MS, undefined);
+  release();
+});
+
+test('roundSince: a round written by anything but this engine process does not count (a direct once or fetch run, an earlier holder)', async (t) => {
+  const h = fetchHarness(t);
+  const release = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  const first = runs(h).at(-1).opts.env.AGMSG_SYNC_ENGINE_ID;
+  assert.match(first, /^[0-9a-f]{16}$/);
+  const iso = (ms) => new Date(ms).toISOString();
+  const asked = h.clock.t;
+  h.advance(10_000);
+  // An unrelated writer (no engine name) updates the shared stamp after the question.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, null);
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false, 'a stamp with no engine name');
+  // Another process's name.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, 'ffffffffffffffff');
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false, 'a stamp naming another engine');
+  // This engine's own round counts.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, first);
+  assert.equal(h.supervisor.roundSince('od', asked).ok, true);
+  // A holder change: the engine is stopped and a new one started; the old one's stamp is not evidence.
+  release();
+  h.advance(31_000);
+  await h.supervisor.pollOnce();
+  runs(h).length; // the first engine is told to stop after the grace
+  h.spawned.filter((s) => s.args[1] === 'run').at(-1).child?.die?.(0, 'SIGTERM');
+  await h.supervisor.pollOnce();
+  const release2 = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  fetchesOf(h).at(-1)?.child?.die?.(0, 'SIGTERM');
+  await h.supervisor.pollOnce();
+  const second = runs(h).at(-1).opts.env.AGMSG_SYNC_ENGINE_ID;
+  assert.notEqual(second, first);
+  const asked2 = h.clock.t;
+  h.advance(5_000);
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, first);
+  assert.equal(h.supervisor.roundSince('od', asked2).ok, false, 'the stamp of the previous holder');
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, second);
+  assert.equal(h.supervisor.roundSince('od', asked2).ok, true);
+  release2();
+});

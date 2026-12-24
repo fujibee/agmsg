@@ -157,7 +157,9 @@ export function createControlServer(socketPath, handlers) {
             return;
           }
           helloSeen = true;
-          writeLine(socket, { type: "hello_ok" });
+          // An agent connection may be told what this agmsgd can do (handlers.agentFeatures), so a
+          // client built for an older agmsgd's limits and a newer one can both tell where they stand.
+          writeLine(socket, isAgent && handlers.agentFeatures ? { type: "hello_ok", ...handlers.agentFeatures } : { type: "hello_ok" });
           return;
         }
         if (!isAgent) {

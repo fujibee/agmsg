@@ -229,7 +229,7 @@ function cycleStampPath(team) {
 // write is that `status` under-reports -- it says "no cycle recorded" when one
 // happened -- and that direction is the safe one. Claiming a success that did
 // not happen is the failure this exists to prevent.
-async function recordCycleSuccess(team, at, writeFileCall = writeFile, durationMs = null) {
+export async function recordCycleSuccess(team, at, writeFileCall = writeFile, durationMs = null, engineId = null) {
   try {
     const path = cycleStampPath(team);
     let first = at;
@@ -240,6 +240,7 @@ async function recordCycleSuccess(team, at, writeFileCall = writeFile, durationM
     await writeFileCall(path, `${JSON.stringify({
       type: "sync_cycle_stamp", first_success_at: first, last_success_at: at,
       ...(Number.isFinite(durationMs) ? { last_duration_ms: Math.round(durationMs) } : {}),
+      ...(typeof engineId === "string" && engineId !== "" ? { engine_id: engineId } : {}),
     })}\n`);
   } catch { /* best-effort: never fail a working cycle over its own bookkeeping */ }
 }
@@ -3946,13 +3947,27 @@ export function unlistedReadMembers(capabilities, members, known) {
 // engine process (see readStateCycle).
 const rosterNoticeLogged = new Map();
 
+const driverCapabilitiesMemo = new Map();
+export async function driverCapabilitiesOnce(config, driverCall) {
+  const key = `${process.env.AGMSG_SYNC_DRIVER ?? ""}\0${config.local_team}`;
+  if (driverCapabilitiesMemo.has(key)) return driverCapabilitiesMemo.get(key);
+  const value = await driverCall("capabilities", config, []);
+  driverCapabilitiesMemo.set(key, value);
+  return value;
+}
+
 export async function readStateCycle(config, limit, dependencies = {}, roundCapabilities = null) {
   const driverCall = dependencies.driverCall ?? driver;
   const requestCall = dependencies.requestCall ?? request;
   const eventCall = dependencies.eventCall ?? event;
   const localAgentsCall = dependencies.localAgentsCall ?? localAgentRoster;
   const rosterSequencesCall = dependencies.rosterSequencesCall ?? rosterSequencesFor;
-  const driverCapabilities = await driverCall("capabilities", config, []);
+  // What the storage driver can do does not change while this process runs, so the resident engine
+  // asks once per team and driver instead of starting a driver process every cycle. A driver supplied
+  // by a caller (a test) is asked every time, as before.
+  const driverCapabilities = dependencies.driverCall
+    ? await driverCall("capabilities", config, [])
+    : await driverCapabilitiesOnce(config, driverCall);
   if (!stage2ReadStateSupported(driverCapabilities)) {
     await eventCall("read-state.skipped", { reason: "driver-capability-not-advertised" });
     return;
@@ -4575,11 +4590,16 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // The storage cursor is the transport checkpoint. Apply the idempotent
     // roster side first so a registry failure cannot advance past an event it
     // did not durably record; a later storage failure simply replays roster.
-    const applied = await driverCall("apply", config, messageRecords);
-    await logApplyCall(config, messageRecords, applied);
+    // A page that brought nothing and did not move the cursor changes nothing in the store, so the
+    // idle cycle does not start a driver process to say so; the event is still written.
+    const nothingPulled = page.messages.length === 0 && page.next_after === cursor &&
+      messageRecords.length === 1 && messageRecords[0] === cursorRecord && rosterRecords.length === 0;
+    const applied = nothingPulled ? [] : await driverCall("apply", config, messageRecords);
+    if (!nothingPulled) await logApplyCall(config, messageRecords, applied);
     await eventCall("pull.applied", {
       result: applied[0] ?? null,
       roster_result: rosterApplied[0] ?? null,
+      ...(nothingPulled ? { skipped: "nothing pulled" } : {}),
     });
     cursor = page.next_after;
     if (!page.has_more) break;
@@ -4591,7 +4611,15 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // consistentReadStateContext asks again when the member list disagrees on
   // `min_available_seq`. `pullCapabilities` is the freshest of those.
   if (dependencies.roundCapabilities) dependencies.roundCapabilities.value = pullCapabilities;
-  await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
+  // An engine that agmsgd runs only for a wait on an on-demand team (AGMSG_SYNC_READ_STATE_IDLE_MS,
+  // an on/off flag: the interval itself is the idle safety net, IDLE_SAFETY_NET_MS)
+  // does the read-state round, which starts driver processes, only when something moved: a pulled
+  // message, a local change (the push prepare ran), or at the idle safety net, once a minute. That is
+  // the freshness of the fetch tick it replaces. Every other engine runs it every cycle, as before.
+  const idleReadState = (dependencies.readStateIdle ?? (Number(process.env.AGMSG_SYNC_READ_STATE_IDLE_MS) > 0)) &&
+    skipPrepare && pulledCount === 0;
+  if (idleReadState) await eventCall("read-state.skipped", { reason: "idle-wait-engine" });
+  else await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what
   // the caller reads as "this cycle moved data". `checkpoint` arms or carries
   // the idle skip: non-null when this cycle ran an eligible `prepare` that
@@ -4883,6 +4911,10 @@ export async function runLoop(config, options, dependencies = {}) {
     const pushLimit = ceiling ?? (catchUp ? LARGE_LIMIT : STEADY_PUSH_LIMIT);
     const pullLimit = ceiling ?? LARGE_LIMIT;
     try {
+      // When this cycle began, so the stamp can say how long it took: a reader that needs "a cycle
+      // that began after time T finished" (agmsgd's wait on a server-bound team) reads
+      // last_success_at minus last_duration_ms. No extra work: the clock is read twice.
+      const cycleBeganMs = clockMsCall();
       const result = await cycleCall(config,
         { pushLimit, pullLimit, idleCheckpoint, watchPaths, skips }, dependencies);
       consecutiveFailures = 0;
@@ -4930,7 +4962,7 @@ export async function runLoop(config, options, dependencies = {}) {
       // The loop's rule is that nothing about recording a success may cost the
       // success. Same shape as the `cycle.error` logging below.
       try {
-        await recordCycleCall(config.local_team, nowCall());
+        await recordCycleCall(config.local_team, nowCall(), undefined, Math.max(0, clockMsCall() - cycleBeganMs), process.env.AGMSG_SYNC_ENGINE_ID || null);
         // A success outdates any refusal on record. Cleared HERE, beside the
         // stamp, so a reader that never looks at the timestamps still sees the
         // right thing most of the time — but the guarantee is the reader's
