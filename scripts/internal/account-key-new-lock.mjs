@@ -117,10 +117,18 @@ export async function runNewLock(deps) {
     // took effect before the failure arrived (a dropped connection, a timeout waiting for the
     // response).
     if (isRefusal(commitError)) {
-      throw new NewLockRefused("commit_lost_unchanged", `the server refused the commit request (${commitError.message}); nothing changed, and the new passkey that was made can be deleted`);
+      throw new NewLockRefused("commit_refused", `the server refused the commit request (${commitError.message}); nothing changed, and the new passkey that was made can be deleted`);
     }
-    // Settle it with one more read rather than guess -- this is the only retry in this function
-    // that is not a poll round, because it is reading a fact, not waiting on one.
+    // A LOST answer -- no answer at all, a network error, a timeout -- is a different thing from
+    // a 4xx: the request may still be sitting with the server and applied moments after this
+    // failure arrived. A re-read taken right now can show the old version for that reason alone,
+    // which proves nothing about what the server does next -- so the old version here must NOT
+    // be read as "unchanged". Only seeing the NEW key already on the account settles this read as
+    // a success; anything else, including the old key, stays unknown. (There is no server route
+    // this function can ask whether the request has become terminal -- expired, replaced, or
+    // refused -- so it does not guess at a wait; the caller is told to check again.) This is the
+    // only retry in this function that is not a poll round, because it is reading a fact, not
+    // waiting on one.
     let current;
     try {
       current = await getJson("/v1/account/key");
@@ -131,13 +139,7 @@ export async function runNewLock(deps) {
       // The commit reached the server after all; the failure was only in hearing back from it.
       return { version: newVersion, pub: newPub };
     }
-    if (current?.account_key_version === oldVersion) {
-      throw new NewLockRefused("commit_lost_unchanged", `the commit request's answer was lost (${commitError?.message ?? commitError}), but the account key is still the old one; nothing changed, and the new passkey that was made can be deleted`);
-    }
-    // Neither the old nor the new key -- something else changed the account in between, or the
-    // server's answer does not fit either expectation. Settling it further is not this
-    // function's job; it must not guess which passkey now works.
-    throw new NewLockRefused("commit_unknown", "the commit request's answer was lost, and reading the account key again shows neither the old key nor the new one; keep the new passkey, and see which passkey opens the account on the agmsg page");
+    throw new NewLockRefused("commit_unknown", "the commit request's answer was lost, and reading the account key again does not yet show the new key; the request may still be applied later -- keep the new passkey, and see which passkey opens the account on the agmsg page");
   }
 
   return { version: newVersion, pub: newPub };

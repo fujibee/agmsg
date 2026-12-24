@@ -183,7 +183,7 @@ test("postBrowserOutcomeMessage: commit_unknown names the account page and says 
 });
 
 test("postBrowserOutcomeMessage: any other post-browser refusal (not_confirmed, binding_mismatch, a final poll refusal) says plainly that nothing changed", () => {
-  for (const code of ["not_confirmed", "binding_mismatch", "unexpected_version", "expired", "commit_lost_unchanged"]) {
+  for (const code of ["not_confirmed", "binding_mismatch", "unexpected_version", "expired", "commit_refused"]) {
     assert.equal(
       postBrowserOutcomeMessage({ code }, true, "https://app.example"),
       "Nothing changed on your account. The passkey you just made opens nothing and can be deleted.",

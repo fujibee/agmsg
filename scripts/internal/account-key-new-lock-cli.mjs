@@ -35,7 +35,7 @@ function refuse(message) {
 }
 
 // The exact line for a refusal that happens after the browser step (the page_url already
-// checked, an open attempted) -- pm's wording, pinned by tests. Every such refusal means nothing
+// checked, an open attempted) -- exact text, pinned by tests. Every such refusal means nothing
 // changed EXCEPT commit_unknown, where the commit's own outcome was never learned (one re-read
 // already tried and failed to settle it): claiming "unchanged" there could tell someone to delete
 // their only working passkey, so it names the account page instead and leaves it to be checked
