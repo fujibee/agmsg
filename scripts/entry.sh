@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# Usage: entry.sh [--many] <team> <agent>
+# Usage: entry.sh [--many] <team> <agent> [--notice-nonce <nonce>]
 #
 # What /agmsg runs first. It looks once, then says ONE sentence about this team, then prints the
 # mail text (inbox.sh) when there is any. It repairs only what the look shows broken, and only
@@ -13,6 +13,7 @@ set -uo pipefail
 # sentence names the one command. A check that did not finish says "I could not check".
 #
 # --many: this agent is in several teams; the sentence starts with the team's name.
+# --notice-nonce: forward the daemon notice nonce to inbox.sh so it is acknowledged.
 # Exit status is 0 unless the call itself is wrong (2); a failed check is a sentence.
 #
 # The look is agmsg_entry_lookup (lib/entry-lookup.sh): one bounded round trip, 5 s by default and
@@ -22,13 +23,31 @@ set -uo pipefail
 # sentence and the host line are builtins.
 
 MANY=false
+NOTICE_NONCE=""
 if [ "${1:-}" = "--many" ]; then MANY=true; shift; fi
 TEAM="${1:-}"
 AGENT="${2:-}"
 if [ -z "$TEAM" ] || [ -z "$AGENT" ]; then
-  echo "Usage: entry.sh [--many] <team> <agent>" >&2
+  echo "Usage: entry.sh [--many] <team> <agent> [--notice-nonce <nonce>]" >&2
   exit 2
 fi
+shift 2
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --notice-nonce)
+      if [[ ! "${2:-}" =~ ^[A-Za-z0-9-]{1,80}$ ]]; then
+        echo "agmsg: --notice-nonce requires a notice nonce" >&2
+        exit 2
+      fi
+      NOTICE_NONCE="$2"
+      shift 2
+      ;;
+    *)
+      echo "agmsg: unknown entry option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SKILL_DIR="${SCRIPT_DIR%/scripts}"
@@ -40,6 +59,8 @@ SKILL_DIR="${SCRIPT_DIR%/scripts}"
 . "$SCRIPT_DIR/lib/update-command.sh"
 # shellcheck source=lib/duet-life.sh
 . "$SCRIPT_DIR/lib/duet-life.sh"
+# shellcheck source=lib/sqlite-output.sh
+. "$SCRIPT_DIR/lib/sqlite-output.sh"
 
 # Nothing run for the look may start agmsgd itself before the answer is out; Duet's life support
 # runs once, below, after it.
@@ -58,7 +79,9 @@ agmsg_entry_lookup "$TEAM"
 status_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-entry.XXXXXX" 2>/dev/null)" || status_file=""
 [ -z "$status_file" ] || trap 'rm -f "$status_file"' EXIT
 inbox_rc=0
-inbox_text="$(AGMSG_INBOX_STATUS_FILE="$status_file" AGMSG_INBOX_SKIP_FETCH=1 AGMSG_INBOX_SKIP_FETCH_NOTE="$([ "${ENTRY_STATE:-}" = ok ] || [ "${ENTRY_STATE:-}" = local ] || printf '%s' "${ENTRY_REASON:-no answer}")" bash "$SCRIPT_DIR/inbox.sh" "$TEAM" "$AGENT" 2>&1)" || inbox_rc=$?
+inbox_args=("$TEAM" "$AGENT")
+[ -z "$NOTICE_NONCE" ] || inbox_args+=(--notice-nonce "$NOTICE_NONCE")
+inbox_text="$(AGMSG_INBOX_STATUS_FILE="$status_file" AGMSG_INBOX_SKIP_FETCH=1 AGMSG_INBOX_SKIP_FETCH_NOTE="$([ "${ENTRY_STATE:-}" = ok ] || [ "${ENTRY_STATE:-}" = local ] || printf '%s' "${ENTRY_REASON:-no answer}")" bash "$SCRIPT_DIR/inbox.sh" "${inbox_args[@]}" 2>&1)" || inbox_rc=$?
 mark_status=none
 if [ -z "$status_file" ]; then mark_status=unknown
 elif [ -s "$status_file" ]; then { IFS= read -r mark_status < "$status_file"; } 2>/dev/null || true; fi
@@ -164,13 +187,21 @@ if [ -f "$hb" ]; then
 fi
 if $daemon_down && [ -f "$SKILL_DIR/run/install.db" ] && command -v sqlite3 >/dev/null 2>&1 \
    && [ "$terminal" != claude-code-remote ]; then
-  intent="$(sqlite3 -readonly -cmd '.timeout 100' "$SKILL_DIR/run/install.db" 'SELECT desired FROM daemon_intent;' 2>/dev/null)" || intent=""
+  intent="" intent_err=""
+  if intent="$(agmsg_sqlite_capture_ro "$SKILL_DIR/run/install.db" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
+    :
+  else
+    intent_err="$intent"
+    intent=""
+  fi
   if [ "$intent" = on ]; then
     if err="$(bash "$SKILL_DIR/scripts/agmsg" daemon start 2>&1 >/dev/null </dev/null)"; then
       repaired="agmsgd was stopped; I started it."
     else
       repaired="agmsgd is turned on but not running, and starting it failed ($(printf '%s' "$err" | tail -n 1)). Run: bash $(agmsg_shq "$SKILL_DIR/scripts/agmsg") daemon start"
     fi
+  elif [ -n "$intent_err" ]; then
+    repaired="I could not tell whether agmsgd is turned on: $intent_err"
   fi
 fi
 # Muse: the inbox hook is what wakes it; put it back when it is missing.

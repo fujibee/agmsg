@@ -70,5 +70,5 @@ Codex on an always-on host: wake and keep-alive as the host allows. Keep-alive: 
 
 <!-- agmsg:slot notice-ack -->
 
-For a live Codex agmsgd notice, pass the nonce inside its `[agmsg:<nonce>]` prefix to each inbox command: `~/.agents/skills/__SKILL_NAME__/scripts/inbox.sh $TEAM $AGENT --notice-nonce '<nonce>'`. Use the nonce from the notice that triggered this turn, including when the inbox is already empty. For normal inbox checks, omit the flag.
+For a live Codex agmsgd notice, pass the nonce inside its `[agmsg:<nonce>]` prefix to each entry command: `~/.agents/skills/__SKILL_NAME__/scripts/entry.sh $TEAM $AGENT --notice-nonce '<nonce>'`. Use the nonce from the notice that triggered this turn, including when the inbox is already empty. For normal inbox checks, omit the flag.
 <!-- /agmsg:slot notice-ack -->
