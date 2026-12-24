@@ -70,7 +70,8 @@ agmsg_sync_autostart() {
   # agmsgd is not running, so a session never opens on silently dead sync. A state that
   # cannot be read from here (unchecked) is not called down.
   local _mode_file="${remote_sh%/scripts/remote.sh}/run/sync-mode" _mode=""
-  [ -f "$_mode_file" ] && _mode="$(head -n 1 "$_mode_file" 2>/dev/null | tr -d ' \r')"
+  # Read with builtins: no head or tr process at session start.
+  if [ -f "$_mode_file" ]; then IFS= read -r _mode < "$_mode_file" || true; _mode="${_mode//[ $'\r']/}"; fi
   if [ "$_mode" = agmsgd ]; then
     if ! declare -F agmsg_daemon_read_state >/dev/null 2>&1; then
       # shellcheck source=daemon-state.sh

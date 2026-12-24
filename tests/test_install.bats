@@ -1474,6 +1474,239 @@ _hold_exclusive_sqlite() {
   [[ "$output" == *"connected (engine running, pid $new_pid)"* ]]
 }
 
+# --- an update hands a standalone install over to agmsgd by itself ---------------------------
+#
+# The hand-over is the one `remote.sh sync mode agmsgd` does. An update runs it once agmsgd has
+# been restarted, says so on one line, and never fails the update when it cannot finish.
+# AGMSG_TEST_DAEMON_HEALTH stands in for a live agmsgd (the same override the hand-over's own
+# tests use), so no daemon is started here.
+
+_connect_team_for_handover() {   # <team> <agent> <project> <remote-team-id>
+  local team="$1" cfg escaped updated
+  bash "$SK/scripts/join.sh" "$team" "$2" claude-code "$3"
+  cfg="$SK/teams/$team/config.json"
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "
+    SELECT json_set('$escaped', '\$.remote_binding', json_object(
+      'endpoint', 'https://remote.example',
+      'server_instance_id', '018f0000-0000-7000-8000-000000000001',
+      'remote_team_id', '$4',
+      'protocol_version', 1,
+      'capabilities', json_object('write_allowed_ciphers', json_array('none')),
+      'connected_at', '2026-07-30T00:00:00Z',
+      'disconnected_at', null
+    ));")"
+  printf '%s\n' "$updated" > "$cfg"
+}
+
+_connect_testteam_for_handover() {
+  _restore_install
+  _connect_team_for_handover testteam alice /tmp/install-handover-proj 018f0000-0000-7000-8000-000000000002
+}
+
+@test "install --update: an install in standalone mode is handed over to agmsgd, with one line saying so" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
+  grep -Fq 'Going back:' <<<"$output"
+  grep -Fq 'sync mode standalone' <<<"$output"
+  [ -f "$SK/run/sync-handover/testteam.json" ]
+}
+
+@test "install --update: when agmsgd is not running the update still completes and says what is left" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=stopped bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'Update complete' <<<"$output"
+  grep -Fq 'sync mode stays standalone for now' <<<"$output"
+  grep -Fq 'What is left:' <<<"$output"
+  grep -Fq 'sync mode agmsgd' <<<"$output"
+}
+
+@test "install --update: a systemd unit the user wrote is not disabled or stopped, and the update names that team" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  printf '%s\n' '#!/bin/sh' \
+    "echo \"\$@\" >> \"$SK/systemctl.log\"" \
+    'case "$*" in' \
+    "  *show*) printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;" \
+    '  *is-enabled*|*is-active*) exit 0 ;;' \
+    'esac' > "$SK/fake-systemctl"
+  chmod +x "$SK/fake-systemctl"
+  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'testteam: stays under your own systemd unit agmsg-remote-sync-testteam.service (not touched)' <<<"$output"
+  refute grep -Eq 'disable|stop' "$SK/systemctl.log"
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+@test "install --update: a standalone chosen on purpose stays, and the line says how to change it" {
+  _connect_testteam_for_handover
+  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
+  [ "$status" -eq 0 ]
+  [ -f "$SK/run/sync-mode-chosen" ]
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'kept: you chose it' <<<"$output"
+  grep -Fq 'sync mode agmsgd' <<<"$output"
+  refute grep -Fq 'Going back:' <<<"$output"
+}
+
+@test "remote.sh sync mode agmsgd ends an earlier explicit standalone, so the next update does not keep it" {
+  _connect_testteam_for_handover
+  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
+  [ -f "$SK/run/sync-mode-chosen" ]
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
+  [ "$status" -eq 0 ]
+  [ ! -f "$SK/run/sync-mode-chosen" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+@test "install --update: a hand-over that fails part way leaves every team synced and says the state of each" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  # a second connected team (it sorts last) whose hand-over record cannot be written: it fails after
+  # the first team has already been stopped and recorded
+  _connect_team_for_handover zteam bob /tmp/install-handover-proj2 018f0000-0000-7000-8000-000000000003
+
+  local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
+    'trap "exit 0" TERM INT' \
+    'while :; do sleep 1; done' > "$fake_node"
+  chmod +x "$fake_node"
+  mkdir -p "$fake_bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'args=0' \
+    'case " $* " in *" -o args= "*) args=1 ;; esac' \
+    '[ "$args" = 1 ] || exec /bin/ps "$@"' \
+    "printf '%s\\n' 'bash $SK/scripts/internal/remote-sync.mjs run --team testteam'" > "$fake_bin/ps"
+  chmod +x "$fake_bin/ps"
+  # a mv that refuses to write one team's hand-over record and is the real mv for everything else
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'for last; do :; done' \
+    'case "$last" in */sync-handover/zteam.json) exit 1 ;; esac' \
+    "exec $(command -v mv) \"\$@\"" > "$fake_bin/mv"
+  chmod +x "$fake_bin/mv"
+  local engine_signature="$SK/scripts/internal/remote-sync.mjs run --team testteam"
+
+  run env PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" bash "$SK/scripts/remote.sh" sync start testteam
+  local old_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && old_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$old_pid" "$engine_signature"
+  [ "$status" -eq 0 ]
+
+  run env HOME="$FAKE_HOME" PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" AGMSG_TEST_DAEMON_HEALTH=ready \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local new_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && new_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$new_pid" "$engine_signature"
+  [ "$status" -eq 0 ]
+  # the hand-over did stop testteam's engine (it was recorded) and failed on otherteam ...
+  [ -f "$SK/run/sync-handover/testteam.json" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'the hand-over to agmsgd did not finish' <<<"$output"
+  # ... so the update started testteam's engine again and said so, rather than leaving it without sync
+  grep -Fq 'testteam: its sync engine is running (standalone)' <<<"$output"
+  [ -f "$SK/run/remote-sync.testteam.pid" ]
+  kill -0 "$(cat "$SK/run/remote-sync.testteam.pid")"
+  refute grep -Fq 'keep running until then' <<<"$output"
+}
+
+@test "remote.sh sync mode agmsgd by hand: a team that fails leaves every team synced, as an update does" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  _connect_team_for_handover zteam bob /tmp/install-handover-proj2 018f0000-0000-7000-8000-000000000003
+  local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
+    'trap "exit 0" TERM INT' \
+    'while :; do sleep 1; done' > "$fake_node"
+  chmod +x "$fake_node"
+  mkdir -p "$fake_bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'args=0' \
+    'case " $* " in *" -o args= "*) args=1 ;; esac' \
+    '[ "$args" = 1 ] || exec /bin/ps "$@"' \
+    "printf '%s\\n' 'bash $SK/scripts/internal/remote-sync.mjs run --team testteam'" > "$fake_bin/ps"
+  chmod +x "$fake_bin/ps"
+  # a mv that refuses to write one team's hand-over record and is the real mv for everything else
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'for last; do :; done' \
+    'case "$last" in */sync-handover/zteam.json) exit 1 ;; esac' \
+    "exec $(command -v mv) \"\$@\"" > "$fake_bin/mv"
+  chmod +x "$fake_bin/mv"
+  local engine_signature="$SK/scripts/internal/remote-sync.mjs run --team testteam"
+
+  run env PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" bash "$SK/scripts/remote.sh" sync start testteam
+  local old_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && old_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$old_pid" "$engine_signature"
+  [ "$status" -eq 0 ]
+
+  run env PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
+  local new_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && new_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$new_pid" "$engine_signature"
+  [ "$status" -ne 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'testteam: its sync engine is running (standalone)' <<<"$output"
+  kill -0 "$(cat "$SK/run/remote-sync.testteam.pid")"
+}
+
+@test "remote.sh sync mode standalone says so when the choice could not be recorded, and does not promise it is kept" {
+  _connect_testteam_for_handover
+  # a directory where the marker file would go, so the write fails
+  mkdir "$SK/run/sync-mode-chosen"
+  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
+  [ "$status" -ne 0 ]
+  grep -Fq 'the choice could not be recorded' <<<"$output"
+  grep -Fq 'would hand this install over to agmsgd again' <<<"$output"
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+}
+
+@test "remote.sh sync mode agmsgd says so when the earlier explicit-standalone record cannot be removed" {
+  _connect_testteam_for_handover
+  # a non-empty directory where the marker is expected: rm -f cannot remove it
+  mkdir -p "$SK/run/sync-mode-chosen/inside"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
+  [ "$status" -ne 0 ]
+  grep -Fq 'could not be removed' <<<"$output"
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+@test "install --update: a hand-over that finished but could not remove the old explicit-standalone record reports agmsgd, and puts nothing back" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  # not a file, so the update does not read it as a choice to keep, and rm -f cannot remove it
+  mkdir -p "$SK/run/sync-mode-chosen/inside"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  grep -Fq 'The hand-over finished' <<<"$output"
+  grep -Fq 'could not be removed' <<<"$output"
+  refute grep -Fq 'stays standalone' <<<"$output"
+  refute grep -Fq 'its sync engine is running (standalone)' <<<"$output"
+}
+
+@test "install --update: an install already on agmsgd is left alone, with no hand-over line" {
+  _connect_testteam_for_handover
+  printf 'agmsgd\n' > "$SK/run/sync-mode"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  refute grep -Fq 'Going back:' <<<"$output"
+  refute grep -Fq 'stays standalone for now' <<<"$output"
+}
+
 # 1.9.3 refused every age-v1 team on an internet http:// address and its engine
 # stopped for good. An update to a version that accepts that address again
 # starts such an engine by itself; nobody who was syncing has to type anything.
@@ -1618,30 +1851,6 @@ _connect_team_for_handover() {   # <team> <agent> <project> <remote-team-id>
 _connect_testteam_for_handover() {
   _restore_install
   _connect_team_for_handover testteam alice /tmp/install-handover-proj 018f0000-0000-7000-8000-000000000002
-}
-
-@test "install --update: an install in standalone mode is handed over to agmsgd, with one line saying so" {
-  _connect_testteam_for_handover
-  printf 'standalone\n' > "$SK/run/sync-mode"
-  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
-  [ "$status" -eq 0 ]
-  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
-  [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
-  grep -Fq 'Going back:' <<<"$output"
-  grep -Fq 'sync mode standalone' <<<"$output"
-  [ -f "$SK/run/sync-handover/testteam.json" ]
-}
-
-@test "install --update: when agmsgd is not running the update still completes and says what is left" {
-  _connect_testteam_for_handover
-  printf 'standalone\n' > "$SK/run/sync-mode"
-  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=stopped bash "$REPO_ROOT/install.sh" --cmd agmsg --update
-  [ "$status" -eq 0 ]
-  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
-  grep -Fq 'Update complete' <<<"$output"
-  grep -Fq 'sync mode stays standalone for now' <<<"$output"
-  grep -Fq 'What is left:' <<<"$output"
-  grep -Fq 'sync mode agmsgd' <<<"$output"
 }
 
 # A fresh install on a Claude Duet container restores the copy kept under
@@ -1976,126 +2185,6 @@ _markers_of() {   # <skill dir> -> "<bash reader>|<node reader>"
   [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
   grep -Fq 'turned off on purpose' <<<"$output"
   [ "$(printf '%s\n' "$output" | grep -c 'turned off on purpose')" -eq 1 ]
-}
-
-@test "install --update: a standalone chosen on purpose stays, and the line says how to change it" {
-  _connect_testteam_for_handover
-  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
-  [ "$status" -eq 0 ]
-  [ -f "$SK/run/sync-mode-chosen" ]
-  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
-  [ "$status" -eq 0 ]
-  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
-  grep -Fq 'kept: you chose it' <<<"$output"
-  grep -Fq 'sync mode agmsgd' <<<"$output"
-  refute grep -Fq 'Going back:' <<<"$output"
-}
-
-@test "remote.sh sync mode agmsgd ends an earlier explicit standalone, so the next update does not keep it" {
-  _connect_testteam_for_handover
-  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
-  [ -f "$SK/run/sync-mode-chosen" ]
-  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
-  [ "$status" -eq 0 ]
-  [ ! -f "$SK/run/sync-mode-chosen" ]
-  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
-}
-
-@test "install --update: a hand-over that fails part way leaves every team synced and says the state of each" {
-  _connect_testteam_for_handover
-  printf 'standalone\n' > "$SK/run/sync-mode"
-  # a second connected team (it sorts last) whose hand-over record cannot be written: it fails after
-  # the first team has already been stopped and recorded
-  _connect_team_for_handover zteam bob /tmp/install-handover-proj2 018f0000-0000-7000-8000-000000000003
-
-  local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
-  printf '%s\n' '#!/usr/bin/env bash' \
-    'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
-    'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
-    'trap "exit 0" TERM INT' \
-    'while :; do sleep 1; done' > "$fake_node"
-  chmod +x "$fake_node"
-  mkdir -p "$fake_bin"
-  printf '%s\n' '#!/usr/bin/env bash' \
-    'args=0' \
-    'case " $* " in *" -o args= "*) args=1 ;; esac' \
-    '[ "$args" = 1 ] || exec /bin/ps "$@"' \
-    "printf '%s\\n' 'bash $SK/scripts/internal/remote-sync.mjs run --team testteam'" > "$fake_bin/ps"
-  chmod +x "$fake_bin/ps"
-  # a mv that refuses to write one team's hand-over record and is the real mv for everything else
-  printf '%s\n' '#!/usr/bin/env bash' \
-    'for last; do :; done' \
-    'case "$last" in */sync-handover/zteam.json) exit 1 ;; esac' \
-    "exec $(command -v mv) \"\$@\"" > "$fake_bin/mv"
-  chmod +x "$fake_bin/mv"
-  local engine_signature="$SK/scripts/internal/remote-sync.mjs run --team testteam"
-
-  run env PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" bash "$SK/scripts/remote.sh" sync start testteam
-  local old_pid=""
-  [ -f "$SK/run/remote-sync.testteam.pid" ] && old_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
-  _agmsg_watch_pid "$old_pid" "$engine_signature"
-  [ "$status" -eq 0 ]
-
-  run env HOME="$FAKE_HOME" PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" AGMSG_TEST_DAEMON_HEALTH=ready \
-    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
-  local new_pid=""
-  [ -f "$SK/run/remote-sync.testteam.pid" ] && new_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
-  _agmsg_watch_pid "$new_pid" "$engine_signature"
-  [ "$status" -eq 0 ]
-  # the hand-over did stop testteam's engine (it was recorded) and failed on otherteam ...
-  [ -f "$SK/run/sync-handover/testteam.json" ]
-  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
-  grep -Fq 'the hand-over to agmsgd did not finish' <<<"$output"
-  # ... so the update started testteam's engine again and said so, rather than leaving it without sync
-  grep -Fq 'testteam: its sync engine is running (standalone)' <<<"$output"
-  [ -f "$SK/run/remote-sync.testteam.pid" ]
-  kill -0 "$(cat "$SK/run/remote-sync.testteam.pid")"
-  refute grep -Fq 'keep running until then' <<<"$output"
-}
-
-@test "remote.sh sync mode standalone says so when the choice could not be recorded, and does not promise it is kept" {
-  _connect_testteam_for_handover
-  # a directory where the marker file would go, so the write fails
-  mkdir "$SK/run/sync-mode-chosen"
-  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
-  [ "$status" -ne 0 ]
-  grep -Fq 'the choice could not be recorded' <<<"$output"
-  grep -Fq 'would hand this install over to agmsgd again' <<<"$output"
-  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
-}
-
-@test "remote.sh sync mode agmsgd says so when the earlier explicit-standalone record cannot be removed" {
-  _connect_testteam_for_handover
-  # a non-empty directory where the marker is expected: rm -f cannot remove it
-  mkdir -p "$SK/run/sync-mode-chosen/inside"
-  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
-  [ "$status" -ne 0 ]
-  grep -Fq 'could not be removed' <<<"$output"
-  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
-}
-
-@test "install --update: a hand-over that finished but could not remove the old explicit-standalone record reports agmsgd, and puts nothing back" {
-  _connect_testteam_for_handover
-  printf 'standalone\n' > "$SK/run/sync-mode"
-  # not a file, so the update does not read it as a choice to keep, and rm -f cannot remove it
-  mkdir -p "$SK/run/sync-mode-chosen/inside"
-  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
-  [ "$status" -eq 0 ]
-  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
-  grep -Fq 'The hand-over finished' <<<"$output"
-  grep -Fq 'could not be removed' <<<"$output"
-  refute grep -Fq 'stays standalone' <<<"$output"
-  refute grep -Fq 'its sync engine is running (standalone)' <<<"$output"
-}
-
-@test "install --update: an install already on agmsgd is left alone, with no hand-over line" {
-  _connect_testteam_for_handover
-  printf 'agmsgd\n' > "$SK/run/sync-mode"
-  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
-  [ "$status" -eq 0 ]
-  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
-  refute grep -Fq 'Going back:' <<<"$output"
-  refute grep -Fq 'stays standalone for now' <<<"$output"
 }
 
 # #1387: reproduces the exact shape that leaked a real fake-node engine for
@@ -4736,4 +4825,84 @@ _path_without_sqlite3() {
   [ "$status" -eq 1 ]
   grep -qF "sqlite3 is required but not found" <<<"$output"
   [ ! -e "$BATS_TEST_TMPDIR/apt.log" ]
+}
+
+# --- the update's restart of the engines it found running (quiet when agmsgd runs them) ---
+
+_restart_engines_fixture() {   # <sync-mode> <shape>
+  local fns="$BATS_TEST_TMPDIR/fns.sh" skill="$BATS_TEST_TMPDIR/skill" tab=$'\t'
+  mkdir -p "$skill/scripts" "$skill/run"
+  printf '%s\n' "$1" > "$skill/run/sync-mode"
+  # The shapes `remote.sh status` really prints (no team given: every connected team).
+  case "$2" in
+    standalone-running) printf '%s\n' "encA${tab}connected (engine running, pid 7) since x" ;;
+    standalone-down) printf '%s\n' "encA${tab}connected (engine stopped — run: bash r sync start encA) since x" ;;
+    agmsgd-running) printf '%s\n' "encA${tab}connected (sync mode agmsgd: agmsgd runs the engine) since x" "${tab}${tab}Sync for 'encA' is run by agmsgd: state running; pid 7; last completed cycle y" ;;
+    agmsgd-held) printf '%s\n' "encA${tab}connected (sync mode agmsgd: agmsgd runs the engine) since x" "${tab}${tab}Sync for 'encA' is run by agmsgd: state held_elsewhere; pid 7" ;;
+    agmsgd-down) printf '%s\n' "encA${tab}connected (sync mode agmsgd: agmsgd runs the engine) since x" "${tab}${tab}Sync for 'encA' is run by agmsgd: state refused; a reason" ;;
+    two-teams) printf '%s\n' "encA${tab}connected (engine running, pid 7) since x" "encB${tab}connected (engine stopped — run: bash r sync start encB) since x" ;;
+  esac > "$BATS_TEST_TMPDIR/status.out"
+  cat > "$skill/scripts/remote.sh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$BATS_TEST_TMPDIR/calls"
+case "\$1" in status) cat "$BATS_TEST_TMPDIR/status.out" ;; esac
+exit 0
+EOF
+  sed -n '/^agmsg_install_teams_up() {/,/^# An install that syncs its teams/p' "$REPO_ROOT/install.sh" | sed '$d' > "$fns"
+  : > "$BATS_TEST_TMPDIR/calls"
+  FNS="$fns"; SKILL="$skill"
+}
+
+@test "update restart: under agmsgd a team the supervisor runs prints nothing and is not restarted by hand" {
+  _restart_engines_fixture agmsgd agmsgd-running
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  ! grep -q 'sync restart' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: under agmsgd a team held by an engine the user started is running, so it prints nothing" {
+  _restart_engines_fixture agmsgd agmsgd-held
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ -z "$output" ]
+}
+
+@test "update restart: under agmsgd a team that is down at the end gets exactly one line, and no sync restart" {
+  _restart_engines_fixture agmsgd agmsgd-down
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "the sync engine for 'encA' is not running yet; agmsgd starts it" <<<"$output"
+  ! grep -q 'sync restart' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: a standalone install still restarts the engine, and says nothing when it runs (a user unit running reads the same)" {
+  _restart_engines_fixture standalone standalone-running
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  grep -q 'sync restart encA' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: a standalone team still down after the restart gets exactly one line with the command" {
+  _restart_engines_fixture standalone standalone-down
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "run: bash $SKILL/scripts/remote.sh sync restart encA" <<<"$output"
+}
+
+@test "update restart: several teams are checked together; only the one that is down is named, and the wait is one bound for the update" {
+  _restart_engines_fixture standalone two-teams
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "$(printf "encA\nencB")" 2>&1' _ "$FNS" "$SKILL"
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "'encB'" <<<"$output"
+  # the status was asked for every team at once: at most 6 rounds for the whole update, not 6 per team
+  [ "$(grep -c '^status' "$BATS_TEST_TMPDIR/calls")" -le 6 ]
+}
+
+@test "update restart: with no engine running before the update it says so and restarts nothing" {
+  _restart_engines_fixture standalone standalone-running
+  run bash -c 'source "$1"; agmsg_install_restart_running_engines "$2" ""' _ "$FNS" "$SKILL"
+  grep -Fq "no sync engine was running before this update" <<<"$output"
+  [ ! -s "$BATS_TEST_TMPDIR/calls" ]
 }

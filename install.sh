@@ -412,10 +412,75 @@ agmsg_install_pin_sync_mode() {
   return 0
 }
 
+# #963: a sync engine has no self-detection of a new install, so the update restarts the engine of
+# every team the snapshot found running. Under agmsgd (the mode, or the hand-over just moved it)
+# agmsgd runs the engine and starts it itself: nothing is restarted by hand and nothing is said
+# about a team that is running. A line is printed only for a team that is still not running at the
+# end, with what to run.
+# One `remote.sh status` for every team (one process tree, however many teams). Prints the teams
+# that are up: standalone says `engine running`; under agmsgd the team's row carries the
+# supervisor's `state running` or `state held_elsewhere` (an engine the user started runs it).
+agmsg_install_teams_up() {   # <skill>
+  local skill="$1" line team="" row_team tab=$'\t'
+  bash "$skill/scripts/remote.sh" status 2>/dev/null | while IFS= read -r line; do
+    case "$line" in
+      "$tab"*)
+        # a continuation row of the team above
+        case "$line" in
+          *"state running"*|*"state held_elsewhere"*) [ -z "$team" ] || printf '%s\n' "$team" ;;
+        esac
+        ;;
+      *"connected (engine running"*) row_team="${line%%$'\t'*}"; printf '%s\n' "$row_team"; team="" ;;
+      *"$tab"*) team="${line%%$'\t'*}" ;;
+      *) team="" ;;
+    esac
+  done
+}
+agmsg_install_restart_running_engines() {   # <skill> <teams, one per line>
+  local skill="$1" teams="$2" team mode="" waited=0 up pending=""
+  [ -n "$teams" ] || { echo "  ~ no sync engine was running before this update; nothing to restart"; return 0; }
+  [ ! -f "$skill/run/sync-mode" ] || { IFS= read -r mode < "$skill/run/sync-mode" 2>/dev/null || true; mode="${mode//[ $'\r']/}"; }
+  pending="$teams"
+  if [ "$mode" != agmsgd ]; then
+    while IFS= read -r team; do
+      [ -n "$team" ] || continue
+      bash "$skill/scripts/remote.sh" sync restart "$team" >/dev/null 2>&1 || true
+    done <<< "$teams"
+  fi
+  # One bounded wait for the whole update (not one per team): up to 10 s, a `status` of every team
+  # per round, and only the teams not yet up stay in the list.
+  while :; do
+    up="$(agmsg_install_teams_up "$skill")"
+    local left="" t
+    while IFS= read -r t; do
+      [ -n "$t" ] || continue
+      case "
+$up
+" in *"
+$t
+"*) ;; *) left="$left$t
+" ;; esac
+    done <<< "$pending"
+    pending="$left"
+    [ -n "$pending" ] || return 0
+    waited=$((waited + 2))
+    [ "$waited" -le 10 ] || break
+    sleep 2
+  done
+  while IFS= read -r team; do
+    [ -n "$team" ] || continue
+    if [ "$mode" = agmsgd ]; then
+      echo "  ! the sync engine for '$team' is not running yet; agmsgd starts it; check: bash $skill/scripts/remote.sh status $team" >&2
+    else
+      echo "  ! the sync engine for '$team' is not running; run: bash $skill/scripts/remote.sh sync restart $team" >&2
+    fi
+  done <<< "$pending"
+}
+
 # An install that syncs its teams with engines it starts itself (sync mode standalone) is moved
 # to agmsgd by the update, so the user has nothing to decide or run. This is the same hand-over
-# `remote.sh sync mode agmsgd` does (it stops each standalone engine, disables the launchers it
-# replaces and records them under run/sync-handover so going back can name them), run once
+# `remote.sh sync mode agmsgd` does (it stops each engine agmsg itself started and records it under run/sync-handover; a
+# unit or engine the user wrote is left as it is), run once
 # agmsgd has been restarted on the new code. One line says what happened. Nothing here may
 # fail the update: when the hand-over cannot finish, the install is complete, the sync mode
 # stays standalone, and the line says what is left.
@@ -461,7 +526,9 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
     sleep 2
   done
   if [ "$rc" -eq 0 ]; then
-    echo "  ✓ sync mode: agmsgd. This install used to run its sync engines itself; agmsgd runs them now, and the launchers it replaced are recorded under run/sync-handover. Going back: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode standalone"
+    # Teams the hand-over left as they were (the user's own unit or engine) are named.
+    printf '%s\n' "$out" | sed -n 's/^  ~ /  ~ /p'
+    echo "  ✓ sync mode: agmsgd. This install used to run its sync engines itself; agmsgd runs them now (a unit or engine you wrote yourself is left as it is). Going back: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode standalone"
     return 0
   fi
   first="$(printf '%s\n' "$out" | sed -n '1p')"
@@ -483,13 +550,11 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   return 0
 }
 
-# A hand-over that failed part way may already have stopped an engine and disabled the launcher
-# that ran it, and in standalone mode agmsgd runs nothing, so such a team would be left with no
+# A hand-over that failed part way may already have stopped an engine, and in standalone mode agmsgd runs nothing, so such a team would be left with no
 # sync. Every team the hand-over touched, or that was running before the update, gets its
-# standalone engine started again, and what each one is now is printed. A launcher the
-# hand-over disabled is named with the command that brings it back.
+# standalone engine started again, and what each one is now is printed.
 agmsg_install_hand_over_recover() {   # <skill_dir>
-  local skill="$1" team record unit teams="" seen=" "
+  local skill="$1" team record teams="" seen=" "
   for team in ${AGMSG_RUNNING_TEAMS:-}; do teams="$teams $team"; done
   for record in "$skill"/run/sync-handover/*.json; do
     [ -f "$record" ] || continue
@@ -503,12 +568,6 @@ agmsg_install_hand_over_recover() {   # <skill_dir>
     else
       echo "    ! $team: its sync engine could not be started; run: bash $(printf '%q' "$skill/scripts/remote.sh") sync start $team" >&2
     fi
-  done
-  for record in "$skill"/run/sync-handover/*.json; do
-    [ -f "$record" ] || continue
-    sed -n 's/.*"unit":"\([^"]*\)","enabled":"yes".*/\1/p' "$record" 2>/dev/null | while IFS= read -r unit; do
-      [ -n "$unit" ] && echo "    ! the launcher $unit was disabled by the hand-over; to bring it back: systemctl --user enable --now $unit" >&2
-    done
   done
   return 0
 }
@@ -2167,18 +2226,6 @@ for line in sys.stdin:
   # helper waits for the install lock, so exactly one of the two starts it.
   # #963: a sync engine has no equivalent self-detection, so this update
   # restarts one itself for every team the snapshot above found running.
-  if [ -n "$AGMSG_RUNNING_TEAMS" ]; then
-    while IFS= read -r _agmsg_team; do
-      [ -n "$_agmsg_team" ] || continue
-      if ! bash "$SKILL_DIR/scripts/remote.sh" sync restart "$_agmsg_team"; then
-        echo "  ! could not restart the sync engine for '$_agmsg_team'; run:" >&2
-        echo "      bash $SKILL_DIR/scripts/remote.sh sync restart $_agmsg_team" >&2
-      fi
-    done <<< "$AGMSG_RUNNING_TEAMS"
-    unset _agmsg_team
-  else
-    echo "  ~ no sync engine was running before this update; nothing to restart"
-  fi
   # An install from before the host record existed never wrote it: write it now (a
   # host terminal only; nothing elsewhere), so what follows reads the same record.
   # --terminal <name> on an update records that name, as on an install: a host that
@@ -2212,6 +2259,7 @@ for line in sys.stdin:
   fi
   agmsg_install_restart_daemon "$SKILL_DIR"
   agmsg_install_hand_over_to_agmsgd "$SKILL_DIR"
+  agmsg_install_restart_running_engines "$SKILL_DIR" "$AGMSG_RUNNING_TEAMS"
   echo "  ✓ Update complete"
   agmsg_install_reapprove_hint "$SKILL_DIR"
   agmsg_install_star_ask "$SKILL_DIR" update
