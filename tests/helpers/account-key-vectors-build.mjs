@@ -3,7 +3,7 @@
 // (no clock, no randomness). Run `node tests/helpers/account-key-vectors-build.mjs --write` to
 // regenerate it; the test compares the file with this builder's output.
 
-import { createHash, createPrivateKey, sign } from "node:crypto";
+import nodeCrypto, { createCipheriv, createHash, createPrivateKey, hkdfSync, sign } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { canonicalJson, ageSnapshotDigest } from "../../scripts/internal/remote-sync.mjs";
@@ -24,7 +24,53 @@ const PKCS8_ED25519 = Buffer.from("302e020100300506032b657004220420", "hex");
 export const signV2Text = (seedHex, text) => sign(null, Buffer.from(text, "utf8"),
   createPrivateKey({ key: Buffer.concat([PKCS8_ED25519, Buffer.from(seedHex, "hex")]), format: "der", type: "pkcs8" })).toString("base64url");
 
-export function buildVectors() {
+// R0b wraps of the account private scalar. Stored `ciphertext` = IV || ct || tag.
+export const wrapAad = ({ orgId, version, accountPub, kind }) =>
+  Buffer.from(["agmsg-account-wrap-v1", orgId, String(version), accountPub, kind].join("\n"), "utf8");
+export function gcmWrap(key, iv, plaintext, aad) {
+  const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+  cipher.setAAD(aad);
+  return Buffer.concat([iv, cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+}
+export const hkdf = (ikm, salt, info) => Buffer.from(hkdfSync("sha256", ikm, salt, info, 32));
+export const ARGON2 = { alg: "argon2id", m: 65536, t: 3, p: 1 };
+export const hasArgon2 = typeof nodeCrypto.argon2Sync === "function";
+export const argonKey = (digits, salt) => nodeCrypto.argon2Sync("argon2id", {
+  message: Buffer.from(digits, "utf8"), nonce: salt, parallelism: ARGON2.p, tagLength: 32, memory: ARGON2.m, passes: ARGON2.t });
+
+function buildWraps(V1, committedK) {
+  const orgId = "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6";
+  const scalar = Buffer.from(V1.private_hex, "hex");
+  const common = { org_id: orgId, account_key_version: V1.account_key_version, account_pub: V1.recipient };
+  const aad = (kind) => wrapAad({ orgId, version: V1.account_key_version, accountPub: V1.recipient, kind });
+  const prf = Buffer.from("11".repeat(32), "hex");
+  const passSalt = Buffer.from("12".repeat(32), "hex");
+  const passIv = Buffer.from("13".repeat(12), "hex");
+  const kek = hkdf(prf, passSalt, "agmsg-account-key-v1");
+  const passkey = {
+    ...common, plaintext_hex: scalar.toString("hex"), prf_first_output_hex: prf.toString("hex"),
+    salt_hex: passSalt.toString("hex"), iv_hex: passIv.toString("hex"), hkdf_info: "agmsg-account-key-v1",
+    aad: aad("passkey").toString("utf8"), kek_hex: kek.toString("hex"),
+    ciphertext_b64: gcmWrap(kek, passIv, scalar, aad("passkey")).toString("base64"),
+  };
+  const digits = "123456";
+  const dSalt = Buffer.from("14".repeat(32), "hex");
+  const dIv = Buffer.from("15".repeat(12), "hex");
+  // Without crypto.argon2Sync (Node before 24.7) K comes from the committed file; everything
+  // derived from it is still rebuilt, and only the Argon2 step itself goes unchecked.
+  const K = hasArgon2 ? argonKey(digits, dSalt) : Buffer.from(committedK, "hex");
+  const pinEnc = hkdf(K, Buffer.alloc(0), "pin-enc-v1");
+  const pinAuth = hkdf(K, Buffer.alloc(0), "pin-auth-v1");
+  const digitsWrap = {
+    ...common, plaintext_hex: scalar.toString("hex"), digits, salt_hex: dSalt.toString("hex"), iv_hex: dIv.toString("hex"),
+    kdf: ARGON2, k_hex: K.toString("hex"), pin_auth_hex: pinAuth.toString("hex"), pin_enc_hex: pinEnc.toString("hex"),
+    hkdf_info_auth: "pin-auth-v1", hkdf_info_enc: "pin-enc-v1", aad: aad("digits").toString("utf8"),
+    enc_wrap_b64: gcmWrap(pinEnc, dIv, scalar, aad("digits")).toString("base64"),
+  };
+  return { passkey, digits: digitsWrap };
+}
+
+export function buildVectors({ committedK } = {}) {
   const V1 = { ...pair("01".repeat(32)), account_key_version: 3 };
   const V2 = { ...pair("02".repeat(32)), device_id: "dev_0123456789abcdef" };
   const epochKey = { ...pair("03".repeat(32)), key_id: "k-vector-1" };
@@ -98,10 +144,10 @@ export function buildVectors() {
   };
   return {
     format: "agmsg-account-key-vectors-v1",
-    note: "Every key in this file is a fixed TEST key made from a repeated byte (01, 02, 03, 0b); none is used anywhere real, so a secret-scanner alert on an AGE-SECRET-KEY string here can be closed. Fixed inputs only. V1 account pair, V2 device pair, V3 short code, V4 handoff seals, V5 v2 body, V6 refusal. V7 is reserved and empty.",
+    note: "Every key in this file is a fixed TEST key made from a repeated byte (01, 02, 03, 0b); none is used anywhere real, so a secret-scanner alert on an AGE-SECRET-KEY string here can be closed. Fixed inputs only. V1 account pair, V2 device pair, V3 short code, V4 handoff seals, V5 v2 body, V6 refusal, V8 account-key wraps (R0b). V7 is reserved and empty.",
     epoch_key: epochKey,
     epoch_key_2: epochKey2,
-    V1, V2, V3, V4, V5, V6, V7: null,
+    V1, V2, V3, V4, V5, V6, V7: null, V8: buildWraps(V1, committedK),
   };
 }
 
