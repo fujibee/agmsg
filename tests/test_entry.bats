@@ -368,13 +368,13 @@ SH
   entry testteam alice --notice-nonce entry-unread-1
   [ "$status" -eq 0 ]
   like "$output" "*notice mail*"
-  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+  [ "$(grep -cxF -- '--codex-notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
   [ "$(tail -1 "$TEST_NOTICE_ARGS")" = "entry-unread-1" ]
 
   rm -f "$TEST_NOTICE_ARGS"
   entry testteam alice --notice-nonce entry-empty-1
   [ "$status" -eq 0 ]
-  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+  [ "$(grep -cxF -- '--codex-notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
   [ "$(tail -1 "$TEST_NOTICE_ARGS")" = "entry-empty-1" ]
 
   rm -f "$TEST_NOTICE_ARGS"
