@@ -932,3 +932,31 @@ test('roundSince: only a round that began after the question and completed on th
   assert.equal(h.supervisor.roundSince('od', asked).ok, false, 'an engine in a refused state does not count');
   release();
 });
+
+test('the wait chain with the real supervisor: the engine is held for the wait, and nothing is said only after a round that began after the question', async (t) => {
+  const { createServerAwareWait } = await import('../scripts/daemon/agent-wait-cover.mjs');
+  const { createWaitRegistry } = await import('../scripts/daemon/agent-wait.mjs');
+  const h = fetchHarness(t);
+  const NOTHING = { type: 'nothing', checked_at: 'x' };
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => h.supervisor });
+  let slept = 0;
+  const reg = createWaitRegistry({
+    check: w.check, hold: w.hold, pollMs: 1000, now: () => h.clock.t, isoNow: () => new Date(h.clock.t).toISOString(),
+    sleep: async (ms) => {
+      slept += 1; h.advance(ms);
+      await h.supervisor.pollOnce();
+      // The engine completes a round that began after the question, on its second sleep.
+      if (slept === 2) writeStamp(h, 'od', new Date(h.clock.t).toISOString(), 500);
+    },
+  });
+  const answers = [];
+  const ctx = { closed: false, respond: (o) => answers.push(o), onClose: () => () => {} };
+  await reg.onWait({ team: 'od', member: 'me', timeout_ms: 30_000 }, ctx);
+  for (let i = 0; i < 400 && answers.length === 0; i += 1) await new Promise((r) => setImmediate(r));
+  assert.equal(runs(h).length, 1, 'the engine was started for the wait');
+  assert.equal(answers[0]?.type, 'nothing');
+  // The wait is over: the engine is released and stops after the grace.
+  h.advance(40_000);
+  await h.supervisor.pollOnce();
+  assert.ok(runs(h)[0].child.kills.includes('SIGTERM'));
+});
