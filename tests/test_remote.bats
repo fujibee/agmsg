@@ -4793,3 +4793,23 @@ read_frontiers_advanced_in_last_post() {
   refute grep -qF "not confirmed" <<<"$output"
   [ "$(curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | length')" -eq 1 ]
 }
+
+@test "inbox on a fetch team sends only the read marks after showing messages: no pull, no push, no roster" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "marks only" >/dev/null
+  # Everything up to the first round of the inbox (it also pushed the message).
+  bash "$SCRIPTS/remote.sh" fetch testteam >/dev/null
+  local before; before="$(curl -sS "$ENDPOINT/_test/requests" | jq '.requests | length')"
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  grep -qF "marks only" <<<"$output"
+  # What came after the inbox's own first round: the last requests are the flush.
+  curl -sS "$ENDPOINT/_test/requests" | jq -r --argjson n "$before" '.requests[$n:] | join("\n")' > "$BATS_TEST_TMPDIR/inbox-requests"
+  grep -qxF "POST /v1/read-state/sync" "$BATS_TEST_TMPDIR/inbox-requests"
+  # After the inbox's own pull (GET /v1/messages) only read-state steps run (the first
+  # round's own and the flush's, two POSTs): no second pull, no message push, no roster.
+  local pulled_at; pulled_at="$(grep -nxF 'GET /v1/messages' "$BATS_TEST_TMPDIR/inbox-requests" | tail -1 | cut -d: -f1)"
+  tail -n +"$((pulled_at + 1))" "$BATS_TEST_TMPDIR/inbox-requests" > "$BATS_TEST_TMPDIR/after-pull"
+  refute grep -qE "/v1/messages|roster" "$BATS_TEST_TMPDIR/after-pull"
+  [ "$(grep -cxF 'POST /v1/read-state/sync' "$BATS_TEST_TMPDIR/after-pull")" -eq 2 ]
+}

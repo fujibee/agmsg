@@ -425,6 +425,8 @@ if PULL_FILE:
 PUSHED_MESSAGES = []
 # Every POST /v1/read-state/sync body, read back via GET /_test/read-state-posts.
 READ_STATE_POSTS = []
+# Every request's method and path in arrival order, read back via GET /_test/requests.
+REQUEST_LOG = []
 
 # MOCK_PUSH_GATE=<n> (test only): every POST /v1/messages waits until <n> of them are in
 # flight at once (or 20 s), so a test can prove its clients really overlapped. The server
@@ -632,6 +634,11 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self):
+        if not self.path.startswith("/_test/"):
+            REQUEST_LOG.append("GET " + self.path.split("?", 1)[0])
+        if self.path == "/_test/requests":
+            self._send_json(200, {"requests": REQUEST_LOG})
+            return
         sync_shared_device()
         self._strip_capability_prefix()
         if self._role_gate():
@@ -1148,6 +1155,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        REQUEST_LOG.append("POST " + self.path.split("?", 1)[0])
         sync_shared_device()
         self._strip_capability_prefix()
         if self._role_gate():
