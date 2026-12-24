@@ -2562,7 +2562,7 @@ PY_BIND
 
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" mixed
   [ "$status" -eq 0 ]
-  [[ "$output" == *"80 message(s)"* ]]
+  [[ "$output" == *"73 message(s), 7 roster record(s)"* ]]
 
   local cfg journal
   cfg="$TEST_SKILL_DIR/teams/mixed/config.json"
@@ -2608,7 +2608,7 @@ PY_BIND
 
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" seeded
   [ "$status" -eq 0 ]
-  grep -qF "80 message(s)" <<<"$output"
+  grep -qF "73 message(s), 7 roster record(s)" <<<"$output"
 
   local cfg
   cfg="$TEST_SKILL_DIR/teams/seeded/config.json"
@@ -2661,7 +2661,7 @@ PY_BIND
   [ "$status" -eq 0 ]
   grep -qF "roster snapshot could not be read" <<<"$output"
   grep -qF "full roster history is still on the server" <<<"$output"
-  grep -qF "80 message(s)" <<<"$output"
+  grep -qF "73 message(s), 7 roster record(s)" <<<"$output"
 
   local cfg
   cfg="$TEST_SKILL_DIR/teams/warned/config.json"
@@ -3131,7 +3131,7 @@ PY_BIND
   run bash "$peer_scripts/remote.sh" unlock encrypted \
     --bundle "$bundle" --confirm-digest "$digest"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"imported 1 envelope(s); engine running (pid "* ]]
+  [[ "$output" == *"imported 1 envelope(s) ("*"); engine running (pid "* ]]
   local pidfile first_pid second_pid
   pidfile="$PEER_SKILL_DIR/run/remote-sync.encrypted.pid"
   wait_for_file "$pidfile"
@@ -3140,7 +3140,7 @@ PY_BIND
   run bash "$peer_scripts/remote.sh" unlock encrypted \
     --bundle "$bundle" --confirm-digest "$digest"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"imported 0 envelope(s); engine running (pid "* ]]
+  [[ "$output" == *"imported 0 envelope(s) ("*"); engine running (pid "* ]]
   second_pid="$(cat "$pidfile")"
   [ "$second_pid" != "$first_pid" ]
   refute kill -0 "$first_pid" 2>/dev/null
@@ -3609,7 +3609,7 @@ STUB
   # re-opened by name — which is the entire reason this mode is stdin-only.
   run bash -c "cat '$bundle' | bash '$peer_scripts/remote.sh' unlock encrypted --authenticated-bundle-stdin"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"imported 1 envelope(s); engine running (pid "* ]]
+  [[ "$output" == *"imported 1 envelope(s) ("*"); engine running (pid "* ]]
   # It must NOT have asked for, or accepted, a digest along the way.
   [[ "$output" != *"separate live channel"* ]]
   wait_for_file "$PEER_SKILL_DIR/run/remote-sync.encrypted.pid"
@@ -4523,7 +4523,7 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch nofeature
   [ "$status" -eq 0 ]
   grep -qF "cannot start from now (the server does not list roster-snapshot)" <<<"$output"
-  grep -qF "80 message(s)" <<<"$output"
+  grep -qF "73 message(s), 7 roster record(s)" <<<"$output"
   # The mode is still the one that was asked for, and the file says how it started.
   [ "$(head -n 1 "$(mode_file nofeature)")" = "fetch" ]
   [ "$(sed -n 2p "$(mode_file nofeature)")" = "full: the pull could not start from now" ]
@@ -4537,7 +4537,7 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch nosnapshot
   [ "$status" -eq 0 ]
   grep -qF "the server holds no roster snapshot yet" <<<"$output"
-  grep -qF "80 message(s)" <<<"$output"
+  grep -qF "73 message(s), 7 roster record(s)" <<<"$output"
 }
 
 @test "remote pull: --sync takes fetch or engine, and without it nothing is recorded" {

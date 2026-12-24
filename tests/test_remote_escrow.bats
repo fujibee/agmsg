@@ -1508,3 +1508,109 @@ team_stays_unregistered() {
   [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -eq 0 ]
   [ "$(grep -c 'AGE-SECRET-KEY' "$BATS_TEST_TMPDIR/out.txt")" -eq 0 ]
 }
+
+
+# --- what a connect leaves behind, and what a pull counts ----------------------
+
+# A first computer with two messages written BEFORE it connects, and a second one that pulls the team.
+# The server is the fixture, extended to hand back what was pushed to the pull fixture's team.
+two_computers() {  # [connect args...]; sets tid, leaves the server up
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  : > "$BATS_TEST_TMPDIR/empty.jsonl"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_PULL_FILE="$BATS_TEST_TMPDIR/empty.jsonl" \
+    MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_DEVICE_REPLACE=1
+}
+
+@test "connect by approval says how many earlier messages stay here, before it asks for approval" {
+  skip_if_no_age
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-2" >/dev/null
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "2 earlier message(s) of this team stay on this computer and are not sent"
+  has "$output" "run the same connect again with --with-history"
+  # before the approval: the line comes ahead of the prompt that waits for it
+  [ "$(printf '%s\n' "$output" | grep -n "earlier message" | head -1 | cut -d: -f1)" -lt "$(printf '%s\n' "$output" | grep -n "Waiting for approval" | head -1 | cut -d: -f1)" ]
+  stop_engine testteam
+}
+
+@test "connect by approval under a caller that gives its own guidance says they stay, and names no command" {
+  skip_if_no_age
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  two_computers
+  AGMSG_OPERATOR_GUIDANCE=caller run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "1 earlier message(s) of this team stay on this computer and are not sent"
+  lacks "$output" "--with-history"
+  stop_engine testteam
+}
+
+@test "connect by approval says nothing about earlier messages when there are none, or with --with-history" {
+  skip_if_no_age
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "earlier message(s)"
+  stop_engine testteam
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --with-history testteam
+  lacks "$output" "earlier message(s)"
+  stop_engine testteam
+}
+
+@test "second computer: messages sent after connecting arrive, and the counts tell messages from roster records" {
+  skip_if_no_age
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  bash "$SCRIPTS/send.sh" testteam alice alice "after-connect-1" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice alice "after-connect-2" >/dev/null
+  push_once; push_once
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
+  # the roster record is not a message: 2 messages, 1 roster record, in both lines
+  has "$output" "imported 3 envelope(s) (2 message(s), 1 roster record(s))"
+  has "$output" "(3 record(s) fetched and opened with the team key)."
+  run bash "$SCRIPTS/history.sh" cloned alice
+  has "$output" "after-connect-1"
+  has "$output" "after-connect-2"
+}
+
+@test "second computer: a team connected from now has only roster records to bring, and the counts say 0 messages" {
+  skip_if_no_age
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  push_once; push_once
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
+  has "$output" "imported 1 envelope(s) (0 message(s), 1 roster record(s))"
+  lacks "$output" "1 message(s)"
+  run bash "$SCRIPTS/history.sh" cloned alice
+  lacks "$output" "before-1"
+}
+
+@test "second computer: messages sent before connecting arrive when the connect asked for history" {
+  skip_if_no_age
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-2" >/dev/null
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --with-history testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  push_once; push_once
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
+  has "$output" "(2 message(s), 1 roster record(s))"
+  run bash "$SCRIPTS/history.sh" cloned alice
+  has "$output" "before-1"
+  has "$output" "before-2"
+}

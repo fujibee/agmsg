@@ -58,6 +58,8 @@ case "$op" in
              storage_sync_reprocess "$@" ;;
   history-position) command -v storage_sync_history_position >/dev/null 2>&1 || exit 14
                     storage_sync_history_position "$@" ;;
+  history-count) command -v storage_sync_history_count >/dev/null 2>&1 || exit 14
+                 storage_sync_history_count "$@" ;;
   history-bound) command -v storage_sync_history_bound >/dev/null 2>&1 || exit 14
                  storage_sync_history_bound "$@" ;;
   history-range) command -v storage_sync_history_range >/dev/null 2>&1 || exit 14
