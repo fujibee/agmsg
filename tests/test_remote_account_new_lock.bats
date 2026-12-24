@@ -60,11 +60,12 @@ teardown() {
   [[ "$output" != "" ]]
 }
 
-# The no-controlling-terminal path (hasControllingTty, called first in main() before anything is
-# posted or a browser opened) is covered at the unit level in account_key_new_lock_cli.test.mjs
-# with an injected opener, not here: a real `setsid`-detached run was verified by hand (both
-# plain and with HOME overridden, matching setup_test_env's own override) to refuse correctly
-# with the exact exit code and message outside this harness, but the same command run through
-# bats' own `run` in this environment consistently returns status 0 with no output at all --
-# bats' own process/job-control handling, not the CLI, swallowing a setsid-detached grandchild's
-# result. Chasing that further belongs to whoever owns the bats harness, not this PR.
+@test "account new-lock: with no controlling terminal, refuses before any request or browser open" {
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  mkdir -p "$(dirname "$AGMSG_KEY_FILE")"
+  node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  run perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!"; exec @ARGV' \
+    -- bash "$SCRIPTS/remote.sh" account new-lock testteam
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"needs a terminal"* ]]
+}

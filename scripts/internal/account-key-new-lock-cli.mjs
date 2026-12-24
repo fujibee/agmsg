@@ -40,7 +40,7 @@ function refuse(message) {
 //
 // Checked once, before the reset request is even sent (hasControllingTty), so a run with no
 // terminal refuses before anything is posted, a browser is opened, or a poll starts -- not only
-// at the moment the short code would otherwise be shown.
+// at the moment the confirmation would otherwise be shown.
 export function hasControllingTty({ openTty = openSync } = {}) {
   let fd;
   try {
@@ -57,7 +57,7 @@ async function confirmFromTty(promptText) {
   try {
     fd = openSync("/dev/tty", "r+");
   } catch {
-    throw new Error("this needs a terminal to confirm the short code; refusing to read from a pipe, a file, or an argument");
+    throw new Error("this needs a terminal to confirm; refusing to read from a pipe, a file, or an argument");
   }
   // Prompt AND the read go to the same terminal handle: writing the prompt to stderr instead
   // means a person whose stderr is redirected to a file sees nothing and the read waits forever.
@@ -91,11 +91,16 @@ export function resetUrlFor(pageUrl, requestId, nonceB64url) {
 // The CLI never builds the reset page's origin itself -- it comes back in the answer to the
 // reset request this device just signed (page_url), the same way remote.sh already treats a
 // device-flow answer's complete_uri: checked against the server it actually asked, never opened
-// on the strength of the field's mere presence. "Same server family" here means the hostname is
-// either identical to the api host this device is already talking to, or differs only in its
-// left-most label (api.agmsg.cloud / app.agmsg.cloud) while sharing every label after that --
-// not a suffix match against an arbitrary domain, which would accept any host ending the right
-// way. https only; no port or path games are allowed to change that.
+// on the strength of the field's mere presence. The exact rule (C8, agmsg-dev 7e648980):
+//   - https;
+//   - no port, no query, and no fragment of its own -- a page_url that already carries a
+//     fragment would push this module's own #r=...&n=... out of the page's reach;
+//   - a path of exactly /reset;
+//   - the hostname equal to the api host this device is already talking to, OR differing only
+//     in its left-most label (api.agmsg.cloud / app.agmsg.cloud) -- and ONLY when both hosts
+//     have at least three labels, so a two-label host (agmsg.example, or an attacker's
+//     other.example) is never treated as a sibling of another two-label host on the same TLD;
+//     with fewer than three labels on either side the hostname must match exactly.
 export function pageUrlIsTrusted(pageUrl, apiOrigin) {
   let page, api;
   try {
@@ -105,10 +110,13 @@ export function pageUrlIsTrusted(pageUrl, apiOrigin) {
     return false;
   }
   if (page.protocol !== "https:") return false;
+  if (page.port !== "") return false;
+  if (page.search !== "" || page.hash !== "") return false;
+  if (page.pathname !== "/reset") return false;
   if (page.hostname === api.hostname) return true;
   const pageLabels = page.hostname.split(".");
   const apiLabels = api.hostname.split(".");
-  if (pageLabels.length < 2 || apiLabels.length < 2) return false;
+  if (pageLabels.length < 3 || apiLabels.length < 3) return false;
   return pageLabels.slice(1).join(".") === apiLabels.slice(1).join(".");
 }
 
@@ -216,9 +224,9 @@ export async function main() {
             : "Could not open a browser automatically; rerun with --print-link to get the link.\n");
         }
       },
-      // The short code is not shown or compared: the HMAC binding, checked with the nonce only
-      // this device holds, already proves the page answering is the one this device opened.
-      confirmShortCode: () => confirmFromTty(
+      // No short code is shown or compared: the HMAC binding, checked with the nonce only this
+      // device holds, already proves the page answering is the one this device opened.
+      confirmNewLock: () => confirmFromTty(
         "This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "),
     });
   } catch (error) {

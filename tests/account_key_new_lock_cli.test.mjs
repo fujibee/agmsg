@@ -52,6 +52,24 @@ test("pageUrlIsTrusted: accepts a single-origin self-hosted server (page host eq
   assert.equal(pageUrlIsTrusted("https://agmsg.example.com/reset", "https://agmsg.example.com"), true);
 });
 
+test("pageUrlIsTrusted: with a two-label api host, the label swap is not allowed -- the host must match exactly", () => {
+  assert.equal(pageUrlIsTrusted("https://other.example/reset", "https://agmsg.example"), false);
+  assert.equal(pageUrlIsTrusted("https://evil.com/reset", "https://example.com"), false);
+  assert.equal(pageUrlIsTrusted("https://evil.cloud/reset", "https://agmsg.cloud"), false);
+});
+
+test("pageUrlIsTrusted: refuses a page_url carrying a port, a query, or a fragment of its own", () => {
+  assert.equal(pageUrlIsTrusted("https://api.agmsg.cloud:8443/reset", "https://api.agmsg.cloud"), false);
+  assert.equal(pageUrlIsTrusted("https://app.agmsg.cloud/reset?x=1", "https://api.agmsg.cloud"), false);
+  assert.equal(pageUrlIsTrusted("https://app.agmsg.cloud/reset#frag", "https://api.agmsg.cloud"), false);
+});
+
+test("pageUrlIsTrusted: refuses a page_url whose path is not exactly /reset", () => {
+  assert.equal(pageUrlIsTrusted("https://app.agmsg.cloud/anything", "https://api.agmsg.cloud"), false);
+  assert.equal(pageUrlIsTrusted("https://app.agmsg.cloud/reset/", "https://api.agmsg.cloud"), false);
+  assert.equal(pageUrlIsTrusted("https://app.agmsg.cloud/", "https://api.agmsg.cloud"), false);
+});
+
 test("openerArgvFor: win32 never goes through cmd, so a fragment's & cannot be parsed as a command separator", () => {
   const [cmd, args] = openerArgvFor("win32", "https://app.agmsg.cloud/reset#r=abc&n=def");
   assert.notEqual(cmd, "cmd");

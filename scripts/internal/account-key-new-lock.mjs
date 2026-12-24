@@ -10,15 +10,6 @@ import {
   changeCommitText, checkRekeyBind, resetRequestText, signChangeCommit, signResetRequest,
 } from "./account-key-rekey.mjs";
 
-// The fingerprint and short code shown to a person comparing the browser page against the
-// terminal: sha256 hex of the account_pub string, first 16 hex, shown in groups of four.
-export function accountKeyFingerprint(accountPub) {
-  return createHash("sha256").update(Buffer.from(accountPub, "utf8")).digest("hex").slice(0, 16);
-}
-export function accountKeyShortCode(accountPub) {
-  return accountKeyFingerprint(accountPub).match(/.{4}/gu).join("-");
-}
-
 export class NewLockRefused extends Error {
   constructor(code, message) {
     super(message);
@@ -42,15 +33,15 @@ const FINAL_POLL_REFUSALS = {
 //   this call), signPem (this device's own sign key), postJson(path, body) -> parsed JSON,
 //   getJson(path) -> parsed JSON (both throw on a non-2xx the same way the server's refusal
 //   should read), waitMs(ms) (overridable in tests so polling does not really sleep),
-//   pollIntervalMs, pollTimeoutMs, confirmShortCode(shortCode) -> boolean (the TTY y/N read;
-//   never called before the binding has been checked), openLink(link) -> void (the local
-//   browser open; always called, whether or not --print-link also prints it -- that's the
-//   caller's business), nonce/requestId/expiresAt/now are overridable only for deterministic
-//   tests.
+//   pollIntervalMs, pollTimeoutMs, confirmNewLock() -> boolean (the TTY y/N read, taken after
+//   the binding has already been checked against the nonce this device holds; never called
+//   before that), openLink(link) -> void (the local browser open; always called, whether or not
+//   --print-link also prints it -- that's the caller's business), nonce/requestId/expiresAt/now
+//   are overridable only for deterministic tests.
 export async function runNewLock(deps) {
   const {
     orgId, deviceId, oldVersion, signPem, postJson, getJson, waitMs,
-    pollIntervalMs = 2000, pollTimeoutMs = 600_000, confirmShortCode, openLink,
+    pollIntervalMs = 2000, pollTimeoutMs = 600_000, confirmNewLock, openLink,
     nonce = randomBytes(32), requestId = randomBytes(16).toString("hex"),
     now = () => Math.floor(Date.now() / 1000),
   } = deps;
@@ -109,13 +100,12 @@ export async function runNewLock(deps) {
     throw new NewLockRefused("unexpected_version", `expected version ${oldVersion + 1}, the server offered ${newVersion}; nothing was signed`);
   }
 
-  const shortCode = accountKeyShortCode(newPub);
-  const confirmed = await confirmShortCode(shortCode);
-  if (!confirmed) throw new NewLockRefused("not_confirmed", "the short code was not confirmed; nothing was signed");
+  const confirmed = await confirmNewLock();
+  if (!confirmed) throw new NewLockRefused("not_confirmed", "not confirmed; nothing was signed");
 
   const commitFields = { orgId, oldVersion, newVersion, newPub, deviceId };
   const commitSig = signChangeCommit(signPem, commitFields);
   await postJson(`/v1/account-key/rekey/${requestId}/commit`, { version: newVersion, new_pub: newPub, sig: commitSig });
 
-  return { version: newVersion, pub: newPub, shortCode };
+  return { version: newVersion, pub: newPub };
 }
