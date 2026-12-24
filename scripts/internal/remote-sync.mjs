@@ -88,6 +88,7 @@ function usage() {
   remote-sync.sh unblock-read --team NAME --member-id UUID
   remote-sync.sh set-endpoint --team NAME
   remote-sync.sh write-roster-snapshot --team NAME
+  remote-sync.sh unlock-catch-up --team NAME
 
 Run remote.sh connect first. The engine reads that team's connection binding
 directly; the remote-sync data plane carries no per-request credential — see
@@ -6111,6 +6112,109 @@ export async function pullBootstrap(args, dependencies = {}) {
   return result;
 }
 
+// `unlock`'s own half of the own-key `--sync fetch` gap `pullBootstrap` above
+// cannot close by itself: on a team that keeps its own key, the key is not
+// available at pull time, so that bootstrap starts from now WITHOUT the
+// roster or this member's own read position (see the `pending_key` branch
+// above). Once `unlock` has imported the key, this brings both in --
+// fetching the latest roster snapshot (now readable), seeding it the same
+// way a bootstrap would, and walking back only as far as this member's own
+// read position -- never replaying the older pages that `--sync fetch`
+// exists to skip.
+//
+// Idempotent and safe to run on a team whose roster was already seeded at
+// pull time (ordinary own-key pull with the key already installed, or a
+// repeat unlock): the seeded member_joined records reuse the same
+// deterministic mutation_id as a plain re-seed at the same sequence, and
+// `committedReadPosition`/`fetchDownToReadPosition` do nothing when this
+// member is already caught up.
+export async function unlockCatchUp(config, dependencies = {}) {
+  const publicCall = dependencies.publicCall ?? requestPublic;
+  const requestCall = dependencies.requestCall ?? request;
+  const driverCall = dependencies.driverCall ?? driver;
+  const rosterDriverCall = dependencies.rosterDriverCall ?? rosterDriver;
+  const localMemberIdsCall = dependencies.localMemberIdsCall ?? localMemberIds;
+  const committedReadPositionCall = dependencies.committedReadPositionCall ?? committedReadPosition;
+  const fetchDownToReadPositionCall = dependencies.fetchDownToReadPositionCall ?? fetchDownToReadPosition;
+  const eventCall = dependencies.eventCall ?? event;
+  const pageLimit = Math.min(Number(dependencies.pageLimit ?? 1000), 1000);
+
+  const snapshot = await publicCall(config, "/v1/roster-snapshot");
+  if (snapshot.sequence === null) {
+    return { type: "unlock_catch_up_result", roster_seeded: false,
+      reason: "the server holds no roster snapshot yet" };
+  }
+  // The snapshot's own key_id, read the same way `withSnapshotIdentity` reads
+  // it at pull time -- from the plaintext envelope metadata, before anything
+  // is decrypted -- so a snapshot sealed under a key this install does not
+  // (yet) have gets a stated reason instead of an opaque cipher error.
+  let keyId;
+  try {
+    keyId = JSON.parse(Buffer.from(snapshot.blob, "base64").toString("utf8"))?.key_id;
+  } catch {
+    throw new Error("the roster snapshot blob is not a sealed envelope");
+  }
+  const epochEntry = typeof keyId === "string" ?
+    ageHistory(config).find((entry) => entry.key_id === keyId) : null;
+  const identityFile = epochEntry ? config.age_v1?.identity_files?.[keyId] : null;
+  if (!identityFile) {
+    throw new Error("this team's key is still not installed for the roster snapshot's key_id");
+  }
+  const opened = await openSnapshotForSeed(config, snapshot, identityFile, epochEntry.recipients);
+  const seedSequence = await applySeededRoster(config, opened, rosterDriverCall);
+  const seededMemberIds = new Set(opened.members.map((member) => member.member_id));
+  await eventCall("unlock.catch_up.roster_snapshot_seeded", {
+    sequence: String(seedSequence), epoch: opened.epoch,
+  });
+
+  const known = await localMemberIdsCall(config);
+  const memberIds = known
+    ? new Set([...known.ids].filter((id) => !known.left.has(id)))
+    : new Set();
+  let readPosition = null;
+  if (memberIds.size > 0) {
+    try {
+      readPosition = await committedReadPositionCall(
+        config, memberIds, known, seededMemberIds, pageLimit, dependencies);
+    } catch (error) {
+      process.stderr.write(
+        `agmsg: could not check this member's read position after unlock (${error.message}); ` +
+        "the roster was brought in, but the unread gap could not be closed.\n");
+    }
+  }
+  if (readPosition !== null) {
+    const [bound] = await driverCall("history-bound", config, [], []);
+    if (bound?.type === "sync_history_bound") {
+      let top = BigInt(sequence(bound.transport_cursor, "transport cursor")) + 1n;
+      for (const held of [bound.held_low, bound.marker]) {
+        if (held === null || held === undefined) continue;
+        const value = BigInt(sequence(held, "held history sequence"));
+        if (value < top) top = value;
+      }
+      const capabilities = await requestCall(config, "/v1/capabilities");
+      const floor = BigInt(sequence(capabilities.min_available_seq, "min_available_seq"));
+      if (readPosition < floor) {
+        process.stderr.write(
+          `agmsg: this member's read position (${readPosition}) is below what the server still retains ` +
+          `(${floor}); the messages between them cannot be fetched.\n`);
+        readPosition = floor;
+      }
+      // Nothing to walk when this member's read position already reaches where
+      // this install's own cursor stands: calling `fetchDownToReadPositionCall`
+      // regardless would fetch one page it does not need, which is exactly the
+      // replay `--sync fetch` exists to avoid.
+      if (readPosition < top - 1n) {
+        await fetchDownToReadPositionCall(config, readPosition, pageLimit, dependencies);
+      }
+    }
+  }
+  const result = { type: "unlock_catch_up_result", roster_seeded: true,
+    sequence: String(seedSequence), epoch: opened.epoch,
+    read_position: readPosition === null ? null : String(readPosition) };
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return result;
+}
+
 // Resolve a team name to the teams carrying it. Like publicSnapshot this runs
 // before any config exists, so it validates its own answer rather than going
 // through the binding checks the rest of the client relies on.
@@ -6704,7 +6808,7 @@ async function main() {
   const args = options(rest);
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
-        "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint",
+        "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
         "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
     throw new Error(usage());
   }
@@ -6744,7 +6848,7 @@ async function main() {
   // on a team another machine has since rotated: it fetches the newer key from the
   // server's escrow and tries again, a bounded number of times, instead of ending.
   const scriptsRootForStart = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  const config = ["once", "read-flush", "unblock-read", "resync", "reprocess"].includes(command)
+  const config = ["once", "read-flush", "unblock-read", "resync", "reprocess", "unlock-catch-up"].includes(command)
     ? await loadConfig(team)
     : await loadConfigFetchingNewerKey(team, scriptsRootForStart);
   if (command === "unblock-read") {
@@ -6764,6 +6868,10 @@ async function main() {
       throw new Error("scope must be 'malformed' when given");
     }
     await reprocessCycle(config, limit, {}, args.scope ?? "");
+    return;
+  }
+  if (command === "unlock-catch-up") {
+    await unlockCatchUp(config);
     return;
   }
   if (command === "read-flush") {

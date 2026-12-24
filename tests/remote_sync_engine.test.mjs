@@ -53,6 +53,7 @@ import {
   nextLocalAgeSnapshot,
   plaintextWriteEligible,
   pullBootstrap,
+  unlockCatchUp,
   parseStrictJsonl,
   readStateCycle,
   unlistedReadMembers,
@@ -5450,6 +5451,137 @@ test("pull bootstrap in fetch mode starts from now on the snapshot's own sequenc
     eventCall: async () => {},
   });
   assert.equal(messagePaths.length, 0, "no message page was fetched before the key is available");
+});
+
+// `unlockCatchUp` is the other half of the fix above: once `unlock` has
+// imported the key, it brings in the roster `pullBootstrap` could not read
+// and closes this member's own read gap -- without replaying any page
+// beyond it. Unlike the `pending_key` test above, the key really is
+// installed here, so opening the snapshot goes all the way through real
+// age decryption (not stubbed), the same way "a fresh age-v1 connect"
+// above seals one.
+test("unlock catch-up seeds the roster from a real sealed snapshot and closes this member's read gap, without replaying past it", async (t) => {
+  if (!realAgeAvailable()) {
+    t.skip("age is not on PATH and AGMSG_AGE_BIN is not set");
+    return;
+  }
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const keyId = "epoch-initial";
+  const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+  const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+  const alice = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealRosterSnapshot({
+    teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+    maxBlobBytes: 1_048_576, protocolVersion: 1,
+    projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+  });
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-"));
+  const identityPath = join(root, "identity");
+  await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+  try {
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    const rosterInputs = [];
+    const committedReadPositionArgs = [];
+    const fetchDownCalls = [];
+    const result = await unlockCatchUp(unlockedConfig, {
+      publicCall: async (_cfg, path) => {
+        assert.equal(path, "/v1/roster-snapshot");
+        return { sequence: "20", epoch: 0, blob };
+      },
+      rosterDriverCall: async (operation, _cfg, input) => {
+        rosterInputs.push({ operation, input });
+        return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+      },
+      localMemberIdsCall: async () => ({
+        ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+      }),
+      committedReadPositionCall: async (_cfg, memberIds, _known, seededMemberIds) => {
+        committedReadPositionArgs.push({ memberIds: new Set(memberIds), seededMemberIds: new Set(seededMemberIds) });
+        return 15n;
+      },
+      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); },
+      driverCall: async (operation) => {
+        if (operation === "history-bound") {
+          return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
+        }
+        throw new Error(`unexpected driver call ${operation}`);
+      },
+      requestCall: async (_cfg, path) => {
+        assert.equal(path, "/v1/capabilities");
+        return { min_available_seq: "0" };
+      },
+      eventCall: async () => {},
+    });
+    assert.equal(rosterInputs.length, 1);
+    const seedCall = rosterInputs[0].input.filter((record) => record.type === "sync_pull_message");
+    assert.equal(seedCall.length, 1, "the real decrypted member was seeded");
+    assert.equal(seedCall[0].projection.member_id, alice.member_id);
+    assert.equal(committedReadPositionArgs.length, 1);
+    assert.ok(committedReadPositionArgs[0].memberIds.has(alice.member_id),
+      "the newly seeded member is among the members this member's read position is checked against");
+    assert.ok(committedReadPositionArgs[0].seededMemberIds.has(alice.member_id),
+      "the newly seeded member is walkable");
+    assert.deepEqual(fetchDownCalls, [15n], "the gap down to the read position is closed, once");
+    assert.equal(result.roster_seeded, true);
+    assert.equal(result.read_position, "15");
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("unlock catch-up does not replay anything when this member is already caught up to its own cursor", async (t) => {
+  if (!realAgeAvailable()) {
+    t.skip("age is not on PATH and AGMSG_AGE_BIN is not set");
+    return;
+  }
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const keyId = "epoch-initial";
+  const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+  const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+  const alice = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealRosterSnapshot({
+    teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+    maxBlobBytes: 1_048_576, protocolVersion: 1,
+    projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+  });
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-caught-up-"));
+  const identityPath = join(root, "identity");
+  await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+  try {
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    const fetchDownCalls = [];
+    const result = await unlockCatchUp(unlockedConfig, {
+      publicCall: async () => ({ sequence: "20", epoch: 0, blob }),
+      rosterDriverCall: async () => [{ type: "roster_sync_apply_outcome", status: "imported" }],
+      localMemberIdsCall: async () => ({
+        ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+      }),
+      // Already at the cursor the next line reports as this install's own --
+      // nothing to walk back for.
+      committedReadPositionCall: async () => 20n,
+      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); },
+      driverCall: async (operation) => {
+        if (operation === "history-bound") {
+          return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
+        }
+        throw new Error(`unexpected driver call ${operation}`);
+      },
+      requestCall: async () => ({ min_available_seq: "0" }),
+      eventCall: async () => {},
+    });
+    assert.deepEqual(fetchDownCalls, [], "already caught up: no page is fetched");
+    assert.equal(result.read_position, "20");
+  } finally {
+    await rm(root, { recursive: true });
+  }
 });
 
 test("pull bootstrap seeds from a roster snapshot even when retention has cut the mutation that is already in it", async () => {

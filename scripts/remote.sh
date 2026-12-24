@@ -3375,6 +3375,17 @@ EOF
   # A team that syncs on demand runs no engine, so there is nothing to restart
   # and nothing to wait for: the key is installed and the next fetch reads with it.
   if [ "$(_remote_team_sync_mode "$team")" = fetch ]; then
+    # `pull --sync fetch` on this team's own key could not read the roster or
+    # this member's read position before the key existed (see the no-replay
+    # fix in pullBootstrap): the key is installed now, so bring both in before
+    # calling this unlock done. No older pages are replayed beyond this
+    # member's own read position.
+    local catch_up_out
+    catch_up_out="$(bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team")" || {
+      echo "agmsg: the key is installed, but bringing in the roster and this member's read position failed; rerun 'remote-sync.sh unlock-catch-up --team $team' once the server is reachable" >&2
+      exit 1
+    }
+    [ -n "$catch_up_out" ] && printf '%s\n' "$catch_up_out"
     echo "Unlocked '$team': imported $imported envelope(s); this team syncs on demand, so no sync engine was started."
     echo "This team is now local and ready for normal use."
     [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
