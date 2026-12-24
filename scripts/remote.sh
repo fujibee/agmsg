@@ -2298,7 +2298,7 @@ _remote_adopt_registration() {
       if [ -n "$recovery" ]; then
         echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', but this connect asked for '$binding_cipher'. Refusing to record a profile the registration does not have: the other machines would get messages they cannot read, or plaintext would go to a team that encrypts. To connect it the way it is registered, $recovery." >&2
       else
-        echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', which this version does not know how to connect as (it understands 'none' and 'age-v1'). Refusing to record a profile the registration does not have. Update agmsg (npx agmsg@latest install --update), then re-run the same connect." >&2
+        echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', which this version does not know how to connect as (it understands 'none' and 'age-v1'). Refusing to record a profile the registration does not have. Update agmsg ($(bash "$SCRIPT_DIR/update-command.sh" --newest 2>/dev/null || echo 'see the update command in the agmsg skill')), then re-run the same connect." >&2
       fi
       rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
       return 1

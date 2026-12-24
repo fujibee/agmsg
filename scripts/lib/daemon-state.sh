@@ -215,7 +215,7 @@ agmsg_daemon_recovery_text() {
       # disagree -- restarting with the same files only fails again.
       # shellcheck source=update-command.sh
       . "$_AGMSG_DAEMON_ROOT/scripts/lib/update-command.sh" 2>/dev/null || true
-      printf ' Run install.sh --update (or %s), then agmsg daemon start.' "$(agmsg_update_command "$_AGMSG_DAEMON_ROOT" 2>/dev/null || echo 'npx -y agmsg@latest install --update')" ;;
+      printf ' Run install.sh --update (or %s), then agmsg daemon start.' "$(agmsg_update_command "$_AGMSG_DAEMON_ROOT" 2>/dev/null || echo 'install.sh --update')" ;;
     *Node*|*node*)
       printf ' Run agmsg daemon start (recommended), or agmsg daemon disable and restart your Codex sessions. Install Node >= 22.13.0 from https://nodejs.org/en/download, then run agmsg daemon enable.' ;;
     *)
