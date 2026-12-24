@@ -279,7 +279,7 @@ test('sync status shows a next try only while the supervisor waits to start the 
 // are what a test says they are: the stub reader answers from run/h-desired and run/h-health, and
 // the stub `daemon.sh start` records the call and (unless told to fail) writes a fresh state file
 // the way a starting agmsgd would for the team.
-function health(t, mode, { desired, healthy, startFails = false }) {
+function health(t, mode, { desired, healthy, startFails = false, lateState = false }) {
   const root = install(t, mode);
   writeFileSync(path.join(root, 'run', 'h-desired'), desired);
   writeFileSync(path.join(root, 'run', 'h-health'), healthy);
@@ -288,6 +288,7 @@ function health(t, mode, { desired, healthy, startFails = false }) {
   const stateJson = JSON.stringify({ type: 'sync_supervisor_state', team: 'alpha', state: 'running', reason: '', pid: 4242, supervisor_pid: process.pid, restarts: 1, failures: 0, next_retry_at: null, last_progress_at: null });
   writeFileSync(path.join(root, 'scripts', 'daemon.sh'), startFails
     ? 'echo "no usable Node found" >&2\necho start >> "$(dirname "$0")/../run/daemon-start.log"\nexit 1\n'
+    : lateState ? `echo start >> "$(dirname "$0")/../run/daemon-start.log"\nR="$(dirname "$0")/../run"\nmkdir -p "$R/sync-supervisor"\n( sleep 2; printf '%s\\n' '${stateJson.replace('}', ',"updated_at":"NOW"}')}' | sed "s/NOW/$(date -u +%Y-%m-%dT%H:%M:%S.000Z)/" > "$R/sync-supervisor/alpha.json" ) >/dev/null 2>&1 &\n`
     : `echo start >> "$(dirname "$0")/../run/daemon-start.log"\nmkdir -p "$(dirname "$0")/../run/sync-supervisor"\nprintf '%s\\n' '${stateJson.replace('}', ',"updated_at":"NOW"}')}' | sed "s/NOW/$(date -u +%Y-%m-%dT%H:%M:%S.000Z)/" > "$(dirname "$0")/../run/sync-supervisor/alpha.json"\n`);
   return root;
 }
@@ -413,4 +414,55 @@ test('a restart request an earlier agmsgd already served is not treated as a new
   await supervisor.pollOnce();
   // the served request is not new: the first start is the ordinary one and the failure count is not wiped
   assert.equal(JSON.parse(readFileSync(path.join(root, 'run', 'sync-supervisor', 'alpha.json'), 'utf8')).restart_served, served);
+});
+
+test('sync start: agmsgd started but not yet reporting is waited for (bounded), then the team is reported', (t) => {
+  const root = health(t, 'agmsgd', { desired: 'on', healthy: 'stopped', lateState: true });
+  const out = remote(root, 'start', 'alpha');
+  assert.equal(out.status, 0, out.stdout + out.stderr);
+  assert.equal(daemonStarts(root), 1);
+  assert.match(out.stdout, /running under agmsgd/);
+});
+
+test('sync restart: down starts agmsgd and waits; up goes through agmsgd; off replaces the directly started engine as in 1.9', async (t) => {
+  const down = health(t, 'agmsgd', { desired: 'on', healthy: 'stopped', lateState: true });
+  const out = remote(down, 'restart', 'alpha');
+  assert.equal(daemonStarts(down), 1);
+  assert.doesNotMatch(out.stderr, /not running/);
+  const up = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
+  writeState(up);
+  assert.equal(daemonStarts(up), 0);
+  remote(up, 'restart', 'alpha');
+  assert.equal(daemonStarts(up), 0);
+  const off = health(t, 'agmsgd', { desired: 'off', healthy: 'stopped' });
+  const child = foreignEngine(t, off);
+  const result = remote(off, 'restart', 'alpha');
+  assert.equal(daemonStarts(off), 0, 'agmsgd is not turned on for the user');
+  assert.match(result.stderr, /agmsgd is turned off here/);
+  assert.ok(await gone(child.pid), 'the directly started engine was ended (and the 1.9 start path ran)');
+});
+
+test('the on/off setting could not be read: agmsgd is tried first and the line says so', (t) => {
+  const root = health(t, 'agmsgd', { desired: 'unknown', healthy: 'stopped' });
+  const out = remote(root, 'start', 'alpha');
+  assert.match(out.stderr, /could not read whether agmsgd is turned on/);
+  assert.equal(daemonStarts(root), 1);
+});
+
+test('status with three connected teams starts one node process in agmsgd mode and none in standalone', (t) => {
+  for (const [mode, expected] of [['agmsgd', 1], ['standalone', 0]]) {
+    const root = health(t, mode, { desired: 'on', healthy: 'ready' });
+    for (const name of ['beta', 'gamma']) {
+      mkdirSync(path.join(root, 'teams', name), { recursive: true });
+      writeFileSync(path.join(root, 'teams', name, 'config.json'), JSON.stringify({ name, remote_binding: { endpoint: ENDPOINT, connected_at: '2026-11-30T00:00:00Z', disconnected_at: null } }));
+    }
+    writeState(root);
+    const bin = mkdtempSync(path.join(tmpdir(), 'agmsg-nodestub-'));
+    t.after(() => rmSync(bin, { recursive: true, force: true }));
+    const log = path.join(bin, 'starts.log');
+    writeFileSync(path.join(bin, 'node'), `#!/bin/bash\nfor a in "$@"; do case "$a" in *sync-view.mjs) echo start >> "${log}" ;; esac; done\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
+    spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'status'], { env: cleanEnv({ PATH: `${bin}:${process.env.PATH}`, AGMSG_NODE: path.join(bin, 'node') }), encoding: 'utf8' });
+    const starts = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').length : 0;
+    assert.equal(starts, expected, `${mode}: sync-view.mjs starts`);
+  }
 });

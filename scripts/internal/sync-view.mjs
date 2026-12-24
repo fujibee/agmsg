@@ -95,7 +95,7 @@ function allRows() {
 }
 
 async function main() {
-  const [action, team] = process.argv.slice(2);
+  const [action, team, flag] = process.argv.slice(2);
   if (action === "all") { const rows = allRows(); if (rows.length) process.stdout.write(`${rows.join("\n")}\n`); return 0; }
   if (!["status", "json", "start", "stop", "restart"].includes(action) || !NAME.test(team ?? "")) {
     process.stderr.write("usage: sync-view.mjs status|json|start|stop|restart <team>\n");
@@ -103,7 +103,13 @@ async function main() {
   }
   const holdPath = supervisorHoldPath(installRoot, team);
   const restartPath = supervisorRestartPath(installRoot, team);
-  const running = agmsgdRunning(team);
+  let running = agmsgdRunning(team);
+  // Right after `daemon.sh start` succeeded agmsgd has not published its first state yet: wait
+  // for it, a bounded time, instead of reporting it down.
+  if (!running && flag === "--after-daemon-start" && (action === "start" || action === "restart")) {
+    const end = Date.now() + 15_000;
+    while (!running && Date.now() < end) { await pause(500); running = agmsgdRunning(team); }
+  }
   const state = readJson(supervisorStatePath(installRoot, team));
   if (action === "json") {
     // The engine fields of `remote.sh status --json` under agmsgd mode, from the same state
