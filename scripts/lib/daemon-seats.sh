@@ -7,6 +7,8 @@ _AGMSG_DAEMON_SEATS_SH=1
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/instance-id.sh"
 # shellcheck disable=SC1091
 source "$SKILL_DIR/scripts/lib/role-session.sh"
+# shellcheck disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sqlite-output.sh"
 
 # What the running agmsgd last observed about the Codex seats. It keeps that in
 # memory only, so it is asked (one node process per report) rather than read
@@ -25,7 +27,7 @@ _agmsg_daemon_seats_fetch() {
   if declare -F _resolve_node >/dev/null 2>&1; then
     node_path="$(_resolve_node 2>/dev/null || true)"
   else
-    node_path="$(sqlite3 -readonly -cmd '.timeout 100' "$SKILL_DIR/run/install.db" 'SELECT node_path FROM meta;' 2>/dev/null)" || node_path=""
+    node_path="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' "$SKILL_DIR/run/install.db" 'SELECT node_path FROM meta;')" || node_path=""
     if [ -z "$node_path" ] || [ ! -x "$node_path" ]; then
       if declare -F agmsg_resolve_node >/dev/null 2>&1; then node_path="$(agmsg_resolve_node 2>/dev/null || true)"; else node_path="$(command -v node 2>/dev/null || true)"; fi
     fi
@@ -167,11 +169,11 @@ agmsg_daemon_seat_report() {
       local thread_sql
       thread_sql="$(printf '%s' "${AGMSG_ROLE_SESSION_UUID:-}" | LC_ALL=C sed "s/'/''/g")"
       cached="$(_agmsg_daemon_seat_reason "[\"$team\",\"$agent\"]" "${AGMSG_ROLE_SESSION_UUID:-}")"
-      pending="$(sqlite3 -readonly -cmd '.timeout 100' "$SKILL_DIR/run/install.db" "SELECT count(*) FROM beta_codex_queue WHERE seat=json_array('$key','$agent_sql') AND state='pending';" 2>/dev/null)" || pending=0
+      pending="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' "$SKILL_DIR/run/install.db" "SELECT count(*) FROM beta_codex_queue WHERE seat=json_array('$key','$agent_sql') AND state='pending';")" || pending=0
       # Ask for a refresh only on evidence about the current destination: the
       # newest notice attempt for this seat and thread expired unconfirmed. An
       # attempt for another conversation says nothing about the recorded one.
-      latest="$(sqlite3 -readonly -cmd '.timeout 100' "$SKILL_DIR/run/install.db" "SELECT state FROM beta_codex_queue WHERE seat=json_array('$key','$agent_sql') AND thread='$thread_sql' ORDER BY id DESC LIMIT 1;" 2>/dev/null)" || latest=""
+      latest="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' "$SKILL_DIR/run/install.db" "SELECT state FROM beta_codex_queue WHERE seat=json_array('$key','$agent_sql') AND thread='$thread_sql' ORDER BY id DESC LIMIT 1;")" || latest=""
       if [ "$record_status" = 'destination recorded' ] && [ "$latest" = expired ]; then
         record_status="destination recorded; the last notice was not delivered. In Codex, run $recovery to refresh the destination"
       fi
