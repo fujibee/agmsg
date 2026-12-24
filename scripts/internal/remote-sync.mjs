@@ -15,10 +15,10 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync
   rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { ageMode, jsDecrypt } from "./age-lib.mjs";
+import { ageMode, jsDecrypt, jsEncrypt } from "./age-lib.mjs";
 import { ageExecutableVersion, CipherStateError, decryptConcurrency, openEnvelope,
   openRosterSnapshot, readNativeAgeIdentity, sealRosterSnapshot } from "./sync-cipher.mjs";
-import { nonceFromRefusal, retryAfterOf, signEpoch, tokenFor } from "./device-token.mjs";
+import { epochV2SignedText, nonceFromRefusal, retryAfterOf, signEpoch, signEpochText, tokenFor } from "./device-token.mjs";
 import { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
 import { MEMBER_JOINED_KIND, STORAGE_ROSTER_KINDS } from "./wire-kinds.mjs";
 export { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
@@ -2144,6 +2144,11 @@ export async function request(config, path, init = {}) {
   return send(config, path, init);
 }
 
+// An authenticated read whose answer has no team binding (the account key, a team's device list).
+export async function requestUnbound(config, path, init = {}) {
+  return send(config, path, { ...init, unbound: true });
+}
+
 // The pull routes take the same credential as every other route on a server
 // that issues one; on a server that does not (the open profile) there is no
 // device for it and nothing is sent.
@@ -2250,7 +2255,10 @@ function intermediaryFailure(response, json = null) {
   return error;
 }
 
-async function sendOnce(config, path, init, authHeaders) {
+async function sendOnce(config, path, rawInit, authHeaders) {
+  // `unbound`: the answer is not about one team's stream (an account key, a device list), so it
+  // carries no server/team binding to check. Everything else about the request is the same.
+  const { unbound = false, ...init } = rawInit;
   const headers = {
     ...init.headers,
     "Agmsg-Protocol-Version": PROTOCOL,
@@ -2316,7 +2324,7 @@ async function sendOnce(config, path, init, authHeaders) {
     if (response.status === 429) error.retryAfterS = retryAfterOf(response.headers, body);
     throw error;
   }
-  validateBinding(config, body);
+  if (!unbound) validateBinding(config, body);
   return body;
 }
 
@@ -6618,6 +6626,130 @@ export async function setEndpoint(args) {
 
 const AGE_SECRET_KEY_LINE = /^AGE-SECRET-KEY-[0-9A-Z]+$/u;
 
+// ---- v2 registration: the epoch's key sealed to the account key and to every live device ----
+//
+// The body carries NO readable key. The same cumulative handoff document (epochs 1..N, the one
+// escrowOpenBundle opens) is sealed once to the account public key and once to each live device of
+// the team, in this process. The answers of GET /v1/account/key and GET /v1/teams/<id>/devices
+// decide who the seals are for; the server only stores them.
+
+const ACCOUNT_PUB_RE = /^age1[0-9a-z]{58}$/u;
+const DEVICE_ID_RE = /^dev_[A-Za-z0-9_-]{1,64}$/u;
+const MAX_DEVICES = 256;
+
+// null when the account has no key yet (the first approval is not done: today's body stays).
+export async function readAccountKey(binding, get = (path) => requestUnbound(binding, path, { method: "GET" })) {
+  let body;
+  try { body = await get("/v1/account/key"); } catch (error) {
+    if (error?.status === 404 && errorCode(error.body) === "no_account_key") return null;
+    throw error;
+  }
+  if (!Number.isInteger(body?.account_key_version) || body.account_key_version < 1 ||
+      typeof body.account_pub !== "string" || !ACCOUNT_PUB_RE.test(body.account_pub)) {
+    throw new Error("the account key the server sent is not in the expected form; nothing was sent");
+  }
+  return { version: body.account_key_version, pub: body.account_pub };
+}
+
+// The live devices of the team (state ok), the calling device included.
+export async function readTeamDevices(binding, get = (path) => requestUnbound(binding, path, { method: "GET" })) {
+  const body = await get(`/v1/teams/${encodeURIComponent(binding.remote_team_id)}/devices`);
+  if (!Array.isArray(body?.devices) || body.devices.length > MAX_DEVICES) {
+    throw new Error("the device list the server sent is not in the expected form; nothing was sent");
+  }
+  const seen = new Set();
+  const live = [];
+  for (const device of body.devices) {
+    if (typeof device?.device_id !== "string" || !DEVICE_ID_RE.test(device.device_id) ||
+        typeof device.recipient !== "string" || !ACCOUNT_PUB_RE.test(device.recipient)) {
+      throw new Error("the device list the server sent is not in the expected form; nothing was sent");
+    }
+    if (device.state !== "ok" || seen.has(device.device_id)) continue;
+    seen.add(device.device_id);
+    live.push({ device_id: device.device_id, recipient: device.recipient });
+  }
+  if (live.length === 0) throw new Error("the server lists no live device for this team; nothing was sent");
+  return live;
+}
+
+async function sealTo(recipient, plaintext) {
+  if (ageMode() === "js") return jsEncrypt([recipient], plaintext);
+  const age = process.env.AGMSG_AGE_BIN || "age";
+  const sealed = spawnSync(age, ["--recipient", recipient], { input: Buffer.from(plaintext), maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+  if (sealed.error || sealed.status !== 0) throw new Error("the team key could not be sealed for the server; nothing was sent");
+  return sealed.stdout;
+}
+
+// Pure but for the injected seal and signature: the vectors file drives this with fixed ones.
+//   chain       the snapshots this machine holds, oldest first (index i is epoch i + 1)
+//   identities  key_id -> the age identity text
+export async function buildEscrowBodyV2({ chain, epoch, identities, account, devices, teamId,
+  seal = sealTo, signText }) {
+  if (!Number.isInteger(epoch) || epoch < 1) throw new Error("the epoch is not valid");
+  for (let number = 1; number < epoch; number += 1) {
+    if (!chain[number - 1] || chain[number - 1].epoch_revision !== String(number - 1)) {
+      throw new Error(`this machine does not hold epoch ${number} of the team, so it cannot register epoch ${epoch}; ` +
+        "another computer of the team that holds every epoch can rotate");
+    }
+  }
+  const snapshot = chain[epoch - 1];
+  if (!snapshot || snapshot.epoch_revision !== String(epoch - 1)) throw new Error(`this machine holds no epoch ${epoch} for the team`);
+  const snapshots = chain.slice(0, epoch);
+  const entries = [];
+  const seenKeys = new Set();
+  for (const item of snapshot.history) {
+    if (seenKeys.has(item.key_id)) continue;
+    seenKeys.add(item.key_id);
+    const identity = identities[item.key_id];
+    if (typeof identity !== "string" || !AGE_SECRET_KEY_LINE.test(identity)) throw new Error(`the local key for ${item.key_id} is missing or not an age identity`);
+    entries.push({ key_id: item.key_id, identity });
+  }
+  const plaintext = canonicalJson({ format_version: 1, type: "agmsg_age_v1_handoff", snapshots, identities: entries });
+  const epochs = Array.from({ length: epoch }, (_, index) => index + 1);
+  const last = snapshot.history.at(-1);
+  const snapshotBytes = Buffer.from(canonicalJson(snapshot), "utf8");
+  const accountSealed = Buffer.from(await seal(account.pub, plaintext));
+  const copies = [];
+  for (const device of devices) {
+    copies.push({ device_id: device.device_id, recipient: device.recipient,
+      sealed_b64: Buffer.from(await seal(device.recipient, plaintext)).toString("base64"), epochs });
+  }
+  const body = {
+    v: 2, epoch, key_id: last.key_id, recipient: last.recipients?.[0],
+    snapshot_b64: snapshotBytes.toString("base64"),
+    sig: signText(epochV2SignedText(teamId, epoch, last.key_id, snapshotBytes, account.version, accountSealed)),
+    account: { account_key_version: account.version, account_pub: account.pub, sealed_b64: accountSealed.toString("base64"), epochs },
+    device_copies: copies,
+    account_sig: null,
+  };
+  const text = canonicalJson(body);
+  if (text.includes("AGE-SECRET-KEY") || "identity" in body) throw new Error("the registration body would carry a readable key; nothing was sent");
+  return { body, text };
+}
+
+// The v2 body for a team whose account has a key; null when it has none (today's body then).
+async function escrowEpochBodyV2(args, team, epoch) {
+  const binding = await readConnectedBinding(team);
+  const account = await readAccountKey(binding);
+  if (account === null) return null;
+  const devices = await readTeamDevices(binding);
+  const chain = await localSnapshotChain(team);
+  const identities = {};
+  for (const item of (chain[epoch - 1]?.history ?? [])) {
+    if (identities[item.key_id] !== undefined) continue;
+    const text = await readFile(replacementIdentityPath(team, item.key_id), "utf8").catch(() => "");
+    const lines = text.split("\n").map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
+    if (lines.length === 1) identities[item.key_id] = lines[0];
+  }
+  const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installDir) throw new Error("sync connection root is unavailable");
+  const { text } = await buildEscrowBodyV2({
+    chain, epoch, identities, account, devices, teamId: args["team-id"],
+    signText: (signed) => signEpochText(installDir, signed),
+  });
+  return text;
+}
+
 // The body of POST <address>/v1/keys/epochs. It carries the epoch's private
 // identity, so it goes to stdout for a 0600 file and nowhere else.
 export async function escrowEpochBody(args) {
@@ -6648,6 +6780,11 @@ export async function escrowEpochBody(args) {
     // ever reading the body that holds the private key.
     process.stdout.write(`${canonicalJson({ key_id: keyId, recipient })}\n`);
     return;
+  }
+  if (args.team !== undefined && args["team-id"] !== undefined) {
+    // A team whose account has a key registers with the v2 body (no readable key in it).
+    const v2 = await escrowEpochBodyV2(args, requireName(args.team, "team"), epoch);
+    if (v2 !== null) { process.stdout.write(`${v2}\n`); return; }
   }
   const identityLines = (await readFile(resolve(identityPath), "utf8")).split("\n")
     .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));

@@ -305,6 +305,21 @@ export function signEpoch(installDir, teamId, epoch, keyId, snapshotBytes) {
   return signBytes(installDir, `agmsg-epoch-v1\n${teamId}\n${epoch}\n${keyId}\n${digest}`);
 }
 
+// The v2 registration signs the epoch together with the account seal and the key version it was
+// made for, so a stored body cannot be re-paired with another seal. Seven lines, LF only, no
+// trailing newline; both hashes are lowercase hex over DECODED bytes.
+export function epochV2SignedText(teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes) {
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  return ["agmsg-epoch-v2", teamId, String(epoch), keyId, sha(snapshotBytes), String(accountKeyVersion), sha(accountSealBytes)].join("\n");
+}
+
+// Signs an already-built v2 text (the builder makes the text; tests inject a fixed key instead).
+export function signEpochText(installDir, text) { return signBytes(installDir, text); }
+
+export function signEpochV2(installDir, teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes) {
+  return signBytes(installDir, epochV2SignedText(teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes));
+}
+
 function readCache(p, audience, deviceId) {
   try {
     const cache = JSON.parse(readFileSync(p.tokenFor(audience), "utf8"));
