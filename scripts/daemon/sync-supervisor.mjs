@@ -662,12 +662,20 @@ export function createSyncSupervisor({
       if (!stopping) setState(entry, "stopped", "stopped by agmsgd");
       return;
     }
-    // 0: done. 3: done, something is still queued for the next round trip. 75: a
-    // send or inbox is fetching right now. None of these is a failure.
-    if (code === 0 || code === 3 || code === 75) {
+    // 0: done. 3: done, something is still queued for the next round trip. 13:
+    // done, but a roster/read-position gap owed since unlock on an own-key team
+    // is still not confirmed closed (scripts/remote.sh cmd_fetch) -- the round
+    // trip itself delivered whatever is new, so this advances progress exactly
+    // like 0/3, not a failure; only the "nothing queued" claim it would make at
+    // 0 is replaced by naming what is still owed. 75: a send or inbox is
+    // fetching right now. None of these is a failure.
+    if (code === 0 || code === 3 || code === 13 || code === 75) {
       entry.failures = 0;
       if (code !== 75) entry.lastProgressAt = iso(now());
-      entry.state = "waiting"; entry.reason = code === 3 ? "something is still queued for the next round trip" : "";
+      entry.state = "waiting";
+      entry.reason = code === 3 ? "something is still queued for the next round trip"
+        : code === 13 ? "the roster and read position from before unlock are still owed"
+        : "";
       persist(entry, true);
       return;
     }

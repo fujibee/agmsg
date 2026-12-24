@@ -6530,17 +6530,6 @@ cmd_fetch() {
   fi
   bash "$SCRIPT_DIR/remote-sync.sh" once --team "$team" ${bound:+--max-seconds "$bound"} >"$out" 2>>"$err" || rc=$?
 
-  if [ "$rc" -eq 0 ] && [ "$catch_up_still_owed" -eq 1 ]; then
-    # The round trip itself went fine, but the roster/read-position gap from
-    # before unlock is still not confirmed closed: this fetch delivered
-    # whatever is NEW, but cannot say there is "nothing queued" overall, since
-    # that older gap was never actually checked. entry.sh/inbox.sh already
-    # read a non-ok, non-local ENTRY_STATE's reason instead of asserting
-    # "nothing new" (see AGMSG_INBOX_SKIP_FETCH_NOTE in entry-lookup.sh); rc
-    # 13 is mapped there to the same "unfinished" state rc 14 already uses.
-    rc=13
-  fi
-
   if [ "$rc" -ne 0 ]; then
     reason=""
     while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || reason="$line"; done < "$err"
@@ -6558,8 +6547,7 @@ cmd_fetch() {
     case "$reason" in *agsy_*) reason="${reason%%agsy_*}(address withheld)" ;; esac
     echo "agmsg: fetch of team '$team' failed: $reason" >&2
     # 14: past --bound. 12: the team has no sync configuration yet (a supervisor reads that as awaiting_unlock).
-    # 13: the round trip itself was fine, but a roster/read-position gap owed since unlock is still not closed.
-    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ] || [ "$rc" -eq 13 ]; then exit "$rc"; fi
+    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ]; then exit "$rc"; fi
     exit 1
   fi
   line=""
@@ -6581,6 +6569,18 @@ cmd_fetch() {
   if [ "$unsent" -gt 0 ] || [ "$more" = true ]; then
     echo "agmsg: team '$team' fetched $pulled message(s); sent $sent, $unsent still queued for the next round trip" >&2
     exit 3
+  fi
+  # The round trip itself went fine -- say so, with the real counts, the same
+  # as any other clean fetch -- but when the roster/read-position gap from
+  # before unlock is still not confirmed closed, this is not the same as
+  # "nothing queued" overall: that older gap was never actually checked. Exit
+  # 13 instead of 0 says exactly that to every caller (entry-lookup.sh maps it
+  # to the same "unfinished" state rc 14 already uses; sync-supervisor.mjs and
+  # dots-wake.sh read it as "done, with a note" rather than "failed" or
+  # "not fetched yet" -- see their own comments at the rc-13 branch).
+  if [ "$catch_up_still_owed" -eq 1 ]; then
+    echo "Fetched team '$team': sent $sent, received $pulled message(s), queued here: 0 -- the roster/read-position gap from before unlock is still owed." >&2
+    exit 13
   fi
   echo "Fetched team '$team': sent $sent, received $pulled message(s), queued here: 0."
 }

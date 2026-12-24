@@ -3328,7 +3328,13 @@ PY_BIND
   # not" -- collapsing this to exit 1 is the bug this test pins.
   [ "$status" -eq 13 ]
   [ -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
-  refute grep -qF "queued here: 0" <<<"$output"
+  # The round trip genuinely ran: its real counts are said, the same as any
+  # other clean fetch -- a failed round trip never prints them, so this is
+  # the proof that "once" was not skipped. Only the single word "failed"
+  # must not describe it: that word is reserved for the round trip itself
+  # failing, a different fact from a gap still being owed.
+  grep -qE "Fetched team 'testteam': sent [0-9]+, received [0-9]+ message\(s\)" <<<"$output"
+  refute grep -qF "failed" <<<"$output"
 
   # Nothing armed this time: the SAME team's next fetch, not a special
   # command, is what finally closes the gap -- proving the round trip above
