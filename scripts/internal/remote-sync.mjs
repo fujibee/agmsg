@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { ageMode, jsDecrypt, jsEncrypt } from "./age-lib.mjs";
 import { ageExecutableVersion, CipherStateError, decryptConcurrency, openEnvelope,
   openRosterSnapshot, readNativeAgeIdentity, sealRosterSnapshot } from "./sync-cipher.mjs";
-import { epochV2SignedText, nonceFromRefusal, retryAfterOf, signEpoch, signEpochText, tokenFor } from "./device-token.mjs";
+import { apiOriginOf, epochV2SignedText, nonceFromRefusal, retryAfterOf, signEpoch, signEpochText, tokenFor } from "./device-token.mjs";
 import { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
 import { MEMBER_JOINED_KIND, STORAGE_ROSTER_KINDS } from "./wire-kinds.mjs";
 export { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
@@ -6637,11 +6637,13 @@ const ACCOUNT_PUB_RE = /^age1[0-9a-z]{58}$/u;
 const DEVICE_ID_RE = /^dev_[A-Za-z0-9_-]{1,64}$/u;
 const MAX_DEVICES = 256;
 
-// null when the account has no key yet (the first approval is not done: today's body stays).
+// null when the account has no key yet or the server has no such route (today's body stays).
 export async function readAccountKey(binding, get = (path) => requestUnbound(binding, path, { method: "GET" })) {
   let body;
   try { body = await get("/v1/account/key"); } catch (error) {
-    if (error?.status === 404 && errorCode(error.body) === "no_account_key") return null;
+    // 404: no key yet (no_account_key), or a server without the route (an older or self-hosted
+    // escrow server): today's v1 registration then. Any other failure is a stop, never a v1 fallback.
+    if (error?.status === 404 || error?.httpStatus === 404) return null;
     throw error;
   }
   if (!Number.isInteger(body?.account_key_version) || body.account_key_version < 1 ||
@@ -6730,12 +6732,11 @@ export async function buildEscrowBodyV2({ chain, epoch, identities, account, dev
 // The v2 body for a team whose account has a key; null when it has none (today's body then).
 async function escrowEpochBodyV2(args, team, epoch) {
   const stored = await readConnectedBinding(team);
-  const binding = { server_url: stored.endpoint, remote_team_id: stored.remote_team_id, server_instance_id: stored.server_instance_id };
-  // Only a server that lists `account-key` in its health features has the account routes. An older
-  // or self-hosted escrow server does not, and keeps today's v1 registration; a server that lists
-  // it and then fails a read is a stated stop, never read as "no key".
-  const advertised = await health(binding.server_url, binding.remote_team_id);
-  if (!Array.isArray(advertised?.features) || !advertised.features.includes("account-key")) return null;
+  // The account key and the device list are served by the api (app) host, not the data plane.
+  const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installRoot) throw new Error("sync connection root is unavailable");
+  const binding = { server_url: apiOriginOf(installRoot, stored.endpoint), remote_team_id: stored.remote_team_id,
+    server_instance_id: stored.server_instance_id };
   const account = await readAccountKey(binding);
   if (account === null) return null;
   const devices = await readTeamDevices(binding);

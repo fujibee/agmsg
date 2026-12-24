@@ -92,7 +92,7 @@ ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 
 #   {"account_pub","version","devices":[{device_id,recipient,state}],"change_after":n,"devices_next":[...]}
 # The first `change_after` v2 registrations are answered 409 devices_changed and the device list
 # then becomes devices_next. Recorded v2 bodies are read at GET /_test/account-posts.
-ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": ""}
+ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": "", "read": ""}
 # MOCK_HEALTH_FAIL_AFTER=<n>: every curl health probe after the n-th is a 503.
 HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
 # MOCK_SYNC_HEALTH_FAIL_FIRST=<n>: the first n health checks made by the sync code
@@ -689,6 +689,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/_test/account-posts":
             self._send_json(200, {"posts": ACCOUNT["posts"]})
             return
+        if self.path == "/v1/account/key" and ACCOUNT["read"] == "absent":
+            self._send_json(404, {"error": {"code": "not_found"}})
+            return
+        if self.path == "/v1/account/key" and ACCOUNT["read"] == "fail":
+            self._send_json(500, {"error": {"code": "internal_error"}})
+            return
         if self.path == "/v1/account/key":
             if not ACCOUNT["set"]:
                 self._send_json(404, {"error": "no_account_key"})
@@ -1216,7 +1222,8 @@ class Handler(BaseHTTPRequestHandler):
             cfg = json.loads(raw)
             ACCOUNT.update({"set": True, "account_pub": cfg["account_pub"], "version": cfg.get("version", 1),
                             "devices": cfg["devices"], "change_after": cfg.get("change_after", 0),
-                            "devices_next": cfg.get("devices_next", []), "posts": [], "refuse": cfg.get("refuse", "")})
+                            "devices_next": cfg.get("devices_next", []), "posts": [], "refuse": cfg.get("refuse", ""),
+                            "read": cfg.get("read", "")})
             self._send_json(200, {"ok": True})
             return
         if self.path == "/v1/device/code":

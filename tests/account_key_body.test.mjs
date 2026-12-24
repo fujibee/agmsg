@@ -65,6 +65,12 @@ const answer = (map) => async (path) => {
 test("the account key: absent (404 no_account_key) is null, a malformed answer is a stop", async () => {
   const none = Object.assign(new Error("HTTP 404"), { status: 404, body: { error: "no_account_key" } });
   assert.equal(await readAccountKey({}, answer({ "/v1/account/key": none })), null);
+  // An older server with no such route: also "no key", the v1 body stays.
+  assert.equal(await readAccountKey({}, answer({ "/v1/account/key": Object.assign(new Error("HTTP 404 not_found"), { status: 404, body: { error: { code: "not_found" } } }) })), null);
+  assert.equal(await readAccountKey({}, answer({ "/v1/account/key": Object.assign(new Error("HTTP 404 returned invalid JSON"), { httpStatus: 404 }) })), null);
+  // Anything else is a stop, never read as "no key".
+  await assert.rejects(readAccountKey({}, answer({ "/v1/account/key": Object.assign(new Error("HTTP 500"), { status: 500 }) })), /HTTP 500/u);
+  await assert.rejects(readAccountKey({}, answer({ "/v1/account/key": new Error("fetch failed") })), /fetch failed/u);
   assert.deepEqual(await readAccountKey({}, answer({ "/v1/account/key": { account_key_version: 3, account_pub: vectors.V1.recipient } })),
     { version: 3, pub: vectors.V1.recipient });
   await assert.rejects(readAccountKey({}, answer({ "/v1/account/key": { account_key_version: 0, account_pub: vectors.V1.recipient } })), /not in the expected form/u);
@@ -81,4 +87,20 @@ test("the device list: only state ok, no duplicates, an empty list is a stop", a
   assert.deepEqual(live, [{ device_id: "dev_a", recipient: vectors.V2.recipient }]);
   await assert.rejects(readTeamDevices(binding, answer({ [path]: { devices: [{ device_id: "dev_b", recipient: vectors.V1.recipient, state: "revoked" }] } })), /no live device/u);
   await assert.rejects(readTeamDevices(binding, answer({ [path]: { devices: [{ device_id: "x y", recipient: "nope", state: "ok" }] } })), /not in the expected form/u);
+});
+
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { apiOriginOf, recordDataPlane } from "../scripts/internal/device-token.mjs";
+
+test("the account reads go to the api origin that fronts the data endpoint, or to the endpoint itself when none is recorded", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-origin-"));
+  try {
+    mkdirSync(join(dir, "run", "device"), { recursive: true });
+    assert.equal(apiOriginOf(dir, "https://sync.example.test/"), "https://sync.example.test");
+    recordDataPlane(dir, "https://app.example.test", "https://sync.example.test");
+    assert.equal(apiOriginOf(dir, "https://sync.example.test/v1"), "https://app.example.test");
+    assert.equal(apiOriginOf(dir, "https://other.example.test"), "https://other.example.test");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
