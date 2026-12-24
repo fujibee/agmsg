@@ -2108,19 +2108,17 @@ EOF
   case "$floor:$current" in *[!0-9:]*) _sqlite_sync_why; return 13 ;; esac
   _sqlite_sync_decimal_le "$floor" "$current" &&
     _sqlite_sync_decimal_le "$current" 9223372036854775807 || { _sqlite_sync_why; return 13; }
-  members=$(printf '%s\n' "$context" | _sqlite_sync_jq -c '.members[]')
-  count=0
-  while IFS= read -r member; do
-    [ -n "$member" ] || continue
-    id=$(printf '%s\n' "$member" | _sqlite_sync_jq -r '.member_id')
-    name=$(printf '%s\n' "$member" | _sqlite_sync_jq -r '.name')
-    printf '%s\n' "$id" | grep -Eq \
-      '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' || { _sqlite_sync_why; return 13; }
-    values="${values}${values:+,}('$id','$(_sqlite_lit "$name")')"
-    count=$((count + 1))
-  done <<EOF
-$members
-EOF
+  # One jq call builds the whole VALUES list (it used to start two jq and a grep per member, every
+  # cycle). A member id that is not a UUIDv7 yields a marker no valid list contains. The program is
+  # in a variable for the bash 3.2 reason given above; a quote in a name is doubled as _sqlite_lit does.
+  local members_jq
+  members_jq='[.members[] | if (.member_id | test("\\A[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\z"))
+      then "(\u0027" + .member_id + "\u0027,\u0027" + (.name | gsub("\u0027"; "\u0027\u0027")) + "\u0027)"
+      else "\u0000INVALID" end] | (length | tostring) + "\u001f" + join(",")'
+  members=$(printf '%s\n' "$context" | _sqlite_sync_jq -r "$members_jq") || { _sqlite_sync_why; return 13; }
+  case "$members" in *INVALID*) _sqlite_sync_why; return 13 ;; esac
+  count="${members%%$'\x1f'*}"
+  values="${members#*$'\x1f'}"
   local_agents=$(printf '%s\n' "$context" | _sqlite_sync_jq -r '.local_agents[]')
   while IFS= read -r agent; do
     [ -n "$agent" ] || continue
