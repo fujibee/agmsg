@@ -684,7 +684,14 @@ STUB
   wait_stub '{"type":"ended"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
   [ "$status" -eq 0 ]
-  [[ "$output" == *"the wait ended"* ]]
+  [[ "$output" == *"the wait ended without an answer"* ]]
+}
+
+@test "inbox --wait: a wait replaced by a newer conversation ends silently" {
+  wait_stub '{"type":"ended","reason":"superseded"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
 }
 
 @test "inbox bare --wait reads delivery.agent.wait_seconds, default 600" {
@@ -712,4 +719,20 @@ STUB
   [ "$status" -eq 0 ]
   [ -z "$output" ]
   [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
+
+@test "inbox --wait: a wait that started and failed is said, not turned into nothing" {
+  wait_stub '{"type":"failed","reason":"agmsgd did not answer the wait"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the wait did not finish: agmsgd did not answer the wait"* ]]
+  [[ "$output" != *"No new messages."* ]]
+}
+
+@test "inbox --wait: storage agmsgd does not serve takes the plain nothing-new answer" {
+  wait_stub '{"type":"could_not_check","reason":"testteam storage is jsonl, not yet supported by check"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"No new messages."* ]]
+  [[ "$output" != *"could not check"* ]]
 }

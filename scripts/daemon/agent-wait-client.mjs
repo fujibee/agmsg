@@ -6,9 +6,13 @@
 // Prints ONE line of JSON on stdout and exits 0:
 //   {"type":"messages",...} | {"type":"nothing",...} | {"type":"could_not_check",...}
 //   | {"type":"busy"} | {"type":"ended"}
-//   | {"type":"unavailable","reason":...}   agmsgd is not running, is too old to know the
-//                                            agent role, or the socket could not be used.
-// "unavailable" is the caller's cue to fall back to today's plain check; it is never an
+//   | {"type":"unavailable","reason":...}   BEFORE the wait was sent: agmsgd is not running, is
+//                                            too old to know the agent role, or the socket
+//                                            could not be used.
+//   | {"type":"failed","reason":...}        AFTER the wait was sent: an error answer, a socket
+//                                            error, or no answer in time.
+// "unavailable" is the caller's cue to fall back to today's plain check; "failed" is a wait that
+// started and did not finish, which must be said, never read as "nothing new". Neither is an
 // answer about messages. "ended" is a connection that closed with no answer (the wait was
 // replaced, or agmsgd went away).
 
@@ -32,7 +36,8 @@ export function waitViaDaemon({ socketPath, team, member, seconds, session, conn
     };
     // Before the daemon answers hello it should be quick; after the wait request the
     // answer may take the whole wait, plus a little slack for the last poll round.
-    let timer = setTimeout(() => done({ type: "unavailable", reason: "agmsgd did not answer" }), connectMs);
+    const fail = (reason) => done(helloDone ? { type: "failed", reason } : { type: "unavailable", reason });
+    let timer = setTimeout(() => fail("agmsgd did not answer"), connectMs);
     socket.on("connect", () => {
       socket.write(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, role: "agent" }) + "\n");
     });
@@ -48,17 +53,17 @@ export function waitViaDaemon({ socketPath, team, member, seconds, session, conn
           if (msg?.type !== "hello_ok") return done({ type: "unavailable", reason: msg?.reason ?? "agmsgd refused the agent role" });
           helloDone = true;
           clearTimeout(timer);
-          timer = setTimeout(() => done({ type: "unavailable", reason: "agmsgd did not answer the wait" }), seconds * 1000 + extraMs);
+          timer = setTimeout(() => fail("agmsgd did not answer the wait"), seconds * 1000 + extraMs);
           const request = { type: "wait", team, member, timeout_ms: seconds * 1000 };
           if (session) request.session = session;
           socket.write(JSON.stringify(request) + "\n");
           continue;
         }
-        if (msg?.type === "error") return done({ type: "unavailable", reason: msg.reason ?? "agmsgd refused the wait" });
+        if (msg?.type === "error") return fail(msg.reason ?? "agmsgd refused the wait");
         return done(msg);
       }
     });
-    socket.on("error", (error) => done({ type: "unavailable", reason: error.code ?? error.message }));
+    socket.on("error", (error) => fail(error.code ?? error.message));
     socket.on("end", () => done(helloDone ? { type: "ended" } : { type: "unavailable", reason: "agmsgd closed the connection" }));
     socket.on("close", () => done(helloDone ? { type: "ended" } : { type: "unavailable", reason: "agmsgd closed the connection" }));
   });

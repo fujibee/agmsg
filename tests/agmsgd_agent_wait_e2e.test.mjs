@@ -117,7 +117,7 @@ test("a scheduled run (no session) meets an open wait with busy; a check with a 
     assert.equal(r.waits.size(), 1);
     const withSession = await oneRequest(r.socketPath, { type: "check", team: "t", member: "me", session: "s2" });
     assert.equal(withSession.type, "nothing");
-    assert.equal((await waiting).type, "ended");
+    assert.deepEqual(await waiting, { type: "ended", reason: "superseded" });
     assert.equal(r.waits.size(), 0);
   } finally { await r.close(); }
 });
@@ -127,6 +127,14 @@ test("an agmsgd without agent requests answers unavailable, so the caller falls 
   try {
     const result = await waitViaDaemon({ socketPath: r.socketPath, team: "t", member: "me", seconds: 1 });
     assert.equal(result.type, "unavailable");
+  } finally { await r.close(); }
+});
+
+test("an error answer to the wait itself is failed, not unavailable", async () => {
+  const r = await rig();
+  try {
+    const result = await waitViaDaemon({ socketPath: r.socketPath, team: "", member: "me", seconds: 1 });
+    assert.equal(result.type, "failed");
   } finally { await r.close(); }
 });
 

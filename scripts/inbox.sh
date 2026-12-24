@@ -84,7 +84,9 @@ fi
 # A check that did not finish must not read as "nothing new": when the server could
 # not be asked, say so (what this machine had at that time was empty), and keep
 # "No new messages." for a check that did run.
-# --wait: ask agmsgd to wait for a message. Returns 0 when one arrived (the caller then reads the
+# --wait: ask agmsgd to wait for a message. On a message the script re-runs itself as the plain
+# read (exec): that rerun carries neither --wait nor --session on purpose, so it never waits again,
+# and it does its own fetch round for a team that syncs on demand. Returns 0 when one arrived (the caller then reads the
 # inbox the ordinary way, which shows and marks it); otherwise prints what the wait ended with
 # (or nothing, for "busy") and returns 2: the caller exits without its own "nothing new". No
 # agmsgd, an old one, or no node: returns 1 quietly and the caller's plain "nothing new" stands.
@@ -101,9 +103,23 @@ _agmsg_wait_for_message() {
   case "$kind" in
     messages) return 0 ;;
     busy) return 2 ;;
-    ended) echo "agmsg: the wait ended (a newer conversation for $AGENT took over, or agmsgd went away)"; return 2 ;;
+    failed)
+      # The wait was sent and did not finish (error answer, socket error, no answer in time):
+      # never "nothing new".
+      reason="$(printf '%s' "$result" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')"
+      echo "agmsg: the wait did not finish: ${reason:-no answer}"
+      return 2 ;;
+    ended)
+      # Rule 4: a wait replaced by the person's newer conversation ends silently. Only a connection
+      # that dropped with no answer at all gets its own line.
+      case "$result" in *'"reason":"superseded"'*) return 2 ;; esac
+      echo "agmsg: the wait ended without an answer (agmsgd went away or the connection dropped)"
+      return 2 ;;
     could_not_check)
       reason="$(printf '%s' "$result" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')"
+      # Storage agmsgd does not serve (jsonl): the plain check above already ran, so this is
+      # the plain "nothing new", not a failed check.
+      case "$reason" in *"not yet supported"*) return 1 ;; esac
       echo "agmsg: I could not check for new messages: ${reason:-the wait did not finish}"
       return 2 ;;
     *) return 1 ;;
