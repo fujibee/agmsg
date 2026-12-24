@@ -449,7 +449,7 @@ run_unlock() {
 
   # The history, sealed to A's key through the product's own seal-batch.
   python3 "$HERE/gen-history.py" --messages "$size" --roster "$ROSTER" --body-bytes "$BODY_BYTES" \
-    --cipher age-v1 --cipher-helper "$skill_a/scripts/internal/sync-cipher.mjs" --node "$(command -v node)" \
+    --cipher age-v1 --cipher-helper "$skill_a/scripts/internal/sync-cipher-cli.mjs" --node "$(command -v node)" \
     --key-id "$key_id" --recipient "$recipient" --team-id "$team_id" --plain-before "$PRELOADED" \
     --out "$WORK/history.jsonl"
   # Served as A's team, declared age-v1: the pull side then has the team id and

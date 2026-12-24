@@ -9,7 +9,6 @@ import { spawn, spawnSync } from "node:child_process";
 import * as nodeOs from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, threadId, workerData } from "node:worker_threads";
 import { JS_AGE_VERSION, ageMode, jsDecrypt, jsEncryptSync } from "./age-lib.mjs";
@@ -790,7 +789,7 @@ export function sealEnvelope(input) {
 // Steady-state sends never take the parallel path: sealBatchParallelism returns
 // 1 below MIN_REQUESTS_PER_WORKER, and 1 means "seal on this thread", which is
 // the pre-existing sequential code down to the call.
-const MAX_BATCH_REQUESTS = 10_000;
+export const MAX_BATCH_REQUESTS = 10_000;
 const MIN_REQUESTS_PER_WORKER = 8;
 // How much of a streamed batch the helper holds at once. The count keeps a
 // typical page (small bodies) in one window so the pool never drains mid-page;
@@ -1077,7 +1076,7 @@ export async function openRosterSnapshot({ teamId, epoch, sequence, blob,
   });
 }
 
-async function readStdin() {
+export async function readStdin() {
   // Collect the bytes and decode once: converting each chunk on its own splits a
   // multi-byte character that straddles a chunk boundary into U+FFFD.
   const chunks = [];
@@ -1090,7 +1089,7 @@ async function readStdin() {
 // PROGRESS_MIN_TOTAL stays silent. stdout carries the results, so this goes to
 // stderr. `total` is what the caller said it would send — the batch is read as
 // a stream, so the helper itself never knows the count up front.
-function progressReporter(total) {
+export function progressReporter(total) {
   if (!Number.isInteger(total) || total < PROGRESS_MIN_TOTAL) return () => {};
   const step = Math.max(1, Math.floor(total / PROGRESS_STEPS));
   let done = 0;
@@ -1129,45 +1128,6 @@ export async function* sealBatchWindows(lines, limits = {}) {
   if (window.length > 0) yield window;
 }
 
-async function cli() {
-  if (process.argv[2] === "seal") {
-    process.stdout.write(`${JSON.stringify(sealEnvelope(JSON.parse(await readStdin())))}\n`);
-    return;
-  }
-  if (process.argv[2] !== "seal-batch") {
-    throw new Error("usage: sync-cipher.mjs seal | seal-batch [expected-count]");
-  }
-  const expected = process.argv[3] === undefined ? null : Number(process.argv[3]);
-  if (expected !== null && (!Number.isInteger(expected) || expected < 0 ||
-      expected > MAX_BATCH_REQUESTS)) {
-    throw new Error(`seal-batch accepts at most ${MAX_BATCH_REQUESTS} requests`);
-  }
-  const onProgress = progressReporter(expected);
-  let base = 0;
-  // Per-request failures are results, not an exit code: the caller commits the
-  // envelopes that succeeded and retries the rest on its next cycle.
-  for await (const window of sealBatchWindows(
-    createInterface({ input: process.stdin, crlfDelay: Infinity }))) {
-    if (base + window.length > MAX_BATCH_REQUESTS) {
-      throw new Error(`seal-batch accepts at most ${MAX_BATCH_REQUESTS} requests`);
-    }
-    const offset = base;
-    await runSealBatch(window, {
-      // The window is an implementation detail of how much is held at once;
-      // callers index results against what they sent.
-      onResult: (result) => process.stdout.write(`${JSON.stringify(
-        { type: "sync_seal_result", ...result, index: offset + result.index })}\n`),
-      onProgress,
-    });
-    base += window.length;
-  }
-}
-
 if (!isMainThread && workerData?.role === SEAL_WORKER_ROLE) {
   sealWorkerMain();
-} else if (isMainThread && ["seal", "seal-batch"].includes(process.argv[2])) {
-  cli().catch((error) => {
-    process.stderr.write(`${error.state ? `${error.state}: ` : ""}${error.message}\n`);
-    process.exitCode = 1;
-  });
 }
