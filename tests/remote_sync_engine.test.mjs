@@ -5503,7 +5503,7 @@ test("unlock catch-up seeds the roster from a real sealed snapshot and closes th
         committedReadPositionArgs.push({ memberIds: new Set(memberIds), seededMemberIds: new Set(seededMemberIds) });
         return 15n;
       },
-      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); },
+      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); return { complete: true }; },
       driverCall: async (operation) => {
         if (operation === "history-bound") {
           return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
@@ -5567,7 +5567,7 @@ test("unlock catch-up does not replay anything when this member is already caugh
       // Already at the cursor the next line reports as this install's own --
       // nothing to walk back for.
       committedReadPositionCall: async () => 20n,
-      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); },
+      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); return { complete: true }; },
       driverCall: async (operation) => {
         if (operation === "history-bound") {
           return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
@@ -5579,6 +5579,102 @@ test("unlock catch-up does not replay anything when this member is already caugh
     });
     assert.deepEqual(fetchDownCalls, [], "already caught up: no page is fetched");
     assert.equal(result.read_position, "20");
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("unlock catch-up seeds the roster but throws, keeping the catch-up owed, when the read-position check itself fails", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-incomplete-"));
+  try {
+    if (!realAgeAvailable()) { t.skip("age is not on PATH and AGMSG_AGE_BIN is not set"); return; }
+    const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+    const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+    const identityPath = join(root, "identity.key");
+    await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+    const teamId = "018f3f7e-5555-7000-8000-000000000001";
+    const keyId = "018f3f7e-5555-7000-8000-000000000002";
+    const alice = { member_id: "018f3f7e-5555-7000-8000-000000000010", name: "alice" };
+    const blob = sealRosterSnapshot({
+      teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+    });
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    let rosterApplied = false;
+    await assert.rejects(
+      () => unlockCatchUp(unlockedConfig, {
+        publicCall: async () => ({ sequence: "20", epoch: 0, blob }),
+        rosterDriverCall: async () => {
+          rosterApplied = true;
+          return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+        },
+        localMemberIdsCall: async () => ({
+          ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+        }),
+        committedReadPositionCall: async () => { throw new Error("read-state outage"); },
+        fetchDownToReadPositionCall: async () => { throw new Error("must not be called"); },
+        driverCall: async () => { throw new Error("must not be called"); },
+        requestCall: async () => { throw new Error("must not be called"); },
+        eventCall: async () => {},
+      }),
+      /could not be fully brought in/,
+      "a caught read-position failure must not be reported as a completed catch-up",
+    );
+    assert.equal(rosterApplied, true, "the roster half still seeds even though the read-position half failed");
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("unlock catch-up seeds the roster but throws, keeping the catch-up owed, when the gap walk is incomplete", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-gap-incomplete-"));
+  try {
+    if (!realAgeAvailable()) { t.skip("age is not on PATH and AGMSG_AGE_BIN is not set"); return; }
+    const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+    const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+    const identityPath = join(root, "identity.key");
+    await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+    const teamId = "018f3f7e-6666-7000-8000-000000000001";
+    const keyId = "018f3f7e-6666-7000-8000-000000000002";
+    const alice = { member_id: "018f3f7e-6666-7000-8000-000000000010", name: "alice" };
+    const blob = sealRosterSnapshot({
+      teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+    });
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    await assert.rejects(
+      () => unlockCatchUp(unlockedConfig, {
+        publicCall: async () => ({ sequence: "20", epoch: 0, blob }),
+        rosterDriverCall: async () => [{ type: "roster_sync_apply_outcome", status: "imported" }],
+        localMemberIdsCall: async () => ({
+          ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+        }),
+        committedReadPositionCall: async () => 15n,
+        // Looks like it ran, but says the walk did not reach the read position --
+        // the shape a bounded-pages or a caught page-fetch error returns.
+        fetchDownToReadPositionCall: async () => ({ complete: false }),
+        driverCall: async (operation) => {
+          if (operation === "history-bound") {
+            return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
+          }
+          throw new Error(`unexpected driver call ${operation}`);
+        },
+        requestCall: async () => ({ min_available_seq: "0" }),
+        eventCall: async () => {},
+      }),
+      /could not be fully brought in/,
+      "an incomplete gap walk must not be reported as a completed catch-up",
+    );
   } finally {
     await rm(root, { recursive: true });
   }

@@ -5758,6 +5758,13 @@ async function committedReadPosition(config, memberIds, known, seededMemberIds, 
 // `--sync fetch` makes; it says so and continues rather than throwing.
 const FETCH_GAP_MAX_PAGES = 20;
 const FETCH_GAP_DEADLINE_MS = 10000;
+// Returns { complete: true } only when the walk is known to have reached
+// readPosition (or the server's own floor/complete outcome, which means
+// there was nothing further back to get). Every early-return path -- a page
+// fetch throwing, or the bounded page count running out -- returns
+// { complete: false } instead of silently treating "stopped" as "done": a
+// caller that clears an "owed" marker on this result must see the
+// difference (#2350 review).
 async function fetchDownToReadPosition(config, readPosition, pageLimit, dependencies = {}) {
   const historyPageCall = dependencies.historyPageCall ?? historyPage;
   const deadlineAt = dependencies.fetchGapDeadlineAt ?? (Date.now() + FETCH_GAP_DEADLINE_MS);
@@ -5769,17 +5776,18 @@ async function fetchDownToReadPosition(config, readPosition, pageLimit, dependen
       process.stderr.write(
         `agmsg: could not fetch an older page toward this member's read position (${error.message}); ` +
         "stopping here -- the gap between now and that position is incomplete.\n");
-      return;
+      return { complete: false };
     }
-    if (result.outcome === "complete" || result.outcome === "floor") return;
+    if (result.outcome === "complete" || result.outcome === "floor") return { complete: true };
     // outcome === "fetched": stop once this page's lowest sequence reaches at
     // or below readPosition -- everything above it is covered -- or once the
     // server says there is nothing more to fetch even though it has not.
-    if (BigInt(result.from) <= readPosition + 1n || !result.more) return;
+    if (BigInt(result.from) <= readPosition + 1n || !result.more) return { complete: true };
   }
   process.stderr.write(
     "agmsg: --sync fetch could not walk all the way back to this member's read position within a bounded " +
     "number of pages; stopping here -- the gap between now and that position is incomplete.\n");
+  return { complete: false };
 }
 
 async function applySeededRoster(config, opened, rosterDriverCall) {
@@ -6171,12 +6179,20 @@ export async function unlockCatchUp(config, dependencies = {}) {
   const memberIds = known
     ? new Set([...known.ids].filter((id) => !known.left.has(id)))
     : new Set();
+  // Tracks whether the read-position half genuinely finished, as distinct
+  // from "there was nothing to check" (memberIds empty) or "nothing to walk"
+  // (already caught up). Both of those are real completions; a caught
+  // exception or an incomplete page walk are not, and must not be reported
+  // as success -- the caller (cmd_unlock's catch-up-owed marker) clears its
+  // "still owed" state on this function's success alone (#2350 review).
+  let readPositionIncomplete = false;
   let readPosition = null;
   if (memberIds.size > 0) {
     try {
       readPosition = await committedReadPositionCall(
         config, memberIds, known, seededMemberIds, pageLimit, dependencies);
     } catch (error) {
+      readPositionIncomplete = true;
       process.stderr.write(
         `agmsg: could not check this member's read position after unlock (${error.message}); ` +
         "the roster was brought in, but the unread gap could not be closed.\n");
@@ -6204,9 +6220,19 @@ export async function unlockCatchUp(config, dependencies = {}) {
       // regardless would fetch one page it does not need, which is exactly the
       // replay `--sync fetch` exists to avoid.
       if (readPosition < top - 1n) {
-        await fetchDownToReadPositionCall(config, readPosition, pageLimit, dependencies);
+        const gap = await fetchDownToReadPositionCall(config, readPosition, pageLimit, dependencies);
+        if (!gap?.complete) readPositionIncomplete = true;
       }
     }
+  }
+  if (readPositionIncomplete) {
+    // The roster is seeded (that part is done and stays done), but the read
+    // position was not actually checked or the gap to it was not actually
+    // closed: a nonzero exit here is what keeps the shell-side "catch-up
+    // owed" marker set, so the next fetch retries just this half instead of
+    // the whole unlock reporting success on an incomplete result.
+    throw new Error("this member's read position could not be fully brought in after unlock " +
+      "(the roster itself is seeded); rerun brings in the rest");
   }
   const result = { type: "unlock_catch_up_result", roster_seeded: true,
     sequence: String(seedSequence), epoch: opened.epoch,

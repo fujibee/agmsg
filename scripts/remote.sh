@@ -3380,13 +3380,16 @@ EOF
     # fix in pullBootstrap): the key is installed now, so bring both in before
     # calling this unlock done. No older pages are replayed beyond this
     # member's own read position.
-    local catch_up_out catch_up_err catch_up_status=0 catch_up_err_tmp
+    local catch_up_out catch_up_err catch_up_status=0 catch_up_err_tmp catch_up_line
     catch_up_err_tmp="$(mktemp "${TMPDIR:-/tmp}/agmsg-unlock-catch-up-err.XXXXXX")"
     catch_up_out="$(bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team" \
       2>"$catch_up_err_tmp")" || catch_up_status=$?
     catch_up_err=""
-    while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || catch_up_err="$line"; done < "$catch_up_err_tmp"
+    while IFS= read -r catch_up_line || [ -n "$catch_up_line" ]; do
+      [ -z "$catch_up_line" ] || catch_up_err="$catch_up_line"
+    done < "$catch_up_err_tmp"
     catch_up_err="${catch_up_err#agmsg: }"
+    case "$catch_up_err" in *agsy_*) catch_up_err="${catch_up_err%%agsy_*}(address withheld)" ;; esac
     rm -f "$catch_up_err_tmp"
     if [ "$catch_up_status" -ne 0 ]; then
       _remote_set_catch_up_owed "$team" 1
@@ -6484,19 +6487,40 @@ cmd_fetch() {
   # above): retry it here, on every fetch, instead of making the user run the
   # internal command named in that earlier failure. Not gated on --no-keys --
   # that flag is about the server-escrow check above, a different concern.
+  #
+  # A retry that still fails must NOT stop this fetch: the round trip below is
+  # what actually moves mail, and an own-key team whose catch-up keeps failing
+  # (no identity for the snapshot's key_id, a lasting server-side refusal of
+  # roster-snapshot) must go on receiving and sending normally forever, not
+  # just until the first retry attempt (#2350 review: this is the no-stop rule,
+  # on an own-key team's message delivery). So: say the one line, keep the
+  # marker, and carry on into `once` either way. Only the final "nothing
+  # queued" claim is withheld while the marker is still set (below), because
+  # the roster/read-position gap it names was never actually confirmed closed.
+  local catch_up_still_owed=0 catch_up_err=""
   if _remote_catch_up_owed "$team"; then
-    local catch_up_err=""
     if bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team" >/dev/null 2>>"$err"; then
       _remote_set_catch_up_owed "$team" 0
     else
       while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || catch_up_err="$line"; done < "$err"
       catch_up_err="${catch_up_err#agmsg: }"
       case "$catch_up_err" in *agsy_*) catch_up_err="${catch_up_err%%agsy_*}(address withheld)" ;; esac
-      echo "agmsg: fetch of team '$team' could not finish bringing in the roster and this member's read position (owed since unlock): ${catch_up_err:-no error detail was reported}" >&2
-      exit 1
+      echo "agmsg: fetch of team '$team' still owes bringing in the roster and this member's read position (owed since unlock): ${catch_up_err:-no error detail was reported}; retrying on the next fetch" >&2
+      catch_up_still_owed=1
     fi
   fi
   bash "$SCRIPT_DIR/remote-sync.sh" once --team "$team" ${bound:+--max-seconds "$bound"} >"$out" 2>>"$err" || rc=$?
+
+  if [ "$rc" -eq 0 ] && [ "$catch_up_still_owed" -eq 1 ]; then
+    # The round trip itself went fine, but the roster/read-position gap from
+    # before unlock is still not confirmed closed: this fetch delivered
+    # whatever is NEW, but cannot say there is "nothing queued" overall, since
+    # that older gap was never actually checked. entry.sh/inbox.sh already
+    # read a non-ok, non-local ENTRY_STATE's reason instead of asserting
+    # "nothing new" (see AGMSG_INBOX_SKIP_FETCH_NOTE in entry-lookup.sh); rc
+    # 13 is mapped there to the same "unfinished" state rc 14 already uses.
+    rc=13
+  fi
 
   if [ "$rc" -ne 0 ]; then
     reason=""
@@ -6515,7 +6539,8 @@ cmd_fetch() {
     case "$reason" in *agsy_*) reason="${reason%%agsy_*}(address withheld)" ;; esac
     echo "agmsg: fetch of team '$team' failed: $reason" >&2
     # 14: past --bound. 12: the team has no sync configuration yet (a supervisor reads that as awaiting_unlock).
-    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ]; then exit "$rc"; fi
+    # 13: the round trip itself was fine, but a roster/read-position gap owed since unlock is still not closed.
+    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ] || [ "$rc" -eq 13 ]; then exit "$rc"; fi
     exit 1
   fi
   line=""
@@ -6618,6 +6643,7 @@ cmd_disconnect() {
   fi
 
   rm -f "$(_remote_escrow_pending_file "$team")"
+  _remote_set_catch_up_owed "$team" 0
   echo "Disconnected '$team'. Local sync state cleared; sends/reads continue locally."
 }
 
@@ -6784,6 +6810,7 @@ cmd_forget() {
   _remote_sync_engine_stop "$team"
   rm -f "$sync_config" \
     "$CONNECTION_ROOT/run/remote-sync.$team.log"
+  _remote_set_catch_up_owed "$team" 0
   local other_cfg trust_referenced=0
   for other_cfg in "$TEAMS_DIR"/*/config.json; do
     [ -f "$other_cfg" ] || continue
