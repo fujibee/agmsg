@@ -4883,6 +4883,10 @@ export async function runLoop(config, options, dependencies = {}) {
     const pushLimit = ceiling ?? (catchUp ? LARGE_LIMIT : STEADY_PUSH_LIMIT);
     const pullLimit = ceiling ?? LARGE_LIMIT;
     try {
+      // When this cycle began, so the stamp can say how long it took: a reader that needs "a cycle
+      // that began after time T finished" (agmsgd's wait on a server-bound team) reads
+      // last_success_at minus last_duration_ms. No extra work: the clock is read twice.
+      const cycleBeganMs = clockMsCall();
       const result = await cycleCall(config,
         { pushLimit, pullLimit, idleCheckpoint, watchPaths, skips }, dependencies);
       consecutiveFailures = 0;
@@ -4930,7 +4934,7 @@ export async function runLoop(config, options, dependencies = {}) {
       // The loop's rule is that nothing about recording a success may cost the
       // success. Same shape as the `cycle.error` logging below.
       try {
-        await recordCycleCall(config.local_team, nowCall());
+        await recordCycleCall(config.local_team, nowCall(), undefined, Math.max(0, clockMsCall() - cycleBeganMs));
         // A success outdates any refusal on record. Cleared HERE, beside the
         // stamp, so a reader that never looks at the timestamps still sees the
         // right thing most of the time — but the guarantee is the reader's

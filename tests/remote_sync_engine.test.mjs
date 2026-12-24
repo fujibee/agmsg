@@ -4689,6 +4689,25 @@ test("runLoop: a completed cycle is recorded, a failed one is not", async () => 
   assert.deepEqual(await cycleRecordRun(["ok", "fail"]), [[config.local_team, "T1"]]);
 });
 
+test("runLoop: the cycle record carries how long the cycle took, from a clock read before it began", async () => {
+  let ticks = 0;
+  let duration = null;
+  let cycles = 0;
+  await assert.rejects(() => runLoop(config, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => {
+      if (cycles++ > 0) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
+      return {};
+    },
+    sleepCall: async () => {},
+    isRetryableCall: () => false,
+    eventCall: async () => {},
+    clockMsCall: () => (ticks++ === 0 ? 1000 : 1750),
+    recordCycleCall: async (team, at, writer, durationMs) => { duration = durationMs; },
+  }), /stop/);
+  assert.equal(duration, 750);
+});
+
 test("runLoop: bookkeeping that throws does not take down a working cycle", async () => {
   // Best-effort by design: an unwritable run directory must not stop syncing,
   // which is the part that is working. Under-reporting is the safe direction --
