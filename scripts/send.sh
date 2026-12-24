@@ -188,7 +188,7 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
   # this message.
   # A store without the lookup keeps the round-trip rule; a lookup that failed is said
   # as unknown, never turned into "on the server".
-  _agmsg_acked=none
+  _agmsg_acked=none _agmsg_local_only=0
   if declare -F storage_sync_message_on_server >/dev/null 2>&1; then
     _agmsg_acked="$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" || _agmsg_acked=failed
     case "$_agmsg_acked" in yes|no) ;; *) _agmsg_acked=failed ;; esac
@@ -197,16 +197,19 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     echo "Sent to $TO in team $TEAM (on the server)"
   elif [ "$_agmsg_acked" = failed ]; then
     echo "Stored for $TO in team $TEAM: whether the server has it is unknown (this machine's record of it could not be read). Check history before sending it again."
+    _agmsg_local_only=1
   else
     [ "$_agmsg_round_ok" -ne 0 ] || AGMSG_FETCH_REASON="the round trip that ran did not carry this message"
     [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"
     echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON"
-    # On a Dot the queued message is local until the next backup is uploaded: ask for it now.
-    if [ -r "$SCRIPT_DIR/lib/duet-backup.sh" ]; then
-      # shellcheck source=lib/duet-backup.sh
-      . "$SCRIPT_DIR/lib/duet-backup.sh"
-      agmsg_dots_terminal_active "$SCRIPT_DIR/.." && agmsg_duet_backup_after "$SCRIPT_DIR/.."
-    fi
+    _agmsg_local_only=1
+  fi
+  # On a Dot a message that may be only here is lost with the container until the next
+  # backup is uploaded: ask for it now (queued, or unknown because the record was unreadable).
+  if [ "${_agmsg_local_only:-0}" = 1 ] && [ -r "$SCRIPT_DIR/lib/duet-backup.sh" ]; then
+    # shellcheck source=lib/duet-backup.sh
+    . "$SCRIPT_DIR/lib/duet-backup.sh"
+    agmsg_dots_terminal_active "$SCRIPT_DIR/.." && agmsg_duet_backup_after "$SCRIPT_DIR/.."
   fi
 else
   echo "Sent to $TO in team $TEAM"

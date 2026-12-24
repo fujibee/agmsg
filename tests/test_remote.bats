@@ -4600,21 +4600,52 @@ pushed_with() {
 
 @test "send on a fetch team says unknown, not on the server, when its own acknowledgement cannot be read" {
   fetch_team
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/send.sh" testteam alice bob "ack unreadable"
+  [ "$status" -eq 0 ]
+  [ "$(pushed_with "ack unreadable")" -eq 1 ]
+  grep -qF "whether the server has it is unknown" <<<"$output"
+  refute grep -qF "(on the server)" <<<"$output"
+}
+
+_dot_backup_fixture() {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  printf '#!/bin/bash\necho "$*" >> "%s/dots-wake.calls"\n' "$BATS_TEST_TMPDIR" > "$SCRIPTS/dots-wake.sh"
+  rm -f "$BATS_TEST_TMPDIR/dots-wake.calls"
+}
+
+_fail_ack_lookup_shim() {
   local real; real="$(command -v sqlite3)"
   mkdir -p "$BATS_TEST_TMPDIR/shim"
-  # Fails only the acknowledgement lookup (its SQL travels as an argument); every other
-  # call goes to the real sqlite3 with its own stdin.
   cat > "$BATS_TEST_TMPDIR/shim/sqlite3" <<SHIM
 #!/bin/bash
 for a in "\$@"; do case "\$a" in *"direction='push' AND server_seq IS NOT NULL"*) exit 1 ;; esac; done
 exec "$real" "\$@"
 SHIM
   chmod +x "$BATS_TEST_TMPDIR/shim/sqlite3"
-  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/send.sh" testteam alice bob "ack unreadable"
+}
+
+@test "send on a Dot asks for a backup when the state is unknown or queued, and not when it is on the server" {
+  fetch_team
+  _dot_backup_fixture
+  run bash "$SCRIPTS/send.sh" testteam alice bob "dot confirmed"
   [ "$status" -eq 0 ]
-  [ "$(pushed_with "ack unreadable")" -eq 1 ]
+  grep -qF "(on the server)" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/dots-wake.calls" ]
+
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/send.sh" testteam alice bob "dot unknown"
+  [ "$status" -eq 0 ]
   grep -qF "whether the server has it is unknown" <<<"$output"
-  refute grep -qF "(on the server)" <<<"$output"
+  grep -qx -- "--after-change" "$BATS_TEST_TMPDIR/dots-wake.calls"
+
+  rm -f "$BATS_TEST_TMPDIR/dots-wake.calls"
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/send.sh" testteam alice bob "dot queued"
+  [ "$status" -eq 0 ]
+  grep -qF "queued on this machine, not sent yet:" <<<"$output"
+  grep -qx -- "--after-change" "$BATS_TEST_TMPDIR/dots-wake.calls"
 }
 
 @test "send on a fetch team does not take agmsgd's background 'nothing queued' as its own acknowledgement" {
