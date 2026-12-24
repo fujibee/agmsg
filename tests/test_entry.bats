@@ -187,6 +187,25 @@ STUB
   [ ! -e "$TEST_SKILL_DIR/agmsg-calls" ]
 }
 
+@test "agmsgd intent unreadable (install.db unreadable): never read as off, said plainly" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  # A corrupted install.db (a real file, so -f sees it, but not a database
+  # sqlite3 can open): every read of it fails the same way -- standing in
+  # for a killed-writer file without depending on the exact WAL-recovery
+  # race (not forced on demand in CI; see the PR body). What this pins is
+  # caller behavior on ANY read failure, which is the same regardless of
+  # the mechanism.
+  printf 'not a database' > "$TEST_SKILL_DIR/run/install.db"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/agmsg-calls"\n' "$TEST_SKILL_DIR" > "$SCRIPTS/agmsg"
+  entry testteam alice
+  [ "${lines[0]}" = "agmsg is working: nothing waiting." ]
+  like "${lines[1]}" "I could not tell whether agmsgd is turned on:*"
+  # Never silently taken as off: no daemon start was skipped on a guess, and
+  # none was wrongly attempted either -- the read failed, full stop, and
+  # that is what gets said.
+  [ ! -s "$TEST_SKILL_DIR/agmsg-calls" ]
+}
+
 @test "a call without a team and an agent is refused" {
   entry
   [ "$status" -eq 2 ]
@@ -329,3 +348,4 @@ STUB
   [ "$(grep -c '^reapprove --link-only' "$CALLS")" -eq 3 ]
   [ ! -e "$TEST_SKILL_DIR/run/entry-approval-link" ]
 }
+

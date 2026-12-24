@@ -343,6 +343,11 @@ json.dump(d, open('$def', 'w'))
   mkdir -p "$TEST_SKILL_DIR/run"
   : > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
   printf '#!/usr/bin/env bash\necho "agmsg: fetch failed" >&2\nexit 1\n' > "$SCRIPTS/remote.sh"
+  # A readable install.db, desired=off: life support's own read succeeds and
+  # takes its no-op path, so this tick's only appender to the log below is
+  # the fetch fallback -- otherwise life support's "install.db did not
+  # answer" (no install.db here at all) lands a second line in the same tick.
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "CREATE TABLE daemon_intent (desired TEXT); INSERT INTO daemon_intent VALUES ('off');"
   local i
   for i in $(seq 1 2000); do printf 'old line %04d %s\n' "$i" "padding-padding-padding-padding" ; done > "$TEST_SKILL_DIR/run/muse-hook-fetch.log"
   run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
