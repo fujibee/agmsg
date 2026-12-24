@@ -14,14 +14,20 @@
 
 export function createServerAwareWait({ check, isServerBound, sync }) {
   async function waitCheck(team, member, opts = {}) {
+    // The covering round is asked about BEFORE the local read, never after: a read taken before the
+    // round committed cannot be certified by the round finishing a moment later (the read may have
+    // missed what the round brought). If the round was already complete when the read began, the read
+    // saw everything it brought; if not, this read is at best cached, and the next poll reads again.
+    const since = Date.parse(opts.startedAfter ?? "");
+    const supervisor = isServerBound(team) ? sync() : null;
+    const covered = isServerBound(team)
+      ? (supervisor && Number.isFinite(since)
+        ? supervisor.roundSince(team, since)
+        : { ok: false, reason: "agmsgd is not syncing this team" })
+      : { ok: true };
     const result = await check(team, member, opts);
     if (!isServerBound(team)) return result;
     if (result?.type !== "messages" && result?.type !== "nothing") return result;
-    const since = Date.parse(opts.startedAfter ?? "");
-    const supervisor = sync();
-    const covered = supervisor && Number.isFinite(since)
-      ? supervisor.roundSince(team, since)
-      : { ok: false, reason: "agmsgd is not syncing this team" };
     if (result.type === "messages") return covered.ok ? result : { ...result, stale: true };
     return covered.ok ? result : { type: "pending", reason: covered.reason };
   }

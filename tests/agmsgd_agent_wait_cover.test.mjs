@@ -118,3 +118,30 @@ test("through the registry: a round that begins after the question and completes
   await until(() => answers.length === 1);
   assert.equal(answers[0].type, "nothing");
 });
+
+test("a round that completes after the local read began never certifies that read as nothing", async () => {
+  // The local read returns nothing; while it runs, a qualifying round commits a message and stamps its
+  // success. roundSince then says yes, but the read could not have seen the message.
+  let completed = false;
+  const sync = fakeSync({ rounds: () => (completed ? { ok: true } : { ok: false, reason: "no completed sync round on record yet" }) });
+  const w = createServerAwareWait({
+    check: async () => { const r = NOTHING; completed = true; return r; },
+    isServerBound: () => true, sync: () => sync,
+  });
+  const first = await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" });
+  assert.equal(first.type, "pending", "an empty read that began before the round finished is not nothing");
+  // The next poll reads after the round completed, so its nothing is certified.
+  const second = await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" });
+  assert.deepEqual(second, NOTHING);
+});
+
+test("messages read before the covering round completed are stale, and certified once the round was complete first", async () => {
+  let completed = false;
+  const sync = fakeSync({ rounds: () => (completed ? { ok: true } : { ok: false, reason: "r" }) });
+  const w = createServerAwareWait({
+    check: async () => { completed = true; return MESSAGES; },
+    isServerBound: () => true, sync: () => sync,
+  });
+  assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), { ...MESSAGES, stale: true });
+  assert.deepEqual(await w.check("t", "m", { startedAfter: "2026-12-24T10:00:00Z" }), MESSAGES);
+});
