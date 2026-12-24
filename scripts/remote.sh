@@ -1494,6 +1494,12 @@ _remote_escrow_open_bundle() {
     kf_dir=""
     if [ -n "${AGMSG_KEY_FILE:-}" ]; then
       mkdir -p "$CONNECTION_ROOT/run" || exit 1
+      # A copy a killed run left behind (kill -9, power loss) is removed here, once it is old enough
+      # that no running open can still be using it.
+      local stale_dir
+      for stale_dir in $(find "$CONNECTION_ROOT/run" -maxdepth 1 -type d -name 'escrow-key.*' -mmin +10 2>/dev/null); do
+        rm -f "$stale_dir/identity"; rmdir "$stale_dir" 2>/dev/null
+      done
       kf_dir="$(mktemp -d "$CONNECTION_ROOT/run/escrow-key.XXXXXX")" || exit 1
       trap 'rm -f "$kf_dir/identity"; rmdir "$kf_dir" 2>/dev/null' EXIT
       trap 'exit 1' INT TERM HUP
