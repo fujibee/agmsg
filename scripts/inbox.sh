@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: inbox.sh <team> <agent_id> [--quiet]
+# Usage: inbox.sh <team> <agent_id> [--quiet | --wait [SECONDS]]
 # Shows unread messages and marks them as read.
 # --quiet: only output if there are unread messages (for hooks)
+# --wait [SECONDS]: when nothing is unread, ask agmsgd to wait up to SECONDS for a message
+#   (bare --wait: delivery.agent.wait_seconds, default 600), then show it as usual. Without a
+#   running agmsgd that knows the request, this is the plain check.
 
-TEAM="${1:?Usage: inbox.sh <team> <agent_id> [--quiet]}"
+TEAM="${1:?Usage: inbox.sh <team> <agent_id> [--quiet | --wait [SECONDS]]}"
 AGENT="${2:?Missing agent_id}"
 QUIET=false
-if [ "${3:-}" = "--quiet" ]; then
-  QUIET=true
-fi
+WAIT_SECONDS=""
+WAIT_SESSION=""
+shift 2
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --quiet) QUIET=true ;;
+    --wait)
+      if [ -n "${2:-}" ] && [ "${2#-}" = "$2" ]; then WAIT_SECONDS="$2"; shift; else WAIT_SECONDS="default"; fi ;;
+    --wait=*) WAIT_SECONDS="${1#--wait=}" ;;
+    --session) WAIT_SESSION="${2:-}"; [ $# -gt 1 ] && shift ;;
+    *) ;;
+  esac
+  shift
+done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
@@ -70,6 +84,58 @@ fi
 # A check that did not finish must not read as "nothing new": when the server could
 # not be asked, say so (what this machine had at that time was empty), and keep
 # "No new messages." for a check that did run.
+# --wait: ask agmsgd to wait for a message. On a message the script re-runs itself as the plain
+# read (exec): that rerun carries neither --wait nor --session on purpose, so it never waits again,
+# and it does its own fetch round for a team that syncs on demand. Returns 0 when one arrived (the caller then reads the
+# inbox the ordinary way, which shows and marks it); otherwise prints what the wait ended with
+# (or nothing, for "busy") and returns 2: the caller exits without its own "nothing new". No
+# agmsgd, an old one, or no node: returns 1 quietly and the caller's plain "nothing new" stands.
+_agmsg_wait_for_message() {
+  [ -n "$WAIT_SECONDS" ] && [ "$QUIET" != true ] || return 1
+  # A team that syncs from a server: agmsgd's wait reads only this machine's store, so a message
+  # sent during the wait would never arrive and the wait would end with a false "nothing". Until
+  # the wait can cover the server, this is the ordinary check, said in one line.
+  if [ "$_agmsg_on_demand" = true ]; then
+    echo "agmsg: waiting for a message is not available for a team that syncs from a server yet; this is the ordinary check."
+    return 1
+  fi
+  local secs="$WAIT_SECONDS" node_path result kind reason
+  if [ "$secs" = default ]; then secs="$("$SCRIPT_DIR/config.sh" get delivery.agent.wait_seconds 600 2>/dev/null || echo 600)"; fi
+  case "$secs" in ''|*[!0-9]*) echo "agmsg: --wait takes a whole number of seconds" >&2; return 1 ;; esac
+  if [ "$secs" -lt 1 ] || [ "$secs" -gt 3600 ]; then echo "agmsg: --wait takes 1 to 3600 seconds" >&2; return 1; fi
+  node_path="$(command -v node 2>/dev/null || true)"
+  [ -n "$node_path" ] || return 1
+  result="$("$node_path" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/agent-wait-client.mjs" "${SCRIPT_DIR%/scripts}" "$TEAM" "$AGENT" "$secs" ${WAIT_SESSION:+"$WAIT_SESSION"} 2>/dev/null)" || return 1
+  kind="$(printf '%s' "$result" | sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p')"
+  case "$kind" in
+    messages) return 0 ;;
+    server_synced)
+      echo "agmsg: waiting for a message is not available for a team that syncs from a server yet; this is the ordinary check."
+      return 1 ;;
+    busy) return 2 ;;
+    failed)
+      # The wait was sent and did not finish (error answer, socket error, no answer in time):
+      # never "nothing new".
+      reason="$(printf '%s' "$result" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')"
+      echo "agmsg: the wait did not finish: ${reason:-no answer}"
+      return 2 ;;
+    ended)
+      # Rule 4: a wait replaced by the person's newer conversation ends silently. Only a connection
+      # that dropped with no answer at all gets its own line.
+      case "$result" in *'"reason":"superseded"'*) return 2 ;; esac
+      echo "agmsg: the wait ended without an answer (agmsgd went away or the connection dropped)"
+      return 2 ;;
+    could_not_check)
+      reason="$(printf '%s' "$result" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')"
+      # Storage agmsgd does not serve (jsonl): the plain check above already ran, so this is
+      # the plain "nothing new", not a failed check.
+      case "$reason" in *"not yet supported"*) return 1 ;; esac
+      echo "agmsg: I could not check for new messages: ${reason:-the wait did not finish}"
+      return 2 ;;
+    *) return 1 ;;
+  esac
+}
+
 _agmsg_say_none() {
   if [ -n "$_agmsg_fetch_note" ]; then
     echo "agmsg: I could not check for new messages: $_agmsg_fetch_note (nothing was waiting on this machine)"
@@ -77,6 +143,34 @@ _agmsg_say_none() {
     echo "No new messages."
   fi
 }
+
+# Rule 4 on an always-on host: a plain inbox asks agmsgd's `check` BEFORE it reads the store. A wait
+# open for this member answers busy (a scheduled run prints nothing and marks nothing); a check that
+# carries --session ends that older wait. On a PC (no recorded host terminal) this is one file test:
+# nothing is started and the read below is as it always was. On a host it is one node client and one
+# read of the recorded terminal. Also before a --wait run, so it cannot read or mark past an open
+# wait either. Not asked: --quiet (a hook), and the exec rerun after a wait.
+_agmsg_always_on_host() {
+  [ -f "$SCRIPT_DIR/../run/install-terminal" ] || return 1
+  local t
+  SKILL_DIR="${SKILL_DIR:-${SCRIPT_DIR%/scripts}}"
+  # shellcheck disable=SC1091
+  { . "$SCRIPT_DIR/lib/type-registry.sh" && . "$SCRIPT_DIR/lib/terminal-registry.sh" && . "$SCRIPT_DIR/lib/delivery-terminal.sh"; } 2>/dev/null || return 1
+  t="$(agmsg_install_terminal_read 2>/dev/null)" || return 1
+  [ "$(agmsg_terminal_get "$t" host 2>/dev/null)" = 1 ]
+}
+if [ "$QUIET" != true ] && [ "${AGMSG_INBOX_AFTER_WAIT:-}" != 1 ] && _agmsg_always_on_host; then
+  _agmsg_node="$(command -v node 2>/dev/null || true)"
+  if [ -n "$_agmsg_node" ]; then
+    _agmsg_ck="$("$_agmsg_node" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/agent-wait-client.mjs" --check "${SCRIPT_DIR%/scripts}" "$TEAM" "$AGENT" ${WAIT_SESSION:+"$WAIT_SESSION"} 2>/dev/null || true)"
+    case "$_agmsg_ck" in
+      '{"type":"busy"}'*) exit 0 ;;
+      # Asked and not answered (delivery is never blocked by a broken agmsgd): one line, then
+      # the store is read directly as before. Only busy stops the read.
+      '{"type":"failed"'*) echo "agmsg: agmsgd did not answer the check; reading directly" ;;
+    esac
+  fi
+fi
 
 # An inbox check must not create the store, so a team that has never been
 # written to has no file yet. Since the stores split per team that is the
@@ -86,6 +180,9 @@ _agmsg_say_none() {
 # Driver-level, so it covers jsonl's events.jsonl as well as sqlite's file.
 if ! storage_store_exists "$TEAM"; then
   if [ "$QUIET" = true ]; then exit 0; fi
+  _agmsg_wait_rc=0; _agmsg_wait_for_message || _agmsg_wait_rc=$?
+  if [ "$_agmsg_wait_rc" = 0 ]; then AGMSG_INBOX_AFTER_WAIT=1 exec "$0" "$TEAM" "$AGENT"; fi
+  if [ "$_agmsg_wait_rc" = 2 ]; then exit 0; fi
   _agmsg_say_none
   exit 0
 fi
@@ -98,6 +195,9 @@ UNREAD_JSONL=$(storage_list_unread "$TEAM" "$AGENT")
 
 if [ -z "$UNREAD_JSONL" ]; then
   if [ "$QUIET" = true ]; then exit 0; fi
+  _agmsg_wait_rc=0; _agmsg_wait_for_message || _agmsg_wait_rc=$?
+  if [ "$_agmsg_wait_rc" = 0 ]; then AGMSG_INBOX_AFTER_WAIT=1 exec "$0" "$TEAM" "$AGENT"; fi
+  if [ "$_agmsg_wait_rc" = 2 ]; then exit 0; fi
   _agmsg_say_none
   exit 0
 fi

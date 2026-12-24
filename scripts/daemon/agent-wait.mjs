@@ -105,9 +105,13 @@ export function createWaitRegistry({
     let lastChecked = null;
     let done = false;
 
+    let dropOnClose = null;
+
     function end(responseObj) {
       if (done) return;
       done = true;
+      // The connection outlives this wait; do not leave the close callback on it.
+      if (typeof dropOnClose === "function") dropOnClose();
       if (waits.get(key) === entry) waits.delete(key);
       abort.abort();
       // A closed connection has no one to answer.
@@ -115,7 +119,7 @@ export function createWaitRegistry({
     }
     const entry = { end, lastCheckedAt: () => lastChecked };
     waits.set(key, entry);
-    ctx.onClose(() => end(null));
+    dropOnClose = ctx.onClose(() => end(null));
 
     (async () => {
       try {

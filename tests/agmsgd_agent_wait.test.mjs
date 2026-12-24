@@ -10,10 +10,10 @@ function fakeCtx() {
   const ctx = {
     closed: false,
     respond(obj) { answers.push(obj); },
-    onClose(fn) { closers.push(fn); },
+    onClose(fn) { closers.push(fn); return () => { const at = closers.indexOf(fn); if (at !== -1) closers.splice(at, 1); }; },
     close() { ctx.closed = true; for (const fn of closers) fn(); },
   };
-  return { ctx, answers };
+  return { ctx, answers, closers };
 }
 
 // A manual clock: sleep(ms) advances it, so a test never waits real time.
@@ -289,4 +289,13 @@ test("wait: the length comes from the caller only; a missing or silly one is an 
     assert.equal((await reg.onWait(msg, ctx)).type, "error");
   }
   assert.equal(reg.size(), 0);
+});
+
+test("wait: when a wait ends, its close callback is taken off the connection", async () => {
+  const c = clock();
+  const reg = createWaitRegistry({ ...c, pollMs: 1000, check: async () => MESSAGES });
+  const { ctx, answers, closers } = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000 }, ctx);
+  await until(() => answers.length === 1, "answered");
+  assert.equal(closers.length, 0);
 });
