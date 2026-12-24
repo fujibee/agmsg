@@ -229,7 +229,7 @@ function cycleStampPath(team) {
 // write is that `status` under-reports -- it says "no cycle recorded" when one
 // happened -- and that direction is the safe one. Claiming a success that did
 // not happen is the failure this exists to prevent.
-async function recordCycleSuccess(team, at, writeFileCall = writeFile, durationMs = null) {
+export async function recordCycleSuccess(team, at, writeFileCall = writeFile, durationMs = null, engineId = null) {
   try {
     const path = cycleStampPath(team);
     let first = at;
@@ -240,6 +240,7 @@ async function recordCycleSuccess(team, at, writeFileCall = writeFile, durationM
     await writeFileCall(path, `${JSON.stringify({
       type: "sync_cycle_stamp", first_success_at: first, last_success_at: at,
       ...(Number.isFinite(durationMs) ? { last_duration_ms: Math.round(durationMs) } : {}),
+      ...(typeof engineId === "string" && engineId !== "" ? { engine_id: engineId } : {}),
     })}\n`);
   } catch { /* best-effort: never fail a working cycle over its own bookkeeping */ }
 }
@@ -4610,7 +4611,8 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // consistentReadStateContext asks again when the member list disagrees on
   // `min_available_seq`. `pullCapabilities` is the freshest of those.
   if (dependencies.roundCapabilities) dependencies.roundCapabilities.value = pullCapabilities;
-  // An engine that agmsgd runs only for a wait on an on-demand team (AGMSG_SYNC_READ_STATE_IDLE_MS)
+  // An engine that agmsgd runs only for a wait on an on-demand team (AGMSG_SYNC_READ_STATE_IDLE_MS,
+  // an on/off flag: the interval itself is the idle safety net, IDLE_SAFETY_NET_MS)
   // does the read-state round, which starts driver processes, only when something moved: a pulled
   // message, a local change (the push prepare ran), or at the idle safety net, once a minute. That is
   // the freshness of the fetch tick it replaces. Every other engine runs it every cycle, as before.
@@ -4960,7 +4962,7 @@ export async function runLoop(config, options, dependencies = {}) {
       // The loop's rule is that nothing about recording a success may cost the
       // success. Same shape as the `cycle.error` logging below.
       try {
-        await recordCycleCall(config.local_team, nowCall(), undefined, Math.max(0, clockMsCall() - cycleBeganMs));
+        await recordCycleCall(config.local_team, nowCall(), undefined, Math.max(0, clockMsCall() - cycleBeganMs), process.env.AGMSG_SYNC_ENGINE_ID || null);
         // A success outdates any refusal on record. Cleared HERE, beside the
         // stamp, so a reader that never looks at the timestamps still sees the
         // right thing most of the time — but the guarantee is the reader's

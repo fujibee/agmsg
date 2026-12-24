@@ -320,17 +320,21 @@ export function createSyncSupervisor({
     return out;
   }
 
-  function childEnv(team) {
+  function childEnv(team, engineId = null) {
     const out = {};
     for (const [key, value] of Object.entries(env)) if (!SECRET_ENV.test(key) && value !== undefined) out[key] = value;
     const ca = recordedCa(team);
     if (out.CURL_CA_BUNDLE === undefined && ca.curl) out.CURL_CA_BUNDLE = ca.curl;
     if (out.NODE_EXTRA_CA_CERTS === undefined && ca.node) out.NODE_EXTRA_CA_CERTS = ca.node;
     out.AGMSG_SYNC_SUPERVISED = "agmsgd";
+    // Names this one engine process in the stamp it writes, so a round can be told from one written
+    // by anything else that shares the stamp file (a direct once or fetch run, an earlier engine).
+    delete out.AGMSG_SYNC_ENGINE_ID;
+    if (engineId !== null) out.AGMSG_SYNC_ENGINE_ID = engineId;
     // An engine run only because a wait is open on an on-demand team keeps the read-state round to
     // once a minute while idle: the freshness of the fetch tick it replaces, without a driver
     // process every few seconds. An engine-mode team's engine is not asked to.
-    if (syncsOnDemand(installRoot, team)) out.AGMSG_SYNC_READ_STATE_IDLE_MS = "60000";
+    if (syncsOnDemand(installRoot, team)) out.AGMSG_SYNC_READ_STATE_IDLE_MS = "1"; // a flag; the one-minute bound is the idle safety net
     // Named in the engine's lifetime lock, so a later agmsgd can tell its own previous child.
     out.AGMSG_SYNC_SUPERVISED_BY = `${process.pid}:${startedAtMs}`;
     return out;
@@ -453,10 +457,12 @@ export function createSyncSupervisor({
     try {
       // An engine run only for a wait on an on-demand team cycles every WAIT_ENGINE_INTERVAL_S: the
       // wait itself looks every 15 s, and a faster idle cycle costs a driver process each time.
+      const engineId = randomBytes(8).toString("hex");
+      entry.engineId = engineId;
       const args = ["run", "--team", team];
       if (syncsOnDemand(installRoot, team)) args.push("--interval", String(WAIT_ENGINE_INTERVAL_S));
       child = spawnProcess("bash", [join(scriptsDir, "remote-sync.sh"), ...args], {
-        env: childEnv(team), stdio: ["ignore", fd, fd], windowsHide: true,
+        env: childEnv(team, engineId), stdio: ["ignore", fd, fd], windowsHide: true,
       });
     } catch (error) {
       try { closeSync(fd); } catch { /* ignore */ }
@@ -595,6 +601,9 @@ export function createSyncSupervisor({
     const completed = Date.parse(stamp?.last_success_at ?? "");
     const duration = stamp?.last_duration_ms;
     if (!Number.isFinite(completed) || !Number.isFinite(duration)) return { ok: false, reason: "no completed sync round on record yet" };
+    // The stamp file is shared with every other writer (a direct once or fetch run, an earlier
+    // engine): only a round this engine process wrote itself counts.
+    if (!entry.engineId || stamp?.engine_id !== entry.engineId) return { ok: false, reason: "the last completed round was not written by this engine process" };
     if (completed < (entry.startedAt ?? 0)) return { ok: false, reason: "the last completed round is from an earlier engine process" };
     if (completed - duration < sinceMs) return { ok: false, reason: "the last completed round began before the question" };
     return { ok: true, completed_at: iso(completed) };

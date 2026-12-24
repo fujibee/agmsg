@@ -30,6 +30,7 @@ import {
   configure,
   cycle,
   driverCapabilitiesOnce,
+  recordCycleSuccess,
   newSkipState,
   noteSkips,
   skipPlan,
@@ -4395,6 +4396,17 @@ test("cycle: a wait engine (readStateIdle) skips the read-state round on an idle
   withMessage.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
   await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, { ...withMessage, readStateIdle: true });
   assert.deepEqual(runs, ["read-state"]);
+});
+
+test("the cycle stamp carries the engine name only when one is given", async () => {
+  const written = [];
+  const writeFileCall = async (path, text) => { written.push(JSON.parse(text)); };
+  process.env.AGMSG_SYNC_CONNECTION_DIR = "/nonexistent-agmsg-stamp-test";
+  await recordCycleSuccess("t1", "2026-12-24T10:00:00.000Z", writeFileCall, 120, "abc123");
+  await recordCycleSuccess("t1", "2026-12-24T10:00:01.000Z", writeFileCall, 120);
+  assert.equal(written[0].engine_id, "abc123");
+  assert.equal("engine_id" in written[1], false);
+  delete process.env.AGMSG_SYNC_CONNECTION_DIR;
 });
 
 test("cycle: an unknown fingerprint (null) runs prepare and does not arm", async () => {

@@ -834,7 +834,13 @@ test('a stop signals the whole tree: the process group on POSIX, taskkill /T on 
 
 const runs = (h) => h.spawned.filter((s) => s.args[1] === 'run');
 const fetchesOf = (h) => h.spawned.filter((s) => s.args[1] === 'fetch');
-const writeStamp = (h, team, at, durationMs) => writeFileSync(path.join(h.root, 'run', `remote-sync.${team}.cycles.json`), JSON.stringify({ type: 'sync_cycle_stamp', first_success_at: at, last_success_at: at, last_duration_ms: durationMs }));
+// The stamp an engine writes names its process (AGMSG_SYNC_ENGINE_ID, set by the supervisor at spawn);
+// engineId: null writes one with no name, as a direct once or fetch run does.
+const writeStamp = (h, team, at, durationMs, engineId = undefined) => {
+  const latest = runs(h).filter((s) => s.args[3] === team).at(-1);
+  const id = engineId === undefined ? latest?.opts?.env?.AGMSG_SYNC_ENGINE_ID : engineId;
+  writeFileSync(path.join(h.root, 'run', `remote-sync.${team}.cycles.json`), JSON.stringify({ type: 'sync_cycle_stamp', first_success_at: at, last_success_at: at, last_duration_ms: durationMs, ...(id ? { engine_id: id } : {}) }));
+};
 
 test('an open wait runs the team engine instead of the fetch child, and never both at once', async (t) => {
   const h = fetchHarness(t);
@@ -923,7 +929,7 @@ test('roundSince: only a round that began after the question and completed on th
   assert.equal(ok.ok, true);
   assert.equal(ok.completed_at, iso(h.clock.t));
   // A stamp that cannot say how long the round took proves nothing.
-  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.cycles.json'), JSON.stringify({ type: 'sync_cycle_stamp', last_success_at: iso(h.clock.t) }));
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.cycles.json'), JSON.stringify({ type: 'sync_cycle_stamp', last_success_at: iso(h.clock.t), engine_id: runs(h).at(-1).opts.env.AGMSG_SYNC_ENGINE_ID }));
   assert.equal(h.supervisor.roundSince('od', asked).ok, false);
   // An engine that is failing (named state) completes nothing.
   writeStamp(h, 'od', iso(h.clock.t), 1_000);
@@ -968,9 +974,49 @@ test('an engine started for a wait on an on-demand team is told to keep the read
   await h.supervisor.pollOnce();
   const od = runs(h).find((s) => s.args[3] === 'od');
   const plain = runs(h).find((s) => s.args[3] === 'plain');
-  assert.equal(od.opts.env.AGMSG_SYNC_READ_STATE_IDLE_MS, '60000');
+  assert.equal(od.opts.env.AGMSG_SYNC_READ_STATE_IDLE_MS, '1');
   assert.deepEqual(od.args.slice(1), ['run', '--team', 'od', '--interval', '15']);
   assert.deepEqual(plain.args.slice(1), ['run', '--team', 'plain']);
   assert.equal(plain.opts.env.AGMSG_SYNC_READ_STATE_IDLE_MS, undefined);
   release();
+});
+
+test('roundSince: a round written by anything but this engine process does not count (a direct once or fetch run, an earlier holder)', async (t) => {
+  const h = fetchHarness(t);
+  const release = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  const first = runs(h).at(-1).opts.env.AGMSG_SYNC_ENGINE_ID;
+  assert.match(first, /^[0-9a-f]{16}$/);
+  const iso = (ms) => new Date(ms).toISOString();
+  const asked = h.clock.t;
+  h.advance(10_000);
+  // An unrelated writer (no engine name) updates the shared stamp after the question.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, null);
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false, 'a stamp with no engine name');
+  // Another process's name.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, 'ffffffffffffffff');
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false, 'a stamp naming another engine');
+  // This engine's own round counts.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, first);
+  assert.equal(h.supervisor.roundSince('od', asked).ok, true);
+  // A holder change: the engine is stopped and a new one started; the old one's stamp is not evidence.
+  release();
+  h.advance(31_000);
+  await h.supervisor.pollOnce();
+  runs(h).length; // the first engine is told to stop after the grace
+  h.spawned.filter((s) => s.args[1] === 'run').at(-1).child?.die?.(0, 'SIGTERM');
+  await h.supervisor.pollOnce();
+  const release2 = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  fetchesOf(h).at(-1)?.child?.die?.(0, 'SIGTERM');
+  await h.supervisor.pollOnce();
+  const second = runs(h).at(-1).opts.env.AGMSG_SYNC_ENGINE_ID;
+  assert.notEqual(second, first);
+  const asked2 = h.clock.t;
+  h.advance(5_000);
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, first);
+  assert.equal(h.supervisor.roundSince('od', asked2).ok, false, 'the stamp of the previous holder');
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, second);
+  assert.equal(h.supervisor.roundSince('od', asked2).ok, true);
+  release2();
 });

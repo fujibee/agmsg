@@ -169,6 +169,10 @@ export function createCheckHandler({ storageDir, readTeamConfig, readDriver = re
 // waits.supersede(team, member, {session})), then answers with `check`'s own
 // typed result -- the exact same shape a `wait` resolves to, since a `wait`
 // is "the same question, asked again until it stops being nothing".
+// A plain check answers from the local store only. For a team that syncs from a server its "nothing"
+// is therefore NOT covering (no sync round is known to have finished after the question); only a
+// wait, through the server-aware check, may say nothing for such a team. A caller that reads this
+// answer as "nothing is waiting on the server" would get that gap back.
 export function createCheckRequestHandler({ check, waits }) {
   return async function onCheck(msg) {
     const { team, member, session } = msg;
