@@ -219,6 +219,11 @@ _AGMSG_PARTITION_TEAM_KEYS=()
 _AGMSG_PARTITION_TEAM_VALS=()
 _AGMSG_PARTITION_TEAM_EPOCH=()
 _AGMSG_PARTITION_TEAM_MAX=64
+# A process that lives for one short job (a sync driver verb) can set this to 1
+# after sourcing: a team's answer is then reused for the life of that process.
+# Never set it in a long loop (watch.sh): that is the #1329 regression. A plain
+# shell variable, not exported, so a child process never inherits it.
+_AGMSG_PARTITION_PROCESS_CACHE=0
 _agmsg_partition_load() {
   # The registry may not be sourced yet — agmsg_db_path is reachable without
   # going through agmsg_storage_load. Same guarded pull-in that uses.
@@ -244,7 +249,7 @@ _agmsg_partition_load() {
       # for callers outside watch.sh's own loop instead of inside it. Only
       # watch.sh's loop ever bumps this past 0, so gating the HIT on that is
       # what keeps every other caller's behavior unchanged (always fresh).
-      if [ "$_AGMSG_POLL_CYCLE_EPOCH" -gt 0 ] && [ "${_AGMSG_PARTITION_TEAM_EPOCH[$_i]}" = "$_AGMSG_POLL_CYCLE_EPOCH" ]; then
+      if [ "$_AGMSG_PARTITION_PROCESS_CACHE" = 1 ] || { [ "$_AGMSG_POLL_CYCLE_EPOCH" -gt 0 ] && [ "${_AGMSG_PARTITION_TEAM_EPOCH[$_i]}" = "$_AGMSG_POLL_CYCLE_EPOCH" ]; }; then
         name="${_AGMSG_PARTITION_TEAM_VALS[$_i]}"
       fi
       break

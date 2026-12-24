@@ -83,8 +83,13 @@ agmsg_bridge_guard_install() {
   declare -F _bridge_original_mark >/dev/null && return 0
   declare -F storage_mark_read_batch >/dev/null || return 1
   declare -F storage_read_cursor_consume >/dev/null || return 1
-  eval "$(declare -f storage_mark_read_batch | sed '1s/storage_mark_read_batch/_bridge_original_mark/')"
-  eval "$(declare -f storage_read_cursor_consume | sed '1s/storage_read_cursor_consume/_bridge_original_consume/')"
+  # Rename by expanding the printed definition: the first match is the
+  # function name on its first line; no sed process is started.
+  local _def
+  _def=$(declare -f storage_mark_read_batch)
+  eval "${_def/storage_mark_read_batch/_bridge_original_mark}"
+  _def=$(declare -f storage_read_cursor_consume)
+  eval "${_def/storage_read_cursor_consume/_bridge_original_consume}"
   storage_mark_read_batch() {
     agmsg_bridge_guard_check "$@" || { echo runtime_error; return 13; }
     _bridge_original_mark "$@"

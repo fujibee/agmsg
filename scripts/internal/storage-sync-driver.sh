@@ -21,6 +21,9 @@ export SKILL_DIR
 # shellcheck disable=SC1091
 . "$SKILL_DIR/scripts/lib/storage.sh"
 agmsg_storage_load
+# One verb is one short process: a team's partition cannot move under it in a
+# way it could act on, so look each team up once (see storage.sh).
+_AGMSG_PARTITION_PROCESS_CACHE=1
 
 # Every sqlite3 call the driver makes below records how it ended in this file
 # (storage.sh `_agmsg_sqlite_recording`), so a non-zero exit can be told apart
