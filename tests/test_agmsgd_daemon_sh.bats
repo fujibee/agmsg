@@ -870,7 +870,7 @@ _wait_for_launches() {   # <at least>
 
 @test "session start under agmsgd mode: a start whose daemon.sh is still alive holds back a second one" {
   _session_start_fixture
-  bash -c 'sleep 30; :' x "$TEST_SKILL_DIR/scripts/daemon.sh" </dev/null >/dev/null 2>&1 3>&- &
+  bash -c 'exec -a "bash $0 start" sleep 30' "$TEST_SKILL_DIR/scripts/daemon.sh" </dev/null >/dev/null 2>&1 3>&- &
   local pid=$!
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 5, set_by = 'start:$pid.1', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
   run _session_start
@@ -890,6 +890,55 @@ _wait_for_launches() {   # <at least>
   local n; n="$(_launches)"
   kill "$pid" 2>/dev/null || true
   [ "$n" = 1 ]
+}
+
+# _agmsg_start_process_is_ours reads the process's command line as text: the install's own
+# daemon.sh as a whole argument counts (a spaced path, or the same directory through a symlink),
+# a similarly named script, another install with the same ending, or a process that only mentions
+# the path does not.
+_ours_fixture() {   # makes $OURS_ROOT (a path with a space) and the fake launchers
+  mkdir -p "$BATS_TEST_TMPDIR/ours"
+  OURS_BASE="$(cd "$BATS_TEST_TMPDIR/ours" && pwd -P)"
+  OURS_ROOT="$OURS_BASE/in stall"
+  mkdir -p "$OURS_ROOT/scripts" "$OURS_BASE/other/in stall/scripts"
+  printf 'sleep 30\n:\n' > "$OURS_ROOT/scripts/daemon.sh"
+  cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_ROOT/scripts/daemon.sh-copy"
+  cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_BASE/other/in stall/scripts/daemon.sh"
+  cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_BASE/mention.sh"
+  ln -s "$OURS_ROOT" "$OURS_BASE/lnk"
+}
+_ours_run() {   # <script> [arg...]  -> prints pid of a live process running: bash <script> start ...
+  bash "$@" </dev/null >/dev/null 2>&1 3>&- &
+  OURS_PID=$!
+}
+_is_ours() {   # <root> -> status of _agmsg_start_process_is_ours for $OURS_PID
+  bash -c '. "$1/scripts/lib/sync-autostart.sh"; _agmsg_start_process_is_ours "start:$2.1" "$3"' _ "$TEST_SKILL_DIR" "$OURS_PID" "$1"
+}
+
+@test "start process identity: the install's own daemon.sh counts, as a spaced path and through a symlink" {
+  _session_start_fixture
+  _ours_fixture
+  _ours_run "$OURS_ROOT/scripts/daemon.sh" start --only-if-op-gen 3
+  run _is_ours "$OURS_ROOT"
+  local a=$status
+  run _is_ours "$OURS_BASE/lnk"
+  local b=$status
+  kill "$OURS_PID" 2>/dev/null || true
+  [ "$a" -eq 0 ]
+  [ "$b" -eq 0 ]
+}
+
+@test "start process identity: a similarly named script, another install with the same ending, and a process that only mentions the path do not count" {
+  _session_start_fixture
+  _ours_fixture
+  local st=""
+  _ours_run "$OURS_ROOT/scripts/daemon.sh-copy" start
+  run _is_ours "$OURS_ROOT"; st="$st $status"; kill "$OURS_PID" 2>/dev/null || true
+  _ours_run "$OURS_BASE/other/in stall/scripts/daemon.sh" start
+  run _is_ours "$OURS_ROOT"; st="$st $status"; kill "$OURS_PID" 2>/dev/null || true
+  _ours_run "$OURS_BASE/mention.sh" start "$OURS_ROOT/scripts/daemon.sh"
+  run _is_ours "$OURS_ROOT"; st="$st $status"; kill "$OURS_PID" 2>/dev/null || true
+  [ "$st" = " 1 1 1" ]
 }
 
 @test "session start under agmsgd mode: once agmsgd is up again the record of an earlier failed start is cleared" {

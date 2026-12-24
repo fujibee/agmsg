@@ -46,16 +46,26 @@
 # WAITING. The session goes on and the line says a start is still in flight.
 
 # The recorded start (set_by "start:<pid>.<n>", written by a guarded `daemon.sh start`) is under
-# way only if that pid is alive AND its command line is this install's scripts/daemon.sh: after a
-# reboot the same number can belong to anything. Where the command line cannot be read (Git Bash
-# has no `ps -o`) the answer is "not ours": the guarded start that follows cannot double an owner.
+# way only if that pid is alive AND its command line is `<shell> <this install's scripts/daemon.sh>
+# start ...`: after a reboot the same number can belong to anything. The path must be the whole
+# argument right after the shell (a similarly named script, another install whose path ends the same
+# way, or a process that only mentions the path does not count); the command line is read as text, so
+# a path with spaces works, and the install root is tried as given and as its physical path. Where
+# the command line cannot be read (Git Bash has no `ps -o`) the answer is "not ours": the guarded
+# start that follows cannot double an owner.
 _agmsg_start_process_is_ours() {   # <set_by> <install root>
-  local pid="${1#start:}" cmd
+  local pid="${1#start:}" cmd phys cand
   pid="${pid%%.*}"
   case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
   kill -0 "$pid" 2>/dev/null || return 1
   cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || return 1
-  [[ "$cmd" == *"$2/scripts/daemon.sh"* ]]
+  cmd=" $cmd "
+  phys="$(cd -P -- "$2" 2>/dev/null && pwd -P)" || phys=""
+  for cand in "$2" "$phys"; do
+    [ -n "$cand" ] || continue
+    case "$cmd" in *"sh $cand/scripts/daemon.sh start "*) return 0 ;; esac
+  done
+  return 1
 }
 
 # Under sync mode agmsgd starting the engines is agmsgd's job, and a down agmsgd is brought back
