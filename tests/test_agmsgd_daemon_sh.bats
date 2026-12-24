@@ -843,6 +843,23 @@ _wait_for_launches() {   # <at least>
   [ "$(_launches)" = 1 ]
 }
 
+@test "session start under agmsgd mode: a start refused because an install or update holds the operation is not a failure and records nothing" {
+  _session_start_fixture
+  printf '#!/usr/bin/env bash\necho "agmsg daemon: another agmsg install or update is running; agmsgd will start when it finishes." >&2\nexit 1\n' > "$SCRIPTS/daemon.sh"
+  chmod +x "$SCRIPTS/daemon.sh"
+  run _session_start
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  sleep 2
+  [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+  # any other refusal is recorded
+  printf '#!/usr/bin/env bash\necho "agmsg daemon start: no usable Node found" >&2\nexit 1\n' > "$SCRIPTS/daemon.sh"
+  run _session_start
+  local i=0
+  while [ "$i" -lt 100 ] && [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]; do sleep 0.1; i=$((i + 1)); done
+  [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+}
+
 @test "session start under agmsgd mode: once agmsgd is up again the record of an earlier failed start is cleared" {
   _session_start_fixture
   ( . "$SCRIPTS/lib/down-notice.sh"; AGMSG_DOWN_NOTICE_ROOT="$TEST_SKILL_DIR" down_notice_set agmsgd down "earlier failure" "x" )

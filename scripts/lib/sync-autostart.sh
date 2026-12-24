@@ -89,7 +89,7 @@ agmsg_sync_autostart() {
     # No login service is registered. A start that fails leaves the down notice that `daemon
     # start` or this child records, and the next session start says so (below).
     if [ "$AGMSGD_HEALTH" = stopped ] && [ "$AGMSGD_DESIRED" != off ] && [ -f "$_root/scripts/daemon.sh" ]; then
-      local _gen _flag _row _by _age _ostate _opid _oage _upd=0 _now
+      local _gen _flag _row _by _age _ostate _opid _oage _upd=0 _now _out
       # An update is stopping and restarting agmsgd right now (the marker it writes, believed for
       # two minutes like the "stopped while enabled" warning): the update's own restart starts it,
       # and a start here would move op_gen under it. A killed update cannot hold this for good.
@@ -120,10 +120,15 @@ agmsg_sync_autostart() {
         if [ "$AGMSGD_DESIRED" = on ]; then _flag=--only-if-op-gen; else _flag=--unless-off-at-op-gen; fi
         (
           agmsg_close_inherited_fds
-          bash "$_root/scripts/daemon.sh" start "$_flag" "$_gen" </dev/null >/dev/null 2>&1 || {
-            [ -f "$_root/run/down/agmsgd.json" ] ||
-              AGMSG_DOWN_NOTICE_ROOT="$_root" down_notice_set agmsgd down "agmsgd could not be started at session start" \
-                "$(agmsg_shq "$_root/scripts/agmsg") daemon start" 2>/dev/null || true
+          _out="$(bash "$_root/scripts/daemon.sh" start "$_flag" "$_gen" </dev/null 2>&1)" || {
+            # An install or update holding the operation lock (or a lock another command holds for
+            # a moment) is not a failed start: nothing is recorded, the update starts agmsgd itself.
+            case "$_out" in
+              *"install or update is running"*|*"could not acquire the install operation lock"*) ;;
+              *) [ -f "$_root/run/down/agmsgd.json" ] ||
+                   AGMSG_DOWN_NOTICE_ROOT="$_root" down_notice_set agmsgd down "agmsgd could not be started at session start" \
+                     "$(agmsg_shq "$_root/scripts/agmsg") daemon start" 2>/dev/null || true ;;
+            esac
           }
         ) </dev/null >/dev/null 2>&1 3>&- 4>&- &
         disown 2>/dev/null || true
