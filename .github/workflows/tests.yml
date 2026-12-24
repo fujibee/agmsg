@@ -68,8 +68,12 @@ on:
   # issue (the notify-daily-red job at the end).
   schedule:
     - cron: '0 12 * * *'
+  # A push to main runs nothing: the pull request already passed its checks
+  # before the merge, and the daily run above covers what the merge may break
+  # on main. Nothing reads a main-push run (#1304, below). A push to an
+  # integration branch still runs the fast checks.
   push:
-    branches: [main, 'integration/**']
+    branches: ['integration/**']
   pull_request:
     branches: [main, 'integration/**']
     # Default types are [opened, synchronize, reopened]; closed is added on

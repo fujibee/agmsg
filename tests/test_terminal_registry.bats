@@ -5001,7 +5001,11 @@ TABLE
   grep -Fq "herdr:$HERDR_SOCKET_PATH:wC:p4" "$(agmsg_spawn_path seatteam alice)"
 }
 
-@test "actas-claim: a pane the session is NOT in keeps the other seat's record" {
+# An actas typed in a pane takes that pane over: the seat acting now is the one
+# sitting in it. Here the pane comes from this process's own HERDR_PANE_ID, while
+# herdr still lists an earlier session there (the shape a /clear or a restart
+# leaves) -- the older record is replaced, not obeyed.
+@test "actas-claim: the pane this process is in is taken over from a stale record of an earlier session" {
   _install_fake_herdr "someone-else"
   export HERDR_ENV=1
   export HERDR_PANE_ID="wC:p4"
@@ -5014,7 +5018,96 @@ TABLE
 
   run --separate-stderr bash "$SKILL_DIR/scripts/actas-claim.sh" /proj/A claude-code alice "sess-bare.4242"
   [ "$status" -eq 0 ]
-  [ "$(printf '%s\n' "$output" | grep -c '^placement=unrecorded team=seatteam reason=')" -eq 1 ]
+  printf '%s' "$output" | grep -Fq 'status=ok'
+  [ "$(printf '%s\n' "$output" | grep -c '^placement=replaced team=seatteam previous=seatteam__stale recorded_at=')" -eq 1 ]
+  refute grep -q '^placement=unrecorded' <<<"$output"
+  refute test -e "$peer"
+  grep -Fq "herdr:$HERDR_SOCKET_PATH:wC:p4" "$(agmsg_spawn_path seatteam alice)"
+}
+
+@test "actas-claim: a different seat's old record from another team in this pane is replaced" {
+  _install_fake_herdr "someone-else"
+  export HERDR_ENV=1 HERDR_PANE_ID="wC:p4"
+  export AGMSG_STORAGE_PATH="$TEST_SKILL_DIR/db/messages.db"
+  bash "$SKILL_DIR/scripts/join.sh" seatteam alice claude-code /proj/A >/dev/null 2>&1
+  bash "$SKILL_DIR/scripts/join.sh" oldteam bob claude-code /proj/B >/dev/null 2>&1
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  local peer; peer="$(agmsg_spawn_path oldteam bob)"
+  mkdir -p "$(dirname "$peer")"
+  printf 'herdr:%s:wC:p4\t/proj/B\tclaude-code\n' "$HERDR_SOCKET_PATH" > "$peer"
+
+  run --separate-stderr bash "$SKILL_DIR/scripts/actas-claim.sh" /proj/A claude-code alice "sess-bare.4242"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | grep -c "^placement=replaced team=seatteam previous=${peer##*/spawn.} recorded_at=")" -eq 1 ]
+  refute grep -q '^placement=unrecorded' <<<"$output"
+  refute test -e "$peer"
+  grep -Fq "herdr:$HERDR_SOCKET_PATH:wC:p4" "$(agmsg_spawn_path seatteam alice)"
+}
+
+@test "actas-claim: every record pointing at this pane is replaced, one line each" {
+  _install_fake_herdr "someone-else"
+  export HERDR_ENV=1 HERDR_PANE_ID="wC:p4"
+  export AGMSG_STORAGE_PATH="$TEST_SKILL_DIR/db/messages.db"
+  bash "$SKILL_DIR/scripts/join.sh" seatteam alice claude-code /proj/A >/dev/null 2>&1
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  local p1 p2
+  p1="$(agmsg_spawn_path seatteam old1)"; p2="$(agmsg_spawn_path seatteam old2)"
+  mkdir -p "$(dirname "$p1")"
+  printf 'herdr:%s:wC:p4\t/proj/O1\tclaude-code\n' "$HERDR_SOCKET_PATH" > "$p1"
+  printf 'herdr:%s:wC:p4\t/proj/O2\tclaude-code\n' "$HERDR_SOCKET_PATH" > "$p2"
+
+  run --separate-stderr bash "$SKILL_DIR/scripts/actas-claim.sh" /proj/A claude-code alice "sess-bare.4242"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | grep -c '^placement=replaced team=seatteam previous=seatteam__old1 recorded_at=')" -eq 1 ]
+  [ "$(printf '%s\n' "$output" | grep -c '^placement=replaced team=seatteam previous=seatteam__old2 recorded_at=')" -eq 1 ]
+  refute test -e "$p1"
+  refute test -e "$p2"
+  grep -Fq "herdr:$HERDR_SOCKET_PATH:wC:p4" "$(agmsg_spawn_path seatteam alice)"
+}
+
+# The same seat in a second team whose members are keyed by id: its record there
+# is named "<team id>__<member id>" and carries no agent name, so a name-suffix
+# test read it as another seat's and refused this seat its own pane.
+@test "actas-claim: this seat's own id-keyed record in another team is not a rival" {
+  _install_fake_herdr "someone-else"
+  export HERDR_ENV=1 HERDR_PANE_ID="wC:p4"
+  export AGMSG_STORAGE_PATH="$TEST_SKILL_DIR/db/messages.db"
+  bash "$SKILL_DIR/scripts/join.sh" seatteam alice claude-code /proj/A >/dev/null 2>&1
+  local tid=01a002db-0be8-7b0a-8c75-8d021054d5f8 mid=01a01ca2-6d50-7147-8aa3-92ac272ff7e2
+  mkdir -p "$SKILL_DIR/teams/idteam"
+  printf '{"name":"idteam","team_id":"%s","agents":{}}' "$tid" > "$SKILL_DIR/teams/idteam/config.json"
+  printf '{"type":"member_joined","id":"ev-fixture","member_id":"%s","name":"alice","at":"2026-01-01T00:00:00Z"}\n' "$mid" > "$SKILL_DIR/teams/idteam/roster.jsonl"
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  local own_other="$SKILL_DIR/run/spawn.${tid}__${mid}"
+  mkdir -p "$SKILL_DIR/run"
+  printf 'herdr:%s:wC:p4\t/proj/A\tclaude-code\n' "$HERDR_SOCKET_PATH" > "$own_other"
+  [ "$(agmsg_spawn_path idteam alice)" = "$own_other" ]
+
+  run --separate-stderr bash "$SKILL_DIR/scripts/actas-claim.sh" /proj/A claude-code alice "sess-bare.4242"
+  [ "$status" -eq 0 ]
+  refute grep -q '^placement=unrecorded' <<<"$output"
+  refute grep -q '^placement=replaced' <<<"$output"
+  test -e "$own_other"
+  grep -Fq "herdr:$HERDR_SOCKET_PATH:wC:p4" "$(agmsg_spawn_path seatteam alice)"
+}
+
+# A Codex seat's commands can run under a shared app-server whose environment is
+# another pane's (#1736), so its HERDR_PANE_ID is not proof: the takeover still
+# waits for the terminal to show this session in the pane.
+@test "actas-claim: a Codex seat without its session shown in the pane keeps the other seat's record" {
+  _install_fake_herdr "someone-else"
+  export HERDR_ENV=1
+  export HERDR_PANE_ID="wC:p4"
+  export AGMSG_STORAGE_PATH="$TEST_SKILL_DIR/db/messages.db"
+  bash "$SKILL_DIR/scripts/join.sh" seatteam alice codex /proj/A >/dev/null 2>&1
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  local peer; peer="$(agmsg_spawn_path seatteam stale)"
+  mkdir -p "$(dirname "$peer")"
+  printf 'herdr:%s:wC:p4\t/proj/OLD\tcodex\n' "$HERDR_SOCKET_PATH" > "$peer"
+
+  run --separate-stderr bash "$SKILL_DIR/scripts/actas-claim.sh" /proj/A codex alice "sess-bare.4242"
+  [ "$status" -eq 0 ]
+  refute grep -q '^placement=replaced' <<<"$output"
   test -e "$peer"
   refute test -e "$(agmsg_spawn_path seatteam alice)"
 }

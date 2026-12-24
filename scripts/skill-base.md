@@ -278,13 +278,13 @@ If argument starts with "remote connect":
 1. Parse the required `--endpoint <url>` and `<team>`, plus optional `--e2ee`/`--plain` (at most one).
 2. Run: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh connect --endpoint <url> [--e2ee|--plain] <team>`
 3. Show the output to the user. A server that keeps a wrapped copy of the team key (key escrow) encrypts a new team by default: messages are sealed on the user's computers, and the server keeps a wrapped copy of the team key so a newly approved computer gets it automatically. The server's operator can open that copy, so never call such a team end-to-end encrypted. A server without escrow offers plain sync by default. `--e2ee` always takes the end-to-end path (the team keeps its own key, the server never gets it, and another computer gets it by hand) regardless of what the server offers; `--plain` stays unencrypted even when escrow is on offer. Pass neither to take whatever the server defaults to. The choice is fixed by the first connect.
-4. End by showing this copy-paste command for the other machine, with the actual endpoint and team substituted: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh pull --endpoint <actual-url> <actual-team>`
+4. End by showing this copy-paste command for the other machine, with the actual endpoint and team substituted: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh pull --endpoint <actual-url> <actual-team>` (add `--e2ee` before the team when the team was connected with `--e2ee`)
 
 If argument starts with "remote pull":
 1. When the user asks to join or bring in a team that already exists on a server, NEVER use `join.sh`, create a team, or create a same-named local team. Always use remote pull.
 2. Before pulling, check for a same-named local team. If one already exists without an active remote connection, stop and ask the user how to proceed; do not overwrite, merge, connect, or rename it on your own.
-3. Parse the required `--endpoint <url>` and `<team>`, plus optional `--team-id <uuid>`.
-4. Run: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh pull --endpoint <url> [--team-id <uuid>] <team>`
+3. Parse the required `--endpoint <url>` and `<team>`, plus optional `--e2ee` (the team is encrypted; needed to pull from an internet `http://` address) and `--team-id <uuid>`.
+4. Run: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh pull --endpoint <url> [--e2ee] [--team-id <uuid>] <team>`
 5. Show the output to the user.
 
 Machine B needs its own install, not just its own environment variables.

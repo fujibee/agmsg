@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Usage:
 #   remote.sh connect --endpoint <url> [--e2ee|--plain] [--encrypted-only] <team>
-#   remote.sh pull --endpoint <url> [--team-id <uuid>] <team>
+#   remote.sh pull --endpoint <url> [--e2ee] [--team-id <uuid>] <team>
 #   remote.sh unlock <team> --bundle <file> --confirm-digest <sha256>
 #   remote.sh unlock <team> --snapshot <file> (--identity <file>|--identity-stdin)
 #     [--confirm-digest <sha256>]
@@ -178,12 +178,20 @@ _remote_ensure_team() {
 # credential (there is no Authorization header), so what crosses in the clear
 # is the message bodies of a team synced with cipher `none`. Under --e2ee the
 # contents are sealed before they leave the machine.
+# _remote_validate_endpoint <endpoint> [sealed]: with "sealed" (an age-v1
+# team: --e2ee, or a binding connected with age-v1) any http:// address is
+# accepted; malformed endpoints are refused either way. Decided before any
+# request, from what this machine already knows.
 _remote_validate_endpoint() {
   local node
   node="$(agmsg_resolve_node)"
   # The address goes in on stdin, never in argv: a process list is readable by
   # every user on the machine.
-  printf '%s' "$1" | "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" --stdin
+  if [ "${2:-}" = sealed ]; then
+    printf '%s' "$1" | "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" --sealed --stdin
+  else
+    printf '%s' "$1" | "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" --stdin
+  fi
 }
 
 # An endpoint, safe to print. Keeps the scheme, host and port; DROPS everything
@@ -2446,7 +2454,9 @@ _remote_write_pulled_team() {
           # that works even when the local team is connected and must not move.
           echo "Two ways forward:"
           echo "  keep your local '$team' and take the server's team under a free name:"
-          echo "    bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$endpoint") --team-id $(agmsg_shq "$team_id") <a-free-local-name>"
+          # ${e2ee}: cmd_pull's own flag (this runs inside it), carried so the
+          # suggested pull passes the same address rule this one did.
+          echo "    bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$endpoint")$([ "${e2ee:-0}" -eq 1 ] && printf ' --e2ee') --team-id $(agmsg_shq "$team_id") <a-free-local-name>"
           # The second route frees THIS name, and only one of the two states can
           # take it. rename-team.sh is local only: it never reads or writes
           # `remote_binding` and never tells the server, so renaming a team that
@@ -2573,7 +2583,7 @@ _remote_resolve_team_id() {
 
 # The other half of connect: this machine takes a team it does not have.
 cmd_pull() {
-  local endpoint="" team_id="" team="" sync_kind="" device_endpoint_arg="" positional=() orig_args=("$@")
+  local endpoint="" team_id="" team="" sync_kind="" device_endpoint_arg="" positional=() orig_args=("$@") e2ee=0
   REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2591,13 +2601,23 @@ cmd_pull() {
       --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; REMOTE_DEVICE_AGENT_NAME_SET=1; shift ;;
       --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
       --sync=*) sync_kind="${1#--sync=}"; shift ;;
+      --e2ee) e2ee=1; shift ;;
       *) positional+=("$1"); shift ;;
     esac
   done
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
-  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--device-endpoint <url>] [--team-id <uuid>] [--org <org_id>] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>}"
-  _remote_validate_endpoint "$endpoint" || exit 1
+  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--device-endpoint <url>] [--e2ee] [--team-id <uuid>] [--org <org_id>] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>}"
+  # A team being pulled has no local binding yet, so whether it is encrypted is
+  # not known here before a request. --e2ee says so: the address rule is then
+  # lifted the same as for connect --e2ee, and the pull refuses a team the
+  # server declares plaintext right after its first answer, before any message
+  # is fetched. Without --e2ee the rule applies before any request.
+  if [ "$e2ee" -eq 1 ]; then
+    _remote_validate_endpoint "$endpoint" sealed || exit 1
+  else
+    _remote_validate_endpoint "$endpoint" || exit 1
+  fi
   endpoint="${endpoint%/}"
   # See cmd_connect: a caller that already adopted the device itself names the
   # control origin here, recorded as the binding's device_endpoint unchanged.
@@ -2712,6 +2732,8 @@ cmd_pull() {
   # that runs, rather than one with a placeholder the operator has to fill in
   # from memory.
   _remote_write_pulled_team "$team" "$team_id" "$endpoint" || exit 1
+  local bootstrap_cipher=()
+  [ "$e2ee" -eq 1 ] && bootstrap_cipher=(--require-cipher age-v1)
 
   local result pulled_id pulled_name imported pulled_sid pulled_protocol pulled_caps \
     pulled_age_v1 pulled_cipher binding_cipher
@@ -2746,7 +2768,8 @@ cmd_pull() {
     AGMSG_REMOTE_FAILURE_FILE="$failure_file" \
     AGMSG_PULL_KEY_BUNDLE="$key_bundle" \
     "$SCRIPT_DIR/remote-sync.sh" pull-bootstrap \
-      --team "$team" --team-id "$team_id" ${sync_kind:+--sync "$sync_kind"})" || bootstrap_status=$?
+      --team "$team" --team-id "$team_id" ${sync_kind:+--sync "$sync_kind"} \
+      ${bootstrap_cipher[@]+"${bootstrap_cipher[@]}"})" || bootstrap_status=$?
   if [ -n "$key_dir" ]; then
     rm -rf "$key_dir"
     trap - EXIT TERM INT HUP
@@ -4231,10 +4254,15 @@ cmd_connect() {
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
   : "${endpoint:?Usage: $_REMOTE_CONNECT_USAGE}"
-  # Decided by the address alone, before any request, for --e2ee too: sealed
-  # bodies do not cover the team id, the endpoint path or the sync metadata,
-  # which plaintext http to an internet address exposes on the way.
-  _remote_validate_endpoint "$endpoint" || exit 1
+  # The plaintext-address rule protects message bodies that would otherwise
+  # cross the network unencrypted. Under --e2ee those bodies are sealed before
+  # they leave this machine, so any http:// address is accepted (#1019); only
+  # a malformed endpoint is refused.
+  if [ "$e2ee" -eq 1 ]; then
+    _remote_validate_endpoint "$endpoint" sealed || exit 1
+  else
+    _remote_validate_endpoint "$endpoint" || exit 1
+  fi
   endpoint="${endpoint%/}"
   # A caller that already adopted the device itself (agmsg cloud's own CLI, at
   # login) names the control origin here, since nothing in this run's own device
@@ -6822,7 +6850,6 @@ cmd_set_endpoint() {
     esac
   done
   : "${endpoint:?Usage: remote.sh set-endpoint --endpoint <url> [--device-endpoint <url>] <team>}"
-  _remote_validate_endpoint "$endpoint" || exit 1
   endpoint="${endpoint%/}"
   if [ -n "$device_endpoint" ]; then
     _remote_validate_endpoint "$device_endpoint" || exit 1
@@ -6856,6 +6883,13 @@ cmd_set_endpoint() {
   if [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; then
     echo "agmsg: team '$team' is disconnected; set-endpoint moves a live binding only. To re-anchor it deliberately, run connect with the new endpoint." >&2
     exit 1
+  fi
+  # Decided by the team's own binding, read above with no request: an age-v1
+  # team may move to any http:// address, a plaintext team keeps the address rule.
+  if [ "$binding_cipher" = age-v1 ]; then
+    _remote_validate_endpoint "$endpoint" sealed || exit 1
+  else
+    _remote_validate_endpoint "$endpoint" || exit 1
   fi
   if [ "$old_endpoint" = "$endpoint" ]; then
     # The binding already names this address -- but the binding is only ONE of
