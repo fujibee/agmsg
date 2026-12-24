@@ -70,6 +70,18 @@ test("pageUrlIsTrusted: refuses a page_url whose path is not exactly /reset", ()
   assert.equal(pageUrlIsTrusted("https://app.agmsg.cloud/", "https://api.agmsg.cloud"), false);
 });
 
+test("pageUrlIsTrusted: refuses a bare trailing ? or #, and a user:pass@ part", () => {
+  assert.equal(pageUrlIsTrusted("https://app.agmsg.cloud/reset#", "https://api.agmsg.cloud"), false);
+  assert.equal(pageUrlIsTrusted("https://app.agmsg.cloud/reset?", "https://api.agmsg.cloud"), false);
+  assert.equal(pageUrlIsTrusted("https://user:pass@app.agmsg.cloud/reset", "https://api.agmsg.cloud"), false);
+});
+
+test("resetUrlFor builds the link from the parsed origin and pathname, never the raw page_url string", () => {
+  assert.equal(resetUrlFor("https://app.agmsg.cloud/reset#", "req", "nonce"), "https://app.agmsg.cloud/reset#r=req&n=nonce");
+  assert.equal(resetUrlFor("https://app.agmsg.cloud/reset?", "req", "nonce"), "https://app.agmsg.cloud/reset#r=req&n=nonce");
+  assert.equal(resetUrlFor("https://user:pass@app.agmsg.cloud/reset", "req", "nonce"), "https://app.agmsg.cloud/reset#r=req&n=nonce");
+});
+
 test("openerArgvFor: win32 never goes through cmd, so a fragment's & cannot be parsed as a command separator", () => {
   const [cmd, args] = openerArgvFor("win32", "https://app.agmsg.cloud/reset#r=abc&n=def");
   assert.notEqual(cmd, "cmd");

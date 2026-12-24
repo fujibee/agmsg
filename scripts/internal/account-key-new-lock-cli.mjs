@@ -84,8 +84,14 @@ export function openerArgvFor(platform, url) {
   return ["xdg-open", [url]];
 }
 
+// Built from the PARSED page_url's origin and pathname, not the raw string pageUrlIsTrusted
+// was handed: a page_url ending in a bare "#" or "?" (empty fragment/query, so the checks
+// above let it through) or carrying a user:pass@ part would otherwise survive into this
+// string verbatim -- a trailing "#" turns the fragment this function appends into
+// "##r=...", which the page never reads a nonce from.
 export function resetUrlFor(pageUrl, requestId, nonceB64url) {
-  return `${pageUrl}#r=${encodeURIComponent(requestId)}&n=${nonceB64url}`;
+  const page = new URL(pageUrl);
+  return `${page.origin}${page.pathname}#r=${encodeURIComponent(requestId)}&n=${nonceB64url}`;
 }
 
 // The CLI never builds the reset page's origin itself -- it comes back in the answer to the
@@ -110,8 +116,11 @@ export function pageUrlIsTrusted(pageUrl, apiOrigin) {
     return false;
   }
   if (page.protocol !== "https:") return false;
-  if (page.port !== "") return false;
-  if (page.search !== "" || page.hash !== "") return false;
+  if (page.port !== "" || page.username !== "" || page.password !== "") return false;
+  // page.search/page.hash read "" for a BARE trailing "?" or "#" too (URL parses
+  // "https://x/reset#" with an empty hash), so check the href itself for the character
+  // rather than trust the parsed, already-emptied field.
+  if (page.search !== "" || page.hash !== "" || page.href.includes("?") || page.href.includes("#")) return false;
   if (page.pathname !== "/reset") return false;
   if (page.hostname === api.hostname) return true;
   const pageLabels = page.hostname.split(".");
