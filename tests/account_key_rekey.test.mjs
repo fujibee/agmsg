@@ -1,16 +1,14 @@
-// new-lock / remove-device signed texts and the rekey HMAC binding (R14). Fixed Ed25519 test
-// keys only (same convention as the account-key vectors: a repeated-byte seed, never a real
-// key), built locally here since this module takes PEM keys (the device's own sign key is
-// stored and used as PEM elsewhere, e.g. scripts/internal/device-token.mjs) rather than raw
-// 32-byte keys.
+// new-lock's signed texts and the rekey HMAC binding (R14). Fixed Ed25519 test keys only (same
+// convention as the account-key vectors: a repeated-byte seed, never a real key), built locally
+// here since this module takes PEM keys (the device's own sign key is stored and used as PEM
+// elsewhere, e.g. scripts/internal/device-token.mjs) rather than raw 32-byte keys.
 
 import assert from "node:assert/strict";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import test from "node:test";
 import {
-  changeCommitText, checkRekeyBind, rekeyBindHmac, rekeyBindText, removeDeviceText,
-  resetRequestText, signChangeCommit, signRemoveDevice, signResetRequest, verifyChangeCommit,
-  verifyRemoveDevice, verifyResetRequest,
+  changeCommitText, checkRekeyBind, rekeyBindHmac, rekeyBindText,
+  resetRequestText, signChangeCommit, signResetRequest, verifyChangeCommit, verifyResetRequest,
 } from "../scripts/internal/account-key-rekey.mjs";
 
 const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
@@ -26,7 +24,7 @@ const device = devicePemFromSeed("21".repeat(32));
 const otherDevice = devicePemFromSeed("22".repeat(32));
 const orgId = "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6";
 
-test("resetRequestText is the exact five-line R14 step 1 text, and sign/verify round-trip", () => {
+test("resetRequestText is the exact six-line R14 step 1 text, and sign/verify round-trip", () => {
   const fields = { orgId, deviceId: "dev_abc", requestId: "req_1", nonceSha256Hex: "aa".repeat(32), expiresAt: 1700000000 };
   const text = resetRequestText(fields);
   assert.equal(text, `agmsg-reset-v1\n${orgId}\ndev_abc\nreq_1\n${"aa".repeat(32)}\n1700000000`);
@@ -55,18 +53,6 @@ test("changeCommitText is the exact six-line R14 step 4 text (no sign_pub), and 
   const sig = signChangeCommit(device.privatePem, fields);
   assert.ok(verifyChangeCommit(device.publicPem, fields, sig));
   assert.ok(!verifyChangeCommit(device.publicPem, { ...fields, newVersion: 5 }, sig));
-});
-
-test("removeDeviceText is the exact four-line remove-device text, and sign/verify round-trip; target may equal signer (self-removal)", () => {
-  const fields = { orgId, signerDeviceId: "dev_abc", targetDeviceId: "dev_xyz", at: 1700000000 };
-  const text = removeDeviceText(fields);
-  assert.equal(text, `agmsg-remove-device-v1\n${orgId}\ndev_abc\ndev_xyz\n1700000000`);
-  const sig = signRemoveDevice(device.privatePem, fields);
-  assert.ok(verifyRemoveDevice(device.publicPem, fields, sig));
-
-  const selfFields = { orgId, signerDeviceId: "dev_abc", targetDeviceId: "dev_abc", at: 1700000001 };
-  const selfSig = signRemoveDevice(device.privatePem, selfFields);
-  assert.ok(verifyRemoveDevice(device.publicPem, selfFields, selfSig));
 });
 
 test("verify functions refuse a missing key or a missing signature rather than throwing", () => {

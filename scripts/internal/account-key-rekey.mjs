@@ -1,13 +1,13 @@
-// new-lock and remove-device: the signed texts and HMAC binding this device's own CLI builds and
-// checks when renewing or removing an account key lock. Every check of these values is the
-// server's (R14); this module only builds and verifies them on the CLI side. No account-level
-// pin or chain is kept here -- a server that lies can swap a key, as elsewhere in this design.
+// new-lock: the signed texts and HMAC binding this device's own CLI builds and checks when
+// renewing an account key lock. Every check of these values is the server's (R14); this module
+// only builds and verifies them on the CLI side. No account-level pin or chain is kept here -- a
+// server that lies can swap a key, as elsewhere in this design. Removal is a browser click and
+// confirmation with no lock and no CLI command, so it has no signed text here.
 import { createHmac, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 
 export const RESET_REQUEST_FORMAT = "agmsg-reset-v1";
 export const REKEY_BIND_FORMAT = "agmsg-rekey-bind-v1";
 export const CHANGE_TEXT_FORMAT = "agmsg-account-key-change-v1";
-export const REMOVE_DEVICE_FORMAT = "agmsg-remove-device-v1";
 
 function lines(...parts) {
   return parts.join("\n");
@@ -26,8 +26,8 @@ function verifyText(pubPem, text, sigB64url) {
   }
 }
 
-// R14 step 1: POST /v1/account-key/rekey. Device-signed over org, device_id, request_id, the
-// sha256 of the CLI's own 32-byte nonce, and the request's expiry.
+// R14 step 1: POST /v1/account-key/rekey. Device-signed, six lines: the format line, org,
+// device_id, request_id, the sha256 of the CLI's own 32-byte nonce, and the request's expiry.
 export function resetRequestText({ orgId, deviceId, requestId, nonceSha256Hex, expiresAt }) {
   return lines(RESET_REQUEST_FORMAT, orgId, deviceId, requestId, nonceSha256Hex, String(expiresAt));
 }
@@ -70,18 +70,4 @@ export function signChangeCommit(signPem, fields) {
 
 export function verifyChangeCommit(pubPem, fields, sig) {
   return verifyText(pubPem, changeCommitText(fields), sig);
-}
-
-// remove-device (CLI, from either another computer or the device removing itself: target may
-// equal signer_device_id).
-export function removeDeviceText({ orgId, signerDeviceId, targetDeviceId, at }) {
-  return lines(REMOVE_DEVICE_FORMAT, orgId, signerDeviceId, targetDeviceId, String(at));
-}
-
-export function signRemoveDevice(signPem, fields) {
-  return signText(signPem, removeDeviceText(fields));
-}
-
-export function verifyRemoveDevice(pubPem, fields, sig) {
-  return verifyText(pubPem, removeDeviceText(fields), sig);
 }
