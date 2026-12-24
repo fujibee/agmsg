@@ -589,6 +589,8 @@ test('a failing team mid-hand-over: every team already stopped is started again 
   assert.match(result.stderr, /alpha: its sync engine is running \(standalone\)/, 'alpha was stopped first and is started again');
   assert.equal(readFileSync(path.join(root, 'run', 'sync-mode'), 'utf8'), 'standalone\n');
   assert.throws(() => process.kill(child.pid, 0), 'alpha\'s old engine is gone');
+  // alpha is standalone again: its record says so, not that the hand-over is done or pending
+  assert.match(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8'), /"state":"reverted"/);
 });
 
 test('an engine for a team of the same name in ANOTHER install is not this install\'s foreign engine', (t) => {

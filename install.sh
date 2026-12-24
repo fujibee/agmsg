@@ -563,6 +563,12 @@ agmsg_install_hand_over_recover() {   # <skill_dir>
   for team in $teams; do
     case "$seen" in *" $team "*) continue ;; esac
     seen="$seen$team "
+    # Standalone again: the record must not go on saying the hand-over is done or pending.
+    record="$skill/run/sync-handover/$team.json"
+    if [ -f "$record" ] && ! { ( umask 077; sed 's/"state":"[a-z]*"/"state":"reverted"/' "$record" > "$record.$$" ) 2>/dev/null && mv -f "$record.$$" "$record" 2>/dev/null; }; then
+      rm -f "$record.$$" 2>/dev/null
+      echo "    ! $team: the hand-over record $record could not be marked reverted, so it keeps its old state." >&2
+    fi
     if bash "$skill/scripts/remote.sh" sync start "$team" >/dev/null 2>&1; then
       echo "    ~ $team: its sync engine is running (standalone), as before the update" >&2
     else

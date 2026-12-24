@@ -1611,6 +1611,8 @@ _connect_testteam_for_handover() {
   [ "$status" -eq 0 ]
   # the hand-over did stop testteam's engine (it was recorded) and failed on otherteam ...
   [ -f "$SK/run/sync-handover/testteam.json" ]
+  # ... and testteam, standalone again, is no longer recorded as handed over
+  grep -Fq '"state":"reverted"' "$SK/run/sync-handover/testteam.json"
   [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
   grep -Fq 'the hand-over to agmsgd did not finish' <<<"$output"
   # ... so the update started testteam's engine again and said so, rather than leaving it without sync
