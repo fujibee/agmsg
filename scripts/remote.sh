@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Usage:
-#   remote.sh connect --endpoint <url> [--e2ee|--plain] <team>
+#   remote.sh connect --endpoint <url> [--e2ee|--plain] [--encrypted-only] <team>
 #   remote.sh pull --endpoint <url> [--team-id <uuid>] <team>
 #   remote.sh unlock <team> --bundle <file> --confirm-digest <sha256>
 #   remote.sh unlock <team> --snapshot <file> (--identity <file>|--identity-stdin)
@@ -4182,13 +4182,26 @@ _remote_configure_keyed_team() {
   rm -f "$snapshot_file"
 }
 
+# _remote_encrypted_only_stop <why> <command>: --encrypted-only found no way to keep the team
+# encrypted. One plain sentence and a command that works; nothing was registered or stored.
+_remote_encrypted_only_stop() {
+  echo "agmsg: --encrypted-only: $1, so the team was not connected; nothing was registered and nothing was stored unencrypted." >&2
+  echo "agmsg: to connect it with a key of its own instead, run: ${2}" >&2
+  exit 1
+}
+
+_REMOTE_CONNECT_USAGE='remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--encrypted-only] [--with-history] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>'
+
 cmd_connect() {
+  # --help: the usage line on stdout, exit 0, before anything is parsed or touched. The cloud
+  # CLI probes for the options a core knows by reading this line.
+  case " $* " in *" --help "*) printf 'Usage: %s\n' "$_REMOTE_CONNECT_USAGE"; exit 0 ;; esac
   # Register a team you already own with a remote, then move it to its own
   # store and start syncing. No token, no credential: reaching the server is
   # the permission (docs/design/remote-sync.md). The team_id and every
   # member_id were minted locally at team creation; the server records what it
   # is sent and never originates a team.
-  local endpoint="" team="" e2ee=0 plain=0 with_history="" sync_kind="" device_endpoint_arg="" positional=()
+  local endpoint="" team="" e2ee=0 plain=0 encrypted_only=0 with_history="" sync_kind="" device_endpoint_arg="" positional=()
   REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -4200,6 +4213,7 @@ cmd_connect() {
       --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
       --e2ee) e2ee=1; shift ;;
       --plain) plain=1; shift ;;
+      --encrypted-only) encrypted_only=1; shift ;;
       --with-history) with_history=1; shift ;;
       --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
       --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
@@ -4213,9 +4227,12 @@ cmd_connect() {
   if [ "$e2ee" -eq 1 ] && [ "$plain" -eq 1 ]; then
     echo "agmsg: --e2ee and --plain are opposites; pass at most one" >&2; exit 1
   fi
+  if [ "$encrypted_only" -eq 1 ] && [ "$plain" -eq 1 ]; then
+    echo "agmsg: --encrypted-only and --plain are opposites; pass at most one" >&2; exit 1
+  fi
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
-  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>}"
+  : "${endpoint:?Usage: $_REMOTE_CONNECT_USAGE}"
   # Decided by the address alone, before any request, for --e2ee too: sealed
   # bodies do not cover the team id, the endpoint path or the sync metadata,
   # which plaintext http to an internet address exposes on the way.
@@ -4230,7 +4247,7 @@ cmd_connect() {
     device_endpoint_arg="${device_endpoint_arg%/}"
   fi
   team="${positional[0]:-}"
-  [ -n "$team" ] || { echo "agmsg: connect requires a team: remote.sh connect --endpoint <url> [--e2ee|--plain] [--with-history] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: connect requires a team: $_REMOTE_CONNECT_USAGE" >&2; exit 1; }
 
   local cfg team_id team_name key_id binding_cipher
   cfg="$(_remote_team_config "$team")"
@@ -4289,9 +4306,13 @@ cmd_connect() {
                    && { [ -z "$live_disconnected" ] || [ "$live_disconnected" = "null" ]; }; }; } \
          && _remote_has_device "$REMOTE_ESCROW_PENDING_DATA"; then
         resume_escrow=1
+      elif [ "$encrypted_only" -eq 1 ]; then
+        _remote_encrypted_only_stop "an unfinished connect of this team is recorded for another address ($(_remote_endpoint_display "${REMOTE_ESCROW_PENDING_DATA%/}")), so it cannot be finished here" \
+          "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "${REMOTE_ESCROW_PENDING_DATA%/}") --encrypted-only $(agmsg_shq "$team")"
       fi
     fi
   fi
+  local escrow_probe_origin="$endpoint"
   # A device already approved for this address is used (Bearer, no health check)
   # even when a core-only run was launched with --endpoint at the data host
   # directly (agmsg cloud's api/sync split): the feature check below only gates
@@ -4321,6 +4342,18 @@ cmd_connect() {
       echo "Note: team '$team' has its own key, so this server's key escrow is not used for it; it stays on the manual key." >&2
     elif [ "$plain" -eq 1 ] && { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && _remote_server_lists_feature "$endpoint" key-escrow; then
       echo "Note: --plain was given, so this server's key escrow is not used; the team stays unencrypted." >&2
+    fi
+  fi
+  # --encrypted-only: the team is never registered with cipher none. With no escrow on offer
+  # it uses the key it already has; with neither, it stops here, before any request that
+  # registers or approves anything.
+  if [ "$encrypted_only" -eq 1 ] && [ "$resume_escrow" -eq 0 ] && [ "$escrow" -eq 0 ] && [ "$e2ee" -eq 0 ]; then
+    key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
+    if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
+      e2ee=1
+    else
+      _remote_encrypted_only_stop "this server does not keep a copy of the team key (key escrow), and the team has no key of its own" \
+        "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$endpoint") --e2ee $(agmsg_shq "$team")"
     fi
   fi
   if [ -z "$with_history" ]; then
@@ -4360,6 +4393,16 @@ cmd_connect() {
       [ "$with_history" -ne 0 ] || history_pos="$REMOTE_DEVICE_POSITION"
       _remote_validate_endpoint "$endpoint" || exit 1
       device_approved=1
+    fi
+  fi
+  # Capabilities can change between the first read and now: a server that stopped listing
+  # key-escrow is asked again, and under --encrypted-only that ends the connect before the
+  # record, the key and the registration.
+  if [ "$encrypted_only" -eq 1 ] && [ "$escrow" -eq 1 ] && [ "$resume_escrow" -eq 0 ]; then
+    _REMOTE_HEALTH_ORIGIN=""
+    if ! _remote_server_lists_feature "$escrow_probe_origin" key-escrow; then
+      _remote_encrypted_only_stop "this server stopped offering to keep a copy of the team key (key escrow) during the connect" \
+        "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$escrow_probe_origin") --e2ee $(agmsg_shq "$team")"
     fi
   fi
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then
@@ -7860,6 +7903,7 @@ case "${1:-}" in
   doctor) shift; cmd_doctor "$@" ;;
   *)
     echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|fetch|reprocess|set-endpoint|reapprove|grant-add|disconnect|forget|doctor> ..." >&2
+    echo "  connect: $_REMOTE_CONNECT_USAGE" >&2
     exit 1 ;;
 esac
 fi

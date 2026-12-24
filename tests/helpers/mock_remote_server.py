@@ -92,6 +92,10 @@ ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 
 HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
 # MOCK_SYNC_HEALTH_FAIL_FIRST=<n>: the first n health checks made by the sync code
 # (not curl) answer 503, so a configure stops part way the way an outage stops it.
+# MOCK_ESCROW_LISTED_HEALTH_CALLS=<n>: key-escrow is listed by the first n health answers only,
+# so a test can have a server drop the feature between two reads of its capabilities.
+ESCROW_LISTED_HEALTH_CALLS = int(os.environ.get("MOCK_ESCROW_LISTED_HEALTH_CALLS", "-1") or -1)
+HEALTH_CALLS = 0
 SYNC_HEALTH_FAIL_FIRST = int(os.environ.get("MOCK_SYNC_HEALTH_FAIL_FIRST", "0") or 0)
 # MOCK_ESCROW_EXISTS=samekey_otherrecipient | empty: how a repeat of epoch 1 is answered.
 ESCROW_EXISTS = os.environ.get("MOCK_ESCROW_EXISTS", "")
@@ -692,8 +696,13 @@ class Handler(BaseHTTPRequestHandler):
             # A hosted gateway (device-approval) tells an anonymous caller only that it is up
             # and what it offers; the instance, the database and the team are for a signed-in
             # device. A client that forgets its token cannot pass health against it.
+            global HEALTH_CALLS
+            HEALTH_CALLS += 1
+            listed = FEATURES
+            if 0 <= ESCROW_LISTED_HEALTH_CALLS < HEALTH_CALLS:
+                listed = [f for f in FEATURES if f != "key-escrow"]
             if "device-approval" in FEATURES and not self.headers.get("Authorization"):
-                self._send_json(200, {"status": "ok", "features": FEATURES})
+                self._send_json(200, {"status": "ok", "features": listed})
                 return
             health = {
                 "status": "ok",
@@ -705,8 +714,8 @@ class Handler(BaseHTTPRequestHandler):
             # server listing device-approval does the same (unless a test forces a team).
             if "device-approval" in FEATURES and not HEALTH_TEAM_ID:
                 del health["team_id"]
-            if FEATURES:
-                health["features"] = FEATURES
+            if listed:
+                health["features"] = listed
             self._send_json(200, health)
             return
         if self.path == "/_test/device-state":
