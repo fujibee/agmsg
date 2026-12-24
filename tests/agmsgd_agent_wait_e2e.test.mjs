@@ -177,6 +177,9 @@ test("a team with a live server binding is gated whatever its sync mode, and a l
     assert.equal(hasServerBinding(dir, "bound", {}), true);
     assert.equal(hasServerBinding(dir, "gone", {}), false);
     assert.equal(hasServerBinding(dir, "missing", {}), false);
+    mkdirSync(join(dir, "teams", "broken"), { recursive: true });
+    writeFileSync(join(dir, "teams", "broken", "config.json"), "{ not json");
+    assert.equal(hasServerBinding(dir, "broken", {}), true, "an unreadable config is not known to be local-only");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -203,4 +206,19 @@ test("after hello, malformed JSON and an unknown answer are failed, never nothin
       }
     } finally { s.close(); }
   }
+});
+
+test("a check that agmsgd receives and closes on without a reply is failed; a wait in the same case is ended", async () => {
+  const { createServer } = await import("node:net");
+  const dir = mkdtempSync(join(tmpdir(), "agmsgd-wait-eof-"));
+  const socketPath = join(dir, "e.sock");
+  const server = createServer((c) => {
+    let first = true;
+    c.on("data", () => { if (first) { first = false; c.write(JSON.stringify({ type: "hello_ok" }) + "\n"); } else c.end(); });
+  });
+  await new Promise((res) => server.listen(socketPath, res));
+  try {
+    assert.equal((await waitViaDaemon({ socketPath, team: "t", member: "me", seconds: 1, check: true })).type, "failed");
+    assert.equal((await waitViaDaemon({ socketPath, team: "t", member: "me", seconds: 1 })).type, "ended");
+  } finally { server.close(); rmSync(dir, { recursive: true, force: true }); }
 });

@@ -70,12 +70,14 @@ export function waitViaDaemon({ socketPath, team, member, seconds, session, chec
         // Only the answers a wait or a check can give pass through; anything else is a wait or
         // check that did not finish, never an answer about messages.
         if (!["messages", "nothing", "could_not_check", "busy", "ended"].includes(msg?.type)) return fail(`agmsgd sent an answer this client does not know (${String(msg?.type).slice(0, 40)})`);
+        // "ended" is only ever the end of a wait; a check cannot be ended.
+        if (check && msg.type === "ended") return fail("agmsgd answered the check with ended");
         return done(msg);
       }
     });
     socket.on("error", (error) => fail(error.code ?? error.message));
-    socket.on("end", () => done(helloDone ? { type: "ended" } : { type: "unavailable", reason: "agmsgd closed the connection" }));
-    socket.on("close", () => done(helloDone ? { type: "ended" } : { type: "unavailable", reason: "agmsgd closed the connection" }));
+    socket.on("end", () => done(helloDone ? (check ? { type: "failed", reason: "agmsgd closed the connection without answering the check" } : { type: "ended" }) : { type: "unavailable", reason: "agmsgd closed the connection" }));
+    socket.on("close", () => done(helloDone ? (check ? { type: "failed", reason: "agmsgd closed the connection without answering the check" } : { type: "ended" }) : { type: "unavailable", reason: "agmsgd closed the connection" }));
   });
 }
 
@@ -89,7 +91,11 @@ export function hasServerBinding(installRoot, team, env = process.env) {
     const binding = JSON.parse(readFileSync(join(root, "teams", team, "config.json"), "utf8"))?.remote_binding;
     return Boolean(binding && typeof binding.endpoint === "string" && binding.endpoint.length > 0 &&
       binding.disconnected_at === null && typeof binding.connected_at === "string");
-  } catch { return false; }
+  } catch (error) {
+    // No config at all is a team with no binding. A config that exists and cannot be read or parsed
+    // is not known to be local-only, so it stays on the ordinary check.
+    return error?.code === "ENOENT" ? false : true;
+  }
 }
 
 export function ownerSocket(installRoot) {
