@@ -408,7 +408,9 @@ SH
   like "$output" "*do not read*"
 }
 
-@test "codex notice-ack template points at entry.sh --notice-nonce" {
+@test "claude-code and codex notice-ack templates and SKILL.md point at entry.sh --notice-nonce" {
+  grep -qF "scripts/entry.sh \$TEAM \$AGENT --notice-nonce '<nonce>'" "$BATS_TEST_DIRNAME/../scripts/drivers/types/claude-code/template.md"
   grep -qF "scripts/entry.sh \$TEAM \$AGENT --notice-nonce '<nonce>'" "$BATS_TEST_DIRNAME/../scripts/drivers/types/codex/template.md"
+  grep -qF "scripts/entry.sh \$TEAM \$AGENT --notice-nonce '<nonce>'" "$BATS_TEST_DIRNAME/../SKILL.md"
 }
 

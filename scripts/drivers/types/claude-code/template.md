@@ -149,5 +149,5 @@ Claude Code on a claude-code-remote host (Claude Duet): `host-setup.sh` in step 
 
 <!-- agmsg:slot notice-ack -->
 
-For a live Claude Code agmsgd notice, including one folded into the current turn as a queued command, pass the nonce inside its `[agmsg:<nonce>]` prefix to each inbox command: `~/.agents/skills/__SKILL_NAME__/scripts/inbox.sh $TEAM $AGENT --notice-nonce '<nonce>'`. Use the nonce from that notice even when its inbox is already empty. For normal inbox checks, omit the flag.
+For a live Claude Code agmsgd notice, including one folded into the current turn as a queued command, pass the nonce inside its `[agmsg:<nonce>]` prefix to each entry command: `~/.agents/skills/__SKILL_NAME__/scripts/entry.sh $TEAM $AGENT --notice-nonce '<nonce>'`. Use the nonce from that notice even when its inbox is already empty. For normal inbox checks, omit the flag.
 <!-- /agmsg:slot notice-ack -->
