@@ -536,7 +536,7 @@ agmsg_sqlite() {
   # "waited and gave up", names the likely writer, and costs nothing when
   # there is no contention.
   if [ "$_agmsg_sqlite_rc" -eq 5 ]; then
-    echo "agmsg: the message store is busy: this call waited ${AGMSG_BUSY_TIMEOUT:-5000}ms behind another writer (a sync engine cycle may be running) and gave up. If this was a send, the message was NOT sent: send it again (#1001)" >&2
+    echo "agmsg: the message store is busy: this call waited ${AGMSG_BUSY_TIMEOUT:-5000}ms behind another writer (a sync engine cycle may be running) and gave up, so the command that was waiting did not finish; run it again (a send says separately whether the message was stored) (#1001)" >&2
   fi
   return "$_agmsg_sqlite_rc"
 }
