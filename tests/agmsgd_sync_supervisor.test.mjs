@@ -165,31 +165,33 @@ test('no completed cycle for the stall deadline: the engine is asked to end, the
   assert.equal(h.state().state, 'stopped');
 });
 
-test('named states: the server\'s refusal, a removed device, a limit and a key wait are labels over a running engine, never a kill', async (t) => {
-  assert.equal(classifyRefusal({ status: 401, code: 'unauthenticated' }).state, 'removed');
-  assert.equal(classifyRefusal({ status: 410, code: 'revoked' }).state, 'removed');
-  assert.equal(classifyRefusal({ status: 429, code: 'rate' }).state, 'over_limit');
-  assert.equal(classifyRefusal({ status: 402, code: null }).state, 'over_limit');
-  assert.equal(classifyRefusal({ status: null, code: 'key-import-required' }).state, 'fenced_awaiting_bundle');
+test('a refusal is a label over a running engine, never a kill: 401 unauthenticated and 410 resync-required included', async (t) => {
+  // On a self-hosted server a 401 is a missing or wrong credential (a proxy in front, a
+  // changed token) and a 410 is "resync required" after a retention gap. Neither says the
+  // machine was removed, and neither stops the engine.
+  assert.equal(classifyRefusal({ status: 401, code: 'unauthenticated' }).state, 'refused');
+  assert.equal(classifyRefusal({ status: 410, code: 'resync-required' }).state, 'refused');
   assert.equal(classifyRefusal({ status: 403, code: 'forbidden' }).state, 'refused');
+  assert.equal(classifyRefusal({ status: 429, code: 'rate' }).state, 'refused');
   assert.equal(classifyRefusal(null), null);
 
-  const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
-  await h.supervisor.pollOnce();
-  const child = h.spawned[0].child;
-  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ type: 'sync_refusal', status: 401, code: 'unauthenticated', at: new Date(h.clock.t).toISOString() })}\n`);
-  // Long past the stall deadline: a team that is being refused has no successful cycles
-  // and is not killed for it.
-  h.advance(10 * 60_000);
-  await h.supervisor.pollOnce();
-  assert.equal(h.state().state, 'removed');
-  assert.match(h.state().reason, /removed by the server/);
-  assert.match(h.state().reason, /remote\.sh connect or pull/);
-  // A device the server removed stops for good.
-  assert.deepEqual(child.kills, ['SIGTERM']);
+  for (const [status, code] of [[401, 'unauthenticated'], [410, 'resync-required']]) {
+    const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
+    await h.supervisor.pollOnce();
+    const child = h.spawned[0].child;
+    writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ type: 'sync_refusal', status, code, at: new Date(h.clock.t).toISOString() })}\n`);
+    // Long past the stall deadline: a team that is being refused has no successful cycles
+    // and is not killed for it.
+    h.advance(10 * 60_000);
+    await h.supervisor.pollOnce();
+    assert.equal(h.state().state, 'refused');
+    assert.match(h.state().reason, new RegExp(`the server answered ${status}`));
+    assert.deepEqual(child.kills, [], `${status} does not end the engine`);
+    assert.equal(h.spawned.length, 1);
+  }
 });
 
-test('a removed device is not started again by any timer, and only a reconnect puts the team back', async (t) => {
+test('an engine that ends after a 401 is restarted by the ordinary backoff, not held back for good', async (t) => {
   const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
   await h.supervisor.pollOnce();
   const child = h.spawned[0].child;
@@ -197,34 +199,12 @@ test('a removed device is not started again by any timer, and only a reconnect p
   writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'unauthenticated', at: new Date(h.clock.t).toISOString() })}\n`);
   h.advance(1000);
   await h.supervisor.pollOnce();
+  child.die(1);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(h.state().state, 'removed', 'its exit does not turn the state into a plain stop');
-  for (let n = 0; n < 5; n += 1) { h.advance(24 * 60 * 60_000); await h.supervisor.pollOnce(); }
-  assert.equal(h.spawned.length, 1, 'no timer starts it again, however long it waits');
-  assert.equal(h.file().state, 'removed');
-  // connect or pull rewrites the team config: the team is supervised again.
-  await new Promise((resolve) => setTimeout(resolve, 15));
-  addTeam(h.root, 'alpha');
-  rmSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), { force: true });
+  assert.equal(h.state().state, 'backoff');
+  h.advance(10 * 60_000);
   await h.supervisor.pollOnce();
-  assert.equal(h.spawned.length, 2);
-  assert.equal(h.state().state, 'running');
-});
-
-test('a team with no sync configuration is awaiting_unlock: asked again when its config changes, not on every backoff', async (t) => {
-  const h = harness(t, { supervisor: { limits: { UNLOCK_RETRY_MS: 10 * 60_000 } } });
-  await h.supervisor.pollOnce();
-  // The engine says so by its exit status; nothing is read from its output.
-  h.spawned[0].child.die(12);
-  assert.equal(h.state().state, 'awaiting_unlock');
-  h.advance(60_000);
-  await h.supervisor.pollOnce();
-  assert.equal(h.spawned.length, 1, 'nothing changed: it is not started again');
-  // unlock rewrites the team config.
-  await new Promise((resolve) => setTimeout(resolve, 15));
-  writeFileSync(path.join(h.root, 'teams', 'alpha', 'config.json'), JSON.stringify({ name: 'alpha', changed: true, remote_binding: { endpoint: SECRET_ENDPOINT, connected_at: '2026-11-30T00:00:00Z', disconnected_at: null } }));
-  await h.supervisor.pollOnce();
-  assert.equal(h.spawned.length, 2);
+  assert.equal(h.spawned.length, 2, 'the backoff timer starts it again');
 });
 
 test('an engine for this team that agmsgd did not start is not duplicated: held_elsewhere, asked again later', async (t) => {
@@ -354,7 +334,8 @@ test('a refusal left by an earlier run is not about the engine started after a r
   writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'unauthenticated', at: new Date(h.clock.t + 1000).toISOString() })}\n`);
   h.advance(2000);
   await h.supervisor.pollOnce();
-  assert.equal(h.state().state, 'removed');
+  assert.equal(h.state().state, 'refused');
+  assert.deepEqual(h.spawned[0].child.kills, [], 'a refusal never ends the engine');
 });
 
 test('what the server said is shown only when it is a plain status and a short plain code: a URL or secret-shaped code is never copied to a state file or a log', async (t) => {

@@ -17,23 +17,14 @@
 //
 // NAMED STATES. A state that is not a failure has its own retry rule, and the
 // supervisor does not treat it as a crash:
-//   awaiting_unlock          the team has no sync configuration yet: the engine
-//                            ends with exit status 12; started again when the
-//                            team config changes, else asked again every
-//                            UNLOCK_RETRY_MS
-//   fenced_awaiting_bundle   another machine rotated the key and this one waits for it
-//   removed                  the server removed this device (401/410). The engine
-//                            is ended and NOT started again (decision 2026-11-30: a
-//                            device the server removed stops for good); status says
-//                            so, with the command that connects it again
-//   over_limit               the server answered with a limit (402/413/429)
-//   refused                  any other answer the server gave and the engine is
-//                            waiting on; shown with the server's own words
-// In the other three the engine keeps running (it asks at its longest interval
-// itself), so they only change what is reported, and the stalled-progress kill is
-// not applied to them.
+//   held_elsewhere           another engine for this team holds its lifetime lock
+//   refused                  an answer the server gave and the engine is waiting on;
+//                            shown with the server's own words. The engine keeps
+//                            running (it asks at its longest interval itself), so
+//                            this only changes what is reported, and the stalled-
+//                            progress kill is not applied to it.
 //
-// Nothing else stops for good. A failing child is restarted with a backoff capped
+// Nothing stops for good. A failing child is restarted with a backoff capped
 // at BACKOFF_CAP_MS, and the state file and agmsgd.log keep saying so.
 //
 // Only process lifecycle and the engine's existing files are used: spawn, exit
@@ -51,16 +42,12 @@ import { join } from "node:path";
 import { logLine } from "./log.mjs";
 import { defaultCmdline, EXIT_SYNC_HELD, isEngineCommand, readEngineLock } from "../internal/engine-lock.mjs";
 
-// Same value as EXIT_SYNC_CONFIG_MISSING in internal/remote-sync.mjs (the engine is
-// not imported here: it is a program, not a module of the daemon).
-export const EXIT_SYNC_CONFIG_MISSING = 12;
 export const BACKOFF_BASE_MS = 5_000;
 export const BACKOFF_CAP_MS = 5 * 60_000;
 export const HEALTHY_RESET_MS = 60_000;
 export const STALL_MS = 15 * 60_000;
 export const KILL_GRACE_MS = 5_000;
 export const HELD_RETRY_MS = 30_000;
-export const UNLOCK_RETRY_MS = 5 * 60_000;
 export const SAY_AGAIN_MS = 30 * 60_000;
 const STATE_REFRESH_MS = 60_000;
 
@@ -148,11 +135,6 @@ export function classifyRefusal(refusal) {
   const status = safeStatus(refusal.status);
   const code = safeCode(refusal.code);
   const said = `${status ?? ""}${code ? ` ${code}` : ""}`.trim();
-  if (code === "key-import-required") return { state: "fenced_awaiting_bundle", reason: "another machine rotated the team key and this one waits for it" };
-  if (status === 401 || status === 410) return { state: "removed", reason: `the server answered ${said}: this device is no longer accepted` };
-  if (status === 402 || status === 413 || status === 429 || /limit|quota/iu.test(code)) {
-    return { state: "over_limit", reason: `the server answered ${said}` };
-  }
   return { state: "refused", reason: `the server answered ${said || "an answer this client does not name"}` };
 }
 
@@ -168,7 +150,7 @@ export function createSyncSupervisor({
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, ...limits };
+  const L = { BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, SAY_AGAIN_MS, ...limits };
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
@@ -184,7 +166,7 @@ export function createSyncSupervisor({
     let entry = teams.get(team);
     if (!entry) {
       entry = { team, state: "starting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
-        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, configMtime: null, stopRequested: false, removed: null };
+        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, stopRequested: false };
       teams.set(team, entry);
     }
     return entry;
@@ -394,7 +376,6 @@ export function createSyncSupervisor({
     entry.child = null;
     const pid = entry.pid; entry.pid = null;
     if (pid !== null && ownedPidfileHolder(entry.team) === pid) { try { unlinkSync(pidfileOf(entry.team)); } catch { /* gone */ } }
-    if (entry.removed) { persist(entry, true); return; }
     if (entry.stopRequested || stopping) { setState(entry, "stopped", "stopped by agmsgd"); return; }
     const ranMs = now() - (entry.startedAt ?? now());
     const facts = engineFacts(runDir, entry.team);
@@ -402,12 +383,6 @@ export function createSyncSupervisor({
     if (code === EXIT_SYNC_HELD) {
       entry.nextRetryAt = now() + L.HELD_RETRY_MS;
       setState(entry, "held_elsewhere", "another engine for this team holds its lifetime lock; this one ended instead of writing alongside it");
-      return;
-    }
-    if (code === EXIT_SYNC_CONFIG_MISSING) {
-      entry.configMtime = mtimeOf(join(root, "teams", entry.team, "config.json"));
-      entry.nextRetryAt = now() + L.UNLOCK_RETRY_MS;
-      setState(entry, "awaiting_unlock", "the team has no sync configuration yet; run remote.sh unlock for it");
       return;
     }
     entry.failures += 1;
@@ -449,14 +424,6 @@ export function createSyncSupervisor({
       // (a 401 from before a reconnect) is not about this connection.
       const mine = facts.refusal && Date.parse(facts.refusal.at) >= (entry.startedAt ?? 0) ? facts.refusal : null;
       const named = classifyRefusal(mine);
-      if (named?.state === "removed") {
-        // Decision (2026-11-30): a device the server removed stops for good. The
-        // engine is ended and no timer starts it again; reconnecting clears this.
-        entry.removed = { configMtime: mtimeOf(join(root, "teams", team, "config.json")) };
-        setState(entry, "removed", `removed by the server: ${named.reason}. Run remote.sh connect or pull to connect this machine again`);
-        terminate(entry);
-        return;
-      }
       if (named) { setState(entry, named.state, named.reason); return; }
       if (entry.state !== "running") setState(entry, "running", "");
       const progress = Math.max(entry.startedAt ?? 0, facts.lastSuccess ? Date.parse(facts.lastSuccess) || 0 : 0);
@@ -469,18 +436,8 @@ export function createSyncSupervisor({
       persist(entry);
       return;
     }
-    if (entry.removed) {
-      // Only a reconnect (it rewrites the team config) puts this team back.
-      if (mtimeOf(join(root, "teams", team, "config.json")) === entry.removed.configMtime) { persist(entry); return; }
-      entry.removed = null; entry.failures = 0;
-    }
     if (entry.state === "stopped" && entry.stopRequested) entry.stopRequested = false;
-    if (t < entry.nextRetryAt) {
-      if (entry.state === "awaiting_unlock") {
-        const m = mtimeOf(join(root, "teams", team, "config.json"));
-        if (m === entry.configMtime) { persist(entry); return; }
-      } else { persist(entry); return; }
-    }
+    if (t < entry.nextRetryAt) { persist(entry); return; }
     await start(entry);
   }
 
