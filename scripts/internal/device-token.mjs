@@ -305,6 +305,21 @@ export function signEpoch(installDir, teamId, epoch, keyId, snapshotBytes) {
   return signBytes(installDir, `agmsg-epoch-v1\n${teamId}\n${epoch}\n${keyId}\n${digest}`);
 }
 
+// The v2 registration signs the epoch together with the account seal and the key version it was
+// made for, so a stored body cannot be re-paired with another seal. Seven lines, LF only, no
+// trailing newline; both hashes are lowercase hex over DECODED bytes.
+export function epochV2SignedText(teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes) {
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  return ["agmsg-epoch-v2", teamId, String(epoch), keyId, sha(snapshotBytes), String(accountKeyVersion), sha(accountSealBytes)].join("\n");
+}
+
+// Signs an already-built v2 text (the builder makes the text; tests inject a fixed key instead).
+export function signEpochText(installDir, text) { return signBytes(installDir, text); }
+
+export function signEpochV2(installDir, teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes) {
+  return signBytes(installDir, epochV2SignedText(teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes));
+}
+
 function readCache(p, audience, deviceId) {
   try {
     const cache = JSON.parse(readFileSync(p.tokenFor(audience), "utf8"));
@@ -989,6 +1004,19 @@ export function infoFor(installDir, endpoint = null) {
 // Records that <apiEndpoint>'s device/approve answers point data-plane calls at
 // <dataPlaneEndpoint> (agmsg cloud's api/sync host split). Read back by `info` so a
 // reused approval (no new device/token poll) can still find the data origin.
+// The api (app) origin that fronts a data-plane endpoint, from the pairs recordDataPlane keeps, and
+// whether the server splits api from data at all: a recorded pair, or an agmsg cloud host (an install
+// from before the pair was recorded has none). A self-hosted server serves both from one origin.
+export function apiOriginOf(installDir, dataPlaneEndpoint) {
+  const p = paths(installDir);
+  const dataAudience = audienceOf(dataPlaneEndpoint);
+  const pairs = readMeta(p).data_plane ?? {};
+  const api = Object.keys(pairs).find((key) => pairs[key] === dataAudience);
+  const host = new URL(dataAudience).hostname;
+  const cloud = host === "agmsg.cloud" || host.endsWith(".agmsg.cloud");
+  return { origin: api ?? dataAudience, split: api !== undefined || cloud };
+}
+
 export function recordDataPlane(installDir, apiEndpoint, dataPlaneEndpoint) {
   const p = paths(installDir);
   const apiAudience = audienceOf(apiEndpoint);

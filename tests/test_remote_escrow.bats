@@ -1694,3 +1694,171 @@ Doe"
   [ ! -e "$split/run/escrow-key.OLD000" ]
   [ -e "$BATS_TEST_TMPDIR/John/identity" ]
 }
+
+# --- account key: the epoch is registered with a v2 body (no readable key) -----------------------
+
+# account_server <devices_next_count> <change_after>: a server whose account has a key; prints nothing.
+# Sets ACCT_IDENTITY (the account's identity) and DEV_IDENTITY (one live device's identity).
+account_server() {
+  local change_after="${1:-0}" ids
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from process.argv[1];
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), n = await jsGenerateIdentity();
+    console.log([a.identity, a.recipient, d.identity, d.recipient, n.recipient].join(" "));' "$SCRIPTS/internal/age-lib.mjs" 2>/dev/null || true)"
+  [ -n "$ids" ] || ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), n = await jsGenerateIdentity();
+    console.log([a.identity, a.recipient, d.identity, d.recipient, n.recipient].join(" "));')"
+  set -- $ids
+  ACCT_IDENTITY="$1"; DEV_IDENTITY="$3"
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$2\",\"version\":3,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$4\",\"state\":\"ok\"}],\"change_after\":$change_after,\"devices_next\":[{\"device_id\":\"dev_one\",\"recipient\":\"$4\",\"state\":\"ok\"},{\"device_id\":\"dev_two\",\"recipient\":\"$5\",\"state\":\"ok\"}]}" >/dev/null
+}
+
+@test "account key: the first epoch is registered with a v2 body that holds no readable key, sealed to the account and the device" {
+  skip_if_no_age
+  account_server 0
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  posts="$(curl -sS "$ENDPOINT/_test/account-posts")"
+  [ "$(printf '%s' "$posts" | jq '.posts | length')" -eq 1 ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].v')" = 2 ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0] | has("identity")')" = false ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].account.account_key_version')" = 3 ]
+  [ "$(printf '%s' "$posts" | jq -c '.posts[0].account.epochs')" = "[1]" ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].device_copies | length')" -eq 1 ]
+  lacks "$posts" "AGE-SECRET-KEY"
+  # The device's copy opens with the device's own identity to the handoff document the bundle route serves.
+  printf '%s' "$posts" | jq -r '.posts[0].device_copies[0].sealed_b64' | base64 -d > "$BATS_TEST_TMPDIR/copy.age"
+  printf '%s\n' "$DEV_IDENTITY" > "$BATS_TEST_TMPDIR/dev.key"
+  run age --decrypt --identity "$BATS_TEST_TMPDIR/dev.key" "$BATS_TEST_TMPDIR/copy.age"
+  [ "$status" -eq 0 ]
+  has "$output" '"type":"agmsg_age_v1_handoff"'
+}
+
+@test "account key: a device list that moved is sealed again and sent once more, nothing shown" {
+  skip_if_no_age
+  account_server 1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "devices_changed"
+  posts="$(curl -sS "$ENDPOINT/_test/account-posts")"
+  [ "$(printf '%s' "$posts" | jq '.posts | length')" -eq 2 ]
+  [ "$(printf '%s' "$posts" | jq '.posts[0].device_copies | length')" -eq 1 ]
+  [ "$(printf '%s' "$posts" | jq '.posts[1].device_copies | length')" -eq 2 ]
+}
+
+@test "account key: a second devices_changed is stated and the epoch is not registered" {
+  skip_if_no_age
+  account_server 2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  has "$output" "list of computers changed twice"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
+}
+
+@test "account key: an account with no key yet (404 no_account_key) keeps the v1 body" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.last_epoch_body_keys | index("identity") != null')" = true ]
+}
+
+@test "account key: an older server with no account route (404 not_found) keeps the v1 body" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d '{"account_pub":"x","devices":[],"read":"absent"}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.last_epoch_body_keys | index("identity") != null')" = true ]
+}
+
+@test "account key: a new server whose account-key read fails is a stated stop and nothing is sent" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d '{"account_pub":"x","devices":[],"read":"fail"}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "nothing was sent"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 0 ]
+}
+
+@test "account key: a malformed 200 answer is a stated stop, not a v1 fallback" {
+  skip_if_no_age
+  account_server 0
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d '{"account_pub":"bad","devices":[]}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "nothing was sent"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 0 ]
+}
+
+# connect with no account key (v1 registers epoch 1), then the account gets a key: a repeat send is v2.
+account_after_connect() {
+  local covers_less="$1" fail_reads="${2:-0}" ids
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
+    console.log([a.recipient, d.recipient].join(" "));')"
+  set -- $ids
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":$covers_less,\"fail_reads\":$fail_reads}" >/dev/null
+}
+
+@test "account key: copy_covers_less fetches this computer's own bundle once and sends again, nothing shown" {
+  skip_if_no_age
+  account_after_connect 1
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "copy_covers_less"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
+}
+
+@test "account key: a second copy_covers_less is stated and the epoch stays on this computer" {
+  skip_if_no_age
+  account_after_connect 2
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -ne 0 ]
+  has "$output" "still holds more of this team's key history"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
+}
+
+@test "account key: a rotation whose first account-key read fails sends nothing, and the next run fetches its bundle, then registers v2" {
+  skip_if_no_age
+  account_after_connect 0 1
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -ne 0 ]
+  has "$output" "could not tell which form of the team key the server takes"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq -c '.posts[-1].account.epochs')" = "[1,2]" ]
+}
+
+@test "account key: a rotation whose own-bundle refresh fails says so and still registers when this computer's history is complete" {
+  skip_if_no_age
+  account_after_connect 0
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  curl -sS -X POST "$ENDPOINT/_test/account-bundle-fail" -d '{}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  has "$output" "could not be refreshed before rotating"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq -c '.posts[-1].account.epochs')" = "[1,2]" ]
+}
+
+@test "account key: the normal truncation refusal of the own-bundle import is not said" {
+  skip_if_no_age
+  account_after_connect 0
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "could not be refreshed"
+}
