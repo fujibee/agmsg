@@ -356,6 +356,23 @@ _sqlite_sync_read_dirty_schema() {
       n_low INTEGER NOT NULL DEFAULT 0,
       skips INTEGER NOT NULL DEFAULT 0
     );
+    -- A member the frontier walk stopped at a first bad sequence, kept so a changed cycle need not walk
+    -- the history above that member's base again. One row per member; written in the same short write
+    -- as the answer and used only while the mark of that write is still current (see the read step).
+    CREATE TABLE IF NOT EXISTS sync_read_pin (
+      local_team TEXT NOT NULL,
+      server_instance_id TEXT NOT NULL,
+      remote_team_id TEXT NOT NULL,
+      protocol_version INTEGER NOT NULL,
+      driver_generation TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      bad INTEGER NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('own','global')),
+      msg_id TEXT,
+      local_position INTEGER,
+      PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,member_id)
+    );
     CREATE TABLE IF NOT EXISTS sync_read_mark (
       local_team TEXT NOT NULL,
       server_instance_id TEXT NOT NULL,
@@ -367,6 +384,7 @@ _sqlite_sync_read_dirty_schema() {
       n_low INTEGER NOT NULL,
       ctx TEXT NOT NULL,
       ctx_raw TEXT NOT NULL DEFAULT '',
+      roster TEXT NOT NULL DEFAULT '',
       runs INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation)
     );
@@ -559,7 +577,12 @@ _sqlite_sync_read_dirty_schema() {
     CREATE TRIGGER IF NOT EXISTS sync_read_dirty_b_del AFTER DELETE ON sync_bindings
     BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
       ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
-  " >/dev/null 2>&1
+  " >/dev/null 2>&1 || return $?
+  # A mark table made by the build that only had the idle skip has no roster column: add it, keeping
+  # its rows (their algorithm tag no longer matches, so the next cycle works the answer out once).
+  if [ "$(agmsg_sqlite "$1" "SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';" 2>/dev/null | LC_ALL=C tr -d '\r')" = 0 ]; then
+    agmsg_sqlite "$1" "ALTER TABLE sync_read_mark ADD COLUMN roster TEXT NOT NULL DEFAULT '';" >/dev/null 2>&1 || return $?
+  fi
 }
 
 _sqlite_sync_schema() {
@@ -2088,7 +2111,7 @@ storage_sync_prepare_read_state() {
   _sqlite_sync_lit_into "$context"; raw_lit="$_SQLITE_SYNC_LIT"
   pre=$(_sqlite_data_stdin "$team" "SELECT 1 FROM sync_read_mark m
     WHERE m.local_team='$tl' AND m.server_instance_id='$server' AND m.remote_team_id='$remote'
-      AND m.protocol_version=$protocol AND m.driver_generation='$generation' AND m.algo='read-v2'
+      AND m.protocol_version=$protocol AND m.driver_generation='$generation' AND m.algo='read-v3'
       AND m.ctx_raw='$raw_lit'
       AND m.n=COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0);" 2>/dev/null) || pre=""
   if [ "$pre" = 1 ]; then
@@ -2215,9 +2238,11 @@ EOF
   # the third snapshot is written if nothing that could LOWER an answer changed in between (a
   # change that can only raise one cannot make a stored frontier too high, and marks only rise);
   # otherwise the cycle is skipped and said so. The long lock is never taken.
-  local algo="read-v2" skip="" attempt=1 mode=full errf="" cond="" rc=0 stamp
+  local algo="read-v3" skip="" attempt=1 mode=full errf="" cond="" rc=0 stamp
   _sqlite_sync_lit_into "$floor|$current|$values|$local_values|$roster_values"
   local ctx_lit="$_SQLITE_SYNC_LIT"
+  _sqlite_sync_lit_into "$roster_values"
+  local roster_lit="$_SQLITE_SYNC_LIT"
   skip=$(_sqlite_data_stdin "$team" "SELECT 1 FROM sync_read_mark m
     WHERE m.local_team='$tl' AND m.server_instance_id='$server' AND m.remote_team_id='$remote'
       AND m.protocol_version=$protocol AND m.driver_generation='$generation' AND m.algo='$algo'
@@ -2275,8 +2300,37 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
           ON rm.local_team='$tl' AND rm.server_instance_id='$server' AND rm.remote_team_id='$remote'
          AND rm.protocol_version=$protocol AND rm.driver_generation='$generation'
          AND rm.member_id=i.member_id;
-    -- The lowest base of a member that can have an answer. Nothing at or below it is read.
-    CREATE TEMP TABLE mb AS SELECT MIN(base) AS v FROM calc_members WHERE name_mismatch=0;
+    -- Pins that still stand. A pin is the first bad sequence of a member that cannot advance past it;
+    -- it is used only if (1) the mark of the write that stored it is still current for everything that
+    -- could add, move or remove a bad sequence at or below the tip (n_low, the same context roster),
+    -- (2) the member's confirmed base is still below it, (3) it is still at or below the tip and the
+    -- current sequence, and (4) for a member's own unread message, that message is still unread.
+    -- A row above the tip cannot change a bad sequence at or below it, a read can only remove one of
+    -- the own-unread kind, and (4) looks at exactly that.
+    CREATE TEMP TABLE pin_ok AS
+      SELECT p.member_id AS member_id,cm.agent AS agent,cm.base AS base,p.bad AS bad,p.kind AS kind,
+             p.msg_id AS msg_id,p.local_position AS local_position
+        FROM sync_read_pin p
+        JOIN calc_members cm ON cm.member_id=p.member_id AND cm.agent=p.agent AND cm.name_mismatch=0
+        JOIN sync_bindings b ON b.local_team=p.local_team AND b.server_instance_id=p.server_instance_id
+         AND b.remote_team_id=p.remote_team_id AND b.protocol_version=p.protocol_version
+         AND b.driver_generation=p.driver_generation
+       WHERE p.local_team='$tl' AND p.server_instance_id='$server' AND p.remote_team_id='$remote'
+         AND p.protocol_version=$protocol AND p.driver_generation='$generation'
+         AND EXISTS(SELECT 1 FROM sync_read_mark k WHERE k.local_team='$tl'
+               AND k.server_instance_id='$server' AND k.remote_team_id='$remote'
+               AND k.protocol_version=$protocol AND k.driver_generation='$generation'
+               AND k.algo='$algo' AND k.roster='$roster_lit'
+               AND k.n_low=(SELECT w.n_low FROM wm w))
+         AND p.bad>cm.base AND p.bad<=MIN(CAST(b.transport_cursor AS INTEGER),$current)
+         AND (p.kind='global' OR (
+               p.local_position>COALESCE((SELECT c.local_position FROM read_cursors c
+                  WHERE c.team='$tl' AND c.agent=cm.agent),0)
+               AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+                  AND r.team='$tl' AND r.agent=cm.agent AND r.msg_id=p.msg_id)));
+    -- The lowest base of a member that has to be walked. Nothing at or below it is read.
+    CREATE TEMP TABLE mb AS SELECT MIN(base) AS v FROM calc_members
+     WHERE name_mismatch=0 AND member_id NOT IN (SELECT member_id FROM pin_ok);
     DELETE FROM roster_read_seqs WHERE server_seq <= COALESCE((SELECT v FROM mb),9223372036854775807);
     -- Every held sequence above that base once, with what the frontier walk needs from it. The
     -- comparisons on server_seq go through the expression indexes (see the schema above), so
@@ -2339,23 +2393,19 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
      WHERE s.seq<9223372036854775807
        AND NOT EXISTS(SELECT 1 FROM read_seq n WHERE n.seq=s.seq+1);
     CREATE TEMP TABLE calc_prepared(member_id TEXT PRIMARY KEY,server_seq TEXT NOT NULL);
-    INSERT INTO calc_prepared
-    WITH members AS (
-      SELECT cm.member_id,cm.agent,cm.base,
+    CREATE TEMP TABLE calc_runs AS
+      SELECT cm.member_id AS member_id,cm.agent AS agent,cm.base AS base,
              CAST(b.transport_cursor AS INTEGER) AS tip,
-             MIN(CAST(b.transport_cursor AS INTEGER),$current) AS top
+             MIN(CAST(b.transport_cursor AS INTEGER),$current) AS top,
+             CASE WHEN NOT EXISTS(SELECT 1 FROM read_seq s WHERE s.seq=cm.base+1)
+                  THEN cm.base+1
+                  ELSE (SELECT MIN(g.seq) FROM read_gap g WHERE g.seq>cm.base+1) END AS hole
         FROM calc_members cm JOIN sync_bindings b
           ON b.local_team='$tl' AND b.server_instance_id='$server' AND b.remote_team_id='$remote'
          AND b.protocol_version=$protocol AND b.driver_generation='$generation'
-       WHERE cm.name_mismatch=0
-    ), runs AS (
-      SELECT members.*,
-             CASE WHEN NOT EXISTS(SELECT 1 FROM read_seq s WHERE s.seq=members.base+1)
-                  THEN members.base+1
-                  ELSE (SELECT MIN(g.seq) FROM read_gap g WHERE g.seq>members.base+1) END AS hole
-        FROM members
-    ), bad AS (
-      SELECT runs.member_id,(SELECT MIN(v) FROM (
+       WHERE cm.name_mismatch=0 AND cm.member_id NOT IN (SELECT member_id FROM pin_ok);
+    CREATE TEMP TABLE calc_bad AS
+      SELECT runs.member_id AS member_id,(SELECT MIN(v) FROM (
           SELECT runs.base+1 AS v
            WHERE NOT EXISTS(SELECT 1 FROM read_seq s
                              WHERE s.seq>runs.base AND s.seq<=runs.top)
@@ -2376,12 +2426,34 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
              AND h.local_position>COALESCE((SELECT local_position FROM read_cursors c
                    WHERE c.team='$tl' AND c.agent=runs.agent),0)
              AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
-                   AND r.team='$tl' AND r.agent=runs.agent AND r.msg_id=h.msg_id))) AS seq
-        FROM runs
-    )
-    SELECT runs.member_id,
-      CAST(MAX(runs.base,MIN(runs.tip,$current,COALESCE(bad.seq-1,$current))) AS TEXT)
-      FROM runs JOIN bad ON bad.member_id=runs.member_id;
+                   AND r.team='$tl' AND r.agent=runs.agent AND r.msg_id=h.msg_id))) AS seq,
+             (SELECT MIN(h.seq) FROM read_held h
+               WHERE h.to_agent=runs.agent
+                 AND h.seq>runs.base AND h.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top))
+                 AND h.local_position>COALESCE((SELECT local_position FROM read_cursors c
+                       WHERE c.team='$tl' AND c.agent=runs.agent),0)
+                 AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+                       AND r.team='$tl' AND r.agent=runs.agent AND r.msg_id=h.msg_id)) AS own,
+             NOT EXISTS(SELECT 1 FROM read_seq s WHERE s.seq>runs.base AND s.seq<=runs.top) AS norows
+        FROM calc_runs runs;
+    INSERT INTO calc_prepared
+      SELECT runs.member_id,
+             CAST(MAX(runs.base,MIN(runs.tip,$current,COALESCE(bad.seq-1,$current))) AS TEXT)
+        FROM calc_runs runs JOIN calc_bad bad ON bad.member_id=runs.member_id;
+    -- A pinned member stands at the sequence before its pin: the pin is above its base and at or
+    -- below the tip and the current sequence, so that is the value the walk would give.
+    INSERT INTO calc_prepared SELECT member_id,CAST(bad-1 AS TEXT) FROM pin_ok;
+    -- What to keep for the next cycle: members whose walk stopped at a bad sequence that counts
+    -- (not the case of nothing above the base yet, which a new row above the tip would end).
+    CREATE TEMP TABLE calc_pins AS
+      SELECT r.member_id AS member_id,r.agent AS agent,b.seq AS bad,
+             CASE WHEN b.seq=b.own THEN 'own' ELSE 'global' END AS kind,
+             MIN(h.msg_id) AS msg_id,MIN(h.local_position) AS local_position
+        FROM calc_runs r JOIN calc_bad b ON b.member_id=r.member_id
+        LEFT JOIN read_held h ON b.seq=b.own AND h.to_agent=r.agent AND h.seq=b.seq
+       WHERE b.seq IS NOT NULL AND b.norows=0 AND b.seq>r.base AND b.seq<=r.top
+       GROUP BY r.member_id
+      HAVING b.own IS NULL OR b.seq<>b.own OR MIN(h.msg_id) IS NOT NULL;
     -- The reads this machine made of messages above that base, as the aliases the server is told
     -- about; only those can ever be sent (a frontier is never below a base).
     CREATE TEMP TABLE calc_aliases AS
@@ -2400,6 +2472,24 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
            WHERE a.local_team=m.local_team AND a.server_instance_id=m.server_instance_id
              AND a.remote_team_id=m.remote_team_id AND a.protocol_version=m.protocol_version
              AND a.driver_generation=m.driver_generation AND a.agent=e.to_agent
+             AND a.local_id=m.local_id);
+    -- A pinned member is left out of the lowest base, but its own reads above ITS base are still told
+    -- to the server: they come from that agent's read events (an index lookup per read), not from
+    -- a walk of the messages above its base. A member that never reads has none.
+    INSERT INTO calc_aliases
+      SELECT m.local_team,m.server_instance_id,m.remote_team_id,m.protocol_version,
+             m.driver_generation,po.agent,m.local_id,m.wire_id,m.server_seq
+        FROM pin_ok po
+        JOIN events r ON r.type='message_read' AND r.team='$tl' AND r.agent=po.agent
+        JOIN events e ON e.id=r.msg_id AND e.team=r.team AND e.to_agent=po.agent
+        JOIN sync_messages m ON m.local_team='$tl' AND m.server_instance_id='$server'
+         AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
+         AND m.driver_generation='$generation' AND m.local_position=e.seq
+       WHERE m.server_seq IS NOT NULL AND CAST(m.server_seq AS INTEGER)>po.base
+         AND NOT EXISTS(SELECT 1 FROM sync_read_aliases a
+           WHERE a.local_team=m.local_team AND a.server_instance_id=m.server_instance_id
+             AND a.remote_team_id=m.remote_team_id AND a.protocol_version=m.protocol_version
+             AND a.driver_generation=m.driver_generation AND a.agent=po.agent
              AND a.local_id=m.local_id);
 ${AGMSG_TEST_READ_PREPARE_DURING:-}
     $read_mid
@@ -2461,13 +2551,25 @@ ${AGMSG_TEST_READ_PREPARE_DURING:-}
               AND x.remote_team_id='$remote' AND x.protocol_version=$protocol
               AND x.driver_generation='$generation' AND x.member_id=c.member_id),0)) AS TEXT)
       FROM calc_prepared c;
+    DELETE FROM sync_read_pin WHERE local_team='$tl' AND server_instance_id='$server'
+      AND remote_team_id='$remote' AND protocol_version=$protocol AND driver_generation='$generation';
+    INSERT INTO sync_read_pin
+      (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+       member_id,agent,bad,kind,msg_id,local_position)
+    SELECT '$tl','$server','$remote',$protocol,'$generation',member_id,agent,bad,kind,msg_id,local_position
+      FROM calc_pins;
+    INSERT INTO sync_read_pin
+      (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+       member_id,agent,bad,kind,msg_id,local_position)
+    SELECT '$tl','$server','$remote',$protocol,'$generation',member_id,agent,bad,kind,msg_id,local_position
+      FROM pin_ok;
     INSERT OR REPLACE INTO sync_read_mark
       (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
-       algo,n,n_low,ctx,ctx_raw,runs)
+       algo,n,n_low,ctx,ctx_raw,roster,runs)
     SELECT '$tl','$server','$remote',$protocol,'$generation','$algo',
            wm.n+(COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0)-o.n),
            wm.n_low+(COALESCE((SELECT d.n_low FROM sync_read_dirty d WHERE d.local_team='$tl'),0)-o.n_low),
-           '$ctx_lit','$raw_lit',
+           '$ctx_lit','$raw_lit','$roster_lit',
            COALESCE((SELECT x.runs FROM sync_read_mark x WHERE x.local_team='$tl'
              AND x.server_instance_id='$server' AND x.remote_team_id='$remote'
              AND x.protocol_version=$protocol AND x.driver_generation='$generation'),0)+1 FROM wm, sync_read_own o;
