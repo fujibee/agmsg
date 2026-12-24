@@ -93,7 +93,7 @@ TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
 # Only `reapprove --link-only` sets this, for its own flow; a value from the caller's environment is never honoured.
 REMOTE_DEVICE_LINK_ONLY=0
-# 1 when `connect --e2ee` was given: the device code request then says so ("e2ee": true).
+# 1 when `connect --e2ee` was given: the device code request then names its team in "e2ee_team_ids" (an ordinary connect sends an empty list).
 REMOTE_DEVICE_E2EE=0
 
 _agmsg_sqlesc() { printf %s "$1" | LC_ALL=C sed "s/'/''/g"; }
@@ -4616,6 +4616,10 @@ cmd_connect() {
     elif [ "$plain" -eq 1 ] && { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && _remote_server_lists_feature "$endpoint" key-escrow; then
       echo "Note: --plain was given, so this server's key escrow is not used; the team stays unencrypted." >&2
     fi
+    # A team that already keeps its own key is an end-to-end team whether or not --e2ee was typed this
+    # time: the device code request names it, so the server keeps today's route for it and asks for no
+    # account key. Only a team with no key of its own is sent as ordinary.
+    if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then REMOTE_DEVICE_E2EE=1; fi
   fi
   # --encrypted-only: the team is never registered with cipher none. With no escrow on offer
   # it uses the key it already has; with neither, it stops here, before any request that

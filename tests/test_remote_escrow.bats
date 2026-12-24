@@ -1288,6 +1288,14 @@ team_stays_unregistered() {
   [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.last_code_body.e2ee_team_ids | length')" = 1 ]
 }
 
+@test "plain connect of a team that already keeps its own key sends that team in e2ee_team_ids, not an empty list" {
+  start_mock MOCK_FEATURES=device-approval,key-escrow,e2ee-team-flag
+  jq '.remote_key = {current: {key_id: "k-own-key"}}' "$TEST_SKILL_DIR/teams/testteam/config.json" > "$TEST_SKILL_DIR/cfg.tmp" && mv "$TEST_SKILL_DIR/cfg.tmp" "$TEST_SKILL_DIR/teams/testteam/config.json"
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >/dev/null 2>&1 || true
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.last_code_body.e2ee_team_ids | length')" = 1 ]
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.last_code_body.e2ee_team_ids[0] == .last_code_body.team_ids[0]')" = true ]
+}
+
 @test "encrypted-only: escrow not listed -> stops before any registration, nothing stored as plain" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
