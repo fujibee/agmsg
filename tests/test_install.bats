@@ -4186,3 +4186,61 @@ CYG
   HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --help > "$out" 2>&1
   grep -Fxq "  --cmd <name>    Select one installation under ~/.agents/skills" "$out"
 }
+
+# --- the update's restart of the engines it found running (quiet when agmsgd runs them) ---
+
+_restart_engines_fixture() {   # <sync-mode> <status: running|down>
+  local fns="$BATS_TEST_TMPDIR/fns.sh" skill="$BATS_TEST_TMPDIR/skill"
+  mkdir -p "$skill/scripts" "$skill/run"
+  printf '%s\n' "$1" > "$skill/run/sync-mode"
+  cat > "$skill/scripts/remote.sh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$BATS_TEST_TMPDIR/calls"
+case "\$1" in
+  status) [ "$2" = running ] && echo "t	connected (engine running, pid 1) since x" || echo "t	connected (engine stopped) since x" ;;
+esac
+exit 0
+EOF
+  sed -n '/^agmsg_install_engine_up() {/,/^# An install that syncs its teams/p' "$REPO_ROOT/install.sh" | sed '$d' > "$fns"
+  : > "$BATS_TEST_TMPDIR/calls"
+  FNS="$fns" SKILL="$skill"
+}
+
+@test "update restart: under agmsgd a running team prints nothing and is not restarted by hand" {
+  _restart_engines_fixture agmsgd running
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA"' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  ! grep -q 'sync restart' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: under agmsgd a team that is down at the end gets exactly one line, and no sync restart" {
+  _restart_engines_fixture agmsgd down
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "the sync engine for 'encA' is not running yet; agmsgd starts it" <<<"$output"
+  ! grep -q 'sync restart' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: a standalone install still restarts the engine, and says nothing when it runs" {
+  _restart_engines_fixture standalone running
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  grep -q 'sync restart encA' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: a standalone team still down after the restart gets exactly one line with the command" {
+  _restart_engines_fixture standalone down
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "run: bash $SKILL/scripts/remote.sh sync restart encA" <<<"$output"
+}
+
+@test "update restart: with no engine running before the update it says so and restarts nothing" {
+  _restart_engines_fixture standalone running
+  run bash -c 'source "$1"; agmsg_install_restart_running_engines "$2" ""' _ "$FNS" "$SKILL"
+  grep -Fq "no sync engine was running before this update" <<<"$output"
+  [ ! -s "$BATS_TEST_TMPDIR/calls" ]
+}
