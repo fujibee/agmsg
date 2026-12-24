@@ -53,6 +53,9 @@ agmsg_entry_lookup() {
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then ENTRY_STATE=ok; ENTRY_REASON=""; return 0; fi
   st="$(_agmsg_entry_classify "$ENTRY_REASON")"
   if [ -n "$st" ]; then ENTRY_STATE="$st"; return 0; fi
-  if [ "$rc" -eq 14 ]; then ENTRY_STATE=unfinished; else ENTRY_STATE=unreachable; fi
+  # 14: past --bound. 13: the round trip itself succeeded but a roster/read-position gap owed
+  # since unlock is still not closed (scripts/remote.sh cmd_fetch) -- same "mail may still be
+  # outstanding, do not claim nothing new" reading as 14, different cause.
+  if [ "$rc" -eq 14 ] || [ "$rc" -eq 13 ]; then ENTRY_STATE=unfinished; else ENTRY_STATE=unreachable; fi
   return 0
 }

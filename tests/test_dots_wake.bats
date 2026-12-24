@@ -880,6 +880,27 @@ STUB
   [ "$output" = ready ]
 }
 
+@test "exit 13 (a roster/read-position gap owed since unlock) is said as still catching up, never as not fetched yet" {
+  _first_start
+  mkdir -p "$A/teams/t1"
+  printf 'fetch\n' > "$A/run/remote-sync.t1.mode"
+  cat > "$A/scripts/remote.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$BATS_TEST_TMPDIR/remote.calls"
+echo "agmsg: fetch of team '\$2' still owes bringing in the roster and this member's read position (owed since unlock): HTTP 503 server-error; retrying on the next fetch" >&2
+echo "Fetched team '\$2': sent 0, received 1 message(s), queued here: 0 -- the roster/read-position gap from before unlock is still owed." >&2
+exit 13
+STUB
+  run wake
+  _upload "$output"
+  run wake --uploaded "$ID"
+  : > "$BATS_TEST_TMPDIR/remote.calls"
+  run wake
+  grep -q '^fetched, still catching up: team t1: Fetched team .t1.: sent 0, received 1 message(s), queued here: 0 -- the roster/read-position gap from before unlock is still owed\. (retried automatically' <<<"$output"
+  refute grep -q '^not fetched yet' <<<"$output"
+  [ "${output##*$'\n'}" = ready ]
+}
+
 # a computer whose line is g1..g<top>, with made-up ids, for the Library listing rules
 _line_to() {
   local top="$1" g

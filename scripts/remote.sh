@@ -3398,6 +3398,34 @@ EOF
   # A team that syncs on demand runs no engine, so there is nothing to restart
   # and nothing to wait for: the key is installed and the next fetch reads with it.
   if [ "$(_remote_team_sync_mode "$team")" = fetch ]; then
+    # `pull --sync fetch` on this team's own key could not read the roster or
+    # this member's read position before the key existed (see the no-replay
+    # fix in pullBootstrap): the key is installed now, so bring both in before
+    # calling this unlock done. No older pages are replayed beyond this
+    # member's own read position.
+    local catch_up_out catch_up_err catch_up_status=0 catch_up_err_tmp catch_up_line
+    catch_up_err_tmp="$(mktemp "${TMPDIR:-/tmp}/agmsg-unlock-catch-up-err.XXXXXX")"
+    catch_up_out="$(bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team" \
+      2>"$catch_up_err_tmp")" || catch_up_status=$?
+    catch_up_err=""
+    while IFS= read -r catch_up_line || [ -n "$catch_up_line" ]; do
+      [ -z "$catch_up_line" ] || catch_up_err="$catch_up_line"
+    done < "$catch_up_err_tmp"
+    catch_up_err="${catch_up_err#agmsg: }"
+    case "$catch_up_err" in *agsy_*) catch_up_err="${catch_up_err%%agsy_*}(address withheld)" ;; esac
+    rm -f "$catch_up_err_tmp"
+    if [ "$catch_up_status" -ne 0 ]; then
+      echo "agmsg: the key was imported, but bringing in the roster and this member's read position failed: ${catch_up_err:-no error detail was reported}" >&2
+      if _remote_set_catch_up_owed "$team" 1; then
+        echo "agmsg: the next fetch, send, or inbox on '$team' retries it by itself; until it finishes, this machine cannot say there is nothing new" >&2
+      else
+        echo "agmsg: rerun 'bash $(agmsg_shq "$SCRIPT_DIR/remote-sync.sh") unlock-catch-up --team $(agmsg_shq "$team")' by hand once that is fixed -- it cannot be retried automatically without a place to record that it is owed" >&2
+      fi
+      exit 1
+    fi
+    _remote_set_catch_up_owed "$team" 0 || true
+    [ -z "$catch_up_err" ] || printf '%s\n' "$catch_up_err" >&2
+    [ -n "$catch_up_out" ] && printf '%s\n' "$catch_up_out"
     echo "Unlocked '$team': imported $imported envelope(s); this team syncs on demand, so no sync engine was started."
     echo "This team is now local and ready for normal use."
     [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
@@ -3617,6 +3645,48 @@ _remote_holds_current_key() {
   derived="$(agmsg_age_keygen -y "$identity" 2>/dev/null)" || return 1
   [ -n "$derived" ] && [ "$derived" = "$recipient" ]
 }
+
+# _remote_catch_up_owed_file <team> -> the marker for "unlock installed this
+# team's key, but could not yet bring the roster and this member's read
+# position in". Written by `unlock` on a failed `unlock-catch-up`; read and
+# retried by the next `fetch` on this team (and anything that calls it:
+# `send`'s round trip, `entry.sh`'s look, `inbox.sh` when it fetches first) so
+# the gap closes by itself instead of needing a second manual command. While
+# it is there, the key stays installed and nothing that already worked stops
+# -- only the "there is nothing new" claim is withheld, because it is not
+# known yet.
+_remote_catch_up_owed_file() {
+  printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.catch-up-owed"
+}
+
+# _remote_set_catch_up_owed <team> <0|1>
+#
+# Returns 1, with a stated reason on stderr, when the write/delete itself
+# failed -- a caller promising "the next fetch retries it by itself" on a
+# marker that was never actually written would be making that promise false
+# (#2350 review): a later fetch has no marker to read and would go on to
+# claim "nothing queued" without ever having retried the real gap. Equally,
+# a marker that fails to clear on success must be said, not swallowed --
+# left unreported, every later fetch keeps re-running a catch-up that
+# already finished, for no visible reason.
+_remote_set_catch_up_owed() {
+  local file; file="$(_remote_catch_up_owed_file "$1")"
+  if [ "$2" -eq 1 ]; then
+    mkdir -p "$(dirname "$file")" 2>/dev/null
+    if ! : > "$file" 2>/dev/null; then
+      echo "agmsg: could not record that team '$1's catch-up is still owed ($file is not writable); automatic retry on the next fetch cannot be promised" >&2
+      return 1
+    fi
+  else
+    if ! rm -f "$file" 2>/dev/null; then
+      echo "agmsg: could not clear team '$1's catch-up-owed marker ($file); later fetches may keep retrying a catch-up that already finished" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+_remote_catch_up_owed() { [ -e "$(_remote_catch_up_owed_file "$1")" ]; }
 
 # Why a start failure has to be spoken here rather than left to the caller.
 #
@@ -6458,6 +6528,34 @@ cmd_fetch() {
       bash "$SCRIPT_DIR/remote.sh" escrow-sync "$team" --fetch >/dev/null 2>>"$err" || true
     fi
   fi
+
+  # unlock installed this team's key but once could not finish bringing the
+  # roster and this member's read position in (see `_remote_catch_up_owed_file`
+  # above): retry it here, on every fetch, instead of making the user run the
+  # internal command named in that earlier failure. Not gated on --no-keys --
+  # that flag is about the server-escrow check above, a different concern.
+  #
+  # A retry that still fails must NOT stop this fetch: the round trip below is
+  # what actually moves mail, and an own-key team whose catch-up keeps failing
+  # (no identity for the snapshot's key_id, a lasting server-side refusal of
+  # roster-snapshot) must go on receiving and sending normally forever, not
+  # just until the first retry attempt (#2350 review: this is the no-stop rule,
+  # on an own-key team's message delivery). So: say the one line, keep the
+  # marker, and carry on into `once` either way. Only the final "nothing
+  # queued" claim is withheld while the marker is still set (below), because
+  # the roster/read-position gap it names was never actually confirmed closed.
+  local catch_up_still_owed=0 catch_up_err=""
+  if _remote_catch_up_owed "$team"; then
+    if bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team" >/dev/null 2>>"$err"; then
+      _remote_set_catch_up_owed "$team" 0 || true
+    else
+      while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || catch_up_err="$line"; done < "$err"
+      catch_up_err="${catch_up_err#agmsg: }"
+      case "$catch_up_err" in *agsy_*) catch_up_err="${catch_up_err%%agsy_*}(address withheld)" ;; esac
+      echo "agmsg: fetch of team '$team' still owes bringing in the roster and this member's read position (owed since unlock): ${catch_up_err:-no error detail was reported}; retrying on the next fetch" >&2
+      catch_up_still_owed=1
+    fi
+  fi
   bash "$SCRIPT_DIR/remote-sync.sh" once --team "$team" ${bound:+--max-seconds "$bound"} >"$out" 2>>"$err" || rc=$?
 
   if [ "$rc" -ne 0 ]; then
@@ -6488,6 +6586,28 @@ cmd_fetch() {
   [[ "$line" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"blocked\":\"([^\"]*)\" ]] && blocked="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"more_waiting\":true ]] && more=true
+  # Owed takes priority over every other successful-round outcome below,
+  # including the ordinary "something queued for the next round trip" case:
+  # a caller that reads exit 3 (unlike 1/12/14) as "the check still counts,
+  # just with a sender-side note" would otherwise see that same reading on
+  # a round whose older roster/read-position gap was never actually
+  # confirmed closed, and say "nothing new" on an empty local inbox when it
+  # cannot know that (#2350 review). So this is checked and exits FIRST,
+  # before blocked/unsent are allowed to produce their own exit 3 -- the
+  # queued/blocked fact is still stated, inside the same exit-13 line,
+  # rather than lost.
+  if [ "$catch_up_still_owed" -eq 1 ]; then
+    local owed_detail="queued here: 0"
+    if [ -n "$blocked" ]; then
+      owed_detail="nothing was sent: $blocked"
+    elif [ -z "$unsent" ]; then
+      owed_detail="whether anything is still queued could not be read"
+    elif [ "$unsent" -gt 0 ] || [ "$more" = true ]; then
+      owed_detail="$unsent still queued for the next round trip"
+    fi
+    echo "Fetched team '$team': sent $sent, received $pulled message(s), $owed_detail -- the roster/read-position gap from before unlock is still owed." >&2
+    exit 13
+  fi
   if [ -n "$blocked" ]; then
     echo "agmsg: team '$team' fetched $pulled message(s); nothing was sent: $blocked" >&2
     exit 3
@@ -6580,6 +6700,7 @@ cmd_disconnect() {
   fi
 
   rm -f "$(_remote_escrow_pending_file "$team")"
+  _remote_set_catch_up_owed "$team" 0 || true
   echo "Disconnected '$team'. Local sync state cleared; sends/reads continue locally."
 }
 
@@ -6746,6 +6867,7 @@ cmd_forget() {
   _remote_sync_engine_stop "$team"
   rm -f "$sync_config" \
     "$CONNECTION_ROOT/run/remote-sync.$team.log"
+  _remote_set_catch_up_owed "$team" 0 || true
   local other_cfg trust_referenced=0
   for other_cfg in "$TEAMS_DIR"/*/config.json; do
     [ -f "$other_cfg" ] || continue

@@ -372,7 +372,7 @@ _next() {   # [quiet]
 # that did not finish is said (and tried again at the next check); ready still follows, with the
 # mail that is local.
 _warm_fetch() {
-  local bound="${AGMSG_DOTS_FETCH_SECONDS:-120}" mf team mode err reason line
+  local bound="${AGMSG_DOTS_FETCH_SECONDS:-120}" mf team mode err reason line fetch_rc
   case "$bound" in ''|*[!0-9]*) bound=120 ;; esac
   for mf in "$SKILL_DIR"/run/remote-sync.*.mode; do
     [ -f "$mf" ] || continue
@@ -381,10 +381,20 @@ _warm_fetch() {
     team="${mf##*/remote-sync.}"; team="${team%.mode}"
     [ -d "$SKILL_DIR/teams/$team" ] || continue
     err="$(mktemp "$(_tmp_base)/agmsg-dots-fetch.XXXXXX")" || continue
-    if ! bash "$SCRIPT_DIR/remote.sh" fetch "$team" --bound "$bound" >/dev/null 2>"$err"; then
+    fetch_rc=0
+    bash "$SCRIPT_DIR/remote.sh" fetch "$team" --bound "$bound" >/dev/null 2>"$err" || fetch_rc=$?
+    if [ "$fetch_rc" -ne 0 ]; then
       reason=""
       while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || reason="$line"; done < "$err"
-      _say "not fetched yet: team $team: ${reason#agmsg: } (this is tried again at the next check; what is local is shown)"
+      if [ "$fetch_rc" -eq 13 ]; then
+        # The round trip itself finished (delivered whatever was new); only a
+        # roster/read-position gap owed since unlock is still open. Not the
+        # same claim as a fetch that did not run at all -- say that, not
+        # "not fetched yet" (#2350 review).
+        _say "fetched, still catching up: team $team: ${reason#agmsg: } (retried automatically; what is local is shown)"
+      else
+        _say "not fetched yet: team $team: ${reason#agmsg: } (this is tried again at the next check; what is local is shown)"
+      fi
     fi
     rm -f "$err"
   done

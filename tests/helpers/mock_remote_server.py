@@ -335,6 +335,12 @@ DROP_NEXT_CONNECT = False
 # under test ever issued its request. The test then saw a success it had asked
 # to fail. Each test starts its own server, so nothing has to clear this.
 FAIL_NEXT = set()
+# GET /_test/roster-snapshot-fail-next?count=<n>: the next n GET /v1/roster-snapshot
+# requests answer 503, then the route works again. One-shot by count, unlike
+# FAIL_NEXT above: this lets a test drive "the first retry after unlock fails,
+# the next one heals it" without a sticky failure outliving the one request it
+# was armed for.
+ROSTER_SNAPSHOT_GET_FAIL_NEXT = [0]
 
 
 PULL_SERVER_ID = CONNECT_SERVER_ID
@@ -810,6 +816,10 @@ class Handler(BaseHTTPRequestHandler):
             TOKEN_FAIL_NEXT[0] = int(self.path.partition("?count=")[2] or "0")
             self._send_json(200, {"count": TOKEN_FAIL_NEXT[0]})
             return
+        if self.path.startswith("/_test/roster-snapshot-fail-next"):
+            ROSTER_SNAPSHOT_GET_FAIL_NEXT[0] = int(self.path.partition("?count=")[2] or "0")
+            self._send_json(200, {"count": ROSTER_SNAPSHOT_GET_FAIL_NEXT[0]})
+            return
         if self.path.startswith("/_test/token-status"):
             global TOKEN_STATUS
             TOKEN_STATUS = self.path.partition("?value=")[2]
@@ -887,6 +897,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/v1/roster-snapshot":
             if "roster-snapshot" in FAIL_NEXT:
+                self._send_json(503, {"error": {"code": "server-error"}})
+                return
+            if ROSTER_SNAPSHOT_GET_FAIL_NEXT[0] > 0:
+                ROSTER_SNAPSHOT_GET_FAIL_NEXT[0] -= 1
                 self._send_json(503, {"error": {"code": "server-error"}})
                 return
             team_id = self.headers.get("Agmsg-Team-ID", "")

@@ -88,6 +88,7 @@ function usage() {
   remote-sync.sh unblock-read --team NAME --member-id UUID
   remote-sync.sh set-endpoint --team NAME
   remote-sync.sh write-roster-snapshot --team NAME
+  remote-sync.sh unlock-catch-up --team NAME
 
 Run remote.sh connect first. The engine reads that team's connection binding
 directly; the remote-sync data plane carries no per-request credential — see
@@ -5792,6 +5793,13 @@ async function committedReadPosition(config, memberIds, known, seededMemberIds, 
 // `--sync fetch` makes; it says so and continues rather than throwing.
 const FETCH_GAP_MAX_PAGES = 20;
 const FETCH_GAP_DEADLINE_MS = 10000;
+// Returns { complete: true } only when the walk is known to have reached
+// readPosition (or the server's own floor/complete outcome, which means
+// there was nothing further back to get). Every early-return path -- a page
+// fetch throwing, or the bounded page count running out -- returns
+// { complete: false } instead of silently treating "stopped" as "done": a
+// caller that clears an "owed" marker on this result must see the
+// difference (#2350 review).
 async function fetchDownToReadPosition(config, readPosition, pageLimit, dependencies = {}) {
   const historyPageCall = dependencies.historyPageCall ?? historyPage;
   const deadlineAt = dependencies.fetchGapDeadlineAt ?? (Date.now() + FETCH_GAP_DEADLINE_MS);
@@ -5803,17 +5811,18 @@ async function fetchDownToReadPosition(config, readPosition, pageLimit, dependen
       process.stderr.write(
         `agmsg: could not fetch an older page toward this member's read position (${error.message}); ` +
         "stopping here -- the gap between now and that position is incomplete.\n");
-      return;
+      return { complete: false };
     }
-    if (result.outcome === "complete" || result.outcome === "floor") return;
+    if (result.outcome === "complete" || result.outcome === "floor") return { complete: true };
     // outcome === "fetched": stop once this page's lowest sequence reaches at
     // or below readPosition -- everything above it is covered -- or once the
     // server says there is nothing more to fetch even though it has not.
-    if (BigInt(result.from) <= readPosition + 1n || !result.more) return;
+    if (BigInt(result.from) <= readPosition + 1n || !result.more) return { complete: true };
   }
   process.stderr.write(
     "agmsg: --sync fetch could not walk all the way back to this member's read position within a bounded " +
     "number of pages; stopping here -- the gap between now and that position is incomplete.\n");
+  return { complete: false };
 }
 
 async function applySeededRoster(config, opened, rosterDriverCall) {
@@ -5961,24 +5970,54 @@ export async function pullBootstrap(args, dependencies = {}) {
   let fetchStart = null;
   if (Array.isArray(teamSnapshot.features) && teamSnapshot.features.includes("roster-snapshot")) {
     let opened;
+    let snapshotSequence = null;
     try {
       const snapshot = await requestPublicCall(config, "/v1/roster-snapshot");
       if (snapshot.sequence !== null) {
+        // `sequence` and `epoch` travel outside the sealed blob (see
+        // `sealRosterSnapshot`'s own comment) and are read here whether or
+        // not the blob itself can be opened: on a team that keeps its own
+        // key, this install may not have it YET (key import happens by hand,
+        // through `unlock`, not at pull time) -- `openAge` reports that
+        // distinctly as `pending_key`, below. The sequence alone is enough to
+        // start `--sync fetch` from now without ever reading the roster.
+        snapshotSequence = snapshot.sequence;
         opened = await withSnapshotIdentity(snapshot.blob, process.env.AGMSG_PULL_KEY_BUNDLE,
           (identityFile, recipients) => openSnapshotForSeed(config, snapshot, identityFile, recipients));
       }
       else if (wantFetch) fetchFallback = "the server holds no roster snapshot yet";
     } catch (error) {
-      if (wantFetch) fetchFallback = "the roster snapshot could not be read or verified";
-      if (!historyIntact) {
-        throw new Error(
-          `the server's roster snapshot could not be read or verified (${error.message}), and ` +
-          `retention has already cut the roster history this would otherwise replay; nothing ` +
-          `was written. Rerun: ${pullRerunCommand(args, serverUrl)}`);
+      // A missing key is not "the snapshot could not be read": the bytes are
+      // fine, and the plaintext sequence they carry is already in hand. Do
+      // not fall back to replaying everything just because the key has not
+      // been handed over yet (`unlock` is how that happens) -- that would
+      // pull a sealed team's entire retained history before it can even
+      // decrypt any of it, which is exactly what `--sync fetch` exists to
+      // avoid. Start from now on the sequence alone; the roster itself, and
+      // this member's own read position, wait for `unlock`.
+      if (error?.state === "pending_key" && wantFetch) {
+        const floor = teamSnapshot.min_available_seq;
+        if (typeof floor === "string" && /^[0-9]{1,20}$/.test(floor) &&
+            typeof snapshotSequence === "string" && /^[0-9]{1,20}$/.test(snapshotSequence)) {
+          fetchStart = BigInt(floor) > BigInt(snapshotSequence) ? BigInt(floor) : BigInt(snapshotSequence);
+          process.stderr.write(
+            "agmsg: this team's key is not installed yet; starting from now without the roster. " +
+            "Run 'unlock' once you have the key, which brings in this member's read position too.\n");
+        } else {
+          fetchFallback = "the server's retention floor is not a readable sequence";
+        }
+      } else {
+        if (wantFetch) fetchFallback = "the roster snapshot could not be read or verified";
+        if (!historyIntact) {
+          throw new Error(
+            `the server's roster snapshot could not be read or verified (${error.message}), and ` +
+            `retention has already cut the roster history this would otherwise replay; nothing ` +
+            `was written. Rerun: ${pullRerunCommand(args, serverUrl)}`);
+        }
+        process.stderr.write(
+          `agmsg: the server's roster snapshot could not be read or verified (${error.message}); ` +
+          "the full roster history is still on the server, so it will be replayed instead.\n");
       }
-      process.stderr.write(
-        `agmsg: the server's roster snapshot could not be read or verified (${error.message}); ` +
-        "the full roster history is still on the server, so it will be replayed instead.\n");
     }
     if (opened) {
       try {
@@ -6130,6 +6169,127 @@ export async function pullBootstrap(args, dependencies = {}) {
     age_v1_envelopes: ageV1Envelopes,
     ...(wantFetch ? { from_now: fetchStart !== null, cursor: fetchStart !== null ? String(fetchStart) : null } : {}),
   };
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return result;
+}
+
+// `unlock`'s own half of the own-key `--sync fetch` gap `pullBootstrap` above
+// cannot close by itself: on a team that keeps its own key, the key is not
+// available at pull time, so that bootstrap starts from now WITHOUT the
+// roster or this member's own read position (see the `pending_key` branch
+// above). Once `unlock` has imported the key, this brings both in --
+// fetching the latest roster snapshot (now readable), seeding it the same
+// way a bootstrap would, and walking back only as far as this member's own
+// read position -- never replaying the older pages that `--sync fetch`
+// exists to skip.
+//
+// Idempotent and safe to run on a team whose roster was already seeded at
+// pull time (ordinary own-key pull with the key already installed, or a
+// repeat unlock): the seeded member_joined records reuse the same
+// deterministic mutation_id as a plain re-seed at the same sequence, and
+// `committedReadPosition`/`fetchDownToReadPosition` do nothing when this
+// member is already caught up.
+export async function unlockCatchUp(config, dependencies = {}) {
+  const publicCall = dependencies.publicCall ?? requestPublic;
+  const requestCall = dependencies.requestCall ?? request;
+  const driverCall = dependencies.driverCall ?? driver;
+  const rosterDriverCall = dependencies.rosterDriverCall ?? rosterDriver;
+  const localMemberIdsCall = dependencies.localMemberIdsCall ?? localMemberIds;
+  const committedReadPositionCall = dependencies.committedReadPositionCall ?? committedReadPosition;
+  const fetchDownToReadPositionCall = dependencies.fetchDownToReadPositionCall ?? fetchDownToReadPosition;
+  const eventCall = dependencies.eventCall ?? event;
+  const pageLimit = Math.min(Number(dependencies.pageLimit ?? 1000), 1000);
+
+  const snapshot = await publicCall(config, "/v1/roster-snapshot");
+  if (snapshot.sequence === null) {
+    return { type: "unlock_catch_up_result", roster_seeded: false,
+      reason: "the server holds no roster snapshot yet" };
+  }
+  // The snapshot's own key_id, read the same way `withSnapshotIdentity` reads
+  // it at pull time -- from the plaintext envelope metadata, before anything
+  // is decrypted -- so a snapshot sealed under a key this install does not
+  // (yet) have gets a stated reason instead of an opaque cipher error.
+  let keyId;
+  try {
+    keyId = JSON.parse(Buffer.from(snapshot.blob, "base64").toString("utf8"))?.key_id;
+  } catch {
+    throw new Error("the roster snapshot blob is not a sealed envelope");
+  }
+  const epochEntry = typeof keyId === "string" ?
+    ageHistory(config).find((entry) => entry.key_id === keyId) : null;
+  const identityFile = epochEntry ? config.age_v1?.identity_files?.[keyId] : null;
+  if (!identityFile) {
+    throw new Error("this team's key is still not installed for the roster snapshot's key_id");
+  }
+  const opened = await openSnapshotForSeed(config, snapshot, identityFile, epochEntry.recipients);
+  const seedSequence = await applySeededRoster(config, opened, rosterDriverCall);
+  const seededMemberIds = new Set(opened.members.map((member) => member.member_id));
+  await eventCall("unlock.catch_up.roster_snapshot_seeded", {
+    sequence: String(seedSequence), epoch: opened.epoch,
+  });
+
+  const known = await localMemberIdsCall(config);
+  const memberIds = known
+    ? new Set([...known.ids].filter((id) => !known.left.has(id)))
+    : new Set();
+  // Tracks whether the read-position half genuinely finished, as distinct
+  // from "there was nothing to check" (memberIds empty) or "nothing to walk"
+  // (already caught up). Both of those are real completions; a caught
+  // exception or an incomplete page walk are not, and must not be reported
+  // as success -- the caller (cmd_unlock's catch-up-owed marker) clears its
+  // "still owed" state on this function's success alone (#2350 review).
+  let readPositionIncomplete = false;
+  let readPosition = null;
+  if (memberIds.size > 0) {
+    try {
+      readPosition = await committedReadPositionCall(
+        config, memberIds, known, seededMemberIds, pageLimit, dependencies);
+    } catch (error) {
+      readPositionIncomplete = true;
+      process.stderr.write(
+        `agmsg: could not check this member's read position after unlock (${error.message}); ` +
+        "the roster was brought in, but the unread gap could not be closed.\n");
+    }
+  }
+  if (readPosition !== null) {
+    const [bound] = await driverCall("history-bound", config, [], []);
+    if (bound?.type === "sync_history_bound") {
+      let top = BigInt(sequence(bound.transport_cursor, "transport cursor")) + 1n;
+      for (const held of [bound.held_low, bound.marker]) {
+        if (held === null || held === undefined) continue;
+        const value = BigInt(sequence(held, "held history sequence"));
+        if (value < top) top = value;
+      }
+      const capabilities = await requestCall(config, "/v1/capabilities");
+      const floor = BigInt(sequence(capabilities.min_available_seq, "min_available_seq"));
+      if (readPosition < floor) {
+        process.stderr.write(
+          `agmsg: this member's read position (${readPosition}) is below what the server still retains ` +
+          `(${floor}); the messages between them cannot be fetched.\n`);
+        readPosition = floor;
+      }
+      // Nothing to walk when this member's read position already reaches where
+      // this install's own cursor stands: calling `fetchDownToReadPositionCall`
+      // regardless would fetch one page it does not need, which is exactly the
+      // replay `--sync fetch` exists to avoid.
+      if (readPosition < top - 1n) {
+        const gap = await fetchDownToReadPositionCall(config, readPosition, pageLimit, dependencies);
+        if (!gap?.complete) readPositionIncomplete = true;
+      }
+    }
+  }
+  if (readPositionIncomplete) {
+    // The roster is seeded (that part is done and stays done), but the read
+    // position was not actually checked or the gap to it was not actually
+    // closed: a nonzero exit here is what keeps the shell-side "catch-up
+    // owed" marker set, so the next fetch retries just this half instead of
+    // the whole unlock reporting success on an incomplete result.
+    throw new Error("this member's read position could not be fully brought in after unlock " +
+      "(the roster itself is seeded); rerun brings in the rest");
+  }
+  const result = { type: "unlock_catch_up_result", roster_seeded: true,
+    sequence: String(seedSequence), epoch: opened.epoch,
+    read_position: readPosition === null ? null : String(readPosition) };
   process.stdout.write(`${JSON.stringify(result)}\n`);
   return result;
 }
@@ -6727,7 +6887,7 @@ async function main() {
   const args = options(rest);
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
-        "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint",
+        "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
         "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
     throw new Error(usage());
   }
@@ -6767,7 +6927,7 @@ async function main() {
   // on a team another machine has since rotated: it fetches the newer key from the
   // server's escrow and tries again, a bounded number of times, instead of ending.
   const scriptsRootForStart = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  const config = ["once", "read-flush", "unblock-read", "resync", "reprocess"].includes(command)
+  const config = ["once", "read-flush", "unblock-read", "resync", "reprocess", "unlock-catch-up"].includes(command)
     ? await loadConfig(team)
     : await loadConfigFetchingNewerKey(team, scriptsRootForStart);
   if (command === "unblock-read") {
@@ -6787,6 +6947,10 @@ async function main() {
       throw new Error("scope must be 'malformed' when given");
     }
     await reprocessCycle(config, limit, {}, args.scope ?? "");
+    return;
+  }
+  if (command === "unlock-catch-up") {
+    await unlockCatchUp(config);
     return;
   }
   if (command === "read-flush") {

@@ -3164,6 +3164,277 @@ PY_BIND
   [ "$pushed_cipher" = "age-v1" ]
 }
 
+@test "remote unlock on a --sync fetch own-key team: a catch-up failure says the real reason and heals on the next fetch" {
+  skip_if_no_age
+
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam >/dev/null
+  local source_cfg bundle key_id recipient team_id snapshot digest blob
+  source_cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  snapshot="$TEST_SKILL_DIR/handed-snapshot.json"
+  bundle="$TEST_SKILL_DIR/handed-bundle.json"
+  bash "$SCRIPTS/key.sh" show testteam --snapshot --out "$snapshot" 2>/dev/null
+  bash "$SCRIPTS/key.sh" handoff testteam --out "$bundle" >/dev/null 2>&1
+  key_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.key_id');")"
+  recipient="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.recipient');")"
+  team_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.team_id');")"
+  digest="$(shasum -a 256 "$snapshot" | awk '{print $1}')"
+
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    process.stdout.write(sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: "0", cipher: "age-v1",
+      keyId: process.argv[3], recipients: [process.argv[4]],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "0",
+        members: [{ member_id: "018f3f7e-4444-7000-8000-000000000001", name: "member-1" }] },
+    }));
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$team_id" "$key_id" "$recipient")"
+
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
+
+  MOCK_PULL_TEAM_ID="$team_id"
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" '{sequence: "0", epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+
+  PEER_SKILL_DIR="$(mktemp -d)"
+  export PEER_SKILL_DIR
+  mkdir -p "$PEER_SKILL_DIR"/{scripts,db,teams}
+  cp -R "$BATS_TEST_DIRNAME"/../scripts/. "$PEER_SKILL_DIR/scripts/"
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.sh
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.js 2>/dev/null || true
+  chmod +x "$PEER_SKILL_DIR/scripts/drivers/types/codex/"*.sh 2>/dev/null || true
+  bash "$PEER_SKILL_DIR/scripts/internal/init-db.sh"
+  local peer_scripts="$PEER_SKILL_DIR/scripts"
+
+  run bash "$peer_scripts/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$team_id" --sync fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "key is not installed yet" <<<"$output"
+
+  # Arm one, and only one, failure of the roster-snapshot read this own-key
+  # team's unlock depends on -- the retry below must not need a second one.
+  run curl -sS "$ENDPOINT/_test/roster-snapshot-fail-next?count=1"
+  [ "$status" -eq 0 ]
+
+  run bash "$peer_scripts/remote.sh" unlock testteam --bundle "$bundle" --confirm-digest "$digest"
+  [ "$status" -ne 0 ]
+  # The real reason, not a blanket connectivity guess: the server WAS reached,
+  # and said so (a 503 from the armed failure), which is not "the server is
+  # unreachable" and must not be reported as that.
+  refute grep -qF "once the server is reachable" <<<"$output"
+  grep -qF "retries it by itself" <<<"$output"
+  # The key import, the one part of unlock that already succeeded, is not
+  # undone by the later catch-up failure.
+  [ "$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$PEER_SKILL_DIR/teams/testteam/config.json")') AS TEXT), '\$.remote_key.current.key_id');")" = "$key_id" ]
+  [ -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+
+  # The next fetch -- not a second manual unlock -- retries it, and this time
+  # nothing is armed to fail.
+  run bash "$peer_scripts/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+  [ "$(sqlite_mem "SELECT COUNT(*) FROM json_each(
+      json_extract(readfile('$(rf "$PEER_SKILL_DIR/teams/testteam/config.json")'), '\$.agents'));")" -eq 1 ]
+}
+
+@test "remote unlock on a --sync fetch own-key team: a catch-up failure says so plainly when the owed marker itself cannot be recorded" {
+  skip_if_no_age
+
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam >/dev/null
+  local source_cfg bundle key_id recipient team_id snapshot digest blob
+  source_cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  snapshot="$TEST_SKILL_DIR/handed-snapshot.json"
+  bundle="$TEST_SKILL_DIR/handed-bundle.json"
+  bash "$SCRIPTS/key.sh" show testteam --snapshot --out "$snapshot" 2>/dev/null
+  bash "$SCRIPTS/key.sh" handoff testteam --out "$bundle" >/dev/null 2>&1
+  key_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.key_id');")"
+  recipient="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.recipient');")"
+  team_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.team_id');")"
+  digest="$(shasum -a 256 "$snapshot" | awk '{print $1}')"
+
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    process.stdout.write(sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: "0", cipher: "age-v1",
+      keyId: process.argv[3], recipients: [process.argv[4]],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "0",
+        members: [{ member_id: "018f3f7e-4444-7000-8000-000000000001", name: "member-1" }] },
+    }));
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$team_id" "$key_id" "$recipient")"
+
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
+
+  MOCK_PULL_TEAM_ID="$team_id"
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" '{sequence: "0", epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+
+  PEER_SKILL_DIR="$(mktemp -d)"
+  export PEER_SKILL_DIR
+  mkdir -p "$PEER_SKILL_DIR"/{scripts,db,teams}
+  cp -R "$BATS_TEST_DIRNAME"/../scripts/. "$PEER_SKILL_DIR/scripts/"
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.sh
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.js 2>/dev/null || true
+  chmod +x "$PEER_SKILL_DIR/scripts/drivers/types/codex/"*.sh 2>/dev/null || true
+  bash "$PEER_SKILL_DIR/scripts/internal/init-db.sh"
+  local peer_scripts="$PEER_SKILL_DIR/scripts"
+
+  run bash "$peer_scripts/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$team_id" --sync fetch testteam
+  [ "$status" -eq 0 ]
+
+  run curl -sS "$ENDPOINT/_test/roster-snapshot-fail-next?count=1"
+  [ "$status" -eq 0 ]
+
+  # The marker's own path, pre-created as a directory: ": > file" cannot write
+  # into it, so the marker write genuinely fails -- without touching
+  # permissions on run/ as a whole, which unlock also uses for other things.
+  mkdir -p "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed"
+
+  run bash "$peer_scripts/remote.sh" unlock testteam --bundle "$bundle" --confirm-digest "$digest"
+  [ "$status" -ne 0 ]
+  grep -qF "bringing in the roster and this member's read position failed" <<<"$output"
+  # The false promise this test exists to catch: claiming automatic retry
+  # when the thing that makes it automatic was never actually written.
+  refute grep -qF "retries it by itself" <<<"$output"
+  grep -qF "cannot be retried automatically without a place to record" <<<"$output"
+  grep -qF "unlock-catch-up --team" <<<"$output"
+
+  rmdir "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed"
+}
+
+@test "remote fetch on a --sync fetch own-key team: a still-owed catch-up does not stop the round trip itself" {
+  skip_if_no_age
+
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam >/dev/null
+  local source_cfg bundle key_id recipient team_id snapshot digest blob
+  source_cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  snapshot="$TEST_SKILL_DIR/handed-snapshot.json"
+  bundle="$TEST_SKILL_DIR/handed-bundle.json"
+  bash "$SCRIPTS/key.sh" show testteam --snapshot --out "$snapshot" 2>/dev/null
+  bash "$SCRIPTS/key.sh" handoff testteam --out "$bundle" >/dev/null 2>&1
+  key_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.key_id');")"
+  recipient="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.recipient');")"
+  team_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.team_id');")"
+  digest="$(shasum -a 256 "$snapshot" | awk '{print $1}')"
+
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    process.stdout.write(sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: "0", cipher: "age-v1",
+      keyId: process.argv[3], recipients: [process.argv[4]],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "0",
+        members: [{ member_id: "018f3f7e-4444-7000-8000-000000000001", name: "member-1" }] },
+    }));
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$team_id" "$key_id" "$recipient")"
+
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
+
+  MOCK_PULL_TEAM_ID="$team_id"
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" '{sequence: "0", epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+
+  PEER_SKILL_DIR="$(mktemp -d)"
+  export PEER_SKILL_DIR
+  mkdir -p "$PEER_SKILL_DIR"/{scripts,db,teams}
+  cp -R "$BATS_TEST_DIRNAME"/../scripts/. "$PEER_SKILL_DIR/scripts/"
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.sh
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.js 2>/dev/null || true
+  chmod +x "$PEER_SKILL_DIR/scripts/drivers/types/codex/"*.sh 2>/dev/null || true
+  bash "$PEER_SKILL_DIR/scripts/internal/init-db.sh"
+  local peer_scripts="$PEER_SKILL_DIR/scripts"
+
+  run bash "$peer_scripts/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$team_id" --sync fetch testteam
+  [ "$status" -eq 0 ]
+
+  run curl -sS "$ENDPOINT/_test/roster-snapshot-fail-next?count=1"
+  [ "$status" -eq 0 ]
+  run bash "$peer_scripts/remote.sh" unlock testteam --bundle "$bundle" --confirm-digest "$digest"
+  [ "$status" -ne 0 ]
+  [ -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+
+  # Arm a SECOND failure, so the automatic retry cmd_fetch makes on this call
+  # fails too -- the catch-up is still owed going into, and coming out of,
+  # this fetch.
+  run curl -sS "$ENDPOINT/_test/roster-snapshot-fail-next?count=1"
+  [ "$status" -eq 0 ]
+
+  run bash "$peer_scripts/remote.sh" fetch testteam
+  # Neither "the round trip is fine" (0) nor "the whole fetch failed" (1): a
+  # still-owed catch-up after a still-failing retry is its own distinct exit
+  # (13), precisely so a caller can tell "the round trip ran" from "it did
+  # not" -- collapsing this to exit 1 is the bug this test pins.
+  [ "$status" -eq 13 ]
+  [ -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+  # The round trip genuinely ran: its real counts are said, the same as any
+  # other clean fetch -- a failed round trip never prints them, so this is
+  # the proof that "once" was not skipped. Only the single word "failed"
+  # must not describe it: that word is reserved for the round trip itself
+  # failing, a different fact from a gap still being owed.
+  grep -qE "Fetched team 'testteam': sent [0-9]+, received [0-9]+ message\(s\)" <<<"$output"
+  refute grep -qF "failed" <<<"$output"
+
+  # Nothing armed this time: the SAME team's next fetch, not a special
+  # command, is what finally closes the gap -- proving the round trip above
+  # did not wedge the team into needing anything but an ordinary fetch.
+  run bash "$peer_scripts/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+}
+
+@test "remote fetch: a still-owed catch-up overrides the ordinary 'something queued' outcome too, not just a clean round" {
+  # Review finding: the owed check used to run only after blocked/unsent had
+  # already decided the exit code, so an owed catch-up alongside a queued
+  # send fell through to the ordinary exit 3 with no mention of the gap --
+  # and exit 3, unlike this fix's exit 13, is read by inbox.sh and
+  # entry-lookup.sh as "the check still counts". No age/e2ee needed: this is
+  # about cmd_fetch's own exit-code priority, so a plain pulled team with a
+  # hand-set marker and a stand-in remote-sync.sh exercise it directly.
+  MOCK_PULL_MIXED=1
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch ownedtest
+  [ "$status" -eq 0 ]
+
+  mkdir -p "$TEST_SKILL_DIR/run"
+  : > "$TEST_SKILL_DIR/run/remote-sync.ownedtest.catch-up-owed"
+
+  cat > "$SCRIPTS/remote-sync.sh" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  unlock-catch-up) echo "agmsg: still broken" >&2; exit 1 ;;
+  once) echo '{"event":"fetch.summary","sent":0,"queued":2,"pulled":0,"more_waiting":false}'; exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x "$SCRIPTS/remote-sync.sh"
+
+  run bash "$SCRIPTS/remote.sh" fetch ownedtest --no-keys
+  # Owed, not "just queued": the whole-round reading this test pins.
+  [ "$status" -eq 13 ]
+  grep -qF "2 still queued for the next round trip -- the roster/read-position gap from before unlock is still owed" <<<"$output"
+  refute grep -qF "failed" <<<"$output"
+}
+
 @test "remote unlock --authenticated-bundle-stdin: takes exact bytes, refuses everything else" {
   skip_if_no_age
 
