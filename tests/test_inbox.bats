@@ -790,11 +790,11 @@ EOF
   [ "$(wc -l < "$TEST_SKILL_DIR/stub-args" | tr -d ' ')" -eq 2 ]
 }
 
-@test "inbox --wait: a team with a server binding takes the ordinary check, said in one line" {
+@test "inbox --wait: an older agmsgd (no wait on a team with a server binding) gives the ordinary check and says to update" {
   wait_stub '{"type":"server_synced"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
   [ "$status" -eq 0 ]
-  [[ "$output" == *"not available for a team that syncs from a server yet"* ]]
+  [[ "$output" == *"agmsg: update agmsg on this machine to wait for messages from the server; this is the ordinary check."* ]]
   [[ "$output" == *"No new messages."* ]]
 }
 
@@ -873,4 +873,15 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"agmsg: not checked with the server yet; these are the messages already on this machine."* ]]
   [[ "$output" != *" UTC"* ]]
+}
+
+@test "inbox --wait on a team that syncs on demand still asks agmsgd to wait, it does not fall back before asking" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'fetch\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  wait_stub '{"type":"nothing","checked_at":"2026-12-24T09:59:50.000Z"}' ''
+  run env AGMSG_INBOX_SKIP_FETCH=1 PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  [ -e "$TEST_SKILL_DIR/stub-args" ]
+  grep -q "testteam bob 5" "$TEST_SKILL_DIR/stub-args"
+  [[ "$output" != *"not available for a team that syncs from a server"* ]]
 }
