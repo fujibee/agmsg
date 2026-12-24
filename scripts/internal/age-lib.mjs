@@ -29,8 +29,13 @@ import { MessageChannel, Worker, isMainThread, parentPort, receiveMessageOnPort,
 // AGMSG_AGE_VENDOR names another module to load instead of the bundled one (tests).
 let vendored = null;
 async function age() {
-  vendored ??= await import(process.env.AGMSG_AGE_VENDOR
-    ? pathToFileURL(resolve(process.env.AGMSG_AGE_VENDOR)).href : "./vendor/age.mjs");
+  // The bundled path is a plain string literal in its own import() so a bundler
+  // (tools/checker) can follow it and carry the module inside its one file.
+  if (process.env.AGMSG_AGE_VENDOR) {
+    vendored ??= await import(pathToFileURL(resolve(process.env.AGMSG_AGE_VENDOR)).href);
+  } else {
+    vendored ??= await import("./vendor/age.mjs");
+  }
   return vendored;
 }
 
