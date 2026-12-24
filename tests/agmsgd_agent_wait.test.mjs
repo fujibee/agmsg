@@ -299,3 +299,51 @@ test("wait: when a wait ends, its close callback is taken off the connection", a
   await until(() => answers.length === 1, "answered");
   assert.equal(closers.length, 0);
 });
+
+test("wait: hold is called when a wait opens and its release exactly once when it ends", async () => {
+  const c = clock();
+  const events = [];
+  const reg = createWaitRegistry({
+    ...c, pollMs: 1000,
+    check: async () => MESSAGES,
+    hold: (team, member) => { events.push(`hold ${team}/${member}`); return () => events.push("release"); },
+  });
+  const { ctx, answers } = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000 }, ctx);
+  await until(() => answers.length === 1, "answered");
+  assert.deepEqual(events, ["hold t/m", "release"]);
+});
+
+test("wait: a closed connection releases the hold too", async () => {
+  const c = clock();
+  const events = [];
+  const reg = createWaitRegistry({
+    ...c, pollMs: 1000,
+    check: async () => NOTHING("t1"),
+    hold: () => () => events.push("release"),
+  });
+  const { ctx } = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 600_000 }, ctx);
+  ctx.close();
+  assert.deepEqual(events, ["release"]);
+});
+
+test("wait: a check that is not covered yet never becomes nothing; at the deadline it is could_not_check with the reason", async () => {
+  const c = clock();
+  const reg = createWaitRegistry({ ...c, pollMs: 1000, check: async () => ({ type: "pending", reason: "no completed sync round on record yet" }) });
+  const { ctx, answers } = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 5000 }, ctx);
+  await until(() => answers.length === 1, "answered");
+  assert.equal(answers[0].type, "could_not_check");
+  assert.equal(answers[0].reason, "no completed sync round on record yet");
+});
+
+test("wait: once a covering check says nothing, that nothing is the deadline answer", async () => {
+  const c = clock();
+  let calls = 0;
+  const reg = createWaitRegistry({ ...c, pollMs: 1000, check: async () => (++calls < 3 ? { type: "pending", reason: "not yet" } : NOTHING("covered")) });
+  const { ctx, answers } = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 8000 }, ctx);
+  await until(() => answers.length === 1, "answered");
+  assert.deepEqual(answers[0], NOTHING("covered"));
+});
