@@ -7,9 +7,6 @@ load test_helper
 # name the wire does not accept), cycle 1 reports it as skipped; from cycle 2 the
 # engine hands its position back as skip_positions (and, on a retry cycle, as
 # recheck_positions). The driver must accept a negative position there.
-#
-# This test is written to FAIL on main until the position lists accept a leading
-# minus. It pins the report, not a fix.
 
 setup() {
   setup_test_env
@@ -78,4 +75,19 @@ seed_legacy_with_bad_recipient() {
   [ "$status" -eq 0 ]
   # Still unsendable, so it is reported again by the recheck.
   [ "$(printf '%s\n' "$output" | grep -c '"type":"sync_skipped"')" = 1 ]
+}
+
+@test "negative position: malformed position lists are still refused" {
+  local bad
+  # Each element is interpolated into SQL, so anything but an integer (an
+  # optional leading minus allowed) is refused, as is an empty element.
+  for bad in '["-"]' '["--1"]' '["1-"]' '[" 1"]' '["1;x"]' '["1","",2]' '[1.5]'; do
+    run prepare_with ",\"skip_positions\":$bad"
+    if [ "$status" -ne 13 ]; then printf 'skip_positions %s: status %s, expected 13\n' "$bad" "$status" >&2; return 1; fi
+    run prepare_with ",\"recheck_positions\":$bad"
+    if [ "$status" -ne 13 ]; then printf 'recheck_positions %s: status %s, expected 13\n' "$bad" "$status" >&2; return 1; fi
+  done
+  # Well-formed lists, negative and positive mixed, are taken.
+  run prepare_with ',"skip_positions":[-3,-2,5],"recheck_positions":[-2]'
+  [ "$status" -eq 0 ]
 }
