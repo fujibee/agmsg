@@ -36,8 +36,16 @@ current=""
 current="${current%$'\r'}"; current="${current#v}"
 case "$current" in *-[0-9]*-g[0-9a-f]*) current="${current%-[0-9]*-g[0-9a-f]*}" ;; esac
 current="${current%-dirty}"
-next="$(npm view agmsg@next version 2>/dev/null)" || next=""
-next="${next%$'\r'}"
+# One bounded registry read gives both tags. A prerelease moves to the newest of next and latest
+# that is newer than itself: after a GA (1.11.0 beside 1.11.0-rc.N) that is latest; a release on
+# an older line (1.10.x beside 1.11.0-rc.N) is never newer, so it is never taken.
+tags="$(npm view agmsg dist-tags --json --fetch-timeout=5000 --fetch-retries=0 2>/dev/null)" || tags=""
+_tag() { printf '%s\n' "$tags" | tr -d '\r' | sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1; }
+next="$(_tag next)"; latest="$(_tag latest)"
+if [ -n "$latest" ] && agmsg_version_newer "$latest" "$current" &&
+   { [ -z "$next" ] || ! agmsg_version_newer "$next" "$latest"; }; then
+  next="$latest"
+fi
 if [ -n "$next" ] && agmsg_version_newer "$next" "$current"; then
   printf '%s\n' "${repair/agmsg@$current /agmsg@$next }"
 else
