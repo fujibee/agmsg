@@ -3380,11 +3380,22 @@ EOF
     # fix in pullBootstrap): the key is installed now, so bring both in before
     # calling this unlock done. No older pages are replayed beyond this
     # member's own read position.
-    local catch_up_out
-    catch_up_out="$(bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team")" || {
-      echo "agmsg: the key is installed, but bringing in the roster and this member's read position failed; rerun 'remote-sync.sh unlock-catch-up --team $team' once the server is reachable" >&2
+    local catch_up_out catch_up_err catch_up_status=0 catch_up_err_tmp
+    catch_up_err_tmp="$(mktemp "${TMPDIR:-/tmp}/agmsg-unlock-catch-up-err.XXXXXX")"
+    catch_up_out="$(bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team" \
+      2>"$catch_up_err_tmp")" || catch_up_status=$?
+    catch_up_err=""
+    while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || catch_up_err="$line"; done < "$catch_up_err_tmp"
+    catch_up_err="${catch_up_err#agmsg: }"
+    rm -f "$catch_up_err_tmp"
+    if [ "$catch_up_status" -ne 0 ]; then
+      _remote_set_catch_up_owed "$team" 1
+      echo "agmsg: the key was imported, but bringing in the roster and this member's read position failed: ${catch_up_err:-no error detail was reported}" >&2
+      echo "agmsg: the next fetch, send, or inbox on '$team' retries it by itself; until it finishes, this machine cannot say there is nothing new" >&2
       exit 1
-    }
+    fi
+    _remote_set_catch_up_owed "$team" 0
+    [ -z "$catch_up_err" ] || printf '%s\n' "$catch_up_err" >&2
     [ -n "$catch_up_out" ] && printf '%s\n' "$catch_up_out"
     echo "Unlocked '$team': imported $imported envelope(s); this team syncs on demand, so no sync engine was started."
     echo "This team is now local and ready for normal use."
@@ -3605,6 +3616,32 @@ _remote_holds_current_key() {
   derived="$(agmsg_age_keygen -y "$identity" 2>/dev/null)" || return 1
   [ -n "$derived" ] && [ "$derived" = "$recipient" ]
 }
+
+# _remote_catch_up_owed_file <team> -> the marker for "unlock installed this
+# team's key, but could not yet bring the roster and this member's read
+# position in". Written by `unlock` on a failed `unlock-catch-up`; read and
+# retried by the next `fetch` on this team (and anything that calls it:
+# `send`'s round trip, `entry.sh`'s look, `inbox.sh` when it fetches first) so
+# the gap closes by itself instead of needing a second manual command. While
+# it is there, the key stays installed and nothing that already worked stops
+# -- only the "there is nothing new" claim is withheld, because it is not
+# known yet.
+_remote_catch_up_owed_file() {
+  printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.catch-up-owed"
+}
+
+# _remote_set_catch_up_owed <team> <0|1>
+_remote_set_catch_up_owed() {
+  local file; file="$(_remote_catch_up_owed_file "$1")"
+  if [ "$2" -eq 1 ]; then
+    mkdir -p "$(dirname "$file")" 2>/dev/null
+    : > "$file" 2>/dev/null || true
+  else
+    rm -f "$file" 2>/dev/null || true
+  fi
+}
+
+_remote_catch_up_owed() { [ -e "$(_remote_catch_up_owed_file "$1")" ]; }
 
 # Why a start failure has to be spoken here rather than left to the caller.
 #
@@ -6439,6 +6476,24 @@ cmd_fetch() {
       # Failure here is not the end: the round trip below fails the same way when
       # the server cannot be reached, and says so.
       bash "$SCRIPT_DIR/remote.sh" escrow-sync "$team" --fetch >/dev/null 2>>"$err" || true
+    fi
+  fi
+
+  # unlock installed this team's key but once could not finish bringing the
+  # roster and this member's read position in (see `_remote_catch_up_owed_file`
+  # above): retry it here, on every fetch, instead of making the user run the
+  # internal command named in that earlier failure. Not gated on --no-keys --
+  # that flag is about the server-escrow check above, a different concern.
+  if _remote_catch_up_owed "$team"; then
+    local catch_up_err=""
+    if bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team" >/dev/null 2>>"$err"; then
+      _remote_set_catch_up_owed "$team" 0
+    else
+      while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || catch_up_err="$line"; done < "$err"
+      catch_up_err="${catch_up_err#agmsg: }"
+      case "$catch_up_err" in *agsy_*) catch_up_err="${catch_up_err%%agsy_*}(address withheld)" ;; esac
+      echo "agmsg: fetch of team '$team' could not finish bringing in the roster and this member's read position (owed since unlock): ${catch_up_err:-no error detail was reported}" >&2
+      exit 1
     fi
   fi
   bash "$SCRIPT_DIR/remote-sync.sh" once --team "$team" ${bound:+--max-seconds "$bound"} >"$out" 2>>"$err" || rc=$?
