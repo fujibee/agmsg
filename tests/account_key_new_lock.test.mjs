@@ -2,17 +2,14 @@
 // standing in for the HTTP layer, since runNewLock takes its transport as plain async
 // functions). Covers the happy path; the ways this sequence must stop rather than commit (a
 // binding that does not match, a version that is not old+1, a version sent with the wrong type,
-// a declined short code, a final poll answer, a timeout); and that a transient poll failure is
+// a declined confirmation, a final poll answer, a timeout); and that a transient poll failure is
 // retried rather than treated as one of those stops.
 
 import assert from "node:assert/strict";
 import { createPrivateKey, createPublicKey, createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { NewLockRefused, accountKeyShortCode, runNewLock } from "../scripts/internal/account-key-new-lock.mjs";
+import { NewLockRefused, runNewLock } from "../scripts/internal/account-key-new-lock.mjs";
 import { rekeyBindHmac, verifyChangeCommit, verifyResetRequest } from "../scripts/internal/account-key-rekey.mjs";
-
-const vectors = JSON.parse(readFileSync(new URL("./fixtures/account-key-vectors.json", import.meta.url), "utf8"));
 
 const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 function devicePemFromSeed(seedHex) {
@@ -39,7 +36,7 @@ function makeStub({ nonce, newVersion, newPub, wrongBinding = false, wrongNonceF
   return {
     commits,
     async postJson(path, body) {
-      if (path === "/v1/account-key/rekey") { resetSeen = body; return { ok: true }; }
+      if (path === "/v1/account-key/rekey") { resetSeen = body; return { ok: true, page_url: "https://app.example/reset" }; }
       if (path.endsWith("/commit")) { commits.push(body); return { ok: true }; }
       throw new Error(`stub: unexpected POST ${path}`);
     },
@@ -60,20 +57,18 @@ test("runNewLock: happy path signs the reset request, waits for the real binding
   const nonce = randomBytes(32);
   const stub = makeStub({ nonce, newVersion: 4, newPub: "age1newkey" });
   let openedLink = null;
-  let shownCode = null;
   const result = await runNewLock({
     orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
     postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {},
     openLink: async (link) => { openedLink = link; },
-    confirmShortCode: async (code) => { shownCode = code; return true; },
+    confirmNewLock: async () => true,
     nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
   });
   assert.equal(result.version, 4);
   assert.equal(result.pub, "age1newkey");
-  assert.equal(result.shortCode, accountKeyShortCode("age1newkey"));
-  assert.equal(shownCode, result.shortCode);
   assert.equal(openedLink.requestId, "req_fixed");
   assert.equal(openedLink.nonceB64url, nonce.toString("base64url"));
+  assert.equal(openedLink.pageUrl, "https://app.example/reset");
 
   const reset = stub.resetSeen();
   assert.ok(verifyResetRequest(device.publicPem, {
@@ -93,7 +88,7 @@ test("runNewLock: a binding that does not match the nonce this device holds refu
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmShortCode: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+      confirmNewLock: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "binding_mismatch",
   );
@@ -109,27 +104,25 @@ test("runNewLock: a server-offered version that is not old_version + 1 refuses, 
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmShortCode: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+      confirmNewLock: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "unexpected_version",
   );
   assert.equal(stub.commits.length, 0);
 });
 
-test("runNewLock: a declined short code refuses, and nothing is committed", async () => {
+test("runNewLock: a declined confirmation refuses, and nothing is committed", async () => {
   const nonce = randomBytes(32);
   const stub = makeStub({ nonce, newVersion: 4, newPub: "age1newkey" });
-  let shown = null;
   await assert.rejects(
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmShortCode: async (code) => { shown = code; return false; },
+      confirmNewLock: async () => false,
       nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "not_confirmed",
   );
-  assert.ok(shown);
   assert.equal(stub.commits.length, 0);
 });
 
@@ -149,7 +142,7 @@ test("runNewLock: the default request id is 16 random bytes, hex-encoded (32 hex
   await assert.rejects(runNewLock({
     orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
     postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-    confirmShortCode: async () => true, nonce, expiresAt: 1700000600, now: () => 1700000000,
+    confirmNewLock: async () => true, nonce, expiresAt: 1700000600, now: () => 1700000000,
   }));
   assert.equal(seenRequestIds.length, 1);
   assert.match(seenRequestIds[0], /^[0-9a-f]{32}$/u);
@@ -161,7 +154,7 @@ test("runNewLock: expires_at is the same decimal-string bytes in the request bod
   const result = await runNewLock({
     orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
     postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-    confirmShortCode: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+    confirmNewLock: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
   });
   assert.equal(result.version, 4);
   const reset = stub.resetSeen();
@@ -170,10 +163,6 @@ test("runNewLock: expires_at is the same decimal-string bytes in the request bod
   assert.ok(verifyResetRequest(device.publicPem, {
     orgId, deviceId, requestId: "req_fixed", nonceSha256Hex: createHash("sha256").update(nonce).digest("hex"), expiresAt: Number(reset.expires_at),
   }, reset.sig));
-});
-
-test("accountKeyShortCode agrees with the shared V3 vector, not a formula recomputed by this test", () => {
-  assert.equal(accountKeyShortCode(vectors.V3.account_pub), vectors.V3.code);
 });
 
 test("runNewLock: a final poll answer (expired, replaced, refused) stops at once, never waiting out the full timeout", async () => {
@@ -191,7 +180,7 @@ test("runNewLock: a final poll answer (expired, replaced, refused) stops at once
       runNewLock({
         orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
         postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => { waited++; }, openLink: async () => {},
-        confirmShortCode: async () => true, nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+        confirmNewLock: async () => true, nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
       }),
       (err) => err instanceof NewLockRefused && err.code === status,
       `status ${status} should refuse with that exact code`,
@@ -220,7 +209,7 @@ test("runNewLock: a transient poll failure (a dropped connection) is retried, no
   const result = await runNewLock({
     orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
     postJson: stub.postJson.bind(stub), getJson: stub.getJson, waitMs: async () => { waits++; }, openLink: async () => {},
-    confirmShortCode: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
+    confirmNewLock: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
   });
   assert.equal(result.version, 4);
   assert.equal(calls, 2);
@@ -239,7 +228,7 @@ test("runNewLock: never finding a pending answer within pollTimeoutMs times out,
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson,
       waitMs: async () => { clock += 2; }, openLink: async () => {},
-      confirmShortCode: async () => true, nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600,
+      confirmNewLock: async () => true, nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600,
       now: () => clock, pollIntervalMs: 2000, pollTimeoutMs: 10_000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "timed_out",
@@ -262,7 +251,7 @@ test("runNewLock: a version sent with the wrong type (a numeric string) is refus
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson.bind(stub), getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmShortCode: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
+      confirmNewLock: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "binding_mismatch",
   );

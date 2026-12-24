@@ -1,0 +1,251 @@
+// The real transport for `remote.sh account new-lock <team>`: reads this device's own identity
+// and the team's cloud binding, then drives runNewLock (account-key-new-lock.mjs) over the
+// actual account-key routes on the api host, a real TTY confirmation, and a real browser open.
+//
+// Invocation (from remote.sh, which resolves these paths): node account-key-new-lock-cli.mjs
+// <team-config-path> <key-file-path> [--print-link]
+//
+// AGMSG_SYNC_CONNECTION_DIR (or SKILL_DIR) must be set in the environment, the same as every
+// other command here that reaches the network through remote-sync.mjs's bearer-token path. The
+// same bearer token names this device's own device id to the server, so the device_id in the
+// signed texts below (read once from infoFor, never from a second lookup) already has to be the
+// one the server reads from that token's grant -- there is nothing further to check here.
+//
+// Windows is not supported yet (refused up front, before any of this runs): there is no
+// /dev/tty there for the strict terminal-only confirmation this command requires.
+//
+// This module exports main() but never calls it itself -- see account-key-new-lock-cli-entry.mjs
+// for why: a "run only when executed directly" guard comparing import.meta.url (symlinks
+// resolved by Node) against argv[1] (symlinks NOT resolved) silently does nothing, exit 0, on
+// any install reached through a linked directory. Moving the call out to a file nothing imports
+// removes the comparison instead of trying to get it right.
+import { closeSync, createReadStream, openSync, readFileSync, writeSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { spawn } from "node:child_process";
+import { apiOriginOf, infoFor } from "./device-token.mjs";
+import { keyFileMaterial } from "./key-file.mjs";
+import { requestUnbound } from "./remote-sync.mjs";
+import { runNewLock } from "./account-key-new-lock.mjs";
+
+function refuse(message) {
+  process.stderr.write(`agmsg: ${message}\n`);
+  process.exitCode = 1;
+}
+
+// Strict: the y/N read comes only from the controlling terminal device, never stdin or an
+// argument. Opening /dev/tty fails (ENXIO/ENOENT/EACCES) when there is none, and that failure is
+// the refusal -- there is no fallback to fd 0 here, unlike _remote_prompt_read's non-interactive
+// path, because a new-lock confirmation signed on the strength of a redirected file or a piped
+// answer is exactly the thing this command exists to prevent.
+//
+// Checked once, before the reset request is even sent (hasControllingTty), so a run with no
+// terminal refuses before anything is posted, a browser is opened, or a poll starts -- not only
+// at the moment the confirmation would otherwise be shown.
+export function hasControllingTty({ openTty = openSync } = {}) {
+  let fd;
+  try {
+    fd = openTty("/dev/tty", "r+");
+  } catch {
+    return false;
+  }
+  closeSync(fd);
+  return true;
+}
+
+async function confirmFromTty(promptText) {
+  let fd;
+  try {
+    fd = openSync("/dev/tty", "r+");
+  } catch {
+    throw new Error("this needs a terminal to confirm; refusing to read from a pipe, a file, or an argument");
+  }
+  // Prompt AND the read go to the same terminal handle: writing the prompt to stderr instead
+  // means a person whose stderr is redirected to a file sees nothing and the read waits forever.
+  writeSync(fd, promptText);
+  const input = createReadStream(null, { fd, autoClose: true });
+  const rl = createInterface({ input, terminal: true });
+  try {
+    const answer = await new Promise((resolve) => rl.once("line", resolve));
+    return /^y(es)?$/iu.test(answer.trim());
+  } finally {
+    rl.close();
+  }
+}
+
+// The platform's own way to open a URL in the default browser, as an argv (importable and
+// testable with no network and no real spawn). On win32 this is deliberately NOT `cmd /c start`:
+// cmd parses `&` as a command separator, so a fragment URL's `#r=<id>&n=<nonce>` would open the
+// page with no nonce at all and run "n=<nonce>" as a second, failing command -- putting the
+// nonce into a visible error line. rundll32's url handler takes the whole string as one argument
+// and never parses it.
+export function openerArgvFor(platform, url) {
+  if (platform === "darwin") return ["open", [url]];
+  if (platform === "win32") return ["rundll32", ["url.dll,FileProtocolHandler", url]];
+  return ["xdg-open", [url]];
+}
+
+// Built from the PARSED page_url's origin and pathname, not the raw string pageUrlIsTrusted
+// was handed: a page_url ending in a bare "#" or "?" (empty fragment/query, so the checks
+// above let it through) or carrying a user:pass@ part would otherwise survive into this
+// string verbatim -- a trailing "#" turns the fragment this function appends into
+// "##r=...", which the page never reads a nonce from.
+export function resetUrlFor(pageUrl, requestId, nonceB64url) {
+  const page = new URL(pageUrl);
+  return `${page.origin}${page.pathname}#r=${encodeURIComponent(requestId)}&n=${nonceB64url}`;
+}
+
+// The CLI never builds the reset page's origin itself -- it comes back in the answer to the
+// reset request this device just signed (page_url), the same way remote.sh already treats a
+// device-flow answer's complete_uri: checked against the server it actually asked, never opened
+// on the strength of the field's mere presence. The exact rule:
+//   - https;
+//   - no port, no query, and no fragment of its own -- a page_url that already carries a
+//     fragment would push this module's own #r=...&n=... out of the page's reach;
+//   - a path of exactly /reset;
+//   - the hostname equal to the api host this device is already talking to, OR differing only
+//     in its left-most label (api.agmsg.cloud / app.agmsg.cloud) -- and ONLY when both hosts
+//     have at least three labels, so a two-label host (agmsg.example, or an attacker's
+//     other.example) is never treated as a sibling of another two-label host on the same TLD;
+//     with fewer than three labels on either side the hostname must match exactly.
+export function pageUrlIsTrusted(pageUrl, apiOrigin) {
+  let page, api;
+  try {
+    page = new URL(pageUrl);
+    api = new URL(apiOrigin);
+  } catch {
+    return false;
+  }
+  if (page.protocol !== "https:") return false;
+  if (page.port !== "" || page.username !== "" || page.password !== "") return false;
+  // page.search/page.hash read "" for a BARE trailing "?" or "#" too (URL parses
+  // "https://x/reset#" with an empty hash), so check the href itself for the character
+  // rather than trust the parsed, already-emptied field.
+  if (page.search !== "" || page.hash !== "" || page.href.includes("?") || page.href.includes("#")) return false;
+  if (page.pathname !== "/reset") return false;
+  if (page.hostname === api.hostname) return true;
+  const pageLabels = page.hostname.split(".");
+  const apiLabels = api.hostname.split(".");
+  if (pageLabels.length < 3 || apiLabels.length < 3) return false;
+  return pageLabels.slice(1).join(".") === apiLabels.slice(1).join(".");
+}
+
+// Opens the fragment URL. Always attempted, independent of --print-link, which only controls
+// whether the link is also printed. Resolves true only once the opener process itself has exited
+// 0 -- a spawn that starts and then fails (no display reachable, as over a bare SSH session) must
+// not be read as "opened", or the only trace of the link is a message nobody asked for.
+export function openBrowser(url, { platform = process.platform, spawnFn = spawn } = {}) {
+  const [cmd, args] = openerArgvFor(platform, url);
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnFn(cmd, args, { stdio: "ignore" });
+    } catch { resolve(false); return; }
+    child.on("error", () => resolve(false));
+    child.on("exit", (code) => resolve(code === 0));
+  });
+}
+
+export async function main() {
+  const args = process.argv.slice(2);
+  const printLink = args.includes("--print-link");
+  const [teamConfigPath, keyFilePath] = args.filter((a) => a !== "--print-link");
+  if (!teamConfigPath || !keyFilePath) {
+    refuse("account new-lock needs the team's config and this device's key file");
+    return;
+  }
+
+  // Windows has no /dev/tty; saying "this needs a terminal" there would be false for someone
+  // sitting at a real console. Say the actual limitation instead of a misleading refusal.
+  if (process.platform === "win32") {
+    refuse("account new-lock is not available on Windows yet");
+    return;
+  }
+
+  if (!hasControllingTty()) {
+    refuse("this needs a terminal to confirm; refusing before sending anything or opening a browser");
+    return;
+  }
+
+  const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installDir) { refuse("no install directory to read this device's identity from"); return; }
+
+  const cfg = JSON.parse(readFileSync(teamConfigPath, "utf8"));
+  const binding = cfg.remote_binding;
+  if (!binding?.endpoint || !binding?.remote_team_id) {
+    refuse("this team is not connected to a server; there is no account to renew a lock for");
+    return;
+  }
+
+  const origin = apiOriginOf(installDir, binding.endpoint);
+  const apiBinding = { server_url: origin.origin, remote_team_id: binding.remote_team_id,
+    server_instance_id: binding.server_instance_id };
+
+  let material;
+  try {
+    material = keyFileMaterial(keyFilePath);
+  } catch (error) {
+    refuse(error?.message ?? "this device's key file could not be read");
+    return;
+  }
+  const orgId = material.agent.org;
+  if (!orgId) { refuse("this device's key file has no organization on it yet"); return; }
+
+  let current;
+  try {
+    current = await requestUnbound(apiBinding, "/v1/account/key", { method: "GET" });
+  } catch (error) {
+    refuse(`could not read this account's current key; nothing was sent (${error?.message ?? error})`);
+    return;
+  }
+  if (!Number.isInteger(current?.account_key_version) || current.account_key_version < 1) {
+    refuse("this account has no key yet; there is nothing to renew a lock for");
+    return;
+  }
+
+  // device_id: the same one already adopted for this team's own cloud endpoint (its data-plane
+  // audience). new-lock invents no separate identity -- the team argument only picks which
+  // binding supplies the account; any team of this org on this machine gives the same answer.
+  const deviceId = infoFor(installDir, binding.endpoint).device_id;
+  if (!deviceId) {
+    refuse("this machine has no device id at this server yet; approve it first with `remote.sh reapprove <team>`");
+    return;
+  }
+
+  let result;
+  try {
+    result = await runNewLock({
+      orgId, deviceId, oldVersion: current.account_key_version, signPem: material.sign_pem,
+      postJson: (path, body) => requestUnbound(apiBinding, path, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      }),
+      getJson: (path) => requestUnbound(apiBinding, path, { method: "GET" }),
+      waitMs: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      openLink: async ({ requestId, nonceB64url, pageUrl }) => {
+        if (!pageUrlIsTrusted(pageUrl, origin.origin)) {
+          throw new Error("the server's answer named a page this device did not ask for; nothing was opened");
+        }
+        const url = resetUrlFor(pageUrl, requestId, nonceB64url);
+        if (printLink) process.stderr.write(`Open this link to continue: ${url}\n`);
+        const opened = await openBrowser(url);
+        if (!opened) {
+          process.stderr.write(printLink
+            ? "Could not open a browser automatically; open the link printed above.\n"
+            : "Could not open a browser automatically; rerun with --print-link to get the link.\n");
+        }
+      },
+      // No short code is shown or compared: the HMAC binding, checked with the nonce only this
+      // device holds, already proves the page answering is the one this device opened.
+      confirmNewLock: () => confirmFromTty(
+        "This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "),
+    });
+  } catch (error) {
+    if (error?.name === "NewLockRefused") {
+      refuse(`${error.message} (${error.code})`);
+      return;
+    }
+    refuse(error?.message ?? String(error));
+    return;
+  }
+
+  process.stdout.write(`account key renewed to version ${result.version}\n`);
+}

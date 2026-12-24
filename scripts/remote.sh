@@ -8125,6 +8125,39 @@ cmd_reapprove() {
   _remote_reapprove_resume_sync "$team"
 }
 
+# account new-lock <team> [--print-link]: renew the account's lock from this connected computer
+# when every other way in (passkey, digits, the recovery key) is lost. <team> only picks which of
+# this org's cloud bindings on this machine supplies the account -- any team of that org gives
+# the same one. The actual request/poll/confirm/commit sequence, and every check the server's
+# answers go through before anything is signed, live in account-key-new-lock.mjs; this command
+# resolves the local paths and hands them to it.
+cmd_account_new_lock() {
+  local team="" cfg
+  local -a node_args=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --print-link) node_args+=(--print-link); shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh account new-lock <team> [--print-link]" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh account new-lock <team> [--print-link]" >&2; exit 1; }; team="$1"; shift ;;
+    esac
+  done
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh account new-lock <team> [--print-link]" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  [ -n "${AGMSG_KEY_FILE:-}" ] || { echo "agmsg: this install has no device key file; there is no identity to renew the account's lock with" >&2; exit 1; }
+  AGMSG_SYNC_CONNECTION_DIR="$CONNECTION_ROOT" \
+    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/account-key-new-lock-cli-entry.mjs" "$cfg" "$AGMSG_KEY_FILE" \
+    ${node_args[@]+"${node_args[@]}"}
+}
+
+cmd_account() {
+  case "${1:-}" in
+    new-lock) shift; cmd_account_new_lock "$@" ;;
+    *) echo "Usage: remote.sh account <new-lock> ..." >&2; exit 1 ;;
+  esac
+}
+
 # _remote_reapprove_resume_sync <team> -> after an approval, the team syncs again without one more
 # command: under agmsgd mode agmsgd is started when it is not running; in standalone mode the
 # team's engine is started (an engine already running is left as it is and buys a token with the
@@ -8274,8 +8307,9 @@ case "${1:-}" in
   grant-add) shift; agmsg_require_python3 "remote grant-add" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_grant_add "$@" ;;
   forget) shift; agmsg_require_python3 "remote forget" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_forget "$@" ;;
   doctor) shift; cmd_doctor "$@" ;;
+  account) shift; cmd_account "$@" ;;
   *)
-    echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|fetch|reprocess|set-endpoint|reapprove|grant-add|disconnect|forget|doctor> ..." >&2
+    echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|fetch|reprocess|set-endpoint|reapprove|grant-add|disconnect|forget|doctor|account> ..." >&2
     echo "  connect: $_REMOTE_CONNECT_USAGE" >&2
     exit 1 ;;
 esac
