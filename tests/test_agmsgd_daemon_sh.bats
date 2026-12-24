@@ -801,6 +801,44 @@ _wait_for_launches() {   # <at least>
   [ "$(_launches)" = 1 ]
 }
 
+@test "session start under agmsgd mode: a starting or stopping record whose executor is gone, or that is old, is recovered by a guarded start" {
+  _session_start_fixture
+  local db="$TEST_SKILL_DIR/run/install.db" state
+  for state in starting stopping; do
+    rm -f "$TEST_SKILL_DIR/launches"
+    sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = 99999999, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+    run _session_start
+    _wait_for_launches 1
+    [ "$(_launches)" = 1 ]
+    # an old record whose pid is alive is not believed either
+    rm -f "$TEST_SKILL_DIR/launches"
+    sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, op_gen = op_gen + 1, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = $$, started_at = '2020-01-01T00:00:00Z';"
+    run _session_start
+    _wait_for_launches 1
+    [ "$(_launches)" = 1 ]
+  done
+}
+
+@test "session start under agmsgd mode: a young starting record with a live executor is left alone (no second start)" {
+  _session_start_fixture
+  local db="$TEST_SKILL_DIR/run/install.db"
+  sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = 'starting', executor_pid = $$, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run _session_start
+  [ "$status" -eq 0 ]
+  sleep 2
+  [ "$(_launches)" = 0 ]
+}
+
+@test "session start under agmsgd mode: once agmsgd is up again the record of an earlier failed start is cleared" {
+  _session_start_fixture
+  ( . "$SCRIPTS/lib/down-notice.sh"; AGMSG_DOWN_NOTICE_ROOT="$TEST_SKILL_DIR" down_notice_set agmsgd down "earlier failure" "x" )
+  [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+  run bash -c '. "$1/scripts/lib/down-notice.sh"; agmsg_daemon_read_state() { AGMSGD_HEALTH=ready; AGMSGD_DESIRED=on; AGMSGD_REASON=""; }; . "$1/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "$1/scripts/remote.sh" alpha' _ "$TEST_SKILL_DIR"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+}
+
 @test "session start under agmsgd mode: a start that failed leaves the notice, and the next session start says it with the one command" {
   _session_start_fixture
   run _session_start

@@ -75,8 +75,13 @@ agmsg_sync_autostart() {
       . "${BASH_SOURCE[0]%/*}/daemon-state.sh"
     fi
     agmsg_daemon_read_state
-    [ "${AGMSGD_HEALTH:-unknown}" != ready ] || return 0
     local _root="${remote_sh%/scripts/remote.sh}"
+    if [ "${AGMSGD_HEALTH:-unknown}" = ready ]; then
+      # Up again: a record of an earlier failed start is stale now, so a later crash does not
+      # print "could not be started" before any new start has failed.
+      [ ! -f "$_root/run/down/agmsgd.json" ] || AGMSG_DOWN_NOTICE_ROOT="$_root" down_notice_clear agmsgd 2>/dev/null || true
+      return 0
+    fi
     # agmsgd is confirmed down and not turned off (on, or never written on an agmsgd-mode
     # install): bring it back, detached, without waiting, saying nothing when it works. The start
     # is decided under the install operation lock: with ten sessions opening at once after a
@@ -84,18 +89,24 @@ agmsg_sync_autostart() {
     # No login service is registered. A start that fails leaves the down notice that `daemon
     # start` or this child records, and the next session start says so (below).
     if [ "$AGMSGD_HEALTH" = stopped ] && [ "$AGMSGD_DESIRED" != off ] && [ -f "$_root/scripts/daemon.sh" ]; then
-      case "$AGMSGD_REASON" in
-        starting:*|stopping:*) return 0 ;;   # a start (or stop) is under way already
-      esac
-      local _gen _flag _row _by _age
+      local _gen _flag _row _by _age _ostate _opid _oage
       # One read: the generation, who wrote the intent last and how many seconds ago. A start by
       # `daemon start` less than 30 s ago is under way even if the owner has not claimed yet, so a
       # session opening in that gap does not start a second one.
-      _row="$(sqlite3 -readonly -cmd '.timeout 100' -separator ' ' "$_root/run/install.db" "SELECT op_gen, COALESCE(set_by,'-'), COALESCE(CAST(strftime('%s','now') - strftime('%s', set_at) AS INTEGER), 9999) FROM daemon_intent;" 2>/dev/null)" || _row=""
-      read -r _gen _by _age <<< "$_row"
+      _row="$(sqlite3 -readonly -cmd '.timeout 100' -separator ' ' "$_root/run/install.db" "SELECT i.op_gen, COALESCE(i.set_by,'-'), COALESCE(CAST(strftime('%s','now') - strftime('%s', i.set_at) AS INTEGER), 9999), o.state, COALESCE(o.executor_pid,0), COALESCE(CAST(strftime('%s','now') - strftime('%s', o.started_at) AS INTEGER), 9999) FROM daemon_intent i CROSS JOIN daemon_owner o;" 2>/dev/null)" || _row=""
+      read -r _gen _by _age _ostate _opid _oage <<< "$_row"
       case "$_gen" in ''|*[!0-9]*) _gen="" ;; esac
       case "$_age" in ''|*[!0-9]*) _age=9999 ;; esac
       if [ "${_by%%:*}" = start ] && [ "$_age" -lt 30 ]; then _gen=""; fi
+      # A start or stop under way is left alone only while it is young AND its executor is alive
+      # (a record a reboot or a kill left behind is neither, and goes to the guarded start).
+      case "$_ostate" in
+        starting|stopping)
+          case "$_opid:$_oage" in
+            *[!0-9:]*|0:*|1:*|:*) ;;
+            *) if [ "${_oage:-9999}" -lt 60 ] && kill -0 "$_opid" 2>/dev/null; then return 0; fi ;;
+          esac ;;
+      esac
       if [ -n "$_gen" ]; then
         if [ "$AGMSGD_DESIRED" = on ]; then _flag=--only-if-op-gen; else _flag=--unless-off-at-op-gen; fi
         (
