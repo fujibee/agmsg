@@ -59,20 +59,27 @@ export function verifyChangeRecord(record, { previousSignPub, deviceSignPub } = 
 }
 
 // Follows records link by link from the pinned version. Each link's old_version must match the
-// version the chain currently holds; an old-key link's deviceSignPub is irrelevant and a device
-// link's previousSignPub is irrelevant, so the caller passes whichever lookup it has for each
-// record (recordSignPubs: an array parallel to records, one { previousSignPub, deviceSignPub }
-// per record -- the server-returned sign_pub chain, or the committed device's copied key).
-// Stops, and returns the pin UNCHANGED from that point, at the first record that does not verify
-// or whose old_version does not match -- never crosses an invalid link (C8).
+// version the chain currently holds, and new_version must be a safe positive integer strictly
+// greater than old_version -- a same-version, decreasing, non-integer or non-numeric new_version
+// is rejected independently of the signature, so a validly-signed record can never move the pin
+// backward or sideways (skipped versions, e.g. 3 -> 5, are still accepted: the design does not
+// require consecutive version numbers). An old-key link's deviceSignPub is irrelevant and a
+// device link's previousSignPub is irrelevant, so the caller passes whichever lookup it has for
+// each record (recordSignPubs: an array parallel to records, one { previousSignPub,
+// deviceSignPub } per record -- the server-returned sign_pub chain, or the committed device's
+// copied key). Stops, and returns the pin UNCHANGED from that point, at the first record that
+// fails any of the above -- never crosses an invalid link (C8).
 export function followChangeChain(pin, records, recordSignPubs) {
   let current = { account_key_version: pin.account_key_version, account_pub: pin.account_pub };
   let consumed = 0;
   for (let i = 0; i < records.length; i++) {
     const record = records[i];
-    if (Number(record.old_version) !== Number(current.account_key_version)) break;
+    const oldVersion = Number(record.old_version);
+    const newVersion = Number(record.new_version);
+    if (!Number.isSafeInteger(oldVersion) || oldVersion !== current.account_key_version) break;
+    if (!Number.isSafeInteger(newVersion) || newVersion <= oldVersion) break;
     if (!verifyChangeRecord(record, recordSignPubs[i] ?? {})) break;
-    current = { account_key_version: Number(record.new_version), account_pub: record.new_pub };
+    current = { account_key_version: newVersion, account_pub: record.new_pub };
     consumed = i + 1;
   }
   return { pin: current, consumed, moved: consumed > 0, stoppedEarly: consumed < records.length };

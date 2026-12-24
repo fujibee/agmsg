@@ -70,6 +70,19 @@ test("followChangeChain: an old-key link whose old_version does not match the cu
   assert.deepEqual(result.pin, { account_key_version: 4, account_pub: V7.pin.account_pub });
 });
 
+test("followChangeChain: a validly-signed record with a non-forward new_version never moves the pin", () => {
+  const seed = Buffer.from(V7.old_sign_seed_hex, "hex");
+  const signPub = { previousSignPub: Buffer.from(V7.old_sign_pub_hex, "hex"), deviceSignPub: null };
+  for (const newVersion of [3, 2, 0, -1, NaN, 1.5]) {
+    const fields = { orgId: V7.org_id, oldVersion: V7.pin.account_key_version, newVersion, newPub: "age1somethingelse", deviceId: null };
+    const record = { kind: "old-key", org_id: V7.org_id, old_version: V7.pin.account_key_version, new_version: newVersion, new_pub: "age1somethingelse", device_id: null, sig: signChangeRecord(seed, fields) };
+    assert.ok(verifyChangeRecord(record, signPub), `expected a valid signature for new_version=${newVersion}`);
+    const result = followChangeChain(V7.pin, [record], [V7.record_sign_pubs[0]].map(hexPubs));
+    assert.equal(result.consumed, 0, `new_version=${newVersion} must not move the pin`);
+    assert.deepEqual(result.pin, V7.pin);
+  }
+});
+
 test("followChangeChain: an empty record list leaves the pin exactly as it was", () => {
   const result = followChangeChain(V7.pin, [], []);
   assert.equal(result.consumed, 0);
