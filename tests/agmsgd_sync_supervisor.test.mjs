@@ -848,7 +848,7 @@ test('an open wait runs the team engine instead of the fetch child, and never bo
   fetchesOf(h)[0].child.die(0);
   await h.supervisor.pollOnce();
   assert.equal(runs(h).length, 1);
-  assert.deepEqual(runs(h)[0].args.slice(1), ['run', '--team', 'od']);
+  assert.deepEqual(runs(h)[0].args.slice(1), ['run', '--team', 'od', '--interval', '15']);
   assert.equal(fetchesOf(h).length, 1, 'no further fetch child while the engine is held');
   h.advance(FETCH_TICK_MS * 3);
   await h.supervisor.pollOnce();
@@ -959,4 +959,18 @@ test('the wait chain with the real supervisor: the engine is held for the wait, 
   h.advance(40_000);
   await h.supervisor.pollOnce();
   assert.ok(runs(h)[0].child.kills.includes('SIGTERM'));
+});
+
+test('an engine started for a wait on an on-demand team is told to keep the read-state round to once a minute; an engine-mode team is not', async (t) => {
+  const h = fetchHarness(t);
+  addTeam(h.root, 'plain');
+  const release = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  const od = runs(h).find((s) => s.args[3] === 'od');
+  const plain = runs(h).find((s) => s.args[3] === 'plain');
+  assert.equal(od.opts.env.AGMSG_SYNC_READ_STATE_IDLE_MS, '60000');
+  assert.deepEqual(od.args.slice(1), ['run', '--team', 'od', '--interval', '15']);
+  assert.deepEqual(plain.args.slice(1), ['run', '--team', 'plain']);
+  assert.equal(plain.opts.env.AGMSG_SYNC_READ_STATE_IDLE_MS, undefined);
+  release();
 });

@@ -29,6 +29,7 @@ import {
   consistentReadStateContext,
   configure,
   cycle,
+  driverCapabilitiesOnce,
   newSkipState,
   noteSkips,
   skipPlan,
@@ -4313,6 +4314,87 @@ test("cycle: a write landing during or after an arming prepare moves the next fi
       } } }));
   assert.equal(prepared, 1);
   assert.equal(next.checkpoint.fingerprint, "written-during-prepare");
+});
+
+test("cycle: an idle pull (an empty page that does not move the cursor) starts no storage driver apply, and still says pull.applied", async () => {
+  const calls = [];
+  const events = [];
+  const deps = idleCycleBaseDeps({
+    extra: {
+      ...idleDrivers(),
+      driverCall: async (operation, ...rest) => { calls.push(operation); return idleDrivers().driverCall(operation, ...rest); },
+      eventCall: async (name, fields) => { events.push([name, fields]); },
+    },
+  });
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, deps);
+  assert.ok(!calls.includes("apply"), `an idle pull started a driver apply: ${calls.join(",")}`);
+  const applied = events.find(([name]) => name === "pull.applied");
+  assert.ok(applied, "pull.applied is still written");
+  assert.equal(applied[1].skipped, "nothing pulled");
+});
+
+test("cycle: a pull that brings a message still applies it through the driver", async () => {
+  const calls = [];
+  const deps = idleCycleBaseDeps({
+    extra: {
+      ...idleDrivers(),
+      driverCall: async (operation, ...rest) => { calls.push(operation); return idleDrivers().driverCall(operation, ...rest); },
+    },
+  });
+  const baseRequest = deps.requestCall;
+  deps.requestCall = async (cfg, path, init) => {
+    if (path.startsWith("/v1/messages?after=")) {
+      return { messages: [{ id: "550e8400-e29b-41d4-a716-446655440001", server_seq: "10", envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false };
+    }
+    return baseRequest(cfg, path, init);
+  };
+  deps.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: { paths: rosterPaths, fingerprint: rosterPaths.join("|"), eligible: true, cursor: "9", armedAt: 1000 }, watchPaths: rosterPaths }, deps);
+  assert.ok(calls.includes("apply"));
+});
+
+test("driverCapabilitiesOnce: the driver is asked once per team, not on every cycle", async () => {
+  let asked = 0;
+  const call = async () => { asked += 1; return [{ type: "sync_capabilities", stage2: true }]; };
+  const a = await driverCapabilitiesOnce({ local_team: "memo-team-a" }, call);
+  const b = await driverCapabilitiesOnce({ local_team: "memo-team-a" }, call);
+  assert.deepEqual(a, b);
+  assert.equal(asked, 1);
+  await driverCapabilitiesOnce({ local_team: "memo-team-b" }, call);
+  assert.equal(asked, 2);
+});
+
+test("cycle: a wait engine (readStateIdle) skips the read-state round on an idle cycle, and runs it on the first, on a pulled message and on the safety net", async () => {
+  const fp = "fp";
+  const runs = [];
+  const mk = (extra = {}) => idleCycleBaseDeps({
+    localStoreFingerprintCall: async () => fp,
+    extra: { ...idleDrivers(), readStateCycleCall: async () => { runs.push("read-state"); }, ...extra },
+  });
+  // First cycle: nothing is armed yet, so it prepares and runs the round.
+  const armed = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, { ...mk(), readStateIdle: true });
+  assert.deepEqual(runs, ["read-state"]);
+  // Idle cycle: push prepare skipped, nothing pulled: no round.
+  runs.length = 0;
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, { ...mk(), readStateIdle: true });
+  assert.deepEqual(runs, []);
+  // The same cycle on an ordinary engine still runs it.
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, mk());
+  assert.deepEqual(runs, ["read-state"]);
+  // The safety net (checkpoint older than IDLE_SAFETY_NET_MS) runs a real prepare, and the round with it.
+  runs.length = 0;
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: { ...armed.checkpoint, armedAt: 0 }, watchPaths: armed.watchPaths }, { ...mk({}), clockCall: () => 1000 + 61_000, readStateIdle: true });
+  assert.deepEqual(runs, ["read-state"]);
+  // A cycle that pulls a message runs it.
+  runs.length = 0;
+  const withMessage = mk();
+  const base = withMessage.requestCall;
+  withMessage.requestCall = async (cfg, path, init) => path.startsWith("/v1/messages?after=")
+    ? { messages: [{ id: "550e8400-e29b-41d4-a716-446655440001", server_seq: "10", envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false }
+    : base(cfg, path, init);
+  withMessage.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, { ...withMessage, readStateIdle: true });
+  assert.deepEqual(runs, ["read-state"]);
 });
 
 test("cycle: an unknown fingerprint (null) runs prepare and does not arm", async () => {

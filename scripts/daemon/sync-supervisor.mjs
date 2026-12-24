@@ -68,6 +68,7 @@ export const SAY_AGAIN_MS = 30 * 60_000;
 // After the last open wait for a fetch-mode team ends, its engine runs this much longer, so a wait
 // that opens right after reuses the running child instead of starting a second one.
 export const DEMAND_GRACE_MS = 30_000;
+export const WAIT_ENGINE_INTERVAL_S = 15;
 // A team that syncs on demand gets one round trip per tick, and one when agmsgd
 // starts. Not the 5 s poll: a round trip is a whole `once` child (no idle skip,
 // about fifty processes when it prepares a push), where the resident engine
@@ -326,6 +327,10 @@ export function createSyncSupervisor({
     if (out.CURL_CA_BUNDLE === undefined && ca.curl) out.CURL_CA_BUNDLE = ca.curl;
     if (out.NODE_EXTRA_CA_CERTS === undefined && ca.node) out.NODE_EXTRA_CA_CERTS = ca.node;
     out.AGMSG_SYNC_SUPERVISED = "agmsgd";
+    // An engine run only because a wait is open on an on-demand team keeps the read-state round to
+    // once a minute while idle: the freshness of the fetch tick it replaces, without a driver
+    // process every few seconds. An engine-mode team's engine is not asked to.
+    if (syncsOnDemand(installRoot, team)) out.AGMSG_SYNC_READ_STATE_IDLE_MS = "60000";
     // Named in the engine's lifetime lock, so a later agmsgd can tell its own previous child.
     out.AGMSG_SYNC_SUPERVISED_BY = `${process.pid}:${startedAtMs}`;
     return out;
@@ -446,7 +451,11 @@ export function createSyncSupervisor({
     }
     let child;
     try {
-      child = spawnProcess("bash", [join(scriptsDir, "remote-sync.sh"), "run", "--team", team], {
+      // An engine run only for a wait on an on-demand team cycles every WAIT_ENGINE_INTERVAL_S: the
+      // wait itself looks every 15 s, and a faster idle cycle costs a driver process each time.
+      const args = ["run", "--team", team];
+      if (syncsOnDemand(installRoot, team)) args.push("--interval", String(WAIT_ENGINE_INTERVAL_S));
+      child = spawnProcess("bash", [join(scriptsDir, "remote-sync.sh"), ...args], {
         env: childEnv(team), stdio: ["ignore", fd, fd], windowsHide: true,
       });
     } catch (error) {
