@@ -5614,6 +5614,173 @@ export async function withSnapshotIdentity(blob, bundlePath, use) {
 // of a sequence, not an event that happened at a moment.
 const SEEDED_ROSTER_OCCURRED_AT = "1970-01-01T00:00:00.000000Z";
 
+// This install's local members' current read state from the server, read
+// only (no update is pushed -- a fresh or emptied store has generated none
+// yet). Goes through the same capability-aware contract `readStateCycle`
+// negotiates -- `consistentReadStateContext` for a matching
+// capabilities/members pair, and `unlistedReadMembers` plus
+// `include_unlisted_members` when the server offers it -- because a member
+// who joined after the team's own registration has no row in `/v1/members`
+// at all; without that negotiation this install's own member can look like
+// it has never read anything, on a server that has the answer and would
+// have given it if asked the right way. Results are applied to local
+// storage with the same record shapes `readStateCycle` writes, so a message
+// in the gap this walks back over is marked read, not surfaced as new, when
+// it was already read by frontier or by an exact out-of-order mark before
+// the wipe. Scoped to `memberIds` (never the whole roster) and paginated the
+// same way, with the same bounded-stream guard.
+//
+// Returns the LOWEST frontier among the members of `memberIds` that are
+// trusted to have one, or null when none are. Only a member already in
+// `seededMemberIds` -- the roster the snapshot just seeded, i.e. a member
+// that already existed in the team's roster at the moment this install
+// pulled it -- has its server frontier trusted, floor included. The server
+// cannot otherwise tell "never read" from "read everything through the
+// floor": a listed member with no recorded read gets a frontier SYNTHESIZED
+// at the floor (measured against the reference server's own query --
+// GREATEST(COALESCE(frontier, 0), floor) -- for every listed member, not
+// only ones with a real row), indistinguishable on the wire from a member
+// who genuinely read that far. A member this install did not just pull as
+// part of an existing roster has nothing to walk back for regardless of
+// what the server reports; stage 2 is expected to return explicit presence
+// and remove the need for this distinction at all.
+async function committedReadPosition(config, memberIds, known, seededMemberIds, pageLimit, dependencies = {}) {
+  const requestCall = dependencies.requestCall ?? request;
+  const driverCall = dependencies.driverCall ?? driver;
+  const rosterSequencesCall = dependencies.rosterSequencesCall ?? rosterSequencesFor;
+  const consistentReadStateContextCall =
+    dependencies.consistentReadStateContextCall ?? consistentReadStateContext;
+  const walkable = new Set([...memberIds].filter((id) => seededMemberIds.has(id)));
+  if (walkable.size === 0) return null;
+
+  const driverCapabilities = await driverCall("capabilities", config, []);
+  if (!stage2ReadStateSupported(driverCapabilities)) return null;
+  const initialCapabilities = await requestCall(config, "/v1/capabilities");
+  validateCapabilities(config, initialCapabilities);
+  const { capabilities, members } = await consistentReadStateContextCall(
+    config, initialCapabilities, requestCall);
+
+  const unlisted = unlistedReadMembers(capabilities, members, known);
+  const askUnlisted = Array.isArray(capabilities?.features) &&
+    capabilities.features.includes("unlisted-member-read-state");
+  const readMembers = [...members, ...unlisted].filter((member) => walkable.has(member.member_id));
+  if (readMembers.length === 0) return null;
+  const readMemberIds = new Set(readMembers.map((member) => member.member_id));
+
+  const rosterSeqs = await rosterSequencesCall(config, dependencies);
+  await driverCall("read-prepare", config, [{ type: "sync_read_context",
+    min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
+    members: readMembers, local_agents: [...new Set(readMembers.map((member) => member.name))],
+    roster_seqs: rosterSeqs }]);
+
+  const pageRequest = (pageAfter) => JSON.stringify(askUnlisted
+    ? { updates: [], page_after: pageAfter, page_limit: pageLimit, include_unlisted_members: true }
+    : { updates: [], page_after: pageAfter, page_limit: pageLimit });
+
+  const frontiers = new Map();
+  const seenFrontiers = new Set();
+  let pageAfter = null;
+  let pageCount = 0;
+  for (;;) {
+    const page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: pageRequest(pageAfter) });
+    validateReadStatePage(config, page, pageLimit, pageAfter);
+    // The same stream-integrity checks `readStateCycle` already runs:
+    // `validateReadStatePage` only validates ONE page at a time, not that
+    // the whole stream is coherent or complete. A member repeated across
+    // pages, or a listed member the stream never answers at all, must stop
+    // this with a visible error -- never a silent "nothing to walk for",
+    // which would quietly drop the unread recovery this function exists for.
+    for (const item of page.items) {
+      if (item.kind === "frontier" && seenFrontiers.has(item.member_id)) {
+        throw new Error("read-state stream repeated a member frontier");
+      }
+      if (item.kind === "frontier") seenFrontiers.add(item.member_id);
+    }
+    const records = [{ type: "sync_read_snapshot",
+      min_available_seq: page.min_available_seq, current_seq: page.current_seq },
+    ...page.items.filter((item) => readMemberIds.has(item.member_id)).map((item) => item.kind === "frontier" ?
+      { type: "sync_read_frontier", member_id: item.member_id, server_seq: item.server_seq } :
+      { type: "sync_read_exact", member_id: item.member_id, wire_id: item.wire_id })];
+    await driverCall("read-apply", config, records);
+    for (const item of page.items) {
+      if (item.kind === "frontier" && readMemberIds.has(item.member_id)) {
+        frontiers.set(item.member_id, BigInt(item.server_seq));
+      }
+    }
+    pageCount += 1;
+    if (pageCount > 65_536) throw new Error("read-state pagination exceeded the bounded stream size");
+    if (!page.has_more) break;
+    pageAfter = page.next_page_after;
+  }
+  // The size check is against the FULL listed roster (`members`), not the
+  // `readMembers` this call happens to care about: without
+  // `include_unlisted_members` the server answers for every listed member
+  // regardless of which ones this lookup is walkable for, exactly as
+  // `readStateCycle`'s own check (`members.length`) assumes. Comparing
+  // against the filtered `readMembers` instead made a perfectly complete
+  // stream from an older server -- one with a departed member, or a member
+  // outside the pulled snapshot, neither of them walkable here -- fail this
+  // check on every first pull. The presence check stays scoped to
+  // `readMembers`: those are the only members this call actually depends on
+  // an answer for.
+  if ((!askUnlisted && seenFrontiers.size !== members.length) ||
+      readMembers.some((member) => !seenFrontiers.has(member.member_id))) {
+    throw new Error("read-state stream omitted a member frontier");
+  }
+  let lowest = null;
+  for (const id of walkable) {
+    const value = frontiers.get(id);
+    if (value === undefined) continue;
+    if (lowest === null || value < lowest) lowest = value;
+  }
+  return lowest;
+}
+
+// After `--sync fetch` starts from now, walk back with the existing
+// older-page path (`historyPage`) until every page down to `readPosition` is
+// fetched, or the server's retention floor is reached first. `historyPage`
+// already stops at the floor on its own (it is the same path `history
+// --before` uses), so this only adds an upper stop once the gap it exists
+// to close is closed -- it is never asked to walk further than that.
+//
+// Bounded, two ways at once: a server that never lets `from` reach
+// `readPosition` (a bug, or a floor that moved between calls) must not hang
+// this pull, or run away on process count, forever. Each `historyPage` call
+// spawns its own storage-driver child processes on top of its own HTTP
+// request (measured: 2 driver spawns per page), so an unbounded walk during
+// a plain connect is the exact shape review item 4 watches for. A SMALL page
+// count caps that count outright; the shared deadline caps the wall-clock
+// time across every page, not merely the one `historyPage` already gives
+// itself per call. Hitting either bound is "incomplete", not a failure -- the
+// pull still has everything from now on, which is the one guarantee
+// `--sync fetch` makes; it says so and continues rather than throwing.
+const FETCH_GAP_MAX_PAGES = 20;
+const FETCH_GAP_DEADLINE_MS = 10000;
+async function fetchDownToReadPosition(config, readPosition, pageLimit, dependencies = {}) {
+  const historyPageCall = dependencies.historyPageCall ?? historyPage;
+  const deadlineAt = dependencies.fetchGapDeadlineAt ?? (Date.now() + FETCH_GAP_DEADLINE_MS);
+  for (let pages = 0; pages < FETCH_GAP_MAX_PAGES; pages += 1) {
+    let result;
+    try {
+      result = await historyPageCall(config, { pageLimit, deadlineAt }, dependencies);
+    } catch (error) {
+      process.stderr.write(
+        `agmsg: could not fetch an older page toward this member's read position (${error.message}); ` +
+        "stopping here -- the gap between now and that position is incomplete.\n");
+      return;
+    }
+    if (result.outcome === "complete" || result.outcome === "floor") return;
+    // outcome === "fetched": stop once this page's lowest sequence reaches at
+    // or below readPosition -- everything above it is covered -- or once the
+    // server says there is nothing more to fetch even though it has not.
+    if (BigInt(result.from) <= readPosition + 1n || !result.more) return;
+  }
+  process.stderr.write(
+    "agmsg: --sync fetch could not walk all the way back to this member's read position within a bounded " +
+    "number of pages; stopping here -- the gap between now and that position is incomplete.\n");
+}
+
 async function applySeededRoster(config, opened, rosterDriverCall) {
   const { seedSequence, members } = opened;
   const occurredAt = SEEDED_ROSTER_OCCURRED_AT;
@@ -5715,6 +5882,7 @@ export async function pullBootstrap(args, dependencies = {}) {
   // an empty team -- or (a) above): every roster mutation in the stream
   // applies exactly as it does today.
   let seedSequence = null;
+  let seededMemberIds = new Set();
   // Lenient on purpose, unlike `sequence()`'s hard throw: a malformed
   // min_available_seq is an existing, unrelated display-safety case (the
   // cursor is shown as a placeholder, not trusted), and must not turn into
@@ -5767,6 +5935,20 @@ export async function pullBootstrap(args, dependencies = {}) {
           `the roster snapshot was read and verified, but could not be written locally (${error.message}); ` +
           `nothing further was done. Rerun: ${pullRerunCommand(args, serverUrl)}`);
       }
+      // Members already in the team's roster at the moment this install
+      // pulled it, per the snapshot just seeded -- not members this install
+      // creates afterwards by its own join. The two are indistinguishable in
+      // the server's read-state response alone: a member with no recorded
+      // read gets a frontier synthesized AT THE FLOOR, the same value a
+      // member who genuinely read everything through the floor would show
+      // (measured against the reference server's own query, GREATEST(
+      // COALESCE(frontier, 0), floor)). Stage 2 is expected to return
+      // explicit presence instead; until then, this is what this install
+      // itself can tell -- a member it just pulled INTO an existing roster
+      // did not read anything yet that this bootstrap knows of walking back
+      // for, so only a member from the seeded roster has its frontier
+      // trusted, floor included.
+      seededMemberIds = new Set(opened.members.map((member) => member.member_id));
       await eventCall("pull.bootstrap.roster_snapshot_seeded", {
         sequence: String(seedSequence), epoch: opened.epoch,
       });
@@ -5798,6 +5980,43 @@ export async function pullBootstrap(args, dependencies = {}) {
       `agmsg: --sync fetch starts from now: messages after ${startCursor} are fetched later; ` +
       "older history is not pulled.\n");
     cursor = startCursor;
+
+    // A fresh or emptied store starting from now can skip a message sent
+    // just before the roster snapshot above was rewritten: `fetchStart` is
+    // max(snapshot sequence, retention floor), not this member's own read
+    // position, and the snapshot can be rewritten after a message this
+    // member was already sent but never fetched. Close that gap against the
+    // server's own record of what this member has read, never against a
+    // local file -- the store that would hold one is exactly what is
+    // fresh or emptied here.
+    const known = await (dependencies.localMemberIdsCall ?? localMemberIds)(config);
+    const memberIds = known
+      ? new Set([...known.ids].filter((id) => !known.left.has(id)))
+      : new Set();
+    if (memberIds.size > 0) {
+      let readPosition = null;
+      try {
+        readPosition = await (dependencies.committedReadPositionCall ?? committedReadPosition)(
+          config, memberIds, known, seededMemberIds, Math.min(limit, 1000), dependencies);
+      } catch (error) {
+        process.stderr.write(
+          `agmsg: could not check this member's read position before starting from now (${error.message}); ` +
+          "starting from now without it.\n");
+      }
+      if (readPosition !== null && readPosition < fetchStart) {
+        const floor = BigInt(teamSnapshot.min_available_seq ?? "0");
+        if (readPosition < floor) {
+          process.stderr.write(
+            `agmsg: this member's read position (${readPosition}) is below what the server still retains ` +
+            `(${floor}); the messages between them cannot be fetched.\n`);
+          readPosition = floor;
+        }
+        if (readPosition < fetchStart) {
+          await (dependencies.fetchDownToReadPositionCall ?? fetchDownToReadPosition)(
+            config, readPosition, Math.min(limit, 1000), dependencies);
+        }
+      }
+    }
   }
   for (; fetchStart === null;) {
     // The cursor is the SERVER's value, and this path does not put it through
