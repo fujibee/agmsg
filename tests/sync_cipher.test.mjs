@@ -619,7 +619,7 @@ test("seal reads a multi-byte character that straddles a stdin chunk boundary in
     team_id: "018f3f7e-0000-7000-8000-000000000001", protocol_version: 1,
     projection: { body, created_at: "2026-07-27T00:00:00.000000Z", from_agent: "alice", to_agent: "bob" } }));
   const cut = request.indexOf(Buffer.from(body)) + 1;
-  const child = spawn(process.execPath, [fileURLToPath(new URL("../scripts/internal/sync-cipher.mjs", import.meta.url)), "seal"],
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../scripts/internal/sync-cipher-cli.mjs", import.meta.url)), "seal"],
     { stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "";
   child.stdout.on("data", (chunk) => { stdout += chunk; });

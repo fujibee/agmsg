@@ -138,7 +138,7 @@ prepare_push() {
 @test "sync contract: a crash after sealing publishes neither wire nor envelope" {
   storage_send demo alice bob "seal once after recovery" >/dev/null
   export AGMSG_SYNC_TEST_WIRE_LOG="$BATS_TEST_TMPDIR/private-wires.log"
-  export AGMSG_SYNC_REAL_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher.mjs"
+  export AGMSG_SYNC_REAL_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher-cli.mjs"
   export AGMSG_SYNC_CIPHER_HELPER="$BATS_TEST_DIRNAME/fixtures/sync-cipher-capture.mjs"
   export AGMSG_SYNC_TEST_ABORT_AFTER_SEAL=1
   run prepare_push

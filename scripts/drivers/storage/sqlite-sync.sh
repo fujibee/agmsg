@@ -302,7 +302,7 @@ _sqlite_sync_roster_kinds() {
   esac
   local node_bin kinds_script
   node_bin="${AGMSG_SYNC_NODE_BIN:-${AGMSG_NODE:-node}}"
-  kinds_script="${SKILL_DIR:-}/scripts/internal/wire-kinds.mjs"
+  kinds_script="${SKILL_DIR:-}/scripts/internal/wire-kinds-cli.mjs"
   if command -v "$node_bin" >/dev/null 2>&1 && [ -f "$kinds_script" ] &&
      _AGMSG_ROSTER_KINDS="$("$node_bin" "$kinds_script" roster-kinds 2>/dev/null)" &&
      [ -n "$_AGMSG_ROSTER_KINDS" ]; then
@@ -559,7 +559,7 @@ storage_sync_resync() {
   _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
   local line expected floor current reason generation db tl gap_start node_bin strict_parser
   node_bin="${AGMSG_SYNC_NODE_BIN:-${AGMSG_NODE:-node}}"
-  strict_parser="$SKILL_DIR/scripts/internal/strict-jsonl.mjs"
+  strict_parser="$SKILL_DIR/scripts/internal/strict-jsonl-cli.mjs"
   command -v "$node_bin" >/dev/null 2>&1 && [ -f "$strict_parser" ] || return 10
   # AFTER the node/parser check, unlike the other entries in this file.
   # `storage_sync_resync` answers 10 for "no node, no strict parser" and 13 for
@@ -994,7 +994,7 @@ EOF
   local pos local_id wire idx status blob q cipher_lit chunk_sql="" chunk_count=0
   local cipher_helper node_bin pending=0 prepared=0 sealed=0
   local -a seal_pos seal_local seal_wire
-  cipher_helper="${AGMSG_SYNC_CIPHER_HELPER:-$SKILL_DIR/scripts/internal/sync-cipher.mjs}"
+  cipher_helper="${AGMSG_SYNC_CIPHER_HELPER:-$SKILL_DIR/scripts/internal/sync-cipher-cli.mjs}"
   node_bin="${AGMSG_SYNC_NODE_BIN:-${AGMSG_NODE:-node}}"
   [ -f "$cipher_helper" ] || { _sqlite_sync_why; return 13; }
   # 'reserved' carries the LEFT JOIN's existing wire_id so the immutability

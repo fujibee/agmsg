@@ -14,7 +14,7 @@ export AGMSG_SYNC_TRUST_DIR="${AGMSG_SYNC_TRUST_DIR:-${AGMSG_SYNC_CONNECTION_DIR
 export AGMSG_SYNC_DRIVER="$SCRIPT_DIR/internal/storage-sync-driver.sh"
 NODE_BIN="$(agmsg_resolve_node)"
 export AGMSG_SYNC_NODE_BIN="$NODE_BIN"
-export AGMSG_SYNC_CIPHER_HELPER="$SCRIPT_DIR/internal/sync-cipher.mjs"
+export AGMSG_SYNC_CIPHER_HELPER="$SCRIPT_DIR/internal/sync-cipher-cli.mjs"
 # curl (used by remote.sh's own one-shot connect/pull requests) and Node
 # (used here, and by everything this script execs into) trust a custom CA
 # through two different, unrelated env vars. A user who points --endpoint at
