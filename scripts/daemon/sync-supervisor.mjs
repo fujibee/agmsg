@@ -35,7 +35,7 @@
 // capability URL: only team names, states, pids and timestamps are written.
 
 import { spawn as nodeSpawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -48,6 +48,7 @@ export const HEALTHY_RESET_MS = 60_000;
 export const STALL_MS = 15 * 60_000;
 export const KILL_GRACE_MS = 5_000;
 export const HELD_RETRY_MS = 30_000;
+export const LOCK_RETRY_MS = 5_000;
 export const SAY_AGAIN_MS = 30 * 60_000;
 const STATE_REFRESH_MS = 60_000;
 
@@ -66,8 +67,26 @@ export function readSyncMode(installRoot) {
 
 function connectionRoot(installRoot) { return process.env.AGMSG_SYNC_CONNECTION_DIR || installRoot; }
 
+// An operator's request is a file next to the state file: `<team>.hold` (stay stopped)
+// and `<team>.restart` (end the engine and start a fresh one). No other channel.
+export function supervisorHoldPath(installRoot, team) { return supervisorStatePath(installRoot, team).replace(/\.json$/u, ".hold"); }
+export function supervisorRestartPath(installRoot, team) { return supervisorStatePath(installRoot, team).replace(/\.json$/u, ".restart"); }
+
 export function supervisorStatePath(installRoot, team) {
   return join(connectionRoot(installRoot), "run", "sync-supervisor", `${team}.json`);
+}
+
+// agmsgd is "up and serving" a team when the state file it keeps for that team was written
+// lately by a live supervisor. A stopped, crashed or turned-off agmsgd leaves no such file
+// that stays fresh, so nothing here depends on how it was turned off.
+const SERVING_FRESH_MS = 150_000;   // the supervisor rewrites a state file at least every 60 s
+export function supervisorServesTeam(installRoot, team, now = Date.now()) {
+  let state;
+  try { state = JSON.parse(readFileSync(supervisorStatePath(installRoot, team), "utf8")); } catch { return false; }
+  if (!state || !Number.isInteger(state.supervisor_pid)) return false;
+  try { process.kill(state.supervisor_pid, 0); } catch (error) { if (error?.code !== "EPERM") return false; }
+  const at = Date.parse(state.updated_at);
+  return Number.isFinite(at) && now - at <= SERVING_FRESH_MS;
 }
 
 // The teams that are connected: a team config with a binding that has an endpoint
@@ -163,11 +182,12 @@ export function createSyncSupervisor({
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, SAY_AGAIN_MS, ...limits };
+  const L = { LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, SAY_AGAIN_MS, ...limits };
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
   const teams = new Map();
+  const caSaid = new Map();
   let stopping = false;
   const startedAtMs = now();
 
@@ -180,6 +200,11 @@ export function createSyncSupervisor({
     if (!entry) {
       entry = { team, state: "starting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
         nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, stopRequested: false };
+      // A restart request an earlier agmsgd already served is not new to this one: without
+      // this, every daemon start would see the request file's time as unseen and reset the
+      // team's failure count (skipping the backoff once).
+      const earlier = readJson(supervisorStatePath(installRoot, team));
+      if (typeof earlier?.restart_served === "number") entry.restartSeen = earlier.restart_served;
       teams.set(team, entry);
     }
     return entry;
@@ -195,7 +220,7 @@ export function createSyncSupervisor({
         pid: entry.pid, started_at: entry.startedAt === null ? null : iso(entry.startedAt),
         restarts: entry.restarts, failures: entry.failures,
         next_retry_at: entry.nextRetryAt > t ? iso(entry.nextRetryAt) : null,
-        last_progress_at: entry.lastProgressAt, updated_at: iso(t), supervisor_pid: process.pid,
+        last_progress_at: entry.lastProgressAt, restart_served: entry.restartServed ?? null, updated_at: iso(t), supervisor_pid: process.pid,
       });
     } catch (error) { log(`sync: could not write the state of ${entry.team}: ${error.message}`); }
   }
@@ -215,9 +240,27 @@ export function createSyncSupervisor({
     persist(entry, changed);
   }
 
-  function childEnv() {
+  // The CA file paths recorded for the team by connect / sync start (paths only). A
+  // value the daemon's own environment already has is left alone.
+  function recordedCa(team) {
+    const value = readJson(join(runDir, `remote-sync.${team}.ca.json`));
+    // A native absolute path: /x, C:\x, C:/x or \\host\share. Quotes and backslashes are fine (the record is JSON).
+    const plain = text => typeof text === "string" && /^(\/|[A-Za-z]:[\\/]|\\\\)/u.test(text) && !/[\u0000-\u001f]/u.test(text) ? text : null;
+    const out = { curl: plain(value?.curl_ca_bundle), node: plain(value?.node_extra_ca_certs) };
+    // A record that exists but cannot be used is said, once per change, never ignored.
+    const bad = existsSync(join(runDir, `remote-sync.${team}.ca.json`)) &&
+      (value === null || (value.curl_ca_bundle && !out.curl) || (value.node_extra_ca_certs && !out.node));
+    if (bad && caSaid.get(team) !== true) { caSaid.set(team, true); log(`sync: ${team}: the recorded CA file paths are not usable (run remote.sh sync start ${team} from the shell that trusts the CA)`); }
+    if (!bad) caSaid.delete(team);
+    return out;
+  }
+
+  function childEnv(team) {
     const out = {};
     for (const [key, value] of Object.entries(env)) if (!SECRET_ENV.test(key) && value !== undefined) out[key] = value;
+    const ca = recordedCa(team);
+    if (out.CURL_CA_BUNDLE === undefined && ca.curl) out.CURL_CA_BUNDLE = ca.curl;
+    if (out.NODE_EXTRA_CA_CERTS === undefined && ca.node) out.NODE_EXTRA_CA_CERTS = ca.node;
     out.AGMSG_SYNC_SUPERVISED = "agmsgd";
     // Named in the engine's lifetime lock, so a later agmsgd can tell its own previous child.
     out.AGMSG_SYNC_SUPERVISED_BY = `${process.pid}:${startedAtMs}`;
@@ -274,18 +317,15 @@ export function createSyncSupervisor({
   async function withTeamLock(team, fn) {
     const lockDir = join(root, "teams", team, ".config.lock");
     const holderPath = `${lockDir}.holder`;
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        mkdirSync(lockDir);
-        try { closeSync(openSync(join(lockDir, ".owner"), "wx", 0o600)); }
-        catch (error) { try { rmdirSync(lockDir); } catch { /* ignore */ } throw error; }
-        break;
-      } catch (error) {
-        if (error?.code !== "EEXIST") return { locked: false, why: error.code ?? error.message };
-        if (stopping) return { locked: false, why: "agmsgd is stopping" };
-        if (attempt >= 100) return { locked: false, why: "held by another command" };
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
+    // One try, never a wait: teams are polled one after another, so a team whose lock
+    // another command holds must not delay the others. It is asked again on the next poll.
+    try {
+      mkdirSync(lockDir);
+      try { closeSync(openSync(join(lockDir, ".owner"), "wx", 0o600)); }
+      catch (error) { try { rmdirSync(lockDir); } catch { /* ignore */ } throw error; }
+    } catch (error) {
+      if (error?.code !== "EEXIST") return { locked: false, why: error.code ?? error.message };
+      return { locked: false, busy: true, why: "held by another command" };
     }
     const token = randomBytes(16).toString("hex");
     try { writeFileSync(holderPath, `token ${token}\npid ${process.pid}\ncommand agmsgd\nhost ${hostname()}\n`); } catch { /* the lock is held by the mkdir regardless */ }
@@ -327,7 +367,7 @@ export function createSyncSupervisor({
     const holder = heldElsewhere(team, entry);
     if (holder !== null) {
       entry.nextRetryAt = now() + L.HELD_RETRY_MS;
-      setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd`);
+      setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd; it is left running and agmsgd starts no second one`);
       return;
     }
     let fd;
@@ -343,7 +383,7 @@ export function createSyncSupervisor({
     let child;
     try {
       child = spawnProcess("bash", [join(scriptsDir, "remote-sync.sh"), "run", "--team", team], {
-        env: childEnv(), stdio: ["ignore", fd, fd], windowsHide: true,
+        env: childEnv(team), stdio: ["ignore", fd, fd], windowsHide: true,
       });
     } catch (error) {
       try { closeSync(fd); } catch { /* ignore */ }
@@ -355,7 +395,7 @@ export function createSyncSupervisor({
     // cannot run as an `error` event on the next tick, not as an exception, and an
     // `error` event nobody listens to ends the whole daemon.
     entry.child = child; entry.pid = Number.isInteger(child.pid) ? child.pid : null; entry.startedAt = now(); entry.killAt = null;
-    entry.restarts += 1; entry.stopRequested = false;
+    entry.restarts += 1; entry.stopRequested = false; entry.restartServed = entry.restartSeen ?? null;
     child.on?.("exit", (code, signal) => onExit(entry, child, code, signal));
     child.on?.("error", error => onExit(entry, child, null, `error:${error.code ?? "spawn"}`));
     // The pidfile is what makes this engine this team's one engine. If it cannot be
@@ -377,7 +417,9 @@ export function createSyncSupervisor({
 
   async function start(entry) {
     const result = await withTeamLock(entry.team, () => startLocked(entry));
-    if (!result.locked) failStart(entry, `could not take the team lock (${result.why})`);
+    if (result.locked) return;
+    if (result.busy) { entry.nextRetryAt = now() + L.LOCK_RETRY_MS; return; }
+    failStart(entry, `could not take the team lock (${result.why})`);
   }
 
   function backoff(failures) {
@@ -389,6 +431,7 @@ export function createSyncSupervisor({
     entry.child = null;
     const pid = entry.pid; entry.pid = null;
     if (pid !== null && ownedPidfileHolder(entry.team) === pid) { try { unlinkSync(pidfileOf(entry.team)); } catch { /* gone */ } }
+    if (entry.restartAfterExit && !stopping) { entry.restartAfterExit = false; entry.stopRequested = false; entry.failures = 0; entry.nextRetryAt = 0; setState(entry, "starting", "restart requested"); return; }
     if (entry.stopRequested || stopping) { setState(entry, "stopped", "stopped by agmsgd"); return; }
     const ranMs = now() - (entry.startedAt ?? now());
     const facts = engineFacts(runDir, entry.team);
@@ -430,6 +473,28 @@ export function createSyncSupervisor({
   async function tick(team) {
     const entry = record(team);
     const t = now();
+    if (existsSync(supervisorHoldPath(installRoot, team))) {
+      if (entry.child) { terminate(entry); return; }
+      // An engine started outside agmsgd is not ours to end here (handing those over is a
+      // separate step): the stop request is answered with that fact, never with "stopped".
+      const foreign = heldElsewhere(team, entry);
+      if (foreign !== null) {
+        entry.foreignPid = foreign;
+        setState(entry, "held_elsewhere", `stop requested, but an engine for this team (pid ${foreign}) was started outside agmsgd and is still running; agmsgd does not stop it`);
+        return;
+      }
+      entry.foreignPid = null;
+      if (entry.state !== "held") setState(entry, "held", "stopped on request; run remote.sh sync start to run it again");
+      else persist(entry);
+      return;
+    }
+    if (entry.state === "held" && !entry.child) { entry.state = "starting"; entry.nextRetryAt = 0; }
+    const restartMtime = mtimeOf(supervisorRestartPath(installRoot, team));
+    if (restartMtime !== null && entry.restartSeen !== restartMtime) {
+      entry.restartSeen = restartMtime;
+      if (entry.child) { entry.restartAfterExit = true; terminate(entry); return; }
+      entry.nextRetryAt = 0; entry.failures = 0;
+    }
     const facts = engineFacts(runDir, team);
     if (facts.lastSuccess !== null) entry.lastProgressAt = facts.lastSuccess;
     if (entry.child) {
