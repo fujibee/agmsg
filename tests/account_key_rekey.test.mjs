@@ -1,4 +1,4 @@
-// new-lock's signed texts and the rekey HMAC binding (R14). Fixed Ed25519 test keys only (same
+// new-lock's signed texts and the rekey HMAC binding. Fixed Ed25519 test keys only (same
 // convention as the account-key vectors: a repeated-byte seed, never a real key), built locally
 // here since this module takes PEM keys (the device's own sign key is stored and used as PEM
 // elsewhere, e.g. scripts/internal/device-token.mjs) rather than raw 32-byte keys.
@@ -24,7 +24,7 @@ const device = devicePemFromSeed("21".repeat(32));
 const otherDevice = devicePemFromSeed("22".repeat(32));
 const orgId = "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6";
 
-test("resetRequestText is the exact six-line R14 step 1 text, and sign/verify round-trip", () => {
+test("resetRequestText is the exact six-line lock-renewal request text, and sign/verify round-trip", () => {
   const fields = { orgId, deviceId: "dev_abc", requestId: "req_1", nonceSha256Hex: "aa".repeat(32), expiresAt: 1700000000 };
   const text = resetRequestText(fields);
   assert.equal(text, `agmsg-reset-v1\n${orgId}\ndev_abc\nreq_1\n${"aa".repeat(32)}\n1700000000`);
@@ -46,7 +46,7 @@ test("rekeyBindText/rekeyBindHmac: the CLI's own recomputation matches the serve
   assert.ok(!checkRekeyBind(nonce, fields, undefined));
 });
 
-test("changeCommitText is the exact six-line R14 step 4 text (no sign_pub), and sign/verify round-trip", () => {
+test("changeCommitText is the exact six-line commit text (no account sign key), and sign/verify round-trip", () => {
   const fields = { orgId, oldVersion: 3, newVersion: 4, newPub: "age1newkey", deviceId: "dev_abc" };
   const text = changeCommitText(fields);
   assert.equal(text, `agmsg-account-key-change-v1\n${orgId}\n3\n4\nage1newkey\ndev_abc`);
@@ -60,4 +60,19 @@ test("verify functions refuse a missing key or a missing signature rather than t
   assert.ok(!verifyChangeCommit(null, fields, "anything"));
   assert.ok(!verifyChangeCommit(device.publicPem, fields, null));
   assert.ok(!verifyChangeCommit(device.publicPem, fields, "not-base64url-at-all!!!"));
+});
+
+test("the text builders refuse a line break smuggled inside a field, rather than letting two different field sets produce the same bytes", () => {
+  const baseline = rekeyBindText({ orgId, requestId: "r", newVersion: 4, newPub: "x" });
+  assert.throws(() => rekeyBindText({ orgId, requestId: "r\n4", newVersion: "age1evil", newPub: "x" }));
+  assert.throws(() => rekeyBindText({ orgId, requestId: "r", newVersion: "4\nage1evil", newPub: "x" }));
+  // The baseline itself still builds, so the throws above are the validation, not a typo.
+  assert.equal(baseline, "agmsg-rekey-bind-v1\n" + orgId + "\nr\n4\nx");
+});
+
+test("the text builders refuse a missing, non-string, or non-integer field rather than signing a placeholder", () => {
+  assert.throws(() => changeCommitText({ orgId, oldVersion: undefined, newVersion: null, newPub: undefined, deviceId: "dev_abc" }));
+  assert.throws(() => changeCommitText({ orgId, oldVersion: 3, newVersion: 4.5, newPub: "age1x", deviceId: "dev_abc" }));
+  assert.throws(() => changeCommitText({ orgId, oldVersion: 3, newVersion: 4, newPub: "", deviceId: "dev_abc" }));
+  assert.throws(() => resetRequestText({ orgId, deviceId: "dev_abc", requestId: "req_1", nonceSha256Hex: "aa".repeat(32), expiresAt: "soon" }));
 });

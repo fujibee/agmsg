@@ -1,6 +1,6 @@
 // new-lock: the signed texts and HMAC binding this device's own CLI builds and checks when
-// renewing an account key lock. Every check of these values is the server's (R14); this module
-// only builds and verifies them on the CLI side. No account-level pin or chain is kept here -- a
+// renewing an account key lock. Every check of these values is the server's; this module only
+// builds and verifies them on the CLI side. No account-level pin or chain is kept here -- a
 // server that lies can swap a key, as elsewhere in this design. Removal is a browser click and
 // confirmation with no lock and no CLI command, so it has no signed text here.
 import { createHmac, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
@@ -8,6 +8,22 @@ import { createHmac, createPrivateKey, createPublicKey, sign, verify } from "nod
 export const RESET_REQUEST_FORMAT = "agmsg-reset-v1";
 export const REKEY_BIND_FORMAT = "agmsg-rekey-bind-v1";
 export const CHANGE_TEXT_FORMAT = "agmsg-account-key-change-v1";
+
+// A field joined into one of these texts unchecked lets two different sets of fields produce the
+// same bytes (a line break smuggled inside a string field shifts everything after it into the
+// next line), and lets `undefined`/`null` sign a text that says the literal word "undefined" or
+// "null". Every field here is either a line-break-free string or a safe integer; refuse anything
+// else before building the text, not after.
+function str(name, value) {
+  if (typeof value !== "string" || value === "" || value.includes("\n") || value.includes("\r")) {
+    throw new TypeError(`${name} must be a non-empty string with no line break`);
+  }
+  return value;
+}
+function int(name, value) {
+  if (!Number.isSafeInteger(value)) throw new TypeError(`${name} must be a safe integer`);
+  return String(value);
+}
 
 function lines(...parts) {
   return parts.join("\n");
@@ -26,10 +42,12 @@ function verifyText(pubPem, text, sigB64url) {
   }
 }
 
-// R14 step 1: POST /v1/account-key/rekey. Device-signed, six lines: the format line, org,
-// device_id, request_id, the sha256 of the CLI's own 32-byte nonce, and the request's expiry.
+// The signed request that starts a lock renewal. Device-signed, six lines: the format line, org,
+// device_id, request_id, the sha256 of the CLI's own 32-byte nonce, and the request's expiry
+// (unix seconds -- pending confirmation on the server side of which exact form it signs too).
 export function resetRequestText({ orgId, deviceId, requestId, nonceSha256Hex, expiresAt }) {
-  return lines(RESET_REQUEST_FORMAT, orgId, deviceId, requestId, nonceSha256Hex, String(expiresAt));
+  return lines(RESET_REQUEST_FORMAT, str("orgId", orgId), str("deviceId", deviceId), str("requestId", requestId),
+    str("nonceSha256Hex", nonceSha256Hex), int("expiresAt", expiresAt));
 }
 
 export function signResetRequest(signPem, fields) {
@@ -40,10 +58,11 @@ export function verifyResetRequest(pubPem, fields, sig) {
   return verifyText(pubPem, resetRequestText(fields), sig);
 }
 
-// R14 step 2/3: the page's binding, and the CLI's check of it with the nonce it alone holds.
-// HMAC-SHA-256(key = the 32-byte nonce, message = the bind text), base64url.
+// The page's binding over the new key it is about to make live, and the CLI's own recomputation
+// of it with the nonce it alone holds. HMAC-SHA-256(key = the 32-byte nonce, message = this
+// text), base64url.
 export function rekeyBindText({ orgId, requestId, newVersion, newPub }) {
-  return lines(REKEY_BIND_FORMAT, orgId, requestId, String(newVersion), newPub);
+  return lines(REKEY_BIND_FORMAT, str("orgId", orgId), str("requestId", requestId), int("newVersion", newVersion), str("newPub", newPub));
 }
 
 export function rekeyBindHmac(nonce32, fields) {
@@ -57,11 +76,13 @@ export function checkRekeyBind(nonce32, fields, serverBindingB64url) {
   return typeof serverBindingB64url === "string" && rekeyBindHmac(nonce32, fields) === serverBindingB64url;
 }
 
-// R14 step 4: the device's commit signature, checked by the server against the device's already
-// -registered key. Six lines, no sign_pub (C9's account sign key is not part of this reduced
-// design): org, old_version, new_version, new_pub, device_id.
+// The device's signature that commits the new key, checked by the server against the device's
+// already-registered key. Six lines, no account-level sign key (that belongs to the client-side
+// change-record design, which is not planned for this release): org, old_version, new_version,
+// new_pub, device_id.
 export function changeCommitText({ orgId, oldVersion, newVersion, newPub, deviceId }) {
-  return lines(CHANGE_TEXT_FORMAT, orgId, String(oldVersion), String(newVersion), newPub, deviceId);
+  return lines(CHANGE_TEXT_FORMAT, str("orgId", orgId), int("oldVersion", oldVersion), int("newVersion", newVersion),
+    str("newPub", newPub), str("deviceId", deviceId));
 }
 
 export function signChangeCommit(signPem, fields) {
