@@ -4894,3 +4894,12 @@ read_frontiers_advanced_in_last_post() {
   refute grep -qE "/v1/messages|roster" "$BATS_TEST_TMPDIR/after-pull"
   [ "$(grep -cxF 'POST /v1/read-state/sync' "$BATS_TEST_TMPDIR/after-pull")" -eq 2 ]
 }
+
+@test "entry.sh on a fetch team reaches the read flush: the mark is on the server before it returns" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "read through the entry" >/dev/null
+  run bash "$SCRIPTS/entry.sh" testteam alice
+  [ "$status" -eq 0 ]
+  refute grep -qF "not confirmed to the sender" <<<"$output"
+  [ "$(read_frontiers_advanced_in_last_post)" -ge 1 ]
+}
