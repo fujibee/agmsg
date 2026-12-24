@@ -396,7 +396,7 @@ UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB' AND 
   done
   out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
     storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
-  ! grep -q sync_read_skipped <<<"$out"
+  refute grep -q sync_read_skipped <<<"$out"
   [ "$(printf '%s\n' "$out" | _frontier "$M_BOB")" = 0 ]
   # and the count starts over
   out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
