@@ -5033,7 +5033,7 @@ test("pull bootstrap seeds from a roster snapshot, then applies only mutations a
 // a tiny stateful driver so it can answer `history-bound` honestly across
 // more than one `historyPage` call.
 function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier }) {
-  const state = { marker: null, readApplyCalls: [], messagePaths: [] };
+  const state = { marker: null, readPrepareCalls: [], readApplyCalls: [], messagePaths: [] };
   const message = (seq) => ({ server_seq: String(seq), id: `550e8400-e29b-41d4-a716-${String(seq).padStart(12, "0")}`,
     server_received_at: "2026-12-20T00:00:00.000000Z", envelope: { v: 1, cipher: "none", key_id: null, blob: "x" } });
   const deps = {
@@ -5070,6 +5070,7 @@ function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier }) {
           held_low: state.marker === null ? null : String(state.marker), held_low_at: null,
           marker: state.marker === null ? null : String(state.marker) }];
       }
+      if (operation === "read-prepare") { state.readPrepareCalls.push(input); return []; }
       if (operation === "read-apply") { state.readApplyCalls.push(input); return []; }
       if (operation === "apply") {
         const last = input.at(-1);
@@ -5116,6 +5117,11 @@ test("pull bootstrap in fetch mode walks back to this member's own read position
   // new once it is fetched back.
   const appliedFrontier = state.readApplyCalls.flat().find((r) => r.type === "sync_read_frontier");
   assert.equal(appliedFrontier?.server_seq, "15");
+  // The real storage driver's read-apply refuses a member it was not told
+  // about first (the member row must already be ACTIVE); read-prepare is
+  // what makes it one, and it must name this member before any read-apply.
+  assert.equal(state.readPrepareCalls.length, 1);
+  assert.deepEqual(state.readPrepareCalls[0][0].members, [{ member_id: memberId, name: "agentA" }]);
 });
 
 test("pull bootstrap in fetch mode says when this member's read position is below retention, and does not try to fetch below the floor", async () => {

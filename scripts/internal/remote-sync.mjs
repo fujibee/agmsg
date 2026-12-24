@@ -5625,18 +5625,35 @@ const SEEDED_ROSTER_OCCURRED_AT = "1970-01-01T00:00:00.000000Z";
 //
 // Returns the LOWEST frontier among `memberIds` (a member with no read
 // state yet has read nothing: 0n), or null when there is nothing to check.
-async function committedReadPosition(config, memberIds, pageLimit, dependencies = {}) {
+async function committedReadPosition(config, memberIds, names, pageLimit, dependencies = {}) {
   const requestCall = dependencies.requestCall ?? request;
   const driverCall = dependencies.driverCall ?? driver;
+  const rosterSequencesCall = dependencies.rosterSequencesCall ?? rosterSequencesFor;
   if (memberIds.size === 0) return null;
   const frontiers = new Map();
   let pageAfter = null;
   let pageCount = 0;
+  let prepared = false;
   for (;;) {
     const page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ updates: [], page_after: pageAfter, page_limit: pageLimit }) });
     validateReadStatePage(config, page, pageLimit, pageAfter);
+    if (!prepared) {
+      // The same `read-prepare` step `readStateCycle` runs before it ever
+      // applies a frontier or an exact read: `read-apply`'s own driver
+      // requires every member it is given to already be an ACTIVE row in
+      // local storage, and that row is what `read-prepare` creates. Scoped
+      // to `memberIds` alone, never the whole roster, since this install has
+      // no server roster fetch to build the full list from during bootstrap.
+      const membersArr = [...memberIds].map((id) => ({ member_id: id, name: names.get(id) ?? "" }));
+      const localAgentsArr = [...new Set(membersArr.map((m) => m.name).filter(Boolean))];
+      const rosterSeqs = await rosterSequencesCall(config, dependencies);
+      await driverCall("read-prepare", config, [{ type: "sync_read_context",
+        min_available_seq: page.min_available_seq, current_seq: page.current_seq,
+        members: membersArr, local_agents: localAgentsArr, roster_seqs: rosterSeqs }]);
+      prepared = true;
+    }
     const records = [{ type: "sync_read_snapshot",
       min_available_seq: page.min_available_seq, current_seq: page.current_seq },
     ...page.items.filter((item) => memberIds.has(item.member_id)).map((item) => item.kind === "frontier" ?
@@ -5898,7 +5915,7 @@ export async function pullBootstrap(args, dependencies = {}) {
       let readPosition = null;
       try {
         readPosition = await (dependencies.committedReadPositionCall ?? committedReadPosition)(
-          config, memberIds, Math.min(limit, 1000), dependencies);
+          config, memberIds, known.names, Math.min(limit, 1000), dependencies);
       } catch (error) {
         process.stderr.write(
           `agmsg: could not check this member's read position before starting from now (${error.message}); ` +
