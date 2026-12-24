@@ -365,6 +365,7 @@ _sqlite_sync_read_dirty_schema() {
       n INTEGER NOT NULL,
       n_low INTEGER NOT NULL,
       ctx TEXT NOT NULL,
+      ctx_raw TEXT NOT NULL DEFAULT '',
       runs INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation)
     );
@@ -1976,6 +1977,42 @@ storage_sync_reprocess() {
      ORDER BY trailer,sequence_order,wire_id;"
 }
 
+# The three answers of the read-state step, read from what is stored: each member's frontier, the
+# reads the server has not seen yet, and the members that are blocked. Run after every cycle,
+# whether it worked the answer out or found it unchanged.
+_sqlite_sync_read_state_output() {
+  local team="$1" server="$2" remote="$3" protocol="$4" generation="$5" tl="$6"
+  _sqlite_data "$team" "SELECT json_object('type','sync_read_frontier','member_id',f.member_id,
+      'server_seq',f.server_seq) FROM sync_read_prepared f JOIN sync_read_members rm
+      ON rm.local_team=f.local_team AND rm.server_instance_id=f.server_instance_id
+     AND rm.remote_team_id=f.remote_team_id AND rm.protocol_version=f.protocol_version
+     AND rm.driver_generation=f.driver_generation AND rm.member_id=f.member_id
+     WHERE f.local_team='$tl' AND f.server_instance_id='$server' AND f.remote_team_id='$remote'
+      AND f.protocol_version=$protocol AND f.driver_generation='$generation'
+      AND rm.blocked_reason IS NULL ORDER BY f.member_id;
+    SELECT json_object('type','sync_read_exact','member_id',rm.member_id,'wire_id',x.wire_id)
+      FROM sync_read_aliases x JOIN sync_read_members rm
+        ON rm.local_team=x.local_team AND rm.server_instance_id=x.server_instance_id
+       AND rm.remote_team_id=x.remote_team_id AND rm.protocol_version=x.protocol_version
+       AND rm.driver_generation=x.driver_generation AND rm.agent=x.agent AND rm.active=1
+       AND rm.blocked_reason IS NULL
+      JOIN sync_read_prepared f ON f.local_team=rm.local_team
+       AND f.server_instance_id=rm.server_instance_id AND f.remote_team_id=rm.remote_team_id
+       AND f.protocol_version=rm.protocol_version AND f.driver_generation=rm.driver_generation
+       AND f.member_id=rm.member_id
+     WHERE x.local_team='$tl' AND x.server_instance_id='$server'
+       AND x.remote_team_id='$remote' AND x.protocol_version=$protocol
+       AND x.driver_generation='$generation' AND x.server_seq IS NOT NULL
+       AND CAST(x.server_seq AS INTEGER)>f.server_seq
+     ORDER BY rm.member_id,x.wire_id;"
+  _sqlite_data "$team" "SELECT json_object('type','sync_read_blocked','member_id',member_id,
+      'reason',CASE WHEN name_mismatch=1 THEN 'member-name-mismatch' ELSE blocked_reason END)
+      FROM sync_read_members WHERE local_team='$tl' AND server_instance_id='$server'
+       AND remote_team_id='$remote' AND protocol_version=$protocol
+       AND driver_generation='$generation' AND active=1
+       AND (name_mismatch=1 OR blocked_reason IS NOT NULL) ORDER BY member_id;"
+}
+
 # Derive the remote read frontier and exact wire exceptions from durable local
 # outcomes. The authenticated member roster/floor is supplied by the engine.
 storage_sync_prepare_read_state() {
@@ -1996,6 +2033,20 @@ storage_sync_prepare_read_state() {
   db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
   _sqlite_sync_ensure_binding "$team" "$server" "$remote" "$protocol" "$generation" || { _sqlite_sync_why; return 13; }
   context=$(cat)
+  # The same context as the one a stored answer was worked out for, and nothing changed in the
+  # store since: that context was checked then, so none of the per-member checks below need to run
+  # again (they start a process or two per member, every cycle).
+  local raw_lit pre
+  _sqlite_sync_lit_into "$context"; raw_lit="$_SQLITE_SYNC_LIT"
+  pre=$(_sqlite_data_stdin "$team" "SELECT 1 FROM sync_read_mark m
+    WHERE m.local_team='$tl' AND m.server_instance_id='$server' AND m.remote_team_id='$remote'
+      AND m.protocol_version=$protocol AND m.driver_generation='$generation' AND m.algo='read-v2'
+      AND m.ctx_raw='$raw_lit'
+      AND m.n=COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0);" 2>/dev/null) || pre=""
+  if [ "$pre" = 1 ]; then
+    _sqlite_sync_read_state_output "$team" "$server" "$remote" "$protocol" "$generation" "$tl"
+    return $?
+  fi
   [ "$(printf '%s\n' "$context" | _sqlite_sync_jq -r '
     select(.type=="sync_read_context" and (.min_available_seq|type)=="string" and
       (.current_seq|type)=="string" and (.members|type)=="array" and
@@ -2345,8 +2396,8 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
     SELECT '$tl','$server','$remote',$protocol,'$generation',member_id,server_seq FROM calc_prepared;
     INSERT OR REPLACE INTO sync_read_mark
       (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
-       algo,n,n_low,ctx,runs)
-    SELECT '$tl','$server','$remote',$protocol,'$generation','$algo',wm.n,wm.n_low,'$ctx_lit',
+       algo,n,n_low,ctx,ctx_raw,runs)
+    SELECT '$tl','$server','$remote',$protocol,'$generation','$algo',wm.n,wm.n_low,'$ctx_lit','$raw_lit',
            COALESCE((SELECT x.runs FROM sync_read_mark x WHERE x.local_team='$tl'
              AND x.server_instance_id='$server' AND x.remote_team_id='$remote'
              AND x.protocol_version=$protocol AND x.driver_generation='$generation'),0)+1 FROM wm;
@@ -2370,35 +2421,7 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
     rm -f "$errf"
   fi
 
-  _sqlite_data "$team" "SELECT json_object('type','sync_read_frontier','member_id',f.member_id,
-      'server_seq',f.server_seq) FROM sync_read_prepared f JOIN sync_read_members rm
-      ON rm.local_team=f.local_team AND rm.server_instance_id=f.server_instance_id
-     AND rm.remote_team_id=f.remote_team_id AND rm.protocol_version=f.protocol_version
-     AND rm.driver_generation=f.driver_generation AND rm.member_id=f.member_id
-     WHERE f.local_team='$tl' AND f.server_instance_id='$server' AND f.remote_team_id='$remote'
-      AND f.protocol_version=$protocol AND f.driver_generation='$generation'
-      AND rm.blocked_reason IS NULL ORDER BY f.member_id;
-    SELECT json_object('type','sync_read_exact','member_id',rm.member_id,'wire_id',x.wire_id)
-      FROM sync_read_aliases x JOIN sync_read_members rm
-        ON rm.local_team=x.local_team AND rm.server_instance_id=x.server_instance_id
-       AND rm.remote_team_id=x.remote_team_id AND rm.protocol_version=x.protocol_version
-       AND rm.driver_generation=x.driver_generation AND rm.agent=x.agent AND rm.active=1
-       AND rm.blocked_reason IS NULL
-      JOIN sync_read_prepared f ON f.local_team=rm.local_team
-       AND f.server_instance_id=rm.server_instance_id AND f.remote_team_id=rm.remote_team_id
-       AND f.protocol_version=rm.protocol_version AND f.driver_generation=rm.driver_generation
-       AND f.member_id=rm.member_id
-     WHERE x.local_team='$tl' AND x.server_instance_id='$server'
-       AND x.remote_team_id='$remote' AND x.protocol_version=$protocol
-       AND x.driver_generation='$generation' AND x.server_seq IS NOT NULL
-       AND CAST(x.server_seq AS INTEGER)>f.server_seq
-     ORDER BY rm.member_id,x.wire_id;"
-  _sqlite_data "$team" "SELECT json_object('type','sync_read_blocked','member_id',member_id,
-      'reason',CASE WHEN name_mismatch=1 THEN 'member-name-mismatch' ELSE blocked_reason END)
-      FROM sync_read_members WHERE local_team='$tl' AND server_instance_id='$server'
-       AND remote_team_id='$remote' AND protocol_version=$protocol
-       AND driver_generation='$generation' AND active=1
-       AND (name_mismatch=1 OR blocked_reason IS NOT NULL) ORDER BY member_id;"
+  _sqlite_sync_read_state_output "$team" "$server" "$remote" "$protocol" "$generation" "$tl"
 }
 
 # Persist a server-declared exact-set limit for one member. Prepared local facts
