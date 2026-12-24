@@ -1613,6 +1613,7 @@ two_computers() {  # [connect args...]; sets tid, leaves the server up
   run bash "$SCRIPTS/history.sh" cloned alice
   has "$output" "before-1"
   has "$output" "before-2"
+}
 
 @test "key file: an old private key copy left by a killed run is removed at the next open, a recent one is kept" {
   skip_if_no_age
