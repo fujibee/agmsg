@@ -3232,11 +3232,13 @@ PY_BIND
   [ "${output#*AGE-SECRET-KEY-}" = "$output" ]
   [ "$(sqlite_mem "SELECT json_type(json_extract(CAST(readfile('$(rf "$PEER_SKILL_DIR/teams/encrypted/config.json")') AS TEXT), '\$.remote_key'));")" = "" ]
 
+  # A team the file records as a service key stays one when a holder's handoff is unlocked.
+  node --input-type=module -e 'const { readKeyFile, putTeamKey } = await import(process.argv[1]); const f=process.argv[2]; putTeamKey(f, readKeyFile(f).revision, process.argv[3], "service-key", "seed", "AGE-SECRET-KEY-SEED")' "$peer_scripts/internal/key-file.mjs" "$AGMSG_KEY_FILE" "$team_id"
   run bash "$peer_scripts/remote.sh" unlock encrypted --bundle "$bundle" --confirm-digest "$digest"
   [ "$status" -eq 0 ]
   [ "${output#*imported 1 envelope(s)}" != "$output" ]
   [ "${output#*AGE-SECRET-KEY-}" = "$output" ]
-  run node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const t=d.teams[process.argv[2]];process.stdout.write(t&&t.kind==="own-key"&&t.keys[process.argv[3]].startsWith("AGE-SECRET-KEY-")?"saved":"missing")' "$AGMSG_KEY_FILE" "$team_id" "$key_id"
+  run node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const t=d.teams[process.argv[2]];process.stdout.write(t&&t.kind==="service-key"&&t.keys[process.argv[3]].startsWith("AGE-SECRET-KEY-")?"saved":"missing")' "$AGMSG_KEY_FILE" "$team_id" "$key_id"
   [ "$output" = "saved" ]
   if [ -f "$PEER_SKILL_DIR/run/remote-sync.encrypted.pid" ]; then
     kill "$(cat "$PEER_SKILL_DIR/run/remote-sync.encrypted.pid")" 2>/dev/null || true

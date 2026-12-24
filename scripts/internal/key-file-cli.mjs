@@ -39,6 +39,10 @@ try {
     const back = keyFileMaterial(path).teams?.[team];
     if (!back || back.keys?.[keyId] !== secret) throw new KeyFileError("readback", "the team key was written but could not be read back; it was not saved");
     out({ status: "ok", revision: done.revision ?? readKeyFile(path).revision });
+  } else if (command === "team-kind") {
+    // team-kind <path> <team>: prints the kind the file records for the team (own-key when none).
+    const doc = readKeyFile(path);
+    process.stdout.write(`${doc?.teams?.[rest[0]]?.kind ?? "own-key"}\n`);
   } else if (command === "write-device-identity") {
     // Hands the device age key to a caller that needs it by path (the escrow bundle open): a new
     // 0600 file at the given place, which the caller removes. The key text goes to that file only.

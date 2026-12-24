@@ -1473,18 +1473,6 @@ _remote_escrow_open_bundle() {
   _REMOTE_ESCROW_NO_KEY=0
   _remote_escrow_ensure_device_key || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
-  # Under a key file the device key is read from it, through a private copy that exists only
-  # while the bundle is opened.
-  local kf_identity=""
-  if [ -n "${AGMSG_KEY_FILE:-}" ]; then
-    kf_identity="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-escrow-key.XXXXXX")" || return 1
-    chmod 700 "$kf_identity" 2>/dev/null || true
-    identity_file="$kf_identity/identity"
-    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" write-device-identity "$AGMSG_KEY_FILE" \
-      --out "$identity_file" >/dev/null || {
-      rm -f "$identity_file"; rmdir "$kf_identity" 2>/dev/null
-      echo "agmsg: this machine's device key could not be read from the key file" >&2; return 1; }
-  fi
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
   code="$(_remote_http_get_json_retrying "$address/v1/keys/bundle" "$remote_team_id" "$resp")" || code="000"
   if [ "$code" != "200" ]; then
@@ -1496,14 +1484,27 @@ _remote_escrow_open_bundle() {
     else
       _remote_escrow_error "$code" "$resp" "the server did not send the team's key bundle"
     fi
-    rm -f "$resp"
-    [ -z "$kf_identity" ] || { rm -f "$identity_file"; rmdir "$kf_identity" 2>/dev/null; }
-    return 1
+    rm -f "$resp"; return 1
   fi
-  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-open-bundle \
+  # Under a key file the device key is read from it through a private copy. The copy is made only
+  # now, and only inside this subshell, whose own traps remove it on any exit or signal (the
+  # caller's traps are not touched); it exists only while the bundle is opened, under this install's
+  # private run/ directory.
+  ( umask 077
+    kf_dir=""
+    if [ -n "${AGMSG_KEY_FILE:-}" ]; then
+      mkdir -p "$CONNECTION_ROOT/run" || exit 1
+      kf_dir="$(mktemp -d "$CONNECTION_ROOT/run/escrow-key.XXXXXX")" || exit 1
+      trap 'rm -f "$kf_dir/identity"; rmdir "$kf_dir" 2>/dev/null' EXIT
+      trap 'exit 1' INT TERM HUP
+      identity_file="$kf_dir/identity"
+      "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" write-device-identity "$AGMSG_KEY_FILE" \
+        --out "$identity_file" >/dev/null || {
+        echo "agmsg: this machine's device key could not be read from the key file" >&2; exit 1; }
+    fi
+    bash "$SCRIPT_DIR/remote-sync.sh" escrow-open-bundle \
       --response "$resp" --identity "$identity_file" --out "$out_file" ) || rc=$?
   rm -f "$resp"
-  [ -z "$kf_identity" ] || { rm -f "$identity_file"; rmdir "$kf_identity" 2>/dev/null; }
   return "$rc"
 }
 
@@ -3174,12 +3175,15 @@ cmd_escrow_install() {
 # configure runs. Reads the secret on stdin; prints nothing but a failure sentence on stderr.
 # No key file in the environment: nothing to do (the older path alone applies).
 _remote_keyfile_put_team_key() {
-  local team_id="$1" kind="$2" key_id="$3" err ways
+  local team_id="$1" kind="$2" key_id="$3" err ways seen_kind
   [ -n "${AGMSG_KEY_FILE:-}" ] || { cat >/dev/null; return 0; }
+  # kind may be empty: the team then keeps the kind the file has for it (a new team is own-key).
   err="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" put-team-key "$AGMSG_KEY_FILE" \
-    --team "$team_id" --kind "$kind" --key-id "$key_id" 2>&1 >/dev/null)" || {
+    --team "$team_id" ${kind:+--kind "$kind"} --key-id "$key_id" 2>&1 >/dev/null)" || {
     err="${err#agmsg: }"
-    if [ "$kind" = service-key ]; then
+    seen_kind="$kind"
+    [ -n "$seen_kind" ] || seen_kind="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" team-kind "$AGMSG_KEY_FILE" "$team_id" 2>/dev/null)" || seen_kind=""
+    if [ "$seen_kind" = service-key ]; then
       ways="Fix the file and fetch the key bundle again (escrow-install), or use the recovery key."
     else
       ways="Fix the file and unlock again, or ask a holder for a fresh handoff, or use the recovery key."
@@ -3365,7 +3369,7 @@ EOF
       mapping_key="${mapping%%=*}"
       mapping_path="${mapping#*=}"
       grep '^AGE-SECRET-KEY-' "$mapping_path" |
-        _remote_keyfile_put_team_key "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" "${AGMSG_UNLOCK_KEY_KIND:-own-key}" "$mapping_key" || exit 1
+        _remote_keyfile_put_team_key "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" "${AGMSG_UNLOCK_KEY_KIND:-}" "$mapping_key" || exit 1
       # The chain's first epoch starts the team's key record, as before. The
       # later ones are kept by one operation that verifies the bundle again.
       if [ "$mapping_key" = "$first_key_id" ] && [ -z "$have_current" ]; then
@@ -3396,7 +3400,7 @@ EOF
       exit 1
     fi
     grep '^AGE-SECRET-KEY-' "$identity_tmp" |
-      _remote_keyfile_put_team_key "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" "${AGMSG_UNLOCK_KEY_KIND:-own-key}" "$key_id" || exit 1
+      _remote_keyfile_put_team_key "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" "${AGMSG_UNLOCK_KEY_KIND:-}" "$key_id" || exit 1
     grep '^AGE-SECRET-KEY-' "$identity_tmp" |
       bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$key_id" \
         --identity-stdin || exit 1

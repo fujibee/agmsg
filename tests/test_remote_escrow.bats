@@ -1469,6 +1469,42 @@ team_stays_unregistered() {
   [ ! -e "$TEST_SKILL_DIR/run/device/age.key" ]
   run node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const t=Object.values(d.teams)[0];process.stdout.write(t?t.kind:"none")' "$AGMSG_KEY_FILE"
   [ "$output" = "service-key" ]
-  run bash -c 'ls "$1"/agmsg-escrow-key.* 2>/dev/null | wc -l' _ "${TMPDIR:-/tmp}"
-  [ "$output" -eq 0 ]
+  [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -eq 0 ]
+}
+
+@test "key file: the private copy of the device key is gone after a failed open and after an interrupt, and no key is printed" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local scratch="$BATS_TEST_TMPDIR/scratch"
+  mkdir -p "$scratch"
+
+  # A device key the opener cannot use: the open fails and nothing is left behind.
+  local good_file="$BATS_TEST_TMPDIR/good.json"
+  cp "$AGMSG_KEY_FILE" "$good_file"
+  run env TMPDIR="$scratch" bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -eq 0 ]
+  [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -eq 0 ]
+
+  # An interrupt while the opener runs: the opener of this test's own install copy waits.
+  printf '#!/bin/bash\nif [ "$1" = escrow-open-bundle ]; then ls "$TEST_SKILL_DIR/run" > "$TEST_SKILL_DIR/seen"; sleep 30; fi\nexit 0\n' > "$SCRIPTS/remote-sync.sh"
+  set -m
+  bash "$SCRIPTS/remote.sh" escrow-install testteam > "$BATS_TEST_TMPDIR/out.txt" 2>&1 &
+  local pid=$!
+  local n=0
+  while [ ! -e "$TEST_SKILL_DIR/seen" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  [ -e "$TEST_SKILL_DIR/seen" ]
+  [ "$(grep -c 'escrow-key' "$TEST_SKILL_DIR/seen")" -eq 1 ]
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  set +m
+  n=0
+  while [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -ne 0 ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+  [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -eq 0 ]
+  [ "$(grep -c 'AGE-SECRET-KEY' "$BATS_TEST_TMPDIR/out.txt")" -eq 0 ]
 }
