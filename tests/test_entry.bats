@@ -111,7 +111,7 @@ STUB
   fetch_mode
   stub_update_command
   STUB_UPD_RC=3 STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
-  like "${lines[0]}" "agmsg here is too old for this server, and no newer agmsg is published yet*"
+  like "${lines[0]}" "agmsg here is too old for this server, and no newer release is published yet*"
   unlike "$output" "*Update with*"
   unlike "$output" "*install --update*"
 }

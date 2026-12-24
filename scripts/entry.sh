@@ -116,7 +116,7 @@ case "${ENTRY_STATE:-}" in
     if _agmsg_upd="$(bash "$SCRIPT_DIR/update-command.sh" --newer-only 2>/dev/null)" && [ -n "$_agmsg_upd" ]; then
       sentence="agmsg here is too old for this server. Update with: $_agmsg_upd"
     else
-      sentence="agmsg here is too old for this server, and no newer agmsg is published yet (or npm could not be read). Ask again later."
+      sentence="agmsg here is too old for this server, and no newer release is published yet (or npm could not be read). Ask again later."
     fi ;;
   revoked)
     sentence="$(approve_tail "This machine was removed from your agmsg cloud, so it cannot read mail.")" ;;
