@@ -68,6 +68,12 @@ jobs:
       - name: Verify derived files are in sync
         run: bash scripts/release/sync-version.sh --check
 
+      # The keys-only checker ships as one bundled file built from this tree's
+      # sources. A tag must not carry a bundle that differs from a rebuild, so
+      # this fails the run before anything is published.
+      - name: Verify the checker bundle matches its sources
+        run: bash tools/checker/check.sh
+
       # Release notes for a stable tag are the tag's own CHANGELOG.md section.
       # A release that arrives through an integration branch is one
       # `release: X.Y.Z` squash commit, which git-cliff skips, so notes built
