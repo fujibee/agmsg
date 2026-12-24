@@ -829,6 +829,20 @@ _wait_for_launches() {   # <at least>
   [ "$(_launches)" = 0 ]
 }
 
+@test "session start under agmsgd mode: while an update is restarting agmsgd (fresh marker) nothing is started; a stale marker is not believed" {
+  _session_start_fixture
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 3, set_by = 'x', set_at = '2020-01-01T00:00:00Z';"
+  date +%s > "$TEST_SKILL_DIR/run/agmsgd-updating"
+  run _session_start
+  [ "$status" -eq 0 ]
+  sleep 2
+  [ "$(_launches)" = 0 ]
+  echo $(( $(date +%s) - 600 )) > "$TEST_SKILL_DIR/run/agmsgd-updating"
+  run _session_start
+  _wait_for_launches 1
+  [ "$(_launches)" = 1 ]
+}
+
 @test "session start under agmsgd mode: once agmsgd is up again the record of an earlier failed start is cleared" {
   _session_start_fixture
   ( . "$SCRIPTS/lib/down-notice.sh"; AGMSG_DOWN_NOTICE_ROOT="$TEST_SKILL_DIR" down_notice_set agmsgd down "earlier failure" "x" )

@@ -89,7 +89,16 @@ agmsg_sync_autostart() {
     # No login service is registered. A start that fails leaves the down notice that `daemon
     # start` or this child records, and the next session start says so (below).
     if [ "$AGMSGD_HEALTH" = stopped ] && [ "$AGMSGD_DESIRED" != off ] && [ -f "$_root/scripts/daemon.sh" ]; then
-      local _gen _flag _row _by _age _ostate _opid _oage
+      local _gen _flag _row _by _age _ostate _opid _oage _upd=0 _now
+      # An update is stopping and restarting agmsgd right now (the marker it writes, believed for
+      # two minutes like the "stopped while enabled" warning): the update's own restart starts it,
+      # and a start here would move op_gen under it. A killed update cannot hold this for good.
+      if [ -f "$_root/run/agmsgd-updating" ]; then
+        IFS= read -r _upd < "$_root/run/agmsgd-updating" || _upd=0
+        case "$_upd" in ''|*[!0-9]*) _upd=0 ;; esac
+        _now="$(date +%s)" || _now=0
+        if [ "$_upd" -gt 0 ] && [ "$_now" -gt 0 ] && [ "$((_now - _upd))" -ge 0 ] && [ "$((_now - _upd))" -lt 120 ]; then return 0; fi
+      fi
       # One read: the generation, who wrote the intent last and how many seconds ago. A start by
       # `daemon start` less than 30 s ago is under way even if the owner has not claimed yet, so a
       # session opening in that gap does not start a second one.
