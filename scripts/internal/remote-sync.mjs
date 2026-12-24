@@ -3926,7 +3926,10 @@ export function unlistedReadMembers(capabilities, members, known) {
   return result.sort((a, b) => (a.member_id < b.member_id ? -1 : a.member_id > b.member_id ? 1 : 0));
 }
 
-export async function readStateCycle(config, limit, dependencies = {}) {
+// `roundCapabilities`: the capabilities the round trip that is calling this
+// already read (and validated). With it, this does not ask the server a second
+// time; without it (a caller on its own) it reads them itself.
+export async function readStateCycle(config, limit, dependencies = {}, roundCapabilities = null) {
   const driverCall = dependencies.driverCall ?? driver;
   const requestCall = dependencies.requestCall ?? request;
   const eventCall = dependencies.eventCall ?? event;
@@ -3937,7 +3940,7 @@ export async function readStateCycle(config, limit, dependencies = {}) {
     await eventCall("read-state.skipped", { reason: "driver-capability-not-advertised" });
     return;
   }
-  const initialCapabilities = await requestCall(config, "/v1/capabilities");
+  const initialCapabilities = roundCapabilities ?? await requestCall(config, "/v1/capabilities");
   validateCapabilities(config, initialCapabilities);
   const { capabilities, members } = await consistentReadStateContext(
     config, initialCapabilities, requestCall,
@@ -4545,7 +4548,14 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     cursor = page.next_after;
     if (!page.has_more) break;
   }
-  await readStateCycleCall(config, pullLimit, dependencies);
+  // The read-state round and the roster-snapshot check that follows it use what
+  // this round trip already read, not a second and third GET /v1/capabilities.
+  // The one re-read that guards against the server changing mid-round stays: the
+  // pull loop above asks again when a page runs past `current_seq`, and
+  // consistentReadStateContext asks again when the member list disagrees on
+  // `min_available_seq`. `pullCapabilities` is the freshest of those.
+  if (dependencies.roundCapabilities) dependencies.roundCapabilities.value = pullCapabilities;
+  await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what
   // the caller reads as "this cycle moved data". `checkpoint` arms or carries
   // the idle skip: non-null when this cycle ran an eligible `prepare` that
@@ -5464,7 +5474,7 @@ export async function repairRosterSnapshot(config, dependencies = {}) {
   const requestCall = dependencies.requestCall ?? request;
   const publicCall = dependencies.publicCall ?? requestPublic;
   const writeCall = dependencies.writeCall ?? writeRosterSnapshot;
-  const capabilities = await requestCall(config, "/v1/capabilities");
+  const capabilities = dependencies.capabilities ?? await requestCall(config, "/v1/capabilities");
   if (!Array.isArray(capabilities?.features) || !capabilities.features.includes("roster-snapshot")) {
     return { repaired: false, reason: "no-feature" };
   }
@@ -6561,7 +6571,8 @@ async function main() {
       return event(name, fields);
     };
     try {
-      const result = await cycle(config, { pushLimit: explicitCeiling ?? 100, pullLimit: explicitCeiling ?? 1000 }, { eventCall: tallyEvent });
+      const roundCapabilities = { value: null };
+      const result = await cycle(config, { pushLimit: explicitCeiling ?? 100, pullLimit: explicitCeiling ?? 1000 }, { eventCall: tallyEvent, roundCapabilities });
       const unsent = await unsentCount(config.local_team);
       // `more_waiting`: the push filled its batch, so messages beyond it were not
       // part of this round trip.
@@ -6573,7 +6584,7 @@ async function main() {
       await clearRefusal(config.local_team);
       // A member's round trip also mends a roster snapshot that has fallen behind.
       try {
-        const repair = await repairRosterSnapshot(config);
+        const repair = await repairRosterSnapshot(config, { capabilities: roundCapabilities.value ?? undefined });
         if (repair.repaired) await event("roster-snapshot.repaired", repair);
       } catch (repairError) {
         if (!roundTripExpired()) process.stderr.write(`${rosterRepairFailureLine(config.local_team, repairError)}\n`);

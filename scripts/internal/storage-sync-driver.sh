@@ -15,7 +15,7 @@
 #   14  the loaded storage driver has no such operation
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(_d="$0"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 export SKILL_DIR
 # shellcheck disable=SC1091

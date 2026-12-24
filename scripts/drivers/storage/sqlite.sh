@@ -126,7 +126,7 @@ _AGMSG_STORAGE_SCHEMA_REV=1
 
 storage_init() {
   local db; db="$(_sqlite_db "$1")"
-  mkdir -p "$(dirname "$db")" 2>/dev/null || true
+  mkdir -p "${db%/*}" 2>/dev/null || true
   # Fast path (#1001): a store already at the current schema revision needs
   # nothing from this function -- and the check is a READ, which WAL serves
   # even while another process holds the write lock. Without this, every
@@ -748,4 +748,4 @@ storage_compact() {
 # implementation separate from the local storage ABI so local-only callers do
 # not pay its jq/base64 dependency cost.
 # shellcheck disable=SC1090
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sqlite-sync.sh"
+. "$(_d="${BASH_SOURCE[0]}"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)/sqlite-sync.sh"

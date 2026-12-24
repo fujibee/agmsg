@@ -39,7 +39,7 @@ _AGMSG_INSTANCE_ID_SH=1
 # re-sourcing only resets the cheap, deterministic platform detection, not
 # any state that matters).
 # shellcheck disable=SC1091
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/compat.sh"
+. "$(_d="${BASH_SOURCE[0]}"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)/compat.sh"
 
 # Cross-platform pid liveness check, and the ONLY one any shipped script should
 # use. A bare `kill -0 "$pid" 2>/dev/null` is not a liveness check: it answers
