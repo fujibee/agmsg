@@ -1385,16 +1385,17 @@ _remote_escrow_send_epoch() {
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
   chmod 600 "$body"
-  if ! ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ); then
-    # A rotation seals every epoch 1..N. When this machine lacks an earlier one, its own bundle may
-    # hold it: fetch and import that once, then seal again; if it still does not, say so and stop.
-    if [ "$epoch" -gt 1 ] && _remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" >/dev/null 2>&1 \
-       && ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ); then
-      :
-    else
-      rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent. If this computer lacks an earlier epoch of the team key, another computer that holds every epoch can rotate." >&2; return 1
-    fi
+  # A rotation seals every epoch 1..N, so before sealing, an account-key team fetches this machine's
+  # own bundle and imports it (it may hold epochs this machine lacks). The body is then refused only
+  # if an epoch is still missing, and that is stated with its number.
+  if [ "$epoch" -gt 1 ] && [ "$(bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" --probe-v2 1 2>/dev/null)" = "v2" ]; then
+    _remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" >/dev/null 2>&1 || {
+      rm -f "$body" "$out"
+      echo "agmsg: could not fetch this computer's own copy of the team key history before rotating; the key was not sent. It stays queued here." >&2
+      return 1; }
   fi
+  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
+    rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
   # The body holds the private key, so it is only ever read by the file the
   # request sends; what is compared with the server's answer comes from a
   # separate call that returns the public half alone.

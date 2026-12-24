@@ -6737,7 +6737,7 @@ export async function buildEscrowBodyV2({ chain, epoch, identities, account, dev
 }
 
 // The v2 body for a team whose account has a key; null when it has none (today's body then).
-async function escrowEpochBodyV2(args, team, epoch) {
+async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
   const stored = await readConnectedBinding(team);
   // The account key and the device list are served by the api (app) host, not the data plane.
   const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
@@ -6747,6 +6747,7 @@ async function escrowEpochBodyV2(args, team, epoch) {
     server_instance_id: stored.server_instance_id };
   const account = await readAccountKey(binding, undefined, { splitHost: origin.split });
   if (account === null) return null;
+  if (probe) return "v2";
   const devices = await readTeamDevices(binding);
   const chain = await localSnapshotChain(team);
   const identities = {};
@@ -6798,7 +6799,11 @@ export async function escrowEpochBody(args) {
   }
   if (args.team !== undefined && args["team-id"] !== undefined) {
     // A team whose account has a key registers with the v2 body (no readable key in it).
-    const v2 = await escrowEpochBodyV2(args, requireName(args.team, "team"), epoch);
+    // --probe-v2 1: only say which body this team's account takes, so a rotation can fetch its own
+    // bundle before sealing (C6).
+    const probing = args["probe-v2"] !== undefined;
+    const v2 = await escrowEpochBodyV2(args, requireName(args.team, "team"), epoch, { probe: probing });
+    if (probing) { process.stdout.write(`${v2 === null ? "v1" : "v2"}\n`); return; }
     if (v2 !== null) { process.stdout.write(`${v2}\n`); return; }
   }
   const identityLines = (await readFile(resolve(identityPath), "utf8")).split("\n")
