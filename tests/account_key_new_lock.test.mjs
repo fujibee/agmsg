@@ -28,7 +28,7 @@ const orgId = "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6";
 const deviceId = "dev_abc123";
 
 // A minimal stand-in for the server: records the reset request, and answers the poll with a
-// scripted "pending" body once told to, with the binding computed from the SAME nonce the CLI
+// scripted "ready" body once told to, with the binding computed from the SAME nonce the CLI
 // sent (a real server would learn the nonce from nonce_sha256 only after the browser step; here
 // the test supplies the nonce the CLI used, to build a correctly-bound or deliberately wrong
 // answer on purpose).
@@ -50,7 +50,7 @@ function makeStub({ nonce, newVersion, newPub, wrongBinding = false, wrongNonceF
       const binding = wrongBinding
         ? "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         : rekeyBindHmac(bindNonce, { orgId, requestId, newVersion, newPub });
-      return { status: "pending", version: newVersion, new_pub: newPub, binding };
+      return { status: "ready", version: newVersion, new_pub: newPub, binding };
     },
     resetSeen: () => resetSeen,
   };
@@ -73,7 +73,7 @@ test("runNewLock: happy path signs the reset request, waits for the real binding
   assert.equal(result.shortCode, accountKeyShortCode("age1newkey"));
   assert.equal(shownCode, result.shortCode);
   assert.equal(openedLink.requestId, "req_fixed");
-  assert.equal(openedLink.nonceHex, nonce.toString("hex"));
+  assert.equal(openedLink.nonceB64url, nonce.toString("base64url"));
 
   const reset = stub.resetSeen();
   assert.ok(verifyResetRequest(device.publicPem, {
@@ -81,6 +81,8 @@ test("runNewLock: happy path signs the reset request, waits for the real binding
   }, reset.sig));
 
   assert.equal(stub.commits.length, 1);
+  assert.equal(stub.commits[0].version, 4);
+  assert.equal(stub.commits[0].new_pub, "age1newkey");
   assert.ok(verifyChangeCommit(device.publicPem, { orgId, oldVersion: 3, newVersion: 4, newPub: "age1newkey", deviceId }, stub.commits[0].sig));
 });
 
@@ -140,7 +142,7 @@ test("runNewLock: the default request id is 16 random bytes, hex-encoded (32 hex
       if (path.endsWith("/commit")) return { ok: true };
       return { ok: true };
     },
-    async getJson() { return { status: "pending", version: 4, new_pub: "age1newkey", binding: "x" }; },
+    async getJson() { return { status: "ready", version: 4, new_pub: "age1newkey", binding: "x" }; },
   };
   // Binding will not match (we didn't compute a real one), so this stops at binding_mismatch --
   // that's fine, the request id is captured before that point.
@@ -211,7 +213,7 @@ test("runNewLock: a transient poll failure (a dropped connection) is retried, no
       calls++;
       if (calls === 1) throw new Error("ECONNRESET");
       const binding = rekeyBindHmac(nonce, { orgId, requestId, newVersion, newPub });
-      return { status: "pending", version: newVersion, new_pub: newPub, binding };
+      return { status: "ready", version: newVersion, new_pub: newPub, binding };
     },
   };
   let waits = 0;
@@ -254,7 +256,7 @@ test("runNewLock: a version sent with the wrong type (a numeric string) is refus
   const stub = {
     commits: [],
     async postJson(path, body) { if (path.endsWith("/commit")) this.commits.push(body); return { ok: true }; },
-    async getJson() { return { status: "pending", version: "4", new_pub: newPub, binding }; },
+    async getJson() { return { status: "ready", version: "4", new_pub: newPub, binding }; },
   };
   await assert.rejects(
     runNewLock({

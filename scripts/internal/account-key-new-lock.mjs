@@ -4,8 +4,7 @@
 // has not first been checked against a value this device itself holds (the nonce it made, or
 // the version-plus-one rule). The CLI layer (TTY reading, opening a local browser, network
 // transport) is injected so this stays testable against a stub without a real terminal or HTTP
-// stack; see the companion CLI wiring for how production supplies them. The field names of the
-// server's pending/commit answers are provisional, pending the cloud side pinning them down.
+// stack; see the companion CLI wiring for how production supplies them.
 import { createHash, randomBytes } from "node:crypto";
 import {
   changeCommitText, checkRekeyBind, resetRequestText, signChangeCommit, signResetRequest,
@@ -30,8 +29,8 @@ export class NewLockRefused extends Error {
 
 // A poll answer naming one of these statuses is final: it stops the run at once, with no more
 // waiting out the ten minutes, because the server has already said this request will never
-// become "pending". Anything else not yet "pending" (a status this module does not recognize, or
-// a transient failure of the poll request itself) is treated as "not yet" and retried.
+// become "ready". Anything else not yet "ready" (the server's own "waiting", or a transient
+// failure of the poll request itself) is treated as "not yet" and retried.
 const FINAL_POLL_REFUSALS = {
   expired: "the request expired before the browser step was completed",
   replaced: "another device replaced this request",
@@ -71,7 +70,7 @@ export async function runNewLock(deps) {
     request_id: requestId, nonce_sha256: nonceSha256Hex, expires_at: expiresAtDecimal, sig: resetSig,
   });
 
-  await openLink({ requestId, nonceHex: nonce.toString("hex") });
+  await openLink({ requestId, nonceB64url: nonce.toString("base64url") });
 
   const deadline = now() + Math.ceil(pollTimeoutMs / 1000);
   let pending = null;
@@ -85,7 +84,7 @@ export async function runNewLock(deps) {
       await waitMs(pollIntervalMs);
       continue;
     }
-    if (answer && answer.status === "pending") { pending = answer; break; }
+    if (answer && answer.status === "ready") { pending = answer; break; }
     if (answer && Object.hasOwn(FINAL_POLL_REFUSALS, answer.status)) {
       throw new NewLockRefused(answer.status, FINAL_POLL_REFUSALS[answer.status]);
     }
@@ -113,7 +112,7 @@ export async function runNewLock(deps) {
 
   const commitFields = { orgId, oldVersion, newVersion, newPub, deviceId };
   const commitSig = signChangeCommit(signPem, commitFields);
-  await postJson(`/v1/account-key/rekey/${requestId}/commit`, { sig: commitSig });
+  await postJson(`/v1/account-key/rekey/${requestId}/commit`, { version: newVersion, new_pub: newPub, sig: commitSig });
 
   return { version: newVersion, pub: newPub, shortCode };
 }
