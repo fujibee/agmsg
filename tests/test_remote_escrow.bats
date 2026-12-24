@@ -1720,6 +1720,7 @@ account_server() {
   account_server 0
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
+  local posts
   posts="$(curl -sS "$ENDPOINT/_test/account-posts")"
   [ "$(printf '%s' "$posts" | jq '.posts | length')" -eq 1 ]
   [ "$(printf '%s' "$posts" | jq -r '.posts[0].v')" = 2 ]
@@ -1742,6 +1743,7 @@ account_server() {
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   lacks "$output" "devices_changed"
+  local posts
   posts="$(curl -sS "$ENDPOINT/_test/account-posts")"
   [ "$(printf '%s' "$posts" | jq '.posts | length')" -eq 2 ]
   [ "$(printf '%s' "$posts" | jq '.posts[0].device_copies | length')" -eq 1 ]
@@ -1868,7 +1870,7 @@ account_after_connect() {
 @test "account key: finishing an unfinished connect seals to the account key served now" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
-  local first second
+  local first posts
   first="$(node --input-type=module -e '
     import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
     const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), b = await jsGenerateIdentity(), e = await jsGenerateIdentity();
