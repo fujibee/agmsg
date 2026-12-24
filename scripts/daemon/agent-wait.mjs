@@ -7,8 +7,8 @@
 // and covered every page; a fetch that ended 13 never answers "nothing").
 //
 // What a wait adds, and nothing else:
-//   - one wait per member (team + member), in memory. A new wait, or a check that carries a
-//     session, for the same member ends the older one that has not answered yet with
+//   - one wait per member (team + member), in memory. A new wait that carries a session, or a
+//     check that carries one, for the same member ends the older one that has not answered yet with
 //     {"type":"ended","reason":"superseded"}. A check WITHOUT a session (a scheduled run)
 //     never ends a wait.
 //   - it ends when its connection closes, with nothing marked read and nothing
@@ -72,6 +72,13 @@ export function createWaitRegistry({
     return waits.size;
   }
 
+  // Is a wait open for this member right now? A check without a session that finds one open does
+  // not run: it gets {"type":"busy"}, prints nothing and marks nothing (the waiting conversation
+  // shows and marks the message).
+  function isWaiting(team, member) {
+    return waits.has(keyOf(team, member));
+  }
+
   async function onWait(msg, ctx) {
     const { team, member, timeout_ms: timeoutMs } = msg;
     if (typeof team !== "string" || team === "" || typeof member !== "string" || member === "") {
@@ -82,7 +89,12 @@ export function createWaitRegistry({
     }
     if (ctx.closed) return PENDING;
 
-    endOpen(team, member); // a new wait always replaces the older one
+    // A wait WITH a session (the person's conversation) replaces an older one. A wait without a
+    // session while another is open does not take its place: it gets busy, as a check would.
+    if (waits.has(keyOf(team, member))) {
+      if (typeof msg.session !== "string" || msg.session === "") return { type: "busy" };
+      endOpen(team, member);
+    }
 
     const key = keyOf(team, member);
     const startedAfter = isoNow();
@@ -134,5 +146,5 @@ export function createWaitRegistry({
     return PENDING;
   }
 
-  return { onWait, supersede, closeAll, size };
+  return { onWait, supersede, isWaiting, closeAll, size };
 }

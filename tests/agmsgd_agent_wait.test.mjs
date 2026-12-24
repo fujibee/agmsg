@@ -119,7 +119,7 @@ test("wait: a second wait for the same member ends the first, without touching o
   await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000 }, first.ctx);
   await reg.onWait({ team: "t", member: "other", timeout_ms: 60_000 }, other.ctx);
   assert.equal(reg.size(), 2);
-  await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000 }, second.ctx);
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000, session: "S2" }, second.ctx);
   assert.deepEqual(first.answers, [{ type: "ended", reason: "superseded" }]);
   assert.deepEqual(other.answers, [], "another member's wait is not touched");
   assert.equal(reg.size(), 2, "the new wait replaced the old one");
@@ -166,9 +166,13 @@ test("a scheduled check (no session) never ends the waiting conversation, and no
   reg.supersede("t", "m", { session: undefined });
   reg.supersede("t", "m", { session: "" });
   assert.equal(reg.size(), 1, "the waiting conversation is still there");
+  assert.equal(reg.isWaiting("t", "m"), true, "a session-less check can see that a wait is open, to answer busy");
+  assert.equal(reg.isWaiting("t", "other"), false);
+  assert.equal(reg.isWaiting("u", "m"), false);
   assert.deepEqual(conversation.answers, [], "it was not ended unseen");
   await until(() => conversation.answers.length === 1, "answer");
   assert.deepEqual(conversation.answers[0], MESSAGES, "it still gets the message when it comes");
+  assert.equal(reg.isWaiting("t", "m"), false, "and nothing is open after it answered");
   assert.deepEqual(marked, [], "the wait itself marks nothing read");
   // And the person typing again (a session) does end an open wait.
   const blocking = createWaitRegistry({
@@ -236,6 +240,40 @@ test("closeAll (agmsgd stopping) answers every open wait could_not_check, once",
   assert.equal(reg.size(), 0);
   reg.closeAll();
   assert.equal(a.answers.length, 1, "a second closeAll adds nothing");
+});
+
+test("a wait without a session does not take the place of an open wait: it gets busy", async () => {
+  const c = clock();
+  const reg = createWaitRegistry({
+    ...c,
+    pollMs: 1000,
+    check: (team, member, { signal }) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(NOTHING("x")), { once: true })),
+  });
+  const first = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000, session: "S1" }, first.ctx);
+  const r = await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000 }, fakeCtx().ctx);
+  assert.deepEqual(r, { type: "busy" });
+  assert.deepEqual(first.answers, [], "the open wait was not touched");
+  assert.equal(reg.size(), 1);
+  // With no wait open, a session-less wait simply starts.
+  reg.closeAll();
+  const lone = await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000 }, fakeCtx().ctx);
+  assert.equal(lone, PENDING);
+  reg.closeAll();
+});
+
+test("when the command ends, its connection closes and the wait is gone at once, so the next check works", async () => {
+  const c = clock();
+  const reg = createWaitRegistry({
+    ...c,
+    pollMs: 1000,
+    check: (team, member, { signal }) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(NOTHING("x")), { once: true })),
+  });
+  const w = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 600_000, session: "S1" }, w.ctx);
+  assert.equal(reg.isWaiting("t", "m"), true);
+  w.ctx.close();
+  assert.equal(reg.isWaiting("t", "m"), false, "a scheduled check no longer gets busy");
 });
 
 test("wait: the length comes from the caller only; a missing or silly one is an error, no default", async () => {
