@@ -147,6 +147,23 @@ describeDatabase("read-mark guard on the read-state commit", () => {
     // Right arguments, wrong answer shape: a single value, and a set of another type.
     await pool.query("CREATE FUNCTION guard_scalar(t uuid, d uuid, m uuid[], c bigint[]) RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid'");
     await pool.query("CREATE FUNCTION guard_text_set(t uuid, d uuid, m uuid[], c bigint[]) RETURNS SETOF text LANGUAGE sql AS 'SELECT NULL::text WHERE false'");
+    // A role that may not execute it: a separate role without EXECUTE sees the refusal.
+    const role = "guard_no_exec_" + schema.slice(-8);
+    await pool.query(`CREATE ROLE ${role} NOLOGIN`);
+    try {
+      await pool.query("REVOKE EXECUTE ON FUNCTION guard_stale(uuid, uuid, uuid[], bigint[]) FROM PUBLIC");
+      await pool.query(`GRANT USAGE ON SCHEMA ${schema} TO ${role}`);
+      const limited = { query: async (text: string, values?: unknown[]) => {
+        const client = await pool.connect();
+        try { await client.query(`SET ROLE ${role}`); return await client.query(text, values as unknown[]); }
+        finally { await client.query("RESET ROLE"); client.release(); }
+      } };
+      await expect(assertGuardFunction(limited as never, "guard_stale")).rejects.toThrow(/may not execute/);
+    } finally {
+      await pool.query("GRANT EXECUTE ON FUNCTION guard_stale(uuid, uuid, uuid[], bigint[]) TO PUBLIC");
+      await pool.query(`REVOKE USAGE ON SCHEMA ${schema} FROM ${role}`);
+      await pool.query(`DROP ROLE ${role}`);
+    }
     await expect(assertGuardFunction(pool, "guard_scalar")).rejects.toThrow(/set of uuid/);
     await expect(assertGuardFunction(pool, "guard_text_set")).rejects.toThrow(/set of uuid/);
   });

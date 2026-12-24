@@ -82,13 +82,14 @@ export async function staleMarkMembers(
 // setting. Otherwise every read-state sync that carries the header would fail
 // with a 500.
 export async function assertGuardFunction(
-  pool: { query: (text: string, values?: unknown[]) => Promise<{ rows: Array<{ found: boolean; returns_uuid_set: boolean | null }> }> },
+  pool: { query: (text: string, values?: unknown[]) => Promise<{ rows: Array<{ found: boolean; returns_uuid_set: boolean | null; can_execute: boolean | null }> }> },
   guardFunction: string | null,
 ): Promise<void> {
   if (guardFunction === null) return;
   const signature = `${guardFunction}(uuid, uuid, uuid[], bigint[])`;
   const result = await pool.query(
-    `SELECT p.oid IS NOT NULL AS found, (p.proretset AND p.prorettype = 'uuid'::regtype) AS returns_uuid_set
+    `SELECT p.oid IS NOT NULL AS found, (p.proretset AND p.prorettype = 'uuid'::regtype) AS returns_uuid_set,
+           has_function_privilege(current_user, p.oid, 'EXECUTE') AS can_execute
        FROM (SELECT to_regprocedure($1)::oid AS oid) r
        LEFT JOIN pg_proc p ON p.oid = r.oid`,
     [signature],
@@ -102,5 +103,10 @@ export async function assertGuardFunction(
   if (row.returns_uuid_set !== true) {
     throw new Error(
       `READ_MARK_GUARD_FN names ${guardFunction}, which must return a set of uuid (the members whose marks are stale).`);
+  }
+  if (row.can_execute !== true) {
+    throw new Error(
+      `READ_MARK_GUARD_FN names ${guardFunction}, which the database role this server connects as may not execute. ` +
+      "Grant EXECUTE on it to that role, or unset READ_MARK_GUARD_FN.");
   }
 }
