@@ -5025,6 +5025,137 @@ test("pull bootstrap seeds from a roster snapshot, then applies only mutations a
   assert.equal(pageCall[0].projection.name, "carol");
 });
 
+// `--sync fetch` starts from max(snapshot sequence, retention floor), never
+// from this member's own read position, so a message sent before the
+// snapshot was rewritten but after this member last read can otherwise be
+// skipped forever. This fixture is the `historyPage` world() shape
+// from remote_sync_history.test.mjs, grown a `/v1/read-state/sync` fake and
+// a tiny stateful driver so it can answer `history-bound` honestly across
+// more than one `historyPage` call.
+function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier }) {
+  const state = { marker: null, readApplyCalls: [], messagePaths: [] };
+  const message = (seq) => ({ server_seq: String(seq), id: `550e8400-e29b-41d4-a716-${String(seq).padStart(12, "0")}`,
+    server_received_at: "2026-12-20T00:00:00.000000Z", envelope: { v: 1, cipher: "none", key_id: null, blob: "x" } });
+  const deps = {
+    healthCall: async () => ({ server_instance_id: serverId, team_id: teamId }),
+    requestCall: async (_cfg, path, init = {}) => {
+      if (path === "/v1/read-state/sync") {
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+          min_available_seq: String(floor), current_seq: "20",
+          items: frontier === null ? [] : [{ kind: "frontier", member_id: memberId, server_seq: String(frontier) }],
+          has_more: false, next_page_after: null };
+      }
+      if (path === "/v1/capabilities") {
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1, team_name: "n",
+          min_available_seq: String(floor), current_seq: "20", next_sequence_boundary: "21",
+          accepted_envelope_versions: [1], write_allowed_ciphers: ["none"], policy_revision: "0",
+          effective_from_seq: "1", max_blob_bytes: "1048576",
+          policy_history: [{ policy_revision: "0", effective_from_seq: "1",
+            accepted_envelope_versions: [1], write_allowed_ciphers: ["none"] }] };
+      }
+      state.messagePaths.push(path);
+      const [, after, limit] = path.match(/after=(\d+)&limit=(\d+)/);
+      const messages = [];
+      for (let seq = Number(after) + 1; messages.length < Number(limit); seq += 1) messages.push(message(seq));
+      return { next_after: messages.at(-1).server_seq, has_more: true, messages };
+    },
+    evaluateCall: async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0",
+      projection: { body: "b", from_agent: "a", to_agent: "b", created_at: "2026-12-20T00:00:00.000000Z" } }),
+    logApplyCall: async () => {},
+    eventCall: async () => {},
+    localMemberIdsCall: async () => ({ ids: new Set([memberId]), left: new Set(), names: new Map([[memberId, "agentA"]]) }),
+    driverCall: async (operation, _cfg, input) => {
+      if (operation === "history-bound") {
+        return [{ type: "sync_history_bound", transport_cursor: "20",
+          held_low: state.marker === null ? null : String(state.marker), held_low_at: null,
+          marker: state.marker === null ? null : String(state.marker) }];
+      }
+      if (operation === "read-apply") { state.readApplyCalls.push(input); return []; }
+      if (operation === "apply") {
+        const last = input.at(-1);
+        if (last?.type === "sync_pull_cursor" && last.history_low !== undefined) {
+          state.marker = Number(last.history_low);
+        }
+        return [{ type: "sync_apply_result" }];
+      }
+      throw new Error(`unexpected ${operation}`);
+    },
+    rosterDriverCall: async () => [{ type: "roster_sync_apply_outcome", status: "imported" }],
+  };
+  return { state, deps };
+}
+
+test("pull bootstrap in fetch mode walks back to this member's own read position, not just the snapshot start", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 15 });
+  // A small page limit on purpose: the gap (16..20) fits in one page at the
+  // default, and this test exists to prove the walk STOPS once it reaches
+  // the read position rather than needing to -- it must take more than one
+  // historyPage call to show that.
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 3 }, {
+    ...deps,
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  // Covered down to the member's own read position (15): the page whose
+  // `from` reaches 16 or below is the last one fetched -- walking any
+  // further, all the way to the floor (0), would be needless.
+  assert.ok(state.marker !== null && state.marker <= 15);
+  assert.ok(state.messagePaths.length >= 2, "a small page limit must take more than one page to close this gap");
+  // The member's own frontier travelled into local storage too (B2/B3's
+  // read-apply), so a message already read before the wipe is not shown as
+  // new once it is fetched back.
+  const appliedFrontier = state.readApplyCalls.flat().find((r) => r.type === "sync_read_frontier");
+  assert.equal(appliedFrontier?.server_seq, "15");
+});
+
+test("pull bootstrap in fetch mode says when this member's read position is below retention, and does not try to fetch below the floor", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  // This member has no read state on the server at all (frontier: null --
+  // read nothing yet, defaults to 0), and retention has already cut
+  // everything at or before 10: the gap below 10 is gone and cannot be
+  // fetched. (The server's own read-state response can never itself report
+  // a frontier below its floor -- that is enforced on this client by
+  // `validateReadStatePage` -- so "has read less than is retained" shows up
+  // as no-frontier-yet against a floor that has since moved, not as a
+  // frontier value below it.)
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 10, frontier: null });
+  const stderr = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (text) => { stderr.push(text); return true; };
+  try {
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+      ...deps,
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "10", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_cfg, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+        throw new Error(`unexpected public call ${path}`);
+      },
+    });
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.ok(stderr.some((line) => line.includes("below what the server still retains")), stderr.join(""));
+  // Clamped to the floor (10): nothing below it was asked for.
+  assert.ok(state.marker === null || state.marker >= 10);
+  assert.ok(state.messagePaths.every((path) => !/after=[0-9]/.test(path) || Number(path.match(/after=(\d+)/)[1]) >= 10));
+});
+
 test("pull bootstrap seeds from a roster snapshot even when retention has cut the mutation that is already in it", async () => {
   // min_available_seq "6" is AFTER the snapshot's own sequence "5" -- the
   // server has already dropped everything at or before 5, so a plain replay

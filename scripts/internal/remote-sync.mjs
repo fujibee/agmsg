@@ -5614,6 +5614,89 @@ export async function withSnapshotIdentity(blob, bundlePath, use) {
 // of a sequence, not an event that happened at a moment.
 const SEEDED_ROSTER_OCCURRED_AT = "1970-01-01T00:00:00.000000Z";
 
+// This install's local members' current read state from the server, read
+// only (no update is pushed -- a fresh or emptied store has generated none
+// yet) and applied to local storage with the same record shapes
+// `readStateCycle` writes, so a message in the gap this walks back over is
+// marked read, not surfaced as new, when it was already read by frontier or
+// by an exact out-of-order mark before the wipe. Scoped to `memberIds`
+// (never the whole roster) and paginated the same way, with the same
+// bounded-stream guard.
+//
+// Returns the LOWEST frontier among `memberIds` (a member with no read
+// state yet has read nothing: 0n), or null when there is nothing to check.
+async function committedReadPosition(config, memberIds, pageLimit, dependencies = {}) {
+  const requestCall = dependencies.requestCall ?? request;
+  const driverCall = dependencies.driverCall ?? driver;
+  if (memberIds.size === 0) return null;
+  const frontiers = new Map();
+  let pageAfter = null;
+  let pageCount = 0;
+  for (;;) {
+    const page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ updates: [], page_after: pageAfter, page_limit: pageLimit }) });
+    validateReadStatePage(config, page, pageLimit, pageAfter);
+    const records = [{ type: "sync_read_snapshot",
+      min_available_seq: page.min_available_seq, current_seq: page.current_seq },
+    ...page.items.filter((item) => memberIds.has(item.member_id)).map((item) => item.kind === "frontier" ?
+      { type: "sync_read_frontier", member_id: item.member_id, server_seq: item.server_seq } :
+      { type: "sync_read_exact", member_id: item.member_id, wire_id: item.wire_id })];
+    await driverCall("read-apply", config, records);
+    for (const item of page.items) {
+      if (item.kind === "frontier" && memberIds.has(item.member_id)) {
+        frontiers.set(item.member_id, BigInt(item.server_seq));
+      }
+    }
+    pageCount += 1;
+    if (pageCount > 65_536) throw new Error("read-state pagination exceeded the bounded stream size");
+    if (!page.has_more) break;
+    pageAfter = page.next_page_after;
+  }
+  let lowest = null;
+  for (const id of memberIds) {
+    const value = frontiers.get(id) ?? 0n;
+    if (lowest === null || value < lowest) lowest = value;
+  }
+  return lowest;
+}
+
+// After `--sync fetch` starts from now, walk back with the existing
+// older-page path (`historyPage`) until every page down to `readPosition` is
+// fetched, or the server's retention floor is reached first. `historyPage`
+// already stops at the floor on its own (it is the same path `history
+// --before` uses), so this only adds an upper stop once the gap it exists
+// to close is closed -- it is never asked to walk further than that.
+//
+// Bounded: a server that never lets `from` reach `readPosition` (a bug, or a
+// floor that moved between calls) must not hang this pull forever. Hitting
+// the bound is "incomplete", not a failure -- the pull still has everything
+// from now on, which is the one guarantee `--sync fetch` makes; it says so
+// and continues rather than throwing.
+async function fetchDownToReadPosition(config, readPosition, pageLimit, dependencies = {}) {
+  const historyPageCall = dependencies.historyPageCall ?? historyPage;
+  const MAX_PAGES = 100_000;
+  for (let pages = 0; pages < MAX_PAGES; pages += 1) {
+    let result;
+    try {
+      result = await historyPageCall(config, { pageLimit }, dependencies);
+    } catch (error) {
+      process.stderr.write(
+        `agmsg: could not fetch an older page toward this member's read position (${error.message}); ` +
+        "stopping here -- the gap between now and that position is incomplete.\n");
+      return;
+    }
+    if (result.outcome === "complete" || result.outcome === "floor") return;
+    // outcome === "fetched": stop once this page's lowest sequence reaches at
+    // or below readPosition -- everything above it is covered -- or once the
+    // server says there is nothing more to fetch even though it has not.
+    if (BigInt(result.from) <= readPosition + 1n || !result.more) return;
+  }
+  process.stderr.write(
+    "agmsg: --sync fetch could not walk all the way back to this member's read position within a bounded " +
+    "number of pages; stopping here -- the gap between now and that position is incomplete.\n");
+}
+
 async function applySeededRoster(config, opened, rosterDriverCall) {
   const { seedSequence, members } = opened;
   const occurredAt = SEEDED_ROSTER_OCCURRED_AT;
@@ -5798,6 +5881,43 @@ export async function pullBootstrap(args, dependencies = {}) {
       `agmsg: --sync fetch starts from now: messages after ${startCursor} are fetched later; ` +
       "older history is not pulled.\n");
     cursor = startCursor;
+
+    // A fresh or emptied store starting from now can skip a message sent
+    // just before the roster snapshot above was rewritten: `fetchStart` is
+    // max(snapshot sequence, retention floor), not this member's own read
+    // position, and the snapshot can be rewritten after a message this
+    // member was already sent but never fetched. Close that gap against the
+    // server's own record of what this member has read, never against a
+    // local file -- the store that would hold one is exactly what is
+    // fresh or emptied here.
+    const known = await (dependencies.localMemberIdsCall ?? localMemberIds)(config);
+    const memberIds = known
+      ? new Set([...known.ids].filter((id) => !known.left.has(id)))
+      : new Set();
+    if (memberIds.size > 0) {
+      let readPosition = null;
+      try {
+        readPosition = await (dependencies.committedReadPositionCall ?? committedReadPosition)(
+          config, memberIds, Math.min(limit, 1000), dependencies);
+      } catch (error) {
+        process.stderr.write(
+          `agmsg: could not check this member's read position before starting from now (${error.message}); ` +
+          "starting from now without it.\n");
+      }
+      if (readPosition !== null && readPosition < fetchStart) {
+        const floor = BigInt(teamSnapshot.min_available_seq ?? "0");
+        if (readPosition < floor) {
+          process.stderr.write(
+            `agmsg: this member's read position (${readPosition}) is below what the server still retains ` +
+            `(${floor}); the messages between them cannot be fetched.\n`);
+          readPosition = floor;
+        }
+        if (readPosition < fetchStart) {
+          await (dependencies.fetchDownToReadPositionCall ?? fetchDownToReadPosition)(
+            config, readPosition, Math.min(limit, 1000), dependencies);
+        }
+      }
+    }
   }
   for (; fetchStart === null;) {
     // The cursor is the SERVER's value, and this path does not put it through
