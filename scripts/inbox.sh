@@ -131,7 +131,7 @@ _agmsg_wait_for_message() {
       esac
       return 0 ;;
     server_synced)
-      echo "agmsg: waiting for a message is not available for a team that syncs from a server yet; this is the ordinary check."
+      echo "agmsg: update agmsg on this machine to wait for messages from the server; this is the ordinary check."
       return 1 ;;
     nothing)
       # A nothing that a later round could not confirm: say how old the server check is.
