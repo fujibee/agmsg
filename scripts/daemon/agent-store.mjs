@@ -7,10 +7,21 @@
 // kind; neither caller is allowed to read that as "there was nothing there".
 import { readStorageDriver, messageStorePath } from "./channels/codex-queue-store.mjs";
 
+// Same shape deliver.mjs's own TEAM_RE enforces, reused so `check`/`shown`
+// refuse a `../x`-style team the same way deliver already does, rather than
+// letting join(teamsDir, team, "config.json") resolve outside the teams
+// directory.
+export const TEAM_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function validTeamName(team) {
+  return typeof team === "string" && TEAM_RE.test(team) && !team.startsWith(".");
+}
+
 // Returns {ok: true, path} or {ok: false, reason} -- never throws. `reason`
 // already reads as a full sentence naming the team, ready to drop into
 // either caller's own typed response as-is.
 export function resolveSqliteMessageStorePath({ team, storageDir, readTeamConfig, readDriver = readStorageDriver }) {
+  if (!validTeamName(team)) return { ok: false, reason: "invalid team" };
   let teamConfig, configPath;
   try {
     ({ teamConfig, configPath } = readTeamConfig(team));

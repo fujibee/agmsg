@@ -43,7 +43,7 @@ test("shown: marking an event-log message read removes it from check's next unre
     assert.equal(before.type, "messages");
 
     const result = await shown("agmsg", "cc2", ["m1"]);
-    assert.deepEqual(result, { type: "shown_ok" });
+    assert.deepEqual(result, { type: "shown_ok", here: 1, server: 0 });
 
     const after = await check("agmsg", "cc2", {});
     assert.equal(after.type, "nothing");
@@ -62,8 +62,10 @@ test("shown: marking the same id twice is a no-op the second time, not a duplica
     db.close();
 
     const { shown } = handlersFor(storageDir, "agmsg");
-    await shown("agmsg", "cc2", ["m1"]);
-    await shown("agmsg", "cc2", ["m1"]);
+    const first = await shown("agmsg", "cc2", ["m1"]);
+    const second = await shown("agmsg", "cc2", ["m1"]);
+    assert.equal(first.here, 1);
+    assert.equal(second.here, 0);
 
     const countDb = new DatabaseSync(join(storageDir, "messages.db"), { readOnly: true });
     const count = countDb.prepare("SELECT COUNT(*) AS n FROM events WHERE type='message_read' AND msg_id='m1'").get().n;
@@ -86,7 +88,7 @@ test("shown: also mirrors read_at on the legacy row through the legacy_id corres
 
     const { shown } = handlersFor(storageDir, "agmsg");
     const result = await shown("agmsg", "cc2", ["ev-7"]);
-    assert.deepEqual(result, { type: "shown_ok" });
+    assert.deepEqual(result, { type: "shown_ok", here: 1, server: 0 });
 
     const checkDb = new DatabaseSync(join(storageDir, "messages.db"), { readOnly: true });
     const readAt = checkDb.prepare("SELECT read_at FROM messages WHERE id=7").get().read_at;
@@ -103,7 +105,7 @@ test("shown: no message store at all is a no-op success, not an error", async ()
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     const { shown } = handlersFor(storageDir, "agmsg");
     const result = await shown("agmsg", "cc2", ["m1"]);
-    assert.deepEqual(result, { type: "shown_ok" });
+    assert.deepEqual(result, { type: "shown_ok", here: 0, server: 0 });
   } finally {
     rmSync(storageDir, { recursive: true, force: true });
   }

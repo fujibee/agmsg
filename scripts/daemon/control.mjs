@@ -198,7 +198,18 @@ export function createControlServer(socketPath, handlers) {
         let responded = false;
         const ctx = {
           get closed() { return closing; },
-          onClose: (fn) => { onConnectionClose.push(fn); },
+          // Returns a deregister function so a handler whose own wait ends
+          // (answered, or superseded) can drop its callback immediately,
+          // rather than leaving it in this array for the rest of the
+          // connection's life -- a long-lived agent connection that runs
+          // many waits in turn would otherwise grow this unboundedly.
+          onClose: (fn) => {
+            onConnectionClose.push(fn);
+            return () => {
+              const at = onConnectionClose.indexOf(fn);
+              if (at !== -1) onConnectionClose.splice(at, 1);
+            };
+          },
           respond: (obj) => {
             if (responded || closing) return;
             responded = true;

@@ -25,6 +25,8 @@ function isoNow() {
   return new Date().toISOString();
 }
 
+// Returns the count of ids newly marked (the response's `here`) -- an id
+// already read by an earlier `shown` counts as 0, same as doing nothing.
 function markRead(db, team, member, ids) {
   const at = isoNow();
   const insertEvent = db.prepare(`
@@ -37,10 +39,12 @@ function markRead(db, team, member, ids) {
     WHERE read_at IS NULL
       AND id = (SELECT e.legacy_id FROM events e WHERE e.type='message_sent' AND e.team=? AND e.id=? AND e.legacy_id IS NOT NULL)
   `);
+  let here = 0;
   db.exec("BEGIN;");
   try {
     for (const id of ids) {
-      insertEvent.run(randomUUID(), team, member, id, at, team, member, id);
+      const result = insertEvent.run(randomUUID(), team, member, id, at, team, member, id);
+      if (Number(result.changes) > 0) here += 1;
       updateLegacy.run(at, team, id);
     }
     db.exec("COMMIT;");
@@ -48,6 +52,7 @@ function markRead(db, team, member, ids) {
     try { db.exec("ROLLBACK;"); } catch { /* keep the observation error */ }
     throw error;
   }
+  return here;
 }
 
 // `storageDir`/`readTeamConfig`/`readDriver` match createCheckHandler's own
@@ -57,7 +62,10 @@ export function createShownHandler({ storageDir, readTeamConfig, readDriver }) {
   return async function shown(team, member, ids) {
     const resolved = resolveSqliteMessageStorePath({ team, storageDir, readTeamConfig, readDriver });
     if (!resolved.ok) return { type: "error", reason: resolved.reason };
-    if (!existsSync(resolved.path)) return { type: "shown_ok" }; // nothing was ever sent; nothing to mark
+    // "server": there is no server mirror of a read mark here yet (sqlite-only,
+    // no sync-engine hookup for this request) -- always 0 until that lands, not
+    // a guess at what synced.
+    if (!existsSync(resolved.path)) return { type: "shown_ok", here: 0, server: 0 };
     let writable;
     try {
       writable = new DatabaseSync(resolved.path);
@@ -66,8 +74,8 @@ export function createShownHandler({ storageDir, readTeamConfig, readDriver }) {
       return { type: "error", reason: `could not open ${team}'s message store for writing: ${error.message}` };
     }
     try {
-      markRead(writable, team, member, ids);
-      return { type: "shown_ok" };
+      const here = markRead(writable, team, member, ids);
+      return { type: "shown_ok", here, server: 0 };
     } catch (error) {
       return { type: "error", reason: `could not mark ${team}'s message store read: ${error.message}` };
     } finally {
@@ -77,6 +85,10 @@ export function createShownHandler({ storageDir, readTeamConfig, readDriver }) {
 }
 
 // The `requests.shown` handler: validates the request and calls `shown`.
+// `delivery` (the opaque token `check`/`wait` handed back with the batch) is
+// accepted per the wire contract but not yet checked against anything --
+// there is nothing here that could reject a stale one correctly, so taking
+// it and ignoring it is honest; rejecting it would not be.
 export function createShownRequestHandler({ shown }) {
   return async function onShown(msg) {
     const { team, member, ids } = msg;
