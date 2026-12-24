@@ -25,7 +25,8 @@
 // cancellation. Accepted and ignored, not wired to anything that would make
 // an aborted read look like "nothing".
 
-import { readStorageDriver, messageStorePath, openMessageStore } from "./channels/codex-queue-store.mjs";
+import { readStorageDriver, openMessageStore } from "./channels/codex-queue-store.mjs";
+import { resolveSqliteMessageStorePath } from "./agent-store.mjs";
 
 function bad(reason) {
   return { type: "error", reason };
@@ -83,30 +84,9 @@ function readUnreadMessages(db, team, member) {
 // fixture tree without constructing a real install.
 export function createCheckHandler({ storageDir, readTeamConfig, readDriver = readStorageDriver }) {
   return async function check(team, member, _opts = {}) {
-    let teamConfig, configPath;
-    try {
-      ({ teamConfig, configPath } = readTeamConfig(team));
-    } catch (error) {
-      return { type: "could_not_check", reason: `could not read ${team}'s config: ${error.message}`, last_checked_at: isoNow() };
-    }
-    let driver;
-    try {
-      driver = readDriver(configPath);
-    } catch (error) {
-      return { type: "could_not_check", reason: `could not read ${team}'s storage config: ${error.message}`, last_checked_at: isoNow() };
-    }
-    if (driver.state !== "ok") {
-      return { type: "could_not_check", reason: `could not read ${team}'s storage config: ${driver.reason}`, last_checked_at: isoNow() };
-    }
-    if (driver.driver !== "sqlite") {
-      return { type: "could_not_check", reason: `${team}'s storage is ${driver.driver}, not yet supported by check`, last_checked_at: isoNow() };
-    }
-    let path;
-    try {
-      path = messageStorePath({ storageDir, team, teamConfig });
-    } catch (error) {
-      return { type: "could_not_check", reason: `could not place ${team}'s message store: ${error.message}`, last_checked_at: isoNow() };
-    }
+    const resolved = resolveSqliteMessageStorePath({ team, storageDir, readTeamConfig, readDriver });
+    if (!resolved.ok) return { type: "could_not_check", reason: resolved.reason, last_checked_at: isoNow() };
+    const path = resolved.path;
     let db;
     try {
       db = openMessageStore(path);
