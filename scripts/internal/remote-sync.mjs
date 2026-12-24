@@ -5630,20 +5630,28 @@ const SEEDED_ROSTER_OCCURRED_AT = "1970-01-01T00:00:00.000000Z";
 // the wipe. Scoped to `memberIds` (never the whole roster) and paginated the
 // same way, with the same bounded-stream guard.
 //
-// Returns the LOWEST frontier among the members of `memberIds` that HAVE
-// one, or null when none of them do. A member with no frontier at all has
-// most likely just joined -- nothing was ever read, because there was
-// nothing of theirs to read yet -- not "has read nothing, ever": treating
-// that as 0 would walk every brand-new member's first connect all the way
-// back through full retained history. No frontier means no walk, for that
-// member; it never pulls the others' walk down with it.
-async function committedReadPosition(config, memberIds, known, pageLimit, dependencies = {}) {
+// Returns the LOWEST frontier among the members of `memberIds` that are
+// trusted to have one, or null when none are. Only a member already in
+// `seededMemberIds` -- the roster the snapshot just seeded, i.e. a member
+// that already existed in the team's roster at the moment this install
+// pulled it -- has its server frontier trusted, floor included. The server
+// cannot otherwise tell "never read" from "read everything through the
+// floor": a listed member with no recorded read gets a frontier SYNTHESIZED
+// at the floor (measured against the reference server's own query --
+// GREATEST(COALESCE(frontier, 0), floor) -- for every listed member, not
+// only ones with a real row), indistinguishable on the wire from a member
+// who genuinely read that far. A member this install did not just pull as
+// part of an existing roster has nothing to walk back for regardless of
+// what the server reports; stage 2 is expected to return explicit presence
+// and remove the need for this distinction at all.
+async function committedReadPosition(config, memberIds, known, seededMemberIds, pageLimit, dependencies = {}) {
   const requestCall = dependencies.requestCall ?? request;
   const driverCall = dependencies.driverCall ?? driver;
   const rosterSequencesCall = dependencies.rosterSequencesCall ?? rosterSequencesFor;
   const consistentReadStateContextCall =
     dependencies.consistentReadStateContextCall ?? consistentReadStateContext;
-  if (memberIds.size === 0) return null;
+  const walkable = new Set([...memberIds].filter((id) => seededMemberIds.has(id)));
+  if (walkable.size === 0) return null;
 
   const driverCapabilities = await driverCall("capabilities", config, []);
   if (!stage2ReadStateSupported(driverCapabilities)) return null;
@@ -5655,7 +5663,7 @@ async function committedReadPosition(config, memberIds, known, pageLimit, depend
   const unlisted = unlistedReadMembers(capabilities, members, known);
   const askUnlisted = Array.isArray(capabilities?.features) &&
     capabilities.features.includes("unlisted-member-read-state");
-  const readMembers = [...members, ...unlisted].filter((member) => memberIds.has(member.member_id));
+  const readMembers = [...members, ...unlisted].filter((member) => walkable.has(member.member_id));
   if (readMembers.length === 0) return null;
   const readMemberIds = new Set(readMembers.map((member) => member.member_id));
 
@@ -5693,7 +5701,7 @@ async function committedReadPosition(config, memberIds, known, pageLimit, depend
     pageAfter = page.next_page_after;
   }
   let lowest = null;
-  for (const id of memberIds) {
+  for (const id of walkable) {
     const value = frontiers.get(id);
     if (value === undefined) continue;
     if (lowest === null || value < lowest) lowest = value;
@@ -5846,6 +5854,7 @@ export async function pullBootstrap(args, dependencies = {}) {
   // an empty team -- or (a) above): every roster mutation in the stream
   // applies exactly as it does today.
   let seedSequence = null;
+  let seededMemberIds = new Set();
   // Lenient on purpose, unlike `sequence()`'s hard throw: a malformed
   // min_available_seq is an existing, unrelated display-safety case (the
   // cursor is shown as a placeholder, not trusted), and must not turn into
@@ -5898,6 +5907,20 @@ export async function pullBootstrap(args, dependencies = {}) {
           `the roster snapshot was read and verified, but could not be written locally (${error.message}); ` +
           `nothing further was done. Rerun: ${pullRerunCommand(args, serverUrl)}`);
       }
+      // Members already in the team's roster at the moment this install
+      // pulled it, per the snapshot just seeded -- not members this install
+      // creates afterwards by its own join. The two are indistinguishable in
+      // the server's read-state response alone: a member with no recorded
+      // read gets a frontier synthesized AT THE FLOOR, the same value a
+      // member who genuinely read everything through the floor would show
+      // (measured against the reference server's own query, GREATEST(
+      // COALESCE(frontier, 0), floor)). Stage 2 is expected to return
+      // explicit presence instead; until then, this is what this install
+      // itself can tell -- a member it just pulled INTO an existing roster
+      // did not read anything yet that this bootstrap knows of walking back
+      // for, so only a member from the seeded roster has its frontier
+      // trusted, floor included.
+      seededMemberIds = new Set(opened.members.map((member) => member.member_id));
       await eventCall("pull.bootstrap.roster_snapshot_seeded", {
         sequence: String(seedSequence), epoch: opened.epoch,
       });
@@ -5946,7 +5969,7 @@ export async function pullBootstrap(args, dependencies = {}) {
       let readPosition = null;
       try {
         readPosition = await (dependencies.committedReadPositionCall ?? committedReadPosition)(
-          config, memberIds, known, Math.min(limit, 1000), dependencies);
+          config, memberIds, known, seededMemberIds, Math.min(limit, 1000), dependencies);
       } catch (error) {
         process.stderr.write(
           `agmsg: could not check this member's read position before starting from now (${error.message}); ` +

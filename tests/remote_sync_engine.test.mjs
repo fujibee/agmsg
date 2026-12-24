@@ -5049,10 +5049,16 @@ function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier, listed
         // caller negotiated `include_unlisted_members` -- exactly the
         // capability check `unlistedReadMembers`/`askUnlisted` exist for.
         const answerable = listed || body.include_unlisted_members === true;
+        // Matches the real reference server's own query (server/src/storage.ts):
+        // GREATEST(COALESCE(f.server_seq, 0), floor) -- a LISTED member with
+        // no real read_frontiers row still gets a frontier item, synthesized
+        // at the floor, indistinguishable on the wire from one who read that
+        // far for real. `frontier: null` means no real row; the server still
+        // answers with the floor, never with no item at all.
+        const effective = Math.max(frontier ?? 0, floor);
         return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
           min_available_seq: String(floor), current_seq: "20",
-          items: (frontier === null || !answerable) ? [] :
-            [{ kind: "frontier", member_id: memberId, server_seq: String(frontier) }],
+          items: answerable ? [{ kind: "frontier", member_id: memberId, server_seq: String(effective) }] : [],
           has_more: false, next_page_after: null };
       }
       if (path === "/v1/capabilities") {
@@ -5191,15 +5197,21 @@ test("pull bootstrap in fetch mode says when this member's read position is belo
   }));
 });
 
-test("pull bootstrap in fetch mode never walks for a member with no frontier at all -- a brand-new member has nothing to have missed", async () => {
+test("pull bootstrap in fetch mode never walks for a member not already in the pulled roster, even though the server synthesizes a floor frontier for it", async () => {
   const teamId = "018f3f7e-0000-7000-8000-000000000001";
   const serverId = "018f3f7e-0000-7000-8000-000000000002";
   const memberId = "018f3f7e-0000-7000-8000-000000000010";
-  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
-  // No frontier at all (never read anything, most likely because this
-  // member just joined and there was nothing of theirs to read yet).
-  // Mapping that to 0 would walk every brand-new member's first connect
-  // through full retained history; it must instead cause no walk at all.
+  // The roster snapshot seeds a DIFFERENT member -- this install's own
+  // member (`memberId`, via localMemberIdsCall) is NOT part of it, i.e. a
+  // member this install created by its own join rather than one already in
+  // the team's roster when it pulled. The real server cannot tell "never
+  // read" from "read everything through the floor" in its own response (see
+  // fetchGapWorld's synthesis comment) -- GREATEST(COALESCE(frontier,0),
+  // floor) answers with the floor regardless -- so the stop here has to come
+  // from this install's own knowledge of what it just pulled, not from the
+  // wire. A member just created by join has nothing to have missed.
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20",
+    [{ member_id: "018f3f7e-0000-7000-8000-00000000009a", name: "someoneElse" }]);
   const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: null });
   await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
     ...deps,
@@ -5212,7 +5224,36 @@ test("pull bootstrap in fetch mode never walks for a member with no frontier at 
       throw new Error(`unexpected public call ${path}`);
     },
   });
-  assert.equal(state.messagePaths.length, 0, "no history page was fetched for a member with no frontier");
+  assert.equal(state.messagePaths.length, 0,
+    "no history page was fetched for a member not already in the pulled roster");
+});
+
+test("pull bootstrap in fetch mode walks for a member already in the pulled roster even when the server only synthesizes its frontier at the floor", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  // This member IS part of the roster the snapshot just seeded -- already
+  // in the team's roster when this install pulled it -- so its frontier is
+  // trusted even though the server has no real read_frontiers row for it
+  // and only synthesizes one at the floor (0). This is the case review item
+  // #1 exists to catch: treating a synthesized floor as "nothing to walk
+  // for" here would silently skip a real gap the same way the original bug
+  // did.
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: null });
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 3 }, {
+    ...deps,
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  assert.ok(state.messagePaths.length > 0,
+    "a seeded member's synthesized floor frontier must still trigger the walk");
 });
 
 test("pull bootstrap in fetch mode asks for an unlisted (post-registration) member's own read state, and applies its frontier and exact reads", async () => {
