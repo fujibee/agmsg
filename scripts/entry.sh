@@ -40,6 +40,8 @@ SKILL_DIR="${SCRIPT_DIR%/scripts}"
 . "$SCRIPT_DIR/lib/update-command.sh"
 # shellcheck source=lib/duet-life.sh
 . "$SCRIPT_DIR/lib/duet-life.sh"
+# shellcheck source=lib/sqlite-output.sh
+. "$SCRIPT_DIR/lib/sqlite-output.sh"
 
 # Nothing run for the look may start agmsgd itself before the answer is out; Duet's life support
 # runs once, below, after it.
@@ -164,13 +166,21 @@ if [ -f "$hb" ]; then
 fi
 if $daemon_down && [ -f "$SKILL_DIR/run/install.db" ] && command -v sqlite3 >/dev/null 2>&1 \
    && [ "$terminal" != claude-code-remote ]; then
-  intent="$(sqlite3 -readonly -cmd '.timeout 100' "$SKILL_DIR/run/install.db" 'SELECT desired FROM daemon_intent;' 2>/dev/null)" || intent=""
+  intent="" intent_err=""
+  if intent="$(agmsg_sqlite_capture_ro "$SKILL_DIR/run/install.db" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
+    :
+  else
+    intent_err="$intent"
+    intent=""
+  fi
   if [ "$intent" = on ]; then
     if err="$(bash "$SKILL_DIR/scripts/agmsg" daemon start 2>&1 >/dev/null </dev/null)"; then
       repaired="agmsgd was stopped; I started it."
     else
       repaired="agmsgd is turned on but not running, and starting it failed ($(printf '%s' "$err" | tail -n 1)). Run: bash $(agmsg_shq "$SKILL_DIR/scripts/agmsg") daemon start"
     fi
+  elif [ -n "$intent_err" ]; then
+    repaired="I could not tell whether agmsgd is turned on: $intent_err"
   fi
 fi
 # Muse: the inbox hook is what wakes it; put it back when it is missing.
