@@ -131,7 +131,10 @@ _agmsg_wait_for_message() {
       esac
       return 0 ;;
     server_synced)
-      echo "agmsg: update agmsg on this machine to wait for messages from the server; this is the ordinary check."
+      # The agmsgd answering is still the version from before an update; this install's own command
+      # path is what the person types, so a second install on the machine is not mixed up with it.
+      _agmsg_cmd="$(printf '%q' "$SCRIPT_DIR/agmsg")"
+      echo "agmsg: agmsgd is still the version from before the update. Restart it: $_agmsg_cmd daemon stop && $_agmsg_cmd daemon start"
       return 1 ;;
     nothing)
       # A nothing that a later round could not confirm: say how old the server check is.
