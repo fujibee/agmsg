@@ -1862,3 +1862,32 @@ account_after_connect() {
   [ "$status" -eq 0 ]
   lacks "$output" "could not be refreshed"
 }
+
+# C5: an unfinished connect is finished by running its line again, and the registration seals to
+# the account key and the devices served at that time, not the ones served when it started.
+@test "account key: finishing an unfinished connect seals to the account key served now" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
+  local first second
+  first="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), b = await jsGenerateIdentity(), e = await jsGenerateIdentity();
+    console.log([a.recipient, d.recipient, b.recipient, e.recipient].join(" "));')"
+  set -- $first
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":1,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}]}" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam" ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  # the key is replaced and a second computer is approved while the connect is unfinished
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$3\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"},{\"device_id\":\"dev_two\",\"recipient\":\"$4\",\"state\":\"ok\"}]}" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "finishing the connect"
+  posts="$(curl -sS "$ENDPOINT/_test/account-posts")"
+  [ "$(printf '%s' "$posts" | jq '.posts | length')" -eq 1 ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].account.account_pub')" = "$3" ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].account.account_key_version')" = 2 ]
+  [ "$(printf '%s' "$posts" | jq '.posts[0].device_copies | length')" -eq 2 ]
+  stop_engine testteam
+}
