@@ -111,7 +111,13 @@ case "${ENTRY_STATE:-}" in
     fi
     sentence="$sentence$(host_tail)" ;;
   old)
-    sentence="agmsg here is too old for this server. Update with: $(bash "$SCRIPT_DIR/update-command.sh" --newest 2>/dev/null || agmsg_update_command "$SKILL_DIR")" ;;
+    # Name a command only when npm has a newer version: reinstalling the version this machine
+    # already has would change nothing and stop a live agmsgd for the length of the install.
+    if _agmsg_upd="$(bash "$SCRIPT_DIR/update-command.sh" --newer-only 2>/dev/null)" && [ -n "$_agmsg_upd" ]; then
+      sentence="agmsg here is too old for this server. Update with: $_agmsg_upd"
+    else
+      sentence="agmsg here is too old for this server, and no newer agmsg is published yet (or npm could not be read). Ask again later."
+    fi ;;
   revoked)
     sentence="$(approve_tail "This machine was removed from your agmsg cloud, so it cannot read mail.")" ;;
   expired)
