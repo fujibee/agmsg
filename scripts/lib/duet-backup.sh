@@ -65,6 +65,66 @@ agmsg_version_newer() {   # <a> <b>
   [ "$(printf '%s\n%s\n' "$pa" "$pb" | sort -V | tail -n 1)" = "$pa" ]
 }
 
+# The setup script that brings this agent back after its environment is rebuilt.
+# One file on the mount; the owner may choose it as the environment's Setup script,
+# and the agent's per-turn line runs it whenever the install is missing, so a
+# rebuild recovers at the next turn even when that field was never filled.
+agmsg_duet_setup_path() {
+  printf '%s\n' "${AGMSG_DUET_SETUP_PATH:-/mnt/project-files/agmsg-setup.sh}"
+}
+
+# The agmsg version a setup script installs (its npx line), or nothing. No process.
+agmsg_duet_setup_version() {   # <path>
+  local line v
+  [ -f "$1" ] || return 0
+  while IFS= read -r line; do
+    case "$line" in
+      'if npx -y agmsg@'*|'npx -y agmsg@'*)
+        v="${line#*npx -y agmsg@}"; printf '%s\n' "${v%% *}"; return 0 ;;
+    esac
+  done < "$1"
+}
+
+# Writes the setup script for <version> (and this install's name and locator).
+# Never moves it to an older version: a script that already installs a newer one is
+# kept. "latest" (a build that is not a published version) never replaces a script.
+# 0 = written or kept; 1 = the mount is missing or the write failed.
+agmsg_duet_write_setup() {   # <skill_dir> <version>
+  local sd="$1" v="$2" path old loc name cmd_flag="" tmp
+  path="$(agmsg_duet_setup_path)"
+  [ -d "${path%/*}" ] || return 1
+  old="$(agmsg_duet_setup_version "$path")"
+  loc="$(agmsg_duet_locator "$sd" 2>/dev/null)" || loc=""
+  if [ -n "$old" ]; then
+    [ "$v" != latest ] || return 0
+    ! agmsg_version_newer "$old" "$v" || return 0
+    # The same version is rewritten only when the file is from before the --turn form or
+    # lacks this install's locator.
+    if [ "$old" = "$v" ] && grep -Fq -- '--turn' "$path" 2>/dev/null \
+      && { [ -z "$loc" ] || grep -Fq -- "--locator $loc" "$path" 2>/dev/null; }; then
+      return 0
+    fi
+  fi
+  name="${sd%/}"; name="${name##*/}"
+  [ "$name" = agmsg ] || cmd_flag=" --cmd $name"
+  tmp="$sd/run/agmsg-setup.sh.tmp.$$"
+  {
+    echo '#!/bin/bash'
+    echo '# agmsg: reinstall and restore this agent after its environment is rebuilt.'
+    echo '# Runs as the environment Setup script, or from the per-turn line (with --turn) when agmsg is missing.'
+    echo 'command -v sqlite3 >/dev/null 2>&1 || { echo "agmsg setup: installing sqlite3"; apt-get update -qq && apt-get install -y -qq sqlite3; }'
+    echo "echo \"agmsg setup: installing agmsg $v and restoring this agent from /mnt/project-files\""
+    echo "if npx -y agmsg@$v install --terminal claude-code-remote${loc:+ --locator $loc}$cmd_flag; then exit 0; fi"
+    echo "echo \"agmsg setup: agmsg could not be installed and restored (the lines above say why). Until it is, this agent does not read its agmsg messages. Run  bash $path --turn  again; the backup on /mnt/project-files is unchanged.\""
+    echo '# As the Setup script, a failure must not stop the environment from starting; the next turn tries again.'
+    echo '[ "${1:-}" = --turn ] && exit 1'
+    echo 'exit 0'
+  } > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  if cp "$tmp" "$path" 2>/dev/null; then rm -f "$tmp"; return 0; fi
+  rm -f "$tmp"
+  return 1
+}
+
 # The locators that have a backup under the mount for this install name, one per
 # line: "<locator> <time of its newest readable generation (epoch) | unknown>". A
 # locator is listed when its folder holds any g*.tgz or g*.manifest, whether or not
