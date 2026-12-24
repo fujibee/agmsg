@@ -1,0 +1,118 @@
+// new-lock orchestration: the request/poll/confirm/commit sequence a connected computer runs to
+// renew the account's lock when every other way in is lost. Every check of the server's answers
+// is the server's own; this module's job is to never sign or show anything the server's answer
+// has not first been checked against a value this device itself holds (the nonce it made, or
+// the version-plus-one rule). The CLI layer (TTY reading, opening a local browser, network
+// transport) is injected so this stays testable against a stub without a real terminal or HTTP
+// stack; see the companion CLI wiring for how production supplies them.
+import { createHash, randomBytes } from "node:crypto";
+import {
+  changeCommitText, checkRekeyBind, resetRequestText, signChangeCommit, signResetRequest,
+} from "./account-key-rekey.mjs";
+
+// The fingerprint and short code shown to a person comparing the browser page against the
+// terminal: sha256 hex of the account_pub string, first 16 hex, shown in groups of four.
+export function accountKeyFingerprint(accountPub) {
+  return createHash("sha256").update(Buffer.from(accountPub, "utf8")).digest("hex").slice(0, 16);
+}
+export function accountKeyShortCode(accountPub) {
+  return accountKeyFingerprint(accountPub).match(/.{4}/gu).join("-");
+}
+
+export class NewLockRefused extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "NewLockRefused";
+    this.code = code;
+  }
+}
+
+// A poll answer naming one of these statuses is final: it stops the run at once, with no more
+// waiting out the ten minutes, because the server has already said this request will never
+// become "ready". Anything else not yet "ready" (the server's own "waiting", or a transient
+// failure of the poll request itself) is treated as "not yet" and retried.
+const FINAL_POLL_REFUSALS = {
+  expired: "the request expired before the browser step was completed",
+  replaced: "another device replaced this request",
+  refused: "the server refused this device's request",
+};
+
+// deps:
+//   orgId, deviceId, oldVersion (this device's own current account-key read, taken right before
+//   this call), signPem (this device's own sign key), postJson(path, body) -> parsed JSON,
+//   getJson(path) -> parsed JSON (both throw on a non-2xx the same way the server's refusal
+//   should read), waitMs(ms) (overridable in tests so polling does not really sleep),
+//   pollIntervalMs, pollTimeoutMs, confirmShortCode(shortCode) -> boolean (the TTY y/N read;
+//   never called before the binding has been checked), openLink(link) -> void (the local
+//   browser open; always called, whether or not --print-link also prints it -- that's the
+//   caller's business), nonce/requestId/expiresAt/now are overridable only for deterministic
+//   tests.
+export async function runNewLock(deps) {
+  const {
+    orgId, deviceId, oldVersion, signPem, postJson, getJson, waitMs,
+    pollIntervalMs = 2000, pollTimeoutMs = 600_000, confirmShortCode, openLink,
+    nonce = randomBytes(32), requestId = randomBytes(16).toString("hex"),
+    now = () => Math.floor(Date.now() / 1000),
+  } = deps;
+
+  // 540, not the server's full 600-second bound: a computer whose clock runs a little fast must
+  // not be refused on every attempt for a reason it cannot fix.
+  const expiresAt = deps.expiresAt ?? now() + 540;
+  if (!Number.isSafeInteger(expiresAt)) throw new TypeError("expiresAt must be a safe integer (Unix seconds)");
+  // The signed text and the request body carry the SAME decimal-string bytes -- not a number in
+  // the body and a stringified number in the text, which could drift if either side's
+  // stringification ever changed.
+  const expiresAtDecimal = String(expiresAt);
+  const nonceSha256Hex = createHash("sha256").update(nonce).digest("hex");
+  const resetFields = { orgId, deviceId, requestId, nonceSha256Hex, expiresAt };
+  const resetSig = signResetRequest(signPem, resetFields);
+  await postJson("/v1/account-key/rekey", {
+    request_id: requestId, nonce_sha256: nonceSha256Hex, expires_at: expiresAtDecimal, sig: resetSig,
+  });
+
+  await openLink({ requestId, nonceB64url: nonce.toString("base64url") });
+
+  const deadline = now() + Math.ceil(pollTimeoutMs / 1000);
+  let pending = null;
+  while (now() < deadline) {
+    let answer;
+    try {
+      answer = await getJson(`/v1/account-key/rekey/${requestId}`);
+    } catch {
+      // A transient failure of the poll request itself (a dropped connection, a 5xx) is not a
+      // final answer from the server -- retry it as the next round rather than ending the run.
+      await waitMs(pollIntervalMs);
+      continue;
+    }
+    if (answer && answer.status === "ready") { pending = answer; break; }
+    if (answer && Object.hasOwn(FINAL_POLL_REFUSALS, answer.status)) {
+      throw new NewLockRefused(answer.status, FINAL_POLL_REFUSALS[answer.status]);
+    }
+    await waitMs(pollIntervalMs);
+  }
+  if (!pending) throw new NewLockRefused("timed_out", "the browser step was not completed in time");
+
+  const newPub = pending.new_pub;
+  // checkRekeyBind rebuilds the exact signed bytes from pending.version/new_pub and refuses
+  // (rather than throwing) if either is not the type the signed text requires -- a version sent
+  // as the string "4" is refused here, not silently coerced into the number 4.
+  const bindOk = checkRekeyBind(nonce, { orgId, requestId, newVersion: pending.version, newPub }, pending.binding);
+  if (!bindOk) throw new NewLockRefused("binding_mismatch", "the browser's answer did not match what this device asked for; nothing was signed");
+
+  // The binding having matched proves pending.version was exactly the safe integer the signed
+  // text carries -- it is used from here on without re-deriving it through Number().
+  const newVersion = pending.version;
+  if (newVersion !== oldVersion + 1) {
+    throw new NewLockRefused("unexpected_version", `expected version ${oldVersion + 1}, the server offered ${newVersion}; nothing was signed`);
+  }
+
+  const shortCode = accountKeyShortCode(newPub);
+  const confirmed = await confirmShortCode(shortCode);
+  if (!confirmed) throw new NewLockRefused("not_confirmed", "the short code was not confirmed; nothing was signed");
+
+  const commitFields = { orgId, oldVersion, newVersion, newPub, deviceId };
+  const commitSig = signChangeCommit(signPem, commitFields);
+  await postJson(`/v1/account-key/rekey/${requestId}/commit`, { version: newVersion, new_pub: newPub, sig: commitSig });
+
+  return { version: newVersion, pub: newPub, shortCode };
+}
