@@ -1794,3 +1794,35 @@ account_server() {
   has "$output" "nothing was sent"
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 0 ]
 }
+
+# connect with no account key (v1 registers epoch 1), then the account gets a key: a repeat send is v2.
+account_after_connect() {
+  local covers_less="$1" ids
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
+    console.log([a.recipient, d.recipient].join(" "));')"
+  set -- $ids
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":$covers_less}" >/dev/null
+}
+
+@test "account key: copy_covers_less fetches this computer's own bundle once and sends again, nothing shown" {
+  skip_if_no_age
+  account_after_connect 1
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "copy_covers_less"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
+}
+
+@test "account key: a second copy_covers_less is stated and the epoch stays on this computer" {
+  skip_if_no_age
+  account_after_connect 2
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -ne 0 ]
+  has "$output" "still holds more of this team's key history"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
+}

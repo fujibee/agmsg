@@ -1368,6 +1368,15 @@ _remote_escrow_publish_epoch() {
   done
 }
 
+# _remote_escrow_refusal <response-file>: the server's reason code of a refusal, flat or nested.
+_remote_escrow_refusal() {
+  local doc code
+  doc="$(cat "$1" 2>/dev/null || true)"
+  code="$(_remote_device_field "$doc" '$.error.code')"
+  [ -n "$code" ] || code="$(_remote_device_field "$doc" '$.error')"
+  printf '%s' "$code"
+}
+
 # _remote_escrow_send_epoch <team> <address> <remote-team-id> <epoch>
 # Sends one epoch from this machine's chain; 0 when the server took it or already
 # held the same key.
@@ -1376,8 +1385,16 @@ _remote_escrow_send_epoch() {
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
   chmod 600 "$body"
-  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
-    rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
+  if ! ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ); then
+    # A rotation seals every epoch 1..N. When this machine lacks an earlier one, its own bundle may
+    # hold it: fetch and import that once, then seal again; if it still does not, say so and stop.
+    if [ "$epoch" -gt 1 ] && _remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" >/dev/null 2>&1 \
+       && ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ); then
+      :
+    else
+      rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent. If this computer lacks an earlier epoch of the team key, another computer that holds every epoch can rotate." >&2; return 1
+    fi
+  fi
   # The body holds the private key, so it is only ever read by the file the
   # request sends; what is compared with the server's answer comes from a
   # separate call that returns the public half alone.
@@ -1386,17 +1403,39 @@ _remote_escrow_send_epoch() {
   key_id="$(_remote_device_field "$meta" '$.key_id')"
   recipient="$(_remote_device_field "$meta" '$.recipient')"
   code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id")" || code="000"
-  # The team's device list moved between reading it and registering: seal to the list as it is now
-  # and send once more, with nothing shown. A second refusal is stated; the epoch stays queued here.
-  if [ "$code" = "409" ] && [ "$(_remote_device_field "$(cat "$out" 2>/dev/null || true)" '$.error')" = "devices_changed" ]; then
+  # A v2 registration the server refuses for a reason that one more look can settle is sent once more
+  # per reason, with nothing shown: the team's device list moved (seal to the list as it is now), or
+  # the server holds more epochs than this machine's copy (fetch this machine's own bundle, import
+  # it, seal again). A second refusal for the same reason is stated; the epoch stays on this machine.
+  local refused retried_devices=0 retried_copy=0
+  while [ "$code" = "409" ]; do
+    refused="$(_remote_escrow_refusal "$out")"
+    if [ "$refused" = "devices_changed" ] && [ "$retried_devices" -eq 0 ]; then
+      retried_devices=1
+    elif [ "$refused" = "copy_covers_less" ] && [ "$retried_copy" -eq 0 ]; then
+      retried_copy=1
+      _remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" >/dev/null 2>&1 || {
+        rm -f "$body" "$out"
+        echo "agmsg: the server holds more of this team's key history than this computer, and this computer could not fetch it; the key was not sent. It stays queued here; another computer of the team can rotate." >&2
+        return 1; }
+    else
+      break
+    fi
     ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
       rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
     code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id")" || code="000"
-    if [ "$code" = "409" ] && [ "$(_remote_device_field "$(cat "$out" 2>/dev/null || true)" '$.error')" = "devices_changed" ]; then
-      rm -f "$body" "$out"
-      echo "agmsg: the team's list of computers changed twice while the team key was being sent, so it was not sent; it stays queued on this machine and is tried again later." >&2
-      return 1
-    fi
+  done
+  if [ "$code" = "409" ]; then
+    case "$(_remote_escrow_refusal "$out")" in
+      devices_changed)
+        rm -f "$body" "$out"
+        echo "agmsg: the team's list of computers changed twice while the team key was being sent, so it was not sent; it stays queued on this machine and is tried again later." >&2
+        return 1 ;;
+      copy_covers_less)
+        rm -f "$body" "$out"
+        echo "agmsg: the server still holds more of this team's key history than the copy this computer sent, so the key was not sent; it stays queued here. Another computer of the team that holds every epoch can rotate." >&2
+        return 1 ;;
+    esac
   fi
   rm -f "$body"
   case "$code" in
