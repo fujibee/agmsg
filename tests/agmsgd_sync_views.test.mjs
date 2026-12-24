@@ -714,3 +714,29 @@ test('sync handover in standalone mode is refused before anything is stopped', (
   assert.match(result.stderr, /refused in standalone mode; nothing was stopped/);
   assert.doesNotThrow(() => process.kill(child.pid, 0));
 });
+
+function health(t, mode, { desired, healthy, startFails = false, lateState = false }) {
+  const root = install(t, mode);
+  writeFileSync(path.join(root, 'run', 'h-desired'), desired);
+  writeFileSync(path.join(root, 'run', 'h-health'), healthy);
+  writeFileSync(path.join(root, 'scripts', 'lib', 'daemon-state.sh'),
+    'agmsg_daemon_read_state() { AGMSGD_DESIRED="$(cat "$SKILL_DIR/run/h-desired")"; AGMSGD_HEALTH="$(cat "$SKILL_DIR/run/h-health")"; AGMSGD_REASON=""; }\n');
+  const stateJson = JSON.stringify({ type: 'sync_supervisor_state', team: 'alpha', state: 'running', reason: '', pid: 4242, supervisor_pid: process.pid, restarts: 1, failures: 0, next_retry_at: null, last_progress_at: null });
+  writeFileSync(path.join(root, 'scripts', 'daemon.sh'), startFails
+    ? 'echo "no usable Node found" >&2\necho start >> "$(dirname "$0")/../run/daemon-start.log"\nexit 1\n'
+    : lateState ? `echo start >> "$(dirname "$0")/../run/daemon-start.log"\nR="$(dirname "$0")/../run"\nmkdir -p "$R/sync-supervisor"\n( sleep 2; printf '%s\\n' '${stateJson.replace('}', ',"updated_at":"NOW"}')}' | sed "s/NOW/$(date -u +%Y-%m-%dT%H:%M:%S.000Z)/" > "$R/sync-supervisor/alpha.json" ) >/dev/null 2>&1 &\n`
+    : `echo start >> "$(dirname "$0")/../run/daemon-start.log"\nmkdir -p "$(dirname "$0")/../run/sync-supervisor"\nprintf '%s\\n' '${stateJson.replace('}', ',"updated_at":"NOW"}')}' | sed "s/NOW/$(date -u +%Y-%m-%dT%H:%M:%S.000Z)/" > "$(dirname "$0")/../run/sync-supervisor/alpha.json"\n`);
+  return root;
+}
+
+test('the update reads the real `remote.sh status` output: a team agmsgd runs, or an engine the user started holds, is up; a refused one is not', (t) => {
+  const source = readFileSync(path.join(REPO, 'install.sh'), 'utf8');
+  const start = source.indexOf('agmsg_install_teams_up() {');
+  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  for (const [patch, up] of [[{ state: 'running' }, true], [{ state: 'held_elsewhere', reason: 'an engine started outside agmsgd' }, true], [{ state: 'refused', reason: 'why' }, false]]) {
+    const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
+    writeState(root, patch);
+    const out = spawnSync('bash', ['-c', `${body}\nagmsg_install_teams_up "$1"`, 'bash', root], { env: cleanEnv({}), encoding: 'utf8' });
+    assert.equal(out.stdout.trim(), up ? 'alpha' : '', `${patch.state}: ${out.stdout}${out.stderr}`);
+  }
+});

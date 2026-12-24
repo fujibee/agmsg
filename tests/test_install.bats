@@ -4825,4 +4825,83 @@ _path_without_sqlite3() {
   [ "$status" -eq 1 ]
   grep -qF "sqlite3 is required but not found" <<<"$output"
   [ ! -e "$BATS_TEST_TMPDIR/apt.log" ]
+
+# --- the update's restart of the engines it found running (quiet when agmsgd runs them) ---
+
+_restart_engines_fixture() {   # <sync-mode> <shape>
+  local fns="$BATS_TEST_TMPDIR/fns.sh" skill="$BATS_TEST_TMPDIR/skill" tab=$'\t'
+  mkdir -p "$skill/scripts" "$skill/run"
+  printf '%s\n' "$1" > "$skill/run/sync-mode"
+  # The shapes `remote.sh status` really prints (no team given: every connected team).
+  case "$2" in
+    standalone-running) printf '%s\n' "encA${tab}connected (engine running, pid 7) since x" ;;
+    standalone-down) printf '%s\n' "encA${tab}connected (engine stopped — run: bash r sync start encA) since x" ;;
+    agmsgd-running) printf '%s\n' "encA${tab}connected (sync mode agmsgd: agmsgd runs the engine) since x" "${tab}${tab}Sync for 'encA' is run by agmsgd: state running; pid 7; last completed cycle y" ;;
+    agmsgd-held) printf '%s\n' "encA${tab}connected (sync mode agmsgd: agmsgd runs the engine) since x" "${tab}${tab}Sync for 'encA' is run by agmsgd: state held_elsewhere; pid 7" ;;
+    agmsgd-down) printf '%s\n' "encA${tab}connected (sync mode agmsgd: agmsgd runs the engine) since x" "${tab}${tab}Sync for 'encA' is run by agmsgd: state refused; a reason" ;;
+    two-teams) printf '%s\n' "encA${tab}connected (engine running, pid 7) since x" "encB${tab}connected (engine stopped — run: bash r sync start encB) since x" ;;
+  esac > "$BATS_TEST_TMPDIR/status.out"
+  cat > "$skill/scripts/remote.sh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$BATS_TEST_TMPDIR/calls"
+case "\$1" in status) cat "$BATS_TEST_TMPDIR/status.out" ;; esac
+exit 0
+EOF
+  sed -n '/^agmsg_install_teams_up() {/,/^# An install that syncs its teams/p' "$REPO_ROOT/install.sh" | sed '$d' > "$fns"
+  : > "$BATS_TEST_TMPDIR/calls"
+  FNS="$fns"; SKILL="$skill"
+}
+
+@test "update restart: under agmsgd a team the supervisor runs prints nothing and is not restarted by hand" {
+  _restart_engines_fixture agmsgd agmsgd-running
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  ! grep -q 'sync restart' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: under agmsgd a team held by an engine the user started is running, so it prints nothing" {
+  _restart_engines_fixture agmsgd agmsgd-held
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ -z "$output" ]
+}
+
+@test "update restart: under agmsgd a team that is down at the end gets exactly one line, and no sync restart" {
+  _restart_engines_fixture agmsgd agmsgd-down
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "the sync engine for 'encA' is not running yet; agmsgd starts it" <<<"$output"
+  ! grep -q 'sync restart' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: a standalone install still restarts the engine, and says nothing when it runs (a user unit running reads the same)" {
+  _restart_engines_fixture standalone standalone-running
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  grep -q 'sync restart encA' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: a standalone team still down after the restart gets exactly one line with the command" {
+  _restart_engines_fixture standalone standalone-down
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "run: bash $SKILL/scripts/remote.sh sync restart encA" <<<"$output"
+}
+
+@test "update restart: several teams are checked together; only the one that is down is named, and the wait is one bound for the update" {
+  _restart_engines_fixture standalone two-teams
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "$(printf "encA\nencB")" 2>&1' _ "$FNS" "$SKILL"
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "'encB'" <<<"$output"
+  # the status was asked for every team at once: at most 6 rounds for the whole update, not 6 per team
+  [ "$(grep -c '^status' "$BATS_TEST_TMPDIR/calls")" -le 6 ]
+}
+
+@test "update restart: with no engine running before the update it says so and restarts nothing" {
+  _restart_engines_fixture standalone standalone-running
+  run bash -c 'source "$1"; agmsg_install_restart_running_engines "$2" ""' _ "$FNS" "$SKILL"
+  grep -Fq "no sync engine was running before this update" <<<"$output"
+  [ ! -s "$BATS_TEST_TMPDIR/calls" ]
 }
