@@ -2297,7 +2297,10 @@ JSON
 
   # The login shell's stdout is thrown away, and PowerShell prints the file.
   grep -Fq 'Out-Null' "$cwf"
-  grep -Fq 'Get-Content' "$cwf"
+  # ... as bytes, never decoded and re-encoded in the console's code page (#2282).
+  grep -Fq '[IO.File]::ReadAllBytes($o)' "$cwf"
+  grep -Fq '[Console]::OpenStandardOutput()' "$cwf"
+  refute grep -Fq 'Get-Content' "$cwf"
 
   # The status the hook reports is the command's, not the cleanup's.
   grep -Fq 'exit $rc' "$cwf"
@@ -2370,6 +2373,23 @@ JSON
   [ "$(tr -d ' \t\r\n' < "$TEST_PROJECT/ps-quiet" | wc -c | tr -d ' ')" = "0" ]
 }
 
+
+# #2282: a non-ASCII payload reaches stdout byte for byte. Under a Japanese console
+# (code page 932) Get-Content re-encoded it as CP932, which Codex then read as UTF-8.
+@test "windows-wrapper: a UTF-8 payload comes out byte for byte (#2282)" {
+  skip_unless_windows "the wrapper is PowerShell; only Windows can run it"
+  . "$SCRIPTS/lib/hooks-json.sh"
+
+  local emit="$TEST_PROJECT/emit-utf8.sh"
+  printf '#!/bin/sh\nprintf %%s "{\\"reason\\":\\"\xe8\xa8\x8e\xe8\xab\x96 1\\"}"\n' > "$emit"
+  chmod +x "$emit"
+  local ps1="$TEST_PROJECT/wrap-utf8.ps1"
+  windows_wrap "sh '$emit'" > "$ps1"
+  # MSYS rewrites a bare /c argument into a path, which leaves cmd.exe interactive.
+  MSYS2_ARG_CONV_EXCL="*" cmd.exe /c "chcp 932 >nul & powershell -NoProfile -ExecutionPolicy Bypass -File $(cygpath -w "$ps1") > $(cygpath -w "$TEST_PROJECT/out.bin")"
+  printf '{"reason":"\xe8\xa8\x8e\xe8\xab\x96 1"}' > "$TEST_PROJECT/expected.bin"
+  cmp "$TEST_PROJECT/expected.bin" "$TEST_PROJECT/out.bin"
+}
 
 # --- #1003: codex mid-turn PostToolUse hook install/strip/status wiring ---
 #
