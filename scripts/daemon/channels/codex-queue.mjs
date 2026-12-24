@@ -28,34 +28,67 @@ import {
 } from "./codex-queue-io.mjs";
 import { captureProcessGroup, observeProcessGroup, processStartWitness } from "./process-group.mjs";
 import { checkWindowsCodexQueueGate } from "./windows-codex-queue.mjs";
+import { downNoticeClear, downNoticeKey, downNoticeSet } from "../down-notice.mjs";
 
 const QUEUE_TIMEOUT_MS = 10_000;
 // Cap the delay when a client never acknowledges. This is independent of the
 // time allowed for the queue writer to exit.
 const NOTICE_HOLD_MS = 60_000;
+// How long a seat stays blocked before it gets a down record: the same wait the
+// Claude Code channel uses for an unreachable seat.
+const DOWN_AFTER_MS = 10 * 60 * 1000;
 
 export function seatKey(team, agent) {
   return JSON.stringify([team, agent]);
 }
 
+function normalizeProject(value) {
+  let candidate = value;
+  if (process.platform === "win32") {
+    candidate = candidate.replace(/\\/g, "/");
+    const gitBash = candidate.match(/^\/([A-Za-z])(?:\/(.*))?$/);
+    if (gitBash) candidate = `${gitBash[1]}:/${gitBash[2] ?? ""}`;
+    candidate = candidate.replace(/^([a-z]):/, (_, drive) => `${drive.toUpperCase()}:`);
+  }
+  let result = resolve(candidate).split(sep).join("/");
+  if (process.platform === "win32") result = result.toLowerCase();
+  return result;
+}
+
 export function sameProject(left, right) {
   if (typeof left !== "string" || !left || typeof right !== "string" || !right) return false;
   if (!isAbsolute(left) || !isAbsolute(right)) return false;
-  const normalize = (value) => {
-    let candidate = value;
-    if (process.platform === "win32") {
-      candidate = candidate.replace(/\\/g, "/");
-      const gitBash = candidate.match(/^\/([A-Za-z])(?:\/(.*))?$/);
-      if (gitBash) candidate = `${gitBash[1]}:/${gitBash[2] ?? ""}`;
-      candidate = candidate.replace(/^([a-z]):/, (_, drive) => `${drive.toUpperCase()}:`);
-    }
-    let result = resolve(candidate).split(sep).join("/");
-    if (process.platform === "win32") result = result.toLowerCase();
-    return result;
-  };
-  const a = normalize(left);
-  const b = normalize(right);
-  return a === b;
+  return normalizeProject(left) === normalizeProject(right);
+}
+
+// The session's recorded project belongs to a registration when it is that
+// project or a directory inside it: a session started in a subdirectory is the
+// same project, the way agmsg_resolve_project's ancestor walk already treats it
+// (scripts/lib/resolve-project.sh). A registration at the filesystem root or at
+// the home directory never contains anything else: nearly every directory is
+// under them, so they match only themselves (the same exclusion as
+// agmsg_find_registered_project_variant). A record ABOVE the registration (a
+// session whose cwd is the home directory) is not the project and stays blocked.
+export function projectContains(registered, recorded, home = homedir()) {
+  if (sameProject(registered, recorded)) return true;
+  if (typeof registered !== "string" || !registered || typeof recorded !== "string" || !recorded) return false;
+  if (!isAbsolute(registered) || !isAbsolute(recorded)) return false;
+  const base = normalizeProject(registered).replace(/\/+$/, "");
+  if (base === "" || /^[a-z]:$/i.test(base)) return false;
+  if (typeof home === "string" && home && isAbsolute(home) && normalizeProject(home).replace(/\/+$/, "") === base) return false;
+  return normalizeProject(recorded).startsWith(`${base}/`);
+}
+
+// What the user runs to get a blocked seat delivering again. A record that
+// names another seat, type or project is corrected by claiming the seat from
+// its own session (actas resolves and rewrites the record); anything about the
+// store or its configuration is doctor's to explain. Doctor is named by its
+// script path: the agmsg CLI does not take "doctor" yet.
+export function blockedRecovery(agent, reason, installRoot = "") {
+  if (/^(role_session_(identity|type|project)_mismatch|thread_archived|codex_home_mismatch)$/.test(String(reason))) {
+    return `run /agmsg actas ${agent} in that session`;
+  }
+  return installRoot ? `run: bash "${join(installRoot, "scripts", "doctor.sh")}"` : "run the doctor.sh script of this agmsg install";
 }
 
 function registrationProjects(teamConfig, agent) {
@@ -358,9 +391,46 @@ export function createCodexQueueChannel({
   observeGroup = observeProcessGroup,
   hostPlatform = process.platform,
   windowsGate = checkWindowsCodexQueueGate,
+  downAfterMs = DOWN_AFTER_MS,
+  downSet = (key, state, reason, recovery) => downNoticeSet(installRoot, key, state, reason, recovery, now),
+  downClear = (key) => downNoticeClear(installRoot, key),
 }) {
   let stopped = false;
   const book = createSeatBook(now);
+  // A seat agmsgd will not deliver to (state "blocked"): after downAfterMs it
+  // gets the down record doctor, session start and senders read, with the
+  // recovery; any other state clears it. Saved to the seat book only, a
+  // project mismatch was visible nowhere but daemon status --all.
+  const blockedSince = new Map();
+  const downKept = new Set();
+  const clearedOnce = new Set();
+  const downKeyOf = (team, agent) => downNoticeKey("agmsgd.seat", `${team}/${agent}`);
+  function seatBlocked(team, agent, reason) {
+    const seat = seatKey(team, agent);
+    const first = blockedSince.get(seat) ?? now();
+    blockedSince.set(seat, first);
+    if (now() - first < downAfterMs) return;
+    if (downSet(downKeyOf(team, agent), "down", `agmsgd cannot reach ${agent}@${team} (${reason}); messages are stored but not delivered`, blockedRecovery(agent, reason, installRoot))) downKept.add(seat);
+  }
+  function seatNotBlocked(team, agent) {
+    const seat = seatKey(team, agent);
+    blockedSince.delete(seat);
+    // Once per daemon life even when this process wrote none: a record left by
+    // an earlier agmsgd must go once the seat is no longer blocked.
+    if (downKept.has(seat) || !clearedOnce.has(seat)) {
+      if (downClear(downKeyOf(team, agent)) !== false) {
+        downKept.delete(seat);
+        clearedOnce.add(seat);
+      }
+    }
+  }
+  // The seat left the roster: no record, and no clock left running for it.
+  function seatGone(team, agent) {
+    const seat = seatKey(team, agent);
+    blockedSince.delete(seat);
+    downKept.delete(seat);
+    downClear(downKeyOf(team, agent));
+  }
   let rosterReasons = new Map();
   let activeController = null;
   let activePoll = null;
@@ -391,6 +461,12 @@ export function createCodexQueueChannel({
   async function pollSeat(registration, paths, blockedCodexHomes) {
     const { team, agent, teamConfig, registered = true } = registration;
     const seat = seatKey(team, agent);
+    const saveOwnSeat = (fields) => {
+      saveSeat(book, fields);
+      if (!registered) return;
+      if (fields.state === "blocked") seatBlocked(team, agent, fields.reason);
+      else seatNotBlocked(team, agent);
+    };
     const registeredProjects = registrationProjects(teamConfig, agent);
     const bridge = bridgeState(join(installRoot, "run"), team, agent, registeredProjects);
     let pending = readPending(db, seat);
@@ -417,12 +493,12 @@ export function createCodexQueueChannel({
         pendingAges.delete(pending.id);
       }
       if (!registered) {
-        saveSeat(book, { seat, thread: pending.thread, codexHome: pending.codex_home, state: "unaddressable", reason: "seat_registration_missing" });
+        saveOwnSeat({ seat, thread: pending.thread, codexHome: pending.codex_home, state: "unaddressable", reason: "seat_registration_missing" });
         return;
       }
       // Keep an expiration visible for this poll; retry on the next one.
       if (observation.state !== "confirmed") {
-        saveSeat(book, { seat, thread: pending.thread, codexHome: pending.codex_home,
+        saveOwnSeat({ seat, thread: pending.thread, codexHome: pending.codex_home,
           state: bridge.state === "running" ? "bridged" : bridge.state === "unknown" ? "blocked" : "addressable",
           reason: bridge.state === "unknown" ? `${bridge.reason};pending:${observation.reason}` : observation.reason });
         return;
@@ -430,25 +506,25 @@ export function createCodexQueueChannel({
     }
     if (!registered) return;
     if (bridge.state !== "stopped" && bridge.state !== "running") {
-      saveSeat(book, { seat, state: "blocked", reason: bridge.reason });
+      saveOwnSeat({ seat, state: "blocked", reason: bridge.reason });
       return;
     }
     if (bridge.state === "running") {
-      saveSeat(book, { seat, state: "bridged", reason: "bridge_running" });
+      saveOwnSeat({ seat, state: "bridged", reason: "bridge_running" });
       return;
     }
     const session = readSession(join(installRoot, "run"), team, agent);
     if (session.state !== "present") {
-      saveSeat(book, { seat, state: "unaddressable", reason: session.reason ?? "role_session_missing" });
+      saveOwnSeat({ seat, state: "unaddressable", reason: session.reason ?? "role_session_missing" });
       return;
     }
     const record = session.record;
     if (record.team !== team || record.agent !== agent) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: "role_session_identity_mismatch" });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: "role_session_identity_mismatch" });
       return;
     }
     if (record.type !== "codex") {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: "role_session_type_mismatch" });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: "role_session_type_mismatch" });
       return;
     }
     const runtime = db.prepare('SELECT codex_path, node_path FROM meta').get();
@@ -457,7 +533,7 @@ export function createCodexQueueChannel({
     if (hostPlatform === "win32") {
       const gate = windowsGate({ executable: queueExecutable, env: queueEnv });
       if (gate.state !== "ok") {
-        saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: gate.reason });
+        saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: gate.reason });
         return;
       }
       queueExecutable = gate.executable;
@@ -467,47 +543,47 @@ export function createCodexQueueChannel({
       if (!statSync(queueExecutable).isFile()) throw new Error('not_file');
       accessSync(queueExecutable, constants.X_OK);
     } catch {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: 'blocked', reason: 'codex_executable_unavailable:run_agmsg_daemon_enable' });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: 'blocked', reason: 'codex_executable_unavailable:run_agmsg_daemon_enable' });
       return;
     }
     let driver;
     try {
       driver = readDriver(paths.configPath);
     } catch (error) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: `storage_config_unreadable:${error.message}` });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: `storage_config_unreadable:${error.message}` });
       return;
     }
     if (driver.state !== "ok") {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: driver.reason });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: driver.reason });
       return;
     }
     if (driver.driver !== "sqlite") {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: "storage_driver_unsupported" });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: "storage_driver_unsupported" });
       return;
     }
     const projects = registeredProjects;
-    if (projects.length === 0 || !projects.some((project) => sameProject(project, record.project))) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: "role_session_project_mismatch" });
+    if (projects.length === 0 || !projects.some((project) => projectContains(project, record.project))) {
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: "role_session_project_mismatch" });
       return;
     }
     // A project that chose something other than agmsgd gets no new notices.
     const optedOut = optedOutOfAgmsgd(installRoot, "codex", record.project);
     if (optedOut) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "unaddressable", reason: `delivery_chosen_${optedOut}` });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "unaddressable", reason: `delivery_chosen_${optedOut}` });
       return;
     }
     let storePath;
     try {
       storePath = messageStorePath({ storageDir: paths.storageDir, team, teamConfig });
     } catch (error) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: `message_store_path_unreadable:${error.message}` });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: `message_store_path_unreadable:${error.message}` });
       return;
     }
     let store;
     try {
       store = openStore(storePath);
     } catch (error) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: `message_store_unreadable:${error.message}` });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: `message_store_unreadable:${error.message}` });
       return;
     }
 
@@ -515,7 +591,7 @@ export function createCodexQueueChannel({
     try {
       snapshot = readSnapshot(store, team, agent, latestNotifiedCursor(db, seat));
     } catch (error) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: `message_store_unreadable:${error.message}` });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason: `message_store_unreadable:${error.message}` });
       return;
     } finally {
       try { store.close(); } catch { /* keep the read result */ }
@@ -526,15 +602,15 @@ export function createCodexQueueChannel({
     // acceptance or the next unread snapshot.
     const classification = classifyCodexSeat({ roleSession: record, bridgeState: "stopped" });
     if (classification.state !== "addressable") {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: classification.state, reason: classification.reason });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: classification.state, reason: classification.reason });
       return;
     }
     if (blockedCodexHomes.has(homeKey(record.codex_home))) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: "shared_codex_home_queue_pending" });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: "shared_codex_home_queue_pending" });
       return;
     }
     if (!snapshot.unread || stopped) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: bridge.reason });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: bridge.reason });
       return;
     }
 
@@ -571,7 +647,7 @@ export function createCodexQueueChannel({
     }
     recordChildResult(db, id, result, now() + NOTICE_HOLD_MS);
     if (result.kind === "failed" && result.started === false) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: result.reason });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: result.reason });
       return;
     }
     // recordChildResult persisted the receipt atomically with the result. A
@@ -581,15 +657,15 @@ export function createCodexQueueChannel({
     if (child.childrenUnresolved) blockedCodexHomes.add(homeKey(record.codex_home));
     if (result.kind === "archived" || result.kind === "no_rollout") {
       const reason = result.kind === "archived" ? "thread_archived" : "codex_home_mismatch";
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "blocked", reason });
       return;
     }
 
     if (result.kind === "queued") {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: child.state === "expired" || child.childrenUnresolved ? child.reason : bridge.reason });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: child.state === "expired" || child.childrenUnresolved ? child.reason : bridge.reason });
       return;
     }
-    saveSeat(book, {
+    saveOwnSeat({
       seat,
       thread: record.thread,
       codexHome: record.codex_home,
@@ -649,12 +725,18 @@ export function createCodexQueueChannel({
         if (!registeredKeys.has(key)) seats.push({ team, agent, teamConfig: null, registered: false });
       }
       const knownKeys = new Set([...registeredKeys, ...pendingKeys]);
+      const skippedTeams = new Set((roster.skipped ?? []).map(({ team }) => team));
       for (const key of book.keys()) {
         if (!knownKeys.has(key)) {
           // Logged once, then dropped: a renamed or departed seat is not kept as a
           // stale row under its old name until agmsgd restarts (#2050).
           seatPoller.changeState(key, () => saveSeat(book, { seat: key, state: "unaddressable", reason: "seat_registration_missing" }));
           book.delete(key);
+          // Its down record goes too, or doctor keeps naming a seat that no
+          // longer exists. A team whose roster could not be read keeps its
+          // seats' records: they may well still be there.
+          const [team, agent] = JSON.parse(key);
+          if (agent && !skippedTeams.has(team)) seatGone(team, agent);
         }
       }
       // Sequential processing also serializes codex queue writes that share a

@@ -18,6 +18,8 @@ setup() {
     chmod +x "$SCRIPTS/$s"
   done
   printf '#!/usr/bin/env bash\necho "1.10.0-rc.22"\n' > "$SCRIPTS/version.sh"
+  mkdir -p "$BATS_TEST_TMPDIR/mnt"
+  export AGMSG_DUET_SETUP_PATH="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh"
 }
 
 teardown() { teardown_test_env; }
@@ -60,8 +62,12 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   grep -Fq 'actas-claim.sh' "$CALLS"
   grep -Fq 'done: this session recorded for delivery' <<<"$output"
   grep -Fq "into the project's CLAUDE.md even when the owner is in this session, replacing an earlier agmsg line" <<<"$output"
-  grep -Fq "At the start of every turn I run: $SCRIPTS/agmsg daemon start ; $SCRIPTS/actas-claim.sh \"\$(pwd)\" claude-code duet \"\${CLAUDE_CODE_SESSION_ID}\" ; $SCRIPTS/inbox.sh my-agents duet" <<<"$output"
-  grep -Fq 'npx -y agmsg@1.10.0-rc.22 install --terminal claude-code-remote' <<<"$output"
+  grep -Fq "At the start of every turn I run: [ -f $SCRIPTS/agmsg ] || bash $AGMSG_DUET_SETUP_PATH --turn && { $SCRIPTS/agmsg daemon start ; $SCRIPTS/actas-claim.sh \"\$(pwd)\" claude-code duet \"\${CLAUDE_CODE_SESSION_ID}\" ; $SCRIPTS/inbox.sh my-agents duet ; }" <<<"$output"
+  grep -Fq "done: setup script at $AGMSG_DUET_SETUP_PATH installs agmsg 1.10.0-rc.22" <<<"$output"
+  grep -Fq 'if npx -y agmsg@1.10.0-rc.22 install --terminal claude-code-remote' "$AGMSG_DUET_SETUP_PATH"
+  grep -Fq '[ "${1:-}" = --turn ] && exit 1' "$AGMSG_DUET_SETUP_PATH"
+  grep -Fq 'brings agmsg back by itself at its next turn' <<<"$output"
+  grep -Fq 'if npx -y agmsg@1.10.0-rc.22 install --terminal claude-code-remote' <<<"$output"
   grep -Fq 'Edit cloud environment, Setup script' <<<"$output"
   grep -Fq 'tell the user: duet reads new messages the next time it works' <<<"$output"
 }
@@ -69,7 +75,17 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
 @test "host setup: Duet passes the saved locator to the reinstall line" {
   printf 'abcdef0123456789\n' > "$TEST_SKILL_DIR/run/duet-locator"
   CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=s-1 run hs my-agents duet
-  grep -Fq 'install --terminal claude-code-remote --locator abcdef0123456789' <<<"$output"
+  grep -Fq 'install --terminal claude-code-remote --locator abcdef0123456789' "$AGMSG_DUET_SETUP_PATH"
+}
+
+@test "host setup: Duet never moves the setup script to an older agmsg, and fails plainly when the mount is missing" {
+  printf '#!/bin/bash\nif npx -y agmsg@1.10.0-rc.30 install --terminal claude-code-remote; then exit 0; fi\n' > "$AGMSG_DUET_SETUP_PATH"
+  CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=s-1 run hs my-agents duet
+  grep -Fq 'agmsg@1.10.0-rc.30' "$AGMSG_DUET_SETUP_PATH"
+  grep -Fq "done: setup script at $AGMSG_DUET_SETUP_PATH installs agmsg 1.10.0-rc.30" <<<"$output"
+  AGMSG_DUET_SETUP_PATH="$BATS_TEST_TMPDIR/no-mount/agmsg-setup.sh" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=s-1 run hs my-agents duet
+  [ "$status" -eq 1 ]
+  grep -Fq 'failed: the setup script could not be written to' <<<"$output"
 }
 
 @test "host setup: grokbot starts agmsgd and prints the routine filled with the real team, member and paths" {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { repairRosterSnapshot } from '../scripts/internal/remote-sync.mjs';
+import { readStateCycle, repairRosterSnapshot, rosterRepairFailureLine } from '../scripts/internal/remote-sync.mjs';
 
 const config = { local_team: 'od', server_instance_id: 's', remote_team_id: 't' };
 
@@ -163,4 +163,58 @@ test('the snapshot is read through the engine\'s own public request when no read
     assert.equal(value.repaired, true);
     assert.deepEqual(writes, [{ team: 'od' }]);
   } finally { server.close(); }
+});
+
+test('a snapshot refused because the server keeps encrypted teams only names the way out, not a retry', () => {
+  const refused = Object.assign(new Error('HTTP 403 e2ee_required'), { status: 403, code: 'e2ee_required' });
+  const line = rosterRepairFailureLine('od', refused);
+  assert.match(line, /stores end-to-end encrypted teams only/);
+  assert.match(line, /connect it again without --plain/);
+  assert.doesNotMatch(line, /tried again/);
+  const other = rosterRepairFailureLine('od', new Error('HTTP 500 server-error'));
+  assert.match(other, /HTTP 500 server-error/);
+  assert.match(other, /tried again at the next round trip/);
+});
+
+// One round trip reads the server's capabilities once: the read-state round and the
+// roster-snapshot check are handed what the pull already read.
+const roundCapabilities = { protocol_version: 1, server_instance_id: 's', team_id: 't', team_name: 'od',
+  min_available_seq: '0', current_seq: '5', next_sequence_boundary: '6', accepted_envelope_versions: [1],
+  write_allowed_ciphers: ['none'], policy_revision: '0', effective_from_seq: '1', max_blob_bytes: '1048576',
+  features: ['roster-snapshot'],
+  policy_history: [{ policy_revision: '0', effective_from_seq: '1', accepted_envelope_versions: [1], write_allowed_ciphers: ['none'] }] };
+
+test('the read-state round uses the capabilities the round trip already read instead of asking again', async () => {
+  const paths = [];
+  const stop = new Error('stop after the first read');
+  await assert.rejects(readStateCycle(config, 100, {
+    driverCall: async () => [{ type: 'sync_driver_capabilities', capabilities: ['stage1-sync', 'stage2-read-state'] }],
+    requestCall: async (_config, path) => { paths.push(path); throw stop; },
+    eventCall: async () => {},
+  }, roundCapabilities), stop);
+  assert.deepEqual(paths, ['/v1/members']);
+});
+
+test('the read-state round on its own still reads capabilities first', async () => {
+  const paths = [];
+  const stop = new Error('stop after the first read');
+  await assert.rejects(readStateCycle(config, 100, {
+    driverCall: async () => [{ type: 'sync_driver_capabilities', capabilities: ['stage1-sync', 'stage2-read-state'] }],
+    requestCall: async (_config, path) => { paths.push(path); throw stop; },
+    eventCall: async () => {},
+  }), stop);
+  assert.deepEqual(paths, ['/v1/capabilities']);
+});
+
+test('the roster-snapshot check uses the capabilities it is handed and asks the server for none', async () => {
+  const writes = [];
+  const value = await repairRosterSnapshot(config, {
+    capabilities: roundCapabilities,
+    requestCall: async () => { throw new Error('capabilities must not be read again'); },
+    publicCall: async () => ({ sequence: '5' }),
+    lastKnownCall: async () => 5n,
+    writeCall: async (args) => { writes.push(args); },
+  });
+  assert.deepEqual(value, { repaired: false, reason: 'current' });
+  assert.equal(writes.length, 0);
 });

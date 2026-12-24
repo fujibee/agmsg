@@ -33,7 +33,21 @@ import { listCodexRegistrations } from "./channels/codex-queue-store.mjs";
 const STARTING_STOPPING_GRACE_MS = 30_000;
 
 // The pure decision. `now` is injectable for tests.
-export function classify({ owner, intent, alive, reachable, lastAttempt, heartbeatFresh = false }, now = Date.now()) {
+// The update command for an install, as scripts/lib/update-command.sh prints it: a release
+// updates from @latest; a prerelease names its own exact version, so a repair never moves it
+// to a release that lacks the parts of its line. A named install adds --cmd <name>.
+export function installUpdateCommand(installRoot) {
+  let tag = "latest";
+  try {
+    let v = readFileSync(join(installRoot, "VERSION"), "utf8").split(/\r?\n/)[0].trim();
+    v = v.replace(/-dirty$/, "").replace(/^v/, "").replace(/-\d+-g[0-9a-f]+$/, "");
+    if (v.includes("-")) tag = v;
+  } catch { /* no VERSION: a release install */ }
+  const name = String(installRoot || "").replace(/\/+$/, "").split("/").pop();
+  return `npx -y agmsg@${tag} install --update${name && name !== "agmsg" ? ` --cmd ${name}` : ""}`;
+}
+
+export function classify({ owner, intent, alive, reachable, lastAttempt, heartbeatFresh = false, updateCommand = "npx -y agmsg@latest install --update" }, now = Date.now()) {
   const desired = intent?.desired ?? null;
   if (owner.state === "ready" && heartbeatFresh) {
     return { text: `agmsgd is running (gen ${owner.gen}, version ${owner.version ?? "unknown"}; recent heartbeat)`, exitCode: 0, gen: owner.gen };
@@ -56,7 +70,7 @@ export function classify({ owner, intent, alive, reachable, lastAttempt, heartbe
     // disagree -- restarting with the same files only fails again. Only
     // install.sh --update (or the npx installer) writes a fresh record.
     const advice = /digest/i.test(reason)
-      ? "Run install.sh --update (or npx agmsg@latest install --update), then agmsg daemon start."
+      ? `Run install.sh --update (or ${updateCommand}), then agmsg daemon start.`
       : "Run agmsg daemon start (recommended), or agmsg daemon disable and restart Codex.";
     return {
       text: `agmsgd is ${detail} (intent is on; reason: ${reason}${owner.state === "ready" && !reachable ? "; does not answer on its control socket" : ""}). ${advice} Unread messages are preserved.`,
@@ -217,7 +231,7 @@ async function main() {
     try { alive = isAlive({ pid: owner.executor_pid, bootId: owner.executor_boot_id, startedAt: owner.executor_started_at }); }
     catch { alive = null; } // Caller restrictions cannot refute a socket/heartbeat.
   }
-  const result = classify({ owner, intent, alive, reachable, lastAttempt, heartbeatFresh: liveness.source === 'heartbeat' });
+  const result = classify({ owner, intent, alive, reachable, lastAttempt, heartbeatFresh: liveness.source === 'heartbeat', updateCommand: installUpdateCommand(installRoot) });
   const seatState = reachable
     ? await readSeatsFromDaemon(owner, alive)
     : { state: owner.state !== "ready" || alive === false ? "daemon_not_running" : alive === null ? "liveness_unconfirmed" : "no_answer" };
@@ -244,7 +258,7 @@ async function main() {
   const pollTimeout = readPollTimeout(installRoot);
   const pollText = pollTimeout ? `Last poll timeout: ${pollTimeout.channel ?? 'unknown'} ${pollTimeout.seat ?? ''} ${pollTimeout.reason} (${pollTimeout.at ?? 'unknown time'})\n` : '';
   process.stdout.write(
-    json ? `${JSON.stringify({ ...result, poll_timeout: pollTimeout, install_verify_warning: installVerifyWarning, codex_seats: codexSeats, claude_code_seats: claudeCodeSeats, terminal_poke_seats: terminalPokeSeats, grok_queue_seats: grokQueueSeats, codex_pending: codexPending, codex_expired: codexExpired, node_sqlite_experimental: true, node_version: process.version })}\n` : `${result.text}\n${formatInstallVerifyWarning(installVerifyWarning)}${pollText}${formatSeatsNotice(seatState)}${formatSkippedTeams("Claude Code", claudeCodeSeats)}${formatSkippedTeams("Codex", codexSeats)}${formatSkippedTeams("Terminal poke", terminalPokeSeats)}${formatSkippedTeams("Grok queue", grokQueueSeats)}${formatClaudeSeats(claudeCodeSeats, all)}${formatTerminalPokeSeats(terminalPokeSeats, all)}${formatGrokQueueSeats(grokQueueSeats, all)}${formatUnregisteredPending(installRoot, codexPending, all)}`,
+    json ? `${JSON.stringify({ ...result, poll_timeout: pollTimeout, install_verify_warning: installVerifyWarning, codex_seats: codexSeats, claude_code_seats: claudeCodeSeats, terminal_poke_seats: terminalPokeSeats, grok_queue_seats: grokQueueSeats, codex_pending: codexPending, codex_expired: codexExpired, node_sqlite_experimental: true, node_version: process.version })}\n` : `${result.text}\n${formatInstallVerifyWarning(installVerifyWarning, installUpdateCommand(installRoot))}${pollText}${formatSeatsNotice(seatState)}${formatSkippedTeams("Claude Code", claudeCodeSeats)}${formatSkippedTeams("Codex", codexSeats)}${formatSkippedTeams("Terminal poke", terminalPokeSeats)}${formatSkippedTeams("Grok queue", grokQueueSeats)}${formatClaudeSeats(claudeCodeSeats, all)}${formatTerminalPokeSeats(terminalPokeSeats, all)}${formatGrokQueueSeats(grokQueueSeats, all)}${formatUnregisteredPending(installRoot, codexPending, all)}`,
   );
   process.exitCode = result.exitCode;
 }
@@ -281,11 +295,11 @@ export function currentInstallVerifyWarning(installRoot, owner, alive) {
   return { pid: owner.executor_pid, at: new Date().toISOString(), problems, current: true };
 }
 
-function formatInstallVerifyWarning(warning) {
+function formatInstallVerifyWarning(warning, updateCommand = "npx -y agmsg@latest install --update") {
   if (!warning) return '';
   const wording = { missing: 'missing', unexpected: 'not in the record', digest_mismatch: 'differs from the record', symlink: 'symlink', unreadable: 'unreadable' };
   const list = warning.problems.map((p) => `${p.path} (${wording[p.kind] ?? p.kind})`).join(', ');
-  return `Warning: agmsgd is running although scripts/ does not match its install record: ${list}. It keeps running. If this is not a change you made on purpose, run install.sh --update (or npx agmsg@latest install --update) to refresh the record.\n`;
+  return `Warning: agmsgd is running although scripts/ does not match its install record: ${list}. It keeps running. If this is not a change you made on purpose, run install.sh --update (or ${updateCommand}) to refresh the record.\n`;
 }
 
 function formatUnregisteredPending(installRoot, pending, all) {

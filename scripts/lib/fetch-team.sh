@@ -72,6 +72,29 @@ agmsg_fetch_round() {
   return "$rc"
 }
 
+# agmsg_read_flush <team> <seconds>
+# Sends this machine's read marks to the server and nothing else: one `remote-sync.sh
+# read-flush` (one Node process; no push, no pull, no roster). Returns 0 when the server
+# took them. Otherwise sets AGMSG_FETCH_REASON (one line, no address) and returns non-zero;
+# the marks stay here and go out with the next round trip.
+agmsg_read_flush() {
+  local team="$1" seconds="$2" sync="$_AGMSG_FETCH_TEAM_DIR/../remote-sync.sh" err_file rc=0 line=""
+  AGMSG_FETCH_REASON=""
+  [ -f "$sync" ] || { AGMSG_FETCH_REASON="remote-sync.sh is not installed here"; return 1; }
+  err_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-read-flush.XXXXXX")" || { AGMSG_FETCH_REASON="no temporary file could be made"; return 1; }
+  bash "$sync" read-flush --team "$team" --max-seconds "$seconds" >/dev/null 2>"$err_file" || rc=$?
+  while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || AGMSG_FETCH_REASON="$line"; done < "$err_file"
+  rm -f "$err_file"
+  AGMSG_FETCH_REASON="${AGMSG_FETCH_REASON#agmsg: }"
+  case "$AGMSG_FETCH_REASON" in *agsy_*) AGMSG_FETCH_REASON="${AGMSG_FETCH_REASON%%agsy_*}(address withheld)" ;; esac
+  [ "$rc" -eq 0 ] && return 0
+  case "$rc" in
+    14) AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
+    *) [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the upload failed (exit $rc)" ;;
+  esac
+  return "$rc"
+}
+
 # agmsg_unattended_host -> 0 when this install's recorded terminal is woken by its own runtime or
 # routine (terminal.conf wake=hook: muse, grokbot, dots). Nobody waits at a prompt there, and a
 # check runs every few minutes, so a fetch may take longer. Builtins only.

@@ -82,7 +82,7 @@ agmsg_session_start() {
     fi
   fi
   if ! agmsg_claude_code_native_storage_ready; then
-    echo "AGMSG delivery: its Claude channel only reads the sqlite storage and this install's storage config is not usable for it, so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
+    echo "AGMSG delivery: its Claude channel only reads the sqlite storage and this install's storage config is not usable for it, so the native channel is not used and no Monitor is armed. Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
     AGMSG_SESSION_START_SKIP_DIRECTIVE=1
     return 0
   fi
@@ -160,9 +160,9 @@ EOF
     # under the write lock): a seat held by another live session keeps its own
     # destination.
     if agmsg_role_session_mark_messaging_blocked "$pair_team" "$pair_agent" seat_pid_unresolved "$bare_sid"; then
-      echo "AGMSG delivery: this session's own process could not be identified, so the native channel is not used, no Monitor is armed, and the old delivery record for $pair_agent@$pair_team was cleared (agmsg daemon status shows seat_pid_unresolved). Next: run agmsg doctor."
+      echo "AGMSG delivery: this session's own process could not be identified, so the native channel is not used, no Monitor is armed, and the old delivery record for $pair_agent@$pair_team was cleared (agmsg daemon status shows seat_pid_unresolved). Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
     else
-      echo "AGMSG delivery: this session's own process could not be identified, so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
+      echo "AGMSG delivery: this session's own process could not be identified, so the native channel is not used and no Monitor is armed. Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
     fi
     AGMSG_SESSION_START_SKIP_DIRECTIVE=1
     return 0
@@ -182,7 +182,7 @@ EOF
   claim_result="$(actas_lock_claim "$pair_team" "$pair_agent" "$my_instance" 2>/dev/null || true)"
   [ -n "$claim_result" ] || claim_result="unknown:claim_failed"
   if [ "$claim_result" != ok ]; then
-    echo "AGMSG delivery: seat $pair_agent@$pair_team could not be claimed ($claim_result), so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
+    echo "AGMSG delivery: seat $pair_agent@$pair_team could not be claimed ($claim_result), so the native channel is not used and no Monitor is armed. Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
     AGMSG_SESSION_START_SKIP_DIRECTIVE=1
     return 0
   fi
@@ -193,9 +193,32 @@ EOF
   # Only now, holding the lock, may a missing record be created: an existing
   # record belongs to whoever it names, and the claim above is what shows the
   # seat is ours.
+  local own_project rec_project
+  own_project="$(agmsg_canonical_path "${PROJECT:-}" 2>/dev/null || printf '%s' "${PROJECT:-}")"
   if [ -z "$(agmsg_role_session_get "$pair_team" "$pair_agent" type 2>/dev/null || true)" ]; then
     agmsg_role_session_record "$pair_team" "$pair_agent" "$bare_sid" \
-      "$(agmsg_canonical_path "${PROJECT:-}" 2>/dev/null || printf '%s' "${PROJECT:-}")" "${TYPE:-}" "$my_instance"
+      "$own_project" "${TYPE:-}" "$my_instance"
+  else
+    # An existing record keeps its fields, but its project must be the one this
+    # seat is registered at: PROJECT is the hook's own registered path (the
+    # pair came from identities.sh on it), and this session holds the claim. A
+    # record left naming another directory made agmsgd refuse the seat
+    # (role_session_project_mismatch) across every later start.
+    rec_project="$(agmsg_role_session_get "$pair_team" "$pair_agent" project 2>/dev/null || true)"
+    if [ -n "$own_project" ] && [ "$rec_project" != "$own_project" ]; then
+      agmsg_role_session_set_project "$pair_team" "$pair_agent" "$own_project"
+      # The daemon's record of this very mismatch is answered now; the next poll
+      # writes it again if the seat is still refused.
+      if [ "$(agmsg_role_session_get "$pair_team" "$pair_agent" project 2>/dev/null || true)" = "$own_project" ] \
+        && . "${SKILL_DIR:-}/scripts/lib/down-notice.sh" 2>/dev/null; then
+        local _mm_key _mm_dir _mm_json
+        _mm_key="$(down_notice_key agmsgd.seat "$pair_team/$pair_agent")"
+        if _mm_dir="$(_down_notice_dir)" && [ -f "$_mm_dir/$_mm_key.json" ]; then
+          _mm_json="$(<"$_mm_dir/$_mm_key.json")" 2>/dev/null || _mm_json=""
+          case "$_mm_json" in *role_session_project_mismatch*) down_notice_clear "$_mm_key" >/dev/null 2>&1 || true ;; esac
+        fi
+      fi
+    fi
   fi
   # The one writer of the seat's destination (#2095), the same call actas makes.
   # It re-reads the daemon state and this project's choice, and records either
@@ -219,7 +242,7 @@ EOF
     AGMSG_SESSION_START_SKIP_DIRECTIVE=1
     return 0
   fi
-  echo "AGMSG delivery: the delivery record for $pair_agent@$pair_team did not take (${SEAT_DEST_AGMSGD_REASON:-${SEAT_DEST_MONITOR_REASON:-delivery_record_did_not_take}}), so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
+  echo "AGMSG delivery: the delivery record for $pair_agent@$pair_team did not take (${SEAT_DEST_AGMSGD_REASON:-${SEAT_DEST_MONITOR_REASON:-delivery_record_did_not_take}}), so the native channel is not used and no Monitor is armed. Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
   AGMSG_SESSION_START_SKIP_DIRECTIVE=1
   return 0
 }
