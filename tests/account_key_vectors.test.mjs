@@ -10,14 +10,16 @@ import { join } from "node:path";
 import test from "node:test";
 import { jsDecrypt, jsRecipientOf } from "../scripts/internal/age-lib.mjs";
 import { canonicalJson, ageSnapshotDigest, escrowOpenBundle } from "../scripts/internal/remote-sync.mjs";
-import { buildVectors, fingerprintOf, groupedCode } from "./helpers/account-key-vectors-build.mjs";
+import { ARGON2, argonKey, buildVectors, fingerprintOf, groupedCode, hasArgon2, hkdf, wrapAad } from "./helpers/account-key-vectors-build.mjs";
+import { createDecipheriv } from "node:crypto";
+import { ageRecipient } from "./helpers/age-vector-lib.mjs";
 
 const FILE = new URL("./fixtures/account-key-vectors.json", import.meta.url);
 const vectors = JSON.parse(readFileSync(FILE, "utf8"));
 const RECIPIENT = /^age1[0-9a-z]{58}$/u;
 
-test("the vectors file is exactly what the builder makes from the fixed inputs", () => {
-  assert.equal(readFileSync(FILE, "utf8"), `${JSON.stringify(buildVectors(), null, 2)}\n`);
+test("the vectors file is exactly what the builder makes from the fixed inputs (K is taken from the file on a Node without Argon2)", () => {
+  assert.equal(readFileSync(FILE, "utf8"), `${JSON.stringify(buildVectors({ committedK: vectors.V8.digits.k_hex }), null, 2)}\n`);
   assert.equal(vectors.V7, null);
 });
 
@@ -119,4 +121,52 @@ test("V6: the same body with an identity field is the one the server must refuse
   assert.match(identity, /^AGE-SECRET-KEY-1[0-9A-Z]+$/u);
   assert.deepEqual(rest, vectors.V5.body);
   assert.deepEqual(vectors.V6.expected, { status: 400, error: "bad_request" });
+});
+
+// V8: the R0b wraps. Opening needs no Argon2 (the vector carries K); deriving K does.
+function gcmOpen(key, wrap, aad) {
+  const bytes = Buffer.from(wrap, "base64");
+  assert.equal(bytes.length, 12 + 32 + 16);
+  const decipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12), { authTagLength: 16 });
+  decipher.setAAD(aad);
+  decipher.setAuthTag(bytes.subarray(bytes.length - 16));
+  return Buffer.concat([decipher.update(bytes.subarray(12, bytes.length - 16)), decipher.final()]);
+}
+const aadOf = (w, kind) => wrapAad({ orgId: w.org_id, version: w.account_key_version, accountPub: w.account_pub, kind });
+
+test("V8: the passkey wrap opens, with its KEK from HKDF(PRF output, salt, info), back to V1's private scalar", () => {
+  const w = vectors.V8.passkey;
+  assert.equal(w.plaintext_hex, vectors.V1.private_hex);
+  assert.equal(w.account_pub, vectors.V1.recipient);
+  assert.equal(w.aad, ["agmsg-account-wrap-v1", w.org_id, String(vectors.V1.account_key_version), vectors.V1.recipient, "passkey"].join("\n"));
+  assert.match(w.org_id, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u);
+  const kek = hkdf(Buffer.from(w.prf_first_output_hex, "hex"), Buffer.from(w.salt_hex, "hex"), "agmsg-account-key-v1");
+  assert.equal(kek.toString("hex"), w.kek_hex);
+  assert.equal(w.ciphertext_b64.length > 0 && Buffer.from(w.ciphertext_b64, "base64").subarray(0, 12).toString("hex"), w.iv_hex);
+  assert.equal(gcmOpen(kek, w.ciphertext_b64, aadOf(w, "passkey")).toString("hex"), vectors.V1.private_hex);
+  // A different wrap kind in the AAD, or another key version, does not open it.
+  assert.throws(() => gcmOpen(kek, w.ciphertext_b64, aadOf(w, "digits")));
+  assert.throws(() => gcmOpen(kek, w.ciphertext_b64, wrapAad({ orgId: w.org_id, version: 4, accountPub: w.account_pub, kind: "passkey" })));
+  // The unwrapped scalar is the one behind account_pub.
+  assert.equal(ageRecipient(gcmOpen(kek, w.ciphertext_b64, aadOf(w, "passkey")).toString("hex")), w.account_pub);
+});
+
+test("V8: the digits wrap opens with PIN_enc from the Argon2id key, back to V1's private scalar", () => {
+  const w = vectors.V8.digits;
+  assert.equal(w.plaintext_hex, vectors.V1.private_hex);
+  assert.deepEqual(w.kdf, ARGON2);
+  assert.deepEqual(w.kdf, { alg: "argon2id", m: 65536, t: 3, p: 1 });
+  assert.match(w.digits, /^[0-9]{6}$/u);
+  const K = Buffer.from(w.k_hex, "hex");
+  assert.equal(hkdf(K, Buffer.alloc(0), "pin-enc-v1").toString("hex"), w.pin_enc_hex);
+  assert.equal(hkdf(K, Buffer.alloc(0), "pin-auth-v1").toString("hex"), w.pin_auth_hex);
+  assert.notEqual(w.pin_enc_hex, w.pin_auth_hex);
+  assert.equal(gcmOpen(Buffer.from(w.pin_enc_hex, "hex"), w.enc_wrap_b64, aadOf(w, "digits")).toString("hex"), vectors.V1.private_hex);
+  // PIN_auth is not the wrap key: it cannot open the wrap.
+  assert.throws(() => gcmOpen(Buffer.from(w.pin_auth_hex, "hex"), w.enc_wrap_b64, aadOf(w, "digits")));
+});
+
+test("V8: K is Argon2id(digits, salt) with m=65536, t=3, p=1 (checked only on Node 24.7+)", { skip: !hasArgon2 && "this Node has no crypto.argon2Sync" }, () => {
+  const w = vectors.V8.digits;
+  assert.equal(argonKey(w.digits, Buffer.from(w.salt_hex, "hex")).toString("hex"), w.k_hex);
 });
