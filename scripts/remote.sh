@@ -4182,10 +4182,10 @@ _remote_configure_keyed_team() {
   rm -f "$snapshot_file"
 }
 
-# _remote_encrypted_only_stop <why> <command>: --encrypted-only found no way to keep the team
-# encrypted. One plain sentence and a command that works; nothing was registered or stored.
+# _remote_encrypted_only_stop <why> <command> [<what stays>]: --encrypted-only found no way to keep the team
+# encrypted. One plain sentence and a command that works; the team is never registered. <what stays> names any earlier step that was already done and is kept.
 _remote_encrypted_only_stop() {
-  echo "agmsg: --encrypted-only: $1, so the team was not connected; nothing was registered and nothing was stored unencrypted." >&2
+  echo "agmsg: --encrypted-only: $1, so the team was not connected; the team was not registered and nothing was stored unencrypted.${3:+ $3}" >&2
   echo "agmsg: to connect it with a key of its own instead, run: ${2}" >&2
   exit 1
 }
@@ -4402,7 +4402,8 @@ cmd_connect() {
     _REMOTE_HEALTH_ORIGIN=""
     if ! _remote_server_lists_feature "$escrow_probe_origin" key-escrow; then
       _remote_encrypted_only_stop "this server stopped offering to keep a copy of the team key (key escrow) during the connect" \
-        "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$escrow_probe_origin") --e2ee $(agmsg_shq "$team")"
+        "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$escrow_probe_origin") --e2ee $(agmsg_shq "$team")" \
+        "This machine's approval on the server was already completed and is kept, so the command above needs no new approval."
     fi
   fi
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then

@@ -1309,6 +1309,10 @@ team_stays_unregistered() {
   [ "$status" -ne 0 ]
   has "$output" "stopped offering"
   has "$output" "--e2ee"
+  # the approval had completed before the server dropped escrow: it is kept, and the text says so
+  has "$output" "approval on the server was already completed and is kept"
+  [ "$(curl -sS "$ENDPOINT/_test/authz-state" | jq -r '.approved')" = true ]
+  [ -n "$(saved_approvals)" ]
   team_stays_unregistered
   [ ! -e "$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam" ]
   [ "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "" ]
