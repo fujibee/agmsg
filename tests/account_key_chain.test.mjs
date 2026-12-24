@@ -1,86 +1,102 @@
-// Account key change-record chain (C8): followChangeChain walks records from a pinned
-// {account_key_version, account_pub}, verifying each link, and stops -- never crosses -- at the
-// first link that does not verify. Uses the shared V7 vectors (one old-key record, one device
-// record, one invalid link) so the fixture file and this logic are proven against each other.
+// Account key change-record chain: followChangeChain walks records from a pinned
+// { org_id, version, pub, sign_pub }, verifying each link against a key the client already
+// holds -- never against a key the same answer that is being verified also supplies -- and
+// stops, never crossing, at the first link that does not verify. Uses the shared V7 vectors (one
+// old-key record, one device record with its certificate, and the refused cases) so the fixture
+// file and this logic are proven against each other.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   changeRecordText, deriveAccountSignSeed, ed25519RawPublicFromSeed, followChangeChain,
-  signChangeRecord, verifyChangeRecord,
+  kindOfChangeRecord, signChangeRecord,
 } from "../scripts/internal/account-key-chain.mjs";
 
 const FILE = new URL("./fixtures/account-key-vectors.json", import.meta.url);
 const vectors = JSON.parse(readFileSync(FILE, "utf8"));
 const V7 = vectors.V7;
 
-const hexPubs = (entry) => ({
-  previousSignPub: entry.previousSignPub ? Buffer.from(entry.previousSignPub, "hex") : null,
-  deviceSignPub: entry.deviceSignPub ? Buffer.from(entry.deviceSignPub, "hex") : null,
-});
-
-test("deriveAccountSignSeed/ed25519RawPublicFromSeed reproduce the vector's old and device keys", () => {
+test("deriveAccountSignSeed/ed25519RawPublicFromSeed reproduce the vector's version-1 key", () => {
   const seed = deriveAccountSignSeed(Buffer.from(vectors.V1.private_hex, "hex"));
-  assert.equal(seed.toString("hex"), V7.old_sign_seed_hex);
-  assert.equal(ed25519RawPublicFromSeed(seed).toString("hex"), V7.old_sign_pub_hex);
+  assert.equal(seed.toString("hex"), V7.sign_seed_1_hex);
+  assert.equal(ed25519RawPublicFromSeed(seed).toString("hex"), V7.sign_pub_1_hex);
 });
 
 test("signChangeRecord produces exactly the vector's link-1 (old-key) signature", () => {
-  const seed = Buffer.from(V7.old_sign_seed_hex, "hex");
+  const seed = Buffer.from(V7.sign_seed_1_hex, "hex");
   const [link1] = V7.records;
-  const sig = signChangeRecord(seed, { orgId: V7.org_id, oldVersion: link1.old_version, newVersion: link1.new_version, newPub: link1.new_pub, deviceId: null });
+  const sig = signChangeRecord(seed, {
+    orgId: V7.org_id, oldVersion: link1.old_version, newVersion: link1.new_version,
+    newPub: link1.new_pub, newSignPub: link1.new_sign_pub, deviceId: null,
+  });
   assert.equal(sig, link1.sig);
 });
 
-test("verifyChangeRecord: the old-key link verifies against the previous version's sign_pub", () => {
-  const [link1] = V7.records;
-  assert.ok(verifyChangeRecord(link1, hexPubs(V7.record_sign_pubs[0])));
+test("kindOfChangeRecord reads the kind from the device_id field, never a separate field", () => {
+  const [link1, link2] = V7.records;
+  assert.equal(kindOfChangeRecord(link1), "old-key");
+  assert.equal(kindOfChangeRecord(link2), "device");
+  assert.equal(kindOfChangeRecord({ device_id: null, kind: "device" }), "old-key");
 });
 
-test("verifyChangeRecord: the device link verifies against the copied device sign key, not the previous account key", () => {
-  const [, link2] = V7.records;
-  assert.ok(verifyChangeRecord(link2, hexPubs(V7.record_sign_pubs[1])));
-  // Swapping in the account's own sign pub (no device key at all) must fail -- a device record
-  // is never accepted on the strength of the account's own key.
-  assert.ok(!verifyChangeRecord(link2, { previousSignPub: Buffer.from(V7.new_sign_pub_hex, "hex") }));
-});
-
-test("verifyChangeRecord: a tampered signature fails", () => {
-  const [, , link3] = V7.records;
-  assert.ok(!verifyChangeRecord(link3, hexPubs(V7.record_sign_pubs[2])));
-});
-
-test("followChangeChain: moves across the two valid links and stops at the tampered one, never crossing it", () => {
-  const recordSignPubs = V7.record_sign_pubs.map(hexPubs);
-  const result = followChangeChain(V7.pin, V7.records, recordSignPubs);
+test("followChangeChain: moves across the old-key link and the device link", () => {
+  const result = followChangeChain(V7.pin, V7.records, V7.certificates);
   assert.equal(result.consumed, V7.expected.consumed);
   assert.equal(result.moved, V7.expected.moved);
   assert.equal(result.stoppedEarly, V7.expected.stoppedEarly);
   assert.deepEqual(result.pin, V7.expected.final_pin);
 });
 
-test("followChangeChain: an old-key link whose old_version does not match the current pin is never crossed", () => {
-  const recordSignPubs = V7.record_sign_pubs.map(hexPubs);
-  // Start the pin one version ahead of what link 1 expects (4, not 3): link 1's old_version (3)
-  // no longer matches, so nothing moves at all.
-  const result = followChangeChain({ account_key_version: 4, account_pub: V7.pin.account_pub }, V7.records, recordSignPubs);
+test("followChangeChain: a record from another org is refused, pin unchanged", () => {
+  const [link1] = V7.records;
+  const foreign = { ...link1, org_id: "another-org" };
+  const result = followChangeChain(V7.pin, [foreign], []);
   assert.equal(result.consumed, 0);
-  assert.equal(result.moved, false);
-  assert.deepEqual(result.pin, { account_key_version: 4, account_pub: V7.pin.account_pub });
+  assert.deepEqual(result.pin, V7.pin);
 });
 
-test("followChangeChain: a validly-signed record with a non-forward new_version never moves the pin", () => {
-  const seed = Buffer.from(V7.old_sign_seed_hex, "hex");
-  const signPub = { previousSignPub: Buffer.from(V7.old_sign_pub_hex, "hex"), deviceSignPub: null };
-  for (const newVersion of [3, 2, 0, -1, NaN, 1.5]) {
-    const fields = { orgId: V7.org_id, oldVersion: V7.pin.account_key_version, newVersion, newPub: "age1somethingelse", deviceId: null };
-    const record = { kind: "old-key", org_id: V7.org_id, old_version: V7.pin.account_key_version, new_version: newVersion, new_pub: "age1somethingelse", device_id: null, sig: signChangeRecord(seed, fields) };
-    assert.ok(verifyChangeRecord(record, signPub), `expected a valid signature for new_version=${newVersion}`);
-    const result = followChangeChain(V7.pin, [record], [V7.record_sign_pubs[0]].map(hexPubs));
-    assert.equal(result.consumed, 0, `new_version=${newVersion} must not move the pin`);
-    assert.deepEqual(result.pin, V7.pin);
-  }
+test("followChangeChain: a substituted sign_pub (server's own key, not the held one) is refused", () => {
+  const result = followChangeChain(V7.pin, [V7.refused.substitutedSignPub], []);
+  assert.equal(result.consumed, 0);
+  assert.deepEqual(result.pin, V7.pin);
+});
+
+test("followChangeChain: a device certificate signed by an unknown key is refused", () => {
+  const afterLink1 = followChangeChain(V7.pin, [V7.records[0]], []);
+  const result = followChangeChain(afterLink1.pin, [V7.records[1]], [V7.refused.certificateUnknownSigner]);
+  assert.equal(result.consumed, 0);
+  assert.deepEqual(result.pin, afterLink1.pin);
+});
+
+test("followChangeChain: a host certificate never verifies a change record", () => {
+  const afterLink1 = followChangeChain(V7.pin, [V7.records[0]], []);
+  const result = followChangeChain(afterLink1.pin, [V7.records[1]], [V7.refused.certificateHost]);
+  assert.equal(result.consumed, 0);
+  assert.deepEqual(result.pin, afterLink1.pin);
+});
+
+test("followChangeChain: a skipped version (old_version + 2) is refused", () => {
+  const result = followChangeChain(V7.pin, [V7.refused.skippedVersion], []);
+  assert.equal(result.consumed, 0);
+  assert.deepEqual(result.pin, V7.pin);
+});
+
+test("followChangeChain: a non-integer new_version is refused, independent of the signature", () => {
+  const result = followChangeChain(V7.pin, [V7.refused.nonIntegerVersion], []);
+  assert.equal(result.consumed, 0);
+  assert.deepEqual(result.pin, V7.pin);
+});
+
+test("followChangeChain: a device record presented as old-key, or the reverse, fails on the signed text", () => {
+  const [link1, link2] = V7.records;
+  // link1 (old-key) relabeled with a device id: the text now differs from what was signed.
+  const relabeledOldKey = { ...link1, device_id: V7.device_id };
+  assert.equal(followChangeChain(V7.pin, [relabeledOldKey], V7.certificates).consumed, 0);
+  // link2 (device) relabeled as old-key (device_id stripped): same mismatch, the other way.
+  const afterLink1 = followChangeChain(V7.pin, [link1], []);
+  const relabeledDevice = { ...link2, device_id: null };
+  assert.equal(followChangeChain(afterLink1.pin, [relabeledDevice], V7.certificates).consumed, 0);
 });
 
 test("followChangeChain: an empty record list leaves the pin exactly as it was", () => {
@@ -91,7 +107,7 @@ test("followChangeChain: an empty record list leaves the pin exactly as it was",
   assert.deepEqual(result.pin, V7.pin);
 });
 
-test("changeRecordText matches C8's exact format, device id '-' for an old-key change", () => {
-  const text = changeRecordText({ orgId: "org1", oldVersion: 3, newVersion: 4, newPub: "age1xxx", deviceId: null });
-  assert.equal(text, "agmsg-account-key-change-v1\norg1\n3\n4\nage1xxx\n-");
+test("changeRecordText matches the exact seven-line format, device id '-' for an old-key change", () => {
+  const text = changeRecordText({ orgId: "org1", oldVersion: 3, newVersion: 4, newPub: "age1xxx", newSignPub: "ab", deviceId: null });
+  assert.equal(text, "agmsg-account-key-change-v1\norg1\n3\n4\nage1xxx\nab\n-");
 });

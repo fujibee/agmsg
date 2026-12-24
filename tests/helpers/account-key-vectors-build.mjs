@@ -8,7 +8,7 @@ import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { canonicalJson, ageSnapshotDigest } from "../../scripts/internal/remote-sync.mjs";
 import { ageIdentity, ageRecipient, ageSealFixed, sha256Hex, x25519Public } from "./age-vector-lib.mjs";
-import { deriveAccountSignSeed, ed25519RawPublicFromSeed, signChangeRecord } from "../../scripts/internal/account-key-chain.mjs";
+import { deriveAccountSignSeed, ed25519RawPublicFromSeed, signChangeRecord, signDeviceCert } from "../../scripts/internal/account-key-chain.mjs";
 
 const hex = (byte, n) => byte.repeat(n);
 const pair = (privateHex) => ({
@@ -71,53 +71,80 @@ function buildWraps(V1, committedK) {
   return { passkey, digits: digitsWrap };
 }
 
-// C8: one old-key record, one device record, and one invalid link (a tampered signature), all
-// from a fixed pin, account pairs and device sign seed -- no randomness.
+// The account change-record chain: the sign key derivation, one old-key record (1 -> 2), one device record (2 -> 3, with its
+// certificate signed by version 2), and the refused cases: a substituted sign_pub, a device
+// certificate signed by an unknown key, a host certificate, a skipped version, a non-integer
+// version. All from fixed inputs -- no randomness.
 function buildChangeChainVectors(V1) {
   const orgId = "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6";
-  const pin = { account_key_version: 3, account_pub: V1.recipient };
-  const oldSeed = deriveAccountSignSeed(Buffer.from(V1.private_hex, "hex"));
-  const oldSignPub = ed25519RawPublicFromSeed(oldSeed);
+  const seed1 = deriveAccountSignSeed(Buffer.from(V1.private_hex, "hex"));
+  const signPub1 = ed25519RawPublicFromSeed(seed1);
+  const pin = { org_id: orgId, version: V1.account_key_version, pub: V1.recipient, sign_pub: signPub1.toString("hex") };
 
-  // Link 1 (old-key): version 3 -> 4, a brand-new account pair.
-  const V1b = { ...pair("0c".repeat(32)), account_key_version: 4 };
-  const link1Fields = { orgId, oldVersion: 3, newVersion: 4, newPub: V1b.recipient, deviceId: null };
-  const link1 = { kind: "old-key", org_id: orgId, old_version: 3, new_version: 4, new_pub: V1b.recipient,
-    device_id: null, sig: signChangeRecord(oldSeed, link1Fields) };
-  const newSeed = deriveAccountSignSeed(Buffer.from(V1b.private_hex, "hex"));
-  const newSignPub = ed25519RawPublicFromSeed(newSeed);
+  // Link 1 (old-key): version 3 -> 4.
+  const V2key = { ...pair("0c".repeat(32)), account_key_version: V1.account_key_version + 1 };
+  const seed2 = deriveAccountSignSeed(Buffer.from(V2key.private_hex, "hex"));
+  const signPub2 = ed25519RawPublicFromSeed(seed2);
+  const link1Fields = { orgId, oldVersion: pin.version, newVersion: V2key.account_key_version, newPub: V2key.recipient, newSignPub: signPub2.toString("hex"), deviceId: null };
+  const link1 = { org_id: orgId, old_version: pin.version, new_version: V2key.account_key_version, new_pub: V2key.recipient,
+    new_sign_pub: signPub2.toString("hex"), device_id: null, sig: signChangeRecord(seed1, link1Fields) };
 
-  // Link 2 (device): version 4 -> 5, signed by a fixed device Ed25519 seed (not the device's age
-  // key -- the device's own sign key, copied into the record at commit).
+  // Device: the certificate is signed by version 2's own key, naming a live computer.
   const deviceSeed = Buffer.from("0d".repeat(32), "hex");
   const deviceSignPub = ed25519RawPublicFromSeed(deviceSeed);
-  const V1c = { ...pair("0e".repeat(32)), account_key_version: 5 };
   const deviceId = "dev_fedcba9876543210";
-  const link2Fields = { orgId, oldVersion: 4, newVersion: 5, newPub: V1c.recipient, deviceId };
-  const link2 = { kind: "device", org_id: orgId, old_version: 4, new_version: 5, new_pub: V1c.recipient,
-    device_id: deviceId, sig: signChangeRecord(deviceSeed, link2Fields) };
+  const certFields = { orgId, accountVersion: V2key.account_key_version, deviceId, deviceSignPub: deviceSignPub.toString("hex"), approvedKind: "computer" };
+  const certificate = { org_id: orgId, account_version: V2key.account_key_version, device_id: deviceId,
+    device_sign_pub: deviceSignPub.toString("hex"), approved_kind: "computer", sig: signDeviceCert(seed2, certFields) };
 
-  // Link 3: same shape as a valid old-key link, but one signature byte is flipped. The chain
-  // must stop here and the pin must land on version 5 (link 2's result), not go further.
-  const V1d = { ...pair("0f".repeat(32)), account_key_version: 6 };
-  const link3Fields = { orgId, oldVersion: 5, newVersion: 6, newPub: V1d.recipient, deviceId: null };
-  const goodSig = Buffer.from(signChangeRecord(newSeed, link3Fields), "base64url");
-  goodSig[0] ^= 0xff;
-  const link3Invalid = { kind: "old-key", org_id: orgId, old_version: 5, new_version: 6, new_pub: V1d.recipient,
-    device_id: null, sig: goodSig.toString("base64url") };
+  // Link 2 (device): version 4 -> 5, signed by that device's own sign key.
+  const V3key = { ...pair("0e".repeat(32)), account_key_version: V2key.account_key_version + 1 };
+  const seed3 = deriveAccountSignSeed(Buffer.from(V3key.private_hex, "hex"));
+  const signPub3 = ed25519RawPublicFromSeed(seed3);
+  const link2Fields = { orgId, oldVersion: V2key.account_key_version, newVersion: V3key.account_key_version, newPub: V3key.recipient, newSignPub: signPub3.toString("hex"), deviceId };
+  const link2 = { org_id: orgId, old_version: V2key.account_key_version, new_version: V3key.account_key_version, new_pub: V3key.recipient,
+    new_sign_pub: signPub3.toString("hex"), device_id: deviceId, sig: signChangeRecord(deviceSeed, link2Fields) };
+
+  // Refused: a record claiming old_version 1 with a signature from an unrelated made-up key
+  // (a substituted sign_pub -- the server serving its own key instead of the held one).
+  const attackerSeed = Buffer.from("10".repeat(32), "hex");
+  const attackerFields = { orgId, oldVersion: pin.version, newVersion: pin.version + 1, newPub: "age1attacker", newSignPub: "11".repeat(32), deviceId: null };
+  const substitutedSignPub = { org_id: orgId, old_version: pin.version, new_version: pin.version + 1, new_pub: "age1attacker",
+    new_sign_pub: "11".repeat(32), device_id: null, sig: signChangeRecord(attackerSeed, attackerFields) };
+
+  // Refused: a device certificate signed by a key the client never reached in this chain.
+  const unknownSeed = Buffer.from("12".repeat(32), "hex");
+  const unknownCertFields = { orgId, accountVersion: V2key.account_key_version, deviceId, deviceSignPub: deviceSignPub.toString("hex"), approvedKind: "computer" };
+  const certificateUnknownSigner = { org_id: orgId, account_version: V2key.account_key_version, device_id: deviceId,
+    device_sign_pub: deviceSignPub.toString("hex"), approved_kind: "computer", sig: signDeviceCert(unknownSeed, unknownCertFields) };
+
+  // Refused: the same certificate shape, correctly signed by version 2's key, but approved_kind
+  // is "host" -- a host certificate never verifies a change record.
+  const hostCertFields = { orgId, accountVersion: V2key.account_key_version, deviceId, deviceSignPub: deviceSignPub.toString("hex"), approvedKind: "host" };
+  const certificateHost = { org_id: orgId, account_version: V2key.account_key_version, device_id: deviceId,
+    device_sign_pub: deviceSignPub.toString("hex"), approved_kind: "host", sig: signDeviceCert(seed2, hostCertFields) };
+
+  // Refused: a correctly-signed old-key record that skips a version (old_version + 2).
+  const skippedFields = { orgId, oldVersion: pin.version, newVersion: pin.version + 2, newPub: V2key.recipient, newSignPub: signPub2.toString("hex"), deviceId: null };
+  const skippedVersion = { org_id: orgId, old_version: pin.version, new_version: pin.version + 2, new_pub: V2key.recipient,
+    new_sign_pub: signPub2.toString("hex"), device_id: null, sig: signChangeRecord(seed1, skippedFields) };
+
+  // Refused: new_version is not a number at all.
+  const nonIntegerVersion = { org_id: orgId, old_version: pin.version, new_version: "two", new_pub: V2key.recipient,
+    new_sign_pub: signPub2.toString("hex"), device_id: null, sig: link1.sig };
 
   return {
     org_id: orgId, pin,
-    old_sign_seed_hex: oldSeed.toString("hex"), old_sign_pub_hex: oldSignPub.toString("hex"),
-    new_sign_seed_hex: newSeed.toString("hex"), new_sign_pub_hex: newSignPub.toString("hex"),
+    sign_seed_1_hex: seed1.toString("hex"), sign_pub_1_hex: signPub1.toString("hex"),
+    sign_seed_2_hex: seed2.toString("hex"), sign_pub_2_hex: signPub2.toString("hex"),
+    sign_seed_3_hex: seed3.toString("hex"), sign_pub_3_hex: signPub3.toString("hex"),
     device_sign_seed_hex: deviceSeed.toString("hex"), device_sign_pub_hex: deviceSignPub.toString("hex"),
-    records: [link1, link2, link3Invalid],
-    record_sign_pubs: [
-      { previousSignPub: oldSignPub.toString("hex"), deviceSignPub: null },
-      { previousSignPub: null, deviceSignPub: deviceSignPub.toString("hex") },
-      { previousSignPub: newSignPub.toString("hex"), deviceSignPub: null },
-    ],
-    expected: { consumed: 2, moved: true, stoppedEarly: true, final_pin: { account_key_version: 5, account_pub: V1c.recipient } },
+    device_id: deviceId,
+    records: [link1, link2],
+    certificates: [certificate],
+    refused: { substitutedSignPub, certificateUnknownSigner, certificateHost, skippedVersion, nonIntegerVersion },
+    expected: { consumed: 2, moved: true, stoppedEarly: false,
+      final_pin: { org_id: orgId, version: V3key.account_key_version, pub: V3key.recipient, sign_pub: signPub3.toString("hex") } },
   };
 }
 
@@ -197,7 +224,7 @@ export function buildVectors({ committedK } = {}) {
 
   return {
     format: "agmsg-account-key-vectors-v1",
-    note: "Every key in this file is a fixed TEST key made from a repeated byte (01, 02, 03, 0b); none is used anywhere real, so a secret-scanner alert on an AGE-SECRET-KEY string here can be closed. Fixed inputs only. V1 account pair, V2 device pair, V3 short code, V4 handoff seals, V5 v2 body, V6 refusal, V7 change-record chain (C8), V8 account-key wraps (R0b).",
+    note: "Every key in this file is a fixed TEST key made from a repeated byte (01, 02, 03, 0b); none is used anywhere real, so a secret-scanner alert on an AGE-SECRET-KEY string here can be closed. Fixed inputs only. V1 account pair, V2 device pair, V3 short code, V4 handoff seals, V5 v2 body, V6 refusal, V7 change-record chain, V8 account-key wraps (R0b).",
     epoch_key: epochKey,
     epoch_key_2: epochKey2,
     V1, V2, V3, V4, V5, V6, V7, V8: buildWraps(V1, committedK),

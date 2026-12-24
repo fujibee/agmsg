@@ -1,6 +1,6 @@
 {
   "format": "agmsg-account-key-vectors-v1",
-  "note": "Every key in this file is a fixed TEST key made from a repeated byte (01, 02, 03, 0b); none is used anywhere real, so a secret-scanner alert on an AGE-SECRET-KEY string here can be closed. Fixed inputs only. V1 account pair, V2 device pair, V3 short code, V4 handoff seals, V5 v2 body, V6 refusal, V7 change-record chain (C8), V8 account-key wraps (R0b).",
+  "note": "Every key in this file is a fixed TEST key made from a repeated byte (01, 02, 03, 0b); none is used anywhere real, so a secret-scanner alert on an AGE-SECRET-KEY string here can be closed. Fixed inputs only. V1 account pair, V2 device pair, V3 short code, V4 handoff seals, V5 v2 body, V6 refusal, V7 change-record chain, V8 account-key wraps (R0b).",
   "epoch_key": {
     "private_hex": "0303030303030303030303030303030303030303030303030303030303030303",
     "public_hex": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
@@ -132,65 +132,104 @@
   "V7": {
     "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
     "pin": {
-      "account_key_version": 3,
-      "account_pub": "age15nsf9y4k28p83wth93tf7hafhvfajp45d2mge80ems45gz0c5gys3me64l"
+      "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
+      "version": 3,
+      "pub": "age15nsf9y4k28p83wth93tf7hafhvfajp45d2mge80ems45gz0c5gys3me64l",
+      "sign_pub": "a8cf1869f3e926e0ba0d09f125795dae8d285bcc743f8188dfc169812af5e3bb"
     },
-    "old_sign_seed_hex": "506ed25098bff0642af62fabc329733c798be8d12103f40c7e23540fdd1fb8e9",
-    "old_sign_pub_hex": "a8cf1869f3e926e0ba0d09f125795dae8d285bcc743f8188dfc169812af5e3bb",
-    "new_sign_seed_hex": "80862021d48b9181a56299a1d15943f3d703c214dd4d214e2b3219fc10883f97",
-    "new_sign_pub_hex": "420f6e0370830c369b0cc4d5ece11b993499e91b4ab9fd9e2e569dd3add3fea9",
+    "sign_seed_1_hex": "506ed25098bff0642af62fabc329733c798be8d12103f40c7e23540fdd1fb8e9",
+    "sign_pub_1_hex": "a8cf1869f3e926e0ba0d09f125795dae8d285bcc743f8188dfc169812af5e3bb",
+    "sign_seed_2_hex": "80862021d48b9181a56299a1d15943f3d703c214dd4d214e2b3219fc10883f97",
+    "sign_pub_2_hex": "420f6e0370830c369b0cc4d5ece11b993499e91b4ab9fd9e2e569dd3add3fea9",
+    "sign_seed_3_hex": "7b6abf19abfa38e8a41ff3d65d75e8254e1bc22b8be961ef6e2a9e2cf43d4fc7",
+    "sign_pub_3_hex": "1c488b24f4f15447aef891fcdc2b54decdafff38aa5dc1dd1e3eb724ba487d9c",
     "device_sign_seed_hex": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
     "device_sign_pub_hex": "91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a",
+    "device_id": "dev_fedcba9876543210",
     "records": [
       {
-        "kind": "old-key",
         "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
         "old_version": 3,
         "new_version": 4,
         "new_pub": "age1jlpmzz6ddsfn5782thxpeajzr5lcrt3hk8mz3ns5efhuuaes7vescvdnrg",
+        "new_sign_pub": "420f6e0370830c369b0cc4d5ece11b993499e91b4ab9fd9e2e569dd3add3fea9",
         "device_id": null,
-        "sig": "KZGBeuSBvk2GUFqvXq16VswDn9lKfWmm-Lf7SET9jc_OO3wtcwhUxd_R8fYaJEnxbSK4VyMWcSnCh8Xk-X4YCA"
+        "sig": "IIZeejnzWqxA45v44NXUPLXKg5DnNwyZDvrcQkcks0XQ6tK4rMDEQuADqed1NDaLLfc5udGBdJXJ783UkGY3BA"
       },
       {
-        "kind": "device",
         "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
         "old_version": 4,
         "new_version": 5,
         "new_pub": "age1tp2hsn9nerredkz2eylg7jjnm2ctkv0gp9sqgt86slcr5s5nkvyqnap3y3",
+        "new_sign_pub": "1c488b24f4f15447aef891fcdc2b54decdafff38aa5dc1dd1e3eb724ba487d9c",
         "device_id": "dev_fedcba9876543210",
-        "sig": "HMWKpOCA3HOaDp9kWE5E9g2u0vSw8DoquZG1_zbsJ8qMEKOfzaU8IAhxSDk2_fQPiXpwiaTVTwt5xJ8UC547AA"
-      },
+        "sig": "WY2Lf0qdD25uekeclZOnQWOledXE_RxSBl68o3hbjOdXLVBjk0R9DWuhp8u3P-gtsOZOVMDXpeOdBLfmDh-TCg"
+      }
+    ],
+    "certificates": [
       {
-        "kind": "old-key",
         "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
-        "old_version": 5,
-        "new_version": 6,
-        "new_pub": "age106q7j9hr4lxmx8hhfkxmjgljhg2ms2s65ev5ag3gmn0j04a4fakqvtv3u3",
+        "account_version": 4,
+        "device_id": "dev_fedcba9876543210",
+        "device_sign_pub": "91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a",
+        "approved_kind": "computer",
+        "sig": "_mfjMWodxhb5n-na8LHBBt5cP6eOm0nP5EmcVTCj3deHic2gLr6LZE9p8lYdMoAyNfuR6adYYQO7ok9VpOO-BA"
+      }
+    ],
+    "refused": {
+      "substitutedSignPub": {
+        "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
+        "old_version": 3,
+        "new_version": 4,
+        "new_pub": "age1attacker",
+        "new_sign_pub": "1111111111111111111111111111111111111111111111111111111111111111",
         "device_id": null,
-        "sig": "1_KP1VyCgXX6WDOit03MFMospXUqaZ4tbtK23YUKi0zOLdkUOi7D7btnSUjNi2JewBeG3nYwjbqrWg-gxP3LCQ"
-      }
-    ],
-    "record_sign_pubs": [
-      {
-        "previousSignPub": "a8cf1869f3e926e0ba0d09f125795dae8d285bcc743f8188dfc169812af5e3bb",
-        "deviceSignPub": null
+        "sig": "0tFcjbYEd3_ui8Gx8E4hOUXBVF1wggtD25iVRgjtYbjjtBDHTIFQ4eaBBqoC4rKo8YaZSUCSwj-xRYjkqedDAA"
       },
-      {
-        "previousSignPub": null,
-        "deviceSignPub": "91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a"
+      "certificateUnknownSigner": {
+        "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
+        "account_version": 4,
+        "device_id": "dev_fedcba9876543210",
+        "device_sign_pub": "91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a",
+        "approved_kind": "computer",
+        "sig": "Zi9tWZ6SM8v98H0wnimmTMcR-wBaME3piB16YmqUjGbqEdNBZtiwz4ospmvLPTPziOC_A6iRBu2pjBUCCdh-Cw"
       },
-      {
-        "previousSignPub": "420f6e0370830c369b0cc4d5ece11b993499e91b4ab9fd9e2e569dd3add3fea9",
-        "deviceSignPub": null
+      "certificateHost": {
+        "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
+        "account_version": 4,
+        "device_id": "dev_fedcba9876543210",
+        "device_sign_pub": "91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a",
+        "approved_kind": "host",
+        "sig": "Xxnt55aHIrqpgtoSiz77w9CH1LQw-RSqTPHEFcExLyIa8hA_Tle0ra7sG3juWXLum8gTop4ZCyCe_yNWwcQ7Dw"
+      },
+      "skippedVersion": {
+        "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
+        "old_version": 3,
+        "new_version": 5,
+        "new_pub": "age1jlpmzz6ddsfn5782thxpeajzr5lcrt3hk8mz3ns5efhuuaes7vescvdnrg",
+        "new_sign_pub": "420f6e0370830c369b0cc4d5ece11b993499e91b4ab9fd9e2e569dd3add3fea9",
+        "device_id": null,
+        "sig": "iXmNWZ8QBnTq9jJQJJrtzRu0F0SW2XX8heKRc6WMY0ULmMiDTE-GMHtcrC0egfPDJ6PN7NC3rDXO6Ca1lzQjAQ"
+      },
+      "nonIntegerVersion": {
+        "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
+        "old_version": 3,
+        "new_version": "two",
+        "new_pub": "age1jlpmzz6ddsfn5782thxpeajzr5lcrt3hk8mz3ns5efhuuaes7vescvdnrg",
+        "new_sign_pub": "420f6e0370830c369b0cc4d5ece11b993499e91b4ab9fd9e2e569dd3add3fea9",
+        "device_id": null,
+        "sig": "IIZeejnzWqxA45v44NXUPLXKg5DnNwyZDvrcQkcks0XQ6tK4rMDEQuADqed1NDaLLfc5udGBdJXJ783UkGY3BA"
       }
-    ],
+    },
     "expected": {
       "consumed": 2,
       "moved": true,
-      "stoppedEarly": true,
+      "stoppedEarly": false,
       "final_pin": {
-        "account_key_version": 5,
-        "account_pub": "age1tp2hsn9nerredkz2eylg7jjnm2ctkv0gp9sqgt86slcr5s5nkvyqnap3y3"
+        "org_id": "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6",
+        "version": 5,
+        "pub": "age1tp2hsn9nerredkz2eylg7jjnm2ctkv0gp9sqgt86slcr5s5nkvyqnap3y3",
+        "sign_pub": "1c488b24f4f15447aef891fcdc2b54decdafff38aa5dc1dd1e3eb724ba487d9c"
       }
     }
   },
