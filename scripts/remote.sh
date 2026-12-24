@@ -1380,7 +1380,7 @@ _remote_escrow_publish_epoch() {
         bundle_err="$(_remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" 2>&1 >/dev/null)" || {
           case "$bundle_err" in
             *"cannot replace or truncate a confirmed age snapshot chain"*) ;;
-            *) echo "agmsg: this computer's own copy of the team key history could not be refreshed before rotating (${bundle_err##*$'\n'}); going on with the history it already holds." >&2 ;;
+            *) echo "agmsg: this computer's own copy of the team key history could not be refreshed before rotating${bundle_err:+ (${bundle_err##*$'\n'})}; going on with the history it already holds." >&2 ;;
           esac; } ;;
       *)
         echo "agmsg: could not tell which form of the team key the server takes; the key was not sent. It stays queued here and is tried again later." >&2
