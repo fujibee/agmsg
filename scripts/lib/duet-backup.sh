@@ -120,6 +120,11 @@ agmsg_duet_write_setup() {   # <skill_dir> <version>
     echo '[ "${1:-}" = --turn ] && exit 1'
     echo 'exit 0'
   } > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  # Copied beside the target, then renamed over it: a bash that is running the old script
+  # (the setup script's own install rewrites it) keeps reading the old file. A mount that
+  # cannot rename falls back to writing in place.
+  if cp "$tmp" "$path.tmp.$$" 2>/dev/null && mv -f "$path.tmp.$$" "$path" 2>/dev/null; then rm -f "$tmp"; return 0; fi
+  rm -f "$path.tmp.$$" 2>/dev/null
   if cp "$tmp" "$path" 2>/dev/null; then rm -f "$tmp"; return 0; fi
   rm -f "$tmp"
   return 1

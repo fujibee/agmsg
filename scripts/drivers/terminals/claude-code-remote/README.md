@@ -141,7 +141,9 @@ scripts below stay as they are.
   the first turn. A restore that fails prints why; with `--turn` it exits 1 and the
   rest of the line does not run, so the agent tells the owner that line. As the
   Setup script it exits 0, so the environment still starts and the next turn tries
-  again.
+  again. A copy pasted into the Setup script field keeps the version it was pasted
+  at; after an update, paste the file from the mount again (only the mount file
+  follows the installed version).
 - **Start over as a new machine.** Move the `.agmsg/<install name>/` folder
   aside, then run the install line again.
 
