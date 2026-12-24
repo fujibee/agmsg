@@ -940,27 +940,38 @@ storage_sync_prepare_push() {
   # rides on. Placed before anything is reserved or written (raised in review).
   _sqlite_sync_require_jq_binary || return 10
 
-  local prepare generation db tl input_ok version cipher key_json key_id recipients max_blob allow_new
+  local prepare generation db tl version cipher key_json key_id recipients max_blob allow_new
   local skip_positions recheck_positions skip_filter="" skipped=0 skipped_csv=","
   local -a skip_lines
   prepare=$(cat)
-  input_ok=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r \
-    'select(.type=="sync_prepare" and (.envelope_v|type)=="number" and
-            (.cipher|type)=="string" and has("key_id") and
-            (.max_blob_bytes|type)=="number" and (.allow_new|type)=="boolean") | "ok"' 2>/dev/null)
-  [ "$input_ok" = ok ] || { _sqlite_sync_why; return 13; }
-  version=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.envelope_v')
-  cipher=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.cipher')
-  key_json=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -c '.key_id')
-  key_id=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.key_id // empty')
-  recipients=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -c '.recipients // []')
-  max_blob=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.max_blob_bytes')
-  # allow_new, the positions the engine asked to leave out of this page (rows it
-  # already found unsendable) and the positions it asked to have looked at again
-  # whatever the page limit, come out of one jq as one line.
-  allow_new=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '[(if .allow_new then 1 else 0 end),
-    ((.skip_positions // []) | map(tostring) | join(",")),
-    ((.recheck_positions // []) | map(tostring) | join(","))] | join("|")')
+  # One jq reads the whole prepare record: it checks the shape, the cipher and
+  # key pairing and the recipient list, and prints one value per line (a line
+  # per value is safe: each is a number, a fixed token, a key id that matched
+  # the pattern below, or compact JSON). Nothing is printed for a record that
+  # does not pass, which is the same refusal as before.
+  local fields
+  fields=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '
+    select(type=="object" and .type=="sync_prepare" and (.envelope_v|type)=="number" and
+           (.cipher|type)=="string" and has("key_id") and
+           (.max_blob_bytes|type)=="number" and (.allow_new|type)=="boolean")
+    | (.recipients // []) as $r
+    | (if .cipher=="none" then (.key_id==null and $r==[])
+       elif .cipher=="age-v1" then
+         ((.key_id|type)=="string" and (.key_id|test("^[a-z0-9][a-z0-9._-]{0,63}$"))
+          and ($r|type)=="array" and ($r|length)>=1 and ($r|length)<=256
+          and ($r|all(.[]; type=="string")))
+       else false end) as $ok
+    | select($ok)
+    | (.envelope_v|tostring), .cipher, (.key_id // ""), ($r|tojson), (.max_blob_bytes|tostring),
+      ([(if .allow_new then 1 else 0 end),
+        ((.skip_positions // []) | map(tostring) | join(",")),
+        ((.recheck_positions // []) | map(tostring) | join(","))] | join("|"))' 2>/dev/null) || true
+  [ -n "$fields" ] || { _sqlite_sync_why; return 13; }
+  { IFS= read -r version; IFS= read -r cipher; IFS= read -r key_id; IFS= read -r recipients
+    IFS= read -r max_blob; IFS= read -r allow_new; } <<EOF
+$fields
+EOF
+  if [ -n "$key_id" ]; then key_json="\"$key_id\""; else key_json=null; fi
   recheck_positions="${allow_new##*|}"; allow_new="${allow_new%|*}"
   skip_positions="${allow_new#*|}"; allow_new="${allow_new%%|*}"
   local position_list
@@ -969,14 +980,6 @@ storage_sync_prepare_push() {
     case "$position_list" in *[!0-9,]*|*,|*,,*) _sqlite_sync_why; return 13 ;; esac
   done
   [ "$version" = 1 ] || { _sqlite_sync_why; return 13; }
-  case "$cipher" in
-    none) [ "$key_json" = null ] && [ "$recipients" = '[]' ] || { _sqlite_sync_why; return 13; } ;;
-    age-v1)
-      printf '%s\n' "$key_id" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$' || { _sqlite_sync_why; return 13; }
-      [ "$(printf '%s\n' "$recipients" | _sqlite_sync_jq -r 'length >= 1 and length <= 256 and (all(.[]; type=="string"))')" = true ] || { _sqlite_sync_why; return 13; }
-      ;;
-    *) _sqlite_sync_why; return 13 ;;
-  esac
   case "$max_blob" in ''|*[!0-9]*) _sqlite_sync_why; return 13 ;; esac
 
   generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
