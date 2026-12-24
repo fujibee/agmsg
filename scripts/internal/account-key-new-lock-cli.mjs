@@ -54,15 +54,33 @@ export function ttyDevicePaths(platform) {
 // at the moment the confirmation would otherwise be shown.
 export function hasControllingTty({ platform = process.platform, openTty = openSync } = {}) {
   const { input, output } = ttyDevicePaths(platform);
-  let inFd, outFd;
+  // On POSIX, a single open in "r+" mode checks both directions at once, same as before this
+  // module learned about win32's two separate devices. On win32 there is no single fd that
+  // covers both, so each device is opened and checked on its own.
+  if (input === output) {
+    let fd;
+    try {
+      fd = openTty(input, "r+");
+    } catch {
+      return false;
+    }
+    closeSync(fd);
+    return true;
+  }
+  let inFd;
   try {
     inFd = openTty(input, "r");
-    outFd = input === output ? inFd : openTty(output, "w");
   } catch {
     return false;
   }
+  try {
+    const outFd = openTty(output, "w");
+    closeSync(outFd);
+  } catch {
+    closeSync(inFd);
+    return false;
+  }
   closeSync(inFd);
-  if (outFd !== inFd) closeSync(outFd);
   return true;
 }
 

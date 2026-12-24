@@ -30,6 +30,14 @@ test("hasControllingTty is true when opening /dev/tty succeeds, and closes the f
   assert.equal(hasControllingTty({ platform: "darwin", openTty }), true);
 });
 
+test("hasControllingTty on POSIX opens /dev/tty in r+ (both directions checked by one open), not read-only", async () => {
+  const { openSync } = await import("node:fs");
+  let seenMode;
+  const openTty = (path, mode) => { seenMode = mode; return openSync("/dev/null", "r"); };
+  assert.equal(hasControllingTty({ platform: "darwin", openTty }), true);
+  assert.equal(seenMode, "r+");
+});
+
 test("hasControllingTty on win32 opens CONIN$ and CONOUT$ separately, and is false if either fails", async () => {
   const { openSync } = await import("node:fs");
   const seen = [];
@@ -42,6 +50,19 @@ test("hasControllingTty on win32 opens CONIN$ and CONOUT$ separately, and is fal
     return openSync("/dev/null", "r");
   };
   assert.equal(hasControllingTty({ platform: "win32", openTty: onlyInputWorks }), false);
+});
+
+test("hasControllingTty on win32 closes the input fd when the output device fails to open", async () => {
+  const { fstatSync, openSync } = await import("node:fs");
+  let inputFd;
+  const openTty = (path) => {
+    if (path === "\\\\.\\CONOUT$") throw new Error("no console");
+    inputFd = openSync("/dev/null", "r");
+    return inputFd;
+  };
+  assert.equal(hasControllingTty({ platform: "win32", openTty }), false);
+  // A closed fd makes fstatSync throw EBADF; a leaked one would still answer.
+  assert.throws(() => fstatSync(inputFd), /EBADF/u);
 });
 
 test("resetUrlFor adds the fragment to the server's own page_url, request id percent-encoded", () => {
