@@ -17,10 +17,10 @@
 //     applies and the README says so.
 //
 // Stdlib only and no install-directory assumption, so a bundler can take this file whole.
-import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
 import {
   chmodSync, closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync,
+  readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -184,12 +184,27 @@ function stageAndSync(dir, text) {
 
 function sleepMs(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
+// A scratch directory left by a process that died between staging and cleanup holds a second copy
+// of the key text: those older than the lock bound are removed before a new one is made.
+function sweepStale(dir) {
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    if (!name.startsWith(".stage.")) continue;
+    try {
+      const path = join(dir, name);
+      if (Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS) rmSync(path, { recursive: true, force: true });
+    } catch { /* gone already */ }
+  }
+}
+
 // The lock is a hard link to a staged file: link() fails if the name exists, on a local disk and
 // on a shared mount. It is cleared only when its own mtime is older than LOCK_STALE_MS.
 function withLock(path, work) {
   const dir = dirname(path);
   const lock = `${path}.lock`;
   const deadline = Date.now() + LOCK_WAIT_MS;
+  sweepStale(dir);
   let stagedLock;
   try { stagedLock = stageAndSync(dir, "lock\n"); } catch { refuse("lock", "the key file cannot be locked here; the file was left untouched"); }
   const { scratch, staged } = stagedLock;
@@ -199,7 +214,20 @@ function withLock(path, work) {
         if (error.code !== "EEXIST") refuse("lock", "the key file cannot be locked here; the file was left untouched");
       }
       try {
-        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) { unlinkSync(lock); continue; }
+        const seen = statSync(lock);
+        if (Date.now() - seen.mtimeMs > LOCK_STALE_MS) {
+          if (!seen.isFile()) throw Object.assign(new Error("lock is not a file"), { code: "ENOTFILE" });
+          // Move the aged lock aside by name, then check it is the very file that was seen: a
+          // waiter that looked earlier must not remove a lock another waiter has just taken.
+          const moved = `${lock}.stale.${randomBytes(6).toString("hex")}`;
+          renameSync(lock, moved);
+          const got = statSync(moved);
+          if (got.ino !== seen.ino || got.dev !== seen.dev) {
+            try { linkSync(moved, lock); } catch { /* somebody took the name already */ }
+          }
+          unlinkSync(moved);
+          continue;
+        }
       } catch (error) {
         // The lock vanished between the link and the look: try again at once. Any other error
         // (cannot stat it, cannot remove an aged one) is not transient: it waits and ends at the deadline.

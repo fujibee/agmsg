@@ -217,3 +217,32 @@ test("an aged lock that cannot be removed ends at the deadline with a refusal, n
     rmSync(`${t.file}.lock`, { recursive: true, force: true });
   } finally { t.done(); }
 });
+
+test("a scratch directory left by a dead writer is swept; a fresh one is left alone", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    const dir = join(t.file, "..");
+    mkdirSync(join(dir, ".stage.old"));
+    writeFileSync(join(dir, ".stage.old", "k"), "copy");
+    mkdirSync(join(dir, ".stage.new"));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(join(dir, ".stage.old"), old, old);
+    replaceKeyFile(t.file, 1, () => {});
+    assert.equal(existsSync(join(dir, ".stage.old")), false);
+    assert.equal(existsSync(join(dir, ".stage.new")), true);
+  } finally { t.done(); }
+});
+
+test("two waiters that saw the same aged lock cannot both take it", () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    writeFileSync(`${t.file}.lock`, "A\n");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(`${t.file}.lock`, old, old);
+    // one writer clears the aged lock and writes; the lock it held is gone and nothing is left behind
+    assert.equal(replaceKeyFile(t.file, 1, () => {}).revision, 2);
+    assert.deepEqual(readdirSync(join(t.file, "..")).filter((n) => n.includes(".lock") || n.includes(".stale")), []);
+  } finally { t.done(); }
+});
