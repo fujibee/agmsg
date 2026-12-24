@@ -22,7 +22,7 @@ import {
   chmodSync, closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export const KEY_FILE_FORMAT = "agmsg-key-file-v1";
 export const LOCK_STALE_MS = 30_000;
@@ -170,8 +170,13 @@ function ensurePrivateDir(dir) {
   }
 }
 
-function stageAndSync(dir, text) {
-  const scratch = mkdtempSync(join(dir, ".stage."));
+// Scratch directories are named for the one key file they belong to, so a sweep never reaches
+// anything else that lives in the same directory.
+const stagePrefix = (path) => `.${basename(path)}.stage.`;
+
+function stageAndSync(path, text) {
+  const dir = dirname(path);
+  const scratch = mkdtempSync(join(dir, stagePrefix(path)));
   const staged = join(scratch, "k");
   const fd = openSync(staged, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
@@ -186,16 +191,40 @@ function sleepMs(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0,
 
 // A scratch directory left by a process that died between staging and cleanup holds a second copy
 // of the key text: those older than the lock bound are removed before a new one is made.
-function sweepStale(dir) {
+function sweepStale(path) {
+  const dir = dirname(path);
   let names;
   try { names = readdirSync(dir); } catch { return; }
   for (const name of names) {
-    if (!name.startsWith(".stage.")) continue;
+    if (!name.startsWith(stagePrefix(path))) continue;
     try {
       const path = join(dir, name);
       if (Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS) rmSync(path, { recursive: true, force: true });
     } catch { /* gone already */ }
   }
+}
+
+// Removing an aged lock is itself serialized by a second lock (the break lock, taken the same way),
+// and the lock is looked at again under it: only the very file that was judged aged is removed.
+// A fresh lock a faster waiter has just taken is never removed, and no lock name is ever free
+// while somebody holds it. (A holder that works longer than the bound is treated as dead; the
+// revision check inside the lock still refuses its second writer.)
+function breakStale(path, lock, seen) {
+  const breaker = `${lock}.break`;
+  let staged;
+  try { staged = stageAndSync(path, "break\n"); } catch { return; }
+  try {
+    try { linkSync(staged.staged, breaker); } catch (error) {
+      if (error.code !== "EEXIST") return;
+      try { if (Date.now() - statSync(breaker).mtimeMs > LOCK_STALE_MS) unlinkSync(breaker); } catch { /* gone */ }
+      return;
+    }
+    try {
+      const now = statSync(lock);
+      if (now.ino === seen.ino && now.dev === seen.dev && Date.now() - now.mtimeMs > LOCK_STALE_MS) unlinkSync(lock);
+    } catch { /* already gone */ }
+    finally { try { unlinkSync(breaker); } catch { /* gone */ } }
+  } finally { rmSync(staged.scratch, { recursive: true, force: true }); }
 }
 
 // The lock is a hard link to a staged file: link() fails if the name exists, on a local disk and
@@ -204,10 +233,10 @@ function withLock(path, work) {
   const dir = dirname(path);
   const lock = `${path}.lock`;
   const deadline = Date.now() + LOCK_WAIT_MS;
-  sweepStale(dir);
+  sweepStale(path);
   let stagedLock;
   const token = `${randomBytes(12).toString("hex")}\n`;
-  try { stagedLock = stageAndSync(dir, token); } catch { refuse("lock", "the key file cannot be locked here; the file was left untouched"); }
+  try { stagedLock = stageAndSync(path, token); } catch { refuse("lock", "the key file cannot be locked here; the file was left untouched"); }
   const { scratch, staged } = stagedLock;
   try {
     for (;;) {
@@ -218,15 +247,7 @@ function withLock(path, work) {
         const seen = statSync(lock);
         if (Date.now() - seen.mtimeMs > LOCK_STALE_MS) {
           if (!seen.isFile()) throw Object.assign(new Error("lock is not a file"), { code: "ENOTFILE" });
-          // Move the aged lock aside by name, then check it is the very file that was seen: a
-          // waiter that looked earlier must not remove a lock another waiter has just taken.
-          const moved = `${lock}.stale.${randomBytes(6).toString("hex")}`;
-          renameSync(lock, moved);
-          const got = statSync(moved);
-          if (got.ino !== seen.ino || got.dev !== seen.dev) {
-            try { linkSync(moved, lock); } catch { /* somebody took the name already */ }
-          }
-          unlinkSync(moved);
+          breakStale(path, lock, seen);
           continue;
         }
       } catch (error) {
@@ -246,7 +267,7 @@ function withLock(path, work) {
 
 function writeNew(path, doc) {
   const dir = dirname(path);
-  const { scratch, staged } = stageAndSync(dir, `${JSON.stringify(doc)}\n`);
+  const { scratch, staged } = stageAndSync(path, `${JSON.stringify(doc)}\n`);
   try { renameSync(staged, path); } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createPrivateKey, sign, verify, createPublicKey } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, unlinkSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -223,14 +223,17 @@ test("a scratch directory left by a dead writer is swept; a fresh one is left al
   try {
     createKeyFile(t.file);
     const dir = join(t.file, "..");
-    mkdirSync(join(dir, ".stage.old"));
-    writeFileSync(join(dir, ".stage.old", "k"), "copy");
-    mkdirSync(join(dir, ".stage.new"));
+    mkdirSync(join(dir, ".agmsg-keys.json.stage.old"));
+    writeFileSync(join(dir, ".agmsg-keys.json.stage.old", "k"), "copy");
+    mkdirSync(join(dir, ".agmsg-keys.json.stage.new"));
+    mkdirSync(join(dir, ".other.stage.old"));
     const old = new Date(Date.now() - 60_000);
-    utimesSync(join(dir, ".stage.old"), old, old);
+    utimesSync(join(dir, ".agmsg-keys.json.stage.old"), old, old);
+    utimesSync(join(dir, ".other.stage.old"), old, old);
     replaceKeyFile(t.file, 1, () => {});
-    assert.equal(existsSync(join(dir, ".stage.old")), false);
-    assert.equal(existsSync(join(dir, ".stage.new")), true);
+    assert.equal(existsSync(join(dir, ".agmsg-keys.json.stage.old")), false);
+    assert.equal(existsSync(join(dir, ".agmsg-keys.json.stage.new")), true);
+    assert.equal(existsSync(join(dir, ".other.stage.old")), true);
   } finally { t.done(); }
 });
 
@@ -257,5 +260,36 @@ test("a writer releases only its own lock: another writer's lock in its place is
       writeFileSync(`${t.file}.lock`, "someone-else\n");
     });
     assert.equal(readFileSync(`${t.file}.lock`, "utf8"), "someone-else\n");
+  } finally { t.done(); }
+});
+
+test("many writers meeting an aged lock at once lose no update and never hold it together", async () => {
+  const t = place();
+  try {
+    createKeyFile(t.file);
+    writeFileSync(`${t.file}.lock`, "dead\n");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(`${t.file}.lock`, old, old);
+    const body = `
+      import { readKeyFile, replaceKeyFile } from ${JSON.stringify(new URL("../scripts/internal/key-file.mjs", import.meta.url).href)};
+      const file = process.argv[1];
+      let done = false;
+      for (let i = 0; i < 200 && !done; i++) {
+        try {
+          const rev = readKeyFile(file).revision;
+          replaceKeyFile(file, rev, (d) => { d.teams.t = d.teams.t ?? { kind: "own-key", keys: {} }; d.teams.t.keys[process.pid + "-" + i] = "k"; });
+          done = true;
+        } catch (e) { if (!["stale", "busy"].includes(e.code)) throw e; }
+      }
+      process.exit(done ? 0 : 3);`;
+    const children = Array.from({ length: 6 }, () => new Promise((resolve) => {
+      const c = spawn(process.execPath, ["--input-type=module", "-e", body, t.file], { stdio: "ignore" });
+      c.on("exit", resolve);
+    }));
+    const codes = await Promise.all(children);
+    assert.deepEqual(codes, [0, 0, 0, 0, 0, 0]);
+    const doc = readKeyFile(t.file);
+    assert.equal(Object.keys(doc.teams.t.keys).length, 6);
+    assert.equal(doc.revision, 7);
   } finally { t.done(); }
 });
