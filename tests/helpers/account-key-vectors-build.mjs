@@ -38,7 +38,7 @@ export const hasArgon2 = typeof nodeCrypto.argon2Sync === "function";
 export const argonKey = (digits, salt) => nodeCrypto.argon2Sync("argon2id", {
   message: Buffer.from(digits, "utf8"), nonce: salt, parallelism: ARGON2.p, tagLength: 32, memory: ARGON2.m, passes: ARGON2.t });
 
-function buildWraps(V1) {
+function buildWraps(V1, committedK) {
   const orgId = "0f3c5e7a-1b2d-4c6e-8f90-a1b2c3d4e5f6";
   const scalar = Buffer.from(V1.private_hex, "hex");
   const common = { org_id: orgId, account_key_version: V1.account_key_version, account_pub: V1.recipient };
@@ -56,7 +56,9 @@ function buildWraps(V1) {
   const digits = "123456";
   const dSalt = Buffer.from("14".repeat(32), "hex");
   const dIv = Buffer.from("15".repeat(12), "hex");
-  const K = argonKey(digits, dSalt);
+  // Without crypto.argon2Sync (Node before 24.7) K comes from the committed file; everything
+  // derived from it is still rebuilt, and only the Argon2 step itself goes unchecked.
+  const K = hasArgon2 ? argonKey(digits, dSalt) : Buffer.from(committedK, "hex");
   const pinEnc = hkdf(K, Buffer.alloc(0), "pin-enc-v1");
   const pinAuth = hkdf(K, Buffer.alloc(0), "pin-auth-v1");
   const digitsWrap = {
@@ -68,7 +70,7 @@ function buildWraps(V1) {
   return { passkey, digits: digitsWrap };
 }
 
-export function buildVectors() {
+export function buildVectors({ committedK } = {}) {
   const V1 = { ...pair("01".repeat(32)), account_key_version: 3 };
   const V2 = { ...pair("02".repeat(32)), device_id: "dev_0123456789abcdef" };
   const epochKey = { ...pair("03".repeat(32)), key_id: "k-vector-1" };
@@ -145,7 +147,7 @@ export function buildVectors() {
     note: "Every key in this file is a fixed TEST key made from a repeated byte (01, 02, 03, 0b); none is used anywhere real, so a secret-scanner alert on an AGE-SECRET-KEY string here can be closed. Fixed inputs only. V1 account pair, V2 device pair, V3 short code, V4 handoff seals, V5 v2 body, V6 refusal, V8 account-key wraps (R0b). V7 is reserved and empty.",
     epoch_key: epochKey,
     epoch_key_2: epochKey2,
-    V1, V2, V3, V4, V5, V6, V7: null, V8: buildWraps(V1),
+    V1, V2, V3, V4, V5, V6, V7: null, V8: buildWraps(V1, committedK),
   };
 }
 

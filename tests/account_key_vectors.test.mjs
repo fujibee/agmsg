@@ -18,8 +18,8 @@ const FILE = new URL("./fixtures/account-key-vectors.json", import.meta.url);
 const vectors = JSON.parse(readFileSync(FILE, "utf8"));
 const RECIPIENT = /^age1[0-9a-z]{58}$/u;
 
-test("the vectors file is exactly what the builder makes from the fixed inputs", { skip: !hasArgon2 && "this Node has no crypto.argon2Sync" }, () => {
-  assert.equal(readFileSync(FILE, "utf8"), `${JSON.stringify(buildVectors(), null, 2)}\n`);
+test("the vectors file is exactly what the builder makes from the fixed inputs (K is taken from the file on a Node without Argon2)", () => {
+  assert.equal(readFileSync(FILE, "utf8"), `${JSON.stringify(buildVectors({ committedK: vectors.V8.digits.k_hex }), null, 2)}\n`);
   assert.equal(vectors.V7, null);
 });
 
@@ -166,7 +166,7 @@ test("V8: the digits wrap opens with PIN_enc from the Argon2id key, back to V1's
   assert.throws(() => gcmOpen(Buffer.from(w.pin_auth_hex, "hex"), w.enc_wrap_b64, aadOf(w, "digits")));
 });
 
-test("V8: K is Argon2id(digits, salt) with m=65536, t=3, p=1", { skip: !hasArgon2 && "this Node has no crypto.argon2Sync" }, () => {
+test("V8: K is Argon2id(digits, salt) with m=65536, t=3, p=1 (checked only on Node 24.7+)", { skip: !hasArgon2 && "this Node has no crypto.argon2Sync" }, () => {
   const w = vectors.V8.digits;
   assert.equal(argonKey(w.digits, Buffer.from(w.salt_hex, "hex")).toString("hex"), w.k_hex);
 });
