@@ -5032,26 +5032,41 @@ test("pull bootstrap seeds from a roster snapshot, then applies only mutations a
 // from remote_sync_history.test.mjs, grown a `/v1/read-state/sync` fake and
 // a tiny stateful driver so it can answer `history-bound` honestly across
 // more than one `historyPage` call.
-function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier }) {
-  const state = { marker: null, readPrepareCalls: [], readApplyCalls: [], messagePaths: [] };
+function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier, listed = true,
+  features = ["roster-snapshot", "unlisted-member-read-state"], name = "agentA" }) {
+  const state = { marker: null, readPrepareCalls: [], readApplyCalls: [], readStateRequests: [],
+    messagePaths: [], driverOps: [] };
   const message = (seq) => ({ server_seq: String(seq), id: `550e8400-e29b-41d4-a716-${String(seq).padStart(12, "0")}`,
     server_received_at: "2026-12-20T00:00:00.000000Z", envelope: { v: 1, cipher: "none", key_id: null, blob: "x" } });
   const deps = {
     healthCall: async () => ({ server_instance_id: serverId, team_id: teamId }),
     requestCall: async (_cfg, path, init = {}) => {
       if (path === "/v1/read-state/sync") {
+        const body = JSON.parse(init.body);
+        state.readStateRequests.push(body);
+        // A member outside the server's own roster (`listed: false`, e.g.
+        // joined after the team registered) is only answered when the
+        // caller negotiated `include_unlisted_members` -- exactly the
+        // capability check `unlistedReadMembers`/`askUnlisted` exist for.
+        const answerable = listed || body.include_unlisted_members === true;
         return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
           min_available_seq: String(floor), current_seq: "20",
-          items: frontier === null ? [] : [{ kind: "frontier", member_id: memberId, server_seq: String(frontier) }],
+          items: (frontier === null || !answerable) ? [] :
+            [{ kind: "frontier", member_id: memberId, server_seq: String(frontier) }],
           has_more: false, next_page_after: null };
       }
       if (path === "/v1/capabilities") {
         return { server_instance_id: serverId, team_id: teamId, protocol_version: 1, team_name: "n",
           min_available_seq: String(floor), current_seq: "20", next_sequence_boundary: "21",
           accepted_envelope_versions: [1], write_allowed_ciphers: ["none"], policy_revision: "0",
-          effective_from_seq: "1", max_blob_bytes: "1048576",
+          effective_from_seq: "1", max_blob_bytes: "1048576", features,
           policy_history: [{ policy_revision: "0", effective_from_seq: "1",
             accepted_envelope_versions: [1], write_allowed_ciphers: ["none"] }] };
+      }
+      if (path === "/v1/members") {
+        return { server_instance_id: serverId, team_id: teamId, protocol_version: 1,
+          min_available_seq: String(floor), members_revision: "1",
+          members: listed ? [{ member_id: memberId, name, registrations: [] }] : [] };
       }
       state.messagePaths.push(path);
       const [, after, limit] = path.match(/after=(\d+)&limit=(\d+)/);
@@ -5063,8 +5078,11 @@ function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier }) {
       projection: { body: "b", from_agent: "a", to_agent: "b", created_at: "2026-12-20T00:00:00.000000Z" } }),
     logApplyCall: async () => {},
     eventCall: async () => {},
-    localMemberIdsCall: async () => ({ ids: new Set([memberId]), left: new Set(), names: new Map([[memberId, "agentA"]]) }),
+    localMemberIdsCall: async () => ({ ids: new Set([memberId]), left: new Set(), names: new Map([[memberId, name]]) }),
     driverCall: async (operation, _cfg, input) => {
+      state.driverOps.push(operation);
+      if (operation === "capabilities") return [{ type: "sync_driver_capabilities",
+        capabilities: ["stage1-sync", "stage1-resync", "stage2-read-state"] }];
       if (operation === "history-bound") {
         return [{ type: "sync_history_bound", transport_cursor: "20",
           held_low: state.marker === null ? null : String(state.marker), held_low_at: null,
@@ -5129,24 +5147,29 @@ test("pull bootstrap in fetch mode says when this member's read position is belo
   const serverId = "018f3f7e-0000-7000-8000-000000000002";
   const memberId = "018f3f7e-0000-7000-8000-000000000010";
   const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
-  // This member has no read state on the server at all (frontier: null --
-  // read nothing yet, defaults to 0), and retention has already cut
-  // everything at or before 10: the gap below 10 is gone and cannot be
-  // fetched. (The server's own read-state response can never itself report
-  // a frontier below its floor -- that is enforced on this client by
-  // `validateReadStatePage` -- so "has read less than is retained" shows up
-  // as no-frontier-yet against a floor that has since moved, not as a
-  // frontier value below it.)
-  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 10, frontier: null });
+  // A real frontier (5) -- satisfying the read-state response's own floor
+  // (0), as `validateReadStatePage` requires -- against a STALE, larger
+  // floor from the earlier roster-snapshot fetch (15). Retention only grows
+  // on a real server, so the snapshot's own floor can never legitimately
+  // exceed what a later read-state call reports; this constructs the
+  // inconsistent case on purpose, as a defence against a server that is
+  // wrong or non-monotonic, not a case a correct server can produce. (A
+  // member with no frontier at all is a DIFFERENT case -- see "no frontier"
+  // below -- and no longer reaches this clamp at all: it never walks.)
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 5 });
   const stderr = [];
   const originalWrite = process.stderr.write.bind(process.stderr);
   process.stderr.write = (text) => { stderr.push(text); return true; };
   try {
-    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+    // A small page limit on purpose: the default (1000) would fetch this
+    // whole 20-message history in one page, overshooting straight to the
+    // real floor (0) before the clamp-to-15 stop can take effect at a page
+    // boundary -- the same reason the first test above uses a small limit.
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 2 }, {
       ...deps,
       publicSnapshotCall: async () => ({
         server_instance_id: serverId, team_id: teamId, team_name: "source",
-        min_available_seq: "10", features: ["roster-snapshot"],
+        min_available_seq: "15", features: ["roster-snapshot"],
       }),
       requestPublicCall: async (_cfg, path) => {
         if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
@@ -5157,9 +5180,108 @@ test("pull bootstrap in fetch mode says when this member's read position is belo
     process.stderr.write = originalWrite;
   }
   assert.ok(stderr.some((line) => line.includes("below what the server still retains")), stderr.join(""));
-  // Clamped to the floor (10): nothing below it was asked for.
-  assert.ok(state.marker === null || state.marker >= 10);
-  assert.ok(state.messagePaths.every((path) => !/after=[0-9]/.test(path) || Number(path.match(/after=(\d+)/)[1]) >= 10));
+  // Clamped to the snapshot's stale floor (15): nothing below it was asked for.
+  assert.ok(state.marker === null || state.marker >= 15);
+  // The lowest message a page actually fetches is `after + 1`, not `after`
+  // itself -- a page may still walk one page-worth past 15 before the stop
+  // takes effect at a page boundary, but never past the floor (14 would be).
+  assert.ok(state.messagePaths.every((path) => {
+    const match = path.match(/after=(\d+)/);
+    return !match || Number(match[1]) + 1 >= 15;
+  }));
+});
+
+test("pull bootstrap in fetch mode never walks for a member with no frontier at all -- a brand-new member has nothing to have missed", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  // No frontier at all (never read anything, most likely because this
+  // member just joined and there was nothing of theirs to read yet).
+  // Mapping that to 0 would walk every brand-new member's first connect
+  // through full retained history; it must instead cause no walk at all.
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: null });
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+    ...deps,
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  assert.equal(state.messagePaths.length, 0, "no history page was fetched for a member with no frontier");
+});
+
+test("pull bootstrap in fetch mode asks for an unlisted (post-registration) member's own read state, and applies its frontier and exact reads", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentB" }]);
+  // This member joined after the team registered with the server: it has no
+  // row in /v1/members (`listed: false`), and only answers when the caller
+  // negotiates `include_unlisted_members` the way `readStateCycle` already
+  // does. Without that negotiation this install's own member looks exactly
+  // like a member with no frontier at all -- the "no walk" case above -- even
+  // though the server does have the answer and would give it if asked right.
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 12, listed: false,
+    name: "agentB" });
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 3 }, {
+    ...deps,
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      throw new Error(`unexpected public call ${path}`);
+    },
+  });
+  assert.ok(state.readStateRequests.length > 0 &&
+    state.readStateRequests.every((body) => body.include_unlisted_members === true),
+    "every read-state request must negotiate include_unlisted_members for an unlisted member");
+  const appliedFrontier = state.readApplyCalls.flat().find((r) => r.type === "sync_read_frontier");
+  assert.equal(appliedFrontier?.server_seq, "12");
+  // Covered down to this member's own read position (12), not the floor (0).
+  assert.ok(state.marker !== null && state.marker <= 12);
+});
+
+test("pull bootstrap in fetch mode bounds the gap-closing walk by page count, and says incomplete rather than hang", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 0 });
+  // A server that always reports more to fetch and never lets the walk
+  // reach the read position (or the floor): an unbounded walk would run
+  // forever. `historyPageCall` is overridden directly so the test does not
+  // depend on the mock's own page arithmetic to manufacture that -- it just
+  // asserts the bound this function owns, by counting how many times it is
+  // called.
+  let historyPageCalls = 0;
+  const stderr = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (text) => { stderr.push(text); return true; };
+  try {
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+      ...deps,
+      historyPageCall: async () => { historyPageCalls += 1; return { outcome: "fetched", from: "999999", more: true }; },
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "0", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_cfg, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+        throw new Error(`unexpected public call ${path}`);
+      },
+    });
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.ok(stderr.some((line) => line.includes("bounded number of pages")), stderr.join(""));
+  assert.equal(historyPageCalls, 20, `expected exactly the 20-page bound, got ${historyPageCalls}`);
 });
 
 test("pull bootstrap seeds from a roster snapshot even when retention has cut the mutation that is already in it", async () => {
