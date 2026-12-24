@@ -577,7 +577,12 @@ _sqlite_sync_read_dirty_schema() {
     CREATE TRIGGER IF NOT EXISTS sync_read_dirty_b_del AFTER DELETE ON sync_bindings
     BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
       ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
-  " >/dev/null 2>&1
+  " >/dev/null 2>&1 || return $?
+  # A mark table made by the build that only had the idle skip has no roster column: add it, keeping
+  # its rows (their algorithm tag no longer matches, so the next cycle works the answer out once).
+  if [ "$(agmsg_sqlite "$1" "SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';" 2>/dev/null | LC_ALL=C tr -d '\r')" = 0 ]; then
+    agmsg_sqlite "$1" "ALTER TABLE sync_read_mark ADD COLUMN roster TEXT NOT NULL DEFAULT '';" >/dev/null 2>&1 || return $?
+  fi
 }
 
 _sqlite_sync_schema() {
@@ -2448,7 +2453,7 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
         LEFT JOIN read_held h ON b.seq=b.own AND h.to_agent=r.agent AND h.seq=b.seq
        WHERE b.seq IS NOT NULL AND b.norows=0 AND b.seq>r.base AND b.seq<=r.top
        GROUP BY r.member_id
-      HAVING b.seq<>b.own OR MIN(h.msg_id) IS NOT NULL;
+      HAVING b.own IS NULL OR b.seq<>b.own OR MIN(h.msg_id) IS NOT NULL;
     -- The reads this machine made of messages above that base, as the aliases the server is told
     -- about; only those can ever be sent (a frontier is never below a base).
     CREATE TEMP TABLE calc_aliases AS
