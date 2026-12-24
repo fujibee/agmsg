@@ -4588,6 +4588,87 @@ pushed_with() {
   [ "${output#*"agsy_"}" = "$output" ]
 }
 
+@test "send on a fetch team says on the server when the server took it, even if a later step of the round trip failed" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/fail-next?route=read-state" >/dev/null
+  run bash "$SCRIPTS/send.sh" testteam alice bob "taken, then a later step failed"
+  [ "$status" -eq 0 ]
+  [ "$(pushed_with "taken, then a later step failed")" -eq 1 ]
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  refute grep -qF "queued on this machine" <<<"$output"
+}
+
+@test "send on a fetch team says unknown, not on the server, when its own acknowledgement cannot be read" {
+  fetch_team
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/send.sh" testteam alice bob "ack unreadable"
+  [ "$status" -eq 0 ]
+  [ "$(pushed_with "ack unreadable")" -eq 1 ]
+  grep -qF "whether the server has it is unknown" <<<"$output"
+  refute grep -qF "(on the server)" <<<"$output"
+}
+
+_dot_backup_fixture() {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  printf '#!/bin/bash\necho "$*" >> "%s/dots-wake.calls"\n' "$BATS_TEST_TMPDIR" > "$SCRIPTS/dots-wake.sh"
+  rm -f "$BATS_TEST_TMPDIR/dots-wake.calls"
+}
+
+_fail_ack_lookup_shim() {
+  local real; real="$(command -v sqlite3)"
+  mkdir -p "$BATS_TEST_TMPDIR/shim"
+  cat > "$BATS_TEST_TMPDIR/shim/sqlite3" <<SHIM
+#!/bin/bash
+for a in "\$@"; do case "\$a" in *"direction='push' AND server_seq IS NOT NULL"*) exit 1 ;; esac; done
+exec "$real" "\$@"
+SHIM
+  chmod +x "$BATS_TEST_TMPDIR/shim/sqlite3"
+}
+
+@test "send on a Dot asks for a backup when the state is unknown or queued, and not when it is on the server" {
+  fetch_team
+  _dot_backup_fixture
+  run bash "$SCRIPTS/send.sh" testteam alice bob "dot confirmed"
+  [ "$status" -eq 0 ]
+  grep -qF "(on the server)" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/dots-wake.calls" ]
+
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/send.sh" testteam alice bob "dot unknown"
+  [ "$status" -eq 0 ]
+  grep -qF "whether the server has it is unknown" <<<"$output"
+  grep -qx -- "--after-change" "$BATS_TEST_TMPDIR/dots-wake.calls"
+
+  rm -f "$BATS_TEST_TMPDIR/dots-wake.calls"
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/send.sh" testteam alice bob "dot queued"
+  [ "$status" -eq 0 ]
+  grep -qF "queued on this machine, not sent yet:" <<<"$output"
+  grep -qx -- "--after-change" "$BATS_TEST_TMPDIR/dots-wake.calls"
+}
+
+@test "send on a fetch team does not take agmsgd's background 'nothing queued' as its own acknowledgement" {
+  # The background round trip counted nothing unsent before this message was stored,
+  # then finished while this send waited for its lock: the message is still only here.
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 2\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam","by":"agmsgd"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  printf '{"last_success_at":"2026-12-01T00:00:00Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+  ( while kill -0 "$HOLDER" 2>/dev/null; do sleep 0.2; done; printf '{"last_success_at":"2026-12-01T00:00:05Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+    printf '{"event":"fetch.summary","sent":0,"queued":0,"pulled":0}\n' >> "$TEST_SKILL_DIR/run/remote-sync.testteam.log" ) &
+  AGMSG_SEND_FETCH_SECONDS=20 run bash "$SCRIPTS/send.sh" testteam alice bob "stored after the background count"
+  wait "$HOLDER" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [ "$(pushed_with "stored after the background count")" -eq 0 ]
+  grep -qF "Stored for bob in team testteam: queued on this machine, not sent yet:" <<<"$output"
+  refute grep -qF "(on the server)" <<<"$output"
+}
+
 @test "send on a fetch team is queued, not sent, while another fetch holds the team" {
   fetch_team
   hold_fetch_lock
