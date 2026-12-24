@@ -80,6 +80,17 @@ test("anchor: the raw host id appears nowhere in the code body", async () => {
   assert.equal(JSON.stringify(r.body).includes(SEED), false);
 });
 
+test("e2ee: the code body carries e2ee true only when asked, and the key proof is the same either way", async () => {
+  const dir = seededInstall();
+  const plain = await fullCodeBody(dir, CLOUD, { features: ["device-key-proof"], now: () => 1_800_000_000_000 });
+  const flagged = await fullCodeBody(dir, CLOUD, { features: ["device-key-proof"], now: () => 1_800_000_000_000, e2ee: true });
+  assert.equal("e2ee" in plain.body, false);
+  assert.equal(flagged.body.e2ee, true);
+  const { e2ee: _flag, ...rest } = flagged.body;
+  assert.deepEqual(Object.keys(rest).sort(), Object.keys(plain.body).sort());
+  assert.equal(flagged.body.issued_at, plain.body.issued_at);
+});
+
 test("anchor: the same install gives the same value on every call", async () => {
   const dir = seededInstall();
   const a = await fullCodeBody(dir, CLOUD, { features: ["machine-anchor"] });

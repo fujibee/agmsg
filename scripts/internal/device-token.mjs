@@ -31,7 +31,7 @@
 //   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
 //       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
-//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--features "<f> ..."]
+//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--e2ee] [--features "<f> ..."]
 //       -> the /v1/device/code body for this install at that approval origin, one JSON object.
 //       env_markers and machine_anchor are included only when the server lists the feature
 //       (env-markers, machine-anchor); --features passes a list already read from the server's
@@ -941,6 +941,9 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
     envMarkers: has("env-markers") ? envMarkers() : null,
   });
   if (agentName !== null && has("agent-name")) body.agent_name = agentName;
+  // A team connected with --e2ee: the server keeps the flag on the grant and refuses a server-held
+  // epoch for that team later. Not part of the key proof.
+  if (opts.e2ee === true) body.e2ee = true;
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);
@@ -1108,6 +1111,7 @@ async function main(argv) {
       agentName: agentArg(),
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
       issuedAtAfter: issuedAtAfterArg === undefined ? null : Number(issuedAtAfterArg),
+      e2ee: opts.includes("--e2ee"),
     });
     // Exit 3 for a refused --agent-name: the caller has nothing to add to the stated rule.
     if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(r.status === "bad_agent_name" ? 3 : 1); }
