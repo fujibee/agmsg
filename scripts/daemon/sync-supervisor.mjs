@@ -131,6 +131,22 @@ export function syncsOnDemand(installRoot, team) {
   } catch { return false; }
 }
 
+// agmsgd is "up and serving" a team when the state file it keeps for that team was written
+// lately by a live supervisor. A stopped, crashed or turned-off agmsgd leaves no such file
+// that stays fresh, so nothing here depends on how it was turned off.
+const SERVING_FRESH_MS = 150_000;   // the supervisor rewrites a state file at least every 60 s
+export function supervisorServesTeam(installRoot, team, now = Date.now()) {
+  let state;
+  try { state = JSON.parse(readFileSync(supervisorStatePath(installRoot, team), "utf8")); } catch { return false; }
+  if (!state || !Number.isInteger(state.supervisor_pid)) return false;
+  try { process.kill(state.supervisor_pid, 0); } catch (error) { if (error?.code !== "EPERM") return false; }
+  // A team agmsgd holds back (stopped on request) or leaves to an engine the user started is not
+  // being served: an engine started by hand for it is the user's, and runs.
+  if (state.state === "held" || state.state === "held_elsewhere") return false;
+  const at = Date.parse(state.updated_at);
+  return Number.isFinite(at) && now - at <= SERVING_FRESH_MS;
+}
+
 // The teams that are connected: a team config with a binding that has an endpoint
 // and was not disconnected. The engine validates the binding itself; this only
 // decides which teams to start one for.
