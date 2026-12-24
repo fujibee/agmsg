@@ -161,6 +161,33 @@ STUB
   [ "$(cat "$sentinel")" = sentinel-untouched ]
 }
 
+@test "agmsg_sqlite_capture_ro: a successful read after a forced mktemp failure is reported success, even with a nonzero rc already in the caller's scope" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  command -v mktemp >/dev/null || skip "no mktemp"
+  local db="$TEST_SKILL_DIR/install.db"
+  sqlite3 "$db" "CREATE TABLE daemon_intent (desired TEXT); INSERT INTO daemon_intent VALUES ('on');"
+  local stubbin="$TEST_SKILL_DIR/stubbin4"
+  mkdir -p "$stubbin"
+  cat > "$stubbin/mktemp" <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+  chmod +x "$stubbin/mktemp"
+
+  run env PATH="$stubbin:$PATH" bash -c '
+    rc=7
+    source "'"$SCRIPTS"'/lib/sqlite-output.sh"
+    if out="$(agmsg_sqlite_capture_ro "'"$db"'" -cmd ".timeout 100" "SELECT desired FROM daemon_intent;")"; then
+      printf "%s" "$out"
+    else
+      printf "FAILED: %s" "$out"
+      exit 1
+    fi
+  '
+  [ "$status" -eq 0 ]
+  [ "$output" = "on" ]
+}
+
 @test "agmsg_sqlite_capture_ro never passes -readonly to sqlite3, where a plain -readonly open fails against the killed-writer stub" {
   command -v sqlite3 >/dev/null || skip "no sqlite3"
   local db="$TEST_SKILL_DIR/install.db"

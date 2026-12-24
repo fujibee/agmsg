@@ -75,7 +75,7 @@ agmsg_sqlite_capture() {
 # processes, and not scaled by anything this function doesn't already
 # scale by (once per read, never on a timer, never by N).
 agmsg_sqlite_capture_ro() {
-  local db="$1" n sql out rc errf
+  local db="$1" n sql out errf rc=0
   shift
   if [ ! -f "$db" ]; then
     printf '%s is not there' "$db"
@@ -90,7 +90,6 @@ agmsg_sqlite_capture_ro() {
     # attacker-controlled path. The result is unaffected; only the
     # failure-path reason degrades to the generic fallback below.
     out="$(sqlite3 -batch "$@" "$db" "pragma query_only=1; $sql" 2>/dev/null)" || rc=$?
-    rc="${rc:-0}"
     if [ "$rc" -ne 0 ]; then
       printf '%s' "sqlite3 exited $rc and its error file could not be made"
       return "$rc"
