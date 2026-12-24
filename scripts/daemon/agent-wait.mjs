@@ -1,0 +1,131 @@
+// The agent `wait` request: "the same as check, but stay until something comes".
+//
+// A wait is a held connection. It asks the same question `check` asks, over and
+// over, and answers with the first thing that is not "nothing". It owns no
+// answer logic of its own: every response comes from `check`, which already
+// knows what a covering check is (a server check that began after the question
+// and covered every page; a fetch that ended 13 never answers "nothing").
+//
+// What a wait adds, and nothing else:
+//   - one wait per member (team + member), in memory. A new check or wait for
+//     the same member ends the older one that has not answered yet with
+//     {"type":"ended","reason":"superseded"}.
+//   - it ends when its connection closes, with nothing marked read and nothing
+//     written. A wait never marks anything: only `shown` does.
+//   - it ends when agmsgd stops (closeAll), with could_not_check.
+//   - the length comes from the caller (`timeout_ms`); there is no default here.
+//   - "nothing" at the end of the wait is the answer of a check that began after
+//     the question. If no such check has finished when the time is up, the
+//     answer is could_not_check, never "nothing".
+//
+// `check` is injected: check(team, member, {startedAfter, signal}) resolves to
+// the full typed response object (messages | nothing | could_not_check) that
+// would be sent as is.
+
+// The same value control.mjs hands a handler that will answer later through
+// ctx.respond(). Symbol.for keeps the two files agreeing without an import cycle.
+export const PENDING = Symbol.for("agmsgd.pending");
+
+export const WAIT_POLL_MS = 15_000;
+export const MAX_WAIT_MS = 3_600_000;
+
+function keyOf(team, member) {
+  return `${team}\u0000${member}`;
+}
+
+function bad(reason) {
+  return { type: "error", reason };
+}
+
+export function createWaitRegistry({
+  check,
+  now = () => Date.now(),
+  isoNow = () => new Date().toISOString(),
+  sleep = (ms, signal) =>
+    new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+    }),
+  pollMs = WAIT_POLL_MS,
+}) {
+  const waits = new Map(); // key -> { end(responseObj|null) }
+
+  // Ends the wait of this member, if one is open and has not answered.
+  function supersede(team, member) {
+    const open = waits.get(keyOf(team, member));
+    if (open) open.end({ type: "ended", reason: "superseded" });
+  }
+
+  // agmsgd is stopping: every open wait answers once and is gone.
+  function closeAll(reason = "agmsgd stopping") {
+    for (const open of [...waits.values()]) open.end({ type: "could_not_check", reason, last_checked_at: open.lastCheckedAt() });
+  }
+
+  function size() {
+    return waits.size;
+  }
+
+  async function onWait(msg, ctx) {
+    const { team, member, timeout_ms: timeoutMs } = msg;
+    if (typeof team !== "string" || team === "" || typeof member !== "string" || member === "") {
+      return bad("wait needs a team and a member");
+    }
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_WAIT_MS) {
+      return bad("wait needs timeout_ms, a whole number of milliseconds above 0 and at most " + MAX_WAIT_MS);
+    }
+    if (ctx.closed) return PENDING;
+
+    supersede(team, member);
+
+    const key = keyOf(team, member);
+    const startedAfter = isoNow();
+    const startedMs = now();
+    const deadline = startedMs + timeoutMs;
+    const abort = new AbortController();
+    let lastNothing = null;
+    let lastChecked = null;
+    let done = false;
+
+    function end(responseObj) {
+      if (done) return;
+      done = true;
+      if (waits.get(key) === entry) waits.delete(key);
+      abort.abort();
+      // A closed connection has no one to answer.
+      if (responseObj && !ctx.closed) ctx.respond(responseObj);
+    }
+    const entry = { end, lastCheckedAt: () => lastChecked };
+    waits.set(key, entry);
+    ctx.onClose(() => end(null));
+
+    (async () => {
+      try {
+        for (;;) {
+          if (done) return;
+          const result = await check(team, member, { startedAfter, signal: abort.signal });
+          if (done) return;
+          if (result?.type === "messages") return end(result);
+          if (result?.type === "could_not_check") return end(result);
+          if (result?.type === "nothing") {
+            lastNothing = result;
+            lastChecked = result.checked_at ?? lastChecked;
+          } else {
+            // A shape this wait does not know is not an answer about messages.
+            return end({ type: "could_not_check", reason: "the check gave an answer this wait does not know", last_checked_at: lastChecked });
+          }
+          const left = deadline - now();
+          if (left <= 0) {
+            return end(lastNothing ?? { type: "could_not_check", reason: "no check finished within the wait", last_checked_at: lastChecked });
+          }
+          await sleep(Math.min(pollMs, left), abort.signal);
+        }
+      } catch (error) {
+        end({ type: "could_not_check", reason: String(error?.message ?? error), last_checked_at: lastChecked });
+      }
+    })();
+
+    return PENDING;
+  }
+
+  return { onWait, supersede, closeAll, size };
+}
