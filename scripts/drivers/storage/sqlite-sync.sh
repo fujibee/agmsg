@@ -742,6 +742,16 @@ storage_sync_history_position() {
   printf '%s\n' "$pos"
 }
 
+# How many messages the team holds on this machine (the ones a connect that starts from now leaves here).
+storage_sync_history_count() {
+  local team="$1" db tl n
+  _sqlite_sync_schema "$team" || return $?
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  n="$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM events WHERE type='message_sent' AND team='$tl';" 2>/dev/null)" || { _sqlite_sync_why; return 13; }
+  case "$n" in ''|*[!0-9]*) _sqlite_sync_why; return 13 ;; esac
+  printf '%s\n' "$n"
+}
+
 # Where this binding's local history begins, for `history --before`: the
 # transport cursor, the lowest server sequence this machine holds (pulled or
 # pushed, importable or quarantined) with the date it carries, and the lowest
@@ -846,6 +856,26 @@ storage_sync_queued_count() {
   esac
 }
 
+# Whether one local message has been acknowledged by the server: prints "yes" when a
+# pushed row of it carries a server sequence, "no" otherwise. Read only. send.sh asks
+# this after a round trip that did not finish cleanly, so a message the server did take
+# is never reported as still queued (the round trip can fail on a later step, or another
+# process's round trip can carry it).
+storage_sync_message_on_server() {   # <team> <local id>
+  local team="$1" id="$2" db tl n
+  case "$id" in ''|*[!0-9A-Fa-f-]*) return 13 ;; esac
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  [ -f "$db" ] || { echo no; return 0; }
+  # No sync table yet means nothing of this store has reached a server: a plain "no".
+  # (Asked first: sqlite prepares a subquery on a missing table even under CASE.)
+  n=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sync_messages';" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  [ "$n" = 0 ] && { echo no; return 0; }
+  n=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_messages WHERE local_team='$tl'
+    AND local_id='$id' AND direction='push' AND server_seq IS NOT NULL;" 2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  case "$n" in ''|*[!0-9]*) return 13 ;; 0) echo no ;; *) echo yes ;; esac
+}
+
 # Starts this binding's push after <position>: every local message at or before
 # it is left out of what this binding sends, and stays local. The position is
 # recorded under the binding so that the legacy-history rewind in prepare does
@@ -920,27 +950,39 @@ storage_sync_prepare_push() {
   # rides on. Placed before anything is reserved or written (raised in review).
   _sqlite_sync_require_jq_binary || return 10
 
-  local prepare generation db tl input_ok version cipher key_json key_id recipients max_blob allow_new
+  local prepare generation db tl version cipher key_json key_id recipients max_blob allow_new
   local skip_positions recheck_positions skip_filter="" skipped=0 skipped_csv=","
   local -a skip_lines
   prepare=$(cat)
-  input_ok=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r \
-    'select(.type=="sync_prepare" and (.envelope_v|type)=="number" and
-            (.cipher|type)=="string" and has("key_id") and
-            (.max_blob_bytes|type)=="number" and (.allow_new|type)=="boolean") | "ok"' 2>/dev/null)
-  [ "$input_ok" = ok ] || { _sqlite_sync_why; return 13; }
-  version=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.envelope_v')
-  cipher=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.cipher')
-  key_json=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -c '.key_id')
-  key_id=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.key_id // empty')
-  recipients=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -c '.recipients // []')
-  max_blob=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.max_blob_bytes')
-  # allow_new, the positions the engine asked to leave out of this page (rows it
-  # already found unsendable) and the positions it asked to have looked at again
-  # whatever the page limit, come out of one jq as one line.
-  allow_new=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '[(if .allow_new then 1 else 0 end),
-    ((.skip_positions // []) | map(tostring) | join(",")),
-    ((.recheck_positions // []) | map(tostring) | join(","))] | join("|")')
+  # One jq reads the whole prepare record: it checks the shape, the cipher and
+  # key pairing and the recipient list, and prints one value per line (a line
+  # per value is safe: each is a number, a fixed token, a key id that matched
+  # the pattern below, or compact JSON). Nothing is printed for a record that
+  # does not pass, which is the same refusal as before.
+  local fields
+  fields=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '
+    select(type=="object" and .type=="sync_prepare" and (.envelope_v|type)=="number" and
+           (.cipher|type)=="string" and has("key_id") and
+           (.max_blob_bytes|type)=="number" and (.allow_new|type)=="boolean")
+    | (.recipients // []) as $r
+    | (if .cipher=="none" then (.key_id==null and $r==[])
+       elif .cipher=="age-v1" then
+         ((.key_id|type)=="string" and (.key_id|test("[\r\n]")|not)
+          and (.key_id|test("^[a-z0-9][a-z0-9._-]{0,63}$"))
+          and ($r|type)=="array" and ($r|length)>=1 and ($r|length)<=256
+          and ($r|all(.[]; type=="string")))
+       else false end) as $ok
+    | select($ok)
+    | (.envelope_v|tostring), .cipher, (.key_id // ""), ($r|tojson), (.max_blob_bytes|tostring),
+      ([(if .allow_new then 1 else 0 end),
+        ((.skip_positions // []) | map(tostring) | join(",")),
+        ((.recheck_positions // []) | map(tostring) | join(","))] | join("|"))' 2>/dev/null) || true
+  [ -n "$fields" ] || { _sqlite_sync_why; return 13; }
+  { IFS= read -r version; IFS= read -r cipher; IFS= read -r key_id; IFS= read -r recipients
+    IFS= read -r max_blob; IFS= read -r allow_new; } <<EOF
+$fields
+EOF
+  if [ -n "$key_id" ]; then key_json="\"$key_id\""; else key_json=null; fi
   recheck_positions="${allow_new##*|}"; allow_new="${allow_new%|*}"
   skip_positions="${allow_new#*|}"; allow_new="${allow_new%%|*}"
   local position_list
@@ -949,14 +991,6 @@ storage_sync_prepare_push() {
     case "$position_list" in *[!0-9,]*|*,|*,,*) _sqlite_sync_why; return 13 ;; esac
   done
   [ "$version" = 1 ] || { _sqlite_sync_why; return 13; }
-  case "$cipher" in
-    none) [ "$key_json" = null ] && [ "$recipients" = '[]' ] || { _sqlite_sync_why; return 13; } ;;
-    age-v1)
-      printf '%s\n' "$key_id" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$' || { _sqlite_sync_why; return 13; }
-      [ "$(printf '%s\n' "$recipients" | _sqlite_sync_jq -r 'length >= 1 and length <= 256 and (all(.[]; type=="string"))')" = true ] || { _sqlite_sync_why; return 13; }
-      ;;
-    *) _sqlite_sync_why; return 13 ;;
-  esac
   case "$max_blob" in ''|*[!0-9]*) _sqlite_sync_why; return 13 ;; esac
 
   generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }

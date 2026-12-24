@@ -130,6 +130,9 @@ export const readStateSyncSchema = z
             member_id: uuidV7Schema,
             server_seq: sequenceSchema,
             exact_wire_ids: z.array(uuidV4Schema).max(1000),
+            // The holder counter the client stamped when it queued this mark.
+            // Read only where a read-mark guard is configured; otherwise ignored.
+            holder_counter: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
           })
           .strict()
           .refine(

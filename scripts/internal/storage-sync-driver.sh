@@ -15,12 +15,15 @@
 #   14  the loaded storage driver has no such operation
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(_d="$0"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 export SKILL_DIR
 # shellcheck disable=SC1091
 . "$SKILL_DIR/scripts/lib/storage.sh"
 agmsg_storage_load
+# One verb is one short process: a team's partition cannot move under it in a
+# way it could act on, so look each team up once (see storage.sh).
+_AGMSG_PARTITION_PROCESS_CACHE=1
 
 # Every sqlite3 call the driver makes below records how it ended in this file
 # (storage.sh `_agmsg_sqlite_recording`), so a non-zero exit can be told apart
@@ -55,6 +58,8 @@ case "$op" in
              storage_sync_reprocess "$@" ;;
   history-position) command -v storage_sync_history_position >/dev/null 2>&1 || exit 14
                     storage_sync_history_position "$@" ;;
+  history-count) command -v storage_sync_history_count >/dev/null 2>&1 || exit 14
+                 storage_sync_history_count "$@" ;;
   history-bound) command -v storage_sync_history_bound >/dev/null 2>&1 || exit 14
                  storage_sync_history_bound "$@" ;;
   history-range) command -v storage_sync_history_range >/dev/null 2>&1 || exit 14

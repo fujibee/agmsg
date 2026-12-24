@@ -203,6 +203,39 @@ _agmsg_role_session_record_unlocked() {
   return 0
 }
 
+# Replace only the project= line of an existing record, under the record lock.
+# For a session that holds the seat's claim and knows the project it was
+# registered from (the SessionStart hook): a record whose project names another
+# directory (a subdirectory, an old spelling) makes agmsgd refuse the seat with
+# role_session_project_mismatch, and session start otherwise keeps every field
+# of an existing record, so the wrong project outlived every restart. A missing
+# record is not created here, and an empty project is not written.
+agmsg_role_session_set_project() {   # <team> <agent> <project>
+  _agmsg_role_session_write _agmsg_role_session_set_project_unlocked "$@" || true
+}
+
+_agmsg_role_session_set_project_unlocked() {
+  local team="$1" agent="$2" project="$3" path dir tmp line
+  [ -n "$team" ] && [ -n "$agent" ] && [ -n "$project" ] || return 0
+  case "$project" in *$'\n'*) return 0 ;; esac
+  _agmsg_role_session_path_into "$team" "$agent"
+  path="$_AGMSG_ROLE_SESSION_PATH"
+  [ -f "$path" ] || return 0
+  dir="$(_actas_lock_dir)"
+  tmp="$(mktemp "$dir/.role-session.XXXXXX" 2>/dev/null)" || return 0
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        project=*) printf 'project=%s\n' "$project" ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done < "$path"
+  } > "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 0; }
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$path" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+  return 0
+}
+
 # The naming mark: "agmsg named the pane <ref> for this (team, agent)". It is a
 # record of what agmsg DID, not a guarantee of what the terminal shows now --
 # a pane can be closed and reused by another seat, and a terminal can restart
@@ -618,7 +651,11 @@ agmsg_role_session_publish_messaging() {   # <team> <agent> <socket> <config_dir
 # check is "not ready".
 agmsg_claude_code_native_storage_ready() {
   local node_path
-  node_path="$(sqlite3 -readonly -cmd '.timeout 100' "${SKILL_DIR:-}/run/install.db" 'SELECT node_path FROM meta;' 2>/dev/null)" || return 1
+  if ! declare -F agmsg_sqlite_capture_ro >/dev/null 2>&1; then
+    # shellcheck disable=SC1091
+    . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/sqlite-output.sh"
+  fi
+  node_path="$(agmsg_sqlite_capture_ro "${SKILL_DIR:-}/run/install.db" -cmd '.timeout 100' 'SELECT node_path FROM meta;')" || return 1
   [ -n "$node_path" ] && [ -x "$node_path" ] || return 1
   "$node_path" "${SKILL_DIR:-}/scripts/daemon/channels/storage-gate.mjs" >/dev/null 2>&1
 }

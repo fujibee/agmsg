@@ -586,8 +586,8 @@ test('the installer picks the sync mode: agmsgd for a new install with nothing c
   const source = readFileSync(path.join(REPO, 'install.sh'), 'utf8');
   const start = source.indexOf('agmsg_install_pin_sync_mode() {');
   const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
-  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" update\n\s+agmsg_install_restart_daemon/.test(source), 'called on the --update path');
-  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" fresh\n\n# --- Done ---/.test(source), 'called on the fresh path');
+  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" update\n[\s\S]*?\n\s+agmsg_install_restart_daemon "\$SKILL_DIR"\n/.test(source), 'called on the --update path');
+  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" fresh\n[^\n]*\n\n# --- Done ---/.test(source), 'called on the fresh path');
   const home = mkdtempSync(path.join(tmpdir(), 'agmsg-home-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const pin = (dir, kind, homeDir = home) => spawnSync('bash', ['-c', `${body}\nagmsg_install_pin_sync_mode "$1" "$2"`, 'bash', dir, kind], { env: cleanEnv({ HOME: homeDir, CODEX_HOME: path.join(homeDir, '.codex') }), encoding: 'utf8' });

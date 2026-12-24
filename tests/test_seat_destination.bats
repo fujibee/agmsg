@@ -130,3 +130,22 @@ _three_seats() {
   grep -qF 'bob@team: not reachable by agmsgd (seat_pid_unresolved); run /agmsg actas bob in that session' <<<"$output"
   grep -qF 'carol@team: no destination recorded: no session of carol has said where agmsgd can reach it; run /agmsg actas carol in that session' <<<"$output"
 }
+
+# The destination line reads the seat's own record and said "recorded" for a
+# seat agmsgd had refused for 17 days; the daemon's down record now stands next
+# to it.
+@test "readers: delivery status adds agmsgd's own verdict for a seat it refuses, with the fix" {
+  _three_seats
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/down-notice.sh"
+  key="$(down_notice_key agmsgd.seat "team/alice")"
+  down_notice_set "$key" down "agmsgd cannot reach alice@team (role_session_project_mismatch); messages are stored but not delivered" "run /agmsg actas alice in that session"
+  run bash "$SCRIPTS/delivery.sh" status claude-code "$PROJ"
+  [ "$status" -eq 0 ]
+  grep -qxF 'seat alice@team: destination recorded' <<<"$output"
+  grep -qE '^seat alice@team: NOT DELIVERING since [0-9TZ:-]+: agmsgd cannot reach alice@team \(role_session_project_mismatch\); messages are stored but not delivered; recover with: run /agmsg actas alice in that session$' <<<"$output"
+  refute grep -qF 'seat bob@team: NOT DELIVERING' <<<"$output"
+  down_notice_clear "$key"
+  run bash "$SCRIPTS/delivery.sh" status claude-code "$PROJ"
+  refute grep -qF 'NOT DELIVERING' <<<"$output"
+}

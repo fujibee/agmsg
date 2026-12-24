@@ -12,6 +12,7 @@ import { originFeatures, teamFeatures } from "./accounts/features.js";
 import { registerDeviceRoutes } from "./accounts/routes.js";
 import { registerBearerScope } from "./accounts/scope.js";
 import { CLAIM_GENERATION_HEADER, parseClaimGeneration, withClaimGeneration } from "./claim-fence.js";
+import { READ_DEVICE_HEADER, parseReadDevice, withReadDevice } from "./read-mark-guard.js";
 import type { Config } from "./config.js";
 import type { EscrowBackend } from "./escrow.js";
 import { limitsFor } from "./limits.js";
@@ -212,9 +213,11 @@ async function dataPlaneRoutes(
   // only that form can hand the continuation to the store. No header: nothing
   // changes.
   const claimGenerations = new WeakMap<FastifyRequest, string | null>();
+  const readDevices = new WeakMap<FastifyRequest, string | null>();
   app.addHook("onRequest", (request, _reply, done) => {
     try {
       claimGenerations.set(request, parseClaimGeneration(request.headers[CLAIM_GENERATION_HEADER]));
+      readDevices.set(request, parseReadDevice(request.headers[READ_DEVICE_HEADER]));
     } catch (error) {
       done(error as Error);
       return;
@@ -222,7 +225,8 @@ async function dataPlaneRoutes(
     done();
   });
   app.addHook("preHandler", (request, _reply, done) => {
-    withClaimGeneration(claimGenerations.get(request) ?? null, done);
+    withClaimGeneration(claimGenerations.get(request) ?? null,
+      () => withReadDevice(readDevices.get(request) ?? null, done));
   });
 
   app.addHook("onSend", async (_request, reply, payload) => {
@@ -269,7 +273,7 @@ async function dataPlaneRoutes(
     const teamId = await scopedTeamId(pool, request);
     const body = readStateSyncSchema.parse(request.body);
     reply.header("Cache-Control", "no-store");
-    return syncReadState(pool, teamId, body);
+    return syncReadState(pool, teamId, body, config.readMarkGuardFn);
   });
 
   app.post("/v1/roster-snapshot", { bodyLimit: MAX_REQUEST_BYTES }, async (request, reply) => {

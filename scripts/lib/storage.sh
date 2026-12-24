@@ -56,7 +56,7 @@ unset _agmsg_entry_dir
 if ! declare -F agmsg_validate_team_name >/dev/null 2>&1; then
   if [ -n "${BASH_SOURCE[0]:-}" ]; then
     # shellcheck disable=SC1091
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/validate.sh"
+    source "$(_d="${BASH_SOURCE[0]}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)/validate.sh"
   elif [ -n "${SKILL_DIR:-}" ]; then
     # BASH_SOURCE empty — see agmsg_storage_dir for when that happens.
     # shellcheck disable=SC1091
@@ -70,7 +70,7 @@ fi
 if ! declare -F compat_uuid7 >/dev/null 2>&1; then
   if [ -n "${BASH_SOURCE[0]:-}" ]; then
     # shellcheck disable=SC1091
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/compat.sh"
+    source "$(_d="${BASH_SOURCE[0]}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)/compat.sh"
   elif [ -n "${SKILL_DIR:-}" ]; then
     # shellcheck disable=SC1091
     source "$SKILL_DIR/scripts/lib/compat.sh"
@@ -125,7 +125,7 @@ agmsg_storage_dir() {
   fi
   local lib_dir skill_dir
   if [ -n "${BASH_SOURCE[0]:-}" ]; then
-    lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    lib_dir="$(_d="${BASH_SOURCE[0]}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
     skill_dir="$(cd "$lib_dir/../.." && pwd)"
   elif [ -n "${SKILL_DIR:-}" ]; then
     # BASH_SOURCE empty — e.g. Claude Code sandbox runs Bash via pipe/eval
@@ -219,12 +219,17 @@ _AGMSG_PARTITION_TEAM_KEYS=()
 _AGMSG_PARTITION_TEAM_VALS=()
 _AGMSG_PARTITION_TEAM_EPOCH=()
 _AGMSG_PARTITION_TEAM_MAX=64
+# A process that lives for one short job (a sync driver verb) can set this to 1
+# after sourcing: a team's answer is then reused for the life of that process.
+# Never set it in a long loop (watch.sh): that is the #1329 regression. A plain
+# shell variable, not exported, so a child process never inherits it.
+_AGMSG_PARTITION_PROCESS_CACHE=0
 _agmsg_partition_load() {
   # The registry may not be sourced yet — agmsg_db_path is reachable without
   # going through agmsg_storage_load. Same guarded pull-in that uses.
   if ! command -v agmsg_driver_for_team >/dev/null 2>&1; then
     local _lib
-    _lib="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+    _lib="$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" 2>/dev/null && pwd)"
     # shellcheck disable=SC1091
     [ -n "$_lib" ] && . "$_lib/driver-registry.sh"
   fi
@@ -244,7 +249,7 @@ _agmsg_partition_load() {
       # for callers outside watch.sh's own loop instead of inside it. Only
       # watch.sh's loop ever bumps this past 0, so gating the HIT on that is
       # what keeps every other caller's behavior unchanged (always fresh).
-      if [ "$_AGMSG_POLL_CYCLE_EPOCH" -gt 0 ] && [ "${_AGMSG_PARTITION_TEAM_EPOCH[$_i]}" = "$_AGMSG_POLL_CYCLE_EPOCH" ]; then
+      if [ "$_AGMSG_PARTITION_PROCESS_CACHE" = 1 ] || { [ "$_AGMSG_POLL_CYCLE_EPOCH" -gt 0 ] && [ "${_AGMSG_PARTITION_TEAM_EPOCH[$_i]}" = "$_AGMSG_POLL_CYCLE_EPOCH" ]; }; then
         name="${_AGMSG_PARTITION_TEAM_VALS[$_i]}"
       fi
       break
@@ -600,30 +605,35 @@ agmsg_sqlite() {
 # PIPESTATUS inside the `if`'s own branches, before anything else runs,
 # is what keeps it correct either way.
 _agmsg_sqlite_recording() {
-  local err rc errfile
-  # A mktemp failure degrades stderr capture to /dev/null rather than failing
-  # the operation outright: worse diagnostics (an unclassifiable error reads
-  # as "failed", never as "busy"), not worse correctness, and the same
-  # "environment problem, not a bad input" class of failure the busy/failed
-  # distinction exists to tell apart from an ordinary refusal.
-  errfile=$(mktemp "${TMPDIR:-/tmp}/agmsg-sqlite-recording-err.XXXXXX" 2>/dev/null) || errfile=/dev/null
+  local err rc errfile=""
   # shellcheck disable=SC2086  # same intentional split as above
-  if [ "$_AGMSG_SQLITE_CRLF" = 1 ]; then
+  if [ "$_AGMSG_SQLITE_CRLF" != 1 ]; then
+    # No temp file and no extra process: stderr is read into $err by the
+    # substitution while sqlite3's own stdout is pointed at the fd 3 copy of
+    # this function's stdout, so the data stream is not touched. (A mktemp, a cat
+    # and an rm around every sqlite3 call were 3 of every 4 process starts here.)
+    if { err=$(sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@" 2>&1 1>&3 3>&-); } 3>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+  else
+    # Windows (sqlite3.exe ends rows with \r\n): stdout goes through a pipe, so
+    # stderr needs a file. A mktemp failure degrades stderr capture to /dev/null
+    # rather than failing the operation: worse diagnostics (an unclassifiable
+    # error reads as "failed", never as "busy"), not worse correctness.
+    errfile=$(mktemp "${TMPDIR:-/tmp}/agmsg-sqlite-recording-err.XXXXXX" 2>/dev/null) || errfile=/dev/null
     if sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@" 2>"$errfile" | LC_ALL=C sed $'s/\r$//'; then
       rc=${PIPESTATUS[0]}
     else
       rc=${PIPESTATUS[0]}
     fi
-  elif sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@" 2>"$errfile"; then
-    rc=0
-  else
-    rc=$?
-  fi
-  if [ "$errfile" = /dev/null ]; then
-    err=""
-  else
-    err="$(cat "$errfile" 2>/dev/null)"
-    rm -f "$errfile"
+    if [ "$errfile" = /dev/null ]; then
+      err=""
+    else
+      err="$(cat "$errfile" 2>/dev/null)"
+      rm -f "$errfile"
+    fi
   fi
   [ -z "$err" ] || printf '%s\n' "$err" >&2
   if [ "$rc" -eq 0 ]; then
@@ -649,7 +659,7 @@ _agmsg_runtime_lock_resource_sql() {
 
 agmsg_storage_ensure_initialized() {
   local lib_dir init_script
-  lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  lib_dir="$(_d="${BASH_SOURCE[0]}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
   init_script="$lib_dir/../internal/init-db.sh"
   AGMSG_STORAGE_PATH="$(agmsg_storage_dir)" bash "$init_script" >/dev/null
 }
@@ -704,7 +714,7 @@ agmsg_runtime_lock_release() {
 # escaper rather than reach for either (#669).
 if ! declare -F agmsg_sql_readfile_path >/dev/null 2>&1; then
   # shellcheck disable=SC1091
-  source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/sqlpath.sh"
+  source "$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)/sqlpath.sh"
 fi
 
 # Escape an arbitrary scalar for safe interpolation into a SQL string literal
@@ -759,7 +769,7 @@ agmsg_storage_load() {
   # Pull in the axis-generic registry once (its functions may not be sourced yet).
   if ! command -v agmsg_driver_bases >/dev/null 2>&1; then
     local _lib
-    _lib="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+    _lib="$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" 2>/dev/null && pwd)"
     # shellcheck disable=SC1091
     [ -n "$_lib" ] && . "$_lib/driver-registry.sh"
   fi
@@ -774,7 +784,7 @@ agmsg_storage_load() {
     fi
     # shellcheck disable=SC1090
     . "$file" || return 1
-    . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bridge-read-guard.sh" || return 1
+    . "$(_d="${BASH_SOURCE[0]}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)/bridge-read-guard.sh" || return 1
     agmsg_bridge_guard_install || return 1
     _AGMSG_STORAGE_LOADED="$name"
     return 0

@@ -297,3 +297,42 @@ down_notice_print_once() {
   done
   return 0
 }
+
+# This session's own seats that agmsgd is not delivering to (a record under the
+# agmsgd.seat prefix, written by the daemon's Claude Code and Codex channels):
+# printed at every start of the seat's own session, not once per install, with
+# the reason and the recovery. down_notice_print_once marks a record shown the
+# first time ANY session starts, so the session the record is about could start
+# later and never hear of it. The marker is written here too, so the same record
+# is not printed twice by one start; as a result, once the seat itself has heard
+# it, other sessions' starts no longer print it either. Senders and doctor still
+# show it every time. Builtins only.
+#   down_notice_print_seats <pairs>   pairs: "<team>\t<agent>" lines
+down_notice_print_seats() {
+  local pairs="${1-}" dir team agent key f json row reason recovery since tab=$'\t'
+  [ -n "$pairs" ] || return 0
+  dir="$(_down_notice_dir)" || return 0
+  # Every session start runs this; with no seat record at all (the usual case)
+  # a glob decides it without computing a key.
+  local any
+  for any in "$dir"/agmsgd.seat.*.json; do break; done
+  [ -e "$any" ] || return 0
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    team="${row%%"$tab"*}"; agent="${row#*"$tab"}"
+    [ -n "$team" ] && [ -n "$agent" ] && [ "$team" != "$row" ] || continue
+    key="$(down_notice_key agmsgd.seat "$team/$agent")"
+    f="$dir/$key.json"
+    [ -f "$f" ] || continue
+    json="$(<"$f")" 2>/dev/null || continue
+    [ -n "$json" ] || continue
+    reason="$(_down_notice_field "$json" reason)" || reason=""
+    recovery="$(_down_notice_field "$json" recovery)" || recovery=""
+    since="$(_down_notice_field "$json" since)" || since=""
+    reason="${reason%; messages are stored but not delivered}"
+    printf 'AGMSG: agmsgd is not delivering to this seat (%s@%s) since %s: %s. Messages sent to it are stored but not delivered.\n' "$agent" "$team" "$since" "$reason"
+    [ -z "$recovery" ] || printf '  recover with: %s\n' "${recovery/ in that session/ in this session}"
+    _down_notice_row "$json" >"$f.shown" 2>/dev/null || true
+  done <<<"$pairs"
+  return 0
+}

@@ -945,6 +945,66 @@ STUB
   stop_engine
 }
 
+@test "device reapprove: through the api/sync split, a token the data server will not sell names the reason, and the rerun uses the approval with no new code" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  # As on the machine this was seen on: no data origin recorded for the approval, so a reuse probe
+  # asks the api host for data and reads its 404 as "does not know team".
+  jq 'del(.data_plane)' "$TEST_SKILL_DIR/run/device/device.json" > "$TEST_SKILL_DIR/run/device/device.json.new"
+  mv "$TEST_SKILL_DIR/run/device/device.json.new" "$TEST_SKILL_DIR/run/device/device.json"
+  # The data host takes neither the old token nor a new purchase: the approval succeeds at the api
+  # host and the token purchase at the sync host fails every try.
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=403" >/dev/null
+  curl -sS "$SYNC_ENDPOINT/_test/token-status?value=503" >/dev/null
+  AGMSG_TEST_DP_RETRY_DELAYS="0 0" AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=" >/dev/null
+  curl -sS "$SYNC_ENDPOINT/_test/token-status?value=" >/dev/null
+  [ "$status" -ne 0 ]
+  has "$output" "a token for the data server ($SYNC_ENDPOINT) could not be bought: $SYNC_ENDPOINT gave an answer this machine could not read"
+  has "$output" "The approval is kept"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
+  # Recorded before the purchase, so it is there although the purchase failed.
+  [ "$(jq -r --arg a "$API_ENDPOINT" '.data_plane[$a] // empty' "$TEST_SKILL_DIR/run/device/device.json")" = "$SYNC_ENDPOINT" ]
+  # The data origin was recorded before the purchase, so the rerun asks the sync host with the
+  # approval it holds: no "does not know team" from the api host, and no third code.
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "uses this machine's existing approval on $API_ENDPOINT; no new approval was needed"
+  lacks "$output" "does not know team"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
+  [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
+  [ "$(recorded_device_endpoint)" = "$API_ENDPOINT" ]
+  stop_engine
+}
+
+@test "device reapprove: through the api/sync split, an approval with no recorded data origin is still reused through the team's own address, and the origin is written down" {
+  start_two_origin_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  jq 'del(.data_plane)' "$TEST_SKILL_DIR/run/device/device.json" > "$TEST_SKILL_DIR/run/device/device.json.new"
+  mv "$TEST_SKILL_DIR/run/device/device.json.new" "$TEST_SKILL_DIR/run/device/device.json"
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "uses this machine's existing approval on $API_ENDPOINT; no new approval was needed"
+  lacks "$output" "does not know team"
+  [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+  [ "$(jq -r --arg a "$API_ENDPOINT" '.data_plane[$a] // empty' "$TEST_SKILL_DIR/run/device/device.json")" = "$SYNC_ENDPOINT" ]
+  stop_engine
+}
+
+@test "device connect: through the api/sync split, a passing failure of the first data token is tried again and connect completes" {
+  start_two_origin_mock
+  # One failed purchase, then the host answers again: the retry inside the bound buys it.
+  curl -sS "$SYNC_ENDPOINT/_test/token-fail-next?count=1" >/dev/null
+  AGMSG_TEST_DP_RETRY_DELAYS="0 0" run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "Connected: team 'testteam'"
+  lacks "$output" "could not be bought"
+  [ "$(recorded_endpoint)" = "$SYNC_ENDPOINT" ]
+  stop_engine
+}
+
 @test "device reapprove: one machine, one approval -- a team the approved device already reaches is moved onto it with no new code" {
   start_two_origin_mock
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
@@ -1034,11 +1094,14 @@ STUB
   start_two_origin_mock
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
   [ "$status" -eq 0 ]
-  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=404&body=not_found" >/dev/null
+  # The token this machine holds now belongs to another organization: the data host answers it 404.
+  # The approval that follows gets a new token, which the host answers (the team is still there).
+  curl -sS "$SYNC_ENDPOINT/_test/data-status?value=404&body=not_found&tokens=current" >/dev/null
   AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
   curl -sS "$SYNC_ENDPOINT/_test/data-status?value=" >/dev/null
   [ "$status" -eq 0 ]
   has "$output" "does not know team 'testteam' for the organization this machine is approved in"
+  has "$output" "approved again on $API_ENDPOINT"
   [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 2 ]
   stop_engine
 }
@@ -1524,7 +1587,7 @@ cli_body() {
   [ "$(jq -r .agent_name <<<"$output")" = "$a22" ]
   run body "$emoji33"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"--agent-name must be 1 to 64 characters"* ]]
+  grep -qF -- "--agent-name must be 1 to 64 characters" <<<"$output"
   run body "$nfd33"
   [ "$status" -eq 0 ]
   [ "$(jq -r .agent_name <<<"$output")" = "$(printf "$nfc%.0s" $(seq 33))" ]
@@ -2197,4 +2260,171 @@ start_one_origin_device_mock() {
   has "$output" "could not check whether team 'testteam' needs approving again"
   lacks "$output" "code:"
   [ "$(curl -sS "$API_ENDPOINT/_test/device-state" | jq -r '.codes')" = 1 ]
+}
+
+# --- reapprove --link-only: open the request, show the one link, keep it, return ---------------
+
+_revoked_and_waiting() {   # a connected team whose approval was removed; every poll now says pending
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ID_PER_APPROVAL=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine
+  curl -sS "$ENDPOINT/_test/revoke-device" >/dev/null
+  curl -sS "$ENDPOINT/_test/device-pending" >/dev/null
+}
+
+@test "device reapprove --link-only: shows the link, exits 0, keeps the request; the plain command then finishes that same grant" {
+  _revoked_and_waiting
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  has "$output" "The approval link is above. When it is approved, run: remote.sh reapprove 'testteam'"
+  has "$output" "approve.example/device"
+  has "$output" "code: "
+  lacks "$output" "Waiting for approval"
+  lacks "$output" "mockdevicecode"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  [ -n "$(_grant_records)" ]
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "approved again on"
+  # the same request was polled and finished: no third code
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  [ -z "$(_grant_records)" ]
+}
+
+@test "device reapprove --link-only: run again before the approval, it shows the same link and opens no new request" {
+  _revoked_and_waiting
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  has "$output" "The approval link is above."
+  has "$output" "approve.example/device"
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+@test "device reapprove --link-only: a request that was already approved is finished by the option itself" {
+  _revoked_and_waiting
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  has "$output" "approved again on"
+  lacks "$output" "The approval link is above."
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+@test "device reapprove --link-only: no other command stops at a link (connect waits for the approval as before)" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1 MOCK_DEVICE_INTERVAL=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "The approval link is above."
+  stop_engine
+}
+
+@test "device reapprove --link-only: not with --all" {
+  run bash "$SCRIPTS/remote.sh" reapprove --all --link-only
+  [ "$status" -ne 0 ]
+  has "$output" "--link-only works on one team"
+}
+
+@test "device reapprove --link-only: a value of the variable in the caller's environment does not stop connect at a link" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_PENDING=1 MOCK_DEVICE_INTERVAL=1
+  REMOTE_DEVICE_LINK_ONLY=1 run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "The approval link is above."
+  stop_engine
+}
+
+# --- keys in a key file (AGMSG_KEY_FILE): written before the approval, resumed after a reset ----
+
+_keyfile_path() { printf '%s' "$BATS_TEST_TMPDIR/keys/agmsg-keys.json"; }
+
+@test "key file: connect makes the file before it asks for an approval and never keeps loose device keys" {
+  export AGMSG_KEY_FILE="$(_keyfile_path)"
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ -f "$AGMSG_KEY_FILE" ]
+  [ "$(jq -r '.format' "$AGMSG_KEY_FILE")" = "agmsg-key-file-v1" ]
+  [ ! -e "$TEST_SKILL_DIR/run/device/sign.key" ]
+  [ ! -e "$TEST_SKILL_DIR/run/device/age.key" ]
+  lacks "$output" "$(jq -r '.device.age_secret' "$AGMSG_KEY_FILE")"
+  stop_engine
+}
+
+@test "key file: a reset during the approval wait finds the same key; approved meanwhile gets in with no second request" {
+  export AGMSG_KEY_FILE="$(_keyfile_path)"
+  start_mock MOCK_FEATURES=device-approval,device-resume MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  ( bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >/dev/null 2>&1 ) &
+  waiter=$!
+  for _ in $(seq 1 50); do [ "$(device_state | jq -r '.codes')" = 1 ] && break; sleep 0.2; done
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ -f "$AGMSG_KEY_FILE" ]
+  kill "$waiter" 2>/dev/null || true
+  pkill -f "remote.sh connect --endpoint $ENDPOINT" 2>/dev/null || true
+  before="$(cat "$AGMSG_KEY_FILE")"
+  # the reset: everything but the key file is gone
+  find "$TEST_SKILL_DIR/run/device" "$TEST_SKILL_DIR/run/remote-credentials" -type f -delete 2>/dev/null || true
+  curl -sS "$ENDPOINT/_test/device-approve-elsewhere" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(cat "$AGMSG_KEY_FILE")" = "$before" ]
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  stop_engine
+}
+
+@test "key file: a reset during the wait, not approved meanwhile, asks again for the same key" {
+  export AGMSG_KEY_FILE="$(_keyfile_path)"
+  start_mock MOCK_FEATURES=device-approval,device-resume MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  ( bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >/dev/null 2>&1 ) &
+  waiter=$!
+  for _ in $(seq 1 50); do [ "$(device_state | jq -r '.codes')" = 1 ] && break; sleep 0.2; done
+  kill "$waiter" 2>/dev/null || true
+  pkill -f "remote.sh connect --endpoint $ENDPOINT" 2>/dev/null || true
+  before="$(cat "$AGMSG_KEY_FILE")"
+  find "$TEST_SKILL_DIR/run/device" "$TEST_SKILL_DIR/run/remote-credentials" -type f -delete 2>/dev/null || true
+  ( bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam > "$BATS_TEST_TMPDIR/second.out" 2>&1 ) &
+  waiter=$!
+  for _ in $(seq 1 50); do grep -q "approve.example/device" "$BATS_TEST_TMPDIR/second.out" 2>/dev/null && break; sleep 0.2; done
+  kill "$waiter" 2>/dev/null || true
+  pkill -f "remote.sh connect --endpoint $ENDPOINT" 2>/dev/null || true
+  has "$(cat "$BATS_TEST_TMPDIR/second.out")" "approve.example/device"
+  [ "$(cat "$AGMSG_KEY_FILE")" = "$before" ]
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+@test "key file: a send, a join and a read never write the file; the key text never reaches their output" {
+  export AGMSG_KEY_FILE="$(_keyfile_path)"
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine
+  before="$(cat "$AGMSG_KEY_FILE")"
+  mtime_before="$(stat -f %m "$AGMSG_KEY_FILE" 2>/dev/null || stat -c %Y "$AGMSG_KEY_FILE")"
+  sleep 1
+  run bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b
+  out="$output"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "hello"
+  out="$out$output"
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  out="$out$output"
+  [ "$(cat "$AGMSG_KEY_FILE")" = "$before" ]
+  [ "$(stat -f %m "$AGMSG_KEY_FILE" 2>/dev/null || stat -c %Y "$AGMSG_KEY_FILE")" = "$mtime_before" ]
+  lacks "$out" "$(jq -r '.device.age_secret' "$AGMSG_KEY_FILE")"
+  lacks "$out" "PRIVATE KEY"
+}
+
+@test "key file: a damaged file stops the approval with the file's own sentence, before anything is asked of the server" {
+  export AGMSG_KEY_FILE="$(_keyfile_path)"
+  mkdir -p "$(dirname "$AGMSG_KEY_FILE")"
+  printf '{not json' > "$AGMSG_KEY_FILE"
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "the key file is damaged or incomplete; the file was left untouched"
+  has "$output" "nothing was asked of the server"
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ "$(cat "$AGMSG_KEY_FILE")" = '{not json' ]
 }

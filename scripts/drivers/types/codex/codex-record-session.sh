@@ -131,6 +131,17 @@ project_phys="$(agmsg_canonical_path "$PROJECT")"
 case "$project_phys" in
   / | /[A-Za-z] | [A-Za-z]: | [A-Za-z]:/ | [A-Za-z]:\\) exit 0 ;;
 esac
+# The rollout scan below matches Codex's own cwd, so it keeps the path as given.
+# The record carries the registered project: a thread started in a subdirectory
+# resolves to the registration above it, the way actas-claim.sh resolves its
+# own argument. A record holding the subdirectory left agmsgd treating the seat
+# as another project's (role_session_project_mismatch).
+scan_phys="$project_phys"
+_resolved_project="$(agmsg_ancestor_project "$PROJECT" codex "$TEAM" 2>/dev/null || true)"
+if [ -n "$_resolved_project" ] && [ "$_resolved_project" != "$PROJECT" ] && [ -d "$_resolved_project" ]; then
+  project_phys="$(agmsg_canonical_path "$_resolved_project")"
+fi
+unset _resolved_project
 
 # Registered only now: an argument the guard above rejected is not recorded, and
 # must not reach the placement step either. Every exit below, including the ones
@@ -281,7 +292,7 @@ if [ -z "$thread" ]; then
           esc="$(printf '%s' "$first" | LC_ALL=C sed "s/'/''/g")"
           cwd="$(agmsg_sqlite_mem "SELECT COALESCE(json_extract('$esc','\$.payload.cwd'),'')" 2>/dev/null)"
           [ -n "$cwd" ] || continue
-          [ "$(agmsg_canonical_path "$cwd")" = "$project_phys" ] || continue
+          [ "$(agmsg_canonical_path "$cwd")" = "$scan_phys" ] || continue
           agmsg_sqlite_mem "SELECT COALESCE(json_extract('$esc','\$.payload.id'),'')" 2>/dev/null
         done | grep . | sort -u > "$tids_file"
       # Exactly one distinct matching id => unambiguously ours. 0 (nothing) or

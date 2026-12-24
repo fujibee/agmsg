@@ -116,6 +116,9 @@ function paths(installDir) {
     sign: join(dir, "sign.key"),
     age: join(dir, "age.key"),
     meta: join(dir, "device.json"),
+    // Set when the keys live in a key file (AGMSG_KEY_FILE): sign and age are then not read from
+    // run/device; the rest of run/device stays what it was, a cache that may vanish.
+    keyFile: process.env.AGMSG_KEY_FILE || null,
     tokenFor: (audience) => join(dir, `token.${createHash("sha256").update(audience).digest("hex").slice(0, 16)}.json`),
   };
 }
@@ -180,13 +183,36 @@ function readMeta(p) {
   return meta;
 }
 
+// The key file is read here with a small reader of its own, so this module still runs alone
+// (the agmsg cloud CLI carries it by itself). key-file.mjs makes, checks and replaces the file.
+function keyFileKeys(path) {
+  let doc;
+  try { doc = JSON.parse(readFileSync(path, "utf8")); } catch (cause) {
+    const error = new Error("the key file cannot be read");
+    error.code = cause?.code === "ENOENT" ? "EKEYFILE_MISSING" : "EKEYFILE";
+    throw error;
+  }
+  if (!doc || doc.format !== "agmsg-key-file-v1" || typeof doc.device?.sign_pem !== "string"
+      || typeof doc.device?.age_secret !== "string") {
+    const error = new Error("the key file is not a key file this agmsg reads");
+    error.code = "EKEYFILE";
+    throw error;
+  }
+  return doc.device;
+}
+function signPem(p) { return p.keyFile ? keyFileKeys(p.keyFile).sign_pem : readFileSync(p.sign, "utf8"); }
+function haveSignKey(p) {
+  if (!p.keyFile) return existsSync(p.sign);
+  try { keyFileKeys(p.keyFile); return true; } catch (cause) { if (cause.code === "EKEYFILE_MISSING") return false; throw cause; }
+}
+
 function signPublicB64url(p) {
-  const pub = createPublicKey(createPrivateKey(readFileSync(p.sign, "utf8")));
+  const pub = createPublicKey(createPrivateKey(signPem(p)));
   return b64url(pub.export({ format: "der", type: "spki" }).subarray(-32));
 }
 
 function ageRecipient(p) {
-  const text = readFileSync(p.age, "utf8");
+  const text = p.keyFile ? keyFileKeys(p.keyFile).age_secret : readFileSync(p.age, "utf8");
   const line = text.split("\n").find((l) => l.startsWith("AGE-SECRET-KEY-1"));
   if (!line) throw new Error("device age identity is unreadable");
   const jwk = createPrivateKey({ key: Buffer.concat([
@@ -215,6 +241,20 @@ function ageSecretBytes(line) {
 export function ensureDevice(installDir, audience = null) {
   const p = paths(installDir);
   ensurePrivateDir(p.dir);
+  if (p.keyFile) {
+    // The key file is made before anything is asked of a server (key-file-cli.mjs create); a
+    // missing file is an error here, never a quiet second set of keys.
+    try {
+      return {
+        device_id: audience ? (readMeta(p).devices?.[audience] ?? null) : null,
+        recipient: ageRecipient(p), sign_pub: signPublicB64url(p), age_identity_file: null,
+      };
+    } catch (cause) {
+      const error = new Error("the device key files are unreadable");
+      error.code = typeof cause?.code === "string" ? cause.code : "EKEY";
+      throw error;
+    }
+  }
   if (!existsSync(p.sign)) {
     const { privateKey } = generateKeyPairSync("ed25519");
     writeOnce(p.sign, privateKey.export({ format: "pem", type: "pkcs8" }));
@@ -248,7 +288,7 @@ function updateMeta(p, change) {
 
 function signBytes(installDir, text) {
   const p = paths(installDir);
-  return b64url(sign(null, Buffer.from(text, "utf8"), createPrivateKey(readFileSync(p.sign, "utf8"))));
+  return b64url(sign(null, Buffer.from(text, "utf8"), createPrivateKey(signPem(p))));
 }
 
 export function signNonce(installDir, audience, deviceId, nonce) {
@@ -466,7 +506,7 @@ const RESUME_DOMAIN = "agmsg-device-resume-v1\n";
 async function resumeDevices(endpoint, installDir, opts = {}) {
   const fetchImpl = opts.fetch ?? globalThis.fetch;
   const p = paths(installDir);
-  if (!existsSync(p.sign)) return { status: "not_found" };
+  if (!haveSignKey(p)) return { status: "not_found" };
   const audience = audienceOf(endpoint);
   const device = ensureDevice(installDir);
   const signPub = device.sign_pub;
@@ -931,7 +971,7 @@ export async function grantAddBody(endpoint, installDir, teamIds, opts = {}) {
 export function infoFor(installDir, endpoint = null) {
   const audience = endpoint ? audienceOf(endpoint) : null;
   const p = paths(installDir);
-  if (!existsSync(p.sign)) return { device_id: null, token_valid_until: null, state: "ok", origin: null, data_plane_url: null };
+  if (!haveSignKey(p)) return { device_id: null, token_valid_until: null, state: "ok", origin: null, data_plane_url: null };
   const d = ensureDevice(installDir, audience);
   const cached = audience && d.device_id ? readCache(p, audience, d.device_id) : null;
   const refusal = audience ? readMeta(p).last_refusal?.[audience] : null;

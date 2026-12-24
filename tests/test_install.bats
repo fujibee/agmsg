@@ -1474,6 +1474,122 @@ _hold_exclusive_sqlite() {
   [[ "$output" == *"connected (engine running, pid $new_pid)"* ]]
 }
 
+# 1.9.3 refused every age-v1 team on an internet http:// address and its engine
+# stopped for good. An update to a version that accepts that address again
+# starts such an engine by itself; nobody who was syncing has to type anything.
+# Same fake node and ps as the #963 test above; entirely within FAKE_HOME.
+_resume_fixture() {  # $1 = last fatal message
+  _restore_install
+  # The standalone path, as in the #963 test: a new install runs the sync
+  # engines under agmsgd, and this is about the engine the update starts itself.
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  : > "$SK/run/sync-mode-chosen"
+  bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-resume-proj
+  local cfg="$SK/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "
+    SELECT json_set('$escaped', '\$.remote_binding', json_object(
+      'endpoint', 'http://agmsg.example:8787',
+      'cipher_profile', 'age-v1',
+      'server_instance_id', '018f0000-0000-7000-8000-000000000001',
+      'remote_team_id', '018f0000-0000-7000-8000-000000000002',
+      'protocol_version', 1,
+      'capabilities', json_object('write_allowed_ciphers', json_array('age-v1')),
+      'connected_at', '2026-07-30T00:00:00Z',
+      'disconnected_at', null
+    ));")"
+  printf '%s\n' "$updated" > "$cfg"
+  mkdir -p "$SK/run"
+  printf '%s\n' '{"at":"2026-11-30T08:00:00.000Z","event":"engine.start"}' \
+    "{\"at\":\"2026-11-30T08:00:01.000Z\",\"event\":\"fatal\",\"message\":\"$1\"}" \
+    > "$SK/run/remote-sync.testteam.log"
+
+  RESUME_NODE="$SK/fake-node"; RESUME_BIN="$SK/fake-node-bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
+    'trap "exit 0" TERM INT' \
+    'while :; do sleep 1; done' > "$RESUME_NODE"
+  chmod +x "$RESUME_NODE"
+  mkdir -p "$RESUME_BIN"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'args=0' \
+    'case " $* " in *" -o args= "*) args=1 ;; esac' \
+    '[ "$args" = 1 ] || exec /bin/ps "$@"' \
+    "printf '%s\\n' 'bash $SK/scripts/internal/remote-sync.mjs run --team testteam'" > "$RESUME_BIN/ps"
+  chmod +x "$RESUME_BIN/ps"
+}
+
+@test "install --update: an age-v1 team that the previous version stopped for its http:// address is started again" {
+  _resume_fixture 'connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`.'
+  run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+
+  run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
+  [ "$status" -eq 0 ]
+  grep -qF "resuming the sync engine for 'testteam'" <<<"$output"
+  [ -n "$pid" ]
+  kill -0 "$pid"
+  run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
+  grep -qF "connected (engine running, pid $pid)" <<<"$output"
+}
+
+@test "install --update: the resume finds the team even when status keeps writing after the refusal line" {
+  # The match must not depend on the reader closing early: `status | grep -q`
+  # under pipefail let the writer die of SIGPIPE after the match and dropped
+  # the team (review). The status of the install being updated is made to
+  # write 128 KiB after the refusal line -- more than a pipe holds -- so a
+  # reader that stops at the match would always lose it.
+  _resume_fixture 'connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`.'
+  mv "$SK/scripts/remote.sh" "$SK/scripts/remote-real.sh"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'set -e  # as remote.sh: a failed write ends it, whether by SIGPIPE or EPIPE' \
+    'real="$(dirname "$0")/remote-real.sh"' \
+    'if [ "${1:-}" = status ] && [ "${2:-}" = testteam ]; then' \
+    '  echo called >> "$(dirname "$0")/../stub-called"' \
+    '  bash "$real" "$@" || exit $?' \
+    '  i=0; while [ "$i" -lt 2048 ]; do printf "%064d\n" "$i"; i=$((i + 1)); done' \
+    '  exit 0' \
+    'fi' \
+    'exec bash "$real" "$@"' > "$SK/scripts/remote.sh"
+  chmod +x "$SK/scripts/remote.sh"
+  run env PATH="$RESUME_BIN:$PATH" bash "$SK/scripts/remote.sh" status testteam
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+  [ "$(printf '%s\n' "$output" | wc -l)" -gt 2048 ]
+
+  run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
+  [ "$status" -eq 0 ]
+  # The long status was the one the installer read (once by this test above,
+  # at least once by the installer).
+  [ "$(grep -c called "$SK/stub-called")" -ge 2 ]
+  grep -qF "resuming the sync engine for 'testteam'" <<<"$output"
+  [ -n "$pid" ]
+  kill -0 "$pid"
+}
+
+@test "install --update: an engine stopped for any other reason is left stopped" {
+  _resume_fixture 'sync configuration does not match the connected team binding'
+  run env HOME="$FAKE_HOME" PATH="$RESUME_BIN:$PATH" AGMSG_NODE="$RESUME_NODE" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$pid" "$SK/scripts/internal/remote-sync.mjs run --team testteam"
+  [ "$status" -eq 0 ]
+  refute grep -qF 'resuming the sync engine' <<<"$output"
+  if [ -n "$pid" ]; then
+    run kill -0 "$pid"
+    [ "$status" -ne 0 ]
+  fi
+}
+
 # --- an update hands a standalone install over to agmsgd by itself ---------------------------
 #
 # The hand-over is the one `remote.sh sync mode agmsgd` does. An update runs it once agmsgd has
@@ -1532,7 +1648,81 @@ _connect_testteam_for_handover() {
 # /mnt/project-files (AGMSG_DUET_BACKUP_ROOT stands in for that mount here).
 _duet_install_env() {   # <home>  (prints nothing; runs the fresh install)
   run env HOME="$1" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
-    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" bash "$REPO_ROOT/install.sh" --cmd agmsg
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" AGMSG_DUET_SETUP_PATH="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg
+}
+
+# A stand-in for npx: "npx -y agmsg@<v> install <args>" runs this checkout's install.sh <args>.
+_duet_fake_npx() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat > "$BATS_TEST_TMPDIR/bin/npx" <<EOF
+#!/usr/bin/env bash
+echo "npx \$*" >> "$BATS_TEST_TMPDIR/npx-calls"
+[ "\$1" = -y ] && shift
+shift   # agmsg@<version>
+[ "\$1" = install ] && shift
+exec bash "$REPO_ROOT/install.sh" "\$@"
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/bin/npx"
+}
+
+@test "install on a Duet container: the setup script follows the installed version and is never moved to an older one" {
+  mkdir -p "$BATS_TEST_TMPDIR/mnt"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  local setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" v
+  v="$(cat "$REPO_ROOT/VERSION")"
+  grep -Fq "if npx -y agmsg@$v install --terminal claude-code-remote" "$setup"
+  grep -Fq "setup script at $setup installs agmsg $v" <<<"$output"
+  # A script that already installs a newer agmsg is kept by an update.
+  sed -i.bak "s/agmsg@$v /agmsg@99.0.0 /" "$setup"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
+    AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'if npx -y agmsg@99.0.0 install' "$setup"
+  grep -Fq "setup script at $setup installs agmsg 99.0.0" <<<"$output"
+  grep -Fq 'scripts/host-setup.sh <team> <member>  once' <<<"$output"
+  # One from an older agmsg is raised to this one.
+  sed -i.bak "s/agmsg@99.0.0 /agmsg@1.0.0 /" "$setup"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
+    AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq "if npx -y agmsg@$v install" "$setup"
+}
+
+@test "install on a Duet container: after a rebuild the per-turn line brings agmsg back from the mount and reads; a failed restore says so and runs nothing else" {
+  local oldhome="$BATS_TEST_TMPDIR/old" setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh"
+  mkdir -p "$oldhome" "$BATS_TEST_TMPDIR/mnt"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  [ -f "$setup" ]
+  # The rebuilt container: an empty HOME. The per-turn line's first part, as host-setup writes it.
+  _duet_fake_npx
+  local S="$SK/scripts"
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" CLAUDE_CODE_REMOTE=1 \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" AGMSG_DUET_SETUP_PATH="$setup" \
+    bash -c "[ -f $S/agmsg ] || bash $setup --turn && { echo READ-RAN ; }"
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsg setup: installing agmsg' <<<"$output"
+  grep -q 'restored this machine from the backup' <<<"$output"
+  grep -Fq 'READ-RAN' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  # A restore that fails: the setup script says so, exits 1 with --turn, and the read does not run.
+  rm -rf "$SK"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/npx"
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    bash -c "[ -f $S/agmsg ] || bash $setup --turn && { echo READ-RAN ; }"
+  [ "$status" -eq 1 ]
+  grep -Fq 'agmsg could not be installed and restored' <<<"$output"
+  refute grep -Fq 'READ-RAN' <<<"$output"
+  # As the environment's Setup script (no --turn) the same failure does not fail the environment.
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$setup"
+  [ "$status" -eq 0 ]
 }
 
 @test "install on a Duet container: a fresh install with a backup under the mount restores it before anything else, keys included" {
@@ -4434,10 +4624,10 @@ _in_pty() {
 @test "install: the GitHub star line is never printed when stdout is not a terminal (an agent's shell), fresh or update" {
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ "$status" -eq 0 ]
-  ! grep -qi "star" <<<"$output"
+  refute grep -qi "star on github" <<<"$output"
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
   [ "$status" -eq 0 ]
-  ! grep -qi "star on github" <<<"$output"
+  refute grep -qi "star on github" <<<"$output"
   [ ! -e "$SK/run/star-ask-shown" ]
 }
 

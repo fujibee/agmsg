@@ -14,13 +14,15 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/instance-id.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/down-notice.sh"
 # shellcheck disable=SC1091
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/shquote.sh"
+# shellcheck disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sqlite-output.sh"
 
 # The daemon's own liveness judgement for a recorded executor (the one
 # `agmsg daemon status` gives), taken through the node it runs on. Prints alive,
 # dead, unknown, or unavailable when that node cannot be run from here.
 _agmsg_daemon_node_verdict() {   # <pid> <boot-id> [<claimed-at>]
   local node_path verdict
-  node_path="$(sqlite3 -readonly -cmd '.timeout 100' "$_AGMSG_DAEMON_ROOT/run/install.db" 'SELECT node_path FROM meta;' 2>/dev/null | LC_ALL=C tr -d '\r')" || node_path=""
+  node_path="$(agmsg_sqlite_capture_ro "$_AGMSG_DAEMON_ROOT/run/install.db" -cmd '.timeout 100' 'SELECT node_path FROM meta;')" || node_path=""
   if [ -z "$node_path" ] || [ ! -x "$node_path" ] || [ ! -f "$_AGMSG_DAEMON_ROOT/scripts/daemon/liveness.mjs" ]; then
     echo unavailable
     return 0
@@ -37,14 +39,21 @@ agmsg_daemon_read_state() {
   # start refusal only explains the present state when it is newer than both the
   # last end and this owner's own claim: a running owner has no last end, so
   # without the claim bound every refusal ever recorded would qualify.
-  row="$(sqlite3 -readonly -cmd '.timeout 100' -separator $'\t' "$_AGMSG_DAEMON_ROOT/run/install.db" "
+  if ! row="$(agmsg_sqlite_capture_ro "$_AGMSG_DAEMON_ROOT/run/install.db" -cmd '.timeout 100' -separator $'\t' "
     SELECT COALESCE(i.desired,'unset'), o.state, COALESCE(o.executor_pid,0),
       COALESCE(o.executor_boot_id,'-'), COALESCE(o.executor_started_at,'-'),
       replace(replace(replace(COALESCE(
         (SELECT reason FROM daemon_start_attempts WHERE at > MAX(COALESCE(o.last_end_at,''), COALESCE(o.started_at,'')) ORDER BY at DESC, rowid DESC LIMIT 1),
         o.last_end_reason, 'executor unavailable'),char(9),' '),char(10),' '),char(13),' '), COALESCE(m.node_path,'-')
     FROM daemon_owner o CROSS JOIN daemon_intent i CROSS JOIN meta m;
-  " 2>/dev/null)" || return 0
+  ")"; then
+    # A failed read is never taken as "off" or "stopped": AGMSGD_DESIRED stays
+    # the "unknown" default this function started with, with the real reason
+    # in AGMSGD_REASON instead of the generic "install record unavailable".
+    # $row carries the reason here (the function's own failure-path stdout).
+    AGMSGD_REASON="install.db did not answer: $row"
+    return 0
+  fi
   [ -n "$row" ] || return 0
   IFS=$'\t' read -r AGMSGD_DESIRED state pid boot recorded_start AGMSGD_REASON node_path <<< "$row"
   AGMSGD_HEALTH=stopped
@@ -215,7 +224,12 @@ agmsg_daemon_recovery_text() {
       # disagree -- restarting with the same files only fails again.
       # shellcheck source=update-command.sh
       . "$_AGMSG_DAEMON_ROOT/scripts/lib/update-command.sh" 2>/dev/null || true
-      printf ' Run install.sh --update (or %s), then agmsg daemon start.' "$(agmsg_update_command "$_AGMSG_DAEMON_ROOT" 2>/dev/null || echo 'npx -y agmsg@latest install --update')" ;;
+      _agmsg_upd="$(agmsg_update_command "$_AGMSG_DAEMON_ROOT" 2>/dev/null)" || _agmsg_upd=""
+      if [ -n "$_agmsg_upd" ]; then
+        printf ' Run install.sh --update (or %s), then agmsg daemon start.' "$_agmsg_upd"
+      else
+        printf ' Run install.sh --update, then agmsg daemon start.'
+      fi ;;
     *Node*|*node*)
       printf ' Run agmsg daemon start (recommended), or agmsg daemon disable and restart your Codex sessions. Install Node >= 22.13.0 from https://nodejs.org/en/download, then run agmsg daemon enable.' ;;
     *)
@@ -250,7 +264,7 @@ _agmsg_daemon_self_heal() {
   [ "${AGMSG_DAEMON_SELF_HEAL:-0}" != 1 ] || return 0
   [ -f "$_AGMSG_DAEMON_ROOT/scripts/daemon.sh" ] || return 0
   local gen
-  gen="$(sqlite3 -readonly "$_AGMSG_DAEMON_ROOT/run/install.db" 'SELECT op_gen FROM daemon_intent;' 2>/dev/null || true)"
+  gen="$(agmsg_sqlite_capture_ro "$_AGMSG_DAEMON_ROOT/run/install.db" 'SELECT op_gen FROM daemon_intent;')" || gen=""
   case "$gen" in ''|*[!0-9]*) return 0 ;; esac
   AGMSG_DAEMON_SELF_HEAL=1 bash "$_AGMSG_DAEMON_ROOT/scripts/daemon.sh" start --only-if-op-gen "$gen" \
     </dev/null >/dev/null 2>&1 3>&- 4>&- &
