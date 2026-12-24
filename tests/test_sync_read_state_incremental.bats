@@ -422,3 +422,99 @@ UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB' AND 
   sqlite3 "$db" "UPDATE sync_messages SET local_team='elsewhere' WHERE server_seq='2';"
   [ "$(sqlite3 "$db" "SELECT n_low FROM sync_read_dirty WHERE local_team='demo';")" -gt "${before#*/}" ]
 }
+
+# --- the pin cache -------------------------------------------------------------------------------
+
+_pins() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE(group_concat(agent||':'||bad||':'||kind,' '),'') FROM (SELECT * FROM sync_read_pin ORDER BY agent);"; }
+
+@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step" {
+  local seed seq n r to roster page cur op holes hole rename pinned_seen=0 i p
+  for seed in 5 17 29 43 61 77; do
+    RANDOM=$seed
+    rm -rf "$AGMSG_STORAGE_PATH"; storage_init demo >/dev/null; storage_init ref >/dev/null
+    n=$((20 + RANDOM % 10)); roster=""; page=""; holes=""
+    for seq in $(seq 1 "$n"); do
+      r=$((RANDOM % 12)); to=""
+      case $r in
+        0) holes="$holes $seq"; continue ;;                           # a hole, filled later
+        1) roster="${roster:+$roster,}$seq"; continue ;;
+        2) page="$page$(_rec "$seq" none malformed)"$'\n' ;;
+        *) case $((RANDOM % 4)) in 0) to=alice ;; 1) to=bob ;; 2) to=carol ;; *) to=dave ;; esac
+           page="$page$(_rec "$seq" "$to" importable)"$'\n' ;;
+      esac
+    done
+    page="$page"$(printf '{"type":"sync_pull_cursor","next_after":"%s"}' "$n")
+    printf '%s\n' "$page" | _pull_both
+    cur=$n; rename=""
+    _same "$cur" "$roster" $rename
+    for i in $(seq 1 14); do
+      op=$((RANDOM % 7))
+      case $op in
+        0) cur=$((cur + 1))                                            # a new message above the tip
+           case $((RANDOM % 4)) in 0) to=alice ;; 1) to=bob ;; 2) to=carol ;; *) to=dave ;; esac
+           { _rec "$cur" "$to" importable; printf '{"type":"sync_pull_cursor","next_after":"%s"}\n' "$cur"; } | _pull_both ;;
+        1) _read_first bob $((1 + RANDOM % 3)) ;;                      # bob and dave read; alice and carol never do
+        2) _read_first dave $((1 + RANDOM % 3)) ;;
+        3) _remote_frontier "$M_BOB" $((RANDOM % (cur + 1))) "$cur" ;;
+        4) set -- $holes                                                # a late arrival into a hole
+           if [ "$#" -gt 0 ]; then
+             hole=$1; shift; holes="$*"
+             { _rec "$hole" carol importable; printf '{"type":"sync_pull_cursor","next_after":"%s"}\n' "$cur"; } | _pull_both
+           fi ;;
+        5) if [ -z "$rename" ]; then rename=rename-bob; else rename=""; fi ;;
+        *) : ;;                                                         # nothing: an idle cycle
+      esac
+      _same "$cur" "$roster" $rename
+      p=$(_pins); [ -z "$p" ] || pinned_seen=1
+    done
+  done
+  # the walk did keep pins for the members that never read, so the comparison covered them
+  [ "$pinned_seen" = 1 ]
+}
+
+@test "read state: a pin is dropped when its message is read, when a late row arrives below it, and when its member is renamed or removed" {
+  { _rec 1 bob importable; _rec 2 carol importable; _rec 3 carol importable; _rec 5 alice importable
+    printf '{"type":"sync_pull_cursor","next_after":"5"}\n'; } | _pull_both
+  # seq 4 is a hole: everyone is held at 3, and carol is also held by her own unread message at 2
+  _same 5 ""
+  _context 5 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ -n "$(_pins)" ]
+  # the message is read: carol's pin must go and her frontier moves with the others
+  _read_first carol 2
+  _same 5 ""
+  # a late arrival fills the hole: every pin below it must be recomputed
+  { _rec 4 dave importable; printf '{"type":"sync_pull_cursor","next_after":"5"}\n'; } | _pull_both
+  _same 5 ""
+  # a rename and a removal of a pinned member
+  _same 5 "" rename-bob
+  _same 5 ""
+  _context 5 "" | jq -c '.members|=map(select(.name!="carol"))|.local_agents|=map(select(.!="carol"))' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(sqlite3 "$(agmsg_db_path demo)" "SELECT count(*) FROM sync_read_pin WHERE agent='carol';")" = 0 ]
+  # one row per member, whatever happened
+  [ "$(sqlite3 "$(agmsg_db_path demo)" "SELECT count(*)-count(DISTINCT member_id) FROM sync_read_pin;")" = 0 ]
+}
+
+@test "read state: a cycle with pinned members holds only the sequences above the members that are walked" {
+  local seq page="" db held
+  for seq in $(seq 1 40); do
+    # carol never reads: her first message pins her at the start; alice reads everything she is sent
+    case $((seq % 2)) in 0) page="$page$(_rec "$seq" carol importable)"$'\n' ;; *) page="$page$(_rec "$seq" alice importable)"$'\n' ;; esac
+  done
+  page="$page"$(printf '{"type":"sync_pull_cursor","next_after":"40"}')
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db=$(agmsg_db_path demo)
+  _read_first alice 100 2>/dev/null || true
+  _context 40 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ -n "$(_pins)" ]
+  # the confirmed bases of the members who can advance are at the tip; carol's is not
+  sqlite3 "$db" "UPDATE sync_read_members SET remote_server_seq='39' WHERE member_id IN ('$M_ALICE','$M_BOB','$M_DAVE');"
+  # one new message above the tip: the next cycle works the answer out, and carol's pin is reused
+  { _rec 41 alice importable; printf '{"type":"sync_pull_cursor","next_after":"41"}\n'; } | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  held="$BATS_TEST_TMPDIR/held.out"
+  _context 41 "" | AGMSG_TEST_READ_PREPARE_DURING=".output $held
+SELECT count(*) FROM read_held;
+.output stdout" storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # only the sequences above 39 are held, not the 40 messages of carol's span
+  [ "$(cat "$held")" -le 3 ]
+}
