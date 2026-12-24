@@ -742,6 +742,13 @@ STUB
 make_host() {
   mkdir -p "$TEST_SKILL_DIR/run"
   printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  # These tests are about the check/wait client-call contract (busy, failed,
+  # unavailable, ...), not readiness itself -- that has its own coverage in
+  # test_agent_ready.bats. Stand in for a confirmed-up agmsgd so the gate
+  # added in agent-ready.sh does not also have to be modelled here.
+  cat > "$TEST_SKILL_DIR/scripts/lib/agent-ready.sh" <<'EOF'
+agmsg_agent_role_ready() { return 0; }
+EOF
 }
 
 @test "plain inbox on a PC starts nothing for the wait rules" {

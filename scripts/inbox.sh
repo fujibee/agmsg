@@ -105,6 +105,17 @@ _agmsg_wait_for_message() {
   if [ "$secs" -lt 1 ] || [ "$secs" -gt 3600 ]; then echo "agmsg: --wait takes 1 to 3600 seconds" >&2; return 1; fi
   node_path="$(command -v node 2>/dev/null || true)"
   [ -n "$node_path" ] || return 1
+  # Ensure agmsgd is up only on an always-on host -- it owns starting it there.
+  # Off a host this stays today's behaviour: try the client; a down agmsgd is
+  # the ordinary "failed"/absent case the switch below already handles.
+  if _agmsg_always_on_host 2>/dev/null; then
+    # shellcheck disable=SC1091
+    { . "$SCRIPT_DIR/lib/terminal-registry.sh" && . "$SCRIPT_DIR/lib/sqlite-output.sh" && . "$SCRIPT_DIR/lib/agent-ready.sh"; } 2>/dev/null || true
+    if ! agmsg_agent_role_ready "${SCRIPT_DIR%/scripts}"; then
+      echo "agmsg: agmsgd did not come up in time; reading directly"
+      return 1
+    fi
+  fi
   result="$("$node_path" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/agent-wait-client.mjs" "${SCRIPT_DIR%/scripts}" "$TEAM" "$AGENT" "$secs" ${WAIT_SESSION:+"$WAIT_SESSION"} 2>/dev/null)" || return 1
   kind="$(printf '%s' "$result" | sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p')"
   case "$kind" in
@@ -161,7 +172,9 @@ _agmsg_always_on_host() {
 }
 if [ "$QUIET" != true ] && [ "${AGMSG_INBOX_AFTER_WAIT:-}" != 1 ] && _agmsg_always_on_host; then
   _agmsg_node="$(command -v node 2>/dev/null || true)"
-  if [ -n "$_agmsg_node" ]; then
+  # shellcheck disable=SC1091
+  { . "$SCRIPT_DIR/lib/terminal-registry.sh" && . "$SCRIPT_DIR/lib/sqlite-output.sh" && . "$SCRIPT_DIR/lib/agent-ready.sh"; } 2>/dev/null || true
+  if [ -n "$_agmsg_node" ] && agmsg_agent_role_ready "${SCRIPT_DIR%/scripts}"; then
     _agmsg_ck="$("$_agmsg_node" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/agent-wait-client.mjs" --check "${SCRIPT_DIR%/scripts}" "$TEAM" "$AGENT" ${WAIT_SESSION:+"$WAIT_SESSION"} 2>/dev/null || true)"
     case "$_agmsg_ck" in
       '{"type":"busy"}'*) exit 0 ;;
@@ -169,6 +182,8 @@ if [ "$QUIET" != true ] && [ "${AGMSG_INBOX_AFTER_WAIT:-}" != 1 ] && _agmsg_alwa
       # the store is read directly as before. Only busy stops the read.
       '{"type":"failed"'*) echo "agmsg: agmsgd did not answer the check; reading directly" ;;
     esac
+  elif [ -n "$_agmsg_node" ]; then
+    echo "agmsg: agmsgd did not come up in time; reading directly"
   fi
 fi
 
