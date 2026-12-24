@@ -91,7 +91,7 @@ export function resetUrlFor(pageUrl, requestId, nonceB64url) {
 // The CLI never builds the reset page's origin itself -- it comes back in the answer to the
 // reset request this device just signed (page_url), the same way remote.sh already treats a
 // device-flow answer's complete_uri: checked against the server it actually asked, never opened
-// on the strength of the field's mere presence. The exact rule (C8, agmsg-dev 7e648980):
+// on the strength of the field's mere presence. The exact rule:
 //   - https;
 //   - no port, no query, and no fragment of its own -- a page_url that already carries a
 //     fragment would push this module's own #r=...&n=... out of the page's reach;
