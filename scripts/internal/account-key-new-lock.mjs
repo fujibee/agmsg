@@ -10,8 +10,8 @@ import {
   changeCommitText, checkRekeyBind, resetRequestText, signChangeCommit, signResetRequest,
 } from "./account-key-rekey.mjs";
 
-// The fingerprint and short code are C2's: sha256 hex of the account_pub string, first 16 hex,
-// shown in groups of four.
+// The fingerprint and short code shown to a person comparing the browser page against the
+// terminal: sha256 hex of the account_pub string, first 16 hex, shown in groups of four.
 export function accountKeyFingerprint(accountPub) {
   return createHash("sha256").update(Buffer.from(accountPub, "utf8")).digest("hex").slice(0, 16);
 }
@@ -28,7 +28,7 @@ export class NewLockRefused extends Error {
 }
 
 // deps:
-//   orgId, deviceId, oldVersion (this device's own current C2 read, taken before this call),
+//   orgId, deviceId, oldVersion (this device's own current account-key read, taken before this call),
 //   signPem (this device's own sign key), postJson(path, body) -> parsed JSON, getJson(path) ->
 //   parsed JSON (both throw on a non-2xx the same way the server's refusal should read),
 //   waitMs(ms) (overridable in tests so polling does not really sleep), pollIntervalMs,
@@ -40,16 +40,21 @@ export async function runNewLock(deps) {
   const {
     orgId, deviceId, oldVersion, signPem, postJson, getJson, waitMs,
     pollIntervalMs = 2000, pollTimeoutMs = 600_000, confirmShortCode, openLink,
-    nonce = randomBytes(32), requestId = randomBytes(8).toString("hex"),
+    nonce = randomBytes(32), requestId = randomBytes(16).toString("hex"),
     now = () => Math.floor(Date.now() / 1000),
   } = deps;
 
   const expiresAt = deps.expiresAt ?? now() + 600;
+  if (!Number.isSafeInteger(expiresAt)) throw new TypeError("expiresAt must be a safe integer (Unix seconds)");
+  // The signed text and the request body carry the SAME decimal-string bytes -- not a number in
+  // the body and a stringified number in the text, which could drift if either side's
+  // stringification ever changed.
+  const expiresAtDecimal = String(expiresAt);
   const nonceSha256Hex = createHash("sha256").update(nonce).digest("hex");
   const resetFields = { orgId, deviceId, requestId, nonceSha256Hex, expiresAt };
   const resetSig = signResetRequest(signPem, resetFields);
   await postJson("/v1/account-key/rekey", {
-    request_id: requestId, nonce_sha256: nonceSha256Hex, expires_at: expiresAt, sig: resetSig,
+    request_id: requestId, nonce_sha256: nonceSha256Hex, expires_at: expiresAtDecimal, sig: resetSig,
   });
 
   await openLink({ requestId, nonceHex: nonce.toString("hex") });

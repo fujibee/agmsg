@@ -127,7 +127,46 @@ test("runNewLock: a declined short code refuses, and nothing is committed", asyn
   assert.equal(stub.commits.length, 0);
 });
 
-test("accountKeyShortCode matches C2's format: sha256 hex of account_pub, first 16 hex, grouped by four", () => {
+test("runNewLock: the default request id is 16 random bytes, hex-encoded (32 hex characters)", async () => {
+  const nonce = randomBytes(32);
+  const seenRequestIds = [];
+  const stub = {
+    async postJson(path, body) {
+      if (path === "/v1/account-key/rekey") seenRequestIds.push(body.request_id);
+      if (path.endsWith("/commit")) return { ok: true };
+      return { ok: true };
+    },
+    async getJson() { return { status: "pending", version: 4, new_pub: "age1newkey", binding: "x" }; },
+  };
+  // Binding will not match (we didn't compute a real one), so this stops at binding_mismatch --
+  // that's fine, the request id is captured before that point.
+  await assert.rejects(runNewLock({
+    orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+    postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
+    confirmShortCode: async () => true, nonce, expiresAt: 1700000600, now: () => 1700000000,
+  }));
+  assert.equal(seenRequestIds.length, 1);
+  assert.match(seenRequestIds[0], /^[0-9a-f]{32}$/u);
+});
+
+test("runNewLock: expires_at is the same decimal-string bytes in the request body and in the signed text", async () => {
+  const nonce = randomBytes(32);
+  const stub = makeStub({ nonce, newVersion: 4, newPub: "age1newkey" });
+  const result = await runNewLock({
+    orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+    postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
+    confirmShortCode: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+  });
+  assert.equal(result.version, 4);
+  const reset = stub.resetSeen();
+  assert.equal(typeof reset.expires_at, "string");
+  assert.equal(reset.expires_at, "1700000600");
+  assert.ok(verifyResetRequest(device.publicPem, {
+    orgId, deviceId, requestId: "req_fixed", nonceSha256Hex: createHash("sha256").update(nonce).digest("hex"), expiresAt: Number(reset.expires_at),
+  }, reset.sig));
+});
+
+test("accountKeyShortCode is sha256 hex of account_pub, first 16 hex, grouped by four", () => {
   const pub = "age1exampleaccountpub";
   const fingerprint = createHash("sha256").update(Buffer.from(pub, "utf8")).digest("hex").slice(0, 16);
   const grouped = fingerprint.match(/.{4}/gu).join("-");
