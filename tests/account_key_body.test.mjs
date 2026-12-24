@@ -68,6 +68,9 @@ test("the account key: absent (404 no_account_key) is null, a malformed answer i
   // An older server with no such route: also "no key", the v1 body stays.
   assert.equal(await readAccountKey({}, answer({ "/v1/account/key": Object.assign(new Error("HTTP 404 not_found"), { status: 404, body: { error: { code: "not_found" } } }) })), null);
   assert.equal(await readAccountKey({}, answer({ "/v1/account/key": Object.assign(new Error("HTTP 404 returned invalid JSON"), { httpStatus: 404 }) })), null);
+  // On a split host (agmsg cloud) an unknown-route 404 is the wrong host: stated, never v1.
+  await assert.rejects(readAccountKey({}, answer({ "/v1/account/key": Object.assign(new Error("HTTP 404"), { status: 404, body: { error: { code: "not_found" } } }) }), { splitHost: true }), /nothing was sent/u);
+  assert.equal(await readAccountKey({}, answer({ "/v1/account/key": none }), { splitHost: true }), null);
   // Anything else is a stop, never read as "no key".
   await assert.rejects(readAccountKey({}, answer({ "/v1/account/key": Object.assign(new Error("HTTP 500"), { status: 500 }) })), /HTTP 500/u);
   await assert.rejects(readAccountKey({}, answer({ "/v1/account/key": new Error("fetch failed") })), /fetch failed/u);
@@ -89,7 +92,7 @@ test("the device list: only state ok, no duplicates, an empty list is a stop", a
   await assert.rejects(readTeamDevices(binding, answer({ [path]: { devices: [{ device_id: "x y", recipient: "nope", state: "ok" }] } })), /not in the expected form/u);
 });
 
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apiOriginOf, recordDataPlane } from "../scripts/internal/device-token.mjs";
@@ -98,9 +101,30 @@ test("the account reads go to the api origin that fronts the data endpoint, or t
   const dir = mkdtempSync(join(tmpdir(), "ak-origin-"));
   try {
     mkdirSync(join(dir, "run", "device"), { recursive: true });
-    assert.equal(apiOriginOf(dir, "https://sync.example.test/"), "https://sync.example.test");
+    assert.deepEqual(apiOriginOf(dir, "https://sync.example.test/"), { origin: "https://sync.example.test", split: false });
+    assert.deepEqual(apiOriginOf(dir, "https://sync.agmsg.cloud"), { origin: "https://sync.agmsg.cloud", split: true });
     recordDataPlane(dir, "https://app.example.test", "https://sync.example.test");
-    assert.equal(apiOriginOf(dir, "https://sync.example.test/v1"), "https://app.example.test");
-    assert.equal(apiOriginOf(dir, "https://other.example.test"), "https://other.example.test");
+    assert.deepEqual(apiOriginOf(dir, "https://sync.example.test/v1"), { origin: "https://app.example.test", split: true });
+    assert.deepEqual(apiOriginOf(dir, "https://other.example.test"), { origin: "https://other.example.test", split: false });
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("sealing runs in this process: a fake age on PATH and AGMSG_AGE_BIN is never started", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-fakeage-"));
+  const marker = join(dir, "started");
+  const fake = join(dir, "age");
+  writeFileSync(fake, `#!/bin/sh\necho started >> "${marker}"\nexit 1\n`, { mode: 0o755 });
+  const saved = { PATH: process.env.PATH, bin: process.env.AGMSG_AGE_BIN, impl: process.env.AGMSG_AGE_IMPL };
+  process.env.PATH = `${dir}:${saved.PATH}`; process.env.AGMSG_AGE_BIN = fake; process.env.AGMSG_AGE_IMPL = "binary";
+  try {
+    const { body } = await buildEscrowBodyV2({ ...inputs(), seal: undefined, devices: [...devices, { device_id: "dev_second", recipient: vectors.epoch_key.recipient }], signText: fixedSign });
+    assert.equal(body.device_copies.length, 2);
+    assert.equal(existsSync(marker), false);
+  } finally {
+    process.env.PATH = saved.PATH;
+    for (const [name, value] of [["AGMSG_AGE_BIN", saved.bin], ["AGMSG_AGE_IMPL", saved.impl]]) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

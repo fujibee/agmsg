@@ -142,10 +142,10 @@ function teamConfigPath(team) {
   return join(connectionRoot, "teams", team, "config.json");
 }
 
-function replacementIdentityPath(team, epoch) {
+function replacementIdentityPath(team, keyId) {
   const connectionRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (!connectionRoot) throw new Error("sync connection root is unavailable");
-  return join(connectionRoot, "run", "remote-credentials", team, "keys", `${epoch}.key`);
+  return join(connectionRoot, "run", "remote-credentials", team, "keys", `${keyId}.key`);
 }
 
 function rosterJournalPath(team) {
@@ -6638,13 +6638,21 @@ const DEVICE_ID_RE = /^dev_[A-Za-z0-9_-]{1,64}$/u;
 const MAX_DEVICES = 256;
 
 // null when the account has no key yet or the server has no such route (today's body stays).
-export async function readAccountKey(binding, get = (path) => requestUnbound(binding, path, { method: "GET" })) {
+export async function readAccountKey(binding, get = (path) => requestUnbound(binding, path, { method: "GET" }),
+  { splitHost = false } = {}) {
   let body;
   try { body = await get("/v1/account/key"); } catch (error) {
-    // 404: no key yet (no_account_key), or a server without the route (an older or self-hosted
-    // escrow server): today's v1 registration then. Any other failure is a stop, never a v1 fallback.
-    if (error?.status === 404 || error?.httpStatus === 404) return null;
-    throw error;
+    // The v1 body (which carries the readable key) is sent only when the server says this account has
+    // no key (404 no_account_key), or when it is a server with no api/data-plane split (self-hosted,
+    // OSS) and does not route this path at all. On a split host (agmsg cloud) an unknown-route 404
+    // means this read went to the wrong host: that is stated and nothing is sent. Any other failure
+    // is a stop as well.
+    const notFound = error?.status === 404 || error?.httpStatus === 404;
+    if (notFound && errorCode(error.body) === "no_account_key") return null;
+    if (notFound && !splitHost) return null;
+    throw notFound
+      ? new Error("the server did not answer for the account key at the address this computer has recorded for it; nothing was sent. Connect the team again, or update agmsg.")
+      : error;
   }
   if (!Number.isInteger(body?.account_key_version) || body.account_key_version < 1 ||
       typeof body.account_pub !== "string" || !ACCOUNT_PUB_RE.test(body.account_pub)) {
@@ -6674,12 +6682,11 @@ export async function readTeamDevices(binding, get = (path) => requestUnbound(bi
   return live;
 }
 
+// Always in this process, whatever ageMode() says: the recipients are fresh X25519 keys (an account
+// key and device keys), so there is no plugin or hardware-key case for an age binary to honour, and
+// one seal per device must not start one process per device.
 async function sealTo(recipient, plaintext) {
-  if (ageMode() === "js") return jsEncrypt([recipient], plaintext);
-  const age = process.env.AGMSG_AGE_BIN || "age";
-  const sealed = spawnSync(age, ["--recipient", recipient], { input: Buffer.from(plaintext), maxBuffer: 8 * 1024 * 1024, windowsHide: true });
-  if (sealed.error || sealed.status !== 0) throw new Error("the team key could not be sealed for the server; nothing was sent");
-  return sealed.stdout;
+  return jsEncrypt([recipient], plaintext);
 }
 
 // Pure but for the injected seal and signature: the vectors file drives this with fixed ones.
@@ -6735,9 +6742,10 @@ async function escrowEpochBodyV2(args, team, epoch) {
   // The account key and the device list are served by the api (app) host, not the data plane.
   const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (!installRoot) throw new Error("sync connection root is unavailable");
-  const binding = { server_url: apiOriginOf(installRoot, stored.endpoint), remote_team_id: stored.remote_team_id,
+  const origin = apiOriginOf(installRoot, stored.endpoint);
+  const binding = { server_url: origin.origin, remote_team_id: stored.remote_team_id,
     server_instance_id: stored.server_instance_id };
-  const account = await readAccountKey(binding);
+  const account = await readAccountKey(binding, undefined, { splitHost: origin.split });
   if (account === null) return null;
   const devices = await readTeamDevices(binding);
   const chain = await localSnapshotChain(team);

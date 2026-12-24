@@ -1004,14 +1004,17 @@ export function infoFor(installDir, endpoint = null) {
 // Records that <apiEndpoint>'s device/approve answers point data-plane calls at
 // <dataPlaneEndpoint> (agmsg cloud's api/sync host split). Read back by `info` so a
 // reused approval (no new device/token poll) can still find the data origin.
-// The api (app) origin that fronts a data-plane endpoint, from the pairs recordDataPlane keeps;
-// the endpoint itself when no pair names it (a self-hosted server serves both from one origin).
+// The api (app) origin that fronts a data-plane endpoint, from the pairs recordDataPlane keeps, and
+// whether the server splits api from data at all: a recorded pair, or an agmsg cloud host (an install
+// from before the pair was recorded has none). A self-hosted server serves both from one origin.
 export function apiOriginOf(installDir, dataPlaneEndpoint) {
   const p = paths(installDir);
   const dataAudience = audienceOf(dataPlaneEndpoint);
   const pairs = readMeta(p).data_plane ?? {};
   const api = Object.keys(pairs).find((key) => pairs[key] === dataAudience);
-  return api ?? dataAudience;
+  const host = new URL(dataAudience).hostname;
+  const cloud = host === "agmsg.cloud" || host.endsWith(".agmsg.cloud");
+  return { origin: api ?? dataAudience, split: api !== undefined || cloud };
 }
 
 export function recordDataPlane(installDir, apiEndpoint, dataPlaneEndpoint) {
