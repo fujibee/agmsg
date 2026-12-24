@@ -93,6 +93,8 @@ TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
 # Only `reapprove --link-only` sets this, for its own flow; a value from the caller's environment is never honoured.
 REMOTE_DEVICE_LINK_ONLY=0
+# 1 when `connect --e2ee` was given: the device code request then says so ("e2ee": true).
+REMOTE_DEVICE_E2EE=0
 
 _agmsg_sqlesc() { printf %s "$1" | LC_ALL=C sed "s/'/''/g"; }
 
@@ -4459,7 +4461,7 @@ cmd_connect() {
       --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
       --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
       --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
-      --e2ee) e2ee=1; shift ;;
+      --e2ee) e2ee=1; REMOTE_DEVICE_E2EE=1; shift ;;
       --plain) plain=1; shift ;;
       --encrypted-only) encrypted_only=1; shift ;;
       --with-history) with_history=1; shift ;;
@@ -4621,7 +4623,9 @@ cmd_connect() {
   if [ "$encrypted_only" -eq 1 ] && [ "$resume_escrow" -eq 0 ] && [ "$escrow" -eq 0 ] && [ "$e2ee" -eq 0 ]; then
     key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
     if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
-      e2ee=1
+      # The team connects with its own key: as much an --e2ee team as one given --e2ee, and the
+      # device code request (sent after this) says so.
+      e2ee=1; REMOTE_DEVICE_E2EE=1
     else
       _remote_encrypted_only_stop "this server does not keep a copy of the team key (key escrow), and the team has no key of its own" \
         "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$endpoint") --e2ee $(agmsg_shq "$team")"
@@ -7766,6 +7770,8 @@ _remote_device_new_body() {
   # line; an empty --agent-name= is passed on so it is refused too, never taken as "not given".
   [ "$REMOTE_DEVICE_AGENT_NAME_SET" -eq 1 ] && args+=("--agent=$REMOTE_DEVICE_AGENT_NAME")
   [ -n "$team_id" ] && args+=(--team "$team_id")
+  # Said only for a team connected with --e2ee; the server keeps it and refuses a server-held epoch later.
+  [ "$REMOTE_DEVICE_E2EE" -eq 1 ] && args+=(--e2ee)
   [[ "$issued_at_after" =~ ^[0-9]+$ ]] && args+=(--issued-at-after "$issued_at_after")
   # Exit 3 is a refused --agent-name, already stated by the module; passed on so the caller adds
   # no second line.

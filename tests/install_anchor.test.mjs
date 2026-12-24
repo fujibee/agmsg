@@ -80,6 +80,23 @@ test("anchor: the raw host id appears nowhere in the code body", async () => {
   assert.equal(JSON.stringify(r.body).includes(SEED), false);
 });
 
+test("e2ee: e2ee_team_ids names the team ids, only with --e2ee and a server that lists e2ee-team-flag; every other value and the key proof are the same", async () => {
+  const dir = seededInstall();
+  const TEAM = "01a2a9b5-2230-7029-815d-68e70ff0ab09";
+  const opts = (extra) => ({ features: ["device-key-proof", "e2ee-team-flag"], now: () => 1_800_000_000_000, teamIds: [TEAM], ...extra });
+  const plain = await fullCodeBody(dir, CLOUD, opts({}));
+  const flagged = await fullCodeBody(dir, CLOUD, opts({ e2ee: true }));
+  assert.equal("e2ee_team_ids" in plain.body, false, "not without --e2ee");
+  assert.deepEqual(flagged.body.e2ee_team_ids, [TEAM]);
+  assert.deepEqual(flagged.body.team_ids, [TEAM]);
+  const { e2ee_team_ids: _flag, ...rest } = flagged.body;
+  assert.deepEqual(rest, plain.body, "every other value, the issued_at and the key proof are identical");
+  // A server that does not list the feature gets nothing.
+  const old = await fullCodeBody(dir, CLOUD, { features: ["device-key-proof"], now: () => 1_800_000_000_000, teamIds: [TEAM], e2ee: true });
+  assert.equal("e2ee_team_ids" in old.body, false);
+  assert.equal("e2ee" in flagged.body, false);
+});
+
 test("anchor: the same install gives the same value on every call", async () => {
   const dir = seededInstall();
   const a = await fullCodeBody(dir, CLOUD, { features: ["machine-anchor"] });
