@@ -3164,6 +3164,87 @@ PY_BIND
   [ "$pushed_cipher" = "age-v1" ]
 }
 
+@test "key file: unlock saves the team key and reads it back before it reports success" {
+  skip_if_no_age
+
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam >/dev/null
+  local source_cfg snapshot bundle key_id recipient identity team_id envelope digest
+  source_cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  snapshot="$TEST_SKILL_DIR/handed-snapshot.json"
+  bundle="$TEST_SKILL_DIR/handed-bundle.json"
+  envelope="$TEST_SKILL_DIR/handed-envelope.json"
+  bash "$SCRIPTS/key.sh" show testteam --snapshot --out "$snapshot" 2>/dev/null
+  bash "$SCRIPTS/key.sh" handoff testteam --out "$bundle" >/dev/null 2>&1
+  key_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.key_id');")"
+  recipient="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.recipient');")"
+  team_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.team_id');")"
+  identity="$TEST_SKILL_DIR/run/remote-credentials/testteam/keys/$key_id.key"
+  jq -nc \
+    --arg key_id "$key_id" \
+    --arg recipient "$recipient" \
+    --arg team_id "$team_id" \
+    '{
+      type:"sync_seal", envelope_v:1, cipher:"age-v1",
+      key_id:$key_id, recipients:[$recipient], max_blob_bytes:1048576,
+      wire_id:"20000000-0000-4000-8000-000000000001",
+      team_id:$team_id, protocol_version:1,
+      projection:{
+        body:"handed ciphertext", created_at:"2026-01-02T00:00:00.000000Z",
+        from_agent:"member-1", to_agent:"member-1"
+      }
+    }' | node "$SCRIPTS/internal/sync-cipher.mjs" seal > "$envelope"
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
+
+  MOCK_PULL_AGE=1
+  MOCK_PULL_AGE_ENVELOPE_FILE="$envelope"
+  MOCK_PULL_TEAM_ID="$team_id"
+  restart_mock_server
+
+  # Machine B gets an independent install root. Reusing Machine A's root would
+  # reuse its retained checkpoint and would not test a first trust import.
+  PEER_SKILL_DIR="$(mktemp -d)"
+  export PEER_SKILL_DIR
+  mkdir -p "$PEER_SKILL_DIR"/{scripts,db,teams}
+  cp -R "$BATS_TEST_DIRNAME"/../scripts/. "$PEER_SKILL_DIR/scripts/"
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.sh
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.js 2>/dev/null || true
+  chmod +x "$PEER_SKILL_DIR/scripts/drivers/types/codex/"*.sh 2>/dev/null || true
+  bash "$PEER_SKILL_DIR/scripts/internal/init-db.sh"
+  local peer_scripts="$PEER_SKILL_DIR/scripts"
+
+  run bash "$peer_scripts/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$team_id" encrypted
+  [ "$status" -eq 0 ]
+
+  digest="$(shasum -a 256 "$snapshot" | awk '{print $1}')"
+  export AGMSG_KEY_FILE="$PEER_SKILL_DIR/keys/agmsg-keys.json"
+  run node "$peer_scripts/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+
+  # A file that cannot take the write: no success line, no key record, one sentence.
+  chmod 400 "$AGMSG_KEY_FILE"; chmod 500 "$PEER_SKILL_DIR/keys"
+  run bash "$peer_scripts/remote.sh" unlock encrypted --bundle "$bundle" --confirm-digest "$digest"
+  chmod 700 "$PEER_SKILL_DIR/keys"; chmod 600 "$AGMSG_KEY_FILE"
+  [ "$status" -ne 0 ]
+  [ "${output#*was not saved in the key file}" != "$output" ]
+  [ "${output#*fresh handoff}" != "$output" ]
+  [ "${output#*recovery key}" != "$output" ]
+  [ "${output#*imported}" = "$output" ]
+  [ "${output#*AGE-SECRET-KEY-}" = "$output" ]
+  [ "$(sqlite_mem "SELECT json_type(json_extract(CAST(readfile('$(rf "$PEER_SKILL_DIR/teams/encrypted/config.json")') AS TEXT), '\$.remote_key'));")" = "" ]
+
+  # A team the file records as a service key stays one when a holder's handoff is unlocked.
+  node --input-type=module -e 'const { readKeyFile, putTeamKey } = await import(process.argv[1]); const f=process.argv[2]; putTeamKey(f, readKeyFile(f).revision, process.argv[3], "service-key", "seed", "AGE-SECRET-KEY-SEED")' "$peer_scripts/internal/key-file.mjs" "$AGMSG_KEY_FILE" "$team_id"
+  run bash "$peer_scripts/remote.sh" unlock encrypted --bundle "$bundle" --confirm-digest "$digest"
+  [ "$status" -eq 0 ]
+  [ "${output#*imported 1 envelope(s)}" != "$output" ]
+  [ "${output#*AGE-SECRET-KEY-}" = "$output" ]
+  run node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const t=d.teams[process.argv[2]];process.stdout.write(t&&t.kind==="service-key"&&t.keys[process.argv[3]].startsWith("AGE-SECRET-KEY-")?"saved":"missing")' "$AGMSG_KEY_FILE" "$team_id" "$key_id"
+  [ "$output" = "saved" ]
+  if [ -f "$PEER_SKILL_DIR/run/remote-sync.encrypted.pid" ]; then
+    kill "$(cat "$PEER_SKILL_DIR/run/remote-sync.encrypted.pid")" 2>/dev/null || true
+  fi
+}
+
 @test "remote unlock on a --sync fetch own-key team: a catch-up failure says the real reason and heals on the next fetch" {
   skip_if_no_age
 
