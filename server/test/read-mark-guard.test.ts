@@ -144,6 +144,11 @@ describeDatabase("read-mark guard on the read-state commit", () => {
     await expect(assertGuardFunction(pool, "no_such_guard")).rejects.toThrow(/READ_MARK_GUARD_FN/);
     await expect(assertGuardFunction(pool, "guard_stale")).resolves.toBeUndefined();
     await expect(assertGuardFunction(pool, null)).resolves.toBeUndefined();
+    // Right arguments, wrong answer shape: a single value, and a set of another type.
+    await pool.query("CREATE FUNCTION guard_scalar(t uuid, d uuid, m uuid[], c bigint[]) RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid'");
+    await pool.query("CREATE FUNCTION guard_text_set(t uuid, d uuid, m uuid[], c bigint[]) RETURNS SETOF text LANGUAGE sql AS 'SELECT NULL::text WHERE false'");
+    await expect(assertGuardFunction(pool, "guard_scalar")).rejects.toThrow(/set of uuid/);
+    await expect(assertGuardFunction(pool, "guard_text_set")).rejects.toThrow(/set of uuid/);
   });
 
   it("changes nothing without the device header, without the function, or with an empty list", async () => {
