@@ -1527,3 +1527,23 @@ team_stays_unregistered() {
   [ ! -e "$TEST_SKILL_DIR/run/escrow-key.OLD000" ]
   [ -e "$TEST_SKILL_DIR/run/escrow-key.NEW000/identity" ]
 }
+
+@test "key file: the sweep of old key copies works under an install path with a space and leaves unrelated files alone" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local spaced="$BATS_TEST_TMPDIR/John Doe"
+  cp -R "$TEST_SKILL_DIR" "$spaced"
+  mkdir -p "$BATS_TEST_TMPDIR/John" "$spaced/run/escrow-key.OLD000"
+  : > "$BATS_TEST_TMPDIR/John/identity"
+  : > "$spaced/run/escrow-key.OLD000/identity"
+  touch -t 202001010000 "$spaced/run/escrow-key.OLD000"
+  run bash "$spaced/scripts/remote.sh" escrow-install testteam
+  [ ! -e "$spaced/run/escrow-key.OLD000" ]
+  [ -e "$BATS_TEST_TMPDIR/John/identity" ]
+}
