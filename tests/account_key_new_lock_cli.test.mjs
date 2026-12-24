@@ -5,11 +5,20 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { hasControllingTty, openBrowser, openerArgvFor, pageUrlIsTrusted, resetUrlFor } from "../scripts/internal/account-key-new-lock-cli.mjs";
+import { hasControllingTty, openBrowser, openerArgvFor, pageUrlIsTrusted, resetUrlFor, ttyDevicePaths } from "../scripts/internal/account-key-new-lock-cli.mjs";
+
+test("ttyDevicePaths: POSIX has one device for both directions; win32 has two, neither named /dev/tty", () => {
+  const posix = ttyDevicePaths("darwin");
+  assert.equal(posix.input, posix.output);
+  const win = ttyDevicePaths("win32");
+  assert.notEqual(win.input, win.output);
+  assert.equal(win.input, "\\\\.\\CONIN$");
+  assert.equal(win.output, "\\\\.\\CONOUT$");
+});
 
 test("hasControllingTty is false when opening /dev/tty fails (no controlling terminal)", () => {
   const openTty = () => { const err = new Error("ENXIO"); err.code = "ENXIO"; throw err; };
-  assert.equal(hasControllingTty({ openTty }), false);
+  assert.equal(hasControllingTty({ platform: "darwin", openTty }), false);
 });
 
 test("hasControllingTty is true when opening /dev/tty succeeds, and closes the fd it opened", async () => {
@@ -18,7 +27,21 @@ test("hasControllingTty is true when opening /dev/tty succeeds, and closes the f
   // hands back, so a fake non-fd number would make the real closeSync throw instead of
   // exercising the happy path this test is for.
   const openTty = () => openSync("/dev/null", "r");
-  assert.equal(hasControllingTty({ openTty }), true);
+  assert.equal(hasControllingTty({ platform: "darwin", openTty }), true);
+});
+
+test("hasControllingTty on win32 opens CONIN$ and CONOUT$ separately, and is false if either fails", async () => {
+  const { openSync } = await import("node:fs");
+  const seen = [];
+  const bothOpen = (path, mode) => { seen.push(path); return openSync("/dev/null", mode === "w" ? "w" : "r"); };
+  assert.equal(hasControllingTty({ platform: "win32", openTty: bothOpen }), true);
+  assert.deepEqual(seen, ["\\\\.\\CONIN$", "\\\\.\\CONOUT$"]);
+
+  const onlyInputWorks = (path) => {
+    if (path === "\\\\.\\CONOUT$") throw new Error("no console");
+    return openSync("/dev/null", "r");
+  };
+  assert.equal(hasControllingTty({ platform: "win32", openTty: onlyInputWorks }), false);
 });
 
 test("resetUrlFor adds the fragment to the server's own page_url, request id percent-encoded", () => {

@@ -11,8 +11,10 @@
 // signed texts below (read once from infoFor, never from a second lookup) already has to be the
 // one the server reads from that token's grant -- there is nothing further to check here.
 //
-// Windows is not supported yet (refused up front, before any of this runs): there is no
-// /dev/tty there for the strict terminal-only confirmation this command requires.
+// The terminal confirmation reads/writes the real console device: /dev/tty on POSIX, and on
+// win32 the two separate console devices \\.\CONIN$ (read) and \\.\CONOUT$ (write) -- there is
+// no single /dev/tty-like device there. A session with no real console (piped, redirected, or
+// run with no console at all) fails to open these, which is the refusal this command relies on.
 //
 // This module exports main() but never calls it itself -- see account-key-new-lock-cli-entry.mjs
 // for why: a "run only when executed directly" guard comparing import.meta.url (symlinks
@@ -32,38 +34,59 @@ function refuse(message) {
   process.exitCode = 1;
 }
 
-// Strict: the y/N read comes only from the controlling terminal device, never stdin or an
-// argument. Opening /dev/tty fails (ENXIO/ENOENT/EACCES) when there is none, and that failure is
-// the refusal -- there is no fallback to fd 0 here, unlike _remote_prompt_read's non-interactive
-// path, because a new-lock confirmation signed on the strength of a redirected file or a piped
-// answer is exactly the thing this command exists to prevent.
+// The real console device paths this command reads/writes, never stdin/stderr: POSIX has one
+// device for both directions, win32 has two. Exported so a test can assert the platform split
+// without needing a real console.
+export function ttyDevicePaths(platform) {
+  if (platform === "win32") return { input: "\\\\.\\CONIN$", output: "\\\\.\\CONOUT$" };
+  return { input: "/dev/tty", output: "/dev/tty" };
+}
+
+// Strict: the y/N read comes only from the real console device, never stdin or an argument.
+// Opening it fails (ENXIO/ENOENT/EACCES, or on win32 when there is no console at all) when there
+// is none, and that failure is the refusal -- there is no fallback to fd 0 here, unlike
+// _remote_prompt_read's non-interactive path, because a new-lock confirmation signed on the
+// strength of a redirected file or a piped answer is exactly the thing this command exists to
+// prevent.
 //
 // Checked once, before the reset request is even sent (hasControllingTty), so a run with no
 // terminal refuses before anything is posted, a browser is opened, or a poll starts -- not only
 // at the moment the confirmation would otherwise be shown.
-export function hasControllingTty({ openTty = openSync } = {}) {
-  let fd;
+export function hasControllingTty({ platform = process.platform, openTty = openSync } = {}) {
+  const { input, output } = ttyDevicePaths(platform);
+  let inFd, outFd;
   try {
-    fd = openTty("/dev/tty", "r+");
+    inFd = openTty(input, "r");
+    outFd = input === output ? inFd : openTty(output, "w");
   } catch {
     return false;
   }
-  closeSync(fd);
+  closeSync(inFd);
+  if (outFd !== inFd) closeSync(outFd);
   return true;
 }
 
-async function confirmFromTty(promptText) {
-  let fd;
+async function confirmFromTty(promptText, { platform = process.platform } = {}) {
+  const { input, output } = ttyDevicePaths(platform);
+  let outFd;
   try {
-    fd = openSync("/dev/tty", "r+");
+    outFd = openSync(output, "w");
   } catch {
     throw new Error("this needs a terminal to confirm; refusing to read from a pipe, a file, or an argument");
   }
-  // Prompt AND the read go to the same terminal handle: writing the prompt to stderr instead
-  // means a person whose stderr is redirected to a file sees nothing and the read waits forever.
-  writeSync(fd, promptText);
-  const input = createReadStream(null, { fd, autoClose: true });
-  const rl = createInterface({ input, terminal: true });
+  // The prompt and the read go to the real console device, never stdin/stderr: writing the
+  // prompt to stderr instead means a person whose stderr is redirected to a file sees nothing
+  // and the read waits forever.
+  writeSync(outFd, promptText);
+  closeSync(outFd);
+  let inFd;
+  try {
+    inFd = openSync(input, "r");
+  } catch {
+    throw new Error("this needs a terminal to confirm; refusing to read from a pipe, a file, or an argument");
+  }
+  const readable = createReadStream(null, { fd: inFd, autoClose: true });
+  const rl = createInterface({ input: readable, terminal: true });
   try {
     const answer = await new Promise((resolve) => rl.once("line", resolve));
     return /^y(es)?$/iu.test(answer.trim());
@@ -151,13 +174,6 @@ export async function main() {
   const [teamConfigPath, keyFilePath] = args.filter((a) => a !== "--print-link");
   if (!teamConfigPath || !keyFilePath) {
     refuse("account new-lock needs the team's config and this device's key file");
-    return;
-  }
-
-  // Windows has no /dev/tty; saying "this needs a terminal" there would be false for someone
-  // sitting at a real console. Say the actual limitation instead of a misleading refusal.
-  if (process.platform === "win32") {
-    refuse("account new-lock is not available on Windows yet");
     return;
   }
 
