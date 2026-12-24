@@ -61,7 +61,6 @@ test("runNewLock: happy path signs the reset request, waits for the real binding
     orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
     postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {},
     openLink: async (link) => { openedLink = link; },
-    confirmNewLock: async () => true,
     nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
   });
   assert.equal(result.version, 4);
@@ -88,7 +87,7 @@ test("runNewLock: a binding that does not match the nonce this device holds refu
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+      nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "binding_mismatch",
   );
@@ -104,24 +103,9 @@ test("runNewLock: a server-offered version that is not old_version + 1 refuses, 
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
-    }),
-    (err) => err instanceof NewLockRefused && err.code === "unexpected_version",
-  );
-  assert.equal(stub.commits.length, 0);
-});
-
-test("runNewLock: a declined confirmation refuses, and nothing is committed", async () => {
-  const nonce = randomBytes(32);
-  const stub = makeStub({ nonce, newVersion: 4, newPub: "age1newkey" });
-  await assert.rejects(
-    runNewLock({
-      orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
-      postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => false,
       nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
     }),
-    (err) => err instanceof NewLockRefused && err.code === "not_confirmed",
+    (err) => err instanceof NewLockRefused && err.code === "unexpected_version",
   );
   assert.equal(stub.commits.length, 0);
 });
@@ -142,7 +126,7 @@ test("runNewLock: the default request id is 16 random bytes, hex-encoded (32 hex
   await assert.rejects(runNewLock({
     orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
     postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-    confirmNewLock: async () => true, nonce, expiresAt: 1700000600, now: () => 1700000000,
+    nonce, expiresAt: 1700000600, now: () => 1700000000,
   }));
   assert.equal(seenRequestIds.length, 1);
   assert.match(seenRequestIds[0], /^[0-9a-f]{32}$/u);
@@ -154,7 +138,7 @@ test("runNewLock: expires_at is the same decimal-string bytes in the request bod
   const result = await runNewLock({
     orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
     postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-    confirmNewLock: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+    nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
   });
   assert.equal(result.version, 4);
   const reset = stub.resetSeen();
@@ -180,7 +164,7 @@ test("runNewLock: a final poll answer (expired, replaced, refused) stops at once
       runNewLock({
         orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
         postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => { waited++; }, openLink: async () => {},
-        confirmNewLock: async () => true, nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+        nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
       }),
       (err) => err instanceof NewLockRefused && err.code === status,
       `status ${status} should refuse with that exact code`,
@@ -209,7 +193,7 @@ test("runNewLock: a transient poll failure (a dropped connection) is retried, no
   const result = await runNewLock({
     orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
     postJson: stub.postJson.bind(stub), getJson: stub.getJson, waitMs: async () => { waits++; }, openLink: async () => {},
-    confirmNewLock: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
+    nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
   });
   assert.equal(result.version, 4);
   assert.equal(calls, 2);
@@ -228,7 +212,7 @@ test("runNewLock: never finding a pending answer within pollTimeoutMs times out,
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson,
       waitMs: async () => { clock += 2; }, openLink: async () => {},
-      confirmNewLock: async () => true, nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600,
+      nonce: randomBytes(32), requestId: "req_fixed", expiresAt: 1700000600,
       now: () => clock, pollIntervalMs: 2000, pollTimeoutMs: 10_000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "timed_out",
@@ -251,7 +235,7 @@ test("runNewLock: a version sent with the wrong type (a numeric string) is refus
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson.bind(stub), getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
+      nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "binding_mismatch",
   );
@@ -286,7 +270,7 @@ test("runNewLock: a lost commit response, re-read as the NEW key, succeeds -- th
   const result = await runNewLock({
     orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
     postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-    confirmNewLock: async () => true, nonce, requestId: stub.requestId, expiresAt: 1700000600, now: () => 1700000000,
+    nonce, requestId: stub.requestId, expiresAt: 1700000600, now: () => 1700000000,
   });
   assert.equal(result.version, newVersion);
   assert.equal(result.pub, newPub);
@@ -304,7 +288,7 @@ test("runNewLock: a lost commit response, re-read as the OLD key, stays commit_u
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => true, nonce, requestId: stub.requestId, expiresAt: 1700000600, now: () => 1700000000,
+      nonce, requestId: stub.requestId, expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "commit_unknown",
   );
@@ -319,7 +303,7 @@ test("runNewLock: a lost commit response whose re-read also fails, or shows neit
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: rereadFailsStub.postJson, getJson: rereadFailsStub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => true, nonce, requestId: rereadFailsStub.requestId, expiresAt: 1700000600, now: () => 1700000000,
+      nonce, requestId: rereadFailsStub.requestId, expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "commit_unknown",
   );
@@ -329,7 +313,7 @@ test("runNewLock: a lost commit response whose re-read also fails, or shows neit
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: rereadNeitherStub.postJson, getJson: rereadNeitherStub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => true, nonce, requestId: rereadNeitherStub.requestId, expiresAt: 1700000600, now: () => 1700000000,
+      nonce, requestId: rereadNeitherStub.requestId, expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "commit_unknown",
   );
@@ -358,7 +342,7 @@ test("runNewLock: a definite 4xx answer to the commit refuses with commit_refuse
     runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+      nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
     }),
     (err) => err instanceof NewLockRefused && err.code === "commit_refused",
   );
@@ -398,7 +382,7 @@ test("runNewLock: a commit timeout whose re-read (taken right now) shows the old
     await runNewLock({
       orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
       postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
-      confirmNewLock: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
+      nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
     });
   } catch (error) {
     caught = error;

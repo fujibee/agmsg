@@ -35,15 +35,17 @@ const FINAL_POLL_REFUSALS = {
 //   getJson(path) -> parsed JSON (both throw on a non-2xx the same way the server's refusal
 //   should read; getJson is also used, with path "/v1/account/key", to settle a lost commit
 //   response -- see below), waitMs(ms) (overridable in tests so polling does not really sleep),
-//   pollIntervalMs, pollTimeoutMs, confirmNewLock() -> boolean (the TTY y/N read, taken after
-//   the binding has already been checked against the nonce this device holds; never called
-//   before that), openLink(link) -> void (the local browser open; always called, whether or not
-//   --print-link also prints it -- that's the caller's business), nonce/requestId/expiresAt/now
-//   are overridable only for deterministic tests.
+//   pollIntervalMs, pollTimeoutMs, openLink(link) -> void (the local browser open; always
+//   called, whether or not --print-link also prints it -- that's the caller's business),
+//   nonce/requestId/expiresAt/now are overridable only for deterministic tests. The y/N
+//   confirmation is NOT this module's concern any more -- the caller takes it before this
+//   function is even invoked, before any request is sent and before a browser opens (so a
+//   hidden or unanswered console has sent nothing and opened nothing); by the time runNewLock
+//   runs, the person has already said yes.
 export async function runNewLock(deps) {
   const {
     orgId, deviceId, oldVersion, signPem, postJson, getJson, waitMs,
-    pollIntervalMs = 2000, pollTimeoutMs = 600_000, confirmNewLock, openLink,
+    pollIntervalMs = 2000, pollTimeoutMs = 600_000, openLink,
     nonce = randomBytes(32), requestId = randomBytes(16).toString("hex"),
     now = () => Math.floor(Date.now() / 1000),
   } = deps;
@@ -101,9 +103,6 @@ export async function runNewLock(deps) {
   if (newVersion !== oldVersion + 1) {
     throw new NewLockRefused("unexpected_version", `expected version ${oldVersion + 1}, the server offered ${newVersion}; nothing was signed`);
   }
-
-  const confirmed = await confirmNewLock();
-  if (!confirmed) throw new NewLockRefused("not_confirmed", "not confirmed; nothing was signed");
 
   const commitFields = { orgId, oldVersion, newVersion, newPub, deviceId };
   const commitSig = signChangeCommit(signPem, commitFields);

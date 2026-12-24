@@ -99,11 +99,23 @@ export function hasControllingTty({ platform = process.platform, openTty = openS
   return true;
 }
 
-async function confirmFromTty(promptText, { platform = process.platform } = {}) {
+// How long this read is allowed to sit with nobody typing anything -- running out counts the
+// same as a plain "n" (nothing changed, and nothing further is sent or opened), not as an error
+// of its own. setTimeoutFn/clearTimeoutFn are overridable so a test never actually waits out
+// the real two minutes.
+export const CONFIRM_TIMEOUT_MS = 120_000;
+
+// openTty is exposed only so a test can point the read/write at a real pipe instead of a real
+// console device -- ttyDevicePaths itself is not overridable, matching hasControllingTty's own
+// injection point above.
+export async function confirmFromTty(promptText, {
+  platform = process.platform, openTty = openSync, timeoutMs = CONFIRM_TIMEOUT_MS,
+  setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
+} = {}) {
   const { input, output } = ttyDevicePaths(platform);
   let outFd;
   try {
-    outFd = openSync(output, "w");
+    outFd = openTty(output, "w");
   } catch {
     throw new Error("this needs a terminal to confirm; refusing to read from a pipe, a file, or an argument");
   }
@@ -114,17 +126,32 @@ async function confirmFromTty(promptText, { platform = process.platform } = {}) 
   closeSync(outFd);
   let inFd;
   try {
-    inFd = openSync(input, "r");
+    inFd = openTty(input, "r");
   } catch {
     throw new Error("this needs a terminal to confirm; refusing to read from a pipe, a file, or an argument");
   }
   const readable = createReadStream(null, { fd: inFd, autoClose: true });
   const rl = createInterface({ input: readable, terminal: true });
+  let timer;
   try {
-    const answer = await new Promise((resolve) => rl.once("line", resolve));
+    // Racing a timer against the 'line' event is what gives this a bound at all: an attended
+    // console with nobody answering, or a hidden one nobody can see, otherwise waits forever --
+    // this is exactly what win-test's case (d) measured (an agent shell's read killed only by
+    // its own 20s probe timeout). Running out resolves the SAME as a plain "n" (false), never
+    // as a thrown error, so the caller's one existing refusal path covers both.
+    const answer = await new Promise((resolve) => {
+      timer = setTimeoutFn(() => resolve(null), timeoutMs);
+      rl.once("line", (line) => resolve(line));
+    });
+    if (answer === null) return false;
     return /^y(es)?$/iu.test(answer.trim());
   } finally {
+    // rl.close() alone leaves the process alive: it stops readline from reading, but does not
+    // end or destroy the stream backing it, and a live console fd never reaches EOF on its own --
+    // so the open handle keeps the event loop running long after this function has returned.
+    clearTimeoutFn(timer);
     rl.close();
+    readable.destroy();
   }
 }
 
@@ -201,29 +228,51 @@ export function openBrowser(url, { platform = process.platform, spawnFn = spawn 
   });
 }
 
-export async function main() {
-  const args = process.argv.slice(2);
+// The exact prompt text, pinned by tests: no short code is shown or compared, because the
+// HMAC binding (checked later, with the nonce only this device holds) already proves the page
+// answering is the one this device opened.
+export const NEW_LOCK_PROMPT =
+  "This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) ";
+
+// A declined or timed-out confirmation, taken before anything has been sent or opened, never
+// claims a passkey was made (none was) -- that sentence only belongs to a refusal reached after
+// the browser step, which postBrowserOutcomeMessage covers.
+export const NOTHING_CHANGED_BEFORE_ANYTHING_SENT = "Nothing changed on your account.";
+
+export async function main({
+  confirm = confirmFromTty, request = requestUnbound, refuse: refuseFn = refuse,
+  checkControllingTty = hasControllingTty, argv = process.argv.slice(2),
+} = {}) {
+  const args = argv;
   const printLink = args.includes("--print-link");
   const [teamConfigPath, keyFilePath] = args.filter((a) => a !== "--print-link");
   if (!teamConfigPath || !keyFilePath) {
-    refuse("account new-lock needs the team's config and this device's key file");
+    refuseFn("account new-lock needs the team's config and this device's key file");
     return;
   }
 
-  if (!hasControllingTty()) {
-    refuse("this needs a terminal to confirm; refusing before sending anything or opening a browser");
+  if (!checkControllingTty()) {
+    refuseFn("this needs a terminal to confirm; refusing before sending anything or opening a browser");
     return;
   }
 
   const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
-  if (!installDir) { refuse("no install directory to read this device's identity from"); return; }
+  if (!installDir) { refuseFn("no install directory to read this device's identity from"); return; }
 
   const cfg = JSON.parse(readFileSync(teamConfigPath, "utf8"));
   const binding = cfg.remote_binding;
   if (!binding?.endpoint || !binding?.remote_team_id) {
-    refuse("this team is not connected to a server; there is no account to renew a lock for");
+    refuseFn("this team is not connected to a server; there is no account to renew a lock for");
     return;
   }
+
+  // Asked before ANY request is sent and before a browser is ever opened: command, y, browser
+  // with the new passkey. A console nobody can see, or nobody answering within the limit, has
+  // therefore sent nothing and opened nothing: a timeout reads
+  // the same as a plain "n" (confirmFromTty already resolves false for both), and the message
+  // below never claims a passkey was made, because at this point none has been.
+  const confirmed = await confirm(NEW_LOCK_PROMPT);
+  if (!confirmed) { refuseFn(NOTHING_CHANGED_BEFORE_ANYTHING_SENT); return; }
 
   const origin = apiOriginOf(installDir, binding.endpoint);
   const apiBinding = { server_url: origin.origin, remote_team_id: binding.remote_team_id,
@@ -233,21 +282,21 @@ export async function main() {
   try {
     material = keyFileMaterial(keyFilePath);
   } catch (error) {
-    refuse(error?.message ?? "this device's key file could not be read");
+    refuseFn(error?.message ?? "this device's key file could not be read");
     return;
   }
   const orgId = material.agent.org;
-  if (!orgId) { refuse("this device's key file has no organization on it yet"); return; }
+  if (!orgId) { refuseFn("this device's key file has no organization on it yet"); return; }
 
   let current;
   try {
-    current = await requestUnbound(apiBinding, "/v1/account/key", { method: "GET" });
+    current = await request(apiBinding, "/v1/account/key", { method: "GET" });
   } catch (error) {
-    refuse(`could not read this account's current key; nothing was sent (${error?.message ?? error})`);
+    refuseFn(`could not read this account's current key; nothing was sent (${error?.message ?? error})`);
     return;
   }
   if (!Number.isInteger(current?.account_key_version) || current.account_key_version < 1) {
-    refuse("this account has no key yet; there is nothing to renew a lock for");
+    refuseFn("this account has no key yet; there is nothing to renew a lock for");
     return;
   }
 
@@ -256,7 +305,7 @@ export async function main() {
   // binding supplies the account; any team of this org on this machine gives the same answer.
   const deviceId = infoFor(installDir, binding.endpoint).device_id;
   if (!deviceId) {
-    refuse("this machine has no device id at this server yet; approve it first with `remote.sh reapprove <team>`");
+    refuseFn("this machine has no device id at this server yet; approve it first with `remote.sh reapprove <team>`");
     return;
   }
 
@@ -274,10 +323,10 @@ export async function main() {
   try {
     result = await runNewLock({
       orgId, deviceId, oldVersion: current.account_key_version, signPem: material.sign_pem,
-      postJson: (path, body) => requestUnbound(apiBinding, path, {
+      postJson: (path, body) => request(apiBinding, path, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       }),
-      getJson: (path) => requestUnbound(apiBinding, path, { method: "GET" }),
+      getJson: (path) => request(apiBinding, path, { method: "GET" }),
       waitMs: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       openLink: async ({ requestId, nonceB64url, pageUrl }) => {
         if (!pageUrlIsTrusted(pageUrl, origin.origin)) {
@@ -294,22 +343,18 @@ export async function main() {
             : "Could not open a browser automatically; rerun with --print-link to get the link.\n");
         }
       },
-      // No short code is shown or compared: the HMAC binding, checked with the nonce only this
-      // device holds, already proves the page answering is the one this device opened.
-      confirmNewLock: () => confirmFromTty(
-        "This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "),
     });
   } catch (error) {
     const message = postBrowserOutcomeMessage(error, browserStepReached, pageOrigin);
     if (message !== null) {
-      refuse(message);
+      refuseFn(message);
       return;
     }
     if (error?.name === "NewLockRefused") {
-      refuse(`${error.message} (${error.code})`);
+      refuseFn(`${error.message} (${error.code})`);
       return;
     }
-    refuse(error?.message ?? String(error));
+    refuseFn(error?.message ?? String(error));
     return;
   }
 
