@@ -353,7 +353,8 @@ _sqlite_sync_read_dirty_schema() {
     CREATE TABLE IF NOT EXISTS sync_read_dirty (
       local_team TEXT PRIMARY KEY,
       n INTEGER NOT NULL DEFAULT 0,
-      n_low INTEGER NOT NULL DEFAULT 0
+      n_low INTEGER NOT NULL DEFAULT 0,
+      skips INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS sync_read_mark (
       local_team TEXT NOT NULL,
@@ -496,6 +497,53 @@ _sqlite_sync_read_dirty_schema() {
     CREATE TRIGGER IF NOT EXISTS sync_read_dirty_c_upd_low AFTER UPDATE ON read_cursors
     WHEN NEW.local_position < OLD.local_position OR NEW.team IS NOT OLD.team OR NEW.agent IS NOT OLD.agent
     BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_c_moved AFTER UPDATE ON read_cursors
+    WHEN OLD.team IS NOT NEW.team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_q_moved AFTER UPDATE ON sync_quarantine
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_m_moved AFTER UPDATE ON sync_messages
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_b_moved AFTER UPDATE ON sync_bindings
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_ins AFTER INSERT ON sync_read_members
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_up AFTER UPDATE ON sync_read_members
+    WHEN CAST(NEW.remote_server_seq AS INTEGER) > CAST(OLD.remote_server_seq AS INTEGER) AND NEW.member_id IS OLD.member_id AND NEW.local_team IS OLD.local_team AND NEW.agent IS OLD.agent AND NEW.remote_agent IS OLD.remote_agent AND NEW.active IS OLD.active AND NEW.name_mismatch IS OLD.name_mismatch
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_upd AFTER UPDATE ON sync_read_members
+    WHEN NOT (CAST(NEW.remote_server_seq AS INTEGER) > CAST(OLD.remote_server_seq AS INTEGER) AND NEW.member_id IS OLD.member_id AND NEW.local_team IS OLD.local_team AND NEW.agent IS OLD.agent AND NEW.remote_agent IS OLD.remote_agent AND NEW.active IS OLD.active AND NEW.name_mismatch IS OLD.name_mismatch)
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_del AFTER DELETE ON sync_read_members
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_moved AFTER UPDATE ON sync_read_members
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rp_ins AFTER INSERT ON sync_read_prepared
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rp_upd AFTER UPDATE ON sync_read_prepared
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rp_del AFTER DELETE ON sync_read_prepared
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rp_moved AFTER UPDATE ON sync_read_prepared
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
       ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
     CREATE TRIGGER IF NOT EXISTS sync_read_dirty_c_del AFTER DELETE ON read_cursors
     BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.team,1,1)
@@ -2178,7 +2226,23 @@ EOF
     { _sqlite_sync_why; return 13; }
   if [ "$skip" != 1 ]; then
     errf=$(mktemp "${TMPDIR:-/tmp}/agmsg-read-prepare-err.XXXXXX") || { _sqlite_sync_why; return 13; }
+    # A cycle that was skipped three times running is worked out once under the writer lock, like
+    # the step always did: a store whose changes never stop must still get an answer. The count is
+    # reset by any cycle that writes.
+    local skips read_begin read_mid
+    skips=$(_sqlite_data_stdin "$team" "SELECT COALESCE((SELECT skips FROM sync_read_dirty WHERE local_team='$tl'),0);" 2>/dev/null) || skips=0
+    case "$skips" in ''|*[!0-9]*) skips=0 ;; esac
+    [ "$skips" -lt 3 ] || mode=locked
     while :; do
+      if [ "$mode" = locked ]; then
+        read_begin="BEGIN IMMEDIATE;"; read_mid=""
+      else
+        read_begin="BEGIN;"
+        read_mid="COMMIT;
+${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
+    -- The short write.
+    BEGIN IMMEDIATE;"
+      fi
       # The check in the short write: the counter the snapshot saw, and the generation. The last
       # attempt checks only the counter of changes that could lower an answer.
       if [ "$mode" = low ]; then
@@ -2187,7 +2251,7 @@ EOF
         cond="COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0)=wm.n"
       fi
       : > "$errf"
-      _sqlite_exec_stdin "$db" "BEGIN;
+      _sqlite_exec_stdin "$db" "$read_begin
     CREATE TEMP TABLE incoming_read_members(member_id TEXT UNIQUE,agent TEXT UNIQUE);
     CREATE TEMP TABLE local_read_agents(agent TEXT PRIMARY KEY);
     CREATE TEMP TABLE roster_read_seqs(server_seq INTEGER PRIMARY KEY);
@@ -2338,10 +2402,10 @@ EOF
              AND a.driver_generation=m.driver_generation AND a.agent=e.to_agent
              AND a.local_id=m.local_id);
 ${AGMSG_TEST_READ_PREPARE_DURING:-}
-    COMMIT;
-${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
-    -- The short write.
-    BEGIN IMMEDIATE;
+    $read_mid
+    CREATE TEMP TABLE sync_read_own AS SELECT
+      COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0) AS n,
+      COALESCE((SELECT d.n_low FROM sync_read_dirty d WHERE d.local_team='$tl'),0) AS n_low;
     CREATE TEMP TABLE sync_read_recheck(ok INTEGER CONSTRAINT sync_read_recheck CHECK(ok=1));
     INSERT INTO sync_read_recheck SELECT CASE WHEN $cond
       AND (SELECT generation FROM sync_store_metadata WHERE singleton=1)=wm.gen THEN 1 ELSE 0 END FROM wm;
@@ -2391,14 +2455,23 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
     INSERT INTO sync_read_prepared
       (local_team,server_instance_id,remote_team_id,protocol_version,
        driver_generation,member_id,server_seq)
-    SELECT '$tl','$server','$remote',$protocol,'$generation',member_id,server_seq FROM calc_prepared;
+    SELECT '$tl','$server','$remote',$protocol,'$generation',c.member_id,
+           CAST(MAX(CAST(c.server_seq AS INTEGER),COALESCE((SELECT CAST(x.remote_server_seq AS INTEGER)
+             FROM sync_read_members x WHERE x.local_team='$tl' AND x.server_instance_id='$server'
+              AND x.remote_team_id='$remote' AND x.protocol_version=$protocol
+              AND x.driver_generation='$generation' AND x.member_id=c.member_id),0)) AS TEXT)
+      FROM calc_prepared c;
     INSERT OR REPLACE INTO sync_read_mark
       (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
        algo,n,n_low,ctx,ctx_raw,runs)
-    SELECT '$tl','$server','$remote',$protocol,'$generation','$algo',wm.n,wm.n_low,'$ctx_lit','$raw_lit',
+    SELECT '$tl','$server','$remote',$protocol,'$generation','$algo',
+           wm.n+(COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0)-o.n),
+           wm.n_low+(COALESCE((SELECT d.n_low FROM sync_read_dirty d WHERE d.local_team='$tl'),0)-o.n_low),
+           '$ctx_lit','$raw_lit',
            COALESCE((SELECT x.runs FROM sync_read_mark x WHERE x.local_team='$tl'
              AND x.server_instance_id='$server' AND x.remote_team_id='$remote'
-             AND x.protocol_version=$protocol AND x.driver_generation='$generation'),0)+1 FROM wm;
+             AND x.protocol_version=$protocol AND x.driver_generation='$generation'),0)+1 FROM wm, sync_read_own o;
+    UPDATE sync_read_dirty SET skips=0 WHERE local_team='$tl' AND skips<>0;
     COMMIT;" >/dev/null 2>"$errf" && rc=0 || rc=$?
       if [ "$rc" -eq 0 ]; then break; fi
       if grep -q 'sync_read_recheck' "$errf" 2>/dev/null; then
@@ -2409,6 +2482,9 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
           continue
         fi
         rm -f "$errf"
+        # Counted in its own tiny write (no scan), so a run of skipped cycles ends in a locked one.
+        _sqlite_data_stdin "$team" "INSERT INTO sync_read_dirty(local_team,n,n_low,skips) VALUES('$tl',0,0,1)
+          ON CONFLICT(local_team) DO UPDATE SET skips=skips+1;" >/dev/null 2>&1 || true
         printf '{"type":"sync_read_skipped","reason":"changed-while-preparing"}\n'
         return 0
       fi

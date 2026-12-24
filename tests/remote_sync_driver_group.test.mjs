@@ -3,7 +3,7 @@ isolateTerminalEnv();
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,4 +69,45 @@ test("the roster journal is read again only when it changed", async () => {
   assert.deepEqual(await rosterSequencesFor(config, dependencies), ["4", "9"]);
   assert.ok(before.size < (await import("node:fs")).statSync(journal).size);
   assert.ok(reads >= 1);
+});
+
+test("a driver that exits non-zero while a process it started stays alive does not leave that process behind", { skip: !posix }, async () => {
+  const { runDriver } = await import(module_);
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-group-"));
+  const pidFile = join(dir, "child.pid");
+  // the leader starts a sleeper that keeps no pipe open, then fails
+  const call = runDriver({ args: ["-c", `sleep 60 >/dev/null 2>&1 & echo $! > '${pidFile}'; exit 3`],
+    label: "fixture", operation: "fails", parse: () => null, input: [], team: "t" });
+  await assert.rejects(call, /failed/u);
+  const sleeper = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(await until(() => !alive(sleeper)), "the process the driver started outlived it");
+});
+
+test("an engine stopped by SIGTERM while it holds the team config lock releases the lock and ends its driver group", { skip: !posix }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-sig-"));
+  const pidFile = join(dir, "child.pid");
+  const ready = join(dir, "ready");
+  mkdirSync(join(dir, "teams", "sigteam"), { recursive: true });
+  const harness = `
+    import { spawn } from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    const m = await import(${JSON.stringify(module_)});
+    m.takeEngineLifetimeLock("sigteam");
+    const c = spawn("bash", ["-c", "sleep 60 & echo $! > '${pidFile}'; wait"], { detached: true, stdio: "ignore" });
+    m.liveDriverGroups.add(c.pid);
+    await m.withTeamConfigLock("sigteam", async () => {
+      writeFileSync(${JSON.stringify(ready)}, "x");
+      await new Promise((r) => setTimeout(r, 30000));
+    });`;
+  const engine = spawn(process.execPath, ["--input-type=module", "-e", harness],
+    { env: { ...process.env, SKILL_DIR: dir, AGMSG_SYNC_CONNECTION_DIR: dir }, stdio: "ignore" });
+  const exited = new Promise((resolve) => engine.on("exit", (code, signal) => resolve({ code, signal })));
+  assert.ok(await until(() => existsSync(ready) && existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== ""));
+  const sleeper = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(existsSync(join(dir, "teams", "sigteam", ".config.lock")), "the lock is held");
+  engine.kill("SIGTERM");
+  const result = await exited;
+  assert.equal(result.code, 143);
+  assert.ok(!existsSync(join(dir, "teams", "sigteam", ".config.lock")), "the config lock was left behind");
+  assert.ok(await until(() => !alive(sleeper)), "the driver group outlived the engine");
 });

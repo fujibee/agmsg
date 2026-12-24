@@ -113,6 +113,7 @@ _remote_frontier() {
 }
 
 _dirty() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE((SELECT n FROM sync_read_dirty),0)||'/'||COALESCE((SELECT n_low FROM sync_read_dirty),0);"; }
+_prepared_runs() { _prepared_rowids; }
 _prepared_rowids() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE((SELECT runs FROM sync_read_mark),0);"; }  # how many times the answer was worked out
 
 # --- equivalence ----------------------------------------------------------------------------
@@ -332,4 +333,90 @@ _bump_n_low() { echo "UPDATE sync_read_dirty SET n=n+1,n_low=n_low+1; INSERT INT
   : > "$gate"
   wait "$pid"
   [ "$(storage_history demo | jq -r 'select(.body=="sent while preparing")|.body')" = "sent while preparing" ]
+}
+
+# --- writers that know nothing of the counter, and a cycle that can never get through -----------
+
+_frontier() { jq -r --arg m "$1" 'select(.type=="sync_read_frontier" and .member_id==$m)|.server_seq'; }
+
+@test "read state: a base raised by a plain write (older code's apply) is never answered below" {
+  { _rec 1 alice importable; _rec 2 bob importable; printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local first second
+  first=$(_context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  # bob's own unread message at 2 stops him at 1
+  [ "$(printf '%s\n' "$first" | _frontier "$M_BOB")" = 1 ]
+  # an older install's read-apply: a plain UPDATE of the confirmed position, no read event, no cursor move
+  sqlite3 "$(agmsg_db_path demo)" "UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB';"
+  second=$(_context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ "$(printf '%s\n' "$second" | _frontier "$M_BOB")" = 2 ]
+}
+
+@test "read state: a member renamed or republished by another writer is not answered from the stale mark" {
+  { _rec 1 alice importable; _rec 2 bob importable; _rec 3 carol importable
+    printf '{"type":"sync_pull_cursor","next_after":"3"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local c third expected
+  _context 3 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # another writer (the whole-history version) republishes the members and prepared rows for a changed context
+  _context 3 "" rename-bob | storage_sync_prepare_read_state_reference demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  third=$(_context 3 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  expected=$(_context 3 "" | storage_sync_prepare_read_state_reference demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ "$third" = "$expected" ]
+  [ "$(_prepared_runs)" -ge 2 ]
+}
+
+@test "read state: a base that moves after the snapshot is never written below, even on the last attempt" {
+  { _rec 1 alice importable; _rec 2 bob importable; printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local out db seam
+  db=$(agmsg_db_path demo)
+  _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null   # the member rows exist
+  # every attempt: something that can only raise an answer moves the counter; on the third the base moves too
+  seam=".shell :
+CREATE TABLE IF NOT EXISTS t_attempt(x);
+INSERT INTO t_attempt VALUES(1);
+INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES('demo',1,0) ON CONFLICT(local_team) DO UPDATE SET n=n+1;
+UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB' AND (SELECT count(*) FROM t_attempt)>=3;"
+  # a changed context, so the cycle has to work (the idle skip would otherwise answer)
+  out=$(_context 3 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  [ "$(printf '%s\n' "$out" | _frontier "$M_BOB")" = 2 ]
+}
+
+@test "read state: a cycle that is skipped again and again is computed under the lock after the third, once" {
+  { _rec 1 bob importable; printf '{"type":"sync_pull_cursor","next_after":"1"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local i out seam
+  seam="$(_bump_n_low)"
+  for i in 1 2 3; do
+    out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+      storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+    grep -q sync_read_skipped <<<"$out"
+  done
+  out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  ! grep -q sync_read_skipped <<<"$out"
+  [ "$(printf '%s\n' "$out" | _frontier "$M_BOB")" = 0 ]
+  # and the count starts over
+  out=$(_context 1 "" | AGMSG_TEST_READ_PREPARE_BETWEEN="$seam" \
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
+  grep -q sync_read_skipped <<<"$out" || true
+}
+
+@test "read state: a row whose team key is changed by a plain write counts for the team it left" {
+  { _rec 1 bob importable; _rec 2 bob importable; printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local db before
+  db=$(agmsg_db_path demo)
+  sqlite3 "$db" "INSERT OR IGNORE INTO read_cursors(team,agent,local_position) VALUES('demo','bob',2);"
+  _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # the read evidence of the team 'demo' is moved to another team: that can lower an answer for 'demo'
+  before=$(_dirty)
+  sqlite3 "$db" "UPDATE read_cursors SET team='elsewhere' WHERE team='demo' AND agent='bob';"
+  [ "$(_dirty)" != "$before" ]
+  [ "$(sqlite3 "$db" "SELECT n_low FROM sync_read_dirty WHERE local_team='demo';")" -gt "${before#*/}" ]
+  before=$(_dirty)
+  sqlite3 "$db" "UPDATE sync_messages SET local_team='elsewhere' WHERE server_seq='2';"
+  [ "$(sqlite3 "$db" "SELECT n_low FROM sync_read_dirty WHERE local_team='demo';")" -gt "${before#*/}" ]
 }

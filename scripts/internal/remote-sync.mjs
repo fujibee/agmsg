@@ -2219,7 +2219,7 @@ export function storageDriverExitGraceMs(busyTimeoutEnv = process.env.AGMSG_BUSY
   return usable + 5000;
 }
 
-function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
+export function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
   holdsRegistryLock = false, onNotice = null }) {
   return new Promise((resolve, reject) => {
     const childEnvironment = { ...process.env };
@@ -2335,6 +2335,7 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
       for (const stream of [child.stdin, child.stdout, child.stderr]) {
         stream?.destroy();
       }
+      endDriverGroup(child);
       if (running) {
         try {
           // Unchanged, and it still matters: on the pipe path a write that
@@ -2410,6 +2411,9 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
     // would then wait forever for output nobody is going to end. Only success
     // goes on to 'close', because only success has to parse all of stdout.
     child.on("exit", (code, signal) => {
+      // The driver itself is gone, whatever its status: anything it started (a sqlite3 holding the
+      // store's writer lock) goes with it, and the group is no longer ours to signal afterwards.
+      endDriverGroup(child);
       if (failure) { fail(failure); return; }
       // A clean exit after a broken write is not a clean sync: the child cannot
       // have read input the parent never finished sending, so a "success" here
@@ -3335,6 +3339,14 @@ export function killDriverGroup(child) {
     catch { /* the group is gone, or never existed; fall back to the pid */ }
   }
   child.kill("SIGKILL");
+}
+// Ends the group of a driver this engine started and forgets it. Safe to call again: a group that is
+// already gone, or already forgotten, is left alone (its leader's pid cannot be reused while a
+// member of the group is alive, and nothing is signalled once it is forgotten).
+export function endDriverGroup(child) {
+  if (process.platform === "win32" || !child.pid || !liveDriverGroups.has(child.pid)) return;
+  liveDriverGroups.delete(child.pid);
+  try { process.kill(-child.pid, "SIGKILL"); } catch { /* nothing left in the group */ }
 }
 export function killAllDriverGroups() {
   for (const pid of liveDriverGroups) {
@@ -5010,7 +5022,7 @@ export async function setEndpoint(args) {
 // take it (another engine for the team is alive) ends here with a stated line instead of
 // becoming a second writer. The lock is released on every ordinary exit; after a hard kill
 // the next engine finds the record stale and replaces it.
-function takeEngineLifetimeLock(team) {
+export function takeEngineLifetimeLock(team) {
   const root = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (!root) throw new Error("sync connection root is unavailable");
   const by = (process.env.AGMSG_SYNC_SUPERVISED_BY ?? "").split(":");
@@ -5019,11 +5031,11 @@ function takeEngineLifetimeLock(team) {
   const lock = acquireEngineLock({ runDir: join(root, "run"), team, supervisor });
   if (lock.held) {
     process.on("exit", () => lock.release());
-    // A stopped engine ends the drivers it started too (their whole process groups), so a sqlite3
-    // under a driver cannot outlive the engine and keep the store's writer lock.
-    for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]]) {
-      process.on(signal, () => { killAllDriverGroups(); process.exit(code); });
-    }
+    // A stopped engine must release a held team config lock and end its drivers' process groups. The
+    // config-lock handler does the first and exits, and the exit event does the second, so that one
+    // handler is installed here, before anything can take the lock, instead of a second one that
+    // would exit first and skip the release.
+    installTeamConfigLockSignalHandlers();
     return;
   }
   const who = lock.holder ? `pid ${lock.holder.pid}${lock.holder.supervisor ? " (started by agmsgd)" : ""}` : "another process";
