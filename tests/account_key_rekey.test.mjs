@@ -70,6 +70,12 @@ test("the text builders refuse a line break smuggled inside a field, rather than
   assert.equal(baseline, "agmsg-rekey-bind-v1\n" + orgId + "\nr\n4\nx");
 });
 
+test("checkRekeyBind refuses a malformed server answer (e.g. a version sent as a string) rather than throwing", () => {
+  const nonce = Buffer.from("bb".repeat(32), "hex");
+  assert.equal(checkRekeyBind(nonce, { orgId, requestId: "r", newVersion: "not-a-number", newPub: "x" }, "anything"), false);
+  assert.equal(checkRekeyBind(nonce, { orgId, requestId: "r\n4", newVersion: 4, newPub: "x" }, "anything"), false);
+});
+
 test("the text builders refuse a missing, non-string, or non-integer field rather than signing a placeholder", () => {
   assert.throws(() => changeCommitText({ orgId, oldVersion: undefined, newVersion: null, newPub: undefined, deviceId: "dev_abc" }));
   assert.throws(() => changeCommitText({ orgId, oldVersion: 3, newVersion: 4.5, newPub: "age1x", deviceId: "dev_abc" }));

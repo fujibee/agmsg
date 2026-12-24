@@ -71,9 +71,16 @@ export function rekeyBindHmac(nonce32, fields) {
 
 // Constant-time-safe only in that both sides are short, fixed-length base64url strings produced
 // by the same HMAC; a plain equality check is what the CLI needs here (it is comparing its own
-// recomputation against the server's claim, not a secret against a guess).
+// recomputation against the server's claim, not a secret against a guess). Refuses rather than
+// throwing on a malformed server answer too (a version sent as a string, say) -- `fields` here
+// comes from the server's pending-key answer, not from this device's own input.
 export function checkRekeyBind(nonce32, fields, serverBindingB64url) {
-  return typeof serverBindingB64url === "string" && rekeyBindHmac(nonce32, fields) === serverBindingB64url;
+  if (typeof serverBindingB64url !== "string") return false;
+  try {
+    return rekeyBindHmac(nonce32, fields) === serverBindingB64url;
+  } catch {
+    return false;
+  }
 }
 
 // The device's signature that commits the new key, checked by the server against the device's
