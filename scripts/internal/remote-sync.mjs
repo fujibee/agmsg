@@ -6731,6 +6731,11 @@ export async function buildEscrowBodyV2({ chain, epoch, identities, account, dev
 async function escrowEpochBodyV2(args, team, epoch) {
   const stored = await readConnectedBinding(team);
   const binding = { server_url: stored.endpoint, remote_team_id: stored.remote_team_id, server_instance_id: stored.server_instance_id };
+  // Only a server that lists `account-key` in its health features has the account routes. An older
+  // or self-hosted escrow server does not, and keeps today's v1 registration; a server that lists
+  // it and then fails a read is a stated stop, never read as "no key".
+  const advertised = await health(binding.server_url, binding.remote_team_id);
+  if (!Array.isArray(advertised?.features) || !advertised.features.includes("account-key")) return null;
   const account = await readAccountKey(binding);
   if (account === null) return null;
   const devices = await readTeamDevices(binding);

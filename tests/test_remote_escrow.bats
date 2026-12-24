@@ -1701,7 +1701,7 @@ Doe"
 # Sets ACCT_IDENTITY (the account's identity) and DEV_IDENTITY (one live device's identity).
 account_server() {
   local change_after="${1:-0}" ids
-  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES,account-key"
   ids="$(node --input-type=module -e '
     import { jsGenerateIdentity } from process.argv[1];
     const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), n = await jsGenerateIdentity();
@@ -1756,11 +1756,30 @@ account_server() {
   [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
 }
 
-@test "account key: an account with no key keeps the v1 body" {
+@test "account key: an account with no key yet (404 no_account_key) keeps the v1 body" {
   skip_if_no_age
-  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES,account-key"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.last_epoch_body_keys | index("identity") != null')" = true ]
+}
+
+@test "account key: a server that does not list account-key keeps the v1 body even though a route answers" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d '{"account_pub":"age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","devices":[]}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+}
+
+@test "account key: a server that lists account-key and fails the read is a stated stop, not a v1 fallback" {
+  skip_if_no_age
+  account_server 0
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d '{"account_pub":"bad","devices":[]}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "nothing was sent"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 0 ]
 }
