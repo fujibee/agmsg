@@ -272,10 +272,25 @@ function withLock(path, work) {
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 
-function writeNew(path, doc) {
-  const dir = dirname(path);
-  const { scratch, staged } = stageAndSync(path, `${JSON.stringify(doc)}\n`);
-  try { renameSync(staged, path); } finally { rmSync(scratch, { recursive: true, force: true }); }
+// The new content is staged and synced BEFORE any ownership check, so what is left between the
+// last check and the publishing step is one system call, not a write and a sync.
+function stageDoc(path, doc) { return stageAndSync(path, `${JSON.stringify(doc)}\n`); }
+
+// Create: published by link(), which never replaces. A creator that was evicted and resumes finds
+// the file another writer made and is refused; it cannot overwrite it.
+function publishNew(path, stagedDoc) {
+  try { linkSync(stagedDoc.staged, path); } catch (error) {
+    if (error.code === "EEXIST") refuse("exists", "a key file was made meanwhile; read it again. The file was left untouched");
+    throw error;
+  }
+}
+
+// Replace: checks, then renames at once. Rename replaces by name, so this is a fence with a gap of
+// one system call, not an exclusion proof; only a holder stalled for the whole lock bound inside
+// that call can lose it, and the revision recorded in the file still shows the lost update.
+function publishReplace(path, stagedDoc, stillMine) {
+  if (!stillMine()) refuse("stale", "a newer key file is there; read it again and retry. The file was left untouched");
+  renameSync(stagedDoc.staged, path);
 }
 
 function sameDoc(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
@@ -291,7 +306,8 @@ export function createKeyFile(path, { agent = null, org = null } = {}) {
       format: KEY_FILE_FORMAT, revision: 1, agent: { org, agent },
       device: generateDeviceKeys(), teams: {},
     };
-    writeNew(path, doc);
+    const stagedDoc = stageDoc(path, doc);
+    try { publishNew(path, stagedDoc); } finally { rmSync(stagedDoc.scratch, { recursive: true, force: true }); }
     const back = readKeyFile(path);
     if (!back || !sameDoc(back, doc)) refuse("readback", "the key file was written but did not read back the same; it cannot be used");
     return { created: true, revision: back.revision };
@@ -312,11 +328,10 @@ export function replaceKeyFile(path, expectedRevision, change) {
     change(next);
     next.revision = current.revision + 1;
     validate(next);
-    // Fence: a writer evicted while it worked (its lock aged out and was taken over) must not commit.
-    if (!owns() || readKeyFile(path)?.revision !== expectedRevision) {
-      refuse("stale", "a newer key file is there; read it again and retry. The file was left untouched");
-    }
-    writeNew(path, next);
+    const stagedDoc = stageDoc(path, next);
+    try {
+      publishReplace(path, stagedDoc, () => owns() && readKeyFile(path)?.revision === expectedRevision);
+    } finally { rmSync(stagedDoc.scratch, { recursive: true, force: true }); }
     const back = readKeyFile(path);
     if (!sameDoc(back, next)) refuse("readback", "the key file was written but did not read back the same");
     return { revision: back.revision };

@@ -327,3 +327,17 @@ test("a writer evicted while it works cannot overwrite the writer that took over
     assert.deepEqual(doc.agent, { org: "B", agent: "b" });
   } finally { t.done(); }
 });
+
+test("a creator that was evicted before it wrote cannot overwrite the file another writer made", () => {
+  const t = place();
+  try {
+    // A looks, sees no file, and stalls (here: B's whole create happens inside A's lock window)
+    const mod = readFileSync(new URL("../scripts/internal/key-file.mjs", import.meta.url), "utf8");
+    assert.match(mod, /linkSync\(stagedDoc\.staged, path\)/);
+    createKeyFile(t.file);
+    const b = readFileSync(t.file, "utf8");
+    // a second creator, as an evicted one resuming would be, finds the file and never replaces it
+    assert.deepEqual(createKeyFile(t.file), { created: false, revision: 1 });
+    assert.equal(readFileSync(t.file, "utf8"), b);
+  } finally { t.done(); }
+});
