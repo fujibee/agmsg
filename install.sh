@@ -213,9 +213,6 @@ agmsg_install_pid_gone() {   # <pid>
 # script.
 agmsg_install_stop_daemon() {   # <skill_dir>
   local skill="$1" db="$1/run/install.db" state socket node pid bound deadline
-  # Set only when this update stops a running agmsgd; the restart at the end reads it. A shell
-  # variable of this one run, so nothing outlives the update.
-  AGMSG_DAEMON_STOPPED_BY_UPDATE=0
   [ -f "$db" ] || return 0
   state="$(sqlite3 -cmd '.timeout 1000' "$db" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
   case "${state%$'\r'}" in ready|starting|stopping) ;; *) return 0 ;; esac
@@ -412,11 +409,18 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
     # agmsgd was never turned on here: start it for this hand-over (no service is registered).
     # AGMSG_TEST_DAEMON_START names a stand-in for that start; with only a simulated health
     # (AGMSG_TEST_DAEMON_HEALTH) nothing is started.
-    if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
-      bash "$AGMSG_TEST_DAEMON_START" >/dev/null 2>&1 || true
-    elif [ -z "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
-      bash "$skill/scripts/agmsg" daemon start >/dev/null 2>&1 || true
-    fi
+    # The start is conditional under the install operation lock: it does nothing when the intent
+    # is off now or any operation (a stop, a disable) moved op_gen since the read below.
+    local gen=""
+    gen="$(sqlite3 -readonly "$skill/run/install.db" "SELECT op_gen FROM daemon_intent;" 2>/dev/null)" || gen=""
+    gen="${gen//$'\r'/}"
+    case "$gen" in ''|*[!0-9]*) ;; *)
+      if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
+        bash "$AGMSG_TEST_DAEMON_START" start --unless-off-at-op-gen "$gen" >/dev/null 2>&1 || true
+      elif [ -z "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
+        bash "$skill/scripts/daemon.sh" start --unless-off-at-op-gen "$gen" >/dev/null 2>&1 || true
+      fi ;;
+    esac
     if intent="$(sqlite3 -readonly "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null)"; then intent="${intent//$'\r'/}"; else intent=""; fi
   fi
   [ "$intent" != on ] || tries=8
@@ -481,16 +485,20 @@ agmsg_install_restart_daemon() {   # <skill_dir>
   [ -f "$db" ] || return 0
   # The intent as the update saw it; the start below only goes ahead if it is
   # still this one, so a stop or disable during the wait is not undone.
-  intent="$(sqlite3 "$db" "SELECT desired || '|' || op_gen FROM daemon_intent;" 2>/dev/null || true)"
+  intent="$(sqlite3 "$db" "SELECT COALESCE(desired, '') || '|' || op_gen FROM daemon_intent;" 2>/dev/null || true)"
   local -a guard=()
   case "$intent" in
     on\|[0-9]*) op_gen="${intent#on|}"; guard=(--only-if-op-gen "$op_gen") ;;
     off\|*) return 0 ;;
-    *)
-      # An agmsgd that ran without the intent being on (no row, an empty value): this update
-      # stopped it, so this update starts it again. Only an explicit off keeps it down.
+    \|[0-9]*)
+      # An agmsgd that ran while its intent was not on (never written): this update stopped it, so
+      # this update starts it again. Only an explicit off keeps it down, and the start itself is
+      # conditional on that under the install operation lock (a stop or disable made after this
+      # read moves op_gen, and the start, retry included, then does nothing).
       [ "${AGMSG_DAEMON_STOPPED_BY_UPDATE:-0}" = 1 ] || return 0
+      op_gen="${intent#|}"; guard=(--unless-off-at-op-gen "$op_gen")
       ;;
+    *) return 0 ;;
   esac
   # Tells the "stopped while enabled" warning that this gap is the update's own
   # restart. It expires by age, so a killed update cannot silence it for good.
@@ -501,13 +509,9 @@ agmsg_install_restart_daemon() {   # <skill_dir>
     waited=$((waited + 1))
     sleep 1
   done
-  if [ "${#guard[@]}" -gt 0 ]; then
+  if [ "${guard[0]}" = --only-if-op-gen ]; then
     echo "  ~ agmsgd is turned on; starting the updated version"
   else
-    # Read the intent again right before the start: a stop or disable that happened during the
-    # update is kept. There is no op_gen to guard with (it needs "on" at that generation).
-    intent="$(sqlite3 "$db" "SELECT desired FROM daemon_intent;" 2>/dev/null || true)"
-    if [ "${intent%$'\r'}" = off ]; then rm -f "$skill/run/agmsgd-updating"; return 0; fi
     echo "  ~ agmsgd was running before the update; starting the updated version"
   fi
   # A transient lock contention (another agmsg command or install holds
@@ -733,6 +737,10 @@ _agmsg_install_engine_stop_locked() {   # <skill_dir> <team>
 # changes nothing about how or where the update ends: errexit, `exit 1` and every
 # return keep their own status, and nothing here is part of a condition.
 AGMSG_UPDATE_STEP=""
+# Set to 1 by agmsg_install_stop_daemon when this update stops a running agmsgd. That function can
+# run more than once in one update (the state move calls it first), so it only ever sets 1; the
+# restart at the end reads it. A shell variable of this one run, so nothing outlives the update.
+AGMSG_DAEMON_STOPPED_BY_UPDATE=0
 agmsg_install_update_exit_note() {   # <exit status>
   [ "$1" -ne 0 ] && [ "$1" -ne 130 ] && [ "$1" -ne 143 ] || return 0
   [ -n "$AGMSG_UPDATE_STEP" ] || return 0

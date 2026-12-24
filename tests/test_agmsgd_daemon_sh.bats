@@ -734,6 +734,24 @@ EOF
   [ "${output#*left as it is now}" != "$output" ]
 }
 
+@test "daemon.sh start --unless-off-at-op-gen: an intent never written is started; an off, or a stop after that op_gen, is not undone" {
+  _seed_install_db
+  _write_completion_record
+  local db="$TEST_SKILL_DIR/run/install.db"
+  # stop made after the update read op_gen 0 with the intent empty: no start, intent stays off
+  sqlite3 "$db" "UPDATE daemon_intent SET desired = 'off', op_gen = op_gen + 1, set_by = 'stop';"
+  _run_with_deadline 15 bash "$DAEMON" start --unless-off-at-op-gen 0
+  [ "$status" -eq 0 ]
+  [ "$(sqlite3 "$db" "SELECT desired FROM daemon_intent;")" = "off" ]
+  [ "$(sqlite3 "$db" "SELECT state FROM daemon_owner;")" = "none" ]
+  [ "${output#*left as it is now}" != "$output" ]
+  # an explicit off at the same generation is kept too
+  sqlite3 "$db" "UPDATE daemon_intent SET desired = 'off', op_gen = 4;"
+  _run_with_deadline 15 bash "$DAEMON" start --unless-off-at-op-gen 4
+  [ "$(sqlite3 "$db" "SELECT desired FROM daemon_intent;")" = "off" ]
+  [ "${output#*left as it is now}" != "$output" ]
+}
+
 @test "daemon.sh Windows registration writes the declared UTF-16 task XML" {
   _seed_install_db
   _write_completion_record

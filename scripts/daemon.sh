@@ -859,10 +859,16 @@ _tool_path_restart_hint() {
 }
 
 cmd_start() {
-  local only_gen=""
+  local only_gen="" not_off=0
   case "${1:-}" in
     --only-if-op-gen)
       only_gen="${2:-}"
+      case "$only_gen" in ''|*[!0-9]*) _usage; return 2 ;; esac ;;
+    --unless-off-at-op-gen)
+      # For an agmsgd that was running while its intent was not on: the update starts it again
+      # unless the intent is off now, or any operation (a stop, a disable) bumped op_gen since the
+      # update looked. Decided under the operation lock, like --only-if-op-gen.
+      only_gen="${2:-}"; not_off=1
       case "$only_gen" in ''|*[!0-9]*) _usage; return 2 ;; esac ;;
     '') ;;
     *) _usage; return 2 ;;
@@ -914,7 +920,10 @@ cmd_start() {
   fi
   local new_op_gen
   local start_where=""
-  [ -z "$only_gen" ] || start_where=" WHERE desired = 'on' AND op_gen = $only_gen"
+  if [ -n "$only_gen" ]; then
+    if [ "$not_off" -eq 1 ]; then start_where=" WHERE COALESCE(desired, '') <> 'off' AND op_gen = $only_gen"
+    else start_where=" WHERE desired = 'on' AND op_gen = $only_gen"; fi
+  fi
   _with_op_lock "$record_node_sql $codex_fill UPDATE daemon_intent SET desired = 'on', op_gen = op_gen + 1, set_by = 'start', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')$start_where;"
   new_op_gen="$(agmsg_sqlite "$INSTALL_DB" "SELECT op_gen FROM daemon_intent;")"
   # The guarded UPDATE applied only if it left "on" at op_gen+1 written by start.

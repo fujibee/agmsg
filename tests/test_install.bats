@@ -915,11 +915,11 @@ EOF
 }
 
 # An agmsgd that ran while the intent was not on (no row, or an empty value) is stopped by the update
-# and has to come back with it; only an explicit off keeps it down. The stub daemon.sh records its argv.
+# and has to come back with it (the row exists with desired NULL, as the schema makes it); only an explicit off keeps it down. The stub daemon.sh records its argv.
 _stopped_by_update_fixture() {   # <dir> <owner state> <intent insert sql, or empty>
   local fake="$1"
   mkdir -p "$fake/run" "$fake/scripts/lib"
-  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); CREATE TABLE daemon_owner(state TEXT, socket TEXT, executor_pid INT); INSERT INTO daemon_owner VALUES('$2','',99999999); $3"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); CREATE TABLE daemon_owner(state TEXT, socket TEXT, executor_pid INT); INSERT INTO daemon_owner VALUES('$2','',99999999); ${3:-INSERT INTO daemon_intent VALUES(NULL,0);}"
   cp "$REPO_ROOT/scripts/lib/down-notice.sh" "$fake/scripts/lib/down-notice.sh"
 }
 _stopped_by_update_daemon_stub() {   # <dir> <exit code>
@@ -934,7 +934,7 @@ _stopped_by_update_daemon_stub() {   # <dir> <exit code>
 
 @test "update restart: an agmsgd that was running with an empty intent is stopped by the update and started again, without the op_gen guard" {
   local fns fake="$FAKE_HOME/sbu1"
-  _stopped_by_update_fixture "$fake" ready ""
+  _stopped_by_update_fixture "$fake" ready
   _stopped_by_update_daemon_stub "$fake" 0
   fns="$(_install_fns)"
   ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
@@ -943,8 +943,18 @@ _stopped_by_update_daemon_stub() {   # <dir> <exit code>
   [ "$status" -eq 0 ]
   grep -Fq "agmsgd stopped before the update" <<<"$output"
   grep -Fq "agmsgd was running before the update; starting the updated version" <<<"$output"
-  [ "$(tr -d ' ' < "$fake/argv-log")" = "start" ]
+  [ "$(cat "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
   [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "update restart: a second stop call in the same update (the state move calls it first) does not forget that agmsgd was stopped" {
+  local fns fake="$FAKE_HOME/sbu1b"
+  _stopped_by_update_fixture "$fake" ready
+  _stopped_by_update_daemon_stub "$fake" 0
+  fns="$(_install_fns)"
+  run bash -c 'set -u; source "$1"; AGMSG_DAEMON_STOPPED_BY_UPDATE=0; agmsg_install_stop_daemon "$2"; sqlite3 "$2/run/install.db" "UPDATE daemon_owner SET state='"'"'none'"'"'"; agmsg_install_stop_daemon "$2"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
 }
 
 @test "update restart: an agmsgd turned off stays off, whether it was running when the update began or not" {
@@ -967,22 +977,34 @@ _stopped_by_update_daemon_stub() {   # <dir> <exit code>
   [ ! -f "$fake/argv-log" ]
 }
 
-@test "update restart: an off set during the update is kept (the intent is read again right before the start)" {
+@test "update restart: the lock-contention retry of that start carries the same condition (a stop between the two attempts is then not undone)" {
   local fns fake="$FAKE_HOME/sbu3"
-  _stopped_by_update_fixture "$fake" ready ""
-  _stopped_by_update_daemon_stub "$fake" 0
+  _stopped_by_update_fixture "$fake" ready
+  cat > "$fake/scripts/daemon.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$fake/argv-log"
+if [ "\$(wc -l < "$fake/argv-log" | tr -d ' ')" = 1 ]; then
+  echo "agmsg daemon: could not acquire the install operation lock (another agmsg install or daemon command holds it). Nothing was changed; try again in a moment." >&2
+  exit 1
+fi
+echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
+exit 0
+STUB
+  chmod +x "$fake/scripts/daemon.sh"
   fns="$(_install_fns)"
-  ( sleep 0.5; sqlite3 "$fake/run/install.db" "INSERT INTO daemon_intent VALUES('off',5); UPDATE daemon_owner SET state='none'" ) &
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
   run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
   wait
   [ "$status" -eq 0 ]
-  [ ! -f "$fake/argv-log" ]
-  [ ! -f "$fake/run/agmsgd-updating" ]
+  [ "$(grep -c . "$fake/argv-log")" = 2 ]
+  [ "$(sort -u "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
+  # the second attempt was skipped by the daemon: nothing recorded as failed
+  [ ! -f "$fake/run/down/agmsgd.json" ]
 }
 
 @test "update restart: a failed start of an agmsgd the update stopped prints the one command and records the down notice" {
   local fns fake="$FAKE_HOME/sbu4 with space"
-  _stopped_by_update_fixture "$fake" ready ""
+  _stopped_by_update_fixture "$fake" ready
   _stopped_by_update_daemon_stub "$fake" 1
   fns="$(_install_fns)"
   ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
