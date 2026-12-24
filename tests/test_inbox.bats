@@ -774,12 +774,13 @@ make_host() {
   grep -q -- "--check .* testteam bob s2" "$TEST_SKILL_DIR/stub-args"
 }
 
-@test "inbox --wait on an always-on host does not send the extra check" {
+@test "inbox --wait on an always-on host sends the check first, then the wait" {
   make_host
   wait_stub '{"type":"nothing"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
   [ "$status" -eq 0 ]
-  ! grep -q -- "--check" "$TEST_SKILL_DIR/stub-args"
+  [ "$(grep -c -- "--check" "$TEST_SKILL_DIR/stub-args")" -eq 1 ]
+  [ "$(wc -l < "$TEST_SKILL_DIR/stub-args" | tr -d ' ')" -eq 2 ]
 }
 
 @test "inbox --wait: a team with a server binding takes the ordinary check, said in one line" {
@@ -788,4 +789,41 @@ make_host() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"not available for a team that syncs from a server yet"* ]]
   [[ "$output" == *"No new messages."* ]]
+}
+
+@test "inbox --wait on an always-on host asks check first too: busy means nothing read, nothing marked" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "unread during an open wait"
+  wait_stub '{"type":"busy"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(pair_unread_count testteam bob)" -eq 1 ]
+}
+
+@test "inbox --wait --session on an always-on host sends the session with the check" {
+  make_host
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3 --session s2
+  [ "$status" -eq 0 ]
+  grep -q -- "--check .* testteam bob s2" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "plain inbox on an always-on host: a check that started and failed reads and marks nothing" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "must stay unread"
+  wait_stub '{"type":"failed","reason":"agmsgd did not answer"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"I could not ask agmsgd"* ]]
+  [ "$(pair_unread_count testteam bob)" -eq 1 ]
+}
+
+@test "plain inbox on an always-on host: agmsgd absent (unavailable) reads as usual" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "still delivered"
+  wait_stub '{"type":"unavailable","reason":"agmsgd is not running"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"still delivered"* ]]
 }

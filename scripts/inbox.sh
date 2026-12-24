@@ -148,7 +148,8 @@ _agmsg_say_none() {
 # open for this member answers busy (a scheduled run prints nothing and marks nothing); a check that
 # carries --session ends that older wait. On a PC (no recorded host terminal) this is one file test:
 # nothing is started and the read below is as it always was. On a host it is one node client and one
-# read of the recorded terminal. Not asked: --quiet (a hook), and the exec rerun after a wait.
+# read of the recorded terminal. Also before a --wait run, so it cannot read or mark past an open
+# wait either. Not asked: --quiet (a hook), and the exec rerun after a wait.
 _agmsg_always_on_host() {
   [ -f "$SCRIPT_DIR/../run/install-terminal" ] || return 1
   local t
@@ -158,11 +159,15 @@ _agmsg_always_on_host() {
   t="$(agmsg_install_terminal_read 2>/dev/null)" || return 1
   [ "$(agmsg_terminal_get "$t" host 2>/dev/null)" = 1 ]
 }
-if [ "$QUIET" != true ] && [ -z "$WAIT_SECONDS" ] && [ "${AGMSG_INBOX_AFTER_WAIT:-}" != 1 ] && _agmsg_always_on_host; then
+if [ "$QUIET" != true ] && [ "${AGMSG_INBOX_AFTER_WAIT:-}" != 1 ] && _agmsg_always_on_host; then
   _agmsg_node="$(command -v node 2>/dev/null || true)"
   if [ -n "$_agmsg_node" ]; then
     _agmsg_ck="$("$_agmsg_node" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/agent-wait-client.mjs" --check "${SCRIPT_DIR%/scripts}" "$TEAM" "$AGENT" ${WAIT_SESSION:+"$WAIT_SESSION"} 2>/dev/null || true)"
-    case "$_agmsg_ck" in '{"type":"busy"}'*) exit 0 ;; esac
+    case "$_agmsg_ck" in
+      '{"type":"busy"}'*) exit 0 ;;
+      # Asked and not answered: whether a wait is open is unknown, so nothing is read or marked.
+      '{"type":"failed"'*) echo "agmsg: I could not ask agmsgd whether another conversation is waiting, so I did not read the inbox: $(printf '%s' "$_agmsg_ck" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')"; exit 0 ;;
+    esac
   fi
 fi
 

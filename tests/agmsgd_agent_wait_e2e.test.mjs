@@ -179,3 +179,28 @@ test("a team with a live server binding is gated whatever its sync mode, and a l
     assert.equal(hasServerBinding(dir, "missing", {}), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// A server that says hello and then something a client must not read as an answer.
+async function oddServer(reply) {
+  const { createServer } = await import("node:net");
+  const dir = mkdtempSync(join(tmpdir(), "agmsgd-wait-odd-"));
+  const socketPath = join(dir, "o.sock");
+  const server = createServer((c) => {
+    let first = true;
+    c.on("data", () => { if (first) { first = false; c.write(JSON.stringify({ type: "hello_ok" }) + "\n"); } else c.write(reply); });
+  });
+  await new Promise((res) => server.listen(socketPath, res));
+  return { socketPath, close: () => { server.close(); rmSync(dir, { recursive: true, force: true }); } };
+}
+
+test("after hello, malformed JSON and an unknown answer are failed, never nothing", async () => {
+  for (const reply of ["not json\n", JSON.stringify({ type: "surprise" }) + "\n"]) {
+    const s = await oddServer(reply);
+    try {
+      for (const check of [false, true]) {
+        const result = await waitViaDaemon({ socketPath: s.socketPath, team: "t", member: "me", seconds: 1, check });
+        assert.equal(result.type, "failed", `reply ${reply.trim()} check=${check}`);
+      }
+    } finally { s.close(); }
+  }
+});

@@ -52,7 +52,7 @@ export function waitViaDaemon({ socketPath, team, member, seconds, session, chec
         const line = buffer.slice(0, nl);
         buffer = buffer.slice(nl + 1);
         let msg;
-        try { msg = JSON.parse(line); } catch { return done({ type: "unavailable", reason: "agmsgd sent something that is not JSON" }); }
+        try { msg = JSON.parse(line); } catch { return fail("agmsgd sent something that is not JSON"); }
         if (!helloDone) {
           if (msg?.type !== "hello_ok") return done({ type: "unavailable", reason: msg?.reason ?? "agmsgd refused the agent role" });
           helloDone = true;
@@ -67,6 +67,9 @@ export function waitViaDaemon({ socketPath, team, member, seconds, session, chec
           continue;
         }
         if (msg?.type === "error") return fail(msg.reason ?? "agmsgd refused the wait");
+        // Only the answers a wait or a check can give pass through; anything else is a wait or
+        // check that did not finish, never an answer about messages.
+        if (!["messages", "nothing", "could_not_check", "busy", "ended"].includes(msg?.type)) return fail(`agmsgd sent an answer this client does not know (${String(msg?.type).slice(0, 40)})`);
         return done(msg);
       }
     });
