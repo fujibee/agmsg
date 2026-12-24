@@ -388,11 +388,32 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   fi
   # agmsgd was restarted just above; give it a moment to report ready, but only when it is turned
   # on (an install that never turned it on has nothing to wait for).
-  local tries=1 attempt=1 intent=""
+  local tries=1 attempt=1 intent="" read_ok=0
   # Only an install record that exists is read, and read-only: a plain open would create an empty
-  # file where there was none, which later checks take for a real record.
+  # file where there was none, which later checks take for a real record. A read that FAILED is
+  # not taken for "never turned on": nothing is started on it.
   if [ -f "$skill/run/install.db" ]; then
-    intent="$(sqlite3 -readonly "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r' || true)"
+    if intent="$(sqlite3 -readonly "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null)"; then
+      read_ok=1; intent="${intent//$'\r'/}"
+    else
+      intent=""
+    fi
+  fi
+  if [ "$intent" = off ]; then
+    # Turned off by an explicit stop or disable: that choice is kept, and the line says how to undo it.
+    echo "  ~ sync mode: standalone (agmsgd was turned off on purpose; to let it run the engines: bash $(printf '%q' "$skill/scripts/agmsg") daemon start, then bash $(printf '%q' "$skill/scripts/remote.sh") sync mode agmsgd)"
+    return 0
+  fi
+  if [ -z "$intent" ] && [ "$read_ok" -eq 1 ] && [ -x "$skill/scripts/agmsg" ]; then
+    # agmsgd was never turned on here: start it for this hand-over (no service is registered).
+    # AGMSG_TEST_DAEMON_START names a stand-in for that start; with only a simulated health
+    # (AGMSG_TEST_DAEMON_HEALTH) nothing is started.
+    if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
+      bash "$AGMSG_TEST_DAEMON_START" >/dev/null 2>&1 || true
+    elif [ -z "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
+      bash "$skill/scripts/agmsg" daemon start >/dev/null 2>&1 || true
+    fi
+    if intent="$(sqlite3 -readonly "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null)"; then intent="${intent//$'\r'/}"; else intent=""; fi
   fi
   [ "$intent" != on ] || tries=8
   while :; do
