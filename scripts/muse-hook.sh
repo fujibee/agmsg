@@ -190,8 +190,11 @@ if [ \$((life_now - life_last)) -ge 300 ]; then
   # A failed read is never taken as "off" -- it goes to the fetch-fallback log,
   # the one this hook already keeps, since life support has nowhere to speak.
   life_intent="" life_err=""
-  if ! life_intent=\$( . "\$SKILL_DIR/scripts/lib/sqlite-output.sh" && agmsg_sqlite_capture_ro -cmd '.timeout 100' "\$SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;" ); then
-    life_err="\${AGMSG_SQLITE_RO_ERR:-install.db did not answer}"
+  if life_intent=\$( . "\$SKILL_DIR/scripts/lib/sqlite-output.sh" && agmsg_sqlite_capture_ro "\$SKILL_DIR/run/install.db" -cmd '.timeout 100' "SELECT desired FROM daemon_intent;" ); then
+    :
+  else
+    life_err="\$life_intent"
+    life_intent=""
   fi
   if [ "\$life_intent" = on ]; then
     bash "\$SKILL_DIR/scripts/agmsg" daemon start >/dev/null 2>&1 \\

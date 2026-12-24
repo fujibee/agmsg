@@ -1779,8 +1779,8 @@ cmd_offer() {
       esac
       ;;
   esac
-  if ! desired="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' "$INSTALL_DB" 'SELECT desired FROM daemon_intent;')"; then
-    echo "agmsgd=unavailable reason=could not tell whether agmsgd is turned on: ${AGMSG_SQLITE_RO_ERR:-install.db did not answer}"
+  if ! desired="$(agmsg_sqlite_capture_ro "$INSTALL_DB" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
+    echo "agmsgd=unavailable reason=could not tell whether agmsgd is turned on: $desired"
     return 0
   fi
   if [ "$desired" = on ]; then

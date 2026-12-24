@@ -43,8 +43,8 @@ agmsg_duet_life_support() {   # <skill_dir>
     [ $((now - hb_at)) -ge 60 ] || return 0
   fi
   command -v sqlite3 >/dev/null 2>&1 || return 0
-  if ! intent="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' "$sd/run/install.db" 'SELECT desired FROM daemon_intent;')"; then
-    printf 'agmsg: could not tell whether agmsgd is turned on: %s\n' "${AGMSG_SQLITE_RO_ERR:-install.db did not answer}" >&2
+  if ! intent="$(agmsg_sqlite_capture_ro "$sd/run/install.db" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
+    printf 'agmsg: could not tell whether agmsgd is turned on: %s\n' "$intent" >&2
     return 0
   fi
   [ "$intent" = on ] || return 0

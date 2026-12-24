@@ -655,7 +655,7 @@ agmsg_claude_code_native_storage_ready() {
     # shellcheck disable=SC1091
     . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/sqlite-output.sh"
   fi
-  node_path="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' "${SKILL_DIR:-}/run/install.db" 'SELECT node_path FROM meta;')" || return 1
+  node_path="$(agmsg_sqlite_capture_ro "${SKILL_DIR:-}/run/install.db" -cmd '.timeout 100' 'SELECT node_path FROM meta;')" || return 1
   [ -n "$node_path" ] && [ -x "$node_path" ] || return 1
   "$node_path" "${SKILL_DIR:-}/scripts/daemon/channels/storage-gate.mjs" >/dev/null 2>&1
 }

@@ -43,7 +43,7 @@ if [ -f "$SRC/run/install.db" ] && [ -f "$SKILL_DIR/run/install.db" ]; then
           || echo "claude-code-remote restore: could not carry over whether agmsgd was on (it was $desired); run: agmsg daemon start" >&2 ;;
     esac
   else
-    echo "claude-code-remote restore: could not read whether agmsgd was turned on in the backup (${AGMSG_SQLITE_RO_ERR:-install.db did not answer}); run: agmsg daemon start if it should be on" >&2
+    echo "claude-code-remote restore: could not read whether agmsgd was turned on in the backup ($desired); run: agmsg daemon start if it should be on" >&2
   fi
 fi
 echo "claude-code-remote restore: restored $restored sqlite store(s)"

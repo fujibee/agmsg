@@ -167,8 +167,11 @@ fi
 if $daemon_down && [ -f "$SKILL_DIR/run/install.db" ] && command -v sqlite3 >/dev/null 2>&1 \
    && [ "$terminal" != claude-code-remote ]; then
   intent="" intent_err=""
-  if ! intent="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' "$SKILL_DIR/run/install.db" 'SELECT desired FROM daemon_intent;')"; then
-    intent_err="${AGMSG_SQLITE_RO_ERR:-install.db did not answer}"
+  if intent="$(agmsg_sqlite_capture_ro "$SKILL_DIR/run/install.db" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
+    :
+  else
+    intent_err="$intent"
+    intent=""
   fi
   if [ "$intent" = on ]; then
     if err="$(bash "$SKILL_DIR/scripts/agmsg" daemon start 2>&1 >/dev/null </dev/null)"; then

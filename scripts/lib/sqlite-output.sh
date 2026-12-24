@@ -14,29 +14,48 @@ agmsg_sqlite_capture() {
 
 # A read-only query against a database that may be the live WAL file a
 # daemon or hook is also writing. `sqlite3 -readonly` cannot even OPEN such a
-# file after its last writer was killed without a clean shutdown (measured:
-# "attempt to write a readonly database" / "unable to open database file") --
-# -readonly still has to roll the WAL forward to read a consistent snapshot,
-# and rolling forward is a write. A normal open with `pragma query_only=1`
-# can do that roll-forward and then refuses every write from this
-# connection's own SQL, which is the actual property callers want (see
-# lib/codex-own-pane.sh's longer-standing comment on the same fact).
+# file once its last writer dies without a clean shutdown: a read-only
+# connection cannot rebuild a missing -shm or roll a WAL forward
+# (SQLITE_READONLY_RECOVERY / READONLY_CANTINIT), and both are needed to
+# answer a consistent read. A normal open with `pragma query_only=1` can do
+# that recovery and then refuses every write from this connection's own SQL,
+# which is the actual property callers want (see lib/codex-own-pane.sh's
+# longer-standing comment on the same fact). This split has not been
+# reproduced on demand on this machine or in CI (see the PR body); it is
+# applied on the documented sqlite3 behavior above, not a local measurement.
 #
-# The last positional argument is the SQL; everything before it (db path,
-# -cmd, -separator, ...) is passed through unchanged. On success, prints the
-# captured row(s) exactly like agmsg_sqlite_capture. On failure, prints
-# nothing, returns the sqlite3 exit code, and sets AGMSG_SQLITE_RO_ERR to a
-# one-line reason -- fetched with one extra sqlite3 call, made only on this
-# already-rare failure path, never on the success path.
+# Unlike -readonly, a normal open CREATES the file when it is missing -- so
+# this helper takes the database path as its own first argument (not folded
+# into the sqlite3 arglist) and refuses to open at all when that path is not
+# a file, rather than silently manufacturing an empty install.db that every
+# later `[ -f install.db ]` check would then read as "a record exists".
+#
+# Usage: agmsg_sqlite_capture_ro <db_path> [sqlite3 args...] <sql>
+# -- db_path is always first; everything between it and the final SQL
+# argument (-cmd, -separator, ...) is passed through to sqlite3 unchanged.
+#
+# The error, on failure, comes back through the SAME channel as the normal
+# result (this function's own stdout) rather than a side-effect variable:
+# every caller invokes this through `x="$(agmsg_sqlite_capture_ro ...)"`,
+# which runs the whole function in a subshell, so a variable this function
+# assigns is gone the moment that subshell exits -- only its stdout and its
+# exit code cross that boundary. Check the exit code; `$out` (or whatever the
+# caller named it) IS the reason on failure, already one line.
 agmsg_sqlite_capture_ro() {
-  local n=$# sql out rc
+  local db="$1" n sql out rc err
+  shift
+  if [ ! -f "$db" ]; then
+    printf '%s is not there' "$db"
+    return 1
+  fi
+  n=$#
   sql="${!n}"
   set -- "${@:1:$((n-1))}"
   rc=0
-  out="$(sqlite3 "$@" "pragma query_only=1; $sql" 2>/dev/null)" || rc=$?
+  out="$(sqlite3 "$@" "$db" "pragma query_only=1; $sql" 2>/dev/null)" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    AGMSG_SQLITE_RO_ERR="$(sqlite3 "$@" "pragma query_only=1; $sql" 2>&1 1>/dev/null)"
-    AGMSG_SQLITE_RO_ERR="${AGMSG_SQLITE_RO_ERR%%$'\n'*}"
+    err="$(sqlite3 "$@" "$db" "pragma query_only=1; $sql" 2>&1 1>/dev/null)"
+    printf '%s' "${err%%$'\n'*}"
     return "$rc"
   fi
   out="${out%$'\r'}"

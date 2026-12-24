@@ -22,7 +22,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sqlite-output.sh"
 # dead, unknown, or unavailable when that node cannot be run from here.
 _agmsg_daemon_node_verdict() {   # <pid> <boot-id> [<claimed-at>]
   local node_path verdict
-  node_path="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' "$_AGMSG_DAEMON_ROOT/run/install.db" 'SELECT node_path FROM meta;' | LC_ALL=C tr -d '\r')" || node_path=""
+  node_path="$(agmsg_sqlite_capture_ro "$_AGMSG_DAEMON_ROOT/run/install.db" -cmd '.timeout 100' 'SELECT node_path FROM meta;' | LC_ALL=C tr -d '\r')" || node_path=""
   if [ -z "$node_path" ] || [ ! -x "$node_path" ] || [ ! -f "$_AGMSG_DAEMON_ROOT/scripts/daemon/liveness.mjs" ]; then
     echo unavailable
     return 0
@@ -39,7 +39,7 @@ agmsg_daemon_read_state() {
   # start refusal only explains the present state when it is newer than both the
   # last end and this owner's own claim: a running owner has no last end, so
   # without the claim bound every refusal ever recorded would qualify.
-  if ! row="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' -separator $'\t' "$_AGMSG_DAEMON_ROOT/run/install.db" "
+  if ! row="$(agmsg_sqlite_capture_ro "$_AGMSG_DAEMON_ROOT/run/install.db" -cmd '.timeout 100' -separator $'\t' "
     SELECT COALESCE(i.desired,'unset'), o.state, COALESCE(o.executor_pid,0),
       COALESCE(o.executor_boot_id,'-'), COALESCE(o.executor_started_at,'-'),
       replace(replace(replace(COALESCE(
@@ -50,7 +50,8 @@ agmsg_daemon_read_state() {
     # A failed read is never taken as "off" or "stopped": AGMSGD_DESIRED stays
     # the "unknown" default this function started with, with the real reason
     # in AGMSGD_REASON instead of the generic "install record unavailable".
-    AGMSGD_REASON="install.db did not answer: ${AGMSG_SQLITE_RO_ERR:-no reason given}"
+    # $row carries the reason here (the function's own failure-path stdout).
+    AGMSGD_REASON="install.db did not answer: $row"
     return 0
   fi
   [ -n "$row" ] || return 0

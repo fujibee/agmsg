@@ -2,13 +2,14 @@
 # agmsg_sqlite_capture_ro (lib/sqlite-output.sh): the shared helper that reads
 # install.db -- a database agmsgd, a hook, or another command may still be
 # writing -- without `sqlite3 -readonly`. On a live WAL database whose
-# writer died uncleanly, -readonly can fail to even open the file ("attempt
-# to write a readonly database" / "unable to open database file", measured
-# and already documented in lib/codex-own-pane.sh's own comment), where a
-# normal open with `pragma query_only=1` reads it fine and still refuses
-# every write from this connection's own SQL. The caller-specific
-# regressions (does a failed read get silently read as "off"?) live next to
-# each caller's own test file; this one is the helper's own contract.
+# writer died uncleanly, -readonly can fail to even open the file (a
+# read-only connection cannot rebuild a missing -shm or roll a WAL forward),
+# where a normal open with `pragma query_only=1` reads it fine and still
+# refuses every write from this connection's own SQL. That split has not
+# been reproduced on demand on this machine or in CI; see the helper's own
+# comment and the PR body. The caller-specific regressions (does a failed
+# read get silently read as "off"?) live next to each caller's own test
+# file; this one is the helper's own contract.
 
 load test_helper
 
@@ -20,15 +21,35 @@ setup() {
   command -v sqlite3 >/dev/null || skip "no sqlite3"
   local db="$TEST_SKILL_DIR/install.db"
   sqlite3 "$db" "CREATE TABLE daemon_intent (desired TEXT); INSERT INTO daemon_intent VALUES ('on');"
-  run bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; agmsg_sqlite_capture_ro -cmd ".timeout 100" "'"$db"'" "SELECT desired FROM daemon_intent;"'
+  run bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; agmsg_sqlite_capture_ro "'"$db"'" -cmd ".timeout 100" "SELECT desired FROM daemon_intent;"'
   [ "$status" -eq 0 ]
   [ "$output" = "on" ]
 }
 
-@test "agmsg_sqlite_capture_ro: a failed read never looks like a successful empty one" {
-  run bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; agmsg_sqlite_capture_ro -cmd ".timeout 100" "'"$TEST_SKILL_DIR"'/does-not-exist/install.db" "SELECT desired FROM daemon_intent;"; echo "rc=$?"; echo "err=[$AGMSG_SQLITE_RO_ERR]"'
-  grep -qE '^rc=[1-9]' <<<"$output"
-  refute grep -qF "err=[]" <<<"$output"
+@test "agmsg_sqlite_capture_ro: a failed read never looks like a successful empty one, and carries the real reason through the call's own stdout" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  local db="$TEST_SKILL_DIR/install.db"
+  sqlite3 "$db" "CREATE TABLE daemon_intent (desired TEXT);"
+  # A real, distinctive sqlite3 error (ambiguous column / no such column),
+  # not merely "some error happened" -- pins that the text crosses the
+  # $(...) subshell boundary this function's own caller invokes it through,
+  # not just that the exit code is nonzero.
+  run bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; if out="$(agmsg_sqlite_capture_ro "'"$db"'" -cmd ".timeout 100" "SELECT nope FROM daemon_intent;")"; then echo "status=ok out=[$out]"; else echo "status=fail out=[$out]"; fi'
+  [ "$status" -eq 0 ]
+  grep -qF "status=fail" <<<"$output"
+  grep -qF "no such column" <<<"$output"
+}
+
+@test "agmsg_sqlite_capture_ro: a missing database file is refused without being opened, and stays absent" {
+  local db="$TEST_SKILL_DIR/does-not-exist/install.db"
+  [ ! -e "$db" ]
+  run bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; if out="$(agmsg_sqlite_capture_ro "'"$db"'" -cmd ".timeout 100" "SELECT desired FROM daemon_intent;")"; then echo "status=ok out=[$out]"; else echo "status=fail out=[$out]"; fi'
+  [ "$status" -eq 0 ]
+  grep -qF "status=fail" <<<"$output"
+  grep -qF "is not there" <<<"$output"
+  # The mutation this pins: a normal sqlite3 open CREATES a missing file --
+  # the thing this test proves the helper never lets happen.
+  [ ! -e "$db" ]
 }
 
 @test "agmsg_sqlite_capture_ro never passes -readonly to sqlite3, where a plain -readonly open fails against the killed-writer stub" {
@@ -50,7 +71,7 @@ exec "$real_sqlite3" "\$@"
 STUB
   chmod +x "$stubbin/sqlite3"
 
-  run env PATH="$stubbin:$PATH" bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; agmsg_sqlite_capture_ro -cmd ".timeout 100" "'"$db"'" "SELECT desired FROM daemon_intent;"'
+  run env PATH="$stubbin:$PATH" bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; agmsg_sqlite_capture_ro "'"$db"'" -cmd ".timeout 100" "SELECT desired FROM daemon_intent;"'
   [ "$status" -eq 0 ]
   [ "$output" = "on" ]
 

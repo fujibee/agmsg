@@ -345,12 +345,12 @@ EOF
     if [ -f "$skill_root/run/install.db" ] && command -v sqlite3 >/dev/null 2>&1; then
       # shellcheck disable=SC1091
       . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../lib/sqlite-output.sh"
-      if intent="$(agmsg_sqlite_capture_ro -cmd '.timeout 100' "$skill_root/run/install.db" 'SELECT desired FROM daemon_intent;')"; then
+      if intent="$(agmsg_sqlite_capture_ro "$skill_root/run/install.db" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
         [ "$intent" = on ] && agmsgd_on=true
       else
         # A failed read is never taken as "off": removing the shim on a guess
         # would cut Codex off from the bridge while agmsgd might really be on.
-        echo "agmsg: could not tell whether agmsgd is turned on (${AGMSG_SQLITE_RO_ERR:-install.db did not answer}); keeping the Codex shim as it is" >&2
+        echo "agmsg: could not tell whether agmsgd is turned on ($intent); keeping the Codex shim as it is" >&2
         echo "kept: $TARGET (could not read agmsgd's state)"; exit 0
       fi
     fi
