@@ -942,8 +942,11 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   });
   if (agentName !== null && has("agent-name")) body.agent_name = agentName;
   // A team connected with --e2ee: the server keeps the flag on the grant and refuses a server-held
-  // epoch for that team later. Not part of the key proof.
-  if (opts.e2ee === true) body.e2ee = true;
+  // epoch for that team later. It names the same team ids as team_ids (a subset of them, else 400),
+  // only for a server that lists e2ee-team-flag (an older one refuses a field it does not know), and
+  // never without --e2ee (an absent field reads as an older client). Not covered by the key proof,
+  // which signs origin, sign key, recipient and issued_at.
+  if (opts.e2ee === true && has("e2ee-team-flag") && body.team_ids?.length) body.e2ee_team_ids = [...body.team_ids];
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);

@@ -1545,18 +1545,27 @@ cli_body() {
 
 # ---- the e2ee flag on the device-code body: sent only for a team connected with --e2ee ------------
 
-@test "e2ee flag: connect --e2ee puts e2ee true in the code request" {
+@test "e2ee flag: connect --e2ee puts e2ee_team_ids, the same ids as team_ids, in the code request when the server lists e2ee-team-flag" {
+  start_mock MOCK_FEATURES=device-approval,e2ee-team-flag
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine --e2ee testteam
+  [ "$status" -eq 0 ]
+  [ "$(last_code_field '.e2ee_team_ids | length')" = "1" ]
+  [ "$(last_code_field '.e2ee_team_ids[0]')" = "$(last_code_field '.team_ids[0]')" ]
+  [ "$(last_code_field .e2ee)" = "null" ]
+}
+
+@test "e2ee flag: a server that does not list e2ee-team-flag gets no e2ee field" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine --e2ee testteam
   [ "$status" -eq 0 ]
-  [ "$(last_code_field .e2ee)" = "true" ]
+  [ "$(last_code_field .e2ee_team_ids)" = "null" ]
 }
 
-@test "e2ee flag: a connect without --e2ee sends no e2ee field, and nothing else about the body changes" {
-  start_mock MOCK_FEATURES=device-approval
+@test "e2ee flag: a connect without --e2ee sends no e2ee_team_ids, and nothing else about the body changes" {
+  start_mock MOCK_FEATURES=device-approval,e2ee-team-flag
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
   [ "$status" -eq 0 ]
-  [ "$(last_code_field .e2ee)" = "null" ]
+  [ "$(last_code_field .e2ee_team_ids)" = "null" ]
   [ "$(last_code_field .machine_name)" = "contract-machine" ]
 }
 
