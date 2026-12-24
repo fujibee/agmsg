@@ -742,6 +742,13 @@ STUB
 make_host() {
   mkdir -p "$TEST_SKILL_DIR/run"
   printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  # These tests are about the check/wait client-call contract (busy, failed,
+  # unavailable, ...), not readiness itself -- that has its own coverage in
+  # test_agent_ready.bats. Stand in for a confirmed-up agmsgd so the gate
+  # added in agent-ready.sh does not also have to be modelled here.
+  cat > "$TEST_SKILL_DIR/scripts/lib/agent-ready.sh" <<'EOF'
+agmsg_agent_role_ready() { return 0; }
+EOF
 }
 
 @test "plain inbox on a PC starts nothing for the wait rules" {
@@ -827,4 +834,19 @@ make_host() {
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
   [ "$status" -eq 0 ]
   [[ "$output" == *"still delivered"* ]]
+}
+
+@test "plain inbox on an always-on host: agmsgd off on purpose reads directly, with no false fallback line" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  cat > "$TEST_SKILL_DIR/scripts/lib/agent-ready.sh" <<'EOF'
+agmsg_agent_role_ready() { return 2; }
+EOF
+  bash "$SCRIPTS/send.sh" testteam alice bob "still delivered, intent off"
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"still delivered, intent off"* ]]
+  [[ "$output" != *"did not come up"* ]]
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
 }
