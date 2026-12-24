@@ -600,30 +600,35 @@ agmsg_sqlite() {
 # PIPESTATUS inside the `if`'s own branches, before anything else runs,
 # is what keeps it correct either way.
 _agmsg_sqlite_recording() {
-  local err rc errfile
-  # A mktemp failure degrades stderr capture to /dev/null rather than failing
-  # the operation outright: worse diagnostics (an unclassifiable error reads
-  # as "failed", never as "busy"), not worse correctness, and the same
-  # "environment problem, not a bad input" class of failure the busy/failed
-  # distinction exists to tell apart from an ordinary refusal.
-  errfile=$(mktemp "${TMPDIR:-/tmp}/agmsg-sqlite-recording-err.XXXXXX" 2>/dev/null) || errfile=/dev/null
+  local err rc errfile=""
   # shellcheck disable=SC2086  # same intentional split as above
-  if [ "$_AGMSG_SQLITE_CRLF" = 1 ]; then
+  if [ "$_AGMSG_SQLITE_CRLF" != 1 ]; then
+    # No temp file and no extra process: stderr is read into $err by the
+    # substitution while sqlite3's own stdout is pointed at the fd 3 copy of
+    # this function's stdout, so the data stream is not touched. (A mktemp, a cat
+    # and an rm around every sqlite3 call were 3 of every 4 process starts here.)
+    if { err=$(sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@" 2>&1 1>&3 3>&-); } 3>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+  else
+    # Windows (sqlite3.exe ends rows with \r\n): stdout goes through a pipe, so
+    # stderr needs a file. A mktemp failure degrades stderr capture to /dev/null
+    # rather than failing the operation: worse diagnostics (an unclassifiable
+    # error reads as "failed", never as "busy"), not worse correctness.
+    errfile=$(mktemp "${TMPDIR:-/tmp}/agmsg-sqlite-recording-err.XXXXXX" 2>/dev/null) || errfile=/dev/null
     if sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@" 2>"$errfile" | LC_ALL=C sed $'s/\r$//'; then
       rc=${PIPESTATUS[0]}
     else
       rc=${PIPESTATUS[0]}
     fi
-  elif sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@" 2>"$errfile"; then
-    rc=0
-  else
-    rc=$?
-  fi
-  if [ "$errfile" = /dev/null ]; then
-    err=""
-  else
-    err="$(cat "$errfile" 2>/dev/null)"
-    rm -f "$errfile"
+    if [ "$errfile" = /dev/null ]; then
+      err=""
+    else
+      err="$(cat "$errfile" 2>/dev/null)"
+      rm -f "$errfile"
+    fi
   fi
   [ -z "$err" ] || printf '%s\n' "$err" >&2
   if [ "$rc" -eq 0 ]; then
