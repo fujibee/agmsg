@@ -6098,7 +6098,9 @@ _remote_standalone_resume() {   # <previous mode>
 
 cmd_sync_mode() {
   local want="${1:-}" file="$SKILL_DIR/run/sync-mode" record prev_mode unmarked=""
-  prev_mode="${_REMOTE_SYNC_MODE_CACHE:-}"
+  # The mode as the file says it now, read before anything is written (builtins only).
+  prev_mode=""
+  if [ -f "$file" ]; then IFS= read -r prev_mode < "$file" || true; prev_mode="${prev_mode//[ $'\r']/}"; fi
   case "$want" in
     "") echo "Sync mode: $(_remote_sync_mode)" ;;
     agmsgd)
@@ -6118,7 +6120,6 @@ cmd_sync_mode() {
         _remote_handover_recover
         return 1
       }
-      _REMOTE_SYNC_MODE_CACHE=agmsgd
       # Going to agmsgd ends an earlier explicit choice of standalone. A marker that cannot be
       # removed is said, not hidden: it would make a later `sync mode standalone` look chosen
       # twice and tells the next reader something that is no longer true.
@@ -6131,7 +6132,6 @@ cmd_sync_mode() {
     standalone)
       mkdir -p "$SKILL_DIR/run"
       printf 'standalone\n' > "$file.$$" && mv -f "$file.$$" "$file" || { echo "agmsg: could not write the sync mode" >&2; return 1; }
-      _REMOTE_SYNC_MODE_CACHE=standalone
       # Written only by this command: an update keeps a standalone that was chosen on purpose
       # and moves one that was only the default for an install that already synced a team.
       if ! printf 'standalone\n' > "$SKILL_DIR/run/sync-mode-chosen" 2>/dev/null; then

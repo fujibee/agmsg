@@ -421,17 +421,17 @@ agmsg_install_pin_sync_mode() {
 # that are up: standalone says `engine running`; under agmsgd the team's row carries the
 # supervisor's `state running` or `state held_elsewhere` (an engine the user started runs it).
 agmsg_install_teams_up() {   # <skill>
-  local skill="$1" line team="" row_team
+  local skill="$1" line team="" row_team tab=$'\t'
   bash "$skill/scripts/remote.sh" status 2>/dev/null | while IFS= read -r line; do
     case "$line" in
-      "$(printf '\t')"*)
+      "$tab"*)
         # a continuation row of the team above
         case "$line" in
           *"state running"*|*"state held_elsewhere"*) [ -z "$team" ] || printf '%s\n' "$team" ;;
         esac
         ;;
       *"connected (engine running"*) row_team="${line%%$'\t'*}"; printf '%s\n' "$row_team"; team="" ;;
-      *"$(printf '\t')"*) team="${line%%$'\t'*}" ;;
+      *"$tab"*) team="${line%%$'\t'*}" ;;
       *) team="" ;;
     esac
   done

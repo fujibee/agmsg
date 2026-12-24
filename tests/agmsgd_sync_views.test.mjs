@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -283,6 +283,18 @@ test('status and sync status show the endpoint as scheme and host[:port]; the st
   writeFileSync(path.join(root, 'run', 'remote-sync.alpha.mode'), 'fetch\nfrom-now\n');
   for (const out of outputs()) assert.ok(!out.includes('agsy_') && !out.includes(storedPath), 'fetch: the stored path was printed');
   assert.equal(JSON.parse(remote('status', '--json', 'alpha').stdout).sync_mode, 'fetch');
+});
+
+test('a fresh `sync mode standalone` process reads the mode from the file: it waits for agmsgd to end its engine, then starts the replacement', (t) => {
+  const root = install(t, 'agmsgd');
+  const old = fakeEngine(root, t);
+  // agmsgd ends its engine on its next poll: here the old engine goes a moment after the switch begins.
+  spawn('sh', ['-c', `sleep 2; kill ${old.pid}`], { detached: true, stdio: 'ignore' }).unref();
+  const node = fakeNode(root, t);
+  const result = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'standalone'], { env: cleanEnv({ AGMSG_NODE: node, AGMSG_SYSTEMCTL: fakeSystemctl(root) }), encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /alpha: its sync engine is running \(standalone\)/);
+  assert.doesNotMatch(result.stdout, /an engine is still running/);
 });
 
 test('session-start autostart under agmsgd mode starts nothing and says so only when agmsgd is down', (t) => {
