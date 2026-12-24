@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: inbox.sh <team> <agent_id> [--quiet]
+# Usage: inbox.sh <team> <agent_id> [--quiet | --wait [SECONDS]]
 # Shows unread messages and marks them as read.
 # --quiet: only output if there are unread messages (for hooks)
+# --wait [SECONDS]: when nothing is unread, ask agmsgd to wait up to SECONDS for a message
+#   (bare --wait: delivery.agent.wait_seconds, default 600), then show it as usual. Without a
+#   running agmsgd that knows the request, this is the plain check.
 
-TEAM="${1:?Usage: inbox.sh <team> <agent_id> [--quiet]}"
+TEAM="${1:?Usage: inbox.sh <team> <agent_id> [--quiet | --wait [SECONDS]]}"
 AGENT="${2:?Missing agent_id}"
 QUIET=false
-if [ "${3:-}" = "--quiet" ]; then
-  QUIET=true
-fi
+WAIT_SECONDS=""
+WAIT_SESSION=""
+shift 2
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --quiet) QUIET=true ;;
+    --wait)
+      if [ -n "${2:-}" ] && [ "${2#-}" = "$2" ]; then WAIT_SECONDS="$2"; shift; else WAIT_SECONDS="default"; fi ;;
+    --wait=*) WAIT_SECONDS="${1#--wait=}" ;;
+    --session) WAIT_SESSION="${2:-}"; [ $# -gt 1 ] && shift ;;
+    *) ;;
+  esac
+  shift
+done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
@@ -70,6 +84,32 @@ fi
 # A check that did not finish must not read as "nothing new": when the server could
 # not be asked, say so (what this machine had at that time was empty), and keep
 # "No new messages." for a check that did run.
+# --wait: ask agmsgd to wait for a message. Returns 0 when one arrived (the caller then reads the
+# inbox the ordinary way, which shows and marks it); otherwise prints what the wait ended with
+# (or nothing, for "busy") and returns 2: the caller exits without its own "nothing new". No
+# agmsgd, an old one, or no node: returns 1 quietly and the caller's plain "nothing new" stands.
+_agmsg_wait_for_message() {
+  [ -n "$WAIT_SECONDS" ] && [ "$QUIET" != true ] || return 1
+  local secs="$WAIT_SECONDS" node_path result kind reason
+  if [ "$secs" = default ]; then secs="$("$SCRIPT_DIR/config.sh" get delivery.agent.wait_seconds 600 2>/dev/null || echo 600)"; fi
+  case "$secs" in ''|*[!0-9]*) echo "agmsg: --wait takes a whole number of seconds" >&2; return 1 ;; esac
+  if [ "$secs" -lt 1 ] || [ "$secs" -gt 3600 ]; then echo "agmsg: --wait takes 1 to 3600 seconds" >&2; return 1; fi
+  node_path="$(command -v node 2>/dev/null || true)"
+  [ -n "$node_path" ] || return 1
+  result="$("$node_path" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/agent-wait-client.mjs" "${SCRIPT_DIR%/scripts}" "$TEAM" "$AGENT" "$secs" ${WAIT_SESSION:+"$WAIT_SESSION"} 2>/dev/null)" || return 1
+  kind="$(printf '%s' "$result" | sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p')"
+  case "$kind" in
+    messages) return 0 ;;
+    busy) return 2 ;;
+    ended) echo "agmsg: the wait ended (a newer conversation for $AGENT took over, or agmsgd went away)"; return 2 ;;
+    could_not_check)
+      reason="$(printf '%s' "$result" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')"
+      echo "agmsg: I could not check for new messages: ${reason:-the wait did not finish}"
+      return 2 ;;
+    *) return 1 ;;
+  esac
+}
+
 _agmsg_say_none() {
   if [ -n "$_agmsg_fetch_note" ]; then
     echo "agmsg: I could not check for new messages: $_agmsg_fetch_note (nothing was waiting on this machine)"
@@ -86,6 +126,9 @@ _agmsg_say_none() {
 # Driver-level, so it covers jsonl's events.jsonl as well as sqlite's file.
 if ! storage_store_exists "$TEAM"; then
   if [ "$QUIET" = true ]; then exit 0; fi
+  _agmsg_wait_rc=0; _agmsg_wait_for_message || _agmsg_wait_rc=$?
+  if [ "$_agmsg_wait_rc" = 0 ]; then exec "$0" "$TEAM" "$AGENT"; fi
+  if [ "$_agmsg_wait_rc" = 2 ]; then exit 0; fi
   _agmsg_say_none
   exit 0
 fi
@@ -98,6 +141,9 @@ UNREAD_JSONL=$(storage_list_unread "$TEAM" "$AGENT")
 
 if [ -z "$UNREAD_JSONL" ]; then
   if [ "$QUIET" = true ]; then exit 0; fi
+  _agmsg_wait_rc=0; _agmsg_wait_for_message || _agmsg_wait_rc=$?
+  if [ "$_agmsg_wait_rc" = 0 ]; then exec "$0" "$TEAM" "$AGENT"; fi
+  if [ "$_agmsg_wait_rc" = 2 ]; then exit 0; fi
   _agmsg_say_none
   exit 0
 fi

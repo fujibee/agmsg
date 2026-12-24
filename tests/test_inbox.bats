@@ -619,3 +619,97 @@ _codex_proj() {
   LC_ALL=C grep -qF "result=$(printf '\x80\x82')" <<<"$output"
   LC_ALL=C grep -qF "last ok" <<<"$output"
 }
+
+# --- --wait [SECONDS]: ask agmsgd to wait; anything but a message is the plain check ---
+
+# A stand-in for node that answers the wait client with one chosen line.
+wait_stub() {
+  mkdir -p "$TEST_SKILL_DIR/stubbin"
+  cat > "$TEST_SKILL_DIR/stubbin/node" <<STUB
+#!/usr/bin/env bash
+echo "\$@" >> "$TEST_SKILL_DIR/stub-args"
+$2
+echo '$1'
+STUB
+  chmod +x "$TEST_SKILL_DIR/stubbin/node"
+}
+
+@test "inbox --wait with no agmsgd is the plain check" {
+  run env PATH="/nonexistent:/usr/bin:/bin" bash "$SCRIPTS/inbox.sh" testteam bob --wait 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"No new messages."* ]]
+}
+
+@test "inbox --wait does not wait when a message is already unread" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "already here"
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already here"* ]]
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
+
+@test "inbox --wait: a message that arrives during the wait is shown and marked read" {
+  wait_stub '{"type":"messages","messages":[]}' "bash '$SCRIPTS/send.sh' testteam alice bob 'late one' >/dev/null"
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"late one"* ]]
+  [ "$(pair_unread_count testteam bob)" -eq 0 ]
+  grep -q " 5 testteam bob\| testteam bob 5" "$TEST_SKILL_DIR/stub-args" || grep -q "testteam bob 5" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "inbox --wait: nothing at the end of the wait says No new messages." {
+  wait_stub '{"type":"nothing","checked_at":"x"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"No new messages."* ]]
+}
+
+@test "inbox --wait: busy prints nothing and exits 0" {
+  wait_stub '{"type":"busy"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "inbox --wait: could_not_check is said, never turned into nothing" {
+  wait_stub '{"type":"could_not_check","reason":"team storage is jsonl"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"I could not check for new messages: team storage is jsonl"* ]]
+  [[ "$output" != *"No new messages."* ]]
+}
+
+@test "inbox --wait: ended is its own line" {
+  wait_stub '{"type":"ended"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the wait ended"* ]]
+}
+
+@test "inbox bare --wait reads delivery.agent.wait_seconds, default 600" {
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait
+  [ "$status" -eq 0 ]
+  grep -q "testteam bob 600" "$TEST_SKILL_DIR/stub-args"
+  bash "$SCRIPTS/config.sh" set delivery.agent.wait_seconds 90 >/dev/null
+  rm -f "$TEST_SKILL_DIR/stub-args"
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait
+  grep -q "testteam bob 90" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "inbox --wait refuses a length that is not 1 to 3600 and does not wait" {
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 7200
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 to 3600"* ]]
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
+
+@test "inbox --quiet never waits" {
+  wait_stub '{"type":"messages"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --quiet --wait 5
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
