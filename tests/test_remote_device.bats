@@ -1554,7 +1554,7 @@ cli_body() {
   [ "$(last_code_field .e2ee)" = "null" ]
 }
 
-@test "e2ee flag: a server that does not list e2ee-team-flag gets no e2ee field, with or without --e2ee" {
+@test "e2ee flag: a server that does not list e2ee-team-flag gets no e2ee field (the node test covers --e2ee too)" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name contract-machine testteam
   [ "$status" -eq 0 ]
