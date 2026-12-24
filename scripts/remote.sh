@@ -93,7 +93,7 @@ TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
 # Only `reapprove --link-only` sets this, for its own flow; a value from the caller's environment is never honoured.
 REMOTE_DEVICE_LINK_ONLY=0
-# 1 when `connect --e2ee` was given: the device code request then says so ("e2ee": true).
+# 1 when `connect --e2ee` was given: the device code request then names its team in "e2ee_team_ids" (an ordinary connect sends an empty list).
 REMOTE_DEVICE_E2EE=0
 
 _agmsg_sqlesc() { printf %s "$1" | LC_ALL=C sed "s/'/''/g"; }
