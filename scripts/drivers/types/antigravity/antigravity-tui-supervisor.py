@@ -56,7 +56,7 @@ def proc_start(pid):
     """
     if sys.platform == 'darwin':
         try:
-            result=subprocess.run([sys.executable,str(ROOT/'scripts/drivers/types/antigravity/mac-process-info.py'),str(pid)],capture_output=True,text=True)
+            result=subprocess.run([sys.executable,str(Path(__file__).resolve().parent/'mac-process-info.py'),str(pid)],capture_output=True,text=True)
         except OSError as exc:
             raise StartTimeUnreadable(f'cannot determine start time for pid {pid} (libproc: {exc.strerror})') from exc
         if result.returncode == 1:
