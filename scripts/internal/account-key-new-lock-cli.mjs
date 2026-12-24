@@ -34,6 +34,21 @@ function refuse(message) {
   process.exitCode = 1;
 }
 
+// What to add to a refusal after the browser step: the usual claim ("unchanged, delete the new
+// one") is only true for a failure known to have happened before the commit request -- a
+// commit_unknown error means the commit's own outcome was never learned (the account's lock may
+// already have changed), so that claim would be unsupported and could tell someone to delete
+// their only working passkey. Exported so this choice is tested without a network or a real run.
+export function postBrowserRefusalSuffix(error, browserStepReached) {
+  if (error?.code === "commit_unknown") {
+    return " It is not known whether the account's lock changed; check again before doing anything with either passkey.";
+  }
+  if (browserStepReached) {
+    return " Your old passkey is unchanged; the new one that was just made can be deleted.";
+  }
+  return "";
+}
+
 // The real console device paths this command reads/writes, never stdin/stderr: POSIX has one
 // device for both directions, win32 has two. Exported so a test can assert the platform split
 // without needing a real console.
@@ -280,9 +295,7 @@ export async function main() {
         "This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "),
     });
   } catch (error) {
-    const suffix = browserStepReached
-      ? " Your old passkey is unchanged; the new one that was just made can be deleted."
-      : "";
+    const suffix = postBrowserRefusalSuffix(error, browserStepReached);
     if (error?.name === "NewLockRefused") {
       refuse(`${error.message} (${error.code})${suffix}`);
       return;

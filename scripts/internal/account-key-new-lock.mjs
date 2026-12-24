@@ -105,7 +105,15 @@ export async function runNewLock(deps) {
 
   const commitFields = { orgId, oldVersion, newVersion, newPub, deviceId };
   const commitSig = signChangeCommit(signPem, commitFields);
-  await postJson(`/v1/account-key/rekey/${requestId}/commit`, { version: newVersion, new_pub: newPub, sig: commitSig });
+  try {
+    await postJson(`/v1/account-key/rekey/${requestId}/commit`, { version: newVersion, new_pub: newPub, sig: commitSig });
+  } catch (error) {
+    // Unlike every earlier throw in this function, this one does not mean nothing happened:
+    // the commit request may have reached the server and taken effect before the failure (a
+    // dropped connection, a timeout waiting for the response) -- there is no way to tell from
+    // here whether the account's lock changed or not. The caller must not say it is unchanged.
+    throw new NewLockRefused("commit_unknown", `the commit request's outcome is unknown (${error?.message ?? error}); read the account key again before assuming anything about its lock`);
+  }
 
   return { version: newVersion, pub: newPub };
 }

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { hasControllingTty, openBrowser, openerArgvFor, pageUrlIsTrusted, resetUrlFor, ttyDevicePaths } from "../scripts/internal/account-key-new-lock-cli.mjs";
+import { hasControllingTty, openBrowser, openerArgvFor, pageUrlIsTrusted, postBrowserRefusalSuffix, resetUrlFor, ttyDevicePaths } from "../scripts/internal/account-key-new-lock-cli.mjs";
 
 test("ttyDevicePaths: POSIX has one device for both directions; win32 has two, neither named /dev/tty", () => {
   const posix = ttyDevicePaths("darwin");
@@ -171,4 +171,20 @@ test("openBrowser resolves false when the opener process emits an error", async 
   };
   const opened = await openBrowser("https://x/y", { platform: "linux", spawnFn });
   assert.equal(opened, false);
+});
+
+test("postBrowserRefusalSuffix: a commit_unknown error never claims the lock is unchanged, even after the browser step", () => {
+  const suffix = postBrowserRefusalSuffix({ code: "commit_unknown" }, true);
+  assert.match(suffix, /not known whether/u);
+  assert.doesNotMatch(suffix, /unchanged/u);
+});
+
+test("postBrowserRefusalSuffix: a pre-browser refusal (binding_mismatch, etc.) adds nothing", () => {
+  assert.equal(postBrowserRefusalSuffix({ code: "binding_mismatch" }, false), "");
+});
+
+test("postBrowserRefusalSuffix: a post-browser refusal that is NOT commit_unknown says the old passkey is unchanged", () => {
+  const suffix = postBrowserRefusalSuffix({ code: "not_confirmed" }, true);
+  assert.match(suffix, /unchanged/u);
+  assert.match(suffix, /can be deleted/u);
 });

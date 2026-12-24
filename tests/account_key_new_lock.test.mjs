@@ -257,3 +257,25 @@ test("runNewLock: a version sent with the wrong type (a numeric string) is refus
   );
   assert.equal(stub.commits.length, 0);
 });
+
+test("runNewLock: a commit request whose answer is lost refuses with commit_unknown, not a claim that nothing happened", async () => {
+  const nonce = randomBytes(32);
+  const requestId = "req_fixed";
+  const newVersion = 4, newPub = "age1newkey";
+  const binding = rekeyBindHmac(nonce, { orgId, requestId, newVersion, newPub });
+  const stub = {
+    async postJson(path) {
+      if (path.endsWith("/commit")) throw new Error("ETIMEDOUT");
+      return { ok: true };
+    },
+    async getJson() { return { status: "ready", version: newVersion, new_pub: newPub, binding }; },
+  };
+  await assert.rejects(
+    runNewLock({
+      orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+      postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
+      confirmNewLock: async () => true, nonce, requestId, expiresAt: 1700000600, now: () => 1700000000,
+    }),
+    (err) => err instanceof NewLockRefused && err.code === "commit_unknown",
+  );
+});
