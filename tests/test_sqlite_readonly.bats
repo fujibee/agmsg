@@ -52,6 +52,38 @@ setup() {
   [ ! -e "$db" ]
 }
 
+@test "agmsg_sqlite_capture_ro: exactly one sqlite3 invocation on the failure path -- no second call to race with a transient recovery" {
+  # co1's finding (PR #2361, 10:48Z): a first failing call plus a second
+  # call made only to re-fetch the error text can disagree -- the first
+  # fails (the real condition), the retry succeeds (exactly the WAL-
+  # recovery race this helper exists for), and the second call's empty
+  # stderr then overwrites the real failure with nothing, which every
+  # caller's "is the reason non-empty" guard then swallows back into
+  # silence. Fixed by making exactly one sqlite3 call, ever. This test
+  # counts the calls directly: if a regression reintroduces the second
+  # call, this goes from 1 to 2 and fails.
+  local db="$TEST_SKILL_DIR/install.db"
+  local stubbin="$TEST_SKILL_DIR/stubbin"
+  local callcount="$TEST_SKILL_DIR/sqlite3-calls"
+  mkdir -p "$stubbin"
+  : > "$db"
+  : > "$callcount"
+  cat > "$stubbin/sqlite3" <<STUB
+#!/usr/bin/env bash
+printf 'x' >> "$callcount"
+echo "Error: database is locked" >&2
+exit 5
+STUB
+  chmod +x "$stubbin/sqlite3"
+
+  run env PATH="$stubbin:$PATH" bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; if out="$(agmsg_sqlite_capture_ro "'"$db"'" -cmd ".timeout 100" "SELECT desired FROM daemon_intent;")"; then echo "status=ok out=[$out]"; else echo "status=fail out=[$out]"; fi'
+  [ "$status" -eq 0 ]
+  grep -qF "status=fail" <<<"$output"
+  grep -qF "database is locked" <<<"$output"
+  refute grep -qF "out=[]" <<<"$output"
+  [ "$(wc -c < "$callcount" | tr -d ' ')" -eq 1 ]
+}
+
 @test "agmsg_sqlite_capture_ro never passes -readonly to sqlite3, where a plain -readonly open fails against the killed-writer stub" {
   command -v sqlite3 >/dev/null || skip "no sqlite3"
   local db="$TEST_SKILL_DIR/install.db"

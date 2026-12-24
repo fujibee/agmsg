@@ -62,7 +62,7 @@ agmsg_daemon_extend_path() {   # <install-root>
         # shellcheck disable=SC1091
         . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/sqlite-output.sh"
       fi
-      recorded="$(agmsg_sqlite_capture_ro "$root/run/install.db" -cmd '.timeout 100' 'SELECT node_path FROM meta;' | LC_ALL=C tr -d '\r' | head -n 1)" || recorded=""
+      recorded="$(agmsg_sqlite_capture_ro "$root/run/install.db" -cmd '.timeout 100' 'SELECT node_path FROM meta;' | head -n 1)" || recorded=""
       case "$recorded" in /*) [ -x "$recorded" ] && _agmsg_tools_path_add "${recorded%/*}" ;; esac
     fi
     if ! command -v node >/dev/null 2>&1; then

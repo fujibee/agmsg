@@ -22,7 +22,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sqlite-output.sh"
 # dead, unknown, or unavailable when that node cannot be run from here.
 _agmsg_daemon_node_verdict() {   # <pid> <boot-id> [<claimed-at>]
   local node_path verdict
-  node_path="$(agmsg_sqlite_capture_ro "$_AGMSG_DAEMON_ROOT/run/install.db" -cmd '.timeout 100' 'SELECT node_path FROM meta;' | LC_ALL=C tr -d '\r')" || node_path=""
+  node_path="$(agmsg_sqlite_capture_ro "$_AGMSG_DAEMON_ROOT/run/install.db" -cmd '.timeout 100' 'SELECT node_path FROM meta;')" || node_path=""
   if [ -z "$node_path" ] || [ ! -x "$node_path" ] || [ ! -f "$_AGMSG_DAEMON_ROOT/scripts/daemon/liveness.mjs" ]; then
     echo unavailable
     return 0
