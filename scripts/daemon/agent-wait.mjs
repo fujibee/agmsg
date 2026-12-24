@@ -7,9 +7,10 @@
 // and covered every page; a fetch that ended 13 never answers "nothing").
 //
 // What a wait adds, and nothing else:
-//   - one wait per member (team + member), in memory. A new check or wait for
-//     the same member ends the older one that has not answered yet with
-//     {"type":"ended","reason":"superseded"}.
+//   - one wait per member (team + member), in memory. A new wait, or a check that carries a
+//     session, for the same member ends the older one that has not answered yet with
+//     {"type":"ended","reason":"superseded"}. A check WITHOUT a session (a scheduled run)
+//     never ends a wait.
 //   - it ends when its connection closes, with nothing marked read and nothing
 //     written. A wait never marks anything: only `shown` does.
 //   - it ends when agmsgd stops (closeAll), with could_not_check.
@@ -50,10 +51,16 @@ export function createWaitRegistry({
 }) {
   const waits = new Map(); // key -> { end(responseObj|null) }
 
-  // Ends the wait of this member, if one is open and has not answered.
-  function supersede(team, member) {
+  function endOpen(team, member) {
     const open = waits.get(keyOf(team, member));
     if (open) open.end({ type: "ended", reason: "superseded" });
+  }
+
+  // Called by the `check` request. Only a check that carries a session (the person's own
+  // conversation asking again) ends an open wait. A check without one is a scheduled run: it
+  // answers and ends, and must not end the waiting conversation unseen (pm, 12-24).
+  function supersede(team, member, { session } = {}) {
+    if (typeof session === "string" && session !== "") endOpen(team, member);
   }
 
   // agmsgd is stopping: every open wait answers once and is gone.
@@ -75,7 +82,7 @@ export function createWaitRegistry({
     }
     if (ctx.closed) return PENDING;
 
-    supersede(team, member);
+    endOpen(team, member); // a new wait always replaces the older one
 
     const key = keyOf(team, member);
     const startedAfter = isoNow();

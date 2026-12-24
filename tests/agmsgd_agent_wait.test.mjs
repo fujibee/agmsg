@@ -142,10 +142,44 @@ test("supersede() from a check request ends an open wait the same way", async ()
   });
   const w = fakeCtx();
   await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000 }, w.ctx);
-  reg.supersede("t", "m");
+  reg.supersede("t", "m", { session: "S2" });
   assert.deepEqual(w.answers, [{ type: "ended", reason: "superseded" }]);
   assert.equal(reg.size(), 0);
-  reg.supersede("t", "m"); // nothing open: no throw, no answer
+  reg.supersede("t", "m", { session: "S2" }); // nothing open: no throw, no answer
+});
+
+test("a scheduled check (no session) never ends the waiting conversation, and nothing is marked", async () => {
+  const c = clock();
+  const marked = [];
+  let call = 0;
+  const reg = createWaitRegistry({
+    ...c,
+    pollMs: 1000,
+    // The check can answer messages to a scheduled run and to the wait; marking is `shown`'s job
+    // and is not reachable from the registry at all.
+    check: async () => (++call < 4 ? NOTHING("n" + call) : MESSAGES),
+  });
+  const conversation = fakeCtx();
+  await reg.onWait({ team: "t", member: "m", timeout_ms: 60_000, session: "S1" }, conversation.ctx);
+  // The scheduled run asks without a session, once before and once during the wait.
+  reg.supersede("t", "m", {});
+  reg.supersede("t", "m", { session: undefined });
+  reg.supersede("t", "m", { session: "" });
+  assert.equal(reg.size(), 1, "the waiting conversation is still there");
+  assert.deepEqual(conversation.answers, [], "it was not ended unseen");
+  await until(() => conversation.answers.length === 1, "answer");
+  assert.deepEqual(conversation.answers[0], MESSAGES, "it still gets the message when it comes");
+  assert.deepEqual(marked, [], "the wait itself marks nothing read");
+  // And the person typing again (a session) does end an open wait.
+  const blocking = createWaitRegistry({
+    ...c,
+    pollMs: 1000,
+    check: (team, member, { signal }) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(NOTHING("x")), { once: true })),
+  });
+  const next = fakeCtx();
+  await blocking.onWait({ team: "t", member: "m", timeout_ms: 60_000, session: "S1" }, next.ctx);
+  blocking.supersede("t", "m", { session: "S1" });
+  assert.deepEqual(next.answers, [{ type: "ended", reason: "superseded" }]);
 });
 
 test("wait: a closed connection ends the wait, answers nothing, and stops asking", async () => {
