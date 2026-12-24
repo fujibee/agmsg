@@ -90,10 +90,30 @@ flushes() { grep -c . "$FLUSHES" || true; }
   like "${lines[0]}" "This machine is not allowed to use this team*grant-add 'testteam'"
 }
 
+# A stand-in update-command.sh: answers what the test set for --newer-only.
+stub_update_command() {
+  cat > "$SCRIPTS/update-command.sh" <<STUB
+#!/usr/bin/env bash
+[ "\${1:-}" = --newer-only ] || exit 2
+[ -z "\${STUB_UPD:-}" ] || printf '%s\n' "\$STUB_UPD"
+exit "\${STUB_UPD_RC:-0}"
+STUB
+}
+
 @test "stage 2 only (nothing prints this refusal today): a too-old refusal says to update" {
   fetch_mode
-  STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
-  like "${lines[0]}" "agmsg here is too old for this server. Update with: npx -y agmsg@* install --update*"
+  stub_update_command
+  STUB_UPD="npx -y agmsg@1.11.0-rc.2 install --update" STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
+  [ "${lines[0]}" = "agmsg here is too old for this server. Update with: npx -y agmsg@1.11.0-rc.2 install --update" ]
+}
+
+@test "too old with no newer agmsg published names no command, so nothing reinstalls the same version" {
+  fetch_mode
+  stub_update_command
+  STUB_UPD_RC=3 STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
+  like "${lines[0]}" "agmsg here is too old for this server, and no newer agmsg is published yet*"
+  unlike "$output" "*Update with*"
+  unlike "$output" "*install --update*"
 }
 
 @test "a round trip that hit its bound says it could not check, never nothing waiting" {

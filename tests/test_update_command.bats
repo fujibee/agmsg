@@ -103,3 +103,23 @@ SH
     grep -qF '(except that it never updates agmsg: say the too-old sentence only)' "$f"
   done
 }
+
+@test "--newer-only prints nothing and exits 3 when npm has nothing newer, for both kinds of install" {
+  echo 1.11.0-rc.2 > "$SKILL/VERSION"
+  NPM_NEXT=1.11.0-rc.2 NPM_LATEST=1.10.5 run bash "$SKILL/scripts/update-command.sh" --newer-only
+  [ "$status" -eq 3 ]; [ -z "$output" ]
+  NPM_NEXT="" run bash "$SKILL/scripts/update-command.sh" --newer-only
+  [ "$status" -eq 3 ]; [ -z "$output" ]
+  echo 1.9.6 > "$SKILL/VERSION"
+  NPM_NEXT=1.11.0-rc.2 NPM_LATEST=1.9.6 run bash "$SKILL/scripts/update-command.sh" --newer-only
+  [ "$status" -eq 3 ]; [ -z "$output" ]
+}
+
+@test "--newer-only names the newer version when there is one" {
+  echo 1.11.0-rc.1 > "$SKILL/VERSION"
+  NPM_NEXT=1.11.0-rc.2 run bash "$SKILL/scripts/update-command.sh" --newer-only
+  [ "$status" -eq 0 ]; [ "$output" = "npx -y agmsg@1.11.0-rc.2 install --update" ]
+  echo 1.9.5 > "$SKILL/VERSION"
+  NPM_NEXT=1.11.0-rc.2 NPM_LATEST=1.9.6 run bash "$SKILL/scripts/update-command.sh" --newer-only
+  [ "$status" -eq 0 ]; [ "$output" = "npx -y agmsg@latest install --update" ]
+}
