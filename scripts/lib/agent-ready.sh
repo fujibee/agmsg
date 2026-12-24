@@ -46,16 +46,17 @@
 # lib/sqlite-output.sh (agmsg_sqlite_capture_ro), sourced by the caller
 # before this file.
 #
-# Process cost per call, measured under /bin/bash 3.2.57 on a Mac host (every
-# case pays agmsg_terminal_get's own grep+head pipeline -- 2 processes -- and
-# bash 3.2's date fallback for `now`, since it has no printf '%(%s)T' -- 1
-# more; both are paid before readiness is even checked). Each liveness probe
-# is one `node heartbeat.mjs` call, matched against its captured output with
-# a bash `case` rather than a piped `grep` -- 1 process, not 2 -- and it
-# runs before the backoff is ever consulted:
-#   agmsgd already up:             2 + 1 + 1 (node heartbeat.mjs, one
-#                                   status round trip)                   = 4
-#   agmsgd down, inside the once-a-minute start backoff: 2 + 1 + 1        = 4
+# Process cost per call, measured under /bin/bash 3.2.57 on a Mac host. Every
+# case pays agmsg_terminal_get's own grep+head pipeline -- 2 processes --
+# before readiness is even checked. Each liveness probe is one `node
+# heartbeat.mjs` call, matched against its captured output with a bash
+# `case` rather than a piped `grep` -- 1 process, not 2. The READY case
+# returns on that probe alone, before bash 3.2's date fallback for `now`
+# (no printf '%(%s)T') is ever reached; every other case pays that date
+# call (1 process) for the backoff check:
+#   agmsgd already up:             2 + 1 (node heartbeat.mjs, one status
+#                                   round trip)                           = 3
+#   agmsgd down, inside the once-a-minute start backoff: 2 + 1 + 1 (date) = 4
 #   agmsgd off (no install.db at all -- never turned on): 2 + 1 + 1       = 4
 #   agmsgd off (install.db exists, intent successfully read as not on):
 #                                   2 + 1 + 1 + 3 (the ro helper's own
