@@ -34,19 +34,19 @@ function refuse(message) {
   process.exitCode = 1;
 }
 
-// What to add to a refusal after the browser step: the usual claim ("unchanged, delete the new
-// one") is only true for a failure known to have happened before the commit request -- a
-// commit_unknown error means the commit's own outcome was never learned (the account's lock may
-// already have changed), so that claim would be unsupported and could tell someone to delete
-// their only working passkey. Exported so this choice is tested without a network or a real run.
-export function postBrowserRefusalSuffix(error, browserStepReached) {
+// The exact line for a refusal that happens after the browser step (the page_url already
+// checked, an open attempted) -- pm's wording, pinned by tests. Every such refusal means nothing
+// changed EXCEPT commit_unknown, where the commit's own outcome was never learned (one re-read
+// already tried and failed to settle it): claiming "unchanged" there could tell someone to delete
+// their only working passkey, so it names the account page instead and leaves it to be checked
+// by hand. Returns null for a refusal before the browser step, where none of this applies and the
+// caller falls back to the error's own message.
+export function postBrowserOutcomeMessage(error, browserStepReached, pageOrigin) {
+  if (!browserStepReached) return null;
   if (error?.code === "commit_unknown") {
-    return " It is not known whether the account's lock changed; check again before doing anything with either passkey.";
+    return `Could not confirm the change. Keep the new passkey and try it on the agmsg account page (${pageOrigin}). If it opens your account, you are done. If not, run this command again.`;
   }
-  if (browserStepReached) {
-    return " Your old passkey is unchanged; the new one that was just made can be deleted.";
-  }
-  return "";
+  return "Nothing changed on your account. The passkey you just made opens nothing and can be deleted.";
 }
 
 // The real console device paths this command reads/writes, never stdin/stderr: POSIX has one
@@ -265,6 +265,10 @@ export async function main() {
   // --print-link). From that point on, a passkey may already exist on the server's page even
   // though this device's own confirmation is still pending, so any later refusal has to say so.
   let browserStepReached = false;
+  // Filled in only once browserStepReached is set, from the same page_url that already passed
+  // pageUrlIsTrusted -- never built separately, so it can't name anywhere the trust check did not
+  // itself approve.
+  let pageOrigin = null;
 
   let result;
   try {
@@ -280,6 +284,7 @@ export async function main() {
           throw new Error("the server's answer named a page this device did not ask for; nothing was opened");
         }
         browserStepReached = true;
+        pageOrigin = new URL(pageUrl).origin;
         const url = resetUrlFor(pageUrl, requestId, nonceB64url);
         if (printLink) process.stderr.write(`Open this link to continue: ${url}\n`);
         const opened = await openBrowser(url);
@@ -295,12 +300,16 @@ export async function main() {
         "This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "),
     });
   } catch (error) {
-    const suffix = postBrowserRefusalSuffix(error, browserStepReached);
-    if (error?.name === "NewLockRefused") {
-      refuse(`${error.message} (${error.code})${suffix}`);
+    const message = postBrowserOutcomeMessage(error, browserStepReached, pageOrigin);
+    if (message !== null) {
+      refuse(message);
       return;
     }
-    refuse(`${error?.message ?? String(error)}${suffix}`);
+    if (error?.name === "NewLockRefused") {
+      refuse(`${error.message} (${error.code})`);
+      return;
+    }
+    refuse(error?.message ?? String(error));
     return;
   }
 

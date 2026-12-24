@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   changeCommitText, checkRekeyBind, resetRequestText, signChangeCommit, signResetRequest,
 } from "./account-key-rekey.mjs";
+import { isRefusal } from "./remote-sync.mjs";
 
 export class NewLockRefused extends Error {
   constructor(code, message) {
@@ -109,11 +110,17 @@ export async function runNewLock(deps) {
   try {
     await postJson(`/v1/account-key/rekey/${requestId}/commit`, { version: newVersion, new_pub: newPub, sig: commitSig });
   } catch (commitError) {
-    // Unlike every earlier throw in this function, a failure here does not mean nothing
-    // happened: the commit request may have reached the server and taken effect before the
-    // failure (a dropped connection, a timeout waiting for the response). Settle it with one
-    // more read rather than guess -- this is the only retry in this function that is not a poll
-    // round, because it is reading a fact, not waiting on one.
+    // A definite 4xx answer (isRefusal: a non-retryable 4xx) means the server looked at this
+    // request and declined it -- it was not applied, and there is nothing to settle by reading
+    // anything back. Only the absence of an answer at all, or a 5xx, leaves the outcome genuinely
+    // unknown, because a failure of THAT kind can still mean the request reached the server and
+    // took effect before the failure arrived (a dropped connection, a timeout waiting for the
+    // response).
+    if (isRefusal(commitError)) {
+      throw new NewLockRefused("commit_lost_unchanged", `the server refused the commit request (${commitError.message}); nothing changed, and the new passkey that was made can be deleted`);
+    }
+    // Settle it with one more read rather than guess -- this is the only retry in this function
+    // that is not a poll round, because it is reading a fact, not waiting on one.
     let current;
     try {
       current = await getJson("/v1/account/key");

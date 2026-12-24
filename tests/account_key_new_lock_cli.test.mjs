@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { hasControllingTty, openBrowser, openerArgvFor, pageUrlIsTrusted, postBrowserRefusalSuffix, resetUrlFor, ttyDevicePaths } from "../scripts/internal/account-key-new-lock-cli.mjs";
+import { hasControllingTty, openBrowser, openerArgvFor, pageUrlIsTrusted, postBrowserOutcomeMessage, resetUrlFor, ttyDevicePaths } from "../scripts/internal/account-key-new-lock-cli.mjs";
 
 test("ttyDevicePaths: POSIX has one device for both directions; win32 has two, neither named /dev/tty", () => {
   const posix = ttyDevicePaths("darwin");
@@ -173,24 +173,20 @@ test("openBrowser resolves false when the opener process emits an error", async 
   assert.equal(opened, false);
 });
 
-test("postBrowserRefusalSuffix: a commit_unknown error never claims the lock is unchanged, even after the browser step", () => {
-  const suffix = postBrowserRefusalSuffix({ code: "commit_unknown" }, true);
-  assert.match(suffix, /not known whether/u);
-  assert.doesNotMatch(suffix, /unchanged/u);
+test("postBrowserOutcomeMessage: a pre-browser refusal (binding_mismatch, etc.) returns null, so the caller uses the error's own message", () => {
+  assert.equal(postBrowserOutcomeMessage({ code: "binding_mismatch" }, false, null), null);
 });
 
-test("postBrowserRefusalSuffix: a pre-browser refusal (binding_mismatch, etc.) adds nothing", () => {
-  assert.equal(postBrowserRefusalSuffix({ code: "binding_mismatch" }, false), "");
+test("postBrowserOutcomeMessage: commit_unknown names the account page and says to try it, never claims the lock is unchanged", () => {
+  const message = postBrowserOutcomeMessage({ code: "commit_unknown" }, true, "https://app.example");
+  assert.equal(message, "Could not confirm the change. Keep the new passkey and try it on the agmsg account page (https://app.example). If it opens your account, you are done. If not, run this command again.");
 });
 
-test("postBrowserRefusalSuffix: a post-browser refusal that is NOT commit_unknown says the old passkey is unchanged", () => {
-  const suffix = postBrowserRefusalSuffix({ code: "not_confirmed" }, true);
-  assert.match(suffix, /unchanged/u);
-  assert.match(suffix, /can be deleted/u);
-});
-
-test("postBrowserRefusalSuffix: commit_lost_unchanged also says unchanged -- the re-read already confirmed it", () => {
-  const suffix = postBrowserRefusalSuffix({ code: "commit_lost_unchanged" }, true);
-  assert.match(suffix, /unchanged/u);
-  assert.match(suffix, /can be deleted/u);
+test("postBrowserOutcomeMessage: any other post-browser refusal (not_confirmed, binding_mismatch, a final poll refusal) says plainly that nothing changed", () => {
+  for (const code of ["not_confirmed", "binding_mismatch", "unexpected_version", "expired", "commit_lost_unchanged"]) {
+    assert.equal(
+      postBrowserOutcomeMessage({ code }, true, "https://app.example"),
+      "Nothing changed on your account. The passkey you just made opens nothing and can be deleted.",
+    );
+  }
 });

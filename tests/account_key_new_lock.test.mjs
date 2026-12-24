@@ -330,3 +330,33 @@ test("runNewLock: a lost commit response whose re-read also fails, or shows neit
     (err) => err instanceof NewLockRefused && err.code === "commit_unknown",
   );
 });
+
+test("runNewLock: a definite 4xx answer to the commit refuses with commit_lost_unchanged at once, without re-reading the account key", async () => {
+  const nonce = randomBytes(32);
+  const newVersion = 4, newPub = "age1newkey";
+  const binding = rekeyBindHmac(nonce, { orgId, requestId: "req_fixed", newVersion, newPub });
+  let rereadCalled = false;
+  const stub = {
+    async postJson(path) {
+      if (path.endsWith("/commit")) {
+        const error = new Error("not found");
+        error.status = 404;
+        throw error;
+      }
+      return { ok: true };
+    },
+    async getJson(path) {
+      if (path === "/v1/account/key") { rereadCalled = true; return {}; }
+      return { status: "ready", version: newVersion, new_pub: newPub, binding };
+    },
+  };
+  await assert.rejects(
+    runNewLock({
+      orgId, deviceId, oldVersion: 3, signPem: device.privatePem,
+      postJson: stub.postJson, getJson: stub.getJson, waitMs: async () => {}, openLink: async () => {},
+      confirmNewLock: async () => true, nonce, requestId: "req_fixed", expiresAt: 1700000600, now: () => 1700000000,
+    }),
+    (err) => err instanceof NewLockRefused && err.code === "commit_lost_unchanged",
+  );
+  assert.equal(rereadCalled, false);
+});
