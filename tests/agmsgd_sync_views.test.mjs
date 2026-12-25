@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, statSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import { createSyncSupervisor } from '../scripts/daemon/sync-supervisor.mjs';
+import { standDownRestartArgs } from '../scripts/internal/remote-sync.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ENDPOINT = 'https://cloud.example/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
@@ -853,4 +854,68 @@ test('the update reads the real `remote.sh status` output: a team agmsgd runs, o
     const out = spawnSync('bash', ['-c', `${body}\nagmsg_install_teams_up "$1"`, 'bash', root], { env: cleanEnv({}), encoding: 'utf8' });
     assert.equal(out.stdout.trim(), up ? 'alpha' : '', `${patch.state}: ${out.stdout}${out.stderr}`);
   }
+});
+
+// --- the restart helper of an update must end on agmsgd's answer, and say down only when it is ---------
+//
+// An update stands the old engine down, and that OLD engine starts a detached helper with its own
+// script, which stays as it was written: for an update from 1.9.x it is the 1.9.6 script, kept
+// verbatim in tests/fixtures. It stops on "started" or on "already ... running" under another pid and
+// otherwise writes a down record after its last attempt. So what `remote.sh sync start` answers for an
+// agmsgd team has to be a line that script accepts.
+const HELPER_196 = readFileSync(path.join(REPO, 'tests', 'fixtures', 'stand-down-restart-helper-1.9.6.sh'), 'utf8');
+const downRecords = (root) => {
+  const dir = path.join(root, 'run', 'down');
+  return existsSync(dir) ? readdirSync(dir).filter((name) => name.startsWith('sync.')) : [];
+};
+function runHelper(root, args, timeout = 60000) {
+  return spawnSync('bash', args, { encoding: 'utf8', timeout, env: cleanEnv({ AGMSG_SYNC_CONNECTION_DIR: root }) });
+}
+function helper196(root) {
+  return ['-c', HELPER_196, 'bash', path.join(root, 'scripts', 'remote.sh'), 'alpha', '0', '0', '0'];
+}
+
+test('the 1.9.6 restart helper, started by the old engine, ends on the real answer of sync start under agmsgd and writes no down record', (t) => {
+  const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.pid'), '111\n');   // the predecessor
+  writeState(root);                                                           // agmsgd runs the team, pid 4242
+  const answer = remote(root, 'start', 'alpha');
+  assert.equal(answer.status, 0, answer.stderr);
+  assert.match(answer.stdout, /already running under agmsgd \(pid 4242\)/);
+  const result = runHelper(root, helper196(root));
+  assert.equal(result.status, 0, `the helper must stop at the first attempt: ${result.stdout}${result.stderr}`);
+  assert.deepEqual(downRecords(root), [], 'agmsgd runs the engine, so nothing is down');
+});
+
+test('the 1.9.6 restart helper still writes the down record when agmsgd cannot be started', (t) => {
+  const root = health(t, 'agmsgd', { desired: 'on', healthy: 'stopped', startFails: true });
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.pid'), '111\n');
+  const result = runHelper(root, helper196(root));
+  assert.equal(result.status, 1, 'every attempt failed');
+  const records = downRecords(root);
+  assert.equal(records.length, 1, 'the one real down record');
+  const record = JSON.parse(readFileSync(path.join(root, 'run', 'down', records[0]), 'utf8'));
+  assert.equal(record.state, 'down');
+  assert.match(record.recovery, /sync start alpha/);
+});
+
+test('the current restart helper ends on either wording of the agmsgd answer, and on a restart answer', (t) => {
+  const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
+  const fake = path.join(root, 'scripts', 'remote.sh');
+  for (const line of ["Sync for 'alpha' is already running under agmsgd (pid 4242).", "Sync for 'alpha' is running under agmsgd (pid 4242)."]) {
+    writeFileSync(fake, `#!/usr/bin/env bash\necho ${JSON.stringify(line)}\n`, { mode: 0o755 });
+    const result = runHelper(root, standDownRestartArgs('alpha', path.join(root, 'scripts'), [0, 0, 0]));
+    assert.equal(result.status, 0, `${line}: ${result.stderr}`);
+    assert.deepEqual(downRecords(root), [], line);
+  }
+});
+
+test('the wording of sync start under agmsgd is the one the 1.9.6 helper reads; a restart keeps its own', (t) => {
+  const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
+  writeState(root);
+  const started = view(root, 'start');
+  assert.match(started.stdout, /^Sync for 'alpha' is already running under agmsgd \(pid 4242\)\.$/m);
+  // the 1.9.6 pattern, read straight from the fixture
+  assert.match(HELPER_196, /\*already\*running\*\) case "\$out" in \*"pid \$old\)"\*\) ;; \*\) note_up; exit 0/);
+  assert.match(started.stdout, /already.*running/);
 });
