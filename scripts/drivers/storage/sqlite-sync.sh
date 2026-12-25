@@ -603,9 +603,9 @@ _sqlite_sync_schema() {
     return 10
   }
   storage_init "$1" >/dev/null || { _sqlite_sync_why; return 13; }
-  local db generation
+  local db generation members_cols
   db="$(_sqlite_db "$1")"
-  agmsg_sqlite "$db" "
+  members_cols="$(agmsg_sqlite "$db" "
     CREATE TABLE IF NOT EXISTS sync_store_metadata (
       singleton INTEGER PRIMARY KEY CHECK(singleton=1),
       generation TEXT NOT NULL UNIQUE
@@ -758,17 +758,27 @@ _sqlite_sync_schema() {
       PRIMARY KEY(local_team,server_instance_id,remote_team_id,
                   protocol_version,driver_generation,member_id)
     );
-  " >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
+    -- Read back by the check below, in this same call, so an up-to-date store costs no extra process.
+    SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent';
+  " 2>/dev/null)" || { _sqlite_sync_why; return 13; }
+  members_cols="${members_cols//$'\r'/}"
+  members_cols="${members_cols##*$'\n'}"
   _sqlite_sync_read_dirty_schema "$db" || { _sqlite_sync_why; return 13; }
-  if ! agmsg_sqlite "$db" "PRAGMA table_info(sync_read_members);" | LC_ALL=C cut -d'|' -f2 |
-      grep -qx remote_agent; then
-    agmsg_sqlite "$db" "BEGIN IMMEDIATE;
+  if [ "$members_cols" = 0 ]; then
+    if ! agmsg_sqlite "$db" "BEGIN IMMEDIATE;
       ALTER TABLE sync_read_members ADD COLUMN remote_agent TEXT NOT NULL DEFAULT '';
       ALTER TABLE sync_read_members ADD COLUMN name_mismatch INTEGER NOT NULL DEFAULT 0
         CHECK(name_mismatch IN (0,1));
       ALTER TABLE sync_read_members ADD COLUMN blocked_reason TEXT;
       UPDATE sync_read_members SET remote_agent=agent;
-      COMMIT;" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
+      COMMIT;" >/dev/null 2>&1; then
+      # Two processes doing their first run at once: the loser's ALTER fails because the winner
+      # added the columns (the whole block then rolls back). Look again before calling it a failure.
+      members_cols="$(agmsg_sqlite "$db" "SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent';" 2>/dev/null)" ||
+        { _sqlite_sync_why; return 13; }
+      members_cols="${members_cols//$'\r'/}"
+      [ "$members_cols" = 1 ] || { _sqlite_sync_why; return 13; }
+    fi
   fi
   generation=$(agmsg_sqlite "$db" \
     "SELECT generation FROM sync_store_metadata WHERE singleton=1;" 2>/dev/null | LC_ALL=C tr -d '\r')
