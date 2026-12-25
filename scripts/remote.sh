@@ -1083,24 +1083,24 @@ _remote_binding_lists_feature() {
   [ "$found" = "1" ]
 }
 
-# _remote_team_mode_sql_value <caps_escaped> <binding_cipher> -> a SQL-embeddable
-# value (quoted 'default'/'own', or the bare word null) for $.remote_binding.team_mode,
-# decided once, at the moment the binding is written (connect, adopt, or pull's
+# _remote_team_mode_sql_value <caps_escaped> <is_own> -> a SQL-embeddable value
+# (quoted 'default'/'own', or the bare word null) for $.remote_binding.team_mode,
+# decided once, at the moment the binding is written (connect or pull's
 # bootstrap-bind), and never re-derived at request time. <caps_escaped> is the
 # SQL-already-escaped capabilities/connect-response document (the same string
 # each writer already builds for the 'capabilities' field of the same json_object()).
+# <is_own> must be THIS connect's own REMOTE_DEVICE_E2EE (1 or 0) -- NOT the binding_cipher
+# being written: a default (escrow) team is age-v1 too, so age-v1 alone would mark every
+# escrowed default team "own", which is exactly the distinction this header exists to carry.
+# Nor is it safe to re-derive later from whether the team now holds a key locally -- after an
+# escrow connect it does, so a later re-check of the same kind would say "own" just as wrongly.
 #
 # null (no field at all) when the server's own feature list does not name
 # team-mode-header -- a team connected to a server with no opinion on this sends
 # no header, and a team connected before this build has no field either, which
-# reads the same way: no header, no record (pm's rule). 'own' is exactly
-# REMOTE_DEVICE_E2EE's own test, restated against what is already on hand at
-# the writer: an age-v1 binding is an end-to-end team whether this connect typed
-# --e2ee or adopted one that already has a key, so the cipher profile already
-# written into this same object is the one place that test needs to be made
-# again -- never a second flag threaded in from each call site.
+# reads the same way: no header, no record (pm's rule).
 _remote_team_mode_sql_value() {
-  local caps_escaped="$1" binding_cipher="$2" lists_feature
+  local caps_escaped="$1" is_own="$2" lists_feature
   lists_feature="$(_remote_sql "SELECT CASE
       WHEN json_type('$caps_escaped','\$.features')='array'
       THEN (SELECT count(*) FROM json_each('$caps_escaped','\$.features') WHERE value='team-mode-header')
@@ -1109,7 +1109,7 @@ _remote_team_mode_sql_value() {
     printf 'null'
     return 0
   fi
-  if [ "$binding_cipher" = "age-v1" ]; then
+  if [ "$is_own" -eq 1 ] 2>/dev/null; then
     printf "'own'"
   else
     printf "'default'"
@@ -2100,7 +2100,7 @@ _remote_device_endpoint_json() {
   fi
 }
 
-# _remote_write_binding <cfg> <endpoint> <binding_cipher> <resp_file> [expected_binding_revision] [device_endpoint]
+# _remote_write_binding <cfg> <endpoint> <binding_cipher> <resp_file> [expected_binding_revision] [device_endpoint] [is_own]
 # Records the binding on the team config from a capability snapshot. No
 # credential is stored: the snapshot holds nothing that cannot be fetched
 # again, and the team_id is a value we minted ourselves.
@@ -2109,12 +2109,19 @@ _remote_device_endpoint_json() {
 # for every path: cmd_pull binds after its bootstrap with a write of its own,
 # which is why the archive step above is a shared primitive rather than a
 # private step of this function.
+#
+# <is_own> (1/0) is THIS call's own answer to "own or default", straight from
+# the caller's own REMOTE_DEVICE_E2EE -- only the first-ever connect has that
+# authority. Left empty (the adopt path's case: it is joining a registration
+# this device did not decide), the existing team_mode already on the config
+# being replaced carries forward unchanged, so adopting what somebody else
+# set up neither invents a team_mode nor loses the one already recorded.
 _remote_write_binding() {
   local cfg="$1" endpoint="$2" binding_cipher="$3" resp_file="$4" \
-    expected_binding_revision="${5:-}" device_endpoint="${6:-}"
+    expected_binding_revision="${5:-}" device_endpoint="${6:-}" is_own="${7:-}"
   local resp_escaped cfg_escaped connected_at updated \
     server_instance_id remote_team_id remote_team_name protocol_version \
-    current_binding_revision
+    current_binding_revision existing_team_mode team_mode_sql
   resp_escaped="$(LC_ALL=C sed "s/'/''/g" "$resp_file")"
   {
     IFS= read -r server_instance_id
@@ -2143,6 +2150,16 @@ _remote_write_binding() {
     fi
   fi
   cfg_escaped="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
+  if [ -n "$is_own" ]; then
+    team_mode_sql="$(_remote_team_mode_sql_value "$resp_escaped" "$is_own")"
+  else
+    existing_team_mode="$(_remote_read_config_field "$cfg" '$.remote_binding.team_mode')"
+    if [ -n "$existing_team_mode" ] && [ "$existing_team_mode" != "null" ]; then
+      team_mode_sql="'$(_agmsg_sqlesc "$existing_team_mode")'"
+    else
+      team_mode_sql="null"
+    fi
+  fi
   # A write that points the team at a DIFFERENT server must not orphan the
   # binding it replaces (#849). The local sync rows and keys for the old server
   # survive this write untouched -- they are keyed on (server_instance_id,
@@ -2167,7 +2184,7 @@ _remote_write_binding() {
        'connected_at', '$(_agmsg_sqlesc "$connected_at")',
        'disconnected_at', null,
        'device_endpoint', $(_remote_device_endpoint_json "$endpoint" "$device_endpoint"),
-       'team_mode', $(_remote_team_mode_sql_value "$resp_escaped" "$binding_cipher"),
+       'team_mode', $team_mode_sql,
        'binding_revision',
          coalesce(json_extract('$cfg_escaped', '\$.remote_binding.binding_revision'), 0) + 1
      ));")
@@ -2994,8 +3011,17 @@ cmd_pull() {
   case "$pulled_protocol" in ''|*[!0-9]*)
     echo "agmsg: server answered with an invalid protocol version" >&2; exit 1 ;; esac
   agmsg_lock_acquire "$TEAMS_DIR/$team" || exit 1
-  local bind_at escaped caps_escaped updated archived_doc
+  local bind_at escaped caps_escaped updated archived_doc pulled_team_mode_sql pulled_existing_team_mode
   bind_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # A pull has no "own connect" of its own to decide this from -- same as adopt
+  # (_remote_write_binding's own is_own-empty case): whatever team_mode this
+  # team's local config already carried forward unchanged, nothing invented.
+  pulled_existing_team_mode="$(_remote_read_config_field "$cfg" '$.remote_binding.team_mode')"
+  if [ -n "$pulled_existing_team_mode" ] && [ "$pulled_existing_team_mode" != "null" ]; then
+    pulled_team_mode_sql="'$(_agmsg_sqlesc "$pulled_existing_team_mode")'"
+  else
+    pulled_team_mode_sql="null"
+  fi
   escaped=$(LC_ALL=C sed "s/'/''/g" "$cfg")
   # This is the second wholesale writer of $.remote_binding (#849): a pull
   # into a team that already holds a binding to a DIFFERENT server would
@@ -3018,7 +3044,7 @@ cmd_pull() {
        'connected_at', '$bind_at',
        'disconnected_at', null,
        'device_endpoint', $(_remote_device_endpoint_json "$endpoint" "$device_origin"),
-       'team_mode', $(_remote_team_mode_sql_value "$caps_escaped" "$binding_cipher"),
+       'team_mode', $pulled_team_mode_sql,
        'binding_revision',
          coalesce(json_extract('$escaped', '\$.remote_binding.binding_revision'), 0) + 1));")
   agmsg_write_atomic "$cfg" "$updated"
@@ -4871,7 +4897,7 @@ cmd_connect() {
       esac
       exit 1
     else
-      _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$resp_file" "" "$device_origin" || exit 1
+      _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$resp_file" "" "$device_origin" "$REMOTE_DEVICE_E2EE" || exit 1
     fi
   fi
 
