@@ -68,6 +68,8 @@ fi
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/scripts/lib/down-notice.sh"
 # shellcheck disable=SC1091
+. "$SCRIPT_DIR/scripts/lib/daemon-intent.sh"
+# shellcheck disable=SC1091
 . "$SCRIPT_DIR/scripts/lib/update-command.sh"
 
 # Type registry — resolve each type's SKILL command template from its manifest
@@ -394,8 +396,8 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   # file where there was none, which later checks take for a real record. A read that FAILED is
   # not taken for "never turned on": nothing is started on it.
   if [ -f "$skill/run/install.db" ]; then
-    if intent="$(sqlite3 -readonly "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null)"; then
-      read_ok=1; intent="${intent//$'\r'/}"
+    if intent="$(agmsg_daemon_intent_read "$skill/run/install.db" 5000 desired)"; then
+      read_ok=1
     else
       intent=""
     fi
@@ -412,8 +414,7 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
     # The start is conditional under the install operation lock: it does nothing when the intent
     # is off now or any operation (a stop, a disable) moved op_gen since the read below.
     local gen=""
-    gen="$(sqlite3 -readonly "$skill/run/install.db" "SELECT op_gen FROM daemon_intent;" 2>/dev/null)" || gen=""
-    gen="${gen//$'\r'/}"
+    gen="$(agmsg_daemon_intent_read "$skill/run/install.db" 5000 op_gen)" || gen=""
     case "$gen" in ''|*[!0-9]*) ;; *)
       if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
         bash "$AGMSG_TEST_DAEMON_START" start --unless-off-at-op-gen "$gen" >/dev/null 2>&1 || true
@@ -421,7 +422,7 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
         bash "$skill/scripts/daemon.sh" start --unless-off-at-op-gen "$gen" >/dev/null 2>&1 || true
       fi ;;
     esac
-    if intent="$(sqlite3 -readonly "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null)"; then intent="${intent//$'\r'/}"; else intent=""; fi
+    intent="$(agmsg_daemon_intent_read "$skill/run/install.db" 5000 desired)" || intent=""
   fi
   [ "$intent" != on ] || tries=8
   while :; do
@@ -480,12 +481,28 @@ agmsg_install_hand_over_recover() {   # <skill_dir>
   return 0
 }
 
+# The record a failed agmsgd start after an update leaves (decision 11-04, S01/S14), so it is not
+# only a line in this terminal: `agmsg doctor`, `agmsg daemon status` and the next session start
+# all surface it. The command names THIS install's own agmsg wrapper, single-quoted to be run as is.
+agmsg_install_record_daemon_down() {   # <skill_dir> <reason>
+  local skill="$1" shq_agmsg
+  shq_agmsg="'$(printf '%s' "$skill/scripts/agmsg" | sed "s/'/'\\\\''/g")'"
+  AGMSG_DOWN_NOTICE_ROOT="$skill" down_notice_set agmsgd down "$2" "$shq_agmsg daemon start" || true
+}
+
 agmsg_install_restart_daemon() {   # <skill_dir>
   local skill="$1" db="$1/run/install.db" intent op_gen state waited=0
   [ -f "$db" ] || return 0
   # The intent as the update saw it; the start below only goes ahead if it is
   # still this one, so a stop or disable during the wait is not undone.
-  intent="$(sqlite3 "$db" "SELECT COALESCE(desired, '') || '|' || op_gen FROM daemon_intent;" 2>/dev/null || true)"
+  # A record that cannot be read (held past the wait by another writer, or damaged) is not "off":
+  # off stays silent and stays off, but here nobody knows, so the update says agmsgd was not
+  # checked, gives the one command, and leaves the same record a failed start leaves.
+  if ! intent="$(agmsg_daemon_intent_read "$db" 5000 "COALESCE(desired, '') || '|' || op_gen")"; then
+    echo "  ! agmsgd was not checked after the update: its record could not be read; if it should be running, run: bash $(printf '%q' "$skill/scripts/agmsg") daemon start" >&2
+    agmsg_install_record_daemon_down "$skill" "agmsgd was not checked after the update (its record could not be read)"
+    return 0
+  fi
   local -a guard=()
   case "$intent" in
     on\|[0-9]*) op_gen="${intent#on|}"; guard=(--only-if-op-gen "$op_gen") ;;
@@ -558,13 +575,14 @@ agmsg_install_restart_daemon() {   # <skill_dir>
         # only while that intent still stands untouched (on, the next generation, written by a
         # guarded start): guarded at that generation, so a stop, a disable or another start made in
         # between still wins. Otherwise keep the first attempt's failure, which is then reported.
-        intent_now="$(sqlite3 "$db" "SELECT COALESCE(desired, '') || '|' || op_gen || '|' || COALESCE(set_by, '') FROM daemon_intent;" 2>/dev/null || true)"
+        intent_now="$(agmsg_daemon_intent_read "$db" 5000 "COALESCE(desired, '') || '|' || op_gen || '|' || COALESCE(set_by, '')")" || intent_now="unreadable"
         case "$intent_now" in
           on\|"$((op_gen + 1))"\|start:*)
             echo "  ~ trying once more" >&2
             start_rc=0
             start_output="$(bash "$skill/scripts/daemon.sh" start --only-if-op-gen "$((op_gen + 1))" 2>&1)" || start_rc=$?
             ;;
+          unreadable) echo "  ~ agmsgd's record could not be read; not trying again" >&2 ;;
           *) echo "  ~ agmsgd was changed meanwhile (stopped, turned off or started again); not trying again" >&2 ;;
         esac
         ;;
@@ -621,11 +639,7 @@ agmsg_install_restart_daemon() {   # <skill_dir>
     # %q, but single quotes need no bash-version-dependent escaping of
     # their own and this recorded command is meant to actually be run,
     # not just read.
-    local shq_agmsg
-    shq_agmsg="'$(printf '%s' "$skill/scripts/agmsg" | sed "s/'/'\\\\''/g")'"
-    AGMSG_DOWN_NOTICE_ROOT="$skill" down_notice_set agmsgd down \
-      "agmsgd did not start after the update" \
-      "$shq_agmsg daemon start" || true
+    agmsg_install_record_daemon_down "$skill" "agmsgd did not start after the update"
   fi
   rm -f "$skill/run/agmsgd-updating"
 }
@@ -899,7 +913,8 @@ agmsg_install_update_reading_hint() {   # <skill_dir> <release version>
 # one place so the wording, and later a different default, change here only.
 agmsg_install_daemon_hint() {   # <skill_dir>
   local skill="$1" desired
-  desired="$(sqlite3 -readonly "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null || true)"
+  # Not read is not off: no hint then.
+  desired="$(agmsg_daemon_intent_read "$skill/run/install.db" 5000 desired)" || return 0
   [ "$desired" != on ] || return 0
   printf '    agmsgd (beta) delivers notices to Claude Code and Codex sessions directly. Turn it on with: bash %q daemon enable\n' "$skill/scripts/agmsg"
 }
