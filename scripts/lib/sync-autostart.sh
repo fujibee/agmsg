@@ -57,6 +57,12 @@ _agmsg_start_process_is_ours() {   # <set_by> <install root>
   local pid="${1#start:}" cmd rest path want got
   pid="${pid%%.*}"
   case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+  # The shared liveness check (a refused signal is not "gone"); loaded here when the caller has
+  # not read the daemon state yet, which is what normally brings it in.
+  if ! declare -F _agmsg_pid_alive_local >/dev/null 2>&1; then
+    # shellcheck source=instance-id.sh
+    . "${BASH_SOURCE[0]%/*}/instance-id.sh" || return 1
+  fi
   _agmsg_pid_alive_local "$pid" || return 1
   # -ww: a ps that is not on a terminal may cut the command to the terminal width.
   cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null)" || return 1
