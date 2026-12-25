@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - An update no longer leaves agmsgd stopped: whatever it stopped, it starts again, and if agmsgd is still stopping it waits for it first. If the start fails, the update, the next session and the next `send` say so, with the one command to run (#2376, #2394, #2400)
 - After the computer restarts, opening a session brings agmsgd and the sync back without a word, as starting a session did in 1.9. A second session opened at the same moment does not start another one, and agmsgd that you turned off stays off (#2394, #2398, #2400)
-- Sending while sync runs on a large message store is fast again: on a 600 MB store the slowest send went from 1.8 s to about 0.3 s. An idle team no longer holds the store each cycle, and members who never read no longer slow every cycle (#2395, #2397, #2403)
+- Sending while sync runs on a large message store is fast again: on a 600 MB store the slowest send went from 1.8 s to about 0.3 s. An idle team no longer holds the store each cycle, and members who never read no longer slow every cycle (#2395, #2397, #2403, #2406)
 - sync: a legacy message that cannot be sent no longer stops later pushes for its team from the second cycle on (#2399)
 - sync: when jq is missing, `remote.sh pull` refuses up front and names jq with the install line, and `connect` and `sync start` say the engine cannot sync without it (#2400)
 
