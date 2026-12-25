@@ -70,6 +70,21 @@ teardown() { teardown_test_env; }
   [ ! -e "$SKILL/run/agent-ready-backoff" ]
 }
 
+# inbox.sh and send.sh run under set -u. With no backoff stamp yet (the first call on a host), the
+# stamp read fails and must leave an empty value behind, not an unset one that aborts the caller.
+@test "no backoff stamp yet, under set -u: the answer is the answer, not an unbound-variable abort" {
+  printf '%s\n' claude-code-remote > "$SKILL/run/install-terminal"
+  rm -f "$SKILL/run/install.db" "$SKILL/run/agent-ready-backoff"
+  run bash -uc '
+    . "'"$SKILL"'/scripts/lib/terminal-registry.sh"
+    . "'"$SKILL"'/scripts/lib/sqlite-output.sh"
+    . "'"$SKILL"'/scripts/lib/agent-ready.sh"
+    agmsg_agent_role_ready "'"$SKILL"'"
+  '
+  [ "$status" -eq 2 ]
+  refute grep -q 'unbound variable' <<<"$output"
+}
+
 @test "a host terminal not running, intent off: returns 2 (not 1), never starts, writes no backoff stamp" {
   printf '%s\n' claude-code-remote > "$SKILL/run/install-terminal"
   sqlite3 "$SKILL/run/install.db" "UPDATE daemon_intent SET desired='off';"
