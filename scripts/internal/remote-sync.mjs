@@ -4735,7 +4735,8 @@ export { collectInstallBaseline, installChangedAgainst };
 // restart from a detached helper that outlives it. The helper notes the pid in
 // the team's pidfile (the predecessor's), then waits and runs
 // `remote.sh sync start`, again on a growing wait, until a start reports
-// "started" or reports an engine already running under a DIFFERENT pid (someone
+// "started", or says agmsgd runs the engine (`remote.sh sync start` answers "... running under
+// agmsgd (pid N)" for a team under sync mode agmsgd), or reports an engine already running under a DIFFERENT pid (someone
 // else restarted it). An "already running" under the predecessor's own pid only
 // means it has not exited yet, so that attempt is retried. A start that fails --
 // the update is still copying files, say -- is just another attempt; `sync
@@ -4774,6 +4775,7 @@ const standDownRestartScript = (polls, interval) => [
   '  [ "$rc" = 0 ] || continue',
   '  case "$out" in',
   '    *started*) note_up; exit 0 ;;',
+  '    *"running under agmsgd"*) note_up; exit 0 ;;',
   '    *already*running*) case "$out" in *"pid $old)"*) ;; *) note_up; exit 0 ;; esac ;;',
   '  esac',
   'done',
@@ -6736,7 +6738,9 @@ const AGE_SECRET_KEY_LINE = /^AGE-SECRET-KEY-[0-9A-Z]+$/u;
 // decide who the seals are for; the server only stores them.
 
 const ACCOUNT_PUB_RE = /^age1[0-9a-z]{58}$/u;
-const DEVICE_ID_RE = /^dev_[A-Za-z0-9_-]{1,64}$/u;
+// The device id is opaque: whatever string the server issued at approval (device-token.mjs stores it
+// per server and sends it in the token routes). No prefix is assumed.
+const DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_DEVICES = 256;
 
 // null when the account has no key yet or the server has no such route (today's body stays).

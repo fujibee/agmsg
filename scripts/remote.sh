@@ -8252,6 +8252,40 @@ cmd_account_new_lock() {
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
   [ -n "${AGMSG_KEY_FILE:-}" ] || { echo "agmsg: this install has no device key file; there is no identity to renew the account's lock with" >&2; exit 1; }
+
+  # The y/N confirmation happens here, in bash, before node is ever started: a node command
+  # asking it against an opened console device cannot be made to end reliably when nobody
+  # answers -- measured directly on both macOS and Windows, destroying the stream and even a
+  # self-inflicted SIGKILL left it sitting in the kernel's own exit teardown. bash's own `read
+  # -t` instead waits on a timer and a poll/select, never a blocking read(), so a timeout
+  # returns control to this script and nothing is left pending. Only after a y does node start
+  # at all, and the node entry (account-key-new-lock-cli.mjs's main()) no longer asks anything.
+  # AGMSG_ACCOUNT_NEW_LOCK_CONFIRM_TIMEOUT_S is internal and undocumented, read only so tests
+  # never wait out the real two minutes.
+  local confirm_timeout_s="${AGMSG_ACCOUNT_NEW_LOCK_CONFIRM_TIMEOUT_S:-120}"
+  local confirm_prompt="This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "
+  if ! printf '%s' "$confirm_prompt" 2>/dev/null > /dev/tty; then
+    echo "agmsg: this needs a terminal to confirm; refusing to read from a pipe, a file, or an argument" >&2
+    exit 1
+  fi
+  # $? right after `if ! read ...; then` is the status of the negated CONDITION (0, since the
+  # condition was true), not read's own exit code -- a real-machine run on Windows measured this
+  # exactly: typing "y" with no Enter, then closing input (Ctrl-D), left confirm_rc at 0 and a
+  # partial "y" in confirm_answer, which then matched the yes pattern below and went on. `read`'s
+  # own status has to be captured with ||, in the same statement, before anything else runs.
+  local confirm_answer="" confirm_rc=0
+  read -r -t "$confirm_timeout_s" confirm_answer < /dev/tty || confirm_rc=$?
+  if [ "$confirm_rc" -ne 0 ]; then
+    # A timeout or a closed input leaves the cursor on the prompt's own line (it has no
+    # trailing newline, and nobody typed one) -- print one before the refusal below so it does
+    # not run on.
+    printf '\n' > /dev/tty 2>/dev/null
+  fi
+  if [ "$confirm_rc" -ne 0 ] || ! [[ "$confirm_answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+    echo "Nothing changed on your account."
+    exit 1
+  fi
+
   AGMSG_SYNC_CONNECTION_DIR="$CONNECTION_ROOT" \
     "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/account-key-new-lock-cli-entry.mjs" "$cfg" "$AGMSG_KEY_FILE" \
     ${node_args[@]+"${node_args[@]}"}
