@@ -2452,11 +2452,19 @@ export async function confirmTeamWithCredential(serverUrl, teamId, body) {
 // the cached token is dropped and exchanged once, and a refusal there is the stated stop (a
 // removed machine says it was removed). Without this, a removed machine whose cached token had
 // not yet expired read the 401 as "server health is unavailable or unbound".
-export async function health(serverUrl, teamId) {
+// <teamMode>: own/default/undefined, read by the caller from its own binding -- this
+// function has only a bare serverUrl and teamId, never a binding to read one from
+// itself. Carried whenever given, authenticated or not, the same as Agmsg-Team-ID
+// right next to it: this request authenticates exactly when this machine already
+// holds an approved device for the server (the `auth` built below), making it, like
+// any other authenticated request naming the team, one Agmsg-Team-Mode belongs on.
+export async function health(serverUrl, teamId, teamMode) {
   const ask = async (auth) => {
     try {
       return await requestIdentity(endpoint(serverUrl, "/v1/health"), {
-        headers: { ...auth, "Agmsg-Team-ID": teamId, "Agmsg-Client-Version": clientVersion() },
+        headers: { ...auth, "Agmsg-Team-ID": teamId,
+          ...(teamMode ? { "Agmsg-Team-Mode": teamMode } : {}),
+          "Agmsg-Client-Version": clientVersion() },
         signal: AbortSignal.timeout(15_000),
       });
     } catch (error) {
@@ -3727,7 +3735,7 @@ export async function configure(args) {
   if (serverUrl !== binding.endpoint || args["team-id"] !== binding.remote_team_id) {
     throw new Error("configure binding does not match remote.sh connect");
   }
-  const ready = await health(serverUrl, binding.remote_team_id);
+  const ready = await health(serverUrl, binding.remote_team_id, binding.team_mode);
   if (ready.server_instance_id !== binding.server_instance_id) {
     throw new Error("health server instance does not match remote.sh connect");
   }
