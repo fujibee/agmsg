@@ -842,6 +842,71 @@ _install_fns() {
   printf '%s' "$fns"
 }
 
+# The update's first read of agmsgd's intent waits out a writer that holds the record for a moment,
+# and a record it still cannot read is not "off": the update says agmsgd was not checked, gives
+# the one command and leaves the record a failed start leaves. The record is held with an
+# exclusive transaction (rollback journal), which blocks a reader until it ends.
+_intent_lock_fixture() {   # <fake skill dir>
+  local fake="$1"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',5,NULL); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  cat > "$fake/scripts/daemon.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$fake/argv-log"
+echo "agmsg daemon start: running"
+EOF
+  chmod +x "$fake/scripts/daemon.sh"
+}
+_intent_lock_hold() {   # <fake skill dir> <seconds> -> LOCK_PID, returns once the lock is held
+  local fake="$1" i
+  printf 'BEGIN EXCLUSIVE;\n.shell touch "%s/locked"\n.shell sleep %s\nCOMMIT;\n' "$fake" "$2" \
+    | sqlite3 "$fake/run/install.db" >/dev/null 2>&1 3>&- &
+  LOCK_PID=$!
+  for i in $(seq 1 50); do [ -f "$fake/locked" ] && return 0; sleep 0.1; done
+  return 1
+}
+
+@test "agmsg_install_restart_daemon: a record held by another writer for a moment is waited for, and agmsgd is started" {
+  local fns fake="$FAKE_HOME/fake-skill-held"
+  _intent_lock_fixture "$fake"
+  fns="$(_install_fns)"
+  _intent_lock_hold "$fake" 2
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait "$LOCK_PID" || true
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsgd is turned on; starting the updated version' <<<"$output"
+  grep -qx 'start --only-if-op-gen 5' "$fake/argv-log"
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "agmsg_install_restart_daemon: a record held past the wait says agmsgd was not checked, records it, and starts nothing" {
+  local fns fake="$FAKE_HOME/fake-skill-held-long"
+  _intent_lock_fixture "$fake"
+  fns="$(_install_fns)"
+  _intent_lock_hold "$fake" 8
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait "$LOCK_PID" || true
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsgd was not checked after the update: its record could not be read' <<<"$output"
+  grep -qF "$fake/scripts/agmsg daemon start" <<<"$output"
+  [ ! -f "$fake/argv-log" ]
+  [ -f "$fake/run/down/agmsgd.json" ]
+  grep -qF 'agmsgd was not checked after the update' "$fake/run/down/agmsgd.json"
+  grep -qF "$fake/scripts/agmsg' daemon start" "$fake/run/down/agmsgd.json"
+}
+
+@test "agmsg_install_restart_daemon: an intent that reads off stays silent and stays off" {
+  local fns fake="$FAKE_HOME/fake-skill-off"
+  _intent_lock_fixture "$fake"
+  sqlite3 "$fake/run/install.db" "UPDATE daemon_intent SET desired='off';"
+  fns="$(_install_fns)"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -f "$fake/argv-log" ]
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
 @test "agmsg_install_restart_daemon: a restart that hits lock contention is retried once; op_gen is reused unchanged (decision 11-04, S01/S14 scope ruling)" {
   local fns fake="$FAKE_HOME/fake-skill"
   mkdir -p "$fake/run" "$fake/scripts"

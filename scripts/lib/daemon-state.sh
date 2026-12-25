@@ -14,6 +14,10 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/instance-id.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/down-notice.sh"
 # shellcheck disable=SC1091
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/shquote.sh"
+_agmsg_ds_dir="${BASH_SOURCE[0]%/*}"; [ "$_agmsg_ds_dir" != "${BASH_SOURCE[0]}" ] || _agmsg_ds_dir=.
+# shellcheck source=daemon-intent.sh
+. "$_agmsg_ds_dir/daemon-intent.sh"
+unset _agmsg_ds_dir
 
 # The daemon's own liveness judgement for a recorded executor (the one
 # `agmsg daemon status` gives), taken through the node it runs on. Prints alive,
@@ -248,7 +252,8 @@ _agmsg_daemon_self_heal() {
   [ "${AGMSG_DAEMON_SELF_HEAL:-0}" != 1 ] || return 0
   [ -f "$_AGMSG_DAEMON_ROOT/scripts/daemon.sh" ] || return 0
   local gen
-  gen="$(sqlite3 -readonly "$_AGMSG_DAEMON_ROOT/run/install.db" 'SELECT op_gen FROM daemon_intent;' 2>/dev/null || true)"
+  # Not read (busy past the wait, or damaged) is not a generation: nothing is started on it.
+  gen="$(agmsg_daemon_intent_read "$_AGMSG_DAEMON_ROOT/run/install.db" 100 op_gen)" || return 0
   case "$gen" in ''|*[!0-9]*) return 0 ;; esac
   AGMSG_DAEMON_SELF_HEAL=1 bash "$_AGMSG_DAEMON_ROOT/scripts/daemon.sh" start --only-if-op-gen "$gen" \
     </dev/null >/dev/null 2>&1 3>&- 4>&- &
