@@ -431,6 +431,7 @@ for a in "\$@"; do sql="\$a"; done
 printf '%s' "\$sql" | tr '\n' ' ' >> "$2"
 printf '\n' >> "$2"
 case "\$sql" in
+  *"json_extract(json_set(json_object()"*) printf '1\n' ;;
   *"IS NOT NULL"*) printf '1\n' ;;    # readability guard: yes, sqlite can open it
   *)               printf '{}\n' ;;   # anything else: a harmless empty object
 esac
@@ -459,6 +460,39 @@ EOS
   # the old route is a state this module was actually in.
   [[ "$proj" == *"readfile('WINPATH>"*"roster.jsonl')"* ]]
   [[ "$proj" == *"readfile('WINPATH>"*"config.json')"* ]]
+}
+
+@test "roster journal: a quoted-path SQLite defect stops join before journaling the name (#1909)" {
+  bash "$SCRIPTS/join.sh" demo alice claude-code /tmp/a
+  local team_dir="$TEST_SKILL_DIR/teams/demo"
+  local config="$team_dir/config.json" journal="$team_dir/roster.jsonl"
+  local before real_sqlite bin
+  before="$(cat "$config")"
+  real_sqlite="$(command -v sqlite3)"
+  bin="$BATS_TEST_TMPDIR/old-sqlite-bin"
+  mkdir -p "$bin"
+  cat > "$bin/sqlite3" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    *"json_extract(json_set(json_object()"*) exit 0 ;;
+  esac
+done
+exec "$real_sqlite" "\$@"
+EOF
+  chmod +x "$bin/sqlite3"
+
+  run env PATH="$bin:$PATH" bash "$SCRIPTS/join.sh" demo bob claude-code /tmp/b
+  [ "$status" -ne 0 ]
+  grep -q 'quoted JSON object paths' <<<"$output"
+  grep -q 'refusing to project' <<<"$output"
+  [ "$(cat "$config")" = "$before" ]
+  [ "$(grep -c 'member_joined' "$journal")" -eq 1 ]
+
+  # A failed preflight must not burn the name: after removing the defective
+  # binary, the same join can proceed normally.
+  bash "$SCRIPTS/join.sh" demo bob claude-code /tmp/b
+  [ -n "$(config_field "$config" '$.agents.bob.member_id')" ]
 }
 
 @test "roster journal: a file sqlite cannot read is not answered as an empty roster (#669)" {

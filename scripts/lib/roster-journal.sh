@@ -216,6 +216,20 @@ EOF
   agmsg_write_atomic "$journal" "$lines"
 }
 
+# SQLite 3.26 keeps the quotes in a path label built with json_quote(), while
+# json_extract() looks up the unquoted key. Probe the round-trip rather than
+# relying on a version number: distributions backport JSON fixes selectively.
+agmsg_roster_require_json_paths() {
+  local probe
+  probe="$(agmsg_sqlite_mem "SELECT json_extract(json_set(json_object(), '\$.' || json_quote('probe'), 1), '\$.probe');" 2>/dev/null)"
+  if [ "$probe" = 1 ]; then
+    return 0
+  fi
+  echo "agmsg: sqlite3 cannot round-trip quoted JSON object paths used by the roster journal; SQLite 3.26 has this defect." >&2
+  echo "agmsg: upgrade sqlite3 or put a newer binary first in PATH; refusing to project a possibly empty roster." >&2
+  return 1
+}
+
 # Rebuild $.agents from the journal while preserving the machine-local value
 # (registrations and any compatibility fields) for the same member_id.
 #
@@ -229,6 +243,7 @@ agmsg_roster_project_config() {
   journal="$(agmsg_roster_journal_path "$team_dir")"
   [ -f "$journal" ] || return 0
   [ -f "$config" ] || return 1
+  agmsg_roster_require_json_paths || return 1
   # Readability is checked BEFORE the query, not after it comes back empty.
   #
   # Measured: with the journal unreadable and the config fine, this projection
