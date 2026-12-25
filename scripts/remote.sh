@@ -1083,6 +1083,39 @@ _remote_binding_lists_feature() {
   [ "$found" = "1" ]
 }
 
+# _remote_team_mode_sql_value <caps_escaped> <binding_cipher> -> a SQL-embeddable
+# value (quoted 'default'/'own', or the bare word null) for $.remote_binding.team_mode,
+# decided once, at the moment the binding is written (connect, adopt, or pull's
+# bootstrap-bind), and never re-derived at request time. <caps_escaped> is the
+# SQL-already-escaped capabilities/connect-response document (the same string
+# each writer already builds for the 'capabilities' field of the same json_object()).
+#
+# null (no field at all) when the server's own feature list does not name
+# team-mode-header -- a team connected to a server with no opinion on this sends
+# no header, and a team connected before this build has no field either, which
+# reads the same way: no header, no record (pm's rule). 'own' is exactly
+# REMOTE_DEVICE_E2EE's own test, restated against what is already on hand at
+# the writer: an age-v1 binding is an end-to-end team whether this connect typed
+# --e2ee or adopted one that already has a key, so the cipher profile already
+# written into this same object is the one place that test needs to be made
+# again -- never a second flag threaded in from each call site.
+_remote_team_mode_sql_value() {
+  local caps_escaped="$1" binding_cipher="$2" lists_feature
+  lists_feature="$(_remote_sql "SELECT CASE
+      WHEN json_type('$caps_escaped','\$.features')='array'
+      THEN (SELECT count(*) FROM json_each('$caps_escaped','\$.features') WHERE value='team-mode-header')
+      ELSE 0 END;" 2>/dev/null)" || lists_feature=0
+  if [ "$lists_feature" != "1" ]; then
+    printf 'null'
+    return 0
+  fi
+  if [ "$binding_cipher" = "age-v1" ]; then
+    printf "'own'"
+  else
+    printf "'default'"
+  fi
+}
+
 # _remote_device_pending_file <origin> <team> -> path of the saved approval for that
 # server and team. Keyed by both: an address approved by one server must never
 # be offered to another, and the data host need not be the host that approved.
@@ -2134,6 +2167,7 @@ _remote_write_binding() {
        'connected_at', '$(_agmsg_sqlesc "$connected_at")',
        'disconnected_at', null,
        'device_endpoint', $(_remote_device_endpoint_json "$endpoint" "$device_endpoint"),
+       'team_mode', $(_remote_team_mode_sql_value "$resp_escaped" "$binding_cipher"),
        'binding_revision',
          coalesce(json_extract('$cfg_escaped', '\$.remote_binding.binding_revision'), 0) + 1
      ));")
@@ -2984,6 +3018,7 @@ cmd_pull() {
        'connected_at', '$bind_at',
        'disconnected_at', null,
        'device_endpoint', $(_remote_device_endpoint_json "$endpoint" "$device_origin"),
+       'team_mode', $(_remote_team_mode_sql_value "$caps_escaped" "$binding_cipher"),
        'binding_revision',
          coalesce(json_extract('$escaped', '\$.remote_binding.binding_revision'), 0) + 1));")
   agmsg_write_atomic "$cfg" "$updated"
