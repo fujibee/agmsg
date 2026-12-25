@@ -555,6 +555,64 @@ SELECT count(*) FROM read_held;
   [ "$(sqlite3 "$db" "SELECT algo FROM sync_read_mark;")" = read-v3 ]
 }
 
+@test "read state: the schema step on an up-to-date store starts one sqlite3 and no tr" {
+  local db shim="$BATS_TEST_TMPDIR/shim" log="$BATS_TEST_TMPDIR/spawn.log"
+  _sqlite_sync_schema demo
+  db=$(agmsg_db_path demo)
+  mkdir -p "$shim"; : > "$log"
+  printf '#!/bin/sh\necho sqlite3 >> "%s"\nexec "%s" "$@"\n' "$log" "$(command -v sqlite3)" > "$shim/sqlite3"
+  printf '#!/bin/sh\necho tr >> "%s"\nexec "%s" "$@"\n' "$log" "$(command -v tr)" > "$shim/tr"
+  chmod +x "$shim/sqlite3" "$shim/tr"
+  PATH="$shim:$PATH" _sqlite_sync_read_dirty_schema "$db"
+  [ "$(grep -c '^sqlite3$' "$log")" = 1 ]
+  [ "$(grep -c '^tr$' "$log")" = 0 ]
+}
+
+# The mark table of the build that had no roster column, in the db of team demo.
+_old_mark_table() {
+  sqlite3 "$1" "DROP TABLE sync_read_mark;
+    CREATE TABLE sync_read_mark (
+      local_team TEXT NOT NULL, server_instance_id TEXT NOT NULL, remote_team_id TEXT NOT NULL,
+      protocol_version INTEGER NOT NULL, driver_generation TEXT NOT NULL, algo TEXT NOT NULL,
+      n INTEGER NOT NULL, n_low INTEGER NOT NULL, ctx TEXT NOT NULL, ctx_raw TEXT NOT NULL DEFAULT '',
+      runs INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation));"
+}
+
+@test "read state: two upgrades of the same store at once: the one whose ALTER finds the column already added still succeeds" {
+  local db
+  _sqlite_sync_schema demo
+  db=$(agmsg_db_path demo)
+  _old_mark_table "$db"
+  # the other process adds the column between this one's check and its ALTER
+  eval "$(declare -f agmsg_sqlite | sed '1s/agmsg_sqlite/_real_agmsg_sqlite/')"
+  agmsg_sqlite() {
+    case "$2" in
+      "ALTER TABLE sync_read_mark ADD COLUMN roster"*) _real_agmsg_sqlite "$1" "$2"; _real_agmsg_sqlite "$1" "$2" ;;
+      *) _real_agmsg_sqlite "$@" ;;
+    esac
+  }
+  run _sqlite_sync_read_dirty_schema "$db"
+  [ "$status" -eq 0 ]
+  [ "$(sqlite3 "$db" "SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';")" = 1 ]
+}
+
+@test "read state: an ALTER that fails with the column still missing is a failure of the schema step" {
+  local db
+  _sqlite_sync_schema demo
+  db=$(agmsg_db_path demo)
+  _old_mark_table "$db"
+  eval "$(declare -f agmsg_sqlite | sed '1s/agmsg_sqlite/_real_agmsg_sqlite/')"
+  agmsg_sqlite() {
+    case "$2" in
+      "ALTER TABLE sync_read_mark ADD COLUMN roster"*) return 1 ;;
+      *) _real_agmsg_sqlite "$@" ;;
+    esac
+  }
+  run _sqlite_sync_read_dirty_schema "$db"
+  [ "$status" -ne 0 ]
+}
+
 @test "read state: a pin that is not the member's own unread message is kept and reused after a message above the tip" {
   local seq page="" db held
   # nobody here is addressed, so no member has an unread message of their own; a failed row at 11 stops everyone

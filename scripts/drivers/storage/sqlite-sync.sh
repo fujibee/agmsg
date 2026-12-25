@@ -350,7 +350,8 @@ _sqlite_sync_jq() {
 # The triggers live in the store file, so an older install that writes to it raises them too. A
 # trigger is created only when it is missing, and it never changes what the write itself does.
 _sqlite_sync_read_dirty_schema() {
-  agmsg_sqlite "$1" "
+  local _roster_cols
+  _roster_cols="$(agmsg_sqlite "$1" "
     CREATE TABLE IF NOT EXISTS sync_read_dirty (
       local_team TEXT PRIMARY KEY,
       n INTEGER NOT NULL DEFAULT 0,
@@ -578,11 +579,21 @@ _sqlite_sync_read_dirty_schema() {
     CREATE TRIGGER IF NOT EXISTS sync_read_dirty_b_del AFTER DELETE ON sync_bindings
     BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
       ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
-  " >/dev/null 2>&1 || return $?
+    -- Read back by the check below, in this same call, so an up-to-date store costs no extra process.
+    SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';
+  " 2>/dev/null)" || return $?
+  _roster_cols="${_roster_cols//$'\r'/}"
+  _roster_cols="${_roster_cols##*$'\n'}"
   # A mark table made by the build that only had the idle skip has no roster column: add it, keeping
   # its rows (their algorithm tag no longer matches, so the next cycle works the answer out once).
-  if [ "$(agmsg_sqlite "$1" "SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';" 2>/dev/null | LC_ALL=C tr -d '\r')" = 0 ]; then
-    agmsg_sqlite "$1" "ALTER TABLE sync_read_mark ADD COLUMN roster TEXT NOT NULL DEFAULT '';" >/dev/null 2>&1 || return $?
+  if [ "$_roster_cols" = 0 ]; then
+    if ! agmsg_sqlite "$1" "ALTER TABLE sync_read_mark ADD COLUMN roster TEXT NOT NULL DEFAULT '';" >/dev/null 2>&1; then
+      # Two processes upgrading the same store at once: the loser's ALTER fails because the winner
+      # added the column. Look again before calling it a failure.
+      _roster_cols="$(agmsg_sqlite "$1" "SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';" 2>/dev/null)" || return 1
+      _roster_cols="${_roster_cols//$'\r'/}"
+      [ "$_roster_cols" = 1 ] || return 1
+    fi
   fi
 }
 
