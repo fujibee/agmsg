@@ -25,7 +25,7 @@
 // resolved by Node) against argv[1] (symlinks NOT resolved) silently does nothing, exit 0, on
 // any install reached through a linked directory. Moving the call out to a file nothing imports
 // removes the comparison instead of trying to get it right.
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { apiOriginOf, infoFor } from "./device-token.mjs";
 import { keyFileMaterial } from "./key-file.mjs";
@@ -125,14 +125,42 @@ export function openBrowser(url, { platform = process.platform, spawnFn = spawn 
   });
 }
 
+// POSIX only: before this head, running this entry directly (not through remote.sh -- the node
+// entry has no other caller in this tree, but it is internal, not unreachable) with no console
+// at all was refused the same way remote.sh now refuses before asking its own y/N. Moving the
+// y/N into bash dropped that check along with it. Restored here as cheaply as possible: an open
+// immediately followed by a close, no read, so the hang the rest of this PR removed cannot come
+// back through this path -- open()/close() do not block the way a read against an unanswered
+// console does. Not on win32: a hidden console opens fine there (CONIN$/CONOUT$ always succeed
+// when a console is attached at all, visible or not), so this check would never fire; the
+// Windows-side refusal, same as before, is remote.sh's own `read -t` against a console nobody
+// can see, which still bounds the wait.
+function hasControllingTtyPosix({ platform = process.platform, openTty = openSync } = {}) {
+  if (platform === "win32") return true;
+  let fd;
+  try {
+    fd = openTty("/dev/tty", "r+");
+  } catch {
+    return false;
+  }
+  closeSync(fd);
+  return true;
+}
+
 export async function main({
   request = requestUnbound, refuse: refuseFn = refuse, argv = process.argv.slice(2),
+  checkControllingTty = hasControllingTtyPosix,
 } = {}) {
   const args = argv;
   const printLink = args.includes("--print-link");
   const [teamConfigPath, keyFilePath] = args.filter((a) => a !== "--print-link");
   if (!teamConfigPath || !keyFilePath) {
     refuseFn("account new-lock needs the team's config and this device's key file");
+    return;
+  }
+
+  if (!checkControllingTty()) {
+    refuseFn("this needs a terminal to confirm; refusing before sending anything or opening a browser");
     return;
   }
 

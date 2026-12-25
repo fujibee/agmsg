@@ -4,10 +4,63 @@
 
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
-  openBrowser, openerArgvFor, pageUrlIsTrusted, postBrowserOutcomeMessage, resetUrlFor,
+  main, openBrowser, openerArgvFor, pageUrlIsTrusted, postBrowserOutcomeMessage, resetUrlFor,
 } from "../scripts/internal/account-key-new-lock-cli.mjs";
+
+test("main(): with no controlling terminal at all, refuses before any request -- restored after the y/N confirmation moved into remote.sh dropped this check along with it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-new-lock-tty-test-"));
+  const installDir = join(dir, "install");
+  mkdirSync(installDir, { recursive: true });
+  const teamConfigPath = join(dir, "config.json");
+  writeFileSync(teamConfigPath, JSON.stringify({ remote_binding: { endpoint: "https://api.agmsg.cloud", remote_team_id: "team_1" } }));
+  const previousInstallDir = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = installDir;
+  try {
+    const refusals = [];
+    await main({
+      argv: [teamConfigPath, join(dir, "agmsg-keys.json")],
+      checkControllingTty: () => false,
+      request: () => { throw new Error("must not be called"); },
+      refuse: (message) => refusals.push(message),
+    });
+    assert.equal(refusals.length, 1);
+    assert.match(refusals[0], /needs a terminal/u);
+  } finally {
+    if (previousInstallDir === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = previousInstallDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("main(): a real controlling terminal check goes on to the install-dir check, never refusing on its own on this platform", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-new-lock-tty-test-"));
+  const previousInstallDir = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  const previousSkillDir = process.env.SKILL_DIR;
+  delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+  delete process.env.SKILL_DIR;
+  try {
+    const refusals = [];
+    await main({
+      argv: [join(dir, "config.json"), join(dir, "agmsg-keys.json")],
+      checkControllingTty: () => true,
+      request: () => { throw new Error("must not be called"); },
+      refuse: (message) => refusals.push(message),
+    });
+    // Neither install-dir env var is set for this test -- it refuses at the NEXT check, proving
+    // checkControllingTty's true result let main() continue past it.
+    assert.equal(refusals.length, 1);
+    assert.match(refusals[0], /no install directory/u);
+  } finally {
+    if (previousInstallDir !== undefined) process.env.AGMSG_SYNC_CONNECTION_DIR = previousInstallDir;
+    if (previousSkillDir !== undefined) process.env.SKILL_DIR = previousSkillDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("resetUrlFor adds the fragment to the server's own page_url, request id percent-encoded", () => {
   const url = resetUrlFor("https://app.agmsg.cloud/reset", "req id/with?chars", "abc123_-");
