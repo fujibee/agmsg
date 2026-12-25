@@ -111,3 +111,45 @@ test("an engine stopped by SIGTERM while it holds the team config lock releases 
   assert.ok(!existsSync(join(dir, "teams", "sigteam", ".config.lock")), "the config lock was left behind");
   assert.ok(await until(() => !alive(sleeper)), "the driver group outlived the engine");
 });
+
+test("an engine that exits while a roster driver holds the team lock lets the driver finish and release it", { skip: !posix }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-lockdrv-"));
+  const teamDir = join(dir, "teams", "lockteam");
+  mkdirSync(teamDir, { recursive: true });
+  const ready = join(dir, "ready");
+  const done = join(dir, "done");
+  const lockLib = fileURLToPath(new URL("../scripts/lib/registry-lock.sh", import.meta.url));
+  // the driver stand-in takes the team lock the way the real one does, holds it for a moment, then releases it
+  const driver = `. '${lockLib}'; agmsg_lock_acquire '${teamDir}' || exit 1; : > '${ready}'; sleep 1.5; agmsg_lock_release; : > '${done}'`;
+  const harness = `
+    const m = await import(${JSON.stringify(module_)});
+    const call = m.runDriver({ args: ["-c", ${JSON.stringify(driver)}], label: "fixture", operation: "holds",
+      parse: () => null, input: [], team: "lockteam", holdsRegistryLock: true });
+    call.catch(() => {});
+    const { existsSync } = await import("node:fs");
+    while (!existsSync(${JSON.stringify(ready)})) await new Promise((r) => setTimeout(r, 20));
+    // the engine's SIGTERM handler ends in process.exit(143)
+    process.exit(143);`;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", harness], { timeout: 15000 });
+  assert.equal(run.status, 143, String(run.stderr));
+  assert.ok(await until(() => existsSync(done), 8000), "the driver was ended before it could release the lock");
+  assert.ok(!existsSync(join(teamDir, ".config.lock")), "the team lock was left behind");
+  assert.ok(!existsSync(join(teamDir, ".config.lock.holder")), "a holder record was left behind");
+});
+
+test("a driver that does not hold the team lock is still ended with the engine", { skip: !posix }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-lockdrv-"));
+  const pidFile = join(dir, "child.pid");
+  const harness = `
+    const m = await import(${JSON.stringify(module_)});
+    const call = m.runDriver({ args: ["-c", "sleep 60 & echo $! > '${pidFile}'; wait"], label: "fixture",
+      operation: "storage", parse: () => null, input: [], team: "t" });
+    call.catch(() => {});
+    const { existsSync } = await import("node:fs");
+    while (!existsSync(${JSON.stringify(pidFile)})) await new Promise((r) => setTimeout(r, 20));
+    process.exit(0);`;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", harness], { timeout: 15000 });
+  assert.equal(run.status, 0, String(run.stderr));
+  const sleeper = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(await until(() => !alive(sleeper)), "the storage driver's child outlived the engine");
+});
