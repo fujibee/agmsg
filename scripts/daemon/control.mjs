@@ -19,6 +19,14 @@ import { parseStrictJson } from "../internal/strict-jsonl.mjs";
 const MAX_FRAME_BYTES = 1024 * 1024;
 export const PROTOCOL_VERSION = 1;
 
+// A `handlers.requests[type]` handler returns this instead of a response
+// object to say "I will answer later, through `ctx.respond(obj)`, not by
+// returning" -- the `check`/`wait` shape where a response can depend on a
+// message arriving after the request itself. `Symbol.for` (not a bare
+// `Symbol()`) so a handler imported from a different copy of this module
+// (a test double, a future second entrypoint) still compares equal.
+export const PENDING = Symbol.for("agmsgd.pending");
+
 function writeLine(socket, obj) {
   const line = `${JSON.stringify(obj)}\n`;
   if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) {
@@ -89,18 +97,31 @@ function makeLineReader(onLine, onOverflow) {
 export function createControlServer(socketPath, handlers) {
   const server = createServer((socket) => {
     let helloSeen = false;
+    let isAgent = false;
     // Set the moment this connection sends its one response and calls
     // socket.end() (or is destroyed) -- every queued line after that point
     // must be a silent no-op. Writing (even an error) after end() throws
     // ERR_STREAM_WRITE_AFTER_END; discovered by a pipelined-second-request
     // test where that throw discarded the FIRST (real, already-sent-for)
-    // response along with the write it broke on.
+    // response along with the write it broke on. For an agent connection
+    // this instead becomes true once, when the socket itself actually
+    // closes -- there is no single "one response" moment to key it on.
     let closing = false;
     function finish(responseObj) {
       if (closing) return;
       closing = true;
       writeLine(socket, responseObj);
       socket.end();
+    }
+    // Registered by any PENDING agent request's ctx.onClose(fn); run once,
+    // in registration order, the moment this connection goes away -- a
+    // `wait` handler uses this to stop watching for new messages rather
+    // than resolve into a socket nobody is reading from any more.
+    const onConnectionClose = [];
+    function runConnectionCloseCallbacks() {
+      for (const fn of onConnectionClose.splice(0, onConnectionClose.length)) {
+        try { fn(); } catch { /* a close callback's own failure is not this socket's problem */ }
+      }
     }
 
     const reader = makeLineReader(
@@ -118,32 +139,93 @@ export function createControlServer(socketPath, handlers) {
             finish({ type: "error", reason: "protocol mismatch" });
             return;
           }
-          if (msg.role !== "control") {
+          // A role this build does not serve -- including "agent" against a
+          // build with no handlers.requests configured -- gets the SAME
+          // literal text an old agmsgd (which has never heard of "agent")
+          // already sends for any non-"control" role. A caller that treats
+          // "role must be control" as "this agmsgd predates agent support,
+          // fall back" reads both cases the same way, which is the point:
+          // from outside this socket, "too old to know the role" and "this
+          // build knows the role but was not given its handlers" look and
+          // should be handled identically.
+          if (msg.role === "control") {
+            isAgent = false;
+          } else if (msg.role === "agent" && handlers.requests) {
+            isAgent = true;
+          } else {
             finish({ type: "error", reason: "role must be control" });
             return;
           }
           helloSeen = true;
-          writeLine(socket, { type: "hello_ok" });
+          // An agent connection may be told what this agmsgd can do (handlers.agentFeatures), so a
+          // client built for an older agmsgd's limits and a newer one can both tell where they stand.
+          writeLine(socket, isAgent && handlers.agentFeatures ? { type: "hello_ok", ...handlers.agentFeatures } : { type: "hello_ok" });
           return;
         }
-        // Beta connections are one-shot -- exactly one request follows
-        // `hello`. `finish()` above guards against a SECOND queued line
-        // reaching this far at all (the `closing` check at the top of this
-        // function returns before this point once the first request has
-        // set `closing`), so there is no separate "already handled" branch
-        // to write here.
-        try {
-          if (msg?.type === "stop") {
-            finish({ type: "stop_ok", ...(await handlers.onStop()) });
-          } else if (msg?.type === "status") {
-            finish({ type: "status", ...(await handlers.onStatus()) });
-          } else if (msg?.type === "seats" && handlers.onSeats) {
-            finish({ type: "seats", ...(await handlers.onSeats()) });
-          } else {
-            finish({ type: "error", reason: `unknown request type: ${msg?.type}` });
+        if (!isAgent) {
+          // A control connection is one-shot -- exactly one request follows
+          // `hello`. `finish()` above guards against a SECOND queued line
+          // reaching this far at all (the `closing` check at the top of this
+          // function returns before this point once the first request has
+          // set `closing`), so there is no separate "already handled" branch
+          // to write here.
+          try {
+            if (msg?.type === "stop") {
+              finish({ type: "stop_ok", ...(await handlers.onStop()) });
+            } else if (msg?.type === "status") {
+              finish({ type: "status", ...(await handlers.onStatus()) });
+            } else if (msg?.type === "seats" && handlers.onSeats) {
+              finish({ type: "seats", ...(await handlers.onSeats()) });
+            } else {
+              finish({ type: "error", reason: `unknown request type: ${msg?.type}` });
+            }
+          } catch (error) {
+            finish({ type: "error", reason: error.message });
           }
+          return;
+        }
+        // An agent connection is NOT one-shot: it stays open across several
+        // requests (a session's `check`, later its `shown`, later another
+        // `check`), and closes only when the client ends it or the socket
+        // errors. Each request gets its own response, in the order the
+        // requests arrived (the line reader already serializes `onLine`
+        // calls -- see makeLineReader's comment -- so this handler's own
+        // `await` is what keeps a later request from being dispatched
+        // before an earlier one has either answered or gone PENDING).
+        const handler = handlers.requests[msg?.type];
+        if (!handler) {
+          writeLine(socket, { type: "error", reason: `unknown request type: ${msg?.type}` });
+          return;
+        }
+        let responded = false;
+        const ctx = {
+          get closed() { return closing; },
+          // Returns a deregister function so a handler whose own wait ends
+          // (answered, or superseded) can drop its callback immediately,
+          // rather than leaving it in this array for the rest of the
+          // connection's life -- a long-lived agent connection that runs
+          // many waits in turn would otherwise grow this unboundedly.
+          onClose: (fn) => {
+            onConnectionClose.push(fn);
+            return () => {
+              const at = onConnectionClose.indexOf(fn);
+              if (at !== -1) onConnectionClose.splice(at, 1);
+            };
+          },
+          respond: (obj) => {
+            if (responded || closing) return;
+            responded = true;
+            writeLine(socket, obj);
+          },
+        };
+        try {
+          const result = await handler(msg, ctx);
+          // PENDING: the handler calls ctx.respond(...) itself, later, from
+          // outside this line's own call stack (e.g. when a message arrives
+          // for a `wait`) -- nothing more to do on this line.
+          if (result !== PENDING) ctx.respond(result);
         } catch (error) {
-          finish({ type: "error", reason: error.message });
+          ctx.respond({ type: "error", reason: error.message });
         }
       },
       () => {
@@ -155,7 +237,13 @@ export function createControlServer(socketPath, handlers) {
     socket.on("error", () => {
       // A client that drops mid-frame is not this server's problem to
       // report anywhere -- there is no notice/seat state to reconcile in
-      // beta's one-shot model.
+      // beta's one-shot model. An agent connection's own PENDING handlers
+      // still get the close signal below, through "close" (Node fires it
+      // after "error" on the same socket).
+    });
+    socket.on("close", () => {
+      closing = true;
+      runConnectionCloseCallbacks();
     });
   });
 

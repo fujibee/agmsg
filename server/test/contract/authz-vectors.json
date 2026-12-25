@@ -1,0 +1,58 @@
+{
+  "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+  "sign_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "token": {
+    "audience": "https://sync.example.test",
+    "deviceId": "018f3f7e-0000-7000-8000-0000000000d1",
+    "nonce": "nonce-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "bytes": "agmsg-token-v1\nhttps://sync.example.test\n018f3f7e-0000-7000-8000-0000000000d1\nnonce-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "sig": "dyRtq3r9W51bo_n0XNFwL3u9SloPIxWqM9NUy1nOjja9gYXf4oIfy9QRFsGSChkiKDsrl5t1wsNWO78kwuUbBA"
+  },
+  "epoch": {
+    "teamId": "018f3f7e-0000-7000-8000-0000000000a1",
+    "epoch": 2,
+    "keyId": "epoch-key-2",
+    "snapshot": "{\"epoch_revision\":\"1\"}",
+    "snapshot_b64": "eyJlcG9jaF9yZXZpc2lvbiI6IjEifQ==",
+    "bytes": "agmsg-epoch-v1\n018f3f7e-0000-7000-8000-0000000000a1\n2\nepoch-key-2\n13e8dfbc586a45285f97ac9ed13a73aa8e7e8c00f206825ab308a25df4af7df5",
+    "sig": "3LY0waiAscESrUIuXXUF10EjzYUvPWBKYAZcT4KXHgUy4sqUUX4HF9daE3cr38cieZna2lgYsvIdwtP-h1MMAA"
+  },
+  "grant_add": {
+    "audience": "https://sync.example.test",
+    "deviceId": "018f3f7e-0000-7000-8000-0000000000d1",
+    "nonce": "nonce-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "teamIds": [
+      "018f3f7e-0000-7000-8000-0000000000b2",
+      "018f3f7e-0000-7000-8000-0000000000a1"
+    ],
+    "bytes": "agmsg-grant-add-v1\nhttps://sync.example.test\n018f3f7e-0000-7000-8000-0000000000d1\nnonce-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n018f3f7e-0000-7000-8000-0000000000a1,018f3f7e-0000-7000-8000-0000000000b2",
+    "sig": "GCeHeVlRQtk15UvcU0BP4SA3wBfEJLcRxV2KcuQ5bWBJ_vvzerfPx4CNtHKPj7_LtfWeFsLdqjV1IL-GmiEFDg"
+  },
+  "audience_cases": [
+    {
+      "input": "HTTPS://Sync.Example.test:443/path/",
+      "normalised": "https://sync.example.test"
+    },
+    {
+      "input": "http://127.0.0.1:8788",
+      "normalised": "http://127.0.0.1:8788"
+    },
+    {
+      "input": "http://Host.test:80",
+      "normalised": "http://host.test"
+    }
+  ],
+  "epoch_as_sent": {
+    "snapshot_text": "{\n  \"z\": {\n    \"b\": [\n      1,\n      2.5,\n      0,\n      1e+21,\n      1.5e-7,\n      100,\n      0.1\n    ],\n    \"a\": null\n  },\n  \"é\": \"naïve ☃ 日本語 😀\",\n  \"A\": true,\n  \"a\": \"line\\nbreak \\\"q\\\" \\\\ /\\u0007\",\n  \"n\": {\n    \"k\": {\n      \"y\": false,\n      \"x\": [\n        {\n          \"1\": 1,\n          \"2\": 2,\n          \"10\": 10\n        }\n      ]\n    }\n  }\n}",
+    "snapshot_b64": "ewogICJ6IjogewogICAgImIiOiBbCiAgICAgIDEsCiAgICAgIDIuNSwKICAgICAgMCwKICAgICAgMWUrMjEsCiAgICAgIDEuNWUtNywKICAgICAgMTAwLAogICAgICAwLjEKICAgIF0sCiAgICAiYSI6IG51bGwKICB9LAogICLDqSI6ICJuYcOvdmUg4piDIOaXpeacrOiqniDwn5iAIiwKICAiQSI6IHRydWUsCiAgImEiOiAibGluZVxuYnJlYWsgXCJxXCIgXFwgL1x1MDAwNyIsCiAgIm4iOiB7CiAgICAiayI6IHsKICAgICAgInkiOiBmYWxzZSwKICAgICAgIngiOiBbCiAgICAgICAgewogICAgICAgICAgIjEiOiAxLAogICAgICAgICAgIjIiOiAyLAogICAgICAgICAgIjEwIjogMTAKICAgICAgICB9CiAgICAgIF0KICAgIH0KICB9Cn0=",
+    "snapshot_sha256": "19539147a98283fe26acb678158536b851d6b534d5599a023d6ffee8f487621e",
+    "teamId": "018f3f7e-0000-7000-8000-0000000000a1",
+    "epoch": 3,
+    "keyId": "epoch-key-3",
+    "bytes": "agmsg-epoch-v1\n018f3f7e-0000-7000-8000-0000000000a1\n3\nepoch-key-3\n19539147a98283fe26acb678158536b851d6b534d5599a023d6ffee8f487621e",
+    "sig": "bXxGJAjoJiBBLBJ9EXMC5NL1uXeLLClB0hYBSJ8a2mfWI7zjBenO1im-uFRTTVBhcK3iaSEuag3YvOBHzDlvAw",
+    "canonical_text": "{\"A\":true,\"a\":\"line\\nbreak \\\"q\\\" \\\\ /\\u0007\",\"n\":{\"k\":{\"x\":[{\"1\":1,\"10\":10,\"2\":2}],\"y\":false}},\"z\":{\"a\":null,\"b\":[1,2.5,0,1e+21,1.5e-7,100,0.1]},\"é\":\"naïve ☃ 日本語 😀\"}",
+    "canonical_sha256": "57609dd94d01cf7cd469e5a3cd2b34035f965c3fd32fdc8bd4fdcb2d535b9a32",
+    "canonical_sig": "_RcWrlyyGqj549vGKS4ZcugeKFbjBxG6DxermC8j2MZUbKY9TvSjgJWT9ieZ_EHqKn6_hfPfDtXJaD-qPcRnDA"
+  }
+}

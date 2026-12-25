@@ -329,7 +329,9 @@ agmsg_role_session_mark_messaging_blocked() {   # <team> <agent> <reason> <expec
 
 _agmsg_role_session_mark_messaging_blocked_unlocked() {
   local team="$1" agent="$2" reason="$3" expect="${4:-}" path dir tmp line current=""
-  case "$reason" in ''|*[!a-z_]*) return 1 ;; esac
+  # An explicit character list, not a [!a-z_] range: ranges are
+  # locale-dependent (#2117).
+  case "$reason" in ''|*[!abcdefghijklmnopqrstuvwxyz_]*) return 1 ;; esac
   [ -n "$team" ] && [ -n "$agent" ] && [ -n "$expect" ] || return 1
   _agmsg_role_session_path_into "$team" "$agent"
   path="$_AGMSG_ROLE_SESSION_PATH"
@@ -649,7 +651,11 @@ agmsg_role_session_publish_messaging() {   # <team> <agent> <socket> <config_dir
 # check is "not ready".
 agmsg_claude_code_native_storage_ready() {
   local node_path
-  node_path="$(sqlite3 -readonly -cmd '.timeout 100' "${SKILL_DIR:-}/run/install.db" 'SELECT node_path FROM meta;' 2>/dev/null)" || return 1
+  if ! declare -F agmsg_sqlite_capture_ro >/dev/null 2>&1; then
+    # shellcheck disable=SC1091
+    . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/sqlite-output.sh"
+  fi
+  node_path="$(agmsg_sqlite_capture_ro "${SKILL_DIR:-}/run/install.db" -cmd '.timeout 100' 'SELECT node_path FROM meta;')" || return 1
   [ -n "$node_path" ] && [ -x "$node_path" ] || return 1
   "$node_path" "${SKILL_DIR:-}/scripts/daemon/channels/storage-gate.mjs" >/dev/null 2>&1
 }

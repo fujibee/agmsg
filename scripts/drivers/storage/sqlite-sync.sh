@@ -194,8 +194,9 @@ _sqlite_sync_require_jq_binary() {
   esac
   if ! command -v jq >/dev/null 2>&1; then
     # Not cached: jq showing up later (PATH fixed, disk back) must be re-probed,
-    # not stuck behind a stale "no".
-    _sqlite_sync_jq_binary_probe_error "jq was not found on PATH"
+    # not stuck behind a stale "no". Said as what it is -- jq is missing --
+    # not as a failed check of a jq feature, which is what this used to say.
+    echo "agmsg: jq is not installed; remote sync needs it to apply and send messages. Install jq (brew install jq, sudo apt install jq, or winget install jqlang.jq), then retry." >&2
     return 1
   fi
   # ONE jq INVOCATION. ONE ATTEMPT CLASSIFIED, NEVER TWO JUDGED AS IF THEY
@@ -335,15 +336,276 @@ _sqlite_sync_jq() {
 }
 
 # <team> is the storage selector, threaded from the contract that called us.
+# The change counter the read-state step compares instead of re-reading the whole history.
+#
+# sync_read_dirty holds, per team, two numbers that triggers in the STORE raise on every write the
+# frontier walk reads:
+#   n      any such write (a new row, a status or mapping update, a delete, a read mark moving);
+#   n_low  the writes that could LOWER a member's answer: an update or delete of a held row at or
+#          below the binding's transport cursor, a row that arrives there, a read cursor that moves
+#          back, an event removed. (The cleanup that removes an imported row whose identical
+#          mapping stays is not one: the sequence is held by the mapping before and after.) A new message above the cursor, a read mark moving forward and
+#          the cursor itself moving forward can only raise an answer or leave it, so they raise n
+#          only.
+# The triggers live in the store file, so an older install that writes to it raises them too. A
+# trigger is created only when it is missing, and it never changes what the write itself does.
+_sqlite_sync_read_dirty_schema() {
+  local _roster_cols
+  _roster_cols="$(agmsg_sqlite "$1" "
+    CREATE TABLE IF NOT EXISTS sync_read_dirty (
+      local_team TEXT PRIMARY KEY,
+      n INTEGER NOT NULL DEFAULT 0,
+      n_low INTEGER NOT NULL DEFAULT 0,
+      skips INTEGER NOT NULL DEFAULT 0
+    );
+    -- A member the frontier walk stopped at a first bad sequence, kept so a changed cycle need not walk
+    -- the history above that member's base again. One row per member; written in the same short write
+    -- as the answer and used only while the mark of that write is still current (see the read step).
+    CREATE TABLE IF NOT EXISTS sync_read_pin (
+      local_team TEXT NOT NULL,
+      server_instance_id TEXT NOT NULL,
+      remote_team_id TEXT NOT NULL,
+      protocol_version INTEGER NOT NULL,
+      driver_generation TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      bad INTEGER NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('own','global')),
+      msg_id TEXT,
+      local_position INTEGER,
+      PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,member_id)
+    );
+    CREATE TABLE IF NOT EXISTS sync_read_mark (
+      local_team TEXT NOT NULL,
+      server_instance_id TEXT NOT NULL,
+      remote_team_id TEXT NOT NULL,
+      protocol_version INTEGER NOT NULL,
+      driver_generation TEXT NOT NULL,
+      algo TEXT NOT NULL,
+      n INTEGER NOT NULL,
+      n_low INTEGER NOT NULL,
+      ctx TEXT NOT NULL,
+      ctx_raw TEXT NOT NULL DEFAULT '',
+      roster TEXT NOT NULL DEFAULT '',
+      runs INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation)
+    );
+    -- The range reads of the frontier step go through these, so the cost of a cycle follows the
+    -- span above the slowest member's base and not the length of the history. The expressions
+    -- are the ones the queries use, character for character.
+    CREATE INDEX IF NOT EXISTS sync_quarantine_seq_int ON sync_quarantine(
+      local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+      CAST(server_seq AS INTEGER));
+    CREATE INDEX IF NOT EXISTS sync_messages_seq_int ON sync_messages(
+      local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+      CAST(server_seq AS INTEGER)) WHERE server_seq IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS sync_read_aliases_null ON sync_read_aliases(
+      local_team,server_instance_id,remote_team_id,protocol_version,driver_generation)
+      WHERE server_seq IS NULL;
+    CREATE INDEX IF NOT EXISTS sync_read_aliases_seq ON sync_read_aliases(
+      local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,agent,
+      CAST(server_seq AS INTEGER)) WHERE server_seq IS NOT NULL;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_q_ins_low AFTER INSERT ON sync_quarantine
+    WHEN CAST(NEW.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=NEW.local_team AND b.server_instance_id=NEW.server_instance_id
+         AND b.remote_team_id=NEW.remote_team_id AND b.protocol_version=NEW.protocol_version
+         AND b.driver_generation=NEW.driver_generation),9223372036854775807)
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_q_ins AFTER INSERT ON sync_quarantine
+    WHEN CAST(NEW.server_seq AS INTEGER) > COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=NEW.local_team AND b.server_instance_id=NEW.server_instance_id
+         AND b.remote_team_id=NEW.remote_team_id AND b.protocol_version=NEW.protocol_version
+         AND b.driver_generation=NEW.driver_generation),9223372036854775807)
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_m_ins_low AFTER INSERT ON sync_messages
+    WHEN NEW.server_seq IS NOT NULL AND CAST(NEW.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=NEW.local_team AND b.server_instance_id=NEW.server_instance_id
+         AND b.remote_team_id=NEW.remote_team_id AND b.protocol_version=NEW.protocol_version
+         AND b.driver_generation=NEW.driver_generation),9223372036854775807)
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_m_ins AFTER INSERT ON sync_messages
+    WHEN NEW.server_seq IS NULL OR CAST(NEW.server_seq AS INTEGER) > COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=NEW.local_team AND b.server_instance_id=NEW.server_instance_id
+         AND b.remote_team_id=NEW.remote_team_id AND b.protocol_version=NEW.protocol_version
+         AND b.driver_generation=NEW.driver_generation),9223372036854775807)
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_q_upd_low AFTER UPDATE ON sync_quarantine
+    WHEN (NEW.server_seq IS NOT NULL AND CAST(NEW.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=NEW.local_team AND b.server_instance_id=NEW.server_instance_id
+         AND b.remote_team_id=NEW.remote_team_id AND b.protocol_version=NEW.protocol_version
+         AND b.driver_generation=NEW.driver_generation),9223372036854775807)) OR (OLD.server_seq IS NOT NULL AND CAST(OLD.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=OLD.local_team AND b.server_instance_id=OLD.server_instance_id
+         AND b.remote_team_id=OLD.remote_team_id AND b.protocol_version=OLD.protocol_version
+         AND b.driver_generation=OLD.driver_generation),9223372036854775807))
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_q_upd AFTER UPDATE ON sync_quarantine
+    WHEN NOT ((NEW.server_seq IS NOT NULL AND CAST(NEW.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=NEW.local_team AND b.server_instance_id=NEW.server_instance_id
+         AND b.remote_team_id=NEW.remote_team_id AND b.protocol_version=NEW.protocol_version
+         AND b.driver_generation=NEW.driver_generation),9223372036854775807)) OR (OLD.server_seq IS NOT NULL AND CAST(OLD.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=OLD.local_team AND b.server_instance_id=OLD.server_instance_id
+         AND b.remote_team_id=OLD.remote_team_id AND b.protocol_version=OLD.protocol_version
+         AND b.driver_generation=OLD.driver_generation),9223372036854775807)))
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_q_del_low AFTER DELETE ON sync_quarantine
+    WHEN NOT (OLD.status IN ('imported','reconciled') AND EXISTS(SELECT 1 FROM sync_messages m
+        WHERE m.server_instance_id=OLD.server_instance_id AND m.remote_team_id=OLD.remote_team_id
+          AND m.protocol_version=OLD.protocol_version AND m.wire_id=OLD.wire_id
+          AND m.server_seq=OLD.server_seq))
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_q_del AFTER DELETE ON sync_quarantine
+    WHEN OLD.status IN ('imported','reconciled') AND EXISTS(SELECT 1 FROM sync_messages m
+        WHERE m.server_instance_id=OLD.server_instance_id AND m.remote_team_id=OLD.remote_team_id
+          AND m.protocol_version=OLD.protocol_version AND m.wire_id=OLD.wire_id
+          AND m.server_seq=OLD.server_seq)
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_m_upd_low AFTER UPDATE ON sync_messages
+    WHEN (NEW.server_seq IS NOT NULL AND CAST(NEW.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=NEW.local_team AND b.server_instance_id=NEW.server_instance_id
+         AND b.remote_team_id=NEW.remote_team_id AND b.protocol_version=NEW.protocol_version
+         AND b.driver_generation=NEW.driver_generation),9223372036854775807)) OR (OLD.server_seq IS NOT NULL AND CAST(OLD.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=OLD.local_team AND b.server_instance_id=OLD.server_instance_id
+         AND b.remote_team_id=OLD.remote_team_id AND b.protocol_version=OLD.protocol_version
+         AND b.driver_generation=OLD.driver_generation),9223372036854775807))
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_m_upd AFTER UPDATE ON sync_messages
+    WHEN NOT ((NEW.server_seq IS NOT NULL AND CAST(NEW.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=NEW.local_team AND b.server_instance_id=NEW.server_instance_id
+         AND b.remote_team_id=NEW.remote_team_id AND b.protocol_version=NEW.protocol_version
+         AND b.driver_generation=NEW.driver_generation),9223372036854775807)) OR (OLD.server_seq IS NOT NULL AND CAST(OLD.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=OLD.local_team AND b.server_instance_id=OLD.server_instance_id
+         AND b.remote_team_id=OLD.remote_team_id AND b.protocol_version=OLD.protocol_version
+         AND b.driver_generation=OLD.driver_generation),9223372036854775807)))
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_m_del_low AFTER DELETE ON sync_messages
+    WHEN (OLD.server_seq IS NOT NULL AND CAST(OLD.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=OLD.local_team AND b.server_instance_id=OLD.server_instance_id
+         AND b.remote_team_id=OLD.remote_team_id AND b.protocol_version=OLD.protocol_version
+         AND b.driver_generation=OLD.driver_generation),9223372036854775807))
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_m_del AFTER DELETE ON sync_messages
+    WHEN NOT (OLD.server_seq IS NOT NULL AND CAST(OLD.server_seq AS INTEGER) <= COALESCE((SELECT CAST(b.transport_cursor AS INTEGER)
+        FROM sync_bindings b WHERE b.local_team=OLD.local_team AND b.server_instance_id=OLD.server_instance_id
+         AND b.remote_team_id=OLD.remote_team_id AND b.protocol_version=OLD.protocol_version
+         AND b.driver_generation=OLD.driver_generation),9223372036854775807))
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_e_read AFTER INSERT ON events WHEN NEW.type='message_read'
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_e_del AFTER DELETE ON events
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_c_ins AFTER INSERT ON read_cursors
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_c_upd_up AFTER UPDATE ON read_cursors
+    WHEN NEW.local_position > OLD.local_position AND NEW.team IS OLD.team AND NEW.agent IS OLD.agent
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_c_upd_low AFTER UPDATE ON read_cursors
+    WHEN NEW.local_position < OLD.local_position OR NEW.team IS NOT OLD.team OR NEW.agent IS NOT OLD.agent
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_c_moved AFTER UPDATE ON read_cursors
+    WHEN OLD.team IS NOT NEW.team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_q_moved AFTER UPDATE ON sync_quarantine
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_m_moved AFTER UPDATE ON sync_messages
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_b_moved AFTER UPDATE ON sync_bindings
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_ins AFTER INSERT ON sync_read_members
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_up AFTER UPDATE ON sync_read_members
+    WHEN CAST(NEW.remote_server_seq AS INTEGER) > CAST(OLD.remote_server_seq AS INTEGER) AND NEW.member_id IS OLD.member_id AND NEW.local_team IS OLD.local_team AND NEW.agent IS OLD.agent AND NEW.remote_agent IS OLD.remote_agent AND NEW.active IS OLD.active AND NEW.name_mismatch IS OLD.name_mismatch
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_upd AFTER UPDATE ON sync_read_members
+    WHEN NOT (CAST(NEW.remote_server_seq AS INTEGER) > CAST(OLD.remote_server_seq AS INTEGER) AND NEW.member_id IS OLD.member_id AND NEW.local_team IS OLD.local_team AND NEW.agent IS OLD.agent AND NEW.remote_agent IS OLD.remote_agent AND NEW.active IS OLD.active AND NEW.name_mismatch IS OLD.name_mismatch)
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_del AFTER DELETE ON sync_read_members
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rm_moved AFTER UPDATE ON sync_read_members
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rp_ins AFTER INSERT ON sync_read_prepared
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rp_upd AFTER UPDATE ON sync_read_prepared
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rp_del AFTER DELETE ON sync_read_prepared
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_rp_moved AFTER UPDATE ON sync_read_prepared
+    WHEN OLD.local_team IS NOT NEW.local_team
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_c_del AFTER DELETE ON read_cursors
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_b_up AFTER UPDATE OF transport_cursor ON sync_bindings
+    WHEN CAST(NEW.transport_cursor AS INTEGER) > CAST(OLD.transport_cursor AS INTEGER)
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,0)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_b_down AFTER UPDATE OF transport_cursor ON sync_bindings
+    WHEN CAST(NEW.transport_cursor AS INTEGER) < CAST(OLD.transport_cursor AS INTEGER)
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(NEW.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    CREATE TRIGGER IF NOT EXISTS sync_read_dirty_b_del AFTER DELETE ON sync_bindings
+    BEGIN INSERT INTO sync_read_dirty(local_team,n,n_low) VALUES(OLD.local_team,1,1)
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
+    -- Read back by the check below, in this same call, so an up-to-date store costs no extra process.
+    SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';
+  " 2>/dev/null)" || return $?
+  _roster_cols="${_roster_cols//$'\r'/}"
+  _roster_cols="${_roster_cols##*$'\n'}"
+  # A mark table made by the build that only had the idle skip has no roster column: add it, keeping
+  # its rows (their algorithm tag no longer matches, so the next cycle works the answer out once).
+  if [ "$_roster_cols" = 0 ]; then
+    if ! agmsg_sqlite "$1" "ALTER TABLE sync_read_mark ADD COLUMN roster TEXT NOT NULL DEFAULT '';" >/dev/null 2>&1; then
+      # Two processes upgrading the same store at once: the loser's ALTER fails because the winner
+      # added the column. Look again before calling it a failure.
+      _roster_cols="$(agmsg_sqlite "$1" "SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';" 2>/dev/null)" || return 1
+      _roster_cols="${_roster_cols//$'\r'/}"
+      [ "$_roster_cols" = 1 ] || return 1
+    fi
+  fi
+}
+
 _sqlite_sync_schema() {
   command -v jq >/dev/null 2>&1 || {
     echo "agmsg: Stage-1 sync requires jq" >&2
     return 10
   }
   storage_init "$1" >/dev/null || { _sqlite_sync_why; return 13; }
-  local db generation
+  local db generation members_cols
   db="$(_sqlite_db "$1")"
-  agmsg_sqlite "$db" "
+  members_cols="$(agmsg_sqlite "$db" "
     CREATE TABLE IF NOT EXISTS sync_store_metadata (
       singleton INTEGER PRIMARY KEY CHECK(singleton=1),
       generation TEXT NOT NULL UNIQUE
@@ -496,16 +758,27 @@ _sqlite_sync_schema() {
       PRIMARY KEY(local_team,server_instance_id,remote_team_id,
                   protocol_version,driver_generation,member_id)
     );
-  " >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
-  if ! agmsg_sqlite "$db" "PRAGMA table_info(sync_read_members);" | LC_ALL=C cut -d'|' -f2 |
-      grep -qx remote_agent; then
-    agmsg_sqlite "$db" "BEGIN IMMEDIATE;
+    -- Read back by the check below, in this same call, so an up-to-date store costs no extra process.
+    SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent';
+  " 2>/dev/null)" || { _sqlite_sync_why; return 13; }
+  members_cols="${members_cols//$'\r'/}"
+  members_cols="${members_cols##*$'\n'}"
+  _sqlite_sync_read_dirty_schema "$db" || { _sqlite_sync_why; return 13; }
+  if [ "$members_cols" = 0 ]; then
+    if ! agmsg_sqlite "$db" "BEGIN IMMEDIATE;
       ALTER TABLE sync_read_members ADD COLUMN remote_agent TEXT NOT NULL DEFAULT '';
       ALTER TABLE sync_read_members ADD COLUMN name_mismatch INTEGER NOT NULL DEFAULT 0
         CHECK(name_mismatch IN (0,1));
       ALTER TABLE sync_read_members ADD COLUMN blocked_reason TEXT;
       UPDATE sync_read_members SET remote_agent=agent;
-      COMMIT;" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
+      COMMIT;" >/dev/null 2>&1; then
+      # Two processes doing their first run at once: the loser's ALTER fails because the winner
+      # added the columns (the whole block then rolls back). Look again before calling it a failure.
+      members_cols="$(agmsg_sqlite "$db" "SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent';" 2>/dev/null)" ||
+        { _sqlite_sync_why; return 13; }
+      members_cols="${members_cols//$'\r'/}"
+      [ "$members_cols" = 1 ] || { _sqlite_sync_why; return 13; }
+    fi
   fi
   generation=$(agmsg_sqlite "$db" \
     "SELECT generation FROM sync_store_metadata WHERE singleton=1;" 2>/dev/null | LC_ALL=C tr -d '\r')
@@ -712,15 +985,213 @@ _sqlite_sync_rewind_to_legacy() {
              COALESCE((SELECT MIN(seq)-1 FROM events
                         WHERE type='message_sent' AND team='$tl' AND seq<0),
                       push_cursor))
-     WHERE local_team='$tl';" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
+     WHERE local_team='$tl'
+       AND NOT EXISTS (SELECT 1 FROM storage_metadata
+                        WHERE key='sync_start_after:'||server_instance_id||':'||
+                                  remote_team_id||':'||protocol_version);" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
 }
 
 _sqlite_sync_ensure_binding() {
-  local team="$1" server="$2" remote="$3" protocol="$4" generation="$5"
-  agmsg_sqlite "$(_sqlite_db "$team")" "INSERT OR IGNORE INTO sync_bindings
+  local team="$1" server="$2" remote="$3" protocol="$4" generation="$5" db tl
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  # Looked up first: an INSERT OR IGNORE that finds the row still asks for the writer lock, and a
+  # cycle that has nothing to write must not wait behind someone who has it.
+  [ "$(agmsg_sqlite "$db" "SELECT 1 FROM sync_bindings WHERE local_team='$tl'
+    AND server_instance_id='$server' AND remote_team_id='$remote' AND protocol_version=$protocol
+    AND driver_generation='$generation';" 2>/dev/null | LC_ALL=C tr -d '\r')" = 1 ] && return 0
+  agmsg_sqlite "$db" "INSERT OR IGNORE INTO sync_bindings
     (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation)
-    VALUES('$(_sqlite_lit "$team")','$server','$remote',$protocol,'$generation');" \
+    VALUES('$tl','$server','$remote',$protocol,'$generation');" \
     >/dev/null 2>&1
+}
+
+# The highest local message position this team holds, as a decimal (0 when it
+# has none). Read before a connection is approved, so that "start from now" can
+# mean "from the moment the command began" and not "from the moment the
+# approval arrived": a message written while the user is still approving is
+# newer than the command and is sent.
+storage_sync_history_position() {
+  local team="$1" db tl pos
+  _sqlite_sync_schema "$team" || return $?
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  pos="$(agmsg_sqlite "$db" "SELECT COALESCE(MAX(seq),0) FROM events
+          WHERE type='message_sent' AND team='$tl';" 2>/dev/null)" || { _sqlite_sync_why; return 13; }
+  case "$pos" in ''|*[!0-9-]*) _sqlite_sync_why; return 13 ;; esac
+  printf '%s\n' "$pos"
+}
+
+# How many messages the team holds on this machine (the ones a connect that starts from now leaves here).
+storage_sync_history_count() {
+  local team="$1" db tl n
+  _sqlite_sync_schema "$team" || return $?
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  n="$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM events WHERE type='message_sent' AND team='$tl';" 2>/dev/null)" || { _sqlite_sync_why; return 13; }
+  case "$n" in ''|*[!0-9]*) _sqlite_sync_why; return 13 ;; esac
+  printf '%s\n' "$n"
+}
+
+# Where this binding's local history begins, for `history --before`: the
+# transport cursor, the lowest server sequence this machine holds (pulled or
+# pushed, importable or quarantined) with the date it carries, and the lowest
+# sequence an earlier --before already fetched. A page of older history can land
+# only roster or key events, which are not stored as messages, so the held
+# minimum alone would not move and the next --before would ask for the same
+# page; the marker is what lets it walk back.
+storage_sync_history_bound() {
+  local team="$1" server="$2" remote="$3" protocol="$4" generation tl out key db tables empty
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  # Read only, and without the schema pass every writing operation makes: a store
+  # that was never synced has no history to report, and says so.
+  empty='{"type":"sync_history_bound","transport_cursor":"0","held_low":null,"held_low_at":null,"marker":null}'
+  db="$(_sqlite_db "$team")"
+  if [ ! -f "$db" ]; then printf '%s\n' "$empty"; return 0; fi
+  tables=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
+    ('sync_store_metadata','sync_bindings','sync_messages','sync_quarantine','events','storage_metadata');" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  if [ "$tables" != 6 ]; then printf '%s\n' "$empty"; return 0; fi
+  generation=$(agmsg_sqlite "$db" "SELECT generation FROM sync_store_metadata WHERE singleton=1;" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  [ -n "$generation" ] || { printf '%s\n' "$empty"; return 0; }
+  generation="$(_sqlite_lit "$generation")"
+  tl="$(_sqlite_lit "$team")"; key="sync_history_low:$server:$remote:$protocol"
+  out=$(_sqlite_data "$team" "SELECT json_object('type','sync_history_bound',
+      'transport_cursor',COALESCE((SELECT transport_cursor FROM sync_bindings
+         WHERE local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
+           AND protocol_version=$protocol AND driver_generation='$generation'),'0'),
+      'held_low',(SELECT CAST(MIN(CAST(q AS INTEGER)) AS TEXT) FROM (
+         SELECT server_seq AS q FROM sync_messages WHERE local_team='$tl'
+           AND server_instance_id='$server' AND remote_team_id='$remote' AND protocol_version=$protocol
+         UNION ALL
+         SELECT server_seq FROM sync_quarantine WHERE local_team='$tl'
+           AND server_instance_id='$server' AND remote_team_id='$remote' AND protocol_version=$protocol)),
+      'held_low_at',(SELECT x.at FROM (
+         SELECT CAST(m.server_seq AS INTEGER) AS q, e.at AS at FROM sync_messages m
+           JOIN events e ON e.id=m.local_id
+          WHERE m.local_team='$tl' AND m.server_instance_id='$server'
+            AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
+         UNION ALL
+         SELECT CAST(server_seq AS INTEGER), server_received_at FROM sync_quarantine
+          WHERE local_team='$tl' AND server_instance_id='$server'
+            AND remote_team_id='$remote' AND protocol_version=$protocol
+         ORDER BY 1 LIMIT 1) x),
+      'marker',(SELECT value FROM storage_metadata WHERE key='$key'));") || { _sqlite_sync_why; return 13; }
+  [ -n "$out" ] || { _sqlite_sync_why; return 13; }
+  printf '%s\n' "$out"
+}
+
+# The messages this machine holds for server sequences <from>..<through>, as the
+# same JSON rows storage_history prints (optionally only those to or from
+# <agent>), so a listing can show a page that history --before just fetched
+# whatever the usual window is. Read only.
+storage_sync_history_range() {
+  local team="$1" from="$2" through="$3" agent="${4:-}" tl al afilter=""
+  case "$from:$through" in *[!0-9:]*|:*|*:) _sqlite_sync_why; return 13 ;; esac
+  [ -f "$(_sqlite_db "$team")" ] || return 0
+  tl="$(_sqlite_lit "$team")"
+  if [ -n "$agent" ]; then al="$(_sqlite_lit "$agent")"; afilter="AND (e.to_agent='$al' OR e.from_agent='$al')"; fi
+  _sqlite_data "$team" "SELECT json_object('type','message_sent','id',e.id,'team',e.team,
+      'from',e.from_agent,'to',e.to_agent,'body',e.body,'at',e.at)
+    FROM sync_messages m JOIN events e ON e.id=m.local_id
+    WHERE m.local_team='$tl' AND e.type='message_sent' AND e.team='$tl' $afilter
+      AND CAST(m.server_seq AS INTEGER) BETWEEN $from AND $through
+    ORDER BY CAST(m.server_seq AS INTEGER);" || { _sqlite_sync_why; return 13; }
+}
+
+# How many local messages this binding has not got onto the server yet: the ones
+# its next push would send. Read only -- no schema is created or changed -- so a
+# status call can ask. Prints {"type":"sync_queued_count","queued":N}, or
+# "queued":null when the store or this binding does not exist yet (nothing has
+# synced, so there is no cursor to count from).
+storage_sync_queued_count() {
+  local team="$1" server="$2" remote="$3" protocol="$4" db tl generation count tables
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  if [ ! -f "$db" ]; then printf '%s\n' '{"type":"sync_queued_count","queued":null}'; return 0; fi
+  tables=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+    AND name IN ('sync_store_metadata','sync_bindings','sync_messages','events');" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  if [ "$tables" != 4 ]; then printf '%s\n' '{"type":"sync_queued_count","queued":null}'; return 0; fi
+  generation=$(agmsg_sqlite "$db" "SELECT generation FROM sync_store_metadata WHERE singleton=1;" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  [ -n "$generation" ] || { printf '%s\n' '{"type":"sync_queued_count","queued":null}'; return 0; }
+  count=$(agmsg_sqlite "$db" "SELECT CASE WHEN EXISTS(SELECT 1 FROM sync_bindings b
+      WHERE b.local_team='$tl' AND b.server_instance_id='$server' AND b.remote_team_id='$remote'
+        AND b.protocol_version=$protocol AND b.driver_generation='$(_sqlite_lit "$generation")')
+    THEN (SELECT COUNT(*) FROM events e
+      JOIN sync_bindings b ON b.local_team='$tl' AND b.server_instance_id='$server'
+       AND b.remote_team_id='$remote' AND b.protocol_version=$protocol
+       AND b.driver_generation='$(_sqlite_lit "$generation")'
+      LEFT JOIN sync_messages m ON m.local_team=b.local_team
+       AND m.server_instance_id=b.server_instance_id AND m.remote_team_id=b.remote_team_id
+       AND m.protocol_version=b.protocol_version AND m.driver_generation=b.driver_generation
+       AND m.local_position=e.seq
+      WHERE e.type='message_sent' AND e.team='$tl' AND e.seq>b.push_cursor AND m.server_seq IS NULL)
+    ELSE -1 END;" 2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  case "$count" in
+    -1) printf '%s\n' '{"type":"sync_queued_count","queued":null}' ;;
+    ''|*[!0-9]*) _sqlite_sync_why; return 13 ;;
+    *) printf '{"type":"sync_queued_count","queued":%s}\n' "$count" ;;
+  esac
+}
+
+# Whether one local message has been acknowledged by the server: prints "yes" when a
+# pushed row of it carries a server sequence, "no" otherwise. Read only. send.sh asks
+# this after a round trip that did not finish cleanly, so a message the server did take
+# is never reported as still queued (the round trip can fail on a later step, or another
+# process's round trip can carry it).
+storage_sync_message_on_server() {   # <team> <local id>
+  local team="$1" id="$2" db tl n
+  case "$id" in ''|*[!0-9A-Fa-f-]*) return 13 ;; esac
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  [ -f "$db" ] || { echo no; return 0; }
+  # No sync table yet means nothing of this store has reached a server: a plain "no".
+  # (Asked first: sqlite prepares a subquery on a missing table even under CASE.)
+  n=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sync_messages';" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  [ "$n" = 0 ] && { echo no; return 0; }
+  n=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_messages WHERE local_team='$tl'
+    AND local_id='$id' AND direction='push' AND server_seq IS NOT NULL;" 2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  case "$n" in ''|*[!0-9]*) return 13 ;; 0) echo no ;; *) echo yes ;; esac
+}
+
+# The server's own sequence number for one local message: prints it when a pushed row
+# of that id carries one, prints "none" when the server has not acknowledged it, and
+# returns 13 when the record could not be read. Read only. agmsgd's deliver answers
+# "delivered" from this and from nothing else.
+storage_sync_message_server_seq() {   # <team> <local id>
+  local team="$1" id="$2" db tl n seq
+  case "$id" in ''|*[!0-9A-Fa-f-]*) return 13 ;; esac
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  [ -f "$db" ] || { echo none; return 0; }
+  n=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sync_messages';" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  [ "$n" = 0 ] && { echo none; return 0; }
+  seq=$(agmsg_sqlite "$db" "SELECT COALESCE(MAX(CAST(server_seq AS INTEGER)),'none') FROM sync_messages WHERE local_team='$tl'
+    AND local_id='$id' AND direction='push' AND server_seq GLOB '[0-9]*';" 2>/dev/null | LC_ALL=C tr -d '\r') || return 13
+  case "$seq" in none) echo none ;; ''|*[!0-9]*) return 13 ;; *) echo "$seq" ;; esac
+}
+
+# Starts this binding's push after <position>: every local message at or before
+# it is left out of what this binding sends, and stays local. The position is
+# recorded under the binding so that the legacy-history rewind in prepare does
+# not lower the cursor back over it. Idempotent; a position can only be moved
+# forward, never back, because moving it back would resend what the caller
+# asked not to send.
+storage_sync_start_after() {
+  local team="$1" server="$2" remote="$3" protocol="$4" position="$5" generation db tl
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  case "$position" in ''|*[!0-9-]*|-|*?-*) _sqlite_sync_why; return 13 ;; esac
+  _sqlite_sync_schema "$team" || return $?
+  generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
+  _sqlite_sync_ensure_binding "$team" "$server" "$remote" "$protocol" "$generation" || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  agmsg_sqlite "$db" "
+    INSERT OR REPLACE INTO storage_metadata(key,value)
+      VALUES('sync_start_after:$server:$remote:$protocol','$position');
+    UPDATE sync_bindings SET push_cursor=MAX(push_cursor,$position)
+     WHERE local_team='$tl' AND server_instance_id='$server'
+       AND remote_team_id='$remote' AND protocol_version=$protocol
+       AND driver_generation='$generation';" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
 }
 
 # One line that changes whenever storage_sync_prepare_push could find something
@@ -774,43 +1245,62 @@ storage_sync_prepare_push() {
   # rides on. Placed before anything is reserved or written (raised in review).
   _sqlite_sync_require_jq_binary || return 10
 
-  local prepare generation db tl input_ok version cipher key_json key_id recipients max_blob allow_new
+  local prepare generation db tl version cipher key_json key_id recipients max_blob allow_new
   local skip_positions recheck_positions skip_filter="" skipped=0 skipped_csv=","
   local -a skip_lines
   prepare=$(cat)
-  input_ok=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r \
-    'select(.type=="sync_prepare" and (.envelope_v|type)=="number" and
-            (.cipher|type)=="string" and has("key_id") and
-            (.max_blob_bytes|type)=="number" and (.allow_new|type)=="boolean") | "ok"' 2>/dev/null)
-  [ "$input_ok" = ok ] || { _sqlite_sync_why; return 13; }
-  version=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.envelope_v')
-  cipher=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.cipher')
-  key_json=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -c '.key_id')
-  key_id=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.key_id // empty')
-  recipients=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -c '.recipients // []')
-  max_blob=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '.max_blob_bytes')
-  # allow_new, the positions the engine asked to leave out of this page (rows it
-  # already found unsendable) and the positions it asked to have looked at again
-  # whatever the page limit, come out of one jq as one line.
-  allow_new=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '[(if .allow_new then 1 else 0 end),
-    ((.skip_positions // []) | map(tostring) | join(",")),
-    ((.recheck_positions // []) | map(tostring) | join(","))] | join("|")')
+  # One jq reads the whole prepare record: it checks the shape, the cipher and
+  # key pairing and the recipient list, and prints one value per line (a line
+  # per value is safe: each is a number, a fixed token, a key id that matched
+  # the pattern below, or compact JSON). Nothing is printed for a record that
+  # does not pass, which is the same refusal as before.
+  local fields
+  fields=$(printf '%s\n' "$prepare" | _sqlite_sync_jq -r '
+    select(type=="object" and .type=="sync_prepare" and (.envelope_v|type)=="number" and
+           (.cipher|type)=="string" and has("key_id") and
+           (.max_blob_bytes|type)=="number" and (.allow_new|type)=="boolean")
+    | (.recipients // []) as $r
+    | (if .cipher=="none" then (.key_id==null and $r==[])
+       elif .cipher=="age-v1" then
+         ((.key_id|type)=="string" and (.key_id|test("[\r\n]")|not)
+          and (.key_id|test("^[a-z0-9][a-z0-9._-]{0,63}$"))
+          and ($r|type)=="array" and ($r|length)>=1 and ($r|length)<=256
+          and ($r|all(.[]; type=="string")))
+       else false end) as $ok
+    | select($ok)
+    | (.envelope_v|tostring), .cipher, (.key_id // ""), ($r|tojson), (.max_blob_bytes|tostring),
+      ([(if .allow_new then 1 else 0 end),
+        ((.skip_positions // []) | map(tostring) | join(",")),
+        ((.recheck_positions // []) | map(tostring) | join(","))] | join("|"))' 2>/dev/null) || true
+  [ -n "$fields" ] || { _sqlite_sync_why; return 13; }
+  { IFS= read -r version; IFS= read -r cipher; IFS= read -r key_id; IFS= read -r recipients
+    IFS= read -r max_blob; IFS= read -r allow_new; } <<EOF
+$fields
+EOF
+  if [ -n "$key_id" ]; then key_json="\"$key_id\""; else key_json=null; fi
   recheck_positions="${allow_new##*|}"; allow_new="${allow_new%|*}"
   skip_positions="${allow_new#*|}"; allow_new="${allow_new%%|*}"
-  local position_list
+  # Both lists are interpolated into SQL below, so each element stays a whitelisted
+  # integer. A local position may be negative: projected legacy history sits under
+  # the live space, and an unsendable legacy row comes back here as a skip or
+  # recheck position from the second cycle on. Empty elements (a leading,
+  # trailing or doubled comma) and a lone minus are refused.
+  local position_list position_rest position_item
   for position_list in "$skip_positions" "$recheck_positions"; do
-    case "$position_list" in ''|[0-9]*) ;; *) _sqlite_sync_why; return 13 ;; esac
-    case "$position_list" in *[!0-9,]*|*,|*,,*) _sqlite_sync_why; return 13 ;; esac
+    [ -n "$position_list" ] || continue
+    position_rest="$position_list,"
+    while [ -n "$position_rest" ]; do
+      position_item="${position_rest%%,*}"; position_rest="${position_rest#*,}"
+      case "$position_item" in
+        '' | '-') _sqlite_sync_why; return 13 ;;
+        -*) case "${position_item#-}" in
+              *[!0-9]*) _sqlite_sync_why; return 13 ;;
+            esac ;;
+        *[!0-9]*) _sqlite_sync_why; return 13 ;;
+      esac
+    done
   done
   [ "$version" = 1 ] || { _sqlite_sync_why; return 13; }
-  case "$cipher" in
-    none) [ "$key_json" = null ] && [ "$recipients" = '[]' ] || { _sqlite_sync_why; return 13; } ;;
-    age-v1)
-      printf '%s\n' "$key_id" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$' || { _sqlite_sync_why; return 13; }
-      [ "$(printf '%s\n' "$recipients" | _sqlite_sync_jq -r 'length >= 1 and length <= 256 and (all(.[]; type=="string"))')" = true ] || { _sqlite_sync_why; return 13; }
-      ;;
-    *) _sqlite_sync_why; return 13 ;;
-  esac
   case "$max_blob" in ''|*[!0-9]*) _sqlite_sync_why; return 13 ;; esac
 
   generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
@@ -1250,7 +1740,7 @@ storage_sync_apply_pull() {
   _sqlite_sync_schema "$team" || return $?
   local generation db tl sql_file line type final_cursor="" corrupt=0 outcome_ids=""
   local seq wire received v cipher key_id blob status policy local_rev reason kind
-  local from to body at body_hex local_id q line_next_after jq_ok
+  local from to body at body_hex local_id q line_next_after jq_ok history_low final_history_low=""
   local cipher_q blob_q key_id_q received_q policy_q local_rev_q reason_q
   local from_q to_q body_q at_q body_sql
   generation=$(_sqlite_sync_generation "$team"); db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
@@ -1297,7 +1787,8 @@ storage_sync_apply_pull() {
                  "envelope.v","envelope.cipher","envelope.key_id","envelope.blob",
                  "status","policy_revision","local_security_revision","reason",
                  "projection.kind","projection.from_agent","projection.to_agent",
-                 "projection.body","projection.created_at","projection.body_hex"];
+                 "projection.body","projection.created_at","projection.body_hex",
+                 "history_low"];
     # envelope.blob and envelope.cipher have NO `// ""` default, unlike the twelve
     # fields that do, and the value is `tostring`-ed below -- so on a message a
     # JSON null, an absent key, or a number was silently stored as the plausible-
@@ -1337,6 +1828,7 @@ storage_sync_apply_pull() {
        elif $name == "projection.to_agent"     then $r.projection.to_agent // ""
        elif $name == "projection.body"         then $r.projection.body // ""
        elif $name == "projection.body_hex"     then $r.projection.body_hex // ""
+       elif $name == "history_low"             then $r.history_low // ""
        else                                         $r.projection.created_at // ""
        end) | tostring;
     [ split("\n")[] | select(length > 0) ] as $lines
@@ -1380,7 +1872,7 @@ storage_sync_apply_pull() {
   while [ "$record_index" -lt "$page_count" ]; do
     record_index=$((record_index + 1))
     for field_name in type line_next_after seq wire received v cipher key_id blob \
-                      status policy local_rev reason kind from to body at body_hex; do
+                      status policy local_rev reason kind from to body at body_hex history_low; do
       if ! IFS= read -r -d '' "$field_name" <&3; then
         _sqlite_sync_apply_fail "record $record_index ended mid-frame at field $field_name"
         _sqlite_sync_why; return 13
@@ -1392,6 +1884,14 @@ storage_sync_apply_pull() {
       # line after the cursor line blank it.
       final_cursor="$line_next_after"
       case "$final_cursor" in ''|*[!0-9]*) _sqlite_sync_apply_fail; _sqlite_sync_why; return 13 ;; esac
+      # A page of older history says how far down it reached; it is recorded in
+      # this same transaction, so a page and its marker are written together or
+      # not at all.
+      case "$history_low" in
+        '') ;;
+        *[!0-9]*) _sqlite_sync_apply_fail; _sqlite_sync_why; return 13 ;;
+        *) final_history_low="$history_low" ;;
+      esac
       continue
     fi
     [ "$type" = sync_pull_message ] || { _sqlite_sync_apply_fail; _sqlite_sync_why; return 13; }
@@ -1608,10 +2108,17 @@ storage_sync_apply_pull() {
   exec 3<&-
   rm -f "$jq_err"; _AGMSG_SYNC_JQ_ERR=""
   [ -n "$final_cursor" ] || { _sqlite_sync_apply_fail; _sqlite_sync_why; return 13; }
-  printf "%s\n" "UPDATE sync_bindings SET transport_cursor='$final_cursor'
+  printf "%s\n" "UPDATE sync_bindings SET transport_cursor=CAST(
+      MAX(CAST(transport_cursor AS INTEGER),CAST('$final_cursor' AS INTEGER)) AS TEXT)
     WHERE local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
-      AND protocol_version=$protocol AND driver_generation='$generation';
-    COMMIT;" >> "$sql_file"
+      AND protocol_version=$protocol AND driver_generation='$generation';" >> "$sql_file"
+  if [ -n "$final_history_low" ]; then
+    printf "%s\n" "INSERT INTO storage_metadata(key,value)
+        VALUES('sync_history_low:$server:$remote:$protocol','$final_history_low')
+      ON CONFLICT(key) DO UPDATE SET value=CAST(
+        MIN(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT);" >> "$sql_file"
+  fi
+  printf "%s\n" "COMMIT;" >> "$sql_file"
   # -bail, for the reason the local write path already carries it: the CLI
   # reports a statement error and keeps going, so a failure partway through this
   # batch would still reach the sync mapping, the transport cursor and the
@@ -1791,6 +2298,42 @@ storage_sync_reprocess() {
      ORDER BY trailer,sequence_order,wire_id;"
 }
 
+# The three answers of the read-state step, read from what is stored: each member's frontier, the
+# reads the server has not seen yet, and the members that are blocked. Run after every cycle,
+# whether it worked the answer out or found it unchanged.
+_sqlite_sync_read_state_output() {
+  local team="$1" server="$2" remote="$3" protocol="$4" generation="$5" tl="$6"
+  _sqlite_data "$team" "SELECT json_object('type','sync_read_frontier','member_id',f.member_id,
+      'server_seq',f.server_seq) FROM sync_read_prepared f JOIN sync_read_members rm
+      ON rm.local_team=f.local_team AND rm.server_instance_id=f.server_instance_id
+     AND rm.remote_team_id=f.remote_team_id AND rm.protocol_version=f.protocol_version
+     AND rm.driver_generation=f.driver_generation AND rm.member_id=f.member_id
+     WHERE f.local_team='$tl' AND f.server_instance_id='$server' AND f.remote_team_id='$remote'
+      AND f.protocol_version=$protocol AND f.driver_generation='$generation'
+      AND rm.blocked_reason IS NULL ORDER BY f.member_id;
+    SELECT json_object('type','sync_read_exact','member_id',rm.member_id,'wire_id',x.wire_id)
+      FROM sync_read_aliases x JOIN sync_read_members rm
+        ON rm.local_team=x.local_team AND rm.server_instance_id=x.server_instance_id
+       AND rm.remote_team_id=x.remote_team_id AND rm.protocol_version=x.protocol_version
+       AND rm.driver_generation=x.driver_generation AND rm.agent=x.agent AND rm.active=1
+       AND rm.blocked_reason IS NULL
+      JOIN sync_read_prepared f ON f.local_team=rm.local_team
+       AND f.server_instance_id=rm.server_instance_id AND f.remote_team_id=rm.remote_team_id
+       AND f.protocol_version=rm.protocol_version AND f.driver_generation=rm.driver_generation
+       AND f.member_id=rm.member_id
+     WHERE x.local_team='$tl' AND x.server_instance_id='$server'
+       AND x.remote_team_id='$remote' AND x.protocol_version=$protocol
+       AND x.driver_generation='$generation' AND x.server_seq IS NOT NULL
+       AND CAST(x.server_seq AS INTEGER)>f.server_seq
+     ORDER BY rm.member_id,x.wire_id;"
+  _sqlite_data "$team" "SELECT json_object('type','sync_read_blocked','member_id',member_id,
+      'reason',CASE WHEN name_mismatch=1 THEN 'member-name-mismatch' ELSE blocked_reason END)
+      FROM sync_read_members WHERE local_team='$tl' AND server_instance_id='$server'
+       AND remote_team_id='$remote' AND protocol_version=$protocol
+       AND driver_generation='$generation' AND active=1
+       AND (name_mismatch=1 OR blocked_reason IS NOT NULL) ORDER BY member_id;"
+}
+
 # Derive the remote read frontier and exact wire exceptions from durable local
 # outcomes. The authenticated member roster/floor is supplied by the engine.
 storage_sync_prepare_read_state() {
@@ -1811,6 +2354,20 @@ storage_sync_prepare_read_state() {
   db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
   _sqlite_sync_ensure_binding "$team" "$server" "$remote" "$protocol" "$generation" || { _sqlite_sync_why; return 13; }
   context=$(cat)
+  # The same context as the one a stored answer was worked out for, and nothing changed in the
+  # store since: that context was checked then, so none of the per-member checks below need to run
+  # again (they start a process or two per member, every cycle).
+  local raw_lit pre
+  _sqlite_sync_lit_into "$context"; raw_lit="$_SQLITE_SYNC_LIT"
+  pre=$(_sqlite_data_stdin "$team" "SELECT 1 FROM sync_read_mark m
+    WHERE m.local_team='$tl' AND m.server_instance_id='$server' AND m.remote_team_id='$remote'
+      AND m.protocol_version=$protocol AND m.driver_generation='$generation' AND m.algo='read-v3'
+      AND m.ctx_raw='$raw_lit'
+      AND m.n=COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0);" 2>/dev/null) || pre=""
+  if [ "$pre" = 1 ]; then
+    _sqlite_sync_read_state_output "$team" "$server" "$remote" "$protocol" "$generation" "$tl"
+    return $?
+  fi
   [ "$(printf '%s\n' "$context" | _sqlite_sync_jq -r '
     select(.type=="sync_read_context" and (.min_available_seq|type)=="string" and
       (.current_seq|type)=="string" and (.members|type)=="array" and
@@ -1872,19 +2429,17 @@ EOF
   case "$floor:$current" in *[!0-9:]*) _sqlite_sync_why; return 13 ;; esac
   _sqlite_sync_decimal_le "$floor" "$current" &&
     _sqlite_sync_decimal_le "$current" 9223372036854775807 || { _sqlite_sync_why; return 13; }
-  members=$(printf '%s\n' "$context" | _sqlite_sync_jq -c '.members[]')
-  count=0
-  while IFS= read -r member; do
-    [ -n "$member" ] || continue
-    id=$(printf '%s\n' "$member" | _sqlite_sync_jq -r '.member_id')
-    name=$(printf '%s\n' "$member" | _sqlite_sync_jq -r '.name')
-    printf '%s\n' "$id" | grep -Eq \
-      '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' || { _sqlite_sync_why; return 13; }
-    values="${values}${values:+,}('$id','$(_sqlite_lit "$name")')"
-    count=$((count + 1))
-  done <<EOF
-$members
-EOF
+  # One jq call builds the whole VALUES list (it used to start two jq and a grep per member, every
+  # cycle). A member id that is not a UUIDv7 yields a marker no valid list contains. The program is
+  # in a variable for the bash 3.2 reason given above; a quote in a name is doubled as _sqlite_lit does.
+  local members_jq
+  members_jq='[.members[] | if (.member_id | test("\\A[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\z"))
+      then "(\u0027" + .member_id + "\u0027,\u0027" + (.name | gsub("\u0027"; "\u0027\u0027")) + "\u0027)"
+      else "\u0000INVALID" end] | (length | tostring) + "\u001f" + join(",")'
+  members=$(printf '%s\n' "$context" | _sqlite_sync_jq -r "$members_jq") || { _sqlite_sync_why; return 13; }
+  case "$members" in *INVALID*) _sqlite_sync_why; return 13 ;; esac
+  count="${members%%$'\x1f'*}"
+  values="${members#*$'\x1f'}"
   local_agents=$(printf '%s\n' "$context" | _sqlite_sync_jq -r '.local_agents[]')
   while IFS= read -r agent; do
     [ -n "$agent" ] || continue
@@ -1915,71 +2470,125 @@ EOF
     insert_local_agents="INSERT INTO local_read_agents VALUES $local_values;"
   fi
 
-  # Stdin, third of the same kind (#882): `$insert_members` carries one row per
-  # roster member and `$insert_local_agents` one per local agent.
-  _sqlite_exec_stdin "$db" "BEGIN IMMEDIATE;
+  # What this step reads and writes, and why it is split in two (the store-lock fix).
+  #
+  # It used to be ONE BEGIN IMMEDIATE ... COMMIT that rebuilt every member's frontier from the whole
+  # message history on every cycle, whether or not anything had changed: on a 500 MB store that held
+  # the writer lock for seconds and made every send wait out its busy timeout. Now:
+  #   1. Nothing changed since the mark was written (same context, same change counter, same
+  #      generation): the stored result is returned. No scan, no writer lock, no write.
+  #   2. Something changed: the frontiers are worked out in a READ transaction (a snapshot; sends and
+  #      pulls go on in parallel), and only the small result is written in a short BEGIN IMMEDIATE
+  #      that first checks that the change counter is still the one the snapshot saw.
+  #   3. A frontier is MAX(base, ...) where base is what the server already confirmed for that
+  #      member, and every condition that stops it is looked for only above base. So nothing at or
+  #      below the lowest base can change an answer, and the held set is built only above it: the
+  #      cost follows the span above the slowest member, not the length of the history.
+  # A lost check is worked out again once from a fresh snapshot; after a second loss the result of
+  # the third snapshot is written if nothing that could LOWER an answer changed in between (a
+  # change that can only raise one cannot make a stored frontier too high, and marks only rise);
+  # otherwise the cycle is skipped and said so. The long lock is never taken.
+  local algo="read-v3" skip="" attempt=1 mode=full errf="" cond="" rc=0 stamp
+  _sqlite_sync_lit_into "$floor|$current|$values|$local_values|$roster_values"
+  local ctx_lit="$_SQLITE_SYNC_LIT"
+  _sqlite_sync_lit_into "$roster_values"
+  local roster_lit="$_SQLITE_SYNC_LIT"
+  skip=$(_sqlite_data_stdin "$team" "SELECT 1 FROM sync_read_mark m
+    WHERE m.local_team='$tl' AND m.server_instance_id='$server' AND m.remote_team_id='$remote'
+      AND m.protocol_version=$protocol AND m.driver_generation='$generation' AND m.algo='$algo'
+      AND m.ctx='$ctx_lit'
+      AND m.n=COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0);") ||
+    { _sqlite_sync_why; return 13; }
+  if [ "$skip" != 1 ]; then
+    errf=$(mktemp "${TMPDIR:-/tmp}/agmsg-read-prepare-err.XXXXXX") || { _sqlite_sync_why; return 13; }
+    # A cycle that was skipped three times running is worked out once under the writer lock, like
+    # the step always did: a store whose changes never stop must still get an answer. The count is
+    # reset by any cycle that writes.
+    local skips read_begin read_mid
+    skips=$(_sqlite_data_stdin "$team" "SELECT COALESCE((SELECT skips FROM sync_read_dirty WHERE local_team='$tl'),0);" 2>/dev/null) || skips=0
+    case "$skips" in ''|*[!0-9]*) skips=0 ;; esac
+    [ "$skips" -lt 3 ] || mode=locked
+    while :; do
+      if [ "$mode" = locked ]; then
+        read_begin="BEGIN IMMEDIATE;"; read_mid=""
+      else
+        read_begin="BEGIN;"
+        read_mid="COMMIT;
+${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
+    -- The short write.
+    BEGIN IMMEDIATE;"
+      fi
+      # The check in the short write: the counter the snapshot saw, and the generation. The last
+      # attempt checks only the counter of changes that could lower an answer.
+      if [ "$mode" = low ]; then
+        cond="COALESCE((SELECT d.n_low FROM sync_read_dirty d WHERE d.local_team='$tl'),0)=wm.n_low"
+      else
+        cond="COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0)=wm.n"
+      fi
+      : > "$errf"
+      _sqlite_exec_stdin "$db" "$read_begin
     CREATE TEMP TABLE incoming_read_members(member_id TEXT UNIQUE,agent TEXT UNIQUE);
     CREATE TEMP TABLE local_read_agents(agent TEXT PRIMARY KEY);
     CREATE TEMP TABLE roster_read_seqs(server_seq INTEGER PRIMARY KEY);
     $insert_members
     $insert_local_agents
     $insert_roster_seqs
-    UPDATE sync_read_members SET active=0 WHERE local_team='$tl'
-      AND server_instance_id='$server' AND remote_team_id='$remote'
-      AND protocol_version=$protocol AND driver_generation='$generation';
-    INSERT INTO sync_read_members
-      (local_team,server_instance_id,remote_team_id,protocol_version,
-       driver_generation,member_id,agent,remote_agent,active,name_mismatch,
-       remote_server_seq,min_available_seq)
-    SELECT '$tl','$server','$remote',$protocol,'$generation',member_id,agent,agent,1,
-           CASE WHEN EXISTS(SELECT 1 FROM local_read_agents l WHERE l.agent=incoming_read_members.agent)
-                THEN 0 ELSE 1 END,
-           '$floor','$floor' FROM incoming_read_members WHERE 1
-    ON CONFLICT(local_team,server_instance_id,remote_team_id,protocol_version,
-                driver_generation,member_id) DO UPDATE SET
-      remote_agent=excluded.agent,active=1,
-      name_mismatch=CASE WHEN sync_read_members.agent=excluded.agent
-        AND EXISTS(SELECT 1 FROM local_read_agents l WHERE l.agent=excluded.agent)
-        THEN 0 ELSE 1 END,
-      remote_server_seq=CAST(MAX(CAST(sync_read_members.remote_server_seq AS INTEGER),$floor) AS TEXT),
-      min_available_seq=CAST(MAX(CAST(sync_read_members.min_available_seq AS INTEGER),$floor) AS TEXT);
-    INSERT OR IGNORE INTO sync_read_aliases
-      (local_team,server_instance_id,remote_team_id,protocol_version,
-       driver_generation,agent,local_id,wire_id,server_seq)
-    SELECT m.local_team,m.server_instance_id,m.remote_team_id,m.protocol_version,
-           m.driver_generation,e.to_agent,m.local_id,m.wire_id,m.server_seq
-      FROM sync_messages m JOIN events e ON e.seq=m.local_position
-     WHERE m.local_team='$tl' AND m.server_instance_id='$server'
-       AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
-       AND m.driver_generation='$generation' AND m.server_seq IS NOT NULL
-       AND EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
-         AND r.team=e.team AND r.agent=e.to_agent AND r.msg_id=e.id);
-    UPDATE sync_read_aliases AS x SET server_seq=(
-      SELECT m.server_seq FROM sync_messages m
-       WHERE m.local_team=x.local_team AND m.server_instance_id=x.server_instance_id
-         AND m.remote_team_id=x.remote_team_id AND m.protocol_version=x.protocol_version
-         AND m.driver_generation=x.driver_generation AND m.local_id=x.local_id
-         AND m.wire_id=x.wire_id)
-     WHERE x.local_team='$tl' AND x.server_instance_id='$server'
-       AND x.remote_team_id='$remote' AND x.protocol_version=$protocol
-       AND x.driver_generation='$generation' AND x.server_seq IS NULL;
-    DELETE FROM sync_read_prepared WHERE local_team='$tl'
-      AND server_instance_id='$server' AND remote_team_id='$remote'
-      AND protocol_version=$protocol AND driver_generation='$generation';
-    -- Every held sequence once, with what the frontier walk needs from it.
-    -- The walk used to run over this set once per member, so its cost was
-    -- members x messages, all inside this write transaction: 64 members over
-    -- 48,766 pulled messages held the store for ~8 s, past every other
-    -- writer's 5 s busy timeout. Now the set is built once and each member
-    -- reads it through indexed lookups and its own messages only.
+    -- The snapshot starts at the next statement and ends at the COMMIT below.
+    CREATE TEMP TABLE wm AS SELECT
+      COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0) AS n,
+      COALESCE((SELECT d.n_low FROM sync_read_dirty d WHERE d.local_team='$tl'),0) AS n_low,
+      (SELECT generation FROM sync_store_metadata WHERE singleton=1) AS gen;
+    -- Each member as it will stand after this call: the name it keeps, whether it still matches a
+    -- local agent, and the base the server already confirmed (never below the floor).
+    CREATE TEMP TABLE calc_members AS
+      SELECT i.member_id AS member_id, COALESCE(rm.agent,i.agent) AS agent,
+             CASE WHEN rm.member_id IS NOT NULL AND rm.agent<>i.agent THEN 1
+                  WHEN EXISTS(SELECT 1 FROM local_read_agents l WHERE l.agent=i.agent) THEN 0
+                  ELSE 1 END AS name_mismatch,
+             MAX(CAST(COALESCE(rm.remote_server_seq,'0') AS INTEGER),$floor) AS base
+        FROM incoming_read_members i LEFT JOIN sync_read_members rm
+          ON rm.local_team='$tl' AND rm.server_instance_id='$server' AND rm.remote_team_id='$remote'
+         AND rm.protocol_version=$protocol AND rm.driver_generation='$generation'
+         AND rm.member_id=i.member_id;
+    -- Pins that still stand. A pin is the first bad sequence of a member that cannot advance past it;
+    -- it is used only if (1) the mark of the write that stored it is still current for everything that
+    -- could add, move or remove a bad sequence at or below the tip (n_low, the same context roster),
+    -- (2) the member's confirmed base is still below it, (3) it is still at or below the tip and the
+    -- current sequence, and (4) for a member's own unread message, that message is still unread.
+    -- A row above the tip cannot change a bad sequence at or below it, a read can only remove one of
+    -- the own-unread kind, and (4) looks at exactly that.
+    CREATE TEMP TABLE pin_ok AS
+      SELECT p.member_id AS member_id,cm.agent AS agent,cm.base AS base,p.bad AS bad,p.kind AS kind,
+             p.msg_id AS msg_id,p.local_position AS local_position
+        FROM sync_read_pin p
+        JOIN calc_members cm ON cm.member_id=p.member_id AND cm.agent=p.agent AND cm.name_mismatch=0
+        JOIN sync_bindings b ON b.local_team=p.local_team AND b.server_instance_id=p.server_instance_id
+         AND b.remote_team_id=p.remote_team_id AND b.protocol_version=p.protocol_version
+         AND b.driver_generation=p.driver_generation
+       WHERE p.local_team='$tl' AND p.server_instance_id='$server' AND p.remote_team_id='$remote'
+         AND p.protocol_version=$protocol AND p.driver_generation='$generation'
+         AND EXISTS(SELECT 1 FROM sync_read_mark k WHERE k.local_team='$tl'
+               AND k.server_instance_id='$server' AND k.remote_team_id='$remote'
+               AND k.protocol_version=$protocol AND k.driver_generation='$generation'
+               AND k.algo='$algo' AND k.roster='$roster_lit'
+               AND k.n_low=(SELECT w.n_low FROM wm w))
+         AND p.bad>cm.base AND p.bad<=MIN(CAST(b.transport_cursor AS INTEGER),$current)
+         AND (p.kind='global' OR (
+               p.local_position>COALESCE((SELECT c.local_position FROM read_cursors c
+                  WHERE c.team='$tl' AND c.agent=cm.agent),0)
+               AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+                  AND r.team='$tl' AND r.agent=cm.agent AND r.msg_id=p.msg_id)));
+    -- The lowest base of a member that has to be walked. Nothing at or below it is read.
+    CREATE TEMP TABLE mb AS SELECT MIN(base) AS v FROM calc_members
+     WHERE name_mismatch=0 AND member_id NOT IN (SELECT member_id FROM pin_ok);
+    DELETE FROM roster_read_seqs WHERE server_seq <= COALESCE((SELECT v FROM mb),9223372036854775807);
+    -- Every held sequence above that base once, with what the frontier walk needs from it. The
+    -- comparisons on server_seq go through the expression indexes (see the schema above), so
+    -- the range is read from the index and the rest of the history is not touched.
     CREATE TEMP TABLE read_held(seq INTEGER NOT NULL,viol INTEGER NOT NULL,
       to_agent TEXT,local_position INTEGER,msg_id TEXT);
     INSERT INTO read_held(seq,viol,to_agent,local_position,msg_id)
     WITH held AS (
-      -- The sequence space this client is expected to hold (#968): every
-      -- message in quarantine, plus every sequence the roster driver applied
-      -- as a roster mutation. A roster sequence that also has a quarantine row
-      -- (the bootstrap path quarantines them) is one row here, flagged roster.
       SELECT q.local_team,q.server_instance_id,q.remote_team_id,q.protocol_version,
              q.driver_generation,CAST(q.server_seq AS INTEGER) AS seq,q.status,q.wire_id,
              EXISTS(SELECT 1 FROM roster_read_seqs r
@@ -1988,6 +2597,7 @@ EOF
        WHERE q.local_team='$tl' AND q.server_instance_id='$server'
          AND q.remote_team_id='$remote' AND q.protocol_version=$protocol
          AND q.driver_generation='$generation'
+         AND CAST(q.server_seq AS INTEGER) > (SELECT v FROM mb)
       UNION ALL
       SELECT '$tl','$server','$remote',$protocol,'$generation',r.server_seq,'imported',NULL,1
         FROM roster_read_seqs r
@@ -1997,19 +2607,7 @@ EOF
                            AND q.driver_generation='$generation'
                            AND q.server_seq=CAST(r.server_seq AS TEXT))
       UNION ALL
-      -- Both NOT EXISTS lookups above and below compare server_seq as the
-      -- stored TEXT, which is canonical: the sync engine validates every pull
-      -- sequence and push ack against /^(0|[1-9][0-9]*)$/ before this driver
-      -- writes it, unchanged since the first sync release. So they go through sync_quarantine's UNIQUE(...,server_seq) index. Wrapped in
-      -- CAST they could not, and each row scanned the team's whole quarantine:
-      -- messages x quarantine inside this write transaction, 548 s on a
-      -- 32,000-message store with half its quarantine swept, holding the store
-      -- so every send failed.
-      -- A message whose quarantine row the cleanup removed (#1966) is held by
-      -- its mapping: the cursor only passes a sequence in the same transaction
-      -- that quarantines it, and the cleanup removes only imported/reconciled
-      -- rows that have an identical mapping, so a mapping with a server
-      -- sequence at or below the cursor is the same fact the row was.
+      -- A message whose quarantine row the cleanup removed (#1966) is held by its mapping.
       SELECT m.local_team,m.server_instance_id,m.remote_team_id,m.protocol_version,
              m.driver_generation,CAST(m.server_seq AS INTEGER),
              CASE WHEN m.direction='pull' THEN 'imported' ELSE 'reconciled' END,m.wire_id,
@@ -2019,16 +2617,13 @@ EOF
        WHERE m.local_team='$tl' AND m.server_instance_id='$server'
          AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
          AND m.driver_generation='$generation' AND m.server_seq IS NOT NULL
+         AND CAST(m.server_seq AS INTEGER) > (SELECT v FROM mb)
          AND NOT EXISTS(SELECT 1 FROM sync_quarantine q
                          WHERE q.local_team='$tl' AND q.server_instance_id='$server'
                            AND q.remote_team_id='$remote' AND q.protocol_version=$protocol
                            AND q.driver_generation='$generation'
                            AND q.server_seq=m.server_seq)
     ), joined AS (
-      -- A roster sequence is accounted for by being a roster sequence: it has
-      -- no message mapping and never will. Everything else keeps the strict
-      -- reading -- a message sequence with no mapping, or missing from the
-      -- space entirely, is still a hole, so a lost message still pins.
       SELECT h.seq,
              CASE WHEN h.status NOT IN ('imported','reconciled')
                     OR (m.local_position IS NULL AND h.roster=0) THEN 1 ELSE 0 END AS viol,
@@ -2041,52 +2636,26 @@ EOF
     )
     SELECT seq,viol,to_agent,local_position,msg_id FROM joined;
     CREATE INDEX temp.read_held_agent ON read_held(to_agent,seq);
-    -- One row per distinct sequence: whether any row at it fails on its own,
-    -- and whether it is held twice (a duplicate shifts every later row number
-    -- in the per-member walk this replaces, which read as a hole at seq+1).
     CREATE TEMP TABLE read_seq(seq INTEGER PRIMARY KEY,viol INTEGER NOT NULL,dup INTEGER NOT NULL);
     INSERT INTO read_seq SELECT seq,MAX(viol),COUNT(*)>1 FROM read_held GROUP BY seq;
-    -- The first missing sequence after each held run. The largest sequence
-    -- (9223372036854775807, the bound current_seq is held to) has no next
-    -- one: seq+1 would overflow, and nothing above it can be within top.
     CREATE TEMP TABLE read_gap(seq INTEGER PRIMARY KEY);
     INSERT INTO read_gap SELECT s.seq+1 FROM read_seq s
      WHERE s.seq<9223372036854775807
        AND NOT EXISTS(SELECT 1 FROM read_seq n WHERE n.seq=s.seq+1);
-    INSERT INTO sync_read_prepared
-      (local_team,server_instance_id,remote_team_id,protocol_version,
-       driver_generation,member_id,server_seq)
-    WITH members AS (
-      SELECT rm.member_id,rm.agent,CAST(rm.remote_server_seq AS INTEGER) AS base,
+    CREATE TEMP TABLE calc_prepared(member_id TEXT PRIMARY KEY,server_seq TEXT NOT NULL);
+    CREATE TEMP TABLE calc_runs AS
+      SELECT cm.member_id AS member_id,cm.agent AS agent,cm.base AS base,
              CAST(b.transport_cursor AS INTEGER) AS tip,
-             MIN(CAST(b.transport_cursor AS INTEGER),$current) AS top
-        FROM sync_read_members rm JOIN sync_bindings b
-          ON b.local_team=rm.local_team AND b.server_instance_id=rm.server_instance_id
-         AND b.remote_team_id=rm.remote_team_id AND b.protocol_version=rm.protocol_version
-         AND b.driver_generation=rm.driver_generation
-       WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
-         AND rm.remote_team_id='$remote' AND rm.protocol_version=$protocol
-         AND rm.driver_generation='$generation' AND rm.active=1
-         AND rm.name_mismatch=0
-    ), runs AS (
-      -- hole is the first sequence after base that is not held, so
-      -- base+1..hole-1 is the unbroken run a member's frontier can cover.
-      -- It is NULL when the run reaches the largest sequence, which has no
-      -- next one in read_gap: the run then ends at top, never nowhere.
-      SELECT members.*,
-             CASE WHEN NOT EXISTS(SELECT 1 FROM read_seq s WHERE s.seq=members.base+1)
-                  THEN members.base+1
-                  ELSE (SELECT MIN(g.seq) FROM read_gap g WHERE g.seq>members.base+1) END AS hole
-        FROM members
-    ), bad AS (
-      -- The first sequence this member's frontier must stop before, or NULL.
-      -- Same reading as the per-member row walk it replaces:
-      --   - nothing held in (base, top] at all: base+1;
-      --   - a hole with something held above it, up to top: the hole;
-      --   - inside the run: a sequence that fails on its own, a duplicate
-      --     (as seq+1), or one of the member's own messages that is past its
-      --     read cursor and not marked read.
-      SELECT runs.member_id,(SELECT MIN(v) FROM (
+             MIN(CAST(b.transport_cursor AS INTEGER),$current) AS top,
+             CASE WHEN NOT EXISTS(SELECT 1 FROM read_seq s WHERE s.seq=cm.base+1)
+                  THEN cm.base+1
+                  ELSE (SELECT MIN(g.seq) FROM read_gap g WHERE g.seq>cm.base+1) END AS hole
+        FROM calc_members cm JOIN sync_bindings b
+          ON b.local_team='$tl' AND b.server_instance_id='$server' AND b.remote_team_id='$remote'
+         AND b.protocol_version=$protocol AND b.driver_generation='$generation'
+       WHERE cm.name_mismatch=0 AND cm.member_id NOT IN (SELECT member_id FROM pin_ok);
+    CREATE TEMP TABLE calc_bad AS
+      SELECT runs.member_id AS member_id,(SELECT MIN(v) FROM (
           SELECT runs.base+1 AS v
            WHERE NOT EXISTS(SELECT 1 FROM read_seq s
                              WHERE s.seq>runs.base AND s.seq<=runs.top)
@@ -2107,43 +2676,178 @@ EOF
              AND h.local_position>COALESCE((SELECT local_position FROM read_cursors c
                    WHERE c.team='$tl' AND c.agent=runs.agent),0)
              AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
-                   AND r.team='$tl' AND r.agent=runs.agent AND r.msg_id=h.msg_id))) AS seq
-        FROM runs
-    )
-    SELECT '$tl','$server','$remote',$protocol,'$generation',runs.member_id,
-      CAST(MAX(runs.base,MIN(runs.tip,$current,COALESCE(bad.seq-1,$current))) AS TEXT)
-      FROM runs JOIN bad ON bad.member_id=runs.member_id;
-    COMMIT;" >/dev/null || { _sqlite_sync_why; return 13; }
-
-  _sqlite_data "$team" "SELECT json_object('type','sync_read_frontier','member_id',f.member_id,
-      'server_seq',f.server_seq) FROM sync_read_prepared f JOIN sync_read_members rm
-      ON rm.local_team=f.local_team AND rm.server_instance_id=f.server_instance_id
-     AND rm.remote_team_id=f.remote_team_id AND rm.protocol_version=f.protocol_version
-     AND rm.driver_generation=f.driver_generation AND rm.member_id=f.member_id
-     WHERE f.local_team='$tl' AND f.server_instance_id='$server' AND f.remote_team_id='$remote'
-      AND f.protocol_version=$protocol AND f.driver_generation='$generation'
-      AND rm.blocked_reason IS NULL ORDER BY f.member_id;
-    SELECT json_object('type','sync_read_exact','member_id',rm.member_id,'wire_id',x.wire_id)
-      FROM sync_read_aliases x JOIN sync_read_members rm
-        ON rm.local_team=x.local_team AND rm.server_instance_id=x.server_instance_id
-       AND rm.remote_team_id=x.remote_team_id AND rm.protocol_version=x.protocol_version
-       AND rm.driver_generation=x.driver_generation AND rm.agent=x.agent AND rm.active=1
-       AND rm.blocked_reason IS NULL
-      JOIN sync_read_prepared f ON f.local_team=rm.local_team
-       AND f.server_instance_id=rm.server_instance_id AND f.remote_team_id=rm.remote_team_id
-       AND f.protocol_version=rm.protocol_version AND f.driver_generation=rm.driver_generation
-       AND f.member_id=rm.member_id
+                   AND r.team='$tl' AND r.agent=runs.agent AND r.msg_id=h.msg_id))) AS seq,
+             (SELECT MIN(h.seq) FROM read_held h
+               WHERE h.to_agent=runs.agent
+                 AND h.seq>runs.base AND h.seq<=MIN(runs.top,COALESCE(runs.hole-1,runs.top))
+                 AND h.local_position>COALESCE((SELECT local_position FROM read_cursors c
+                       WHERE c.team='$tl' AND c.agent=runs.agent),0)
+                 AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+                       AND r.team='$tl' AND r.agent=runs.agent AND r.msg_id=h.msg_id)) AS own,
+             NOT EXISTS(SELECT 1 FROM read_seq s WHERE s.seq>runs.base AND s.seq<=runs.top) AS norows
+        FROM calc_runs runs;
+    INSERT INTO calc_prepared
+      SELECT runs.member_id,
+             CAST(MAX(runs.base,MIN(runs.tip,$current,COALESCE(bad.seq-1,$current))) AS TEXT)
+        FROM calc_runs runs JOIN calc_bad bad ON bad.member_id=runs.member_id;
+    -- A pinned member stands at the sequence before its pin: the pin is above its base and at or
+    -- below the tip and the current sequence, so that is the value the walk would give.
+    INSERT INTO calc_prepared SELECT member_id,CAST(bad-1 AS TEXT) FROM pin_ok;
+    -- What to keep for the next cycle: members whose walk stopped at a bad sequence that counts
+    -- (not the case of nothing above the base yet, which a new row above the tip would end).
+    CREATE TEMP TABLE calc_pins AS
+      SELECT r.member_id AS member_id,r.agent AS agent,b.seq AS bad,
+             CASE WHEN b.seq=b.own THEN 'own' ELSE 'global' END AS kind,
+             MIN(h.msg_id) AS msg_id,MIN(h.local_position) AS local_position
+        FROM calc_runs r JOIN calc_bad b ON b.member_id=r.member_id
+        LEFT JOIN read_held h ON b.seq=b.own AND h.to_agent=r.agent AND h.seq=b.seq
+       WHERE b.seq IS NOT NULL AND b.norows=0 AND b.seq>r.base AND b.seq<=r.top
+       GROUP BY r.member_id
+      HAVING b.own IS NULL OR b.seq<>b.own OR MIN(h.msg_id) IS NOT NULL;
+    -- The reads this machine made of messages above that base, as the aliases the server is told
+    -- about; only those can ever be sent (a frontier is never below a base).
+    CREATE TEMP TABLE calc_aliases AS
+      SELECT m.local_team AS local_team,m.server_instance_id AS server_instance_id,
+             m.remote_team_id AS remote_team_id,m.protocol_version AS protocol_version,
+             m.driver_generation AS driver_generation,e.to_agent AS agent,m.local_id AS local_id,
+             m.wire_id AS wire_id,m.server_seq AS server_seq
+        FROM sync_messages m JOIN events e ON e.seq=m.local_position
+       WHERE m.local_team='$tl' AND m.server_instance_id='$server'
+         AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
+         AND m.driver_generation='$generation' AND m.server_seq IS NOT NULL
+         AND CAST(m.server_seq AS INTEGER) > COALESCE((SELECT v FROM mb),9223372036854775807)
+         AND EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+           AND r.team=e.team AND r.agent=e.to_agent AND r.msg_id=e.id)
+         AND NOT EXISTS(SELECT 1 FROM sync_read_aliases a
+           WHERE a.local_team=m.local_team AND a.server_instance_id=m.server_instance_id
+             AND a.remote_team_id=m.remote_team_id AND a.protocol_version=m.protocol_version
+             AND a.driver_generation=m.driver_generation AND a.agent=e.to_agent
+             AND a.local_id=m.local_id);
+    -- A pinned member is left out of the lowest base, but its own reads above ITS base are still told
+    -- to the server: they come from that agent's read events (an index lookup per read), not from
+    -- a walk of the messages above its base. A member that never reads has none.
+    INSERT INTO calc_aliases
+      SELECT m.local_team,m.server_instance_id,m.remote_team_id,m.protocol_version,
+             m.driver_generation,po.agent,m.local_id,m.wire_id,m.server_seq
+        FROM pin_ok po
+        JOIN events r ON r.type='message_read' AND r.team='$tl' AND r.agent=po.agent
+        JOIN events e ON e.id=r.msg_id AND e.team=r.team AND e.to_agent=po.agent
+        JOIN sync_messages m ON m.local_team='$tl' AND m.server_instance_id='$server'
+         AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
+         AND m.driver_generation='$generation' AND m.local_position=e.seq
+       WHERE m.server_seq IS NOT NULL AND CAST(m.server_seq AS INTEGER)>po.base
+         AND NOT EXISTS(SELECT 1 FROM sync_read_aliases a
+           WHERE a.local_team=m.local_team AND a.server_instance_id=m.server_instance_id
+             AND a.remote_team_id=m.remote_team_id AND a.protocol_version=m.protocol_version
+             AND a.driver_generation=m.driver_generation AND a.agent=po.agent
+             AND a.local_id=m.local_id);
+${AGMSG_TEST_READ_PREPARE_DURING:-}
+    $read_mid
+    CREATE TEMP TABLE sync_read_own AS SELECT
+      COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0) AS n,
+      COALESCE((SELECT d.n_low FROM sync_read_dirty d WHERE d.local_team='$tl'),0) AS n_low;
+    CREATE TEMP TABLE sync_read_recheck(ok INTEGER CONSTRAINT sync_read_recheck CHECK(ok=1));
+    INSERT INTO sync_read_recheck SELECT CASE WHEN $cond
+      AND (SELECT generation FROM sync_store_metadata WHERE singleton=1)=wm.gen THEN 1 ELSE 0 END FROM wm;
+    UPDATE sync_read_members SET active=0 WHERE local_team='$tl'
+      AND server_instance_id='$server' AND remote_team_id='$remote'
+      AND protocol_version=$protocol AND driver_generation='$generation' AND active=1
+      AND member_id NOT IN (SELECT member_id FROM incoming_read_members);
+    INSERT INTO sync_read_members
+      (local_team,server_instance_id,remote_team_id,protocol_version,
+       driver_generation,member_id,agent,remote_agent,active,name_mismatch,
+       remote_server_seq,min_available_seq)
+    SELECT '$tl','$server','$remote',$protocol,'$generation',i.member_id,i.agent,i.agent,1,
+           cm.name_mismatch,'$floor','$floor'
+      FROM incoming_read_members i JOIN calc_members cm ON cm.member_id=i.member_id
+     WHERE NOT EXISTS(SELECT 1 FROM sync_read_members x
+        WHERE x.local_team='$tl' AND x.server_instance_id='$server' AND x.remote_team_id='$remote'
+          AND x.protocol_version=$protocol AND x.driver_generation='$generation'
+          AND x.member_id=i.member_id AND x.active=1 AND x.remote_agent=i.agent
+          AND x.name_mismatch=cm.name_mismatch
+          AND CAST(x.remote_server_seq AS INTEGER)>=$floor
+          AND CAST(x.min_available_seq AS INTEGER)>=$floor)
+    ON CONFLICT(local_team,server_instance_id,remote_team_id,protocol_version,
+                driver_generation,member_id) DO UPDATE SET
+      remote_agent=excluded.agent,active=1,
+      name_mismatch=CASE WHEN sync_read_members.agent=excluded.agent
+        AND EXISTS(SELECT 1 FROM local_read_agents l WHERE l.agent=excluded.agent)
+        THEN 0 ELSE 1 END,
+      remote_server_seq=CAST(MAX(CAST(sync_read_members.remote_server_seq AS INTEGER),$floor) AS TEXT),
+      min_available_seq=CAST(MAX(CAST(sync_read_members.min_available_seq AS INTEGER),$floor) AS TEXT);
+    INSERT OR IGNORE INTO sync_read_aliases
+      (local_team,server_instance_id,remote_team_id,protocol_version,
+       driver_generation,agent,local_id,wire_id,server_seq)
+    SELECT local_team,server_instance_id,remote_team_id,protocol_version,
+           driver_generation,agent,local_id,wire_id,server_seq FROM calc_aliases;
+    UPDATE sync_read_aliases AS x SET server_seq=(
+      SELECT m.server_seq FROM sync_messages m
+       WHERE m.local_team=x.local_team AND m.server_instance_id=x.server_instance_id
+         AND m.remote_team_id=x.remote_team_id AND m.protocol_version=x.protocol_version
+         AND m.driver_generation=x.driver_generation AND m.local_id=x.local_id
+         AND m.wire_id=x.wire_id)
      WHERE x.local_team='$tl' AND x.server_instance_id='$server'
        AND x.remote_team_id='$remote' AND x.protocol_version=$protocol
-       AND x.driver_generation='$generation' AND x.server_seq IS NOT NULL
-       AND CAST(x.server_seq AS INTEGER)>f.server_seq
-     ORDER BY rm.member_id,x.wire_id;"
-  _sqlite_data "$team" "SELECT json_object('type','sync_read_blocked','member_id',member_id,
-      'reason',CASE WHEN name_mismatch=1 THEN 'member-name-mismatch' ELSE blocked_reason END)
-      FROM sync_read_members WHERE local_team='$tl' AND server_instance_id='$server'
-       AND remote_team_id='$remote' AND protocol_version=$protocol
-       AND driver_generation='$generation' AND active=1
-       AND (name_mismatch=1 OR blocked_reason IS NOT NULL) ORDER BY member_id;"
+       AND x.driver_generation='$generation' AND x.server_seq IS NULL;
+    DELETE FROM sync_read_prepared WHERE local_team='$tl'
+      AND server_instance_id='$server' AND remote_team_id='$remote'
+      AND protocol_version=$protocol AND driver_generation='$generation';
+    INSERT INTO sync_read_prepared
+      (local_team,server_instance_id,remote_team_id,protocol_version,
+       driver_generation,member_id,server_seq)
+    SELECT '$tl','$server','$remote',$protocol,'$generation',c.member_id,
+           CAST(MAX(CAST(c.server_seq AS INTEGER),COALESCE((SELECT CAST(x.remote_server_seq AS INTEGER)
+             FROM sync_read_members x WHERE x.local_team='$tl' AND x.server_instance_id='$server'
+              AND x.remote_team_id='$remote' AND x.protocol_version=$protocol
+              AND x.driver_generation='$generation' AND x.member_id=c.member_id),0)) AS TEXT)
+      FROM calc_prepared c;
+    DELETE FROM sync_read_pin WHERE local_team='$tl' AND server_instance_id='$server'
+      AND remote_team_id='$remote' AND protocol_version=$protocol AND driver_generation='$generation';
+    INSERT INTO sync_read_pin
+      (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+       member_id,agent,bad,kind,msg_id,local_position)
+    SELECT '$tl','$server','$remote',$protocol,'$generation',member_id,agent,bad,kind,msg_id,local_position
+      FROM calc_pins;
+    INSERT INTO sync_read_pin
+      (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+       member_id,agent,bad,kind,msg_id,local_position)
+    SELECT '$tl','$server','$remote',$protocol,'$generation',member_id,agent,bad,kind,msg_id,local_position
+      FROM pin_ok;
+    INSERT OR REPLACE INTO sync_read_mark
+      (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,
+       algo,n,n_low,ctx,ctx_raw,roster,runs)
+    SELECT '$tl','$server','$remote',$protocol,'$generation','$algo',
+           wm.n+(COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0)-o.n),
+           wm.n_low+(COALESCE((SELECT d.n_low FROM sync_read_dirty d WHERE d.local_team='$tl'),0)-o.n_low),
+           '$ctx_lit','$raw_lit','$roster_lit',
+           COALESCE((SELECT x.runs FROM sync_read_mark x WHERE x.local_team='$tl'
+             AND x.server_instance_id='$server' AND x.remote_team_id='$remote'
+             AND x.protocol_version=$protocol AND x.driver_generation='$generation'),0)+1 FROM wm, sync_read_own o;
+    UPDATE sync_read_dirty SET skips=0 WHERE local_team='$tl' AND skips<>0;
+    COMMIT;" >/dev/null 2>"$errf" && rc=0 || rc=$?
+      if [ "$rc" -eq 0 ]; then break; fi
+      if grep -q 'sync_read_recheck' "$errf" 2>/dev/null; then
+        # The check failed: the transaction wrote nothing. Work it out again from a fresh snapshot.
+        if [ "$attempt" -lt 3 ]; then
+          attempt=$((attempt + 1))
+          [ "$attempt" -lt 3 ] || mode=low
+          continue
+        fi
+        rm -f "$errf"
+        # Counted in its own tiny write (no scan), so a run of skipped cycles ends in a locked one.
+        _sqlite_data_stdin "$team" "INSERT INTO sync_read_dirty(local_team,n,n_low,skips) VALUES('$tl',0,0,1)
+          ON CONFLICT(local_team) DO UPDATE SET skips=skips+1;" >/dev/null 2>&1 || true
+        printf '{"type":"sync_read_skipped","reason":"changed-while-preparing"}\n'
+        return 0
+      fi
+      cat "$errf" >&2
+      rm -f "$errf"
+      _sqlite_sync_why; return 13
+    done
+    rm -f "$errf"
+  fi
+
+  _sqlite_sync_read_state_output "$team" "$server" "$remote" "$protocol" "$generation" "$tl"
 }
 
 # Persist a server-declared exact-set limit for one member. Prepared local facts
@@ -2266,7 +2970,10 @@ storage_sync_apply_read_state() {
           CAST(MAX(CAST(remote_server_seq AS INTEGER),$seq) AS TEXT)
           WHERE local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
             AND protocol_version=$protocol AND driver_generation='$generation'
-            AND member_id='$member' AND active=1;" >> "$sql_file"
+            AND member_id='$member' AND active=1 AND CAST(remote_server_seq AS INTEGER)<$seq;
+        -- A base that really moved changes what the frontier step starts from: it can only rise.
+        INSERT INTO sync_read_dirty(local_team,n,n_low) SELECT '$tl',1,0 WHERE changes()>0
+          ON CONFLICT(local_team) DO UPDATE SET n=n+1;" >> "$sql_file"
         ;;
       sync_read_exact)
         [ -n "$current" ] || { rm -f "$sql_file"; _sqlite_sync_why; return 13; }
@@ -2301,7 +3008,10 @@ storage_sync_apply_read_state() {
       min_available_seq=CAST(MAX(CAST(min_available_seq AS INTEGER),$floor) AS TEXT),
       remote_server_seq=CAST(MAX(CAST(remote_server_seq AS INTEGER),$floor) AS TEXT)
      WHERE local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
-       AND protocol_version=$protocol AND driver_generation='$generation' AND active=1;
+       AND protocol_version=$protocol AND driver_generation='$generation' AND active=1
+       AND (CAST(min_available_seq AS INTEGER)<$floor OR CAST(remote_server_seq AS INTEGER)<$floor);
+    INSERT INTO sync_read_dirty(local_team,n,n_low) SELECT '$tl',1,0 WHERE changes()>0
+      ON CONFLICT(local_team) DO UPDATE SET n=n+1;
     INSERT INTO events(type,id,team,agent,msg_id,at)
     SELECT 'message_read',lower(hex(randomblob(4)))||'-'||lower(hex(randomblob(2)))||
            '-7'||substr(lower(hex(randomblob(2))),2)||'-8'||substr(lower(hex(randomblob(2))),2)||

@@ -130,6 +130,9 @@ export const readStateSyncSchema = z
             member_id: uuidV7Schema,
             server_seq: sequenceSchema,
             exact_wire_ids: z.array(uuidV4Schema).max(1000),
+            // The holder counter the client stamped when it queued this mark.
+            // Read only where a read-mark guard is configured; otherwise ignored.
+            holder_counter: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
           })
           .strict()
           .refine(
@@ -140,6 +143,11 @@ export const readStateSyncSchema = z
       .max(1000),
     page_after: z.union([readFrontierKeySchema, readExactKeySchema]).nullable(),
     page_limit: z.number().int().min(1).max(1000),
+    // Also answer for member ids that have read state but no members row:
+    // members who joined after the team was registered. Opt-in, because a
+    // client that does not ask cannot apply read state for a member it was
+    // never told about. Offered as the "unlisted-member-read-state" feature.
+    include_unlisted_members: z.boolean().optional(),
   })
   .strict()
   .superRefine((value, context) => {
@@ -207,6 +215,21 @@ export const connectSchema = z
   });
 
 export type ConnectInput = z.infer<typeof connectSchema>;
+
+// POST /v1/roster-snapshot. The server never reads inside `blob` -- it is
+// sealed by the client the same way a message is -- so there is nothing here
+// to validate beyond shape and size. `epoch` travels in the clear alongside
+// the seal: a new machine needs to know which key epoch to fetch before it
+// can open the blob at all.
+export const rosterSnapshotSchema = z
+  .object({
+    sequence: sequenceSchema,
+    epoch: z.number().int().min(0).max(0xffff_ffff),
+    blob: z.string().refine(canonicalBlob),
+  })
+  .strict();
+
+export type RosterSnapshotInput = z.infer<typeof rosterSnapshotSchema>;
 
 function u32(value: number): Buffer {
   const buffer = Buffer.allocUnsafe(4);

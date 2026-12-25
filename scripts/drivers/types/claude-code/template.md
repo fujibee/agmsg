@@ -142,3 +142,7 @@ If argument is "delivery" (or its alias "mode") with nothing after it, run `~/.a
 
 For `delivery agmsgd|monitor|turn|both|off` (and the same values after the alias `mode`), run `~/.agents/skills/__SKILL_NAME__/scripts/agmsg delivery <value> --type __AGENT_TYPE__ --project "$(pwd)"` and follow its `AGMSG-DIRECTIVE` block. `agmsgd` runs `daemon enable` and records the choice (no Monitor fallback); the other values are exactly `delivery.sh set <value>`. `monitor` is always shown as `monitor (legacy)` on the choice screen, but its value stays `monitor`. Legacy `hook on` maps to `turn`; `hook off` maps to `off`.
 <!-- /agmsg:slot mode -->
+
+<!-- agmsg:slot always-on -->
+Claude Code on a claude-code-remote host (Claude Duet): `host-setup.sh` in step 5 does the host steps and prints the per-turn line for `CLAUDE.md` (it also brings agmsg back after a rebuild) and the setup script to show the user.
+<!-- /agmsg:slot always-on -->

@@ -18,7 +18,11 @@
 #                    brings members back with none. A member registered anywhere
 #                    on this machine, of any type, is left alone: acting as it
 #                    from another project or another CLI proves nothing about
-#                    being that seat here.
+#                    being that seat here. One deliberate exception, on a Claude
+#                    Code remote (Duet) container only: actas-claim registers a
+#                    restored claude-code member at the new project path
+#                    (agmsg_duet_reregister in lib/duet-life.sh), because there
+#                    the container is the one agent and only its path changed.
 #   2. project hook  this install delivers to the project through agmsgd (no
 #                    other mode chosen) and the type's own session hook is
 #                    missing: delivery.sh set installs it, the same call

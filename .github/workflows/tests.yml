@@ -1718,6 +1718,9 @@ jobs:
       - name: No unguarded environment read
         run: .github/scripts/check-unguarded-env-reads.sh
 
+      - name: No case in a command substitution that bash 3.2 cannot parse
+        run: .github/scripts/check-bash32-case-in-substitution.sh
+
   private-names:
     name: internal names
     runs-on: ubuntu-latest

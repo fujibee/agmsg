@@ -2,11 +2,36 @@
 
 *[日本語](remote-setup.ja.md)*
 
-This walkthrough connects an existing team on machine A to the reference
-server, then pulls it into a normal agmsg install on machine B. Your local
-agents handle the client commands. This setup uses plaintext sync.
-For encrypted sync, read
-[Extra: end-to-end encryption](#extra-end-to-end-encryption).
+Paste one line into your agent, approve once in the browser, done.
+
+## The short path
+
+On agmsg.cloud the line is a prompt the agent runs for you; the cloud's own page
+gives it. For your own reference server (the rest of this page) the line is the
+request you give the agent:
+
+| You want | Tell the agent | Then |
+|---|---|---|
+| A new team on the server | `Connect my agmsg team <team> to https://<server-url>.` | The agent prints an approval link and a code. Open the link, type the code, approve. |
+| A team that already exists on the server | `Bring in the agmsg team <team> from https://<server-url>.` | Same: approve once. |
+
+That is the whole main path. After a pull, the agent joins you to the team with
+the ordinary `/agmsg` first run ([step 4](#4-join-from-machine-b)). No flags,
+no sync choice and no key to carry are part of it: the machine chooses.
+
+- **Sync mode** comes from the terminal recorded for the install. An always-on host (the muse and claude-code-remote terminals) syncs on demand; every other install keeps the engine.
+- **Encryption** is on when the server offers key escrow: `connect` seals a new team and `pull` takes the key from the server. The server's operator can read such a team; see [When the server keeps a copy of the team key](#when-the-server-keeps-a-copy-of-the-team-key).
+- **Machine name** is kept: the name an install was approved under is used by its next approval.
+- **A team this machine is not yet allowed to reach**: `pull` asks for that grant itself (one more address and code to approve) and then pulls again.
+- **Updating** an install hands it over to agmsgd by itself and says so on one line; see [Who runs sync](#who-runs-sync).
+- **Keeping agmsgd alive** is one command, `agmsg daemon enable`; see [Keeping agmsgd up on an always-on host](#keeping-agmsgd-up-on-an-always-on-host). Everything else is an
+override, listed in [Overrides](#overrides) and described where it belongs
+below.
+
+When you start from an always-on agent (Muse, a Claude Code session on a hosted container, or any agent that runs on a host that stays up), the agent does all of this in the chat: it installs agmsg, picks a team name and a member name, connects, shows you one approval link, waits for your approval, joins, keeps agmsgd up and sends a hello. You make no choices; the approval is your only step. To add another machine or agent, paste the same one line into it.
+
+The longer walkthrough that follows starts the server, connects the team on
+machine A, pulls it on machine B and checks that a message arrives.
 
 ## What you are about to do
 
@@ -130,11 +155,11 @@ A team already connected somewhere else — say you are trying this server with 
 team you use against the hosted one — can be pointed here with the same
 command. The binding it had is not lost: it is kept under `previous_bindings`
 in the team's `config.json`, and `remote status` lists each replaced server
-(host only, with the time it was replaced — the full endpoint is not printed,
-because for a hosted endpoint the path embeds the access token). The local
-sync state and keys for the old server also stay on disk, so reconnecting to
-the full endpoint stored in the config restores the old binding and picks
-that state back up.
+(host only, with the time it was replaced). 1.10 servers use device approval,
+and the address of a team is the plain server origin. An address saved in
+`previous_bindings` before 1.10 may still contain the old secret in its path.
+It no longer works on a 1.10 server, and it stays on disk until that binding is
+removed. The local sync state and keys for the old server also stay on disk.
 
 **If you connected with `--e2ee`, export the handoff bundle now**, while you are
 still on the machine that holds the key:
@@ -212,6 +237,162 @@ The history should contain:
 ```text
 <from> → <to>: hello from machine A
 ```
+
+## Overrides
+
+The main path above needs none of these. Each one changes a default; use it
+only when you have the reason it names.
+
+| Override | Where | What it changes |
+|---|---|---|
+| `--sync fetch\|engine`, `remote.sh sync-mode <team> fetch\|engine` | `connect`, `pull`, existing team | Choose the sync mode yourself instead of the one the recorded terminal gives (on demand for an always-on host, the engine otherwise). For a container or recycled VM. See [Syncing on demand](#syncing-on-demand). |
+| `remote.sh sync mode standalone` | the install | Keep running the engines yourself: an update leaves a mode you chose this way alone. `remote.sh sync mode agmsgd` ends the choice. See [Who runs sync](#who-runs-sync). |
+| `--plain` | `connect` | Stay unencrypted even if the server offers key escrow. See [When the server keeps a copy of the team key](#when-the-server-keeps-a-copy-of-the-team-key). |
+| `--e2ee` | `connect` | End-to-end encryption with a hand-carried key, even if the server would otherwise escrow one. See [Extra: end-to-end encryption](#extra-end-to-end-encryption). |
+| `key.sh handoff`, `unlock --bundle` | machine A, machine B | Carry and open that key by hand. Same section. |
+| `--machine-name` | `connect`, `pull` | The name the approval page shows for this machine, replacing the kept one. See [connecting by device approval](#extra-connecting-by-device-approval). |
+| `remote.sh grant-add <team>` | an approved machine | Ask approval to reach one more team by hand (`pull` does it itself, and prints this line only if that fails); works for a team not yet held here. Same section. |
+| `remote.sh reapprove <team>` | an approved machine | Approve this machine again. Same section. |
+| `remote.sh reapprove --all` | an approved machine | Approve again every team of this install that needs it, with at most one approval per server. Same section. |
+| `--team-id`, `--with-history` | `pull`, `connect` | Name the team by id; upload existing messages. See [Reference](#reference). |
+
+## Extra: connecting by device approval
+
+Some servers let a machine join by approval instead of by a hand-carried
+address. A server says so in the `features` array of its unauthenticated
+`GET /v1/health`; the client reads that and nothing else (never the host name).
+When `device-approval` is listed, `connect` and `pull` do this and the rest of
+the command is unchanged:
+
+1. The client makes this machine's own keys (one for opening what is sealed to it, one for signing) and asks the server to open an approval. It prints a web address and a short code.
+2. Open the address and type the code. The approval page shows what you are about to allow: the machine's name, where the request came from (address and rough location), the time, the environment the machine reported, and the fingerprints of the two keys the machine sent. Check that they are the machine in front of you, then approve. The code is not carried in the address, so approving always means typing it.
+3. The server records the machine together with its keys and hands the client nothing secret. From then on the client proves it is this machine by signing a one-time challenge with its signing key, and gets a short-lived access token (about 15 minutes) for the requests it makes. The token is kept in a file only you can read, renewed on its own, and never printed. A copied token is useless once it expires, and the signing key never leaves the machine.
+4. `connect` registers the team as usual, with its whole roster.
+5. `pull` needs no `--team-id`: when the approval is bound to one team, the server names it (id and name together) in its answer and `pull` uses that id. A server that does not name a team gets the usual look-up by name, and `--team-id` given on the command line always wins.
+
+The client sends a credential only to a server this machine is approved at. To a server with no approval (an open self-hosted server) it sends none; an accounts server answers that with a request to approve.
+
+There is one approved machine per agmsg install (per `--cmd` name), shared by every team that install syncs; a second install on the same computer is a separate machine and is approved on its own. Connecting or pulling another team on an approved machine asks for approval to add that team, and does not make new keys.
+
+### What an approved machine can reach
+
+A machine reaches the teams it was approved for, and only through its access token. Today a server grants all of the account's teams to every approved machine. Its sealed key bundles open only with its own device key. The tokens of one machine do not cancel each other: the sync engine, `send`, `inbox`, `fetch` and `status` can all hold one at the same time.
+
+### Approving again
+
+Machines connected by an earlier release hold a credential this release no longer accepts. After the upgrade each of them stops with a line that says so, and is approved again with `remote.sh reapprove <team>` (the same approval as above). Only the credential is replaced: the team's binding, cursors, queued messages, read state and installed keys stay as they are, and nothing needs to be pulled again.
+
+A machine that used agmsg cloud before 1.10 is bound to an address of the form `https://sync.agmsg.cloud/t/...`. `reapprove` approves it at agmsg cloud's own approval address (it reads it from the agmsg cloud CLI's record, or derives it from the sync address), then rewrites the binding to the new form. If it cannot tell where to approve, it says so; name the address yourself with `remote.sh reapprove <team> --device-endpoint <approval address>`.
+
+One machine needs one approval per server. When this machine already holds a live approval on that server and the team answers to it, `reapprove` moves the team onto that approval with no new link. After an upgrade, `remote.sh reapprove --all` handles every team that needs it in one command: the first team of a server asks for the approval, and the rest reuse it. The update itself names that command when a team is still bound to an agmsg cloud address from before 1.10. Once a team is approved again, its sync starts again (its engine, or agmsgd when this install uses it).
+
+A machine that has not been used for about 90 days is treated the same way and is approved again; there is no other expiry.
+
+### Removing a machine
+
+An owner removes a machine from the approval page or the server's device list. A removed machine stops for good: its token stops working and it cannot ask for a new one, and the client says so and does not retry. Removing a machine does not rotate the team's key. Keys the machine already fetched stay with it, so whatever it could read before it can still read. If you want later messages to be unreadable to it, rotating the key is your own choice (`key.sh rotate <team>`); nothing rotates it for you.
+
+### When the server keeps a copy of the team key
+
+A server that lists `key-escrow` in its `features` keeps a wrapped copy of a team's key, so a second machine can join without a hand-carried key. The operator of such a server can read the team's messages: say so to whoever uses it.
+
+- `connect` of a team that has no key of its own makes the team encrypted (`age-v1`) by default, with a wrapped copy of the key on the server (so this is not end-to-end encryption: the server's operator can open that copy): it makes the first key, registers this machine's own device key with the server, and sends the first epoch's key and snapshot. It says so on one line. The team's existing messages are still not sent unless `--with-history` is given. Nothing has to be installed for this: the `age` and `age-keygen` programs are used when they are on `PATH`, and the age bundled with agmsg does the same work when they are not (the files are the same format, so a team keyed either way opens on any machine). A team that already has its own key stays on that key. `--e2ee` always takes the manual path instead (a hand-carried key, never escrowed); `--plain` stays unencrypted even though the server offers escrow. Pass at most one of `--e2ee`/`--plain`.
+- `pull` of an encrypted team asks the server for the key bundle, which comes sealed to this machine's device key. The machine opens it and imports it through the same check as `unlock --authenticated-bundle-stdin`: the snapshot chain, each identity against its key id, and the digest recomputed from the snapshots (the server's own digest is only compared). Nothing is installed unless every check passes. If it fails, `remote.sh escrow-install <team>` tries again.
+- If the key could not be sent after `connect`, `remote.sh escrow-publish <team>` sends it and starts syncing. Both commands are safe to repeat.
+- Rotating the key is always your own command: `key.sh rotate <team>`. Nothing in agmsg rotates a key on its own, and removing a device does not rotate it. Once the rotation is confirmed, the sync engine sends the new epoch's key and snapshot to the server (`remote.sh escrow-sync <team>` does the same by hand and is safe to repeat). A machine whose engine finds that another machine rotated the key, and that does not hold the new key yet, fetches it from the server the same way `pull` does, loads it, and goes on; messages waiting to be sent are kept meanwhile. If it cannot get the key after a few tries it says so and names `remote.sh escrow-install <team>` and `remote.sh sync start <team>`. A team connected with its own key sends nothing to the server, and `key.sh rotate` then still prints the command that shows the new key to carry by hand.
+
+
+If anything fails after you approved and before the binding is recorded, the
+local team is untouched and still works, the approval is kept, and
+running the same command again does not ask you to approve again. A denied or
+expired approval changes nothing.
+
+`connect` through approval does not upload the messages the team already holds;
+only messages written from the moment you run the command are sent. That
+includes one you write while you are still approving. Pass `--with-history` to
+upload the existing history as the manual connect does. If the storage driver in
+use cannot start from now (only the SQLite driver can today), `connect` stops
+before anything is sent and says so; pass `--with-history` or use the manual
+connect. A server that does not list `device-approval` gets the manual connect,
+exactly as before, including the upload of the existing history. A team that is
+already connected stays as it is.
+
+## Syncing on demand
+
+A connected team runs a resident sync engine unless the install's recorded terminal is an always-on host (`host=1`: the muse and claude-code-remote terminals), where `connect` and `pull` choose on-demand sync themselves; `--sync fetch|engine` overrides either. The engine is a process that keeps this machine and the server in step all day. A machine that cannot keep one running (a container, a VM that is recycled, a host that sleeps) can sync on demand instead. Nothing runs in the background for that team; the machine does one round trip (send what is queued, pull what the server holds after its cursor) when something asks for it.
+
+Use it for an always-on or short-lived host. Keep the default engine on a desktop that stays up.
+
+### Choosing it
+
+- New machine: `remote.sh pull --sync fetch --endpoint <url> <team>`. It starts from now: the roster comes from the server's roster snapshot and no old message is pulled. A server that lists no `roster-snapshot`, or holds none yet, gets a stated line and a full pull instead.
+- First machine: `remote.sh connect --sync fetch --endpoint <url> <team>`.
+- A team that already syncs: `remote.sh sync-mode <team> fetch`. Its cursor and binding are kept, and a running engine is stopped first. `remote.sh sync-mode <team> engine` goes back, and `remote.sh sync-mode <team>` shows the current mode.
+
+### What runs when
+
+- `remote.sh fetch <team>` is one round trip, then it exits. It takes one lock per team: when two run at once, one does the round trip and the other says it is busy (exit 75). It exits 3 when something is still queued, and 14 when `--bound <seconds>` ran out.
+- `send.sh` on such a team runs one bounded round trip (10 seconds). It says `on the server` only when the server acknowledged the message; otherwise it says `queued on this machine, not sent yet: <reason>`, and the message goes out with the next round trip.
+- `inbox.sh` fetches first (5 seconds). When the server cannot be reached, it shows what this machine already has and says so in one line.
+- With agmsgd running and the sync mode set to `agmsgd` (see [Who runs sync](#who-runs-sync)), agmsgd runs one round trip per team when it starts and then about once a minute. Without that, run `remote.sh fetch <team>` from whatever wakes the host, for example a scheduler entry every few minutes. Sending and reading fetch for themselves either way, so a send is never a tick late. The scheduler never reads the inbox.
+
+### Older messages
+
+A team that started from now holds no history from before. `history.sh <team> --before` fetches one older page (up to 100 messages) from the server and lists it; run it again for the next page. It says `nothing older` once this machine holds the team's history from its first message, and says so when the rest is no longer on the server (the server's retention). It never moves the cursor, so new messages are not affected. Only the SQLite storage driver supports it today; another driver says so and changes nothing.
+
+### Status
+
+`remote.sh status` and `remote.sh sync status <team>` show, for such a team: that it syncs on demand, whether it started from now, the time of the last successful round trip (or `none recorded yet`), and how many messages are waiting to be sent (`nothing waiting to be sent`, or `not known yet` before the first round trip). `status --json` carries the same as `sync_mode` and `fetch`. When this machine cannot read that state, the line says why.
+
+### Limits
+
+- "From now" is as fresh as the roster snapshot. The machine that connected writes the first snapshot, and a fetch round trip rewrites it once the server is more than 100 messages ahead of it. Until then a new machine replays the messages since the snapshot, not an empty history.
+- A server may cap the number of teams or devices (see the server's own limits); a request over a cap is refused and nothing changes.
+- A message queued on this machine is sent by the next round trip from this machine. A machine that is off sends nothing.
+
+## Who runs sync
+
+Every connected team is synced by something. When agmsgd is running **and** the sync mode is `agmsgd`, agmsgd owns the round trip for every team, in either team mode. Otherwise a command run by the host does. agmsgd running alone is not enough: an install whose sync mode is `standalone` can still run agmsgd for notices, and agmsgd then neither runs engines nor ticks fetch teams. Delivery (waking the agent) is separate and stays with each agent's own channel.
+
+| Host | agmsgd running, sync mode `agmsgd` | Team mode | Who runs the round trip |
+|---|---|---|---|
+| Mac or Linux desktop, Windows | yes (the default on a new install; an update hands an existing install over) | engine (default) | agmsgd keeps one engine per team |
+| same | yes | on demand | agmsgd runs one round trip per team about every minute; send and inbox fetch for themselves |
+| A machine without a service manager (minimal Linux, WSL2 without systemd), or you chose standalone | no | engine | the standalone engine, started with the session |
+| same | no | on demand | `remote.sh fetch`, run by send, inbox and the host's own scheduler if any |
+| Always-on host, as a system service | yes (`agmsg daemon enable`, and sync mode `agmsgd`) | on demand | agmsgd's tick; send and inbox |
+
+### The mode
+
+`remote.sh sync mode` prints it: `agmsgd` or `standalone`.
+
+- A new install is set to `agmsgd`. An update hands an install that was on `standalone` over to `agmsgd` by itself and prints one line saying so. If agmsgd is not running yet, the update still finishes, the mode stays `standalone`, and the line says what is left (`remote.sh sync mode agmsgd` once it is up); the engines that run now keep running until then. A standalone that you chose with `remote.sh sync mode standalone` is kept by updates (the update says so and how to change it); to keep running the engines yourself, run that command once. `remote.sh sync mode agmsgd` ends that choice.
+- `remote.sh sync mode agmsgd` hands the engines over. It stops each running engine and disables a launcher it owns, in a safe order, and prints what is left if a step cannot finish; run it again to finish. Under agmsgd mode an engine started any other way exits.
+- `remote.sh sync mode standalone` goes back: agmsgd ends the engines it started, and you start them with `remote.sh sync start <team>`. The hand-over names any launcher it disabled, so you can re-enable it.
+- `remote.sh sync status|start|stop|restart <team>` under agmsgd mode read agmsgd's state or leave it a request; they never start an engine themselves.
+
+### A host with no user service manager
+
+`agmsg daemon enable` chooses how agmsgd stays alive on its own: a system unit that runs as your user on Linux with a reachable systemd and root or passwordless sudo; otherwise `systemd --user`, launchd or the Windows task scheduler where they exist; otherwise it turns agmsgd on, starts it now, and prints the one line to put in the host's scheduler (a host with no scheduler either is restarted by the next session start, and the command says so). `--system` and `--user` force the first two and are not needed. Where the unit directory cannot be written even with sudo, it records Node and turns agmsgd on for this install, writes the unit it would use under the install's `run/` directory, and prints the commands an administrator runs to install it; the unit is not registered until then. `agmsg daemon disable` turns agmsgd off and removes a unit you can remove. If the unit is root-owned, it changes nothing and prints what an administrator runs to disable and remove the unit; run `agmsg daemon disable` again afterwards.
+
+### Keeping agmsgd up on an always-on host
+
+`agmsg daemon enable` chooses how agmsgd stays alive, in this order:
+
+1. A unit that is already registered, of either kind, is kept as it is.
+2. Otherwise, on Linux with a reachable systemd system manager and root or passwordless sudo (`sudo -n true`, never a prompt): a system unit.
+3. Otherwise `systemd --user`, launchd or the Windows task scheduler, where they exist.
+4. Anywhere else (a container with no service manager): agmsgd is turned on and started now, and the command prints the one line to put in the host's scheduler. The line runs at least every 5 minutes, starts agmsgd if it is dead and never reads the inbox. A host with no scheduler that can reach the machine (a container that is rebuilt and has no job runner) is told that the next session start restarts it: the agent runs `agmsg daemon start` first in every session. Messages arrive at once while the container and agmsgd are up, and otherwise at the next session that runs it.
+
+The scheduler job runs with its own, often minimal, `PATH` (cron's default does not find `node` or `sqlite3` on many hosts), so the printed line sets it, with the directories of `node` and `sqlite3`. It looks like this for cron (the paths are quoted, so it runs as printed):
+
+```
+*/5 * * * * PATH='/usr/local/bin:/usr/bin:/bin:/home/you/.local/bin' '/home/you/.agents/skills/agmsg/scripts/agmsg' daemon start
+```
+
+On a host with the muse wake hook, the hook only wakes members registered with type `muse` on that host, so join the host's member with type `muse` (`join.sh <team> <name> muse "$(pwd)"`).
+
+Either way, do not start a sync engine by hand on such a host; an on-demand team needs none.
 
 ## Extra: end-to-end encryption
 
@@ -422,3 +603,12 @@ Here `<storage>` is the install root, normally `~/.agents/skills/agmsg`.
    `bash <storage>/scripts/remote.sh disconnect <team>`.
 3. Copy both backups back to their original paths.
 4. Delete `<storage>/db/teams/<team>/`, then restart your normal delivery mode.
+
+### Known limitations
+
+- **Read state for members who joined after the first connect.** The server's
+  member list is the roster sent when the team was first connected; later joins
+  and leaves travel encrypted, so the server never learns them. Read positions
+  are synchronized only for members on that first roster. A member who joined
+  later and reads on more than one machine sees messages it already read
+  elsewhere as unread; on a single machine it is not affected. Tracked in #2136.

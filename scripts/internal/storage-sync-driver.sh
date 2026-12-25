@@ -15,12 +15,15 @@
 #   14  the loaded storage driver has no such operation
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(_d="$0"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 export SKILL_DIR
 # shellcheck disable=SC1091
 . "$SKILL_DIR/scripts/lib/storage.sh"
 agmsg_storage_load
+# One verb is one short process: a team's partition cannot move under it in a
+# way it could act on, so look each team up once (see storage.sh).
+_AGMSG_PARTITION_PROCESS_CACHE=1
 
 # Every sqlite3 call the driver makes below records how it ended in this file
 # (storage.sh `_agmsg_sqlite_recording`), so a non-zero exit can be told apart
@@ -53,6 +56,18 @@ case "$op" in
              storage_sync_apply_pull "$@" ;;
   reprocess) command -v storage_sync_reprocess >/dev/null 2>&1 || exit 14
              storage_sync_reprocess "$@" ;;
+  history-position) command -v storage_sync_history_position >/dev/null 2>&1 || exit 14
+                    storage_sync_history_position "$@" ;;
+  history-count) command -v storage_sync_history_count >/dev/null 2>&1 || exit 14
+                 storage_sync_history_count "$@" ;;
+  history-bound) command -v storage_sync_history_bound >/dev/null 2>&1 || exit 14
+                 storage_sync_history_bound "$@" ;;
+  history-range) command -v storage_sync_history_range >/dev/null 2>&1 || exit 14
+                 storage_sync_history_range "$@" ;;
+  queued-count) command -v storage_sync_queued_count >/dev/null 2>&1 || exit 14
+                storage_sync_queued_count "$@" ;;
+  start-after) command -v storage_sync_start_after >/dev/null 2>&1 || exit 14
+               storage_sync_start_after "$@" ;;
   resync-status) command -v storage_sync_resync_status >/dev/null 2>&1 || exit 14
                  storage_sync_resync_status "$@" ;;
   resync) command -v storage_sync_resync >/dev/null 2>&1 || exit 14
@@ -65,7 +80,7 @@ case "$op" in
               storage_sync_block_read_state "$@" ;;
   read-unblock) command -v storage_sync_unblock_read_state >/dev/null 2>&1 || exit 14
                 storage_sync_unblock_read_state "$@" ;;
-  *) echo "usage: storage-sync-driver.sh capabilities|prepare|push-fingerprint|reconcile|apply|reprocess|resync-status|resync|read-prepare|read-apply|read-block|read-unblock ..." >&2; exit 2 ;;
+  *) echo "usage: storage-sync-driver.sh capabilities|prepare|push-fingerprint|reconcile|apply|reprocess|history-position|history-bound|history-range|queued-count|start-after|resync-status|resync|read-prepare|read-apply|read-block|read-unblock ..." >&2; exit 2 ;;
 esac || rc=$?
 
 # The operation failed and its last statement was the one that ran out of busy

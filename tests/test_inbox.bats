@@ -619,3 +619,295 @@ _codex_proj() {
   LC_ALL=C grep -qF "result=$(printf '\x80\x82')" <<<"$output"
   LC_ALL=C grep -qF "last ok" <<<"$output"
 }
+
+# --- --wait [SECONDS]: ask agmsgd to wait; anything but a message is the plain check ---
+
+# A stand-in for node that answers the wait client with one chosen line.
+wait_stub() {
+  mkdir -p "$TEST_SKILL_DIR/stubbin"
+  cat > "$TEST_SKILL_DIR/stubbin/node" <<STUB
+#!/usr/bin/env bash
+echo "\$@" >> "$TEST_SKILL_DIR/stub-args"
+$2
+echo '$1'
+STUB
+  chmod +x "$TEST_SKILL_DIR/stubbin/node"
+}
+
+@test "inbox --wait with no agmsgd is the plain check" {
+  run env PATH="/nonexistent:/usr/bin:/bin" bash "$SCRIPTS/inbox.sh" testteam bob --wait 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"No new messages."* ]]
+}
+
+@test "inbox --wait does not wait when a message is already unread" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "already here"
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'already here' <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
+
+@test "inbox --wait: a message that arrives during the wait is shown and marked read" {
+  wait_stub '{"type":"messages","messages":[]}' "bash '$SCRIPTS/send.sh' testteam alice bob 'late one' >/dev/null"
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'late one' <<<"$output"
+  [ "$(pair_unread_count testteam bob)" -eq 0 ]
+  grep -q " 5 testteam bob\| testteam bob 5" "$TEST_SKILL_DIR/stub-args" || grep -q "testteam bob 5" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "inbox --wait: nothing at the end of the wait says No new messages." {
+  wait_stub '{"type":"nothing","checked_at":"x"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"No new messages."* ]]
+}
+
+@test "inbox --wait: busy prints nothing and exits 0" {
+  wait_stub '{"type":"busy"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "inbox --wait: could_not_check is said, never turned into nothing" {
+  wait_stub '{"type":"could_not_check","reason":"team storage is jsonl"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'I could not check for new messages: team storage is jsonl' <<<"$output"
+  [[ "$output" != *"No new messages."* ]]
+}
+
+@test "inbox --wait: ended is its own line" {
+  wait_stub '{"type":"ended"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the wait ended without an answer"* ]]
+}
+
+@test "inbox --wait: a wait replaced by a newer conversation ends silently" {
+  wait_stub '{"type":"ended","reason":"superseded"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "inbox bare --wait reads delivery.agent.wait_seconds, default 600" {
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait
+  [ "$status" -eq 0 ]
+  grep -q "testteam bob 600" "$TEST_SKILL_DIR/stub-args"
+  bash "$SCRIPTS/config.sh" set delivery.agent.wait_seconds 90 >/dev/null
+  rm -f "$TEST_SKILL_DIR/stub-args"
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait
+  grep -q "testteam bob 90" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "inbox --wait refuses a length that is not 1 to 3600 and does not wait" {
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 7200
+  [ "$status" -eq 0 ]
+  grep -q -F -- '1 to 3600' <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
+
+@test "inbox --quiet never waits" {
+  wait_stub '{"type":"messages"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --quiet --wait 5
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
+
+@test "inbox --wait: a wait that started and failed is said, not turned into nothing" {
+  wait_stub '{"type":"failed","reason":"agmsgd did not answer the wait"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'the wait did not finish: agmsgd did not answer the wait' <<<"$output"
+  [[ "$output" != *"No new messages."* ]]
+}
+
+@test "inbox --wait: storage agmsgd does not serve takes the plain nothing-new answer" {
+  wait_stub '{"type":"could_not_check","reason":"testteam storage is jsonl, not yet supported by check"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'No new messages.' <<<"$output"
+  [[ "$output" != *"could not check"* ]]
+}
+
+# --- plain inbox on an always-on host asks agmsgd's check first (rule 4) ---
+
+make_host() {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  # These tests are about the check/wait client-call contract (busy, failed,
+  # unavailable, ...), not readiness itself -- that has its own coverage in
+  # test_agent_ready.bats. Stand in for a confirmed-up agmsgd so the gate
+  # added in agent-ready.sh does not also have to be modelled here.
+  cat > "$TEST_SKILL_DIR/scripts/lib/agent-ready.sh" <<'EOF'
+agmsg_agent_role_ready() { return 0; }
+EOF
+}
+
+@test "plain inbox on a PC starts nothing for the wait rules" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "hello pc"
+  wait_stub '{"type":"busy"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'hello pc' <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
+
+@test "plain inbox on an always-on host: an open wait means busy, nothing shown, nothing marked" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "for the waiting conversation"
+  wait_stub '{"type":"busy"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(pair_unread_count testteam bob)" -eq 1 ]
+  grep -q -- "--check" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "plain inbox on an always-on host with no open wait reads as usual, and --session is passed on" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "ordinary"
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --session s2
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'ordinary' <<<"$output"
+  grep -q -- "--check .* testteam bob s2" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "inbox --wait on an always-on host sends the check first, then the wait" {
+  make_host
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- "--check" "$TEST_SKILL_DIR/stub-args")" -eq 1 ]
+  [ "$(wc -l < "$TEST_SKILL_DIR/stub-args" | tr -d ' ')" -eq 2 ]
+}
+
+@test "inbox --wait: an older agmsgd (no wait on a team with a server binding) gives the ordinary check and says how to restart it" {
+  wait_stub '{"type":"server_synced"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  local cmd; cmd="$(printf '%q' "$SCRIPTS/agmsg")"
+  [[ "$output" == *"agmsg: agmsgd is still the version from before the update. Restart it: $cmd daemon stop && $cmd daemon start"* ]]
+  refute grep -q -F -- 'ordinary check' <<<"$output"
+  [[ "$output" == *"No new messages."* ]]
+}
+
+@test "inbox --wait on an always-on host asks check first too: busy means nothing read, nothing marked" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "unread during an open wait"
+  wait_stub '{"type":"busy"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(pair_unread_count testteam bob)" -eq 1 ]
+}
+
+@test "inbox --wait --session on an always-on host sends the session with the check" {
+  make_host
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3 --session s2
+  [ "$status" -eq 0 ]
+  grep -q -- "--check .* testteam bob s2" "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "plain inbox on an always-on host: a check that started and failed says so and reads directly" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "still delivered"
+  wait_stub '{"type":"failed","reason":"agmsgd did not answer"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'agmsgd did not answer the check; reading directly' <<<"$output"
+  grep -q -F -- 'still delivered' <<<"$output"
+  [ "$(pair_unread_count testteam bob)" -eq 0 ]
+}
+
+@test "plain inbox on an always-on host: agmsgd absent (unavailable) reads as usual" {
+  make_host
+  bash "$SCRIPTS/send.sh" testteam alice bob "still delivered"
+  wait_stub '{"type":"unavailable","reason":"agmsgd is not running"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"still delivered"* ]]
+}
+
+@test "plain inbox on an always-on host: agmsgd off on purpose reads directly, with no false fallback line" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'muse\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  cat > "$TEST_SKILL_DIR/scripts/lib/agent-ready.sh" <<'EOF'
+agmsg_agent_role_ready() { return 2; }
+EOF
+  bash "$SCRIPTS/send.sh" testteam alice bob "still delivered, intent off"
+  wait_stub '{"type":"nothing"}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'still delivered, intent off' <<<"$output"
+  refute grep -q -F -- 'did not come up' <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/stub-args" ]
+}
+
+@test "inbox --wait: messages answered before the server was checked say so, with the last check time" {
+  wait_stub '{"type":"messages","messages":[],"stale":true,"checked_at":"2026-12-24T10:00:00.000Z"}' "bash '$SCRIPTS/send.sh' testteam alice bob 'cached one' >/dev/null"
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'agmsg: not checked with the server since 10:00:00 UTC; these are the messages already on this machine.' <<<"$output"
+  [[ "$output" == *"cached one"* ]]
+}
+
+@test "inbox --wait: a nothing that a later round could not confirm says how old the server check is" {
+  wait_stub '{"type":"nothing","checked_at":"2026-12-24T09:59:50.000Z","stale":true}' ''
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'agmsg: not checked with the server since 09:59:50 UTC.' <<<"$output"
+  [[ "$output" == *"No new messages."* ]]
+}
+
+@test "inbox --wait: cached messages with no server check on record say not checked yet, with no time" {
+  wait_stub '{"type":"messages","messages":[],"stale":true}' "bash '$SCRIPTS/send.sh' testteam alice bob 'cached two' >/dev/null"
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  grep -q -F -- 'agmsg: not checked with the server yet; these are the messages already on this machine.' <<<"$output"
+  [[ "$output" != *" UTC"* ]]
+}
+
+@test "inbox --wait on a team that syncs on demand still asks agmsgd to wait, it does not fall back before asking" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'fetch\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  wait_stub '{"type":"nothing","checked_at":"2026-12-24T09:59:50.000Z"}' ''
+  run env AGMSG_INBOX_SKIP_FETCH=1 PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
+  [ "$status" -eq 0 ]
+  [ -e "$TEST_SKILL_DIR/stub-args" ]
+  grep -q "testteam bob 5" "$TEST_SKILL_DIR/stub-args"
+  [[ "$output" != *"not available for a team that syncs from a server"* ]]
+}
+
+# The fetch lock's holder is judged like every other live-process check: a signal this user
+# may not send (pid 1 from another user) still says the process is there, a pid that is
+# really gone is not live, and this shell is.
+@test "fetch lock: a holder this user may not signal is live, a missing one is not" {
+  local lock="$BATS_TEST_TMPDIR/remote-fetch.lock"
+  run bash -c '
+    . "'"$SCRIPTS"'/lib/fetch-team.sh"
+    lock="'"$lock"'"
+    printf "{\"pid\":1}\n" > "$lock"
+    agmsg_fetch_lock_live "$lock" && echo "pid1:live" || echo "pid1:gone"
+    printf "{\"pid\":999999}\n" > "$lock"
+    agmsg_fetch_lock_live "$lock" && echo "missing:live" || echo "missing:gone"
+    printf "{\"pid\":%s}\n" "$$" > "$lock"
+    agmsg_fetch_lock_live "$lock" && echo "self:live" || echo "self:gone"
+    rm -f "$lock"
+    agmsg_fetch_lock_live "$lock" && echo "nolock:live" || echo "nolock:gone"
+  '
+  [ "$status" -eq 0 ]
+  grep -qx "pid1:live" <<<"$output"
+  grep -qx "missing:gone" <<<"$output"
+  grep -qx "self:live" <<<"$output"
+  [ "$(grep -x "nolock:gone" <<<"$output")" = "nolock:gone" ]
+}

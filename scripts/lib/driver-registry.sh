@@ -33,7 +33,7 @@ case "$_agmsg_crlf_d" in */*) _agmsg_crlf_d="${_agmsg_crlf_d%/*}" ;; *) _agmsg_c
 . "$_agmsg_crlf_d/sqlite-crlf.sh"
 unset _agmsg_crlf_d
 
-_AGMSG_DRIVER_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+_AGMSG_DRIVER_LIB_DIR="$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" 2>/dev/null && pwd)"
 
 if ! declare -F agmsg_sql_readfile_path >/dev/null 2>&1; then
   # shellcheck disable=SC1091
@@ -132,8 +132,9 @@ agmsg_driver_untrust() {
 agmsg_driver_for_team() {
   local axis="$1" team="$2" default="$3"
   # The axis is interpolated into a JSON path, so it is checked rather than
-  # trusted even though every caller passes a literal.
-  case "$axis" in *[!a-z-]*|'') printf '%s\n' "$default"; return 0 ;; esac
+  # trusted even though every caller passes a literal. An explicit character
+  # list, not a [!a-z-] range: ranges are locale-dependent (#2117).
+  case "$axis" in *[!abcdefghijklmnopqrstuvwxyz-]*|'') printf '%s\n' "$default"; return 0 ;; esac
   local root cfg name
   root="$(_agmsg_driver_root)" || { printf '%s\n' "$default"; return 0; }
   cfg="$root/teams/$team/config.json"

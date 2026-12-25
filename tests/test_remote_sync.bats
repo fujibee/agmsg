@@ -22,6 +22,21 @@ prepare_push() {
   printf '%s\n' "$PREPARE" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 "${1:-100}"
 }
 
+@test "sync contract: prepare reads a valid age-v1 record and refuses a key_id with a line break or a non-string" {
+  local ok bad
+  ok='{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch-1","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}'
+  run bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; printf "%s\n" "$2" | storage_sync_prepare_push demo "$3" "$4" 1 100' _ "$SCRIPTS" "$ok" "$SERVER_ID" "$TEAM_ID"
+  [ "$status" -eq 0 ]
+  for bad in \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch-1\n","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}' \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch\n1","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}' \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch-1\r","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}' \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":123,"recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}'; do
+    run bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; printf "%s\n" "$2" | storage_sync_prepare_push demo "$3" "$4" 1 100' _ "$SCRIPTS" "$bad" "$SERVER_ID" "$TEAM_ID"
+    [ "$status" -eq 13 ] || { printf 'accepted: %s (status %s)\n' "$bad" "$status" >&2; return 1; }
+  done
+}
+
 @test "sync contract: the builtin quote and the forking quote agree on adversarial input (#908)" {
   # storage_sync_apply_pull quotes its eleven per-message fields through
   # _sqlite_sync_lit_into (a bash expansion) where it used to fork
@@ -812,12 +827,18 @@ _rq_prepare() {
   grep -Fq 'INSERT INTO read_held' <<<"$stmt"
   grep -Fq 'FROM joined;' <<<"$stmt"
   plan=$(sqlite3 "$db" "CREATE TEMP TABLE roster_read_seqs(server_seq INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE mb(v INTEGER);
     CREATE TEMP TABLE read_held(seq INTEGER NOT NULL,viol INTEGER NOT NULL,
       to_agent TEXT,local_position INTEGER,msg_id TEXT);
     EXPLAIN QUERY PLAN $stmt")
   # The two per-row lookups: by sequence, through the unique index.
   [ "$(grep -c 'SEARCH q USING INDEX sqlite_autoindex_sync_quarantine_2 (.*server_seq=?)' <<<"$plan")" -eq 2 ]
   refute grep -Eq 'SCAN q( |$)' <<<"$plan"
+  # The held set above the lowest base is a range read of the two expression indexes, not a scan
+  # of the history: that is what keeps a cycle's cost with the span and not with the store.
+  grep -Fq 'USING INDEX sync_quarantine_seq_int' <<<"$plan"
+  grep -Fq 'USING INDEX sync_messages_seq_int' <<<"$plan"
+  refute grep -Eq 'SCAN m( |$)' <<<"$plan"
 }
 
 @test "read frontier at the largest sequence: a message that fails on its own still stops it" {
@@ -1619,6 +1640,9 @@ _longest_argv() {
   local db adapter holder
   db=$(agmsg_db_path demo)
   adapter="$SCRIPTS/internal/storage-sync-driver.sh"
+  # The call has to write: a binding that already exists is only read, which a held writer lock does
+  # not stop, so remove it and let the call have to create it again.
+  sqlite3 "$db" "DELETE FROM sync_bindings;"
   # Another process holds the write lock for longer than the busy timeout.
   ( printf 'BEGIN IMMEDIATE;\nSELECT 1;\n'; sleep 3; printf 'COMMIT;\n' ) | sqlite3 "$db" >/dev/null &
   holder=$!
@@ -2357,6 +2381,67 @@ _1966_cursor_only() {
   _1966_sql "DROP TRIGGER no_delete;" >/dev/null
   _1966_cursor_only 2
   [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 0 ]
+}
+
+# --- start after a position -------------------------------------------------
+
+_candidate_count() {
+  printf '%s\n' "$1" | jq -s '[.[] | select(.type=="sync_push_candidate")] | length'
+}
+
+@test "sync contract: history position is 0 for an empty team and grows with each message" {
+  [ "$(storage_sync_history_position demo)" = 0 ]
+  storage_send demo alice bob "one" >/dev/null
+  first=$(storage_sync_history_position demo)
+  [ "$first" -ge 1 ]
+  storage_send demo alice bob "two" >/dev/null
+  [ "$(storage_sync_history_position demo)" -gt "$first" ]
+}
+
+@test "sync contract: a binding started after a position offers only what came later" {
+  local pos
+  storage_send demo alice bob "old one" >/dev/null
+  storage_send demo alice bob "old two" >/dev/null
+  pos=$(storage_sync_history_position demo)
+  storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 "$pos"
+  # Non-vacuity: without a start the same store offers both.
+  [ "$(_candidate_count "$(prepare_push)")" -eq 0 ]
+  storage_send demo alice bob "new one" >/dev/null
+  [ "$(_candidate_count "$(prepare_push)")" -eq 1 ]
+}
+
+@test "sync contract: without start-after the same history is offered (the control)" {
+  storage_send demo alice bob "old one" >/dev/null
+  storage_send demo alice bob "old two" >/dev/null
+  [ "$(_candidate_count "$(prepare_push)")" -eq 2 ]
+}
+
+@test "sync contract: start-after is idempotent and never moves back" {
+  local pos
+  storage_send demo alice bob "old" >/dev/null
+  pos=$(storage_sync_history_position demo)
+  storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 "$pos"
+  storage_send demo alice bob "newer" >/dev/null
+  # A second call with an older position must not bring "old" back into view.
+  storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 0
+  [ "$(_candidate_count "$(prepare_push)")" -eq 1 ]
+}
+
+@test "sync contract: start-after keeps legacy history out too (the rewind does not undo it)" {
+  _seed_legacy_history
+  local pos
+  pos=$(storage_sync_history_position demo)
+  storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 "$pos"
+  [ "$(_candidate_count "$(prepare_push)")" -eq 0 ]
+  storage_send demo alice bob "after the start" >/dev/null
+  [ "$(_candidate_count "$(prepare_push)")" -eq 1 ]
+}
+
+@test "sync contract: start-after refuses a position that is not a number" {
+  run storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 "12;drop"
+  [ "$status" -eq 13 ]
+  run storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 ""
+  [ "$status" -eq 13 ]
 }
 
 push_fingerprint() {

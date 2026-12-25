@@ -537,5 +537,11 @@
       "readFailed": "Could not read Claude Code's config: {{error}} The agents may stop at \"Do you trust this folder?\"; press Enter in their pane.",
       "failed": "Could not trust ~/agmsg-agents: {{error}}"
     }
+  },
+  "star": {
+    "ask": "Enjoying agmsg? Give us a star on GitHub to let us know!",
+    "notNow": "Not now",
+    "star": "Star on GitHub",
+    "thanks": "Thanks for the star! 🎉"
   }
 }

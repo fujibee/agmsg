@@ -193,6 +193,28 @@ _restore_install() {   # [--marker <dir>] [install.sh args...]; default args: --
   refute grep -rqF -- "${src##*/}" "$FAKE_HOME"
 }
 
+@test "install: a fresh install on a Muse VM installs the hook with the main surface and no question" {
+  export AGMSG_MUSE_HOOKS_DIR="$FAKE_HOME/muse-hooks"
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=hatch-0001 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq 'muse hook installed' <<<"$output"
+  python3 -c "
+import json
+d = json.load(open('$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json'))
+assert d['delivery'] == {'surface': 'main'}, d['delivery']
+"
+}
+
+@test "install: a Muse hook that cannot be written is stated with the recovery command and the install finishes" {
+  : > "$FAKE_HOME/not-a-dir"
+  export AGMSG_MUSE_HOOKS_DIR="$FAKE_HOME/not-a-dir/hooks"
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=hatch-0001 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq 'the muse hook was not installed' <<<"$output"
+  grep -Fq 'muse-hook.sh install' <<<"$output"
+  [ -f "$SK/scripts/lib/storage.sh" ]
+}
+
 @test "install: fresh install ships scripts/lib and the commands actually run" {
   HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ -f "$SK/scripts/lib/storage.sh" ]
@@ -872,6 +894,102 @@ EOF
   [ ! -f "$fake/run/down/agmsgd.json" ]
 }
 
+@test "agmsg_install_restart_daemon: an old agmsgd that is still stopping is waited for, so the new start finds the install free" {
+  local fns fake="$FAKE_HOME/fake-skill-stopping"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',5); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('stopping');"
+  fns="$(_install_fns)"
+  cat > "$fake/scripts/daemon.sh" <<EOF
+#!/usr/bin/env bash
+sqlite3 "$fake/run/install.db" "SELECT state FROM daemon_owner;" > "$fake/seen-state"
+echo "agmsg daemon start: running"
+EOF
+  chmod +x "$fake/scripts/daemon.sh"
+  ( sleep 2; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none';" ) 3>&- & bgpid=$!
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait "$bgpid"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$fake/seen-state")" = none ]
+}
+
+# A stand-in for daemon.sh start that moves the intent the way the real one does: a guarded start
+# writes op_gen + 1 and its own set_by only while the intent is still "on" at the generation it was
+# given, and says it was skipped otherwise. Arguments: the fake skill dir, what the first start does
+# and what a later one does ("timeout": applies, then does not become ready; "ok": applies, runs),
+# and optional SQL run after a first start that timed out (a stop or another start in between).
+_guarded_start_stub() {
+  local fake="$1" first="$2" later="$3" between="${4:-}"
+  cat > "$fake/scripts/daemon.sh" <<EOF
+#!/usr/bin/env bash
+n=0; [ -f "$fake/tries" ] && n="\$(cat "$fake/tries")"
+n=\$((n + 1)); printf '%s\n' "\$n" > "$fake/tries"
+gen="\${3:-}"
+applied="\$(sqlite3 "$fake/run/install.db" "UPDATE daemon_intent SET op_gen = op_gen + 1, set_by = 'start:'||\$n||'.1' WHERE desired = 'on' AND op_gen = \$gen; SELECT changes();")"
+if [ "\$applied" != 1 ]; then
+  echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
+  exit 0
+fi
+if [ "\$n" = 1 ]; then outcome="$first"; else outcome="$later"; fi
+if [ "\$outcome" = timeout ]; then
+  echo "agmsg daemon start: did not become ready in time -- check 'agmsg daemon status'" >&2
+  [ -z "$between" ] || sqlite3 "$fake/run/install.db" "$between"
+  exit 1
+fi
+echo "agmsg daemon start: running"
+EOF
+  chmod +x "$fake/scripts/daemon.sh"
+}
+
+@test "agmsg_install_restart_daemon: a start that was not ready in time is tried once more at the generation it wrote, and a second success leaves no down record" {
+  local fns fake="$FAKE_HOME/fake-skill-slow"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',9,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout ok
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$fake/tries")" = 2 ]
+  [ "${output#*trying once more}" != "$output" ]
+  [ "${output#*agmsg daemon start: running}" != "$output" ]
+  [ "${output#*did not start after the update}" = "$output" ]
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "agmsg_install_restart_daemon: a start that is never ready is tried twice and then recorded down with the recovery command" {
+  local fns fake="$FAKE_HOME/fake-skill-never"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',2,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout timeout
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$(cat "$fake/tries")" = 2 ]
+  [ "${output#*agmsgd did not start after the update; run:}" != "$output" ]
+}
+
+@test "agmsg_install_restart_daemon: a stop made while the first start waited is not undone, and the failure is still recorded" {
+  local fns fake="$FAKE_HOME/fake-skill-stopped-between"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',4,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout ok "UPDATE daemon_intent SET desired='off', op_gen=op_gen+1, set_by='stop';"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$(cat "$fake/tries")" = 1 ]
+  [ "$(sqlite3 "$fake/run/install.db" "SELECT desired FROM daemon_intent;")" = off ]
+  [ "${output#*not trying again}" != "$output" ]
+  [ "${output#*agmsgd did not start after the update; run:}" != "$output" ]
+}
+
+@test "agmsg_install_restart_daemon: another start made while the first waited is not repeated over" {
+  local fns fake="$FAKE_HOME/fake-skill-started-between"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',6,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout ok "UPDATE daemon_intent SET op_gen=op_gen+1, set_by='start:other.9';"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$(cat "$fake/tries")" = 1 ]
+  [ "${output#*not trying again}" != "$output" ]
+}
+
 @test "agmsg_install_restart_daemon: a permanent failure (no usable Node) is NOT retried" {
   local fns fake="$FAKE_HOME/fake-skill2"
   mkdir -p "$fake/run" "$fake/scripts"
@@ -911,6 +1029,109 @@ EOF
   chmod +x "$fake/scripts/daemon.sh"
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
   [ "$status" -eq 0 ]
+  [ -f "$fake/run/down/agmsgd.json" ]
+}
+
+# An agmsgd that ran while the intent was not on (no row, or an empty value) is stopped by the update
+# and has to come back with it (the row exists with desired NULL, as the schema makes it); only an explicit off keeps it down. The stub daemon.sh records its argv.
+_stopped_by_update_fixture() {   # <dir> <owner state> <intent insert sql, or empty>
+  local fake="$1"
+  mkdir -p "$fake/run" "$fake/scripts/lib"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); CREATE TABLE daemon_owner(state TEXT, socket TEXT, executor_pid INT); INSERT INTO daemon_owner VALUES('$2','',99999999); ${3:-INSERT INTO daemon_intent VALUES(NULL,0);}"
+  cp "$REPO_ROOT/scripts/lib/down-notice.sh" "$fake/scripts/lib/down-notice.sh"
+}
+_stopped_by_update_daemon_stub() {   # <dir> <exit code>
+  {
+    echo '#!/usr/bin/env bash'
+    echo "printf '%s\\n' \"\$*\" >>\"$1/argv-log\""
+    if [ "$2" = 0 ]; then echo 'echo "agmsg daemon start: running"'; else echo 'echo "agmsg daemon start: no usable Node found" >&2'; fi
+    echo "exit $2"
+  } > "$1/scripts/daemon.sh"
+  chmod +x "$1/scripts/daemon.sh"
+}
+
+@test "update restart: an agmsgd that was running with an empty intent is stopped by the update and started again, without the op_gen guard" {
+  local fns fake="$FAKE_HOME/sbu1"
+  _stopped_by_update_fixture "$fake" ready
+  _stopped_by_update_daemon_stub "$fake" 0
+  fns="$(_install_fns)"
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) & bgpid=$!
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait "$bgpid"
+  [ "$status" -eq 0 ]
+  grep -Fq "agmsgd stopped before the update" <<<"$output"
+  grep -Fq "agmsgd was running before the update; starting the updated version" <<<"$output"
+  [ "$(cat "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "update restart: a second stop call in the same update (the state move calls it first) does not forget that agmsgd was stopped" {
+  local fns fake="$FAKE_HOME/sbu1b"
+  _stopped_by_update_fixture "$fake" ready
+  _stopped_by_update_daemon_stub "$fake" 0
+  fns="$(_install_fns)"
+  run bash -c 'set -u; source "$1"; AGMSG_DAEMON_STOPPED_BY_UPDATE=0; agmsg_install_stop_daemon "$2"; sqlite3 "$2/run/install.db" "UPDATE daemon_owner SET state='"'"'none'"'"'"; agmsg_install_stop_daemon "$2"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
+}
+
+@test "update restart: an agmsgd turned off stays off, whether it was running when the update began or not" {
+  local fns fake="$FAKE_HOME/sbu2"
+  fns="$(_install_fns)"
+  # not running, intent off: never stopped, never started
+  _stopped_by_update_fixture "$fake" none "INSERT INTO daemon_intent VALUES('off',4);"
+  _stopped_by_update_daemon_stub "$fake" 0
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ ! -f "$fake/argv-log" ]
+  # running when the update began, intent already off: stopped by the update, still not started
+  fake="$FAKE_HOME/sbu2b"
+  _stopped_by_update_fixture "$fake" ready "INSERT INTO daemon_intent VALUES('off',4);"
+  _stopped_by_update_daemon_stub "$fake" 0
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) & bgpid=$!
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait "$bgpid"
+  [ "$status" -eq 0 ]
+  [ ! -f "$fake/argv-log" ]
+}
+
+@test "update restart: the lock-contention retry of that start carries the same condition (a stop between the two attempts is then not undone)" {
+  local fns fake="$FAKE_HOME/sbu3"
+  _stopped_by_update_fixture "$fake" ready
+  cat > "$fake/scripts/daemon.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$fake/argv-log"
+if [ "\$(wc -l < "$fake/argv-log" | tr -d ' ')" = 1 ]; then
+  echo "agmsg daemon: could not acquire the install operation lock (another agmsg install or daemon command holds it). Nothing was changed; try again in a moment." >&2
+  exit 1
+fi
+echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
+exit 0
+STUB
+  chmod +x "$fake/scripts/daemon.sh"
+  fns="$(_install_fns)"
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) & bgpid=$!
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait "$bgpid"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c . "$fake/argv-log")" = 2 ]
+  [ "$(sort -u "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
+  # the second attempt was skipped by the daemon: nothing recorded as failed
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "update restart: a failed start of an agmsgd the update stopped prints the one command and records the down notice" {
+  local fns fake="$FAKE_HOME/sbu4 with space"
+  _stopped_by_update_fixture "$fake" ready
+  _stopped_by_update_daemon_stub "$fake" 1
+  fns="$(_install_fns)"
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) & bgpid=$!
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait "$bgpid"
+  [ "$status" -eq 0 ]
+  grep -Fq "agmsgd did not start after the update; run: bash " <<<"$output"
+  grep -Fq 'sbu4\ with\ space/scripts/agmsg' <<<"$output"
+  [ "$(grep -c . "$fake/argv-log")" = 1 ]
   [ -f "$fake/run/down/agmsgd.json" ]
 }
 
@@ -1314,6 +1535,10 @@ _hold_exclusive_sqlite() {
 # FAKE_HOME, so this never touches a real installed engine.
 @test "install --update: replaces a running sync engine with one on the new code (#963)" {
   _restore_install
+  # A new install runs the sync engines under agmsgd; this is the standalone path,
+  # chosen on purpose so the update does not start agmsgd for a hand-over.
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  : > "$SK/run/sync-mode-chosen"
   bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-963-proj
 
   local cfg="$SK/teams/testteam/config.json" escaped updated
@@ -1334,6 +1559,7 @@ _hold_exclusive_sqlite() {
   local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
   printf '%s\n' '#!/usr/bin/env bash' \
     'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'case "${1:-}" in *remote-sync.mjs) ;; *) exit 1 ;; esac' \
     'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
     'trap "exit 0" TERM INT' \
     'while :; do sleep 1; done' > "$fake_node"
@@ -1388,12 +1614,276 @@ _hold_exclusive_sqlite() {
   [[ "$output" == *"connected (engine running, pid $new_pid)"* ]]
 }
 
+# --- an update hands a standalone install over to agmsgd by itself ---------------------------
+#
+# The hand-over is the one `remote.sh sync mode agmsgd` does. An update runs it once agmsgd has
+# been restarted, says so on one line, and never fails the update when it cannot finish.
+# AGMSG_TEST_DAEMON_HEALTH stands in for a live agmsgd (the same override the hand-over's own
+# tests use), so no daemon is started here.
+
+_connect_team_for_handover() {   # <team> <agent> <project> <remote-team-id>
+  local team="$1" cfg escaped updated
+  bash "$SK/scripts/join.sh" "$team" "$2" claude-code "$3"
+  cfg="$SK/teams/$team/config.json"
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "
+    SELECT json_set('$escaped', '\$.remote_binding', json_object(
+      'endpoint', 'https://remote.example',
+      'server_instance_id', '018f0000-0000-7000-8000-000000000001',
+      'remote_team_id', '$4',
+      'protocol_version', 1,
+      'capabilities', json_object('write_allowed_ciphers', json_array('none')),
+      'connected_at', '2026-07-30T00:00:00Z',
+      'disconnected_at', null
+    ));")"
+  printf '%s\n' "$updated" > "$cfg"
+}
+
+_connect_testteam_for_handover() {
+  _restore_install
+  _connect_team_for_handover testteam alice /tmp/install-handover-proj 018f0000-0000-7000-8000-000000000002
+}
+
+@test "install --update: an install in standalone mode is handed over to agmsgd, with one line saying so" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
+  grep -Fq 'Going back:' <<<"$output"
+  grep -Fq 'sync mode standalone' <<<"$output"
+  [ -f "$SK/run/sync-handover/testteam.json" ]
+}
+
+@test "install --update: when agmsgd is not running the update still completes and says what is left" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=stopped bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'Update complete' <<<"$output"
+  grep -Fq 'sync mode stays standalone for now' <<<"$output"
+  grep -Fq 'What is left:' <<<"$output"
+  grep -Fq 'sync mode agmsgd' <<<"$output"
+}
+
+@test "install --update: a systemd unit the user wrote is not disabled or stopped, and the update names that team" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  printf '%s\n' '#!/bin/sh' \
+    "echo \"\$@\" >> \"$SK/systemctl.log\"" \
+    'case "$*" in' \
+    "  *show*) printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;" \
+    '  *is-enabled*|*is-active*) exit 0 ;;' \
+    'esac' > "$SK/fake-systemctl"
+  chmod +x "$SK/fake-systemctl"
+  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'testteam: stays under your own systemd unit agmsg-remote-sync-testteam.service (not touched)' <<<"$output"
+  refute grep -Eq 'disable|stop' "$SK/systemctl.log"
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+@test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ -f "$BATS_TEST_TMPDIR/started" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
+}
+
+@test "install --update: an agmsgd turned off on purpose is not started, and the install stays standalone with one line" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  sqlite3 "$SK/run/install.db" "UPDATE daemon_intent SET desired = 'off';"
+  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ ! -f "$BATS_TEST_TMPDIR/started" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  [ "$(printf '%s\n' "$output" | grep -c 'turned off on purpose')" -eq 1 ]
+}
+
+@test "install --update: a standalone chosen on purpose stays, and the line says how to change it" {
+  _connect_testteam_for_handover
+  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
+  [ "$status" -eq 0 ]
+  [ -f "$SK/run/sync-mode-chosen" ]
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'kept: you chose it' <<<"$output"
+  grep -Fq 'sync mode agmsgd' <<<"$output"
+  refute grep -Fq 'Going back:' <<<"$output"
+}
+
+@test "remote.sh sync mode agmsgd ends an earlier explicit standalone, so the next update does not keep it" {
+  _connect_testteam_for_handover
+  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
+  [ -f "$SK/run/sync-mode-chosen" ]
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
+  [ "$status" -eq 0 ]
+  [ ! -f "$SK/run/sync-mode-chosen" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+@test "install --update: a hand-over that fails part way leaves every team synced and says the state of each" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  # a second connected team (it sorts last) whose hand-over record cannot be written: it fails after
+  # the first team has already been stopped and recorded
+  _connect_team_for_handover zteam bob /tmp/install-handover-proj2 018f0000-0000-7000-8000-000000000003
+
+  local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'case "${1:-}" in *remote-sync.mjs) ;; *) exit 1 ;; esac' \
+    'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
+    'trap "exit 0" TERM INT' \
+    'while :; do sleep 1; done' > "$fake_node"
+  chmod +x "$fake_node"
+  mkdir -p "$fake_bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'args=0' \
+    'case " $* " in *" -o args= "*) args=1 ;; esac' \
+    '[ "$args" = 1 ] || exec /bin/ps "$@"' \
+    "printf '%s\\n' 'bash $SK/scripts/internal/remote-sync.mjs run --team testteam'" > "$fake_bin/ps"
+  chmod +x "$fake_bin/ps"
+  # a mv that refuses to write one team's hand-over record and is the real mv for everything else
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'for last; do :; done' \
+    'case "$last" in */sync-handover/zteam.json) exit 1 ;; esac' \
+    "exec $(command -v mv) \"\$@\"" > "$fake_bin/mv"
+  chmod +x "$fake_bin/mv"
+  local engine_signature="$SK/scripts/internal/remote-sync.mjs run --team testteam"
+
+  run env PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" bash "$SK/scripts/remote.sh" sync start testteam
+  local old_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && old_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$old_pid" "$engine_signature"
+  [ "$status" -eq 0 ]
+
+  run env HOME="$FAKE_HOME" PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" AGMSG_TEST_DAEMON_HEALTH=ready \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  local new_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && new_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$new_pid" "$engine_signature"
+  [ "$status" -eq 0 ]
+  # the hand-over did stop testteam's engine (it was recorded) and failed on otherteam ...
+  [ -f "$SK/run/sync-handover/testteam.json" ]
+  # ... and testteam, standalone again, is no longer recorded as handed over
+  grep -Fq '"state":"reverted"' "$SK/run/sync-handover/testteam.json"
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'the hand-over to agmsgd did not finish' <<<"$output"
+  # ... so the update started testteam's engine again and said so, rather than leaving it without sync
+  grep -Fq 'testteam: its sync engine is running (standalone)' <<<"$output"
+  [ -f "$SK/run/remote-sync.testteam.pid" ]
+  kill -0 "$(cat "$SK/run/remote-sync.testteam.pid")"
+  refute grep -Fq 'keep running until then' <<<"$output"
+}
+
+@test "remote.sh sync mode agmsgd by hand: a team that fails leaves every team synced, as an update does" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  _connect_team_for_handover zteam bob /tmp/install-handover-proj2 018f0000-0000-7000-8000-000000000003
+  local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'case "${1:-}" in *remote-sync.mjs) ;; *) exit 1 ;; esac' \
+    'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
+    'trap "exit 0" TERM INT' \
+    'while :; do sleep 1; done' > "$fake_node"
+  chmod +x "$fake_node"
+  mkdir -p "$fake_bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'args=0' \
+    'case " $* " in *" -o args= "*) args=1 ;; esac' \
+    '[ "$args" = 1 ] || exec /bin/ps "$@"' \
+    "printf '%s\\n' 'bash $SK/scripts/internal/remote-sync.mjs run --team testteam'" > "$fake_bin/ps"
+  chmod +x "$fake_bin/ps"
+  # a mv that refuses to write one team's hand-over record and is the real mv for everything else
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'for last; do :; done' \
+    'case "$last" in */sync-handover/zteam.json) exit 1 ;; esac' \
+    "exec $(command -v mv) \"\$@\"" > "$fake_bin/mv"
+  chmod +x "$fake_bin/mv"
+  local engine_signature="$SK/scripts/internal/remote-sync.mjs run --team testteam"
+
+  run env PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" bash "$SK/scripts/remote.sh" sync start testteam
+  local old_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && old_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$old_pid" "$engine_signature"
+  [ "$status" -eq 0 ]
+
+  run env PATH="$fake_bin:$PATH" AGMSG_NODE="$fake_node" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
+  local new_pid=""
+  [ -f "$SK/run/remote-sync.testteam.pid" ] && new_pid="$(cat "$SK/run/remote-sync.testteam.pid")"
+  _agmsg_watch_pid "$new_pid" "$engine_signature"
+  [ "$status" -ne 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  grep -Fq 'testteam: its sync engine is running (standalone)' <<<"$output"
+  kill -0 "$(cat "$SK/run/remote-sync.testteam.pid")"
+}
+
+@test "remote.sh sync mode standalone says so when the choice could not be recorded, and does not promise it is kept" {
+  _connect_testteam_for_handover
+  # a directory where the marker file would go, so the write fails
+  mkdir "$SK/run/sync-mode-chosen"
+  run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync mode standalone
+  [ "$status" -ne 0 ]
+  grep -Fq 'the choice could not be recorded' <<<"$output"
+  grep -Fq 'would hand this install over to agmsgd again' <<<"$output"
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+}
+
+@test "remote.sh sync mode agmsgd says so when the earlier explicit-standalone record cannot be removed" {
+  _connect_testteam_for_handover
+  # a non-empty directory where the marker is expected: rm -f cannot remove it
+  mkdir -p "$SK/run/sync-mode-chosen/inside"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$SK/scripts/remote.sh" sync mode agmsgd
+  [ "$status" -ne 0 ]
+  grep -Fq 'could not be removed' <<<"$output"
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+@test "install --update: a hand-over that finished but could not remove the old explicit-standalone record reports agmsgd, and puts nothing back" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  # not a file, so the update does not read it as a choice to keep, and rm -f cannot remove it
+  mkdir -p "$SK/run/sync-mode-chosen/inside"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  grep -Fq 'The hand-over finished' <<<"$output"
+  grep -Fq 'could not be removed' <<<"$output"
+  refute grep -Fq 'stays standalone' <<<"$output"
+  refute grep -Fq 'its sync engine is running (standalone)' <<<"$output"
+}
+
+@test "install --update: an install already on agmsgd is left alone, with no hand-over line" {
+  _connect_testteam_for_handover
+  printf 'agmsgd\n' > "$SK/run/sync-mode"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  refute grep -Fq 'Going back:' <<<"$output"
+  refute grep -Fq 'stays standalone for now' <<<"$output"
+}
+
 # 1.9.3 refused every age-v1 team on an internet http:// address and its engine
 # stopped for good. An update to a version that accepts that address again
 # starts such an engine by itself; nobody who was syncing has to type anything.
 # Same fake node and ps as the #963 test above; entirely within FAKE_HOME.
 _resume_fixture() {  # $1 = last fatal message
   _restore_install
+  # The standalone path, as in the #963 test: a new install runs the sync
+  # engines under agmsgd, and this is about the engine the update starts itself.
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  : > "$SK/run/sync-mode-chosen"
   bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-resume-proj
   local cfg="$SK/teams/testteam/config.json" escaped updated
   escaped="$(sed "s/'/''/g" "$cfg")"
@@ -1410,6 +1900,9 @@ _resume_fixture() {  # $1 = last fatal message
     ));")"
   printf '%s\n' "$updated" > "$cfg"
   mkdir -p "$SK/run"
+  # The engine this update resumes is one the install runs itself (standalone, chosen): under
+  # sync mode agmsgd the resume is agmsgd's, which these tests do not start.
+  printf 'standalone\n' > "$SK/run/sync-mode"; : > "$SK/run/sync-mode-chosen"
   printf '%s\n' '{"at":"2026-11-30T08:00:00.000Z","event":"engine.start"}' \
     "{\"at\":\"2026-11-30T08:00:01.000Z\",\"event\":\"fatal\",\"message\":\"$1\"}" \
     > "$SK/run/remote-sync.testteam.log"
@@ -1417,6 +1910,7 @@ _resume_fixture() {  # $1 = last fatal message
   RESUME_NODE="$SK/fake-node"; RESUME_BIN="$SK/fake-node-bin"
   printf '%s\n' '#!/usr/bin/env bash' \
     'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'case "${1:-}" in *remote-sync.mjs) ;; *) exit 1 ;; esac' \
     'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
     'trap "exit 0" TERM INT' \
     'while :; do sleep 1; done' > "$RESUME_NODE"
@@ -1498,6 +1992,346 @@ _resume_fixture() {  # $1 = last fatal message
     run kill -0 "$pid"
     [ "$status" -ne 0 ]
   fi
+}
+
+# --- an update hands a standalone install over to agmsgd by itself ---------------------------
+#
+# The hand-over is the one `remote.sh sync mode agmsgd` does. An update runs it once agmsgd has
+# been restarted, says so on one line, and never fails the update when it cannot finish.
+# AGMSG_TEST_DAEMON_HEALTH stands in for a live agmsgd (the same override the hand-over's own
+# tests use), so no daemon is started here.
+
+_connect_team_for_handover() {   # <team> <agent> <project> <remote-team-id>
+  local team="$1" cfg escaped updated
+  bash "$SK/scripts/join.sh" "$team" "$2" claude-code "$3"
+  cfg="$SK/teams/$team/config.json"
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "
+    SELECT json_set('$escaped', '\$.remote_binding', json_object(
+      'endpoint', 'https://remote.example',
+      'server_instance_id', '018f0000-0000-7000-8000-000000000001',
+      'remote_team_id', '$4',
+      'protocol_version', 1,
+      'capabilities', json_object('write_allowed_ciphers', json_array('none')),
+      'connected_at', '2026-07-30T00:00:00Z',
+      'disconnected_at', null
+    ));")"
+  printf '%s\n' "$updated" > "$cfg"
+}
+
+_connect_testteam_for_handover() {
+  _restore_install
+  _connect_team_for_handover testteam alice /tmp/install-handover-proj 018f0000-0000-7000-8000-000000000002
+}
+
+# A fresh install on a Claude Duet container restores the copy kept under
+# /mnt/project-files (AGMSG_DUET_BACKUP_ROOT stands in for that mount here).
+_duet_install_env() {   # <home>  (prints nothing; runs the fresh install)
+  run env HOME="$1" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" AGMSG_DUET_SETUP_PATH="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg
+}
+
+# A stand-in for npx: "npx -y agmsg@<v> install <args>" runs this checkout's install.sh <args>.
+_duet_fake_npx() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat > "$BATS_TEST_TMPDIR/bin/npx" <<EOF
+#!/usr/bin/env bash
+echo "npx \$*" >> "$BATS_TEST_TMPDIR/npx-calls"
+[ "\$1" = -y ] && shift
+shift   # agmsg@<version>
+[ "\$1" = install ] && shift
+exec bash "$REPO_ROOT/install.sh" "\$@"
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/bin/npx"
+}
+
+@test "install on a Duet container: the setup script follows the installed version and is never moved to an older one" {
+  mkdir -p "$BATS_TEST_TMPDIR/mnt"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  local setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" v
+  v="$(cat "$REPO_ROOT/VERSION")"
+  grep -Fq "if npx -y agmsg@$v install --terminal claude-code-remote" "$setup"
+  grep -Fq "setup script at $setup installs agmsg $v" <<<"$output"
+  # A script that already installs a newer agmsg is kept by an update.
+  sed -i.bak "s/agmsg@$v /agmsg@99.0.0 /" "$setup"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
+    AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'if npx -y agmsg@99.0.0 install' "$setup"
+  grep -Fq "setup script at $setup installs agmsg 99.0.0" <<<"$output"
+  grep -Fq 'scripts/host-setup.sh <team> <member>  once' <<<"$output"
+  # One from an older agmsg is raised to this one.
+  sed -i.bak "s/agmsg@99.0.0 /agmsg@1.0.0 /" "$setup"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
+    AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq "if npx -y agmsg@$v install" "$setup"
+}
+
+@test "install on a Duet container: after a rebuild the per-turn line brings agmsg back from the mount and reads; a failed restore says so and runs nothing else" {
+  local oldhome="$BATS_TEST_TMPDIR/old" setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh"
+  mkdir -p "$oldhome" "$BATS_TEST_TMPDIR/mnt"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  [ -f "$setup" ]
+  # The rebuilt container: an empty HOME. The per-turn line's first part, as host-setup writes it.
+  _duet_fake_npx
+  local S="$SK/scripts"
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" CLAUDE_CODE_REMOTE=1 \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" AGMSG_DUET_SETUP_PATH="$setup" \
+    bash -c "[ -f $S/agmsg ] || bash $setup --turn && { echo READ-RAN ; }"
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsg setup: installing agmsg' <<<"$output"
+  grep -q 'restored this machine from the backup' <<<"$output"
+  grep -Fq 'READ-RAN' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  # A restore that fails: the setup script says so, exits 1 with --turn, and the read does not run.
+  rm -rf "$SK"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/npx"
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    bash -c "[ -f $S/agmsg ] || bash $setup --turn && { echo READ-RAN ; }"
+  [ "$status" -eq 1 ]
+  grep -Fq 'agmsg could not be installed and restored' <<<"$output"
+  refute grep -Fq 'READ-RAN' <<<"$output"
+  # As the environment's Setup script (no --turn) the same failure does not fail the environment.
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$setup"
+  [ "$status" -eq 0 ]
+}
+
+@test "install on a Duet container: a fresh install with a backup under the mount restores it before anything else, keys included" {
+  local oldhome="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$oldhome"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  [ "$(head -n 1 "$old/run/install-terminal")" = claude-code-remote ]
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  grep -q 'restored this machine from the backup' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+}
+
+@test "install on a Duet container: a backup from a newer agmsg stops the install after it is whole, saying so; nothing is restored" {
+  local oldhome="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$oldhome"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  sed 's/^agmsg_version=.*/agmsg_version=99.0.0/' "$BATS_TEST_TMPDIR/mnt/g1.manifest" > "$BATS_TEST_TMPDIR/mnt/g1.new"
+  mv "$BATS_TEST_TMPDIR/mnt/g1.new" "$BATS_TEST_TMPDIR/mnt/g1.manifest"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 1 ]
+  grep -q 'written by agmsg 99.0.0; install that version or newer' <<<"$output"
+  grep -q 'move that folder aside' <<<"$output"
+  [ ! -e "$SK/run/device/age.key" ]
+  [ -f "$SK/SKILL.md" ]
+}
+
+# The same, finding the backup by the locator folders under the mount (no --locator given).
+_duet_backup_under_base() {   # <home-name> <key text>
+  local h="$BATS_TEST_TMPDIR/$1"
+  mkdir -p "$h"
+  run env HOME="$h" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/none" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  local sk="$h/.agents/skills/agmsg"
+  mkdir -p "$sk/run/device"
+  printf '%s\n' "$2" > "$sk/run/device/age.key"
+  run env HOME="$h" SKILL_DIR="$sk" AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$sk/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup
+  [ "$status" -eq 0 ]
+}
+
+@test "install on a Duet container: with no locator given, the one backup under the mount is restored; several are listed and none is restored, no new machine" {
+  _duet_backup_under_base old1 key-of-one
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -q 'restored this machine from the backup' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = key-of-one ]
+  _duet_backup_under_base old2 key-of-two
+  local second="$BATS_TEST_TMPDIR/second"
+  mkdir -p "$second"
+  run env HOME="$second" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 1 ]
+  grep -q '2 backups of this install exist' <<<"$output"
+  grep -q 'nothing was installed' <<<"$output"
+  grep -q 'install --cmd agmsg --locator <id>' <<<"$output"
+  grep -q 'newest generation: 20' <<<"$output"
+  [ ! -e "$second/.agents/skills/agmsg" ]
+}
+
+@test "install on a Duet container: with no locator, a damaged backup is not mistaken for none: it is restored or refused, never a new machine" {
+  _duet_backup_under_base old1 key-of-one
+  local loc; loc="$(ls "$BATS_TEST_TMPDIR/base/agmsg")"
+  printf 'garbage\n' > "$BATS_TEST_TMPDIR/base/agmsg/$loc/g1.manifest"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 1 ]
+  grep -q 'could not be restored' <<<"$output"
+  [ ! -e "$SK/run/device/age.key" ]
+}
+
+@test "install on a Duet container: with one backup that is only an archive, or only a manifest, the install stops saying it could not be restored" {
+  local shape
+  for shape in tgz-only manifest-only; do
+    _duet_backup_under_base "old-$shape" key-of-one
+    local base="$BATS_TEST_TMPDIR/base-$shape"
+    local newest; newest="$(ls -t "$BATS_TEST_TMPDIR/base/agmsg" | head -n 1)"
+    mkdir -p "$base/agmsg"
+    cp -R "$BATS_TEST_TMPDIR/base/agmsg/$newest" "$base/agmsg/$newest"
+    local loc="$newest"
+    local dir="$base/agmsg/$loc"
+    if [ "$shape" = tgz-only ]; then command rm -f "$dir/g1.manifest"; else command rm -f "$dir/g1.tgz"; fi
+    local home="$BATS_TEST_TMPDIR/new-$shape"
+    mkdir -p "$home"
+    run env HOME="$home" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+      AGMSG_DUET_BACKUP_BASE="$base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+    [ "$status" -eq 1 ]
+    grep -q 'could not be restored' <<<"$output"
+    [ ! -e "$home/.agents/skills/agmsg/run/device/age.key" ]
+  done
+}
+
+@test "install on a Duet container: a locator that matches no backup is refused with nothing installed; with no backup at all it is a normal first install" {
+  _duet_backup_under_base old1 key-of-one
+  local second="$BATS_TEST_TMPDIR/second"
+  mkdir -p "$second"
+  run env HOME="$second" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg --locator 0123456789abcdef
+  [ "$status" -eq 1 ]
+  grep -q 'no backup for locator 0123456789abcdef was found' <<<"$output"
+  [ ! -e "$second/.agents/skills/agmsg" ]
+  run env HOME="$second" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg --locator nothex
+  [ "$status" -eq 1 ]
+  grep -q 'must be the 16 hex characters' <<<"$output"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/empty" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/device/age.key" ]
+}
+
+@test "install on a Duet container: a restore that could not finish leaves a marker, and the next run retries it" {
+  local oldhome="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$oldhome"
+  _duet_install_env "$oldhome"
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  cp "$BATS_TEST_TMPDIR/mnt/g1.tgz" "$BATS_TEST_TMPDIR/g1.good"
+  head -c 60 "$BATS_TEST_TMPDIR/g1.good" > "$BATS_TEST_TMPDIR/mnt/g1.tgz"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 1 ]
+  [ -e "$SK/run/duet-restore-incomplete" ]
+  [ ! -e "$SK/run/device/age.key" ]
+  cp "$BATS_TEST_TMPDIR/g1.good" "$BATS_TEST_TMPDIR/mnt/g1.tgz"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  [ ! -e "$SK/run/duet-restore-incomplete" ]
+}
+
+# The dots marker: recorded at install from the start text (--terminal dots), read from
+# run/install-terminal by both readers of drivers/env-markers.conf.
+_markers_of() {   # <skill dir> -> "<bash reader>|<node reader>"
+  local sk="$1" b n
+  b="$(bash -c ". '$sk/scripts/lib/env-markers.sh'; agmsg_env_markers" | tr '\n' ',')"
+  n="$(node -e "import('$sk/scripts/internal/device-token.mjs').then(m => console.log(m.envMarkers().join(',') + (m.envMarkers().length ? ',' : '')))")"
+  printf '%s|%s\n' "$b" "$n"
+}
+
+@test "install --terminal dots: the terminal is recorded and both marker readers say dots; without the flag neither does" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+  # a start text without the line: no record, no marker
+  local plain="$BATS_TEST_TMPDIR/plain"
+  mkdir -p "$plain"
+  run env HOME="$plain" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$plain/.agents/skills/agmsg/run/install-terminal" ]
+  [ "$(_markers_of "$plain/.agents/skills/agmsg")" = "|" ]
+}
+
+@test "install --terminal dots: an update keeps the record; uninstall and a plain reinstall drop it; a reinstall with the flag records it again; a second install is its own" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+  # two copies on one computer: the second one carries no record unless it was installed with the flag
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd side
+  [ "$status" -eq 0 ]
+  [ ! -e "$FAKE_HOME/.agents/skills/side/run/install-terminal" ]
+  [ "$(_markers_of "$FAKE_HOME/.agents/skills/side")" = "|" ]
+  run env HOME="$FAKE_HOME" bash "$SK/uninstall.sh" --yes
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/install-terminal" ]
+  [ "$(_markers_of "$SK")" = "|" ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+}
+
+@test "install --terminal dots: another host's live signal in the same run does not replace the named record" {
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  grep -q "host: dots (named with --terminal, kept), also matched: claude-code-remote" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+}
+
+@test "install --update --terminal dots: an install with no record gets it from the update, and both marker readers say dots" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/install-terminal" ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update --terminal dots
+  [ "$status" -eq 0 ]
+  grep -q "recorded 'dots' as this install's terminal" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+}
+
+@test "install --update --terminal: a name that is not a host terminal driver is said, and the record is unchanged" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update --terminal tmux
+  [ "$status" -eq 0 ]
+  grep -q "could not record 'tmux'" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+}
+
+@test "install --terminal: a name that is not a host terminal driver is said and not recorded" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal nonesuch
+  [ "$status" -eq 0 ]
+  grep -q "could not record 'nonesuch'" <<<"$output"
+  [ ! -e "$SK/run/install-terminal" ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal tmux
+  grep -q "could not record 'tmux'" <<<"$output"
 }
 
 # #1387: reproduces the exact shape that leaked a real fake-node engine for
@@ -2776,7 +3610,7 @@ EOF
 # later run either.
 @test "install: bare --update preserves every renderable type's SKILL.md flavor (#846, #1449)" {
   local t dedicated expect
-  dedicated=" claude-code copilot opencode hermes grok-build antigravity "
+  dedicated=" claude-code copilot opencode hermes muse grok-build antigravity "
   while IFS= read -r t; do
     local cmd="agmsg-$t"
     expect="$t"
@@ -3750,9 +4584,18 @@ CYG
   [ "$status" -eq 0 ]
   local version
   version="$(cat "$REPO_ROOT/VERSION")"
-  grep -Fq "agmsg was updated to $version. This session still has the old skill loaded." <<< "$output"
+  # A prerelease has no CHANGELOG.md section, so its line names the GitHub release instead.
+  case "$version" in
+    *-*)
+      grep -Fq "agmsg was updated to $version, a prerelease. This session still has the old skill loaded." <<< "$output"
+      grep -Fq "https://github.com/fujibee/agmsg/releases/tag/v$version" <<< "$output"
+      ;;
+    *)
+      grep -Fq "agmsg was updated to $version. This session still has the old skill loaded." <<< "$output"
+      grep -Fq "read the $version section of \"$SK/CHANGELOG.md\"" <<< "$output"
+      ;;
+  esac
   grep -Fq "$SK/SKILL.md" <<< "$output"
-  grep -Fq "read the $version section of \"$SK/CHANGELOG.md\"" <<< "$output"
   cmp "$REPO_ROOT/CHANGELOG.md" "$SK/CHANGELOG.md"
   HOME="$FAKE_HOME" CODEX_HOME="$profile" run bash "$SK/scripts/inbox.sh" update-team alice
   [ "$status" -eq 0 ]
@@ -3952,4 +4795,261 @@ CYG
   grep -Fxq "  ~/.agents/skills/<cmd>/scripts/join.sh <team> <name> <type> <project>" "$out"
   HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --help > "$out" 2>&1
   grep -Fxq "  --cmd <name>    Select one installation under ~/.agents/skills" "$out"
+}
+
+# --- Muse skill (~/workspace/custom-skills/<name>/SKILL.md on a Muse VM) ---
+
+@test "install: no Muse skill on a machine without Muse's home markers, or when AGMSG_MUSE_SKILLS_DIR is missing" {
+  _restore_install
+  mkdir -p "$FAKE_HOME/workspace/custom-skills"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ ! -e "$FAKE_HOME/workspace/custom-skills/agmsg" ]
+  AGMSG_MUSE_SKILLS_DIR="$FAKE_HOME/missing" HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ ! -e "$FAKE_HOME/missing" ]
+  [ ! -e "$FAKE_HOME/workspace/custom-skills/agmsg" ]
+}
+
+@test "install: on a Muse VM the skill goes to ~/workspace/custom-skills, is refreshed, and uninstall removes it" {
+  _restore_install
+  local skill="$FAKE_HOME/workspace/custom-skills/agmsg/SKILL.md"
+  mkdir -p "$FAKE_HOME/side-chats"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ -f "$skill" ]
+  grep -q "whoami.sh \"\$(pwd)\" muse" "$skill"
+  grep -q "^name: agmsg" "$skill"
+  echo "tampered" > "$skill"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  refute grep -q "^tampered$" "$skill"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --yes
+  [ ! -e "$skill" ]
+  [ -d "$FAKE_HOME/workspace/custom-skills" ]
+}
+
+@test "install: AGMSG_MUSE_SKILLS_DIR names the Muse skill directory when it exists" {
+  _restore_install
+  local dir="$FAKE_HOME/elsewhere"
+  mkdir -p "$dir"
+  AGMSG_MUSE_SKILLS_DIR="$dir" HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ -f "$dir/agmsg/SKILL.md" ]
+}
+
+@test "install --update on a host install from before the record existed writes it, and the update prints no destination warning" {
+  run env HOME="$FAKE_HOME" GROK_BOT_CLAIM_PRINCIPAL=principal-value bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" GROK_BOT_CLAIM_PRINCIPAL=principal-value bash "$SK/scripts/join.sh" walk grokbot codex "$BATS_TEST_TMPDIR"
+  [ "$status" -eq 0 ]
+  rm -f "$SK/run/install-terminal"
+  run env HOME="$FAKE_HOME" GROK_BOT_CLAIM_PRINCIPAL=principal-value bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = grokbot ]
+  if grep -qi 'no destination' <<< "$output"; then return 1; fi
+}
+
+# Run a command with its stdout on a pty, the way a person at a terminal runs the installer.
+# No agent session marker reaches it (the suite itself may run under an agent).
+_in_pty() {
+  local clean=(env -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID -u CODEX_SANDBOX -u GEMINI_CLI -u GROK_SESSION_ID)
+  # BSD script (macOS) takes the command as arguments; util-linux script takes it via -c.
+  if [ "$(uname -s)" != Linux ]; then
+    script -q /dev/null "${clean[@]}" "$@" </dev/null
+  else
+    script -qc "$(printf '%q ' "${clean[@]}" "$@")" /dev/null </dev/null
+  fi
+}
+
+@test "install: the GitHub star line is never printed when stdout is not a terminal (an agent's shell), fresh or update" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  refute grep -qi "star on github" <<<"$output"
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  refute grep -qi "star on github" <<<"$output"
+  [ ! -e "$SK/run/star-ask-shown" ]
+}
+
+@test "install: at a terminal a fresh install ends with the star line, and a later update does not repeat it" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Enjoying agmsg? A star on GitHub helps: https://github.com/fujibee/agmsg" <<<"$output")" -eq 1 ]
+  [ -e "$SK/run/star-ask-shown" ]
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "Update complete" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+}
+
+@test "install --update: at a terminal the star line is shown once per install, then never again" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 1 ]
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "Update complete" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+}
+
+@test "install: on a pty inside an agent's session (its marker set) the star line is not printed and nothing is recorded" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run _in_pty env HOME="$FAKE_HOME" CODEX_THREAD_ID=t-1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -q "Docs: https://agmsg.cc/" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+  [ ! -e "$SK/run/star-ask-shown" ]
+  run _in_pty env HOME="$FAKE_HOME" CLAUDECODE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "Update complete" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+  [ ! -e "$SK/run/star-ask-shown" ]
+  run _in_pty env HOME="$FAKE_HOME" GEMINI_CLI=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+  [ ! -e "$SK/run/star-ask-shown" ]
+}
+
+@test "install --update with nothing installed installs instead of refusing" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ "$status" -eq 0 ]
+  grep -qF "Nothing installed yet: installing instead of updating." <<<"$output"
+  [ -f "$SK/.agmsg" ]
+  [ -x "$SK/scripts/send.sh" ]
+}
+
+@test "install --cmd <name> --update with nothing installed installs under that name" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg-x --update
+  [ "$status" -eq 0 ]
+  grep -qF "Nothing installed yet: installing instead of updating." <<<"$output"
+  [ -f "$FAKE_HOME/.agents/skills/agmsg-x/.agmsg" ]
+}
+
+@test "install --cmd <typo> --update while another install exists refuses and names the install there is" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmgs --update
+  [ "$status" -eq 1 ]
+  grep -qF "Not installed: ~/.agents/skills/agmgs" <<<"$output"
+  grep -qF "installed here: agmsg (update it with --cmd agmsg --update)" <<<"$output"
+  [ ! -e "$FAKE_HOME/.agents/skills/agmgs" ]
+}
+
+# A PATH with no sqlite3, a root `id`, and an apt-get that "installs" sqlite3 (links the real one).
+_path_without_sqlite3() {
+  local dir="$BATS_TEST_TMPDIR/nosqlite" tool real
+  real="$(command -v sqlite3)"
+  mkdir -p "$dir"
+  # Every command on the real PATH except sqlite3 (and id/apt-get, stubbed below).
+  local d f
+  local IFS=:
+  for d in $PATH; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      tool="${f##*/}"
+      case "$tool" in sqlite3|id|apt-get) continue ;; esac
+      [ -x "$f" ] && [ ! -e "$dir/$tool" ] && ln -s "$f" "$dir/$tool" 2>/dev/null
+    done
+  done
+  unset IFS
+  printf '#!/bin/sh\n[ "$1" = -u ] && echo 0 && exit 0\nexec /usr/bin/id "$@"\n' > "$dir/id"
+  printf '#!/bin/sh\necho "apt-get $*" >> "%s/apt.log"\n[ "$1" = install ] && ln -sf "%s" "%s/sqlite3"\nexit 0\n' "$BATS_TEST_TMPDIR" "$real" "$dir" > "$dir/apt-get"
+  chmod +x "$dir/id" "$dir/apt-get"
+  printf '%s' "$dir"
+}
+
+@test "install on a Claude Code remote container with no sqlite3 installs it with apt-get instead of stopping" {
+  local p; p="$(_path_without_sqlite3)"
+  run env -i HOME="$FAKE_HOME" PATH="$p" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  grep -qF "sqlite3 is missing on this container: installing it with apt-get" <<<"$output"
+  refute grep -qF "sqlite3 is required but not found" <<<"$output"
+  grep -qF "apt-get install -y -qq sqlite3" "$BATS_TEST_TMPDIR/apt.log"
+}
+
+@test "install elsewhere with no sqlite3 still stops and names it, without apt-get" {
+  local p; p="$(_path_without_sqlite3)"
+  run env -i HOME="$FAKE_HOME" PATH="$p" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 1 ]
+  grep -qF "sqlite3 is required but not found" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/apt.log" ]
+}
+
+# --- the update's restart of the engines it found running (quiet when agmsgd runs them) ---
+
+_restart_engines_fixture() {   # <sync-mode> <shape>
+  local fns="$BATS_TEST_TMPDIR/fns.sh" skill="$BATS_TEST_TMPDIR/skill" tab=$'\t'
+  mkdir -p "$skill/scripts" "$skill/run"
+  printf '%s\n' "$1" > "$skill/run/sync-mode"
+  # The shapes `remote.sh status` really prints (no team given: every connected team).
+  case "$2" in
+    standalone-running) printf '%s\n' "encA${tab}connected (engine running, pid 7) since x" ;;
+    standalone-down) printf '%s\n' "encA${tab}connected (engine stopped — run: bash r sync start encA) since x" ;;
+    agmsgd-running) printf '%s\n' "encA${tab}connected (sync mode agmsgd: agmsgd runs the engine) since x" "${tab}${tab}Sync for 'encA' is run by agmsgd: state running; pid 7; last completed cycle y" ;;
+    agmsgd-held) printf '%s\n' "encA${tab}connected (sync mode agmsgd: agmsgd runs the engine) since x" "${tab}${tab}Sync for 'encA' is run by agmsgd: state held_elsewhere; pid 7" ;;
+    agmsgd-down) printf '%s\n' "encA${tab}connected (sync mode agmsgd: agmsgd runs the engine) since x" "${tab}${tab}Sync for 'encA' is run by agmsgd: state refused; a reason" ;;
+    two-teams) printf '%s\n' "encA${tab}connected (engine running, pid 7) since x" "encB${tab}connected (engine stopped — run: bash r sync start encB) since x" ;;
+  esac > "$BATS_TEST_TMPDIR/status.out"
+  cat > "$skill/scripts/remote.sh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$BATS_TEST_TMPDIR/calls"
+case "\$1" in status) cat "$BATS_TEST_TMPDIR/status.out" ;; esac
+exit 0
+EOF
+  sed -n '/^agmsg_install_teams_up() {/,/^# An install that syncs its teams/p' "$REPO_ROOT/install.sh" | sed '$d' > "$fns"
+  : > "$BATS_TEST_TMPDIR/calls"
+  FNS="$fns"; SKILL="$skill"
+}
+
+@test "update restart: under agmsgd a team the supervisor runs prints nothing and is not restarted by hand" {
+  _restart_engines_fixture agmsgd agmsgd-running
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  ! grep -q 'sync restart' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: under agmsgd a team held by an engine the user started is running, so it prints nothing" {
+  _restart_engines_fixture agmsgd agmsgd-held
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ -z "$output" ]
+}
+
+@test "update restart: under agmsgd a team that is down at the end gets exactly one line, and no sync restart" {
+  _restart_engines_fixture agmsgd agmsgd-down
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "the sync engine for 'encA' is not running yet; agmsgd starts it" <<<"$output"
+  ! grep -q 'sync restart' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: a standalone install still restarts the engine, and says nothing when it runs (a user unit running reads the same)" {
+  _restart_engines_fixture standalone standalone-running
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  grep -q 'sync restart encA' "$BATS_TEST_TMPDIR/calls"
+}
+
+@test "update restart: a standalone team still down after the restart gets exactly one line with the command" {
+  _restart_engines_fixture standalone standalone-down
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "encA" 2>&1' _ "$FNS" "$SKILL"
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "run: bash $SKILL/scripts/remote.sh sync restart encA" <<<"$output"
+}
+
+@test "update restart: several teams are checked together; only the one that is down is named, and the wait is one bound for the update" {
+  _restart_engines_fixture standalone two-teams
+  run bash -c 'sleep() { :; }; source "$1"; agmsg_install_restart_running_engines "$2" "$(printf "encA\nencB")" 2>&1' _ "$FNS" "$SKILL"
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  grep -Fq "'encB'" <<<"$output"
+  # the status was asked for every team at once: at most 6 rounds for the whole update, not 6 per team
+  [ "$(grep -c '^status' "$BATS_TEST_TMPDIR/calls")" -le 6 ]
+}
+
+@test "update restart: with no engine running before the update it says so and restarts nothing" {
+  _restart_engines_fixture standalone standalone-running
+  run bash -c 'source "$1"; agmsg_install_restart_running_engines "$2" ""' _ "$FNS" "$SKILL"
+  grep -Fq "no sync engine was running before this update" <<<"$output"
+  [ ! -s "$BATS_TEST_TMPDIR/calls" ]
 }

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Usage:
-#   remote.sh connect --endpoint <url> [--e2ee] <team>
+#   remote.sh connect --endpoint <url> [--e2ee|--plain] [--encrypted-only] <team>
 #   remote.sh pull --endpoint <url> [--e2ee] [--team-id <uuid>] <team>
 #   remote.sh unlock <team> --bundle <file> --confirm-digest <sha256>
 #   remote.sh unlock <team> --snapshot <file> (--identity <file>|--identity-stdin)
@@ -42,6 +42,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONNECTION_ROOT="${AGMSG_SYNC_CONNECTION_DIR:-$SKILL_DIR}"
 
+# Set by _remote_agmsgd_ensure_running when agmsgd could not be started; read by
+# connect and pull for their summary line. Assigned here so the environment
+# cannot supply it.
+_REMOTE_AGMSGD_NOT_STARTED=""
+
 # Whether the caller of _remote_sync_engine_start already holds this team's lock.
 #
 # Assigned unconditionally, NOT `${VAR:-0}`: the point of the flag is that it
@@ -62,8 +67,11 @@ source "$SCRIPT_DIR/lib/operator-guidance.sh"
 source "$SCRIPT_DIR/lib/shquote.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/require-python3.sh"
+# shellcheck source=lib/require-jq.sh
+source "$SCRIPT_DIR/lib/require-jq.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/node.sh"
+source "$SCRIPT_DIR/lib/age.sh"
 # For _agmsg_pid_alive_local — the one piece of watch.sh's daemon plumbing that
 # is already a shared, reusable helper. The LOCAL probe, because every pid this
 # file checks is one it minted itself (#652); see the lifecycle note below. The rest of the sync engine's lifecycle
@@ -75,12 +83,27 @@ source "$SCRIPT_DIR/lib/instance-id.sh"
 # `shasum` is absent in Git for Windows' Git Bash.
 # shellcheck source=lib/hash.sh
 source "$SCRIPT_DIR/lib/hash.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/env-markers.sh"
 # The durable "down or degraded" record shown by doctor and at session start.
 # shellcheck source=lib/down-notice.sh
 source "$SCRIPT_DIR/lib/down-notice.sh"
 
 TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
+# Only `reapprove --link-only` sets this, for its own flow; a value from the caller's environment is never honoured.
+REMOTE_DEVICE_LINK_ONLY=0
+# 1 when `connect --e2ee` was given: the device code request then names its team in "e2ee_team_ids" (an ordinary connect sends an empty list).
+REMOTE_DEVICE_E2EE=0
+# Set only while cmd_connect runs, to own/default/empty: the Agmsg-Team-Mode value for every
+# request this connect sends that also carries Agmsg-Team-ID, INCLUDING the ones sent before
+# the binding exists -- those are the requests that can claim the team (the first request
+# naming a new team id is the claim), so they cannot wait for a stored field that is not
+# written yet. A request outside a connect that has no stored team_mode to read sends none,
+# which is correct: either the team was never bound against a server naming this feature, or
+# (a pull's bootstrap read) the team is already claimed and nothing here needs to claim it
+# again. Read by _remote_team_header_lines below; nothing else should read or set it.
+_REMOTE_CONNECT_TEAM_MODE=""
 
 _agmsg_sqlesc() { printf %s "$1" | LC_ALL=C sed "s/'/''/g"; }
 
@@ -94,7 +117,7 @@ _remote_local_roster_count() {
   local cfg="$1" escaped
   [ -f "$cfg" ] || { echo 0; return; }
   escaped=$(LC_ALL=C sed "s/'/''/g" "$cfg")
-  agmsg_sqlite_mem "SELECT COALESCE((SELECT count(*) FROM
+  _remote_sql "SELECT COALESCE((SELECT count(*) FROM
     json_each(json_extract('$escaped', '\$.agents'))), 0);"
 }
 
@@ -107,19 +130,29 @@ _remote_sync_config_file() {
   printf '%s/remote-sync/%s.json' "$(agmsg_storage_dir)" "$encoded"
 }
 
-# <escaped> is spliced as a genuine SQL string literal below, NOT bound via
-# `.param set`: the sqlite3 shell's dot-command tokenizer does not honour SQL
-# '' escaping (unlike a real SQL statement's string literals), so
+# _remote_sql <statement>: one in-memory sqlite statement, given on standard
+# input so that nothing it contains (a document that names a secret) is ever an
+# argument of the sqlite3 process.
+_remote_sql() { agmsg_sqlite_mem_stdin <<< "$1"; }
+
+# A document is spliced into the statement as a genuine SQL string literal,
+# NOT bound via `.param set`: the sqlite3 shell's dot-command tokenizer does not
+# honour SQL '' escaping (unlike a real SQL statement's string literals), so
 # `.param set :json '...'` silently mis-parses as soon as the config
 # contains any single quote (#87 cluster; see resolve-project.sh's
 # `resolve_team` for the same caveat, and PR #482 for the sibling-script fix
-# this mirrors — e.g. a remote_team_name containing an apostrophe, which
-# _remote_commit below stores as ordinary, unremarkable JSON text).
+# this mirrors -- e.g. a remote_team_name containing an apostrophe, which
+# _remote_commit below stores as ordinary, unremarkable JSON text). The
+# statement then goes to sqlite on standard input, never as an argument, and the
+# helpers that pick one field out of a document hand sqlite the document as a
+# private file (a document that names a secret is written to disk for the
+# length of one call, 0600, then removed) rather than as text in the statement.
 _remote_read_config_field() {
-  local cfg="$1" path="$2" escaped
+  local cfg="$1" path="$2"
   [ -f "$cfg" ] || { echo "null"; return; }
-  escaped=$(LC_ALL=C sed "s/'/''/g" "$cfg")
-  agmsg_sqlite_mem "SELECT json_extract('$escaped', '$path');"
+  # sqlite reads the team config from the file; the server address in it is
+  # never put in an argument.
+  _remote_sql "SELECT json_extract(CAST(readfile('$(agmsg_sql_readfile_path "$cfg")') AS TEXT), '$path');"
 }
 
 # Bootstrap a brand-new local team dir/config, mirroring join.sh's own
@@ -163,19 +196,20 @@ _remote_ensure_team() {
 _remote_validate_endpoint() {
   local node
   node="$(agmsg_resolve_node)"
+  # The address goes in on stdin, never in argv: a process list is readable by
+  # every user on the machine.
   if [ "${2:-}" = sealed ]; then
-    "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" --sealed "$1"
+    printf '%s' "$1" | "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" --sealed --stdin
   else
-    "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" "$1"
+    printf '%s' "$1" | "$node" "$SCRIPT_DIR/internal/validate-endpoint.mjs" --stdin
   fi
 }
 
 # An endpoint, safe to print. Keeps the scheme, host and port; DROPS everything
 # else, and the list of what it drops is the point of this function:
 #
-#   path      — a hosted endpoint is `https://host/t/<token>`, and that token IS
-#               the capability. Anyone who reads it off a terminal, a screen
-#               share or a pasted log can connect as this team.
+#   path      — the host and port name the destination; a path is not needed
+#               for that and can carry more than a pasted log should.
 #   userinfo  — `scheme://user:pass@host` puts a credential before the host, so
 #               a "host and port only" rule that forgets it prints the password.
 #   query, fragment — no current endpoint carries either, and that is exactly
@@ -363,17 +397,11 @@ cmd_doctor() {
   # and data plane do not run at all. The three are not interchangeable and are
   # deliberately not reported the same way.
   if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
-    echo "  [x] age / age-keygen on PATH  (optional)"
+    echo "  [x] age / age-keygen on PATH  (optional; the bundled age is used when they are not)"
+  elif agmsg_resolve_node >/dev/null 2>&1; then
+    echo "  [x] encryption: the bundled age  (age / age-keygen are not on PATH and are not needed)"
   else
-    echo "  [ ] age / age-keygen on PATH  (optional)"
-    echo
-    echo "'age' enables end-to-end encryption. Remote sync works without it: teams"
-    echo "default to cipher \"none\", where the server stores blobs it does not read"
-    echo "but which are not encrypted end to end. Install it only if you want E2EE:"
-    echo "  macOS (Homebrew):      brew install age"
-    echo "  Debian/Ubuntu:         sudo apt install age"
-    echo "  Windows (winget):      winget install FiloSottile.age"
-    echo "See https://github.com/FiloSottile/age for other install methods."
+    echo "  [ ] encryption: needs node (or age and age-keygen); neither was found"
   fi
   echo
   # Reported with age, and optional for the same reason: only end-to-end
@@ -389,8 +417,8 @@ cmd_doctor() {
   else
     echo "  [ ] usable SHA-256 tool  (optional)"
     echo
-    echo "End-to-end encryption needs one of 'shasum', 'sha256sum' or 'openssl' for key"
-    echo "fingerprints and the age-v1 checkpoint. Remote sync without --e2ee does not use it:"
+    echo "Encryption needs one of 'shasum', 'sha256sum' or 'openssl' for key"
+    echo "fingerprints and the age-v1 checkpoint. Plain (unencrypted) remote sync does not use it:"
     echo "  macOS (Homebrew):      brew install openssl"
     echo "  Debian/Ubuntu:         sudo apt install coreutils"
     echo "  Windows (Git Bash):    ships with Git for Windows; reinstall it if 'sha256sum' is missing"
@@ -506,6 +534,33 @@ _remote_curl_quote() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
+# _remote_team_header_lines <team_id> [team_mode] -> the Agmsg-Team-ID line, plus an
+# Agmsg-Team-Mode line right after it when a mode is known. One place for every request
+# builder that sends Agmsg-Team-ID, so they all resolve Agmsg-Team-Mode the same way:
+# the explicit <team_mode> argument when the caller already has one (read from a bound
+# team's own config), else this process's connect-scoped value when a connect is running
+# (_REMOTE_CONNECT_TEAM_MODE, set once in cmd_connect -- see its own comment), else none.
+_remote_team_header_lines() {
+  local team_id="$1" team_mode="${2:-}"
+  [ -n "$team_id" ] || return 0
+  printf 'header = "Agmsg-Team-ID: %s"\n' "$(_remote_curl_quote "$team_id")"
+  [ -n "$team_mode" ] || team_mode="$_REMOTE_CONNECT_TEAM_MODE"
+  [ -n "$team_mode" ] && printf 'header = "Agmsg-Team-Mode: %s"\n' "$(_remote_curl_quote "$team_mode")"
+  return 0
+}
+
+# _remote_team_mode_of <cfg-file> -> the team_mode already stored on THIS binding (own/default),
+# or empty when it has none (a connect made before this header existed, a server with no opinion
+# on it, or no binding at all). This is what every caller outside cmd_connect must use: the
+# connect-scoped _REMOTE_CONNECT_TEAM_MODE above is empty once connect has returned, so a shell
+# command that reuses an existing binding (reapprove, set-endpoint, escrow-sync, epoch publish)
+# has to read the value back from where connect wrote it, not from that now-empty global.
+_remote_team_mode_of() {
+  local mode
+  mode="$(_remote_read_config_field "$1" '$.remote_binding.team_mode' 2>/dev/null)" || mode=""
+  case "$mode" in own|default) printf '%s' "$mode" ;; esac
+}
+
 # _remote_curl_path <path> — render <path> for embedding INSIDE a curl -K config
 # file. On Windows/Git Bash, MSYS translates POSIX paths to Windows form only for
 # a native binary's argv, NOT for paths read from a config file's contents, so an
@@ -521,8 +576,18 @@ _remote_curl_path() {
 # Posts <body_file> as the request body via a curl -K config file, so the
 # body (which holds the token) never appears in curl's own argv/ps. The
 # config file is 0600 and removed immediately after the call.
+_remote_http_post_json_retrying() {
+  local code
+  code="$(_remote_http_post_json "$@")" || return $?
+  if [ "$code" = "401" ]; then
+    # One retry with a fresh token, never a loop.
+    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_post_json "$@")" || return $?
+  fi
+  printf '%s' "$code"
+}
+
 _remote_http_post_json() {
-  local url="$1" body_file="$2" out_file="$3" header_file="$4" cfg http_code \
+  local url="$1" body_file="$2" out_file="$3" header_file="$4" team_header="${5:-}" team_mode="${6:-}" cfg http_code \
     work_dir header_fifo copier_pid curl_output curl_status=0 curl_err
   # ONE ALLOCATION BEFORE THE TRAP, AND EVERYTHING ELSE INSIDE IT.
   #
@@ -598,12 +663,16 @@ _remote_http_post_json() {
     printf 'header = "Content-Type: application/json"\n'
     printf 'header = "Agmsg-Protocol-Version: 1"\n'
     printf 'header = "Agmsg-Client-Version: %s"\n' "$(_remote_curl_quote "$(_remote_client_version)")"
+    # A device whose grants were widened is scoped by this header, as on every team route.
+    _remote_team_header_lines "$team_header" "$team_mode"
     printf 'dump-header = "%s"\n' "$(_remote_curl_path "$header_fifo")"
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
     printf 'data = "@%s"\n' "$(_remote_curl_path "$body_file")"
   } > "$cfg"
+  # The device's access token, when this install holds an approved device at that server.
+  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '%s' "$_REMOTE_AUTH_STOP_CODE"; return 0; }
   # Do not discard curl's stderr. On failure it is the only record of WHY, and
   # the caller only ever sees the HTTP code -- which this function reports as
   # "000" for every kind of failure alike. A Windows run spent a long time on a
@@ -648,12 +717,153 @@ _remote_http_post_json() {
   printf '%s' "$http_code"
 }
 
+# --- access token (accounts profile) -----------------------------------------
+#
+# A server that issues credentials approves this machine's device keys once, then
+# trades a signed single-use nonce for a short-lived access token. The token is
+# written by scripts/internal/device-token.mjs into a 0600 curl config line and
+# appended to the request's own 0600 config: it is never in argv, in a shell
+# variable, or on a terminal. A server with no device for it (the open profile)
+# gets no credential at all.
+_remote_device_token_module() {
+  printf '%s' "${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}"
+}
+
+# _remote_endpoint_origin <endpoint> -> scheme://host[:port], whatever path it carried
+_remote_endpoint_origin() {
+  local url="$1" scheme rest
+  scheme="${url%%://*}"; rest="${url#*://}"
+  rest="${rest%%[/?#]*}"; rest="${rest##*@}"
+  printf '%s://%s' "$scheme" "$rest"
+}
+
+# _remote_valid_data_plane_url <url> -> 0 when <url> is exactly an address --endpoint
+# itself would accept (https, or http to a private IP/.ts.net name -- the same
+# validator, reused rather than re-implementing its private-address allowance here)
+# with no userinfo, path, query or fragment. Anything else is refused outright
+# (never partially trusted, never fallen back to piecemeal) -- a server that sends
+# one is pointing this machine's data calls somewhere else, so the whole value has
+# to be exactly what it claims to be or it is not used at all.
+_remote_valid_data_plane_url() {
+  local url="${1%/}"
+  case "$url" in *@*) return 1 ;; esac
+  local rest="${url#*://}"
+  case "$rest" in */*|*\?*|*\#*) return 1 ;; esac
+  [ -n "$rest" ] && [ "$rest" != "$url" ] || return 1
+  _remote_validate_endpoint "$url" >/dev/null 2>&1
+}
+
+# _remote_device_meta_present -> 0 when anything exists at the device metadata path (a file, a
+# directory, a link, even a dangling one). Only an absent path means this install was never
+# approved anywhere; everything else goes to the module, which reads it or stops with a fault.
+_remote_device_meta_present() {
+  [ -e "$CONNECTION_ROOT/run/device/device.json" ] || [ -L "$CONNECTION_ROOT/run/device/device.json" ]
+}
+
+# _remote_has_device <endpoint> -> 0 when this install holds an approved device for that server and
+# the server has not refused it since (a removed or expired device is approved again)
+_remote_has_device() {
+  local node doc id state dp
+  _remote_device_meta_present || return 1
+  node="$(agmsg_resolve_node)" || return 1
+  doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$1")" 2>/dev/null)" || return 1
+  id="$(_remote_device_field "$doc" '$.device_id')"
+  state="$(_remote_device_field "$doc" '$.state')"
+  REMOTE_DEVICE_ID_NOW=""
+  REMOTE_DEVICE_DATA_PLANE_NOW=""
+  [ -n "$id" ] && { [ -z "$state" ] || [ "$state" = ok ]; } || return 1
+  REMOTE_DEVICE_ID_NOW="$id"
+  # The data-plane origin recorded for this approval (agmsg cloud's api/sync host
+  # split), from the SAME info call rather than a second node spawn.
+  dp="$(_remote_device_field "$doc" '$.data_plane_url')"
+  [ -n "$dp" ] && _remote_valid_data_plane_url "$dp" && REMOTE_DEVICE_DATA_PLANE_NOW="$dp"
+  return 0
+}
+
+# _remote_device_known_at <origin> -> 0 when this install's device.json already names a
+# device id for that origin, in ANY state (ok, revoked, expired, replaced...). Unlike
+# _remote_has_device, a refused id still counts: that is a reapprove case, not a resume one
+# (resume is only for an origin this install's own records show no device id for at all).
+_remote_device_known_at() {
+  local origin="$1" node doc id
+  _remote_device_meta_present || return 1
+  node="$(agmsg_resolve_node)" || return 1
+  doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" info "$(_remote_endpoint_origin "$origin")" 2>/dev/null)" || return 1
+  id="$(_remote_device_field "$doc" '$.device_id')"
+  [ -n "$id" ] && [ "$id" != null ]
+}
+
+# _remote_auth_append <url> <curl-config> [force] -> 0 sent or not needed, 1 a stated stop
+#
+# On a stop, _REMOTE_AUTH_STOP_CODE is the HTTP code the caller reports in place of 000: 429 when the
+# token exchange was answered with a rate limit (a wait, and said so), 000 for every other stop.
+_REMOTE_AUTH_STOP_CODE="000"
+_remote_auth_append() {
+  local url="$1" cfg="$2" force="${3:-}" origin path node auth rc=0 out
+  _REMOTE_AUTH_STOP_CODE="000"
+  case "$url" in *://*) ;; *) return 0 ;; esac
+  path="${url#*://}"; case "$path" in */*) path="/${path#*/}" ;; *) path="/" ;; esac
+  case "$path" in /v1/health*|/v1/device/*|/v1/token*) return 0 ;; esac
+  # An install that has never been approved anywhere has no device file: nothing to send, and no
+  # process is started to find that out.
+  # Anything at that path (a file, a directory, a link, even a dangling one) is handed to the
+  # module, which reads it or stops with a stated fault; only an absent path is "never approved".
+  _remote_device_meta_present || return 0
+  origin="$(_remote_endpoint_origin "$url")"
+  node="$(agmsg_resolve_node)" || { echo "agmsg: node is required to get an access token and was not found; nothing was sent." >&2; return 1; }
+  # Inside the caller's own private work directory, so its trap removes this file
+  # on a signal as well as on a normal return.
+  auth="${cfg%/*}/auth"
+  out="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" curl-config "$origin" "$auth" ${force:+--force} 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    cat "$auth" >> "$cfg"
+  else
+    # A caller that must tell this exchange's own refusal from a failure to ask (reapprove --all)
+    # names a file here: it receives the refusal word the token module returned just now, if any.
+    if [ -n "${_REMOTE_AUTH_REFUSAL_FILE:-}" ]; then
+      case "$out" in
+        *device_revoked*) printf 'device_revoked\n' ;;
+        *device_expired*) printf 'device_expired\n' ;;
+        *device_replaced*) printf 'device_replaced\n' ;;
+        *grant_missing*) printf 'grant_missing\n' ;;
+        *audience_mismatch*) printf 'audience_mismatch\n' ;;
+        *'"unauthenticated"'*) printf 'unauthenticated\n' ;;
+        *) : ;;
+      esac > "$_REMOTE_AUTH_REFUSAL_FILE" 2>/dev/null || true
+    fi
+    case "$out" in
+      *device_unapproved*) rc=0 ;;
+      *device_revoked*) echo "agmsg: this machine was removed from the account; it will not sync again until it is approved again." >&2 ;;
+      *device_expired*) echo "agmsg: this machine's approval expired from disuse; approve it again with: remote.sh reapprove <team>" >&2 ;;
+      *device_replaced*) echo "agmsg: this machine was signed in again elsewhere or reinstalled; this copy no longer syncs. If this copy should be the machine, run: remote.sh reapprove <team>" >&2 ;;
+      *grant_missing*) echo "agmsg: this machine is not approved for this team; run: remote.sh grant-add <team>" >&2 ;;
+      *audience_mismatch*) echo "agmsg: the server answers to a different origin than the one this machine signed for." >&2 ;;
+      *rate_limited*)
+        _REMOTE_AUTH_STOP_CODE="429"
+        echo "agmsg: the server asked this machine to slow down; nothing was sent, and the engine tries again on its own." >&2 ;;
+      *) echo "agmsg: could not get an access token from the server." >&2 ;;
+    esac
+  fi
+  rm -f "$auth"
+  return "$rc"
+}
+
 # _remote_http_get_json <url> <team_id> <out_body_file> -> prints http_code
 # The team-scoped read routes take their team from the Agmsg-Team-ID header.
 # Nothing else is sent, because there is nothing else to send: this protocol
 # carries no credential at all (see cmd_connect).
+_remote_http_get_json_retrying() {
+  local code
+  code="$(_remote_http_get_json "$@")" || return $?
+  if [ "$code" = "401" ]; then
+    # One retry with a fresh token, never a loop.
+    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_get_json "$@")" || return $?
+  fi
+  printf '%s' "$code"
+}
+
 _remote_http_get_json() {
-  local url="$1" team_id="$2" out_file="$3" cfg curl_output curl_status=0 \
+  local url="$1" team_id="$2" out_file="$3" team_mode="${4:-}" cfg curl_output curl_status=0 \
     curl_err work_dir
   # One allocation, then the trap, then everything else inside it -- the same
   # shape as the POST helper and for the same two reasons. A trap set inside a
@@ -671,11 +881,13 @@ _remote_http_get_json() {
     printf 'request = "GET"\n'
     printf 'header = "Agmsg-Protocol-Version: 1"\n'
     printf 'header = "Agmsg-Client-Version: %s"\n' "$(_remote_curl_quote "$(_remote_client_version)")"
-    printf 'header = "Agmsg-Team-ID: %s"\n' "$team_id"
+    _remote_team_header_lines "$team_id" "$team_mode"
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
+    printf 'dump-header = "%s"\n' "$(_remote_curl_path "$work_dir/headers")"
   } > "$cfg"
+  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '%s' "$_REMOTE_AUTH_STOP_CODE"; return 0; }
   # Same reason as the POST helper: discarding stderr leaves "000" as the only
   # thing anyone sees, and "000" is what this reports for every failure alike.
   # `pull` goes through here, so a failure on this path was as undiagnosable as
@@ -695,9 +907,1123 @@ _remote_http_get_json() {
   if [ "$curl_status" -ne 0 ] && [ -s "$curl_err" ]; then
     cat "$curl_err" >&2 || true
   fi
+  _remote_note_retry_after "$curl_output" "$work_dir/headers" "$out_file"
   rm -rf "$work_dir"
   trap - EXIT INT TERM
   printf '%s' "$curl_output"
+}
+
+# --- device approval ---------------------------------------------------------
+#
+# Some servers let a machine join by approval instead of by a hand-carried
+# address: the user opens a URL, types a short code, and the server hands the
+# machine a data address. A server says it does this in the `features` array of
+# its unauthenticated GET /v1/health. Nothing else decides it: not the host
+# name, not the path, not a setting here. A health answer that is not 200, is
+# not JSON, has no `features`, or does not list "device-approval" leaves every
+# command exactly as it was.
+#
+# The device keys and the access-token cache are written only as 0600 files under
+# the install's run directory. No key or token is printed or put on a command line.
+
+_REMOTE_DEVICE_CLIENT_ID="agmsg-cli"
+# Set only by --machine-name; never read from the caller's environment.
+REMOTE_DEVICE_MACHINE_NAME=""
+# Set only by --agent-name: the agent this approval is for (the member name the first start
+# picked), shown on the approval screen next to the computer's name. Sent only to a server that
+# lists "agent-name"; never read from the caller's environment.
+REMOTE_DEVICE_AGENT_NAME=""
+REMOTE_DEVICE_ORG=""
+REMOTE_DEVICE_AGENT_NAME_SET=0
+
+# _remote_http_json_call <method> <url> <body_file|-> <out_body_file> [<bearer>] -> prints http_code
+# One request, no team header (the device routes have no team yet). The bearer,
+# when given, goes in the 0600 curl config file, never in argv.
+_remote_http_json_call_retrying() {
+  local code
+  code="$(_remote_http_json_call "$@")" || return $?
+  if [ "$code" = "401" ]; then
+    code="$(_REMOTE_AUTH_FORCE=1 _remote_http_json_call "$@")" || return $?
+  fi
+  printf '%s' "$code"
+}
+
+_remote_http_json_call() {
+  local method="$1" url="$2" body_file="$3" out_file="$4" team_header="${5:-}" team_mode="${6:-}" \
+    cfg curl_output curl_status=0 curl_err work_dir
+  work_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-curl.XXXXXX")"
+  trap "rm -rf $(printf '%q' "$work_dir")" EXIT INT TERM
+  cfg="$work_dir/config"
+  curl_err="$work_dir/stderr"
+  : > "$cfg"
+  chmod 600 "$cfg"
+  {
+    printf 'url = "%s"\n' "$url"
+    printf 'request = "%s"\n' "$method"
+    printf 'header = "Agmsg-Protocol-Version: 1"\n'
+    printf 'header = "Agmsg-Client-Version: %s"\n' "$(_remote_curl_quote "$(_remote_client_version)")"
+    if [ "$body_file" != "-" ]; then
+      printf 'header = "Content-Type: application/json"\n'
+      printf 'data = "@%s"\n' "$(_remote_curl_path "$body_file")"
+    fi
+    _remote_team_header_lines "$team_header" "$team_mode"
+    printf 'connect-timeout = "10"\n'
+    printf 'max-time = "15"\n'
+    printf 'max-filesize = "2097152"\n'
+    # The final response's headers, for Retry-After on a 429 (see below). curl's own header limit bounds it.
+    printf 'dump-header = "%s"\n' "$(_remote_curl_path "$work_dir/headers")"
+  } > "$cfg"
+  _remote_auth_append "$url" "$cfg" "${_REMOTE_AUTH_FORCE:-}" || { rm -rf "$work_dir"; trap - EXIT INT TERM; printf '%s' "$_REMOTE_AUTH_STOP_CODE"; return 0; }
+  if curl_output=$(curl -sS -o "$out_file" -w '%{http_code}' -K "$cfg" 2>"$curl_err"); then
+    :
+  else
+    curl_status=$?
+  fi
+  [ "$curl_status" -eq 0 ] || curl_output="000"
+  # A 429's wait is the Retry-After HEADER (delta-seconds or an HTTP date); a server may send nothing
+  # else (an edge never has the agmsg body). It is put where every caller already reads the wait, the
+  # body's retry_after_s, and wins over the body's own number.
+  _remote_note_retry_after "$curl_output" "$work_dir/headers" "$out_file"
+  if [ "$curl_status" -ne 0 ] && [ -s "$curl_err" ]; then
+    cat "$curl_err" >&2 || true
+  fi
+  rm -rf "$work_dir"
+  trap - EXIT INT TERM
+  printf '%s' "$curl_output"
+}
+
+# _remote_retry_after_header <header-file> -> prints the whole seconds of the LAST Retry-After header
+# (the final response's, after any redirect), 1 to 3600, or nothing. An HTTP date is turned into
+# seconds by the token module (one process, only for that rare form).
+_remote_retry_after_header() {
+  local line value found="" seconds
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      [Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]:*) found="${line#*:}" ;;
+      HTTP/*) found="" ;;
+    esac
+  done < "$1"
+  value="${found#"${found%%[![:space:]]*}"}"; value="${value%"${value##*[![:space:]]}"}"
+  [ -n "$value" ] || return 0
+  case "$value" in
+    *[!0-9]*) seconds="$(_remote_device_module retry-after "$value" 2>/dev/null)" || seconds="" ;;
+    *) seconds="$value" ;;
+  esac
+  case "$seconds" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${#seconds}" -le 4 ] || seconds=3600
+  [ "$seconds" -ge 1 ] || seconds=1
+  [ "$seconds" -le 3600 ] || seconds=3600
+  printf '%s' "$seconds"
+}
+
+# _remote_note_retry_after <http-code> <header-file> <body-file>: on a 429 whose headers name a wait,
+# puts it where every caller reads the wait, the body's retry_after_s (the header wins).
+_remote_note_retry_after() {
+  local ra_seconds
+  [ "$1" = "429" ] && [ -f "$2" ] || return 0
+  ra_seconds="$(_remote_retry_after_header "$2")"
+  [ -z "$ra_seconds" ] || printf '{"error":"rate_limited","retry_after_s":%s}' "$ra_seconds" > "$3" 2>/dev/null || true
+}
+
+# A 429 is asked about again a few times with a growing wait, and then stated, never read as
+# "nothing there". _REMOTE_RATE_LIMIT_TRIES counts the asks, the first one included.
+_REMOTE_RATE_LIMIT_TRIES=4
+
+# _remote_rate_limit_wait <body-file> <attempt> -> prints the seconds to wait before asking again:
+# the server's retry_after_s when its body names one (the server's own number, 1 to 3600), else 5 s
+# doubling to 60 s. The Retry-After header is not read here; the agmsg body carries the same number,
+# and an edge's own 429 has neither, which gives the default.
+_remote_rate_limit_wait() {
+  local body="$1" attempt="$2" asked wait
+  asked=""
+  [ -f "$body" ] && asked="$(_remote_device_field "$(<"$body")" '$.retry_after_s')"
+  case "$asked" in ''|*[!0-9]*) asked=0 ;; esac
+  [ "${#asked}" -le 4 ] || asked=3600
+  if [ "$asked" -gt 0 ]; then
+    wait="$asked"
+  else
+    wait=$(( 5 * (1 << (attempt > 4 ? 3 : attempt - 1)) ))
+  fi
+  [ "$wait" -le 3600 ] || wait=3600
+  printf '%s' "$wait"
+}
+
+# _remote_server_lists_feature <origin> <feature> -> 0 when GET <origin>/v1/health lists it
+#
+# The server is asked ONCE per origin in a process, and every later question is
+# answered from that one response. Two probes could disagree (the second one
+# failing would read as "not offered" for something the first one saw), which
+# would turn a listed feature into a silent plain fallback. A probe that failed
+# stays failed for the rest of the run, for the same reason.
+_REMOTE_HEALTH_ORIGIN=""
+_REMOTE_HEALTH_FEATURES=""
+_REMOTE_HEALTH_OK=0
+_remote_server_lists_feature() {
+  local origin="${1%/}" feature="$2" out code doc names
+  if [ "$_REMOTE_HEALTH_ORIGIN" != "$origin" ]; then
+    _REMOTE_HEALTH_ORIGIN="$origin"
+    _REMOTE_HEALTH_FEATURES=""
+    _REMOTE_HEALTH_OK=0
+    out="$(mktemp "${TMPDIR:-/tmp}/agmsg-health.XXXXXX")"
+    local rl_try=0 rl_wait
+    while :; do
+      code="$(_remote_http_json_call GET "$origin/v1/health" - "$out" 2>/dev/null)" || code="000"
+      [ "$code" = "429" ] || break
+      # A 429 here is NOT "this server lists nothing": that reading drops the markers and the anchor
+      # from the approval request, which a cloud then refuses as a client too old, and it can send a
+      # connect down the wrong path. It is asked again after the server's wait; when that does not
+      # open, the command stops with a statement and nothing has changed.
+      rl_try=$((rl_try + 1))
+      rl_wait="$(_remote_rate_limit_wait "$out" "$rl_try")"
+      if [ "$rl_try" -ge "$_REMOTE_RATE_LIMIT_TRIES" ] || [ "$rl_wait" -gt 60 ]; then
+        rm -f "$out"
+        _REMOTE_HEALTH_ORIGIN=""
+        echo "agmsg: rate limited by the server, retry after ${rl_wait} seconds: its feature list could not be read, and nothing was changed." >&2
+        exit 1
+      fi
+      echo "agmsg: the server asked this machine to slow down; asking again in ${rl_wait} seconds." >&2
+      sleep "$rl_wait"
+    done
+    if [ "$code" = "200" ]; then
+      doc="$(LC_ALL=C sed "s/'/''/g" "$out")"
+      names="$(_remote_sql "SELECT CASE WHEN json_valid('$doc') AND json_type('$doc','\$.features')='array'
+          THEN (SELECT coalesce(group_concat(value, ' '), '') FROM json_each('$doc','\$.features')
+                 WHERE typeof(value)='text' AND value NOT GLOB '*[^a-z0-9-]*' AND value <> '')
+          ELSE '' END;" 2>/dev/null)" && _REMOTE_HEALTH_OK=1
+      _REMOTE_HEALTH_FEATURES=" $names "
+    fi
+    rm -f "$out"
+  fi
+  [ "$_REMOTE_HEALTH_OK" -eq 1 ] || return 1
+  case "$_REMOTE_HEALTH_FEATURES" in *" $feature "*) return 0 ;; esac
+  return 1
+}
+
+# _remote_binding_lists_feature <cfg> <feature> -> 0 when the team's STORED
+# binding (remote_binding.capabilities.features, written by the connect
+# response itself) lists it. Team-level, not origin-level: unlike
+# _remote_server_lists_feature above, this needs no network round trip,
+# since the connect response is already on disk by the time any caller here
+# would ask.
+_remote_binding_lists_feature() {
+  local cfg="$1" feature="$2" cfg_escaped found
+  cfg_escaped="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
+  found="$(_remote_sql "SELECT CASE
+      WHEN json_type('$cfg_escaped','\$.remote_binding.capabilities.features')='array'
+      THEN (SELECT count(*) FROM json_each('$cfg_escaped','\$.remote_binding.capabilities.features')
+        WHERE value='$(_agmsg_sqlesc "$feature")')
+      ELSE 0 END;" 2>/dev/null)" || return 1
+  [ "$found" = "1" ]
+}
+
+# _remote_device_pending_file <origin> <team> -> path of the saved approval for that
+# server and team. Keyed by both: an address approved by one server must never
+# be offered to another, and the data host need not be the host that approved.
+_remote_device_pending_file() {
+  local key
+  key="$(printf '%s' "${1%/}" | agmsg_sha1)"
+  printf '%s' "$CRED_ROOT/device-address.$2.${key:0:16}"
+}
+
+# _remote_escrow_pending_file <team> -> the record of a connect that chose key escrow
+# and has not yet sent the team's key to the server. Written right after the
+# approval, before the steps that can stop (key mint, registration, configure, key
+# upload); removed once the key is on the server. While it is there, the same
+# connect line finishes those steps instead of treating the team as one with its
+# own manual key. Four lines:
+#   escrow-pending-v1
+#   <data endpoint>      where the registration and the key go
+#   <control origin>     where this machine was approved
+#   all | from:<pos>     the push start the first run took
+_remote_escrow_pending_file() {
+  printf '%s' "$CRED_ROOT/escrow-pending.$1"
+}
+
+# _remote_escrow_pending_write <file> <data endpoint> <control origin> <history pos>
+# A record that cannot be written is said and the connect goes on: the only loss is
+# that a later stop cannot be finished by running the line again.
+_remote_escrow_pending_write() {
+  local file="$1" tmp history
+  if [ -n "$4" ]; then history="from:$4"; else history="all"; fi
+  tmp="$file.tmp.$$"
+  if mkdir -p "$CRED_ROOT" 2>/dev/null \
+     && ( umask 077; printf 'escrow-pending-v1\n%s\n%s\n%s\n' "${2%/}" "${3%/}" "$history" > "$tmp" ) 2>/dev/null \
+     && mv -f "$tmp" "$file" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  echo "agmsg: note: could not record this connect's progress ($file); if it stops before the team key reaches the server, running it again will not finish it." >&2
+  return 0
+}
+
+# _remote_escrow_pending_read <file> -> sets REMOTE_ESCROW_PENDING_DATA,
+# REMOTE_ESCROW_PENDING_CONTROL and REMOTE_ESCROW_PENDING_HISTORY ("all" or the
+# position). Returns 1 when the record is missing, unreadable or not exactly the
+# shape _remote_escrow_pending_write makes; nothing is guessed from a partial one.
+_remote_escrow_pending_read() {
+  local file="$1" magic data control history extra
+  REMOTE_ESCROW_PENDING_DATA="" REMOTE_ESCROW_PENDING_CONTROL="" REMOTE_ESCROW_PENDING_HISTORY=""
+  [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || return 1
+  {
+    IFS= read -r magic && IFS= read -r data && IFS= read -r control && IFS= read -r history || return 1
+    ! IFS= read -r extra || return 1
+  } < "$file" || return 1
+  [ "$magic" = "escrow-pending-v1" ] || return 1
+  case "$data" in http://?*|https://?*) ;; *) return 1 ;; esac
+  case "$control" in http://?*|https://?*) ;; *) return 1 ;; esac
+  case "$history" in
+    all) REMOTE_ESCROW_PENDING_HISTORY="all" ;;
+    from:?*) REMOTE_ESCROW_PENDING_HISTORY="${history#from:}" ;;
+    *) return 1 ;;
+  esac
+  REMOTE_ESCROW_PENDING_DATA="$data"
+  REMOTE_ESCROW_PENDING_CONTROL="$control"
+  return 0
+}
+
+# _remote_device_pending_write <file> <address> <position> <activated>
+# Three lines: the address, the position the push starts after (empty when the
+# caller did not ask for "from now"), and 1 once the server has activated the
+# address. Written whole to a 0600 file and moved into place.
+_remote_device_pending_write() {
+  local file="$1" tmp
+  mkdir -p "$CRED_ROOT" || return 1
+  tmp="$file.tmp.$$"
+  ( umask 077; printf '%s\n%s\n%s\n%s\n' "$2" "$3" "$4" "${5:-}" > "$tmp" ) || return 1
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$file"
+}
+
+# _remote_device_field <doc> <json path> -> value or empty
+_remote_device_field() { _remote_json_field "$1" "$2" 2>/dev/null || true; }
+
+# --- key escrow ----------------------------------------------------------------
+#
+# A server that lists `key-escrow` keeps a wrapped copy of a team's key so a
+# second machine can join without a hand-carried key. This machine proves who it
+# is to that server by an age device key of its own (made once, kept 0600), and
+# the key bundle comes back sealed to it. The team key and the device key are
+# secrets: they never appear on a command line, and the address never does
+# either.
+
+_remote_device_identity_file() {
+  printf '%s' "$CONNECTION_ROOT/run/device/age.key"
+}
+
+# Makes this install's device keys when it has none (the same keys the approval
+# binds), so the age identity the bundle is sealed to exists on disk.
+_remote_escrow_ensure_device_key() {
+  local node
+  node="$(agmsg_resolve_node)" || return 1
+  AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" keys >/dev/null 2>&1 || {
+    echo "agmsg: could not make this machine's device key" >&2; return 1; }
+}
+
+# _remote_escrow_need_age <endpoint> <team> <with-history> <- 0 when end-to-end keys can be made
+# here: with the age and age-keygen programs when they are on PATH, otherwise with the vendored age
+# (scripts/internal/age-lib.mjs), which needs only node. It stops BEFORE anything is asked of the
+# server or created here only when neither is possible, on fixed-prefix lines.
+_remote_escrow_need_age() {
+  if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then return 0; fi
+  agmsg_resolve_node >/dev/null 2>&1 && return 0
+  echo "agmsg: this server keeps a wrapped copy of the team key, which needs node (or the age and age-keygen programs) here, and neither was found." >&2
+  echo "agmsg: nothing was sent to the server and nothing was created here." >&2
+  return 1
+}
+
+# _remote_credential_info <team> -> one JSON object on stdout, or nothing when this install holds
+# no device credential (a self-hosted open server, or a binding made before devices).
+# The object is the shared token module's own `info` answer for the server this team is bound to:
+# {"device_id", "token_valid_until", "state", "origin"}. It never carries the token. A device
+# approved at another server is not shown for this team.
+_remote_credential_info() {
+  local team="$1" mod="${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}" endpoint out
+  [ -f "$mod" ] || return 0
+  _remote_device_meta_present || return 0
+  endpoint="$(_remote_read_config_field "$(_remote_team_config "$team")" '$.remote_binding.endpoint')"
+  { [ -n "$endpoint" ] && [ "$endpoint" != "null" ]; } || return 0
+  out="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$mod" info "$(_remote_endpoint_display "$endpoint")" 2>/dev/null)" || return 0
+  printf '%s' "$out"
+}
+
+# _remote_credential_say <state> <team> [<origin>] -> the stated line for a refusal code of the
+# token exchange. One sentence, what happened and the one step to take, with no retry advice
+# where a retry cannot help. Used by status, sync status and the commands that need a token.
+_remote_credential_say() {
+  local state="$1" team="$2" origin="${3:-}"
+  case "$state" in
+    device_revoked)
+      echo "this machine was removed from the team on the server; sync stays stopped for good. Messages and keys already here are kept." ;;
+    device_expired)
+      echo "this machine was not used for 90 days and its approval ran out; sync is stopped until it is approved again: remote.sh reapprove $team" ;;
+    device_replaced)
+      echo "this machine was signed in again elsewhere or reinstalled; this copy no longer syncs. If this copy should be the machine, run: remote.sh reapprove $team" ;;
+    grant_missing)
+      echo "this machine is not allowed to use team '$team' on that server; ask the team owner, then run: remote.sh grant-add $team" ;;
+    audience_mismatch)
+      echo "the server answers to ${origin:-a different address} and not to the address this team uses; run: remote.sh set-endpoint --endpoint <address> $team" ;;
+    rate_limited)
+      echo "the server asked this machine to slow down; it will try again on its own." ;;
+    *) return 1 ;;
+  esac
+}
+
+# _remote_default_sync_kind -> fetch on an always-on host (the terminal recorded for this install is
+# a host terminal, host=1 in its manifest), engine everywhere else. --sync overrides it.
+_remote_default_sync_kind() {
+  local t="" conf line
+  { IFS= read -r t < "$SKILL_DIR/run/install-terminal"; } 2>/dev/null || true
+  case "$t" in ''|*[!a-z0-9-]*) echo engine; return 0 ;; esac
+  conf="$SCRIPT_DIR/drivers/terminals/$t/terminal.conf"
+  if [ -f "$conf" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ "$line" = "host=1" ] && { echo fetch; return 0; }
+    done < "$conf"
+  fi
+  echo engine
+}
+
+# _remote_old_binding <team> succeeds when the team is bound by an address that still carries a
+# path (the form of an earlier credential scheme) and holds no approved device at that server:
+# the server answers such a binding with 404 until this machine is approved again.
+_remote_old_binding() {
+  local team="$1" endpoint
+  endpoint="$(_remote_read_config_field "$(_remote_team_config "$team")" '$.remote_binding.endpoint')"
+  { [ -n "$endpoint" ] && [ "$endpoint" != "null" ]; } || return 1
+  [ "$(_remote_endpoint_display "$endpoint")" != "${endpoint%/}" ] || return 1
+  # A device recorded for another server does not count: only one approved at this server does.
+  if _remote_has_device "$endpoint"; then return 1; fi
+  return 0
+}
+
+# _remote_start_hint <team> [sep] [credential doc] -> the "run: sync start" advice for a stopped or stale engine, or
+# the advice that fits when starting cannot help: a removed machine gets none (its stated credential
+# line says it), an expired one is pointed at reapprove. The doc is the `credential info` answer the
+# caller already holds (status reads it once and hands it to both this and the credential rows).
+_remote_start_hint() {
+  local team="$1" sep="${2:-; }" doc="${3-}" state=""
+  [ -z "$doc" ] || state="$(_remote_device_field "$doc" '$.state')"
+  case "$state" in
+    device_revoked) return 0 ;;
+    device_expired|device_replaced) printf '%srun: bash %s reapprove %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
+    *) printf '%srun: bash %s sync start %s' "$sep" "$(agmsg_shq "$SKILL_DIR/scripts/remote.sh")" "$(agmsg_shq "$team")" ;;
+  esac
+}
+
+_remote_reapprove_needed_line() {
+  echo "this machine must be approved again on that server: remote.sh reapprove $1"
+}
+
+# _remote_credential_rows <team> -> status rows (no leading indent) about the credential, or none.
+_remote_credential_rows() {
+  local team="$1" doc="${2-}" id valid state origin line
+  [ -n "$doc" ] || return 0
+  id="$(_remote_device_field "$doc" '$.device_id')"
+  valid="$(_remote_device_field "$doc" '$.token_valid_until')"
+  state="$(_remote_device_field "$doc" '$.state')"
+  origin="$(_remote_device_field "$doc" '$.origin')"
+  [ -n "$id" ] || return 0
+  if line="$(_remote_credential_say "$state" "$team" "$origin")"; then
+    echo "credential: device $id; $line"
+  elif [ -n "$valid" ]; then
+    echo "credential: device $id, token valid until $(_remote_local_hhmm "$valid")"
+  else
+    echo "credential: device $id, no token fetched yet"
+  fi
+}
+
+# _remote_local_hhmm <iso time> -> HH:MM in local time; the input unchanged if it cannot be read.
+_remote_local_hhmm() {
+  local t="$1" out
+  out="$(date -d "$t" +%H:%M 2>/dev/null)" || out="$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "${t%%.*}Z" +%H:%M 2>/dev/null)" || out=""
+  [ -n "$out" ] && printf '%s' "$out" || printf '%s' "$t"
+}
+
+# _remote_say_server_message <body-json>
+# A limit the server states (the limit, the count, the step to take) is shown
+# exactly as it came, on its own line before the code line, never paraphrased.
+# Only what makes it safe to print is changed: control characters are dropped,
+# any address-shaped path segment is redacted, and it is cut at 1000 characters.
+_remote_say_server_message() {
+  local doc="${1:-}" msg
+  [ -n "$doc" ] || return 0
+  msg="$(_remote_device_field "$doc" '$.error.message')"
+  [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.error_description')"
+  [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.message')"
+  msg="$(printf '%s' "$msg" | LC_ALL=C tr -d '\000-\037\177' | sed -E 's#/t/[^/[:space:]"]+#/t/<redacted>#g' | cut -c1-1000)"
+  [ -n "$msg" ] || return 0
+  echo "agmsg: $msg" >&2
+}
+
+# _remote_escrow_error <status> <body-file> <what> prints the server's stated
+# message (if it sent one) and then one stated line. Only a code shaped like the
+# protocol's own is echoed on the stated line.
+_remote_escrow_error() {
+  local status="$1" body="$2" what="$3" doc code
+  doc="$(cat "$body" 2>/dev/null || true)"
+  _remote_say_server_message "$doc"
+  code="$(_remote_device_field "$doc" '$.error.code')"
+  [ -n "$code" ] || code="$(_remote_device_field "$doc" '$.error')"
+  case "$code" in
+    *[!a-z0-9_-]*|'') code="" ;;
+  esac
+  echo "agmsg: $what (HTTP $status${code:+, $code})." >&2
+}
+
+# _remote_escrow_local_epoch <team> -> prints the newest epoch number this machine holds
+_remote_escrow_local_epoch() {
+  local snapshot_file snap epoch
+  snapshot_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")"
+  rm -f "$snapshot_file"
+  bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$1" --out "$snapshot_file" >/dev/null 2>&1 || {
+    rm -f "$snapshot_file"; echo "agmsg: could not export the team's key snapshot; nothing was sent to the server." >&2; return 1; }
+  snap="$(cat "$snapshot_file" 2>/dev/null || true)"; rm -f "$snapshot_file"
+  epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
+  case "$epoch" in ''|*[!0-9]*) echo "agmsg: the team's key snapshot has no usable epoch; nothing was sent." >&2; return 1 ;; esac
+  echo $((epoch + 1))
+}
+
+# _remote_escrow_publish_epoch <team> <cfg> <origin> <address> <remote-team-id>
+# Sends the team's epochs the server does not hold
+# yet, oldest first, each with its own key and snapshot from this machine's key
+# chain. A run that stopped part way is finished by running it again, and with
+# nothing missing it sends the newest epoch once more as a repeat check: the
+# same key already held there is fine; another key is a stop.
+_remote_escrow_publish_epoch() {
+  local team="$1" cfg="$2" origin="${3%/}" address="${4%/}" remote_team_id="$5" \
+    local_epoch server_epoch next team_mode
+  team_mode="$(_remote_team_mode_of "$cfg")"
+  local_epoch="$(_remote_escrow_local_epoch "$team")" || return 1
+  server_epoch="$(_remote_escrow_server_epoch "$address" "$remote_team_id" "$team_mode")" || {
+    echo "agmsg: could not ask the server which team key epochs it holds; nothing was sent." >&2; return 1; }
+  next=$((server_epoch + 1))
+  if [ "$next" -gt "$local_epoch" ]; then next="$local_epoch"; fi
+  # A rotation seals every epoch 1..N. Once per run, before any sealing, an account-key team fetches
+  # this machine's own bundle and imports it (it may hold epochs this machine lacks); the body is then
+  # refused only if an epoch is still missing, which is stated with its number. The probe must answer
+  # exactly v1 or v2: a failed or odd answer is stated and nothing is sent.
+  if [ "$local_epoch" -gt 1 ]; then
+    local body_kind bundle_err
+    body_kind="$(bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$local_epoch" --team-id "$remote_team_id" --probe-v2 1 2>/dev/null)" || body_kind=""
+    case "$body_kind" in
+      v1) ;;
+      v2)
+        # Best effort: a bundle that holds no more than this machine already has is refused by the
+        # import as a truncation, which is the normal case on the machine that rotated, and is not
+        # said. Any other failure (network, unreadable bundle) is said in one line and the run goes on:
+        # what keeps the registration safe is the body build, which refuses unless epochs 1..N-1 are
+        # all here, naming the missing one.
+        bundle_err="$(_remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" 2>&1 >/dev/null)" || {
+          case "$bundle_err" in
+            *"cannot replace or truncate a confirmed age snapshot chain"*) ;;
+            *) echo "agmsg: this computer's own copy of the team key history could not be refreshed before rotating${bundle_err:+ (${bundle_err##*$'\n'})}; going on with the history it already holds." >&2 ;;
+          esac; } ;;
+      *)
+        echo "agmsg: could not tell which form of the team key the server takes; the key was not sent. It stays queued here and is tried again later." >&2
+        return 1 ;;
+    esac
+  fi
+  while [ "$next" -le "$local_epoch" ]; do
+    _remote_escrow_send_epoch "$team" "$address" "$remote_team_id" "$next" || return 1
+    next=$((next + 1))
+  done
+}
+
+# _remote_escrow_refusal <response-file>: the server's reason code of a refusal, flat or nested.
+_remote_escrow_refusal() {
+  local doc code
+  doc="$(cat "$1" 2>/dev/null || true)"
+  code="$(_remote_device_field "$doc" '$.error.code')"
+  [ -n "$code" ] || code="$(_remote_device_field "$doc" '$.error')"
+  printf '%s' "$code"
+}
+
+# _remote_escrow_send_epoch <team> <address> <remote-team-id> <epoch>
+# Sends one epoch from this machine's chain; 0 when the server took it or already
+# held the same key.
+_remote_escrow_send_epoch() {
+  local team="$1" address="${2%/}" remote_team_id="$3" epoch="$4" body out code doc got_key got_recipient key_id recipient meta team_mode
+  team_mode="$(_remote_team_mode_of "$(_remote_team_config "$team")")"
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
+  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
+  chmod 600 "$body"
+  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
+    rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
+  # The body holds the private key, so it is only ever read by the file the
+  # request sends; what is compared with the server's answer comes from a
+  # separate call that returns the public half alone.
+  meta="$(bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --meta 1)" || {
+    rm -f "$body" "$out"; echo "agmsg: could not read the team key's public half; nothing was sent." >&2; return 1; }
+  key_id="$(_remote_device_field "$meta" '$.key_id')"
+  recipient="$(_remote_device_field "$meta" '$.recipient')"
+  code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id" "$team_mode")" || code="000"
+  # A v2 registration the server refuses for a reason that one more look can settle is sent once more
+  # per reason, with nothing shown: the team's device list moved (seal to the list as it is now), or
+  # the server holds more epochs than this machine's copy (fetch this machine's own bundle, import
+  # it, seal again). A second refusal for the same reason is stated; the epoch stays on this machine.
+  local refused retried_devices=0 retried_copy=0
+  while [ "$code" = "409" ]; do
+    refused="$(_remote_escrow_refusal "$out")"
+    if [ "$refused" = "devices_changed" ] && [ "$retried_devices" -eq 0 ]; then
+      retried_devices=1
+    elif [ "$refused" = "copy_covers_less" ] && [ "$retried_copy" -eq 0 ]; then
+      retried_copy=1
+      _remote_escrow_install_bundle "$team" "$address" "$address" "$remote_team_id" >/dev/null 2>&1 || {
+        rm -f "$body" "$out"
+        echo "agmsg: the server holds more of this team's key history than this computer, and this computer could not fetch it; the key was not sent. It stays queued here; another computer of the team can rotate." >&2
+        return 1; }
+    else
+      break
+    fi
+    ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
+      rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
+    code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id" "$team_mode")" || code="000"
+  done
+  if [ "$code" = "409" ]; then
+    case "$(_remote_escrow_refusal "$out")" in
+      devices_changed)
+        rm -f "$body" "$out"
+        echo "agmsg: the team's list of computers changed twice while the team key was being sent, so it was not sent; it stays queued on this machine and is tried again later." >&2
+        return 1 ;;
+      copy_covers_less)
+        rm -f "$body" "$out"
+        echo "agmsg: the server still holds more of this team's key history than the copy this computer sent, so the key was not sent; it stays queued here. Another computer of the team that holds every epoch can rotate." >&2
+        return 1 ;;
+    esac
+  fi
+  rm -f "$body"
+  case "$code" in
+    201)
+      doc="$(cat "$out" 2>/dev/null || true)"; rm -f "$out"
+      if [ "$(_remote_device_field "$doc" '$.status')" = "registered" ] && [ "$(_remote_device_field "$doc" '$.epoch')" = "$epoch" ]; then
+        return 0
+      fi
+      echo "agmsg: the server's answer to the team key was not the expected one; no sync engine was started." >&2
+      return 1 ;;
+    200)
+      doc="$(cat "$out" 2>/dev/null || true)"; rm -f "$out"
+      got_key="$(_remote_device_field "$doc" '$.key_id')"
+      got_recipient="$(_remote_device_field "$doc" '$.recipient')"
+      if [ "$(_remote_device_field "$doc" '$.status')" != "exists" ] || [ "$(_remote_device_field "$doc" '$.epoch')" != "$epoch" ] \
+         || [ -z "$got_key" ] || [ -z "$got_recipient" ]; then
+        echo "agmsg: the server's answer to the team key was not the expected one; no sync engine was started." >&2
+        return 1
+      fi
+      # The same key is the same key id AND the same public half.
+      if [ "$got_key" = "$key_id" ] && [ "$got_recipient" = "$recipient" ]; then return 0; fi
+      if [ "$epoch" -eq 1 ]; then
+        echo "agmsg: the server already holds a different key for this team's first epoch; nothing was changed there." >&2
+        echo "agmsg: pull that team from the server instead of connecting a second copy of it." >&2
+      else
+        echo "agmsg: the server already holds a different key for epoch $epoch of this team; nothing was changed there." >&2
+        echo "agmsg: fetch it with: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+      fi
+      return 1 ;;
+    *)
+      _remote_escrow_note_wait "$code" "$out"
+      _remote_escrow_error "$code" "$out" "the server did not accept the team key"; rm -f "$out"; return 1 ;;
+  esac
+}
+
+# The server's wait after a 429, carried to the caller that schedules the next try (escrow-sync prints
+# it for the engine). Set to nothing at the start of every escrow-sync.
+_REMOTE_ESCROW_RETRY_AFTER=""
+# One line on stdout, read by the engine that runs escrow-sync: the wait the server asked for.
+_remote_escrow_say_wait() {
+  [ -z "$_REMOTE_ESCROW_RETRY_AFTER" ] || printf 'retry-after %s\n' "$_REMOTE_ESCROW_RETRY_AFTER"
+}
+_remote_escrow_note_wait() {
+  local wait
+  [ "$1" = "429" ] || return 0
+  wait="$(_remote_device_field "$(cat "$2" 2>/dev/null || true)" '$.retry_after_s')"
+  case "$wait" in ''|*[!0-9]*) return 0 ;; esac
+  _REMOTE_ESCROW_RETRY_AFTER="$wait"
+}
+
+# _remote_escrow_server_epoch <address> <remote-team-id> [team-mode]
+# Prints how many epochs the server holds for the team (0 when none).
+# Returns 1 when the server could not be asked.
+_remote_escrow_server_epoch() {
+  _remote_escrow_query_epoch "$@" || return 1
+  printf '%s\n' "$_REMOTE_ESCROW_EPOCH"
+}
+
+# The same question with its answer in _REMOTE_ESCROW_EPOCH instead of on stdout, so a caller that
+# must keep what the query learned (the server's wait after a 429) can run it in its own shell.
+_REMOTE_ESCROW_EPOCH=""
+_remote_escrow_query_epoch() {
+  local resp code last team_mode="${3:-}"
+  _REMOTE_ESCROW_EPOCH=""
+  resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
+  code="$(_remote_http_get_json_retrying "${1%/}/v1/keys/bundle" "$2" "$resp" "$team_mode")" || code="000"
+  if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then rm -f "$resp"; _REMOTE_ESCROW_EPOCH=0; return 0; fi
+  if [ "$code" != "200" ]; then _remote_escrow_note_wait "$code" "$resp"; rm -f "$resp"; return 1; fi
+  last="$(_remote_device_field "$(cat "$resp")" '$.epochs[#-1]')"
+  rm -f "$resp"
+  case "$last" in ''|*[!0-9]*) return 1 ;; esac
+  _REMOTE_ESCROW_EPOCH="$last"
+}
+
+# _remote_escrow_open_bundle <team> <origin> <address> <remote-team-id> <out-file>
+# Fetches the key bundle sealed to this machine's device key and opens it into
+# <out-file> (new, mode 600). Nothing is installed: both the install below and the
+# pull's key-first step start here, and every check the open makes applies to both.
+# Set by _remote_escrow_open_bundle when the server answered that it holds no key for
+# the team: either the team keeps its own key (connected with --e2ee) or the computer
+# that created it has not sent the key yet.
+_REMOTE_ESCROW_NO_KEY=0
+_remote_escrow_open_bundle() {
+  local team="$1" origin="${2%/}" address="${3%/}" remote_team_id="$4" out_file="$5" \
+    identity_file resp code rc=0 team_mode
+  _REMOTE_ESCROW_NO_KEY=0
+  _remote_escrow_ensure_device_key || return 1
+  identity_file="$(_remote_device_identity_file "$origin" "$team")"
+  team_mode="$(_remote_team_mode_of "$(_remote_team_config "$team")")"
+  resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
+  code="$(_remote_http_get_json_retrying "$address/v1/keys/bundle" "$remote_team_id" "$resp" "$team_mode")" || code="000"
+  if [ "$code" != "200" ]; then
+    if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then
+      # pull says this in its own words, as the next step rather than an error
+      [ "${_REMOTE_ESCROW_NO_KEY_QUIET:-0}" = 1 ] \
+        || echo "agmsg: the server holds no key for this team yet; nothing was installed." >&2
+      _REMOTE_ESCROW_NO_KEY=1
+    else
+      _remote_escrow_error "$code" "$resp" "the server did not send the team's key bundle"
+    fi
+    rm -f "$resp"; return 1
+  fi
+  # Under a key file the device key is read from it through a private copy. The copy is made only
+  # now, and only inside this subshell, whose own traps remove it on any exit or signal (the
+  # caller's traps are not touched); it exists only while the bundle is opened, under this install's
+  # private run/ directory.
+  ( umask 077
+    kf_dir=""
+    if [ -n "${AGMSG_KEY_FILE:-}" ]; then
+      mkdir -p "$CONNECTION_ROOT/run" || exit 1
+      # A copy a killed run left behind (kill -9, power loss) is removed here once it is older than
+      # ten minutes. That is an age policy, not proof that nothing uses it: an open lasts seconds,
+      # and a process suspended for longer than that would find its copy gone and fail to open the
+      # bundle, which the next run repeats. Paths are read whole (NUL-delimited), so a space or a
+      # newline in the install path never splits one.
+      find "$CONNECTION_ROOT/run" -maxdepth 1 -type d -name 'escrow-key.*' -mmin +10 -print0 2>/dev/null |
+        while IFS= read -r -d '' stale_dir; do
+          rm -f "$stale_dir/identity"; rmdir "$stale_dir" 2>/dev/null
+        done
+      kf_dir="$(mktemp -d "$CONNECTION_ROOT/run/escrow-key.XXXXXX")" || exit 1
+      trap 'rm -f "$kf_dir/identity"; rmdir "$kf_dir" 2>/dev/null' EXIT
+      trap 'exit 1' INT TERM HUP
+      identity_file="$kf_dir/identity"
+      "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" write-device-identity "$AGMSG_KEY_FILE" \
+        --out "$identity_file" >/dev/null || {
+        echo "agmsg: this machine's device key could not be read from the key file" >&2; exit 1; }
+    fi
+    bash "$SCRIPT_DIR/remote-sync.sh" escrow-open-bundle \
+      --response "$resp" --identity "$identity_file" --out "$out_file" ) || rc=$?
+  rm -f "$resp"
+  return "$rc"
+}
+
+# _remote_is_agmsg_cloud <endpoint>: true when the team's server is agmsg cloud, by its
+# own host names (agmsg.cloud and its subdomains) or because agmsg cloud's CLI on this
+# computer holds a credential for that server.
+_remote_is_agmsg_cloud() {
+  local origin host cred
+  origin="$(_remote_endpoint_origin "$1")"
+  host="${origin#*://}"; host="${host%%:*}"
+  case "$host" in agmsg.cloud|*.agmsg.cloud) return 0 ;; esac
+  cred="${AGMSG_CLOUD_HOME:-$HOME/.agmsg-cloud}/credentials.json"
+  [ -n "$origin" ] && [ -f "$cred" ] && grep -qF -e "\"$origin\"" -e "\"$origin/" "$cred" 2>/dev/null
+}
+
+# _remote_own_key_route <team> <endpoint>: what to run when the server keeps no copy of
+# the team key. A team connected with --e2ee holds its own key, so it reaches another
+# computer only from one that has it: on agmsg cloud through its CLI (sync here,
+# approve on the key holder after the eight digits match), elsewhere by a handoff file.
+_remote_own_key_route() {
+  local team="$1" endpoint="$2"
+  if _remote_is_agmsg_cloud "$endpoint"; then
+    echo "agmsg: if this team keeps its own key (it was connected with --e2ee), the server has no copy to send; the key comes from a computer that has it, through the agmsg-cloud command." >&2
+    echo "agmsg: run here: agmsg-cloud login, then agmsg-cloud sync $(agmsg_shq "$team")  (it asks to be added, waits, and installs the key once approved)" >&2
+    echo "agmsg: on a computer that has the key, run: agmsg-cloud approve $(agmsg_shq "$team"), and compare the eight digits on both screens" >&2
+  else
+    echo "agmsg: if this team keeps its own key (it was connected with --e2ee), bring the key from a computer that has it. There, run:" >&2
+    echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") handoff $(agmsg_shq "$team") --out <file>" >&2
+    echo "agmsg: then copy the file here over a channel you trust, and run, with the Snapshot SHA-256 it printed there:" >&2
+    echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") unlock $(agmsg_shq "$team") --bundle <file> --confirm-digest <sha256>" >&2
+  fi
+  echo "agmsg: if the team was just created on another computer, its key may not have reached the server yet; try again in a minute: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+}
+
+# _remote_escrow_install_bundle <team> <origin> <address> <remote-team-id>
+# Fetches the key bundle sealed to this machine's device key, opens it, and
+# hands it to the existing import (unlock --authenticated-bundle-stdin). Nothing
+# is installed unless every check passes.
+_remote_escrow_install_bundle() {
+  local team="$1" opened_dir rc=0
+  # The opened bundle is written into a private directory this call made, at a
+  # fixed name, and only that directory is removed afterwards.
+  opened_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-escrow-bundle.XXXXXX")" || return 1
+  chmod 700 "$opened_dir" 2>/dev/null || true
+  if ! _remote_escrow_open_bundle "$1" "$2" "$3" "$4" "$opened_dir/bundle"; then
+    rm -rf "$opened_dir"; return 1
+  fi
+  AGMSG_UNLOCK_KEY_KIND=service-key bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
+  rm -rf "$opened_dir"
+  return "$rc"
+}
+
+# _remote_pull_team_cipher <address> <team-id> prints the cipher profile the
+# server declares for the team (age-v1, none, or empty when it says nothing or
+# cannot be read). A public read, the same one the pull's bootstrap makes.
+_remote_pull_team_cipher() {
+  local out code cipher doc
+  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-team-snapshot.XXXXXX")" || return 0
+  code="$(_remote_http_get_json_retrying "${1%/}/v1/teams/$2" "$2" "$out" 2>/dev/null)" || code="000"
+  if [ "$code" = "200" ]; then
+    doc="$(LC_ALL=C sed "s/'/''/g" "$out")"
+    cipher="$(_remote_sql "SELECT CASE WHEN json_valid('$doc') THEN coalesce(json_extract('$doc','\$.cipher_profile'),'') ELSE '' END;" 2>/dev/null)" || cipher=""
+    printf '%s' "$cipher"
+  fi
+  rm -f "$out"
+  return 0
+}
+
+# _remote_device_machine_label -> prints this machine's label on the server (--machine-name as
+# given, else the host name reduced to a safe alphabet); returns 1 with a stated line when the
+# given label is not one the server accepts.
+_remote_device_machine_label() {
+  local machine
+  if [ -n "$REMOTE_DEVICE_MACHINE_NAME" ]; then
+    machine="$REMOTE_DEVICE_MACHINE_NAME"
+    case "$machine" in
+      *[[:cntrl:]]*) echo "agmsg: --machine-name must not contain control characters; nothing was changed" >&2; return 1 ;;
+    esac
+    if [ "${#machine}" -gt 128 ] || [ "$machine" != "${machine#"${machine%%[![:space:]]*}"}" ] \
+       || [ "$machine" != "${machine%"${machine##*[![:space:]]}"}" ]; then
+      echo "agmsg: --machine-name must be 1 to 128 characters with no space at either end; nothing was changed" >&2
+      return 1
+    fi
+  else
+    # The name this install used when it was last approved; a second install on the same host
+    # keeps its own name that way instead of colliding with the first one's host name.
+    machine=""
+    local kept="$CONNECTION_ROOT/run/device-machine-name"
+    if [ -e "$kept" ] || [ -L "$kept" ]; then
+      # A record that is there but cannot be used is said, not skipped: the host name would be
+      # taken instead, and that is the collision the record exists to avoid.
+      if [ -f "$kept" ] && [ -r "$kept" ] && IFS= read -r machine < "$kept" 2>/dev/null \
+         && [ -n "$machine" ] && [ "${#machine}" -le 128 ]; then
+        case "$machine" in
+          *[[:cntrl:]]*) machine="" ;;
+          *) [ "$machine" = "${machine#"${machine%%[![:space:]]*}"}" ] && [ "$machine" = "${machine%"${machine##*[![:space:]]}"}" ] || machine="" ;;
+        esac
+      else
+        machine=""
+      fi
+      if [ -z "$machine" ]; then
+        echo "agmsg: the saved machine name ($kept) cannot be used; the host name is taken instead. Pass --machine-name <name> to choose, or remove that file." >&2
+      fi
+    fi
+    if [ -z "$machine" ]; then
+      machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo machine)"
+      machine="$(printf '%s' "$machine" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-40)"
+      [ -n "$machine" ] || machine="machine"
+      # A hosted agent's computer has a generated host name (a container id) that means
+      # nothing to its owner: the host it runs on is named, followed by the first characters of
+      # that host name, which keep two such computers (or a rebuilt one next to its old row)
+      # apart on a server that refuses a second live device under one name.
+      local host_rec=""
+      { IFS= read -r host_rec < "$CONNECTION_ROOT/run/install-terminal"; } 2>/dev/null || true
+      case "$host_rec" in
+        dots) machine="Dot cloud computer ${machine:0:6}" ;;
+        claude-code-remote) machine="Duet container ${machine:0:6}" ;;
+        grokbot) machine="Grok Bot computer ${machine:0:6}" ;;
+        muse) machine="Muse VM ${machine:0:6}" ;;
+      esac
+      # A side install (a non-default install name) is its own device: the install name keeps its
+      # label apart from the default install's on the same host.
+      local install_name="${SKILL_DIR##*/}"
+      if [ -n "$install_name" ] && [ "$install_name" != agmsg ]; then
+        install_name="$(printf '%s' "$install_name" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-23)"
+        [ -z "$install_name" ] || machine="$machine-$install_name"
+      fi
+    fi
+  fi
+  printf '%s' "$machine"
+}
+
+# _remote_device_machine_remember <name> -> keeps the name an approval was made under.
+# The approval has already succeeded when this runs, so a failure to save is stated and does not
+# fail the command: the next approval would take the host name unless --machine-name is passed.
+_remote_device_machine_remember() {
+  local name="$1" file="$CONNECTION_ROOT/run/device-machine-name"
+  if [ -d "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; } \
+     || ! { [ -d "$CONNECTION_ROOT/run" ] || mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null; } \
+     || ! printf '%s\n' "$name" > "$file.tmp.$$" 2>/dev/null \
+     || ! mv -f "$file.tmp.$$" "$file" 2>/dev/null; then
+    rm -f "$file.tmp.$$" 2>/dev/null || true
+    echo "agmsg: this machine is approved, but its name could not be saved ($file); the next approval will use the host name unless you pass --machine-name '$name'." >&2
+  fi
+  return 0
+}
+
+# _remote_device_approve <origin> <team> <position> [<team-id>] -> sets REMOTE_DEVICE_ADDRESS
+# (the server's own address) and REMOTE_DEVICE_POSITION (no subshell: the callers need both)
+#
+# Makes sure this install holds an approved device at that server. A machine that already holds
+# one (an earlier team, or an earlier attempt that failed after the approval) is not asked to
+# approve again. Otherwise the approval runs with this install's device keys and the device the
+# server answers with is adopted. The start position is saved BEFORE the approval opens, and kept
+# until the binding holds it, so a message written during a failed first attempt is still sent by
+# the re-run.
+# _remote_device_grants_file -> the teams this install asked a grant for, one "origin device-id team-id"
+# line each, so a connect that is run again does not ask the owner again for a team already allowed
+# to THAT device. The device id is part of the line: a machine approved again is a new device, and
+# a grant recorded for the old one says nothing about it.
+_remote_device_grants_file() { printf '%s' "$CONNECTION_ROOT/run/device-grants"; }
+# Succeeds when the grant is recorded for this device. A record that cannot be read is said, and
+# counts as not recorded (the owner may be asked again).
+_remote_device_grant_recorded() {   # <origin> <device-id> <team-id>
+  local file line; file="$(_remote_device_grants_file)"
+  [ -e "$file" ] || [ -L "$file" ] || return 1
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "agmsg: the record of allowed teams ($file) cannot be read; the owner may be asked again. Remove it if it is not a file." >&2
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do [ "$line" = "$1 $2 $3" ] && return 0; done < "$file"
+  return 1
+}
+_remote_device_grant_record() {   # <origin> <device-id> <team-id>
+  local file; file="$(_remote_device_grants_file)"
+  if [ -d "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; } \
+     || ! { [ -d "$CONNECTION_ROOT/run" ] || mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null; } \
+     || ! printf '%s %s %s\n' "$1" "$2" "$3" >> "$file" 2>/dev/null; then
+    echo "agmsg: team $3 is allowed for this machine, but that could not be recorded ($file); connecting it again may ask the owner again. Make the run directory writable, or remove that path if it is not a file." >&2
+  fi
+  return 0
+}
+
+_remote_device_approve() {
+  local origin="${1%/}" team="$2" position="${3:-}" team_id_arg="${4:-}" new_team="${5:-}" pending machine body saved_pos="" ignored
+  REMOTE_DEVICE_ADDRESS="$origin"
+  REMOTE_DEVICE_TEAM_ID=""
+  REMOTE_DEVICE_POSITION="$position"
+  # The team name becomes part of a file name below.
+  agmsg_validate_team_name "$team" || return 1
+  pending="$(_remote_device_pending_file "$origin" "$team")"
+  if [ -s "$pending" ]; then
+    { IFS= read -r ignored; IFS= read -r saved_pos; } < "$pending" || true
+    # The first attempt's position wins: a message written after it, even in an earlier failed
+    # run, is newer than the command and must be sent.
+    [ -z "$saved_pos" ] || [ -z "$position" ] || REMOTE_DEVICE_POSITION="$saved_pos"
+  else
+    _remote_device_pending_write "$pending" "$origin" "$position" 1 "" || {
+      echo "agmsg: could not save the start position; nothing was changed" >&2; return 1; }
+  fi
+  # Device resume (rc.11: an approved key set never needs a second approval), tried before
+  # asking for a new code at all: a restored backup that kept the sign and age keys but lost
+  # run/device/device.json (never approved here before, as far as this install's own records
+  # show) still holds a key the owner may have already approved. A device id already on file,
+  # in ANY state (ok, revoked, expired...), is a reapprove case, not this one, and is left to
+  # the branch below.
+  if _remote_has_device "$origin"; then
+    echo "  this machine is already approved at that server; using that approval for team '$team'" >&2
+    # Agmsg cloud's api/sync host split, recorded at the approval that is being reused: data
+    # calls move to that origin without a new device/token poll (there is none here).
+    [ -z "$REMOTE_DEVICE_DATA_PLANE_NOW" ] || REMOTE_DEVICE_ADDRESS="$REMOTE_DEVICE_DATA_PLANE_NOW"
+    # A team this machine is registering for the first time is not in the grants of the approval it
+    # already holds: ask for it before the registration (the owner approves, as for any grant).
+    if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
+      # The id was read by the check above. An id that is not known is never used as a record key:
+      # the grant is asked for and not recorded, and the line says so.
+      local device_now="$REMOTE_DEVICE_ID_NOW"
+      if [ -z "$device_now" ] || [ "$device_now" = null ] || ! _remote_device_grant_recorded "$origin" "$device_now" "$team_id_arg"; then
+        echo "  asking for team '$team' to be allowed for this machine" >&2
+        bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$origin" --team-id "$team_id_arg" "$team" >/dev/null || return 1
+        if [ -n "$device_now" ] && [ "$device_now" != null ]; then
+          _remote_device_grant_record "$origin" "$device_now" "$team_id_arg"
+        else
+          echo "agmsg: this machine's device could not be identified, so the allowed team was not recorded; connecting it again may ask the owner again." >&2
+        fi
+      fi
+    fi
+    return 0
+  fi
+  machine="$(_remote_device_machine_label)" || return 1
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
+  _remote_host_line
+  _remote_device_new_body "$origin" "$team_id_arg" "$machine" "$body" || {
+    [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
+    rm -f "$body"; return 1; }
+  if ! _remote_device_flow "$origin" "connect team '$team'" "$body" "$team_id_arg" "$machine"; then
+    # Nothing was approved: the saved position has nothing to wait for.
+    rm -f "$body" "$pending"
+    return 1
+  fi
+  rm -f "$body"
+  _remote_device_adopt "$origin" "$team" || return 1
+  # Agmsg cloud's api/sync host split: device code/token/approval stay on the
+  # endpoint given; data calls move to the origin the poll named, once a token is
+  # bought there too (the sync host does not know this device until it is asked).
+  if [ -n "$REMOTE_DEVICE_DATA_PLANE_URL" ]; then
+    local data_origin
+    data_origin="$(_remote_endpoint_origin "$REMOTE_DEVICE_DATA_PLANE_URL")"
+    if [ "$data_origin" != "$origin" ]; then
+      _remote_device_data_plane_adopt "$origin" "$data_origin" "$team" approved || return 1
+      REMOTE_DEVICE_ADDRESS="$data_origin"
+    fi
+  fi
+  _remote_device_machine_remember "$machine"
+  if [ -n "$new_team" ] && [ -n "$team_id_arg" ]; then
+    if [ -n "${REMOTE_DEVICE_ID:-}" ]; then
+      _remote_device_grant_record "$origin" "$REMOTE_DEVICE_ID" "$team_id_arg"
+    else
+      echo "agmsg: this machine's device could not be identified, so the allowed team was not recorded; connecting it again may ask the owner again." >&2
+    fi
+  fi
+}
+
+# _remote_device_data_plane_adopt <device-origin> <data-origin> <team> <what>
+# Agmsg cloud's api/sync host split, after an approval at <device-origin>: records that its data
+# lives at <data-origin> FIRST, then buys the first token there. Recording first means a failed
+# purchase still leaves the address known, so running the command again (or the next team of a
+# reapprove --all) asks the data server with this approval instead of asking the device server for
+# data and reading its 404 as "the server does not know this team". A purchase that fails for a
+# passing reason (unreachable, an unreadable answer) is tried again within a few seconds; any other
+# answer is said at once, with the reason the token module returned. <what> is "approved" or
+# "approved again", for the message. 0 when the token was bought.
+_remote_device_data_plane_adopt() {
+  local origin="$1" data_origin="$2" team="$3" what="$4" state="" delay why
+  # No node, nothing below can run: stop with node's own error, as before, rather than report an
+  # empty answer as a token that could not be stored.
+  agmsg_resolve_node >/dev/null || return 1
+  _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
+  for delay in 0 ${AGMSG_TEST_DP_RETRY_DELAYS:-2 4}; do
+    [ "$delay" = 0 ] || sleep "$delay"
+    if state="$(_remote_device_module adopt "$data_origin" "$REMOTE_DEVICE_ID" "" 2>/dev/null)"; then
+      return 0
+    fi
+    state="${state%%$'\n'*}"; state="${state%$'\r'}"
+    case "$state" in unreachable|bad_response|'') ;; *) break ;; esac
+  done
+  local next=" The approval is kept: run the command again and it uses this approval without a new one."
+  case "$state" in
+    unreachable) why="$data_origin could not be reached." ;;
+    bad_response) why="$data_origin gave an answer this machine could not read." ;;
+    '') why="the token could not be stored on this machine." ;;
+    rate_limited)
+      # A wait the server asked for: nothing in this command waits it out, so the rerun line stays.
+      why="$data_origin asked this machine to slow down." ;;
+    *)
+      # A refusal: its own words say what to do, and a plain rerun would only be refused again.
+      next=""
+      why="$(_remote_credential_say "$state" "$team" "$data_origin")" || why="$data_origin refused it ($state); the approval is kept, and running the command again asks once more." ;;
+  esac
+  echo "agmsg: the device was $what, but a token for the data server ($data_origin) could not be bought: $why$next" >&2
+  return 1
+}
+
+# _remote_device_reuse_probe <device-origin> <team-id> [<team-endpoint> [<team-mode>]] -> 0 when this install already holds a
+# live device at that origin and the team answers a read with its token (one machine, one
+# approval: an approved device reaches every team of its organization, on agmsg cloud and on the
+# reference server alike), with _REMOTE_REUSE_DATA_ORIGIN set to the origin that answered. 2 when
+# the server does not know the team for this machine's organization. 1 otherwise (no live device, or any
+# other answer): the caller asks for an approval as before. One read, once per command.
+_REMOTE_REUSE_DATA_ORIGIN=""
+_remote_device_reuse_probe() {
+  local origin="${1%/}" team_id="$2" team_endpoint="${3:-}" team_mode="${4:-}" data out code
+  _REMOTE_REUSE_DATA_ORIGIN=""
+  [ -n "$team_id" ] || return 1
+  _remote_has_device "$origin" || return 1
+  # The data origin recorded for the approval; without one (an approval whose data origin was never
+  # written), the address the team itself is bound to, which is where its data lives. Asking the
+  # device origin for data is the last resort: on a split server it answers 404 for every team.
+  data="$(_remote_endpoint_origin "${REMOTE_DEVICE_DATA_PLANE_NOW:-${team_endpoint:-$origin}}")"
+  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-reuse-probe.XXXXXX")" || return 1
+  code="$(_remote_http_get_json_retrying "$data/v1/members" "$team_id" "$out" "$team_mode" 2>/dev/null)" || code="000"
+  if [ "$code" = "200" ]; then
+    rm -f "$out"
+    _REMOTE_REUSE_DATA_ORIGIN="$data"
+    return 0
+  fi
+  # agmsg cloud answers 404 for a team of another organization as for one it does not hold (other
+  # organizations' team ids are not enumerable); an older answer was 403 other_tenant.
+  if { [ "$code" = "404" ] && grep -q 'not_found' "$out" 2>/dev/null; } \
+     || { [ "$code" = "403" ] && grep -q 'other_tenant' "$out" 2>/dev/null; }; then
+    rm -f "$out"
+    return 2
+  fi
+  rm -f "$out"
+  return 1
+}
+
+# _remote_device_failure_file -> prints a fresh temp file for the engine to name a
+# refusal in, or nothing outside a device pull (the manual path gains no work).
+_remote_device_failure_file() {
+  [ -n "${REMOTE_DEVICE_DROP_ORIGIN:-}" ] || return 0
+  mktemp "${TMPDIR:-/tmp}/agmsg-engine-failure.XXXXXX"
+}
+
+# _remote_device_drop_if_refused <failure-file>
+# Called after the engine failed a call made with an approved address. The engine
+# writes the status code (and only that) to the file when the data side refused
+# the address as no longer valid: 401 or 410. Then the saved approval is dropped
+# and the next run approves again. Any other failure (a server error, an
+# unreachable host) leaves it. The engine's own messages are untouched: they
+# stream to the terminal as they always did.
+_remote_device_drop_if_refused() {
+  local file="${1:-}" code=""
+  [ -n "$file" ] && [ -s "$file" ] || return 0
+  [ -n "${REMOTE_DEVICE_DROP_ORIGIN:-}" ] || return 0
+  IFS= read -r code < "$file" || true
+  case "$code" in 401|410) ;; *) return 0 ;; esac
+  rm -f "$(_remote_device_pending_file "$REMOTE_DEVICE_DROP_ORIGIN" "$REMOTE_DEVICE_DROP_TEAM")"
+  _remote_device_module forget "$REMOTE_DEVICE_DROP_ORIGIN" >/dev/null 2>&1 || true
+  # Agmsg cloud's device/sync host split: the refusal may have come from the data
+  # origin, not the one the owner approved at. Forgetting both is harmless when
+  # they are the same (OSS) or when the data origin never held a device.
+  if [ -n "${REMOTE_DEVICE_DROP_DATA_ORIGIN:-}" ] && [ "$REMOTE_DEVICE_DROP_DATA_ORIGIN" != "$REMOTE_DEVICE_DROP_ORIGIN" ]; then
+    _remote_device_module forget "$REMOTE_DEVICE_DROP_DATA_ORIGIN" >/dev/null 2>&1 || true
+  fi
+  echo "agmsg: the server refused this machine's credential; the saved approval was dropped. Run the command again to approve again." >&2
+}
+
+# --- start from now -----------------------------------------------------------
+#
+# Whether connecting a team sends the messages it already holds. The manual
+# connect has always sent them; the device-approval connect does not unless the
+# caller passes --with-history. The default for each path is one value here, so
+# changing a path's default is this line and nothing else.
+_REMOTE_HISTORY_DEFAULT_MANUAL=1
+_REMOTE_HISTORY_DEFAULT_DEVICE=0
+
+# The one place that says what happens when the storage driver cannot start a
+# connection from now. Nothing has been sent when this runs.
+_remote_history_cannot_start_from_now() {
+  echo "agmsg: this storage driver cannot start from now, so this connect would upload the team's existing messages." >&2
+  echo "agmsg: nothing was sent and nothing was changed. Pass --with-history to upload them, or use the manual connect." >&2
+}
+
+# _remote_history_mark <team> -> prints the position, or fails when the driver cannot
+_remote_history_mark() {
+  bash "$SCRIPT_DIR/internal/storage-sync-driver.sh" history-position "$1" 2>/dev/null
+}
+
+# _remote_history_count <team> -> prints how many messages the team holds here; fails when the driver cannot say
+_remote_history_count() {
+  bash "$SCRIPT_DIR/internal/storage-sync-driver.sh" history-count "$1" 2>/dev/null
+}
+
+# _remote_history_start_after <team> <cfg> <position>
+# Reads the binding just written and starts its push after <position>.
+_remote_history_start_after() {
+  local team="$1" cfg="$2" position="$3" server remote protocol
+  server="$(_remote_read_config_field "$cfg" '$.remote_binding.server_instance_id')"
+  remote="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  protocol="$(_remote_read_config_field "$cfg" '$.remote_binding.protocol_version')"
+  bash "$SCRIPT_DIR/internal/storage-sync-driver.sh" start-after \
+    "$team" "$server" "$remote" "$protocol" "$position"
 }
 
 # _remote_archive_replaced_binding <cfg_escaped> <new_server_instance_id> \
@@ -737,7 +2063,7 @@ _remote_archive_replaced_binding() {
   local cfg_escaped="$1" new_instance_sql new_team_sql pv="$4" stamp="$5"
   new_instance_sql="$(_agmsg_sqlesc "$2")"
   new_team_sql="$(_agmsg_sqlesc "$3")"
-  agmsg_sqlite_mem \
+  _remote_sql \
     "WITH cfg(doc) AS (SELECT '$cfg_escaped'),
      cur(b) AS (SELECT json_extract(doc, '\$.remote_binding') FROM cfg),
      kept(arr) AS (SELECT coalesce((
@@ -763,7 +2089,22 @@ _remote_archive_replaced_binding() {
      END FROM cfg;"
 }
 
-# _remote_write_binding <cfg> <endpoint> <binding_cipher> <resp_file>
+# _remote_device_endpoint_json <endpoint> <device_endpoint> -> a SQL-embeddable JSON
+# value: null when <device_endpoint> is empty or the same as <endpoint> (the OSS,
+# single-origin case), else that value quoted. Agmsg cloud's api/sync host split
+# records the two separately: <endpoint> is where data calls go (and stays the
+# source for status/fetch/escrow, unchanged), <device_endpoint> is where device
+# code/token/approval must be repeated (reapprove), kept only when it differs.
+_remote_device_endpoint_json() {
+  local endpoint="$1" device_endpoint="$2"
+  if [ -n "$device_endpoint" ] && [ "$device_endpoint" != "$endpoint" ]; then
+    printf "'%s'" "$(_agmsg_sqlesc "$device_endpoint")"
+  else
+    printf 'null'
+  fi
+}
+
+# _remote_write_binding <cfg> <endpoint> <binding_cipher> <resp_file> [expected_binding_revision] [device_endpoint] [team_mode]
 # Records the binding on the team config from a capability snapshot. No
 # credential is stored: the snapshot holds nothing that cannot be fetched
 # again, and the team_id is a value we minted ourselves.
@@ -772,19 +2113,33 @@ _remote_archive_replaced_binding() {
 # for every path: cmd_pull binds after its bootstrap with a write of its own,
 # which is why the archive step above is a shared primitive rather than a
 # private step of this function.
+#
+# <team_mode> is one of "own", "default", or "none" -- the exact value the
+# caller already decided, straight from _REMOTE_CONNECT_TEAM_MODE (own/default)
+# or its own absence (none, the server does not list team-mode-header). This
+# is NOT re-derived from <resp_file>'s own features list: that list is the
+# team-scoped capability snapshot, which on at least one real deployment shape
+# answers a DIFFERENT features list than the origin-level health check
+# _REMOTE_CONNECT_TEAM_MODE was decided from, so re-deriving here could
+# disagree with the value already sent on this same connect's own requests.
+# Only the first-ever connect has the authority to decide this at all. Left
+# empty (the adopt path's case: it is joining a registration this device did
+# not decide), the existing team_mode already on the config being replaced
+# carries forward unchanged, so adopting what somebody else set up neither
+# invents a team_mode nor loses the one already recorded.
 _remote_write_binding() {
   local cfg="$1" endpoint="$2" binding_cipher="$3" resp_file="$4" \
-    expected_binding_revision="${5:-}"
+    expected_binding_revision="${5:-}" device_endpoint="${6:-}" team_mode="${7:-}"
   local resp_escaped cfg_escaped connected_at updated \
     server_instance_id remote_team_id remote_team_name protocol_version \
-    current_binding_revision
+    current_binding_revision existing_team_mode team_mode_sql
   resp_escaped="$(LC_ALL=C sed "s/'/''/g" "$resp_file")"
   {
     IFS= read -r server_instance_id
     IFS= read -r remote_team_id
     IFS= read -r remote_team_name
     IFS= read -r protocol_version
-  } < <(agmsg_sqlite_mem \
+  } < <(_remote_sql \
       "SELECT json_extract('$resp_escaped', '\$.server_instance_id');
        SELECT json_extract('$resp_escaped', '\$.team_id');
        SELECT json_extract('$resp_escaped', '\$.team_name');
@@ -806,6 +2161,18 @@ _remote_write_binding() {
     fi
   fi
   cfg_escaped="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
+  case "$team_mode" in
+    own|default) team_mode_sql="'$team_mode'" ;;
+    none) team_mode_sql="null" ;;
+    *)
+      existing_team_mode="$(_remote_read_config_field "$cfg" '$.remote_binding.team_mode')"
+      if [ -n "$existing_team_mode" ] && [ "$existing_team_mode" != "null" ]; then
+        team_mode_sql="'$(_agmsg_sqlesc "$existing_team_mode")'"
+      else
+        team_mode_sql="null"
+      fi
+      ;;
+  esac
   # A write that points the team at a DIFFERENT server must not orphan the
   # binding it replaces (#849). The local sync rows and keys for the old server
   # survive this write untouched -- they are keyed on (server_instance_id,
@@ -818,7 +2185,7 @@ _remote_write_binding() {
   archived_doc="$(_remote_archive_replaced_binding "$cfg_escaped" \
     "$server_instance_id" "$remote_team_id" "$protocol_version" "$connected_at")"
   cfg_escaped="$(printf '%s' "$archived_doc" | LC_ALL=C sed "s/'/''/g")"
-  updated=$(agmsg_sqlite_mem \
+  updated=$(_remote_sql \
     "SELECT json_set('$cfg_escaped', '\$.remote_binding', json_object(
        'endpoint', '$(_agmsg_sqlesc "$endpoint")',
        'server_instance_id', '$(_agmsg_sqlesc "$server_instance_id")',
@@ -829,6 +2196,8 @@ _remote_write_binding() {
        'capabilities', json('$resp_escaped'),
        'connected_at', '$(_agmsg_sqlesc "$connected_at")',
        'disconnected_at', null,
+       'device_endpoint', $(_remote_device_endpoint_json "$endpoint" "$device_endpoint"),
+       'team_mode', $team_mode_sql,
        'binding_revision',
          coalesce(json_extract('$cfg_escaped', '\$.remote_binding.binding_revision'), 0) + 1
      ));")
@@ -879,7 +2248,7 @@ _remote_registration_in_journal() {
   [ -s "$journal" ] && [ -n "$server_instance" ] || return 1
   journal_sql="$(agmsg_sql_readfile_path "$journal")"
   members_sql="$(agmsg_sql_readfile_path "$members_file")"
-  verdict="$(agmsg_sqlite_mem "
+  verdict="$(_remote_sql "
     WITH j(doc) AS (
       SELECT '[' || replace(rtrim(CAST(readfile('$journal_sql') AS TEXT), char(10)), char(10), ',') || ']'
     ), events AS (
@@ -922,12 +2291,12 @@ _remote_roster_drift_report() {
   # unreadable journal is said, and the comparison is still printed.
   if [ -e "$journal" ]; then
     journal_doc="(SELECT '[' || replace(rtrim(CAST(readfile('$(agmsg_sql_readfile_path "$journal")') AS TEXT), char(10)), char(10), ',') || ']')"
-    [ -r "$journal" ] && [ "$(agmsg_sqlite_mem "SELECT json_valid($journal_doc);" 2>/dev/null)" = 1 ] || {
+    [ -r "$journal" ] && [ "$(_remote_sql "SELECT json_valid($journal_doc);" 2>/dev/null)" = 1 ] || {
       journal_ok=0
       journal_doc="'[]'"
     }
   fi
-  counts="$(agmsg_sqlite_mem "
+  counts="$(_remote_sql "
     WITH events AS (
       SELECT value AS e FROM json_each($journal_doc)
     ), here AS (
@@ -966,15 +2335,21 @@ _remote_roster_drift_report() {
 _remote_adopt_registration() {
   local team="$1" cfg="$2" endpoint="$3" team_id="$4" binding_cipher="$5" \
     expected_server_instance="${6:-}" expected_binding_revision="${7:-}" \
-    on_instance_change="${8:-refuse}"
+    on_instance_change="${8:-refuse}" device_endpoint="${9:-}"
   local caps_file members_file http_code remote_team_name local_team_name \
     local_ids remote_ids cfg_escaped members_escaped \
-    fetched_server_instance declared_cipher
+    fetched_server_instance declared_cipher team_mode
   caps_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-caps.XXXXXX")"
   members_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-members.XXXXXX")"
   trap 'rm -f "$caps_file" "$members_file"' EXIT INT TERM
+  # Read from the cfg being adopted into, not derived here: when this is cmd_connect's own
+  # first-ever adopt, that cfg has no team_mode yet and this is empty, so the request falls
+  # back to _REMOTE_CONNECT_TEAM_MODE the same as every other request this connect sends (see
+  # _remote_team_header_lines). When this runs outside a connect (set-endpoint, on an already
+  # bound team), _REMOTE_CONNECT_TEAM_MODE is empty and this is the only source of the value.
+  team_mode="$(_remote_team_mode_of "$cfg")"
 
-  http_code="$(_remote_http_get_json "$endpoint/v1/capabilities" "$team_id" "$caps_file")"
+  http_code="$(_remote_http_get_json_retrying "$endpoint/v1/capabilities" "$team_id" "$caps_file" "$team_mode")"
   if [ "$http_code" != "200" ]; then
     echo "agmsg: '$(_remote_endpoint_display "$endpoint")' holds a registration for team '$team' but its capabilities could not be read (HTTP $http_code); cannot confirm the registration is this team's." >&2
     rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
@@ -1029,7 +2404,7 @@ _remote_adopt_registration() {
     echo "agmsg: '$(_remote_endpoint_display "$endpoint")' registered team_id $team_id under the name '$remote_team_name'; this team is '$local_team_name'. The team id matches, so continuing." >&2
   fi
 
-  http_code="$(_remote_http_get_json "$endpoint/v1/members" "$team_id" "$members_file")"
+  http_code="$(_remote_http_get_json_retrying "$endpoint/v1/members" "$team_id" "$members_file" "$team_mode")"
   if [ "$http_code" != "200" ]; then
     echo "agmsg: '$(_remote_endpoint_display "$endpoint")' holds a registration for team '$team' but its roster could not be read (HTTP $http_code); cannot confirm the registration is this team's." >&2
     rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
@@ -1037,11 +2412,11 @@ _remote_adopt_registration() {
   fi
   cfg_escaped="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
   members_escaped="$(LC_ALL=C sed "s/'/''/g" "$members_file")"
-  local_ids="$(agmsg_sqlite_mem \
+  local_ids="$(_remote_sql \
     "SELECT coalesce(group_concat(mid, ','), '') FROM
        (SELECT json_extract(value, '\$.member_id') AS mid
           FROM json_each(json_extract('$cfg_escaped', '\$.agents')) ORDER BY mid);")"
-  remote_ids="$(agmsg_sqlite_mem \
+  remote_ids="$(_remote_sql \
     "SELECT coalesce(group_concat(mid, ','), '') FROM
        (SELECT json_extract(value, '\$.member_id') AS mid
           FROM json_each(json_extract('$members_escaped', '\$.members')) ORDER BY mid);")"
@@ -1085,9 +2460,8 @@ _remote_adopt_registration() {
       # argument -- age-v1 is --e2ee and none is its absence -- so "re-run for
       # age-v1" would be an instruction with no command behind it.
       #
-      # The endpoint is deliberately NOT reproduced here. It can carry a
-      # capability, and this line exists to be read off a terminal and acted
-      # on; printing a runnable command would mean printing the secret in it.
+      # The endpoint is deliberately NOT reproduced here: this line exists to be
+      # read off a terminal and acted on, and the address stays in the team config.
       # So the instruction names the flag and the team, and refers to the
       # endpoint the caller already has rather than echoing it back.
       #
@@ -1105,7 +2479,7 @@ _remote_adopt_registration() {
       if [ -n "$recovery" ]; then
         echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', but this connect asked for '$binding_cipher'. Refusing to record a profile the registration does not have: the other machines would get messages they cannot read, or plaintext would go to a team that encrypts. To connect it the way it is registered, $recovery." >&2
       else
-        echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', which this version does not know how to connect as (it understands 'none' and 'age-v1'). Refusing to record a profile the registration does not have. Update agmsg (npx agmsg@latest install --update), then re-run the same connect." >&2
+        echo "agmsg: team '$team' is registered on $(_remote_endpoint_display "$endpoint") as '$declared_cipher', which this version does not know how to connect as (it understands 'none' and 'age-v1'). Refusing to record a profile the registration does not have. Update agmsg ($(bash "$SCRIPT_DIR/update-command.sh" --newest 2>/dev/null || echo 'see the update command in the agmsg skill')), then re-run the same connect." >&2
       fi
       rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
       return 1
@@ -1114,7 +2488,7 @@ _remote_adopt_registration() {
 
   echo "Team '$team' is already registered on $(_remote_endpoint_display "$endpoint"); adopting that registration and continuing." >&2
   _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$caps_file" \
-    "$expected_binding_revision" || {
+    "$expected_binding_revision" "$device_endpoint" || {
     rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
     return 1
   }
@@ -1157,7 +2531,7 @@ _remote_local_disconnect() {
   escaped=$(LC_ALL=C sed "s/'/''/g" "$cfg")
   # <escaped> is spliced as a genuine SQL string literal, NOT bound via
   # `.param set` (same tokenizer caveat as `_remote_read_config_field` above).
-  updated=$(agmsg_sqlite_mem \
+  updated=$(_remote_sql \
     "SELECT json_set('$escaped',
        '\$.remote_binding.disconnected_at', '$(_agmsg_sqlesc "$disconnected_at")',
        '\$.remote_binding.binding_revision',
@@ -1186,17 +2560,25 @@ _remote_local_disconnect() {
 # reader above cannot be used: this document is the engine's stdout, and
 # writing it out just to read it back would put a team snapshot on disk for no
 # reason.
-_remote_json_field() {
-  local doc="$1" path="$2" escaped
-  escaped=$(printf '%s' "$doc" | LC_ALL=C sed "s/'/''/g")
-  agmsg_sqlite_mem "SELECT COALESCE(json_extract('$escaped', '$path'), '');"
+# _remote_json_field <doc> <path> / _remote_json_array_length <doc> <path>
+# The document can carry a secret (a data address, a device code), and an
+# argument is readable by every process on the machine, so it never goes in one:
+# it is written to a private (0600) temporary file that sqlite reads, and only
+# the file's name and the (public) path are in the statement.
+_remote_json_query() {
+  local doc="$1" before="$2" after="$3" path="$4" file rc
+  file="$(mktemp "${TMPDIR:-/tmp}/agmsg-json.XXXXXX")" || return 1
+  chmod 600 "$file" 2>/dev/null || true
+  printf '%s' "$doc" > "$file"
+  _remote_sql "SELECT ${before}json_extract(CAST(readfile('$(agmsg_sql_readfile_path "$file")') AS TEXT), '$path')${after};"
+  rc=$?
+  rm -f "$file"
+  return "$rc"
 }
 
-_remote_json_array_length() {
-  local doc="$1" path="$2" escaped
-  escaped=$(printf '%s' "$doc" | LC_ALL=C sed "s/'/''/g")
-  agmsg_sqlite_mem "SELECT COALESCE(json_array_length(json_extract('$escaped', '$path')), 0);"
-}
+_remote_json_field() { _remote_json_query "$1" "COALESCE(" ", '')" "$2"; }
+
+_remote_json_array_length() { _remote_json_query "$1" "COALESCE(json_array_length(" "), 0)" "$2"; }
 
 # Writes the local team for a pull. Unlike _remote_ensure_team this does NOT
 # mint a team_id: the id came from the server and is recorded as it arrived.
@@ -1277,7 +2659,7 @@ _remote_write_pulled_team() {
       return 1
     fi
   else
-    initial=$(agmsg_sqlite_mem "
+    initial=$(_remote_sql "
       SELECT json_object('name','$(_agmsg_sqlesc "$team")',
                          'team_id','$(_agmsg_sqlesc "$team_id")',
                          'agents', json_object(),
@@ -1316,17 +2698,36 @@ _remote_resolve_team_id() {
   # this function should not depend on how it is invoked for its own error
   # report to exist.
   status=0
-  out="$("$SCRIPT_DIR/remote-sync.sh" resolve-team \
-    --endpoint "$endpoint" --name "$name")" || status=$?
+  local failure_file
+  failure_file="$(_remote_device_failure_file)"
+  local err_file
+  err_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-lookup.XXXXXX")"
+  out="$(AGMSG_REMOTE_FAILURE_FILE="$failure_file" AGMSG_REMOTE_ENDPOINT="$endpoint" \
+    "$SCRIPT_DIR/remote-sync.sh" resolve-team --name "$name" 2>"$err_file")" || status=$?
+  if [ "$status" -ne 0 ]; then _remote_device_drop_if_refused "$failure_file"; fi
+  [ -z "$failure_file" ] || rm -f "$failure_file"
   if [ "$status" -ne 0 ]; then
+    if grep -q 'this server cannot look up teams by name' "$err_file"; then
+      rm -f "$err_file"
+      {
+        echo "agmsg: this server cannot find teams by name, so '$name' cannot be looked up."
+        echo "Give the team id instead:"
+        echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$(_remote_endpoint_display "$endpoint")") --team-id <team-id> $(agmsg_shq "$name")"
+        echo "The id is the remote_team_id field of 'remote.sh status <team> --json' on a machine that is already connected to this team."
+      } >&2
+      return 1
+    fi
+    cat "$err_file" >&2
+    rm -f "$err_file"
     echo "agmsg: could not look up '$name'" >&2
     return 1
   fi
+  rm -f "$err_file"
   result="$(printf '%s\n' "$out" | grep '"team_lookup_result"' | tail -1)" || true
   [ -n "$result" ] || { echo "agmsg: the server did not answer the lookup for '$name'" >&2; return 1; }
 
   doc="$(printf '%s' "$result" | LC_ALL=C sed "s/'/''/g")"
-  count="$(agmsg_sqlite_mem "SELECT json_array_length(json_extract('$doc', '\$.teams'));")"
+  count="$(_remote_sql "SELECT json_array_length(json_extract('$doc', '\$.teams'));")"
   case "$count" in ''|*[!0-9]*) count=0 ;; esac
 
   if [ "$count" -eq 0 ]; then
@@ -1334,13 +2735,13 @@ _remote_resolve_team_id() {
     return 1
   fi
   if [ "$count" -eq 1 ]; then
-    agmsg_sqlite_mem "SELECT json_extract('$doc', '\$.teams[0].team_id');"
+    _remote_sql "SELECT json_extract('$doc', '\$.teams[0].team_id');"
     return 0
   fi
 
   {
     echo "agmsg: $count teams are named '$name' on this server:"
-    agmsg_sqlite_mem "
+    _remote_sql "
       SELECT '  ' || json_extract(value, '\$.team_id') ||
              '   registered ' || substr(json_extract(value, '\$.registered_at'), 1, 10) ||
              '   ' || json_extract(value, '\$.current_seq') || ' messages'
@@ -1351,19 +2752,53 @@ _remote_resolve_team_id() {
 }
 
 # The other half of connect: this machine takes a team it does not have.
+# _remote_count_phrase <fetched> <messages> <roster> <sealed> [key-held] -> what a pull brought, told apart:
+# messages a person can read, roster records (who is on the team; no text), and records still sealed
+# because the key is not here yet. A roster record is never counted as a message.
+_remote_count_phrase() {
+  local total="$1" m="$2" r="$3" sealed="$4" key_held="${5:-0}" out
+  for v in m r sealed; do eval "case \"\${$v}\" in ''|*[!0-9]*) $v=-1 ;; esac"; done
+  if [ "$m" -lt 0 ] || [ "$r" -lt 0 ] || [ "$sealed" -lt 0 ]; then printf '%s record(s) fetched' "$total"; return; fi
+  if [ "$sealed" -gt 0 ] && [ "$key_held" = 1 ]; then
+    # The records arrived sealed and the key reached this machine before this line: what they are
+    # (messages or roster records) is told by the Unlocked line, not guessed here.
+    printf '%s record(s) fetched and opened with the team key' "$total"; return
+  fi
+  if [ "$m" -eq 0 ] && [ "$r" -eq 0 ] && [ "$sealed" -gt 0 ]; then
+    printf '%s sealed record(s) fetched; they open once the key is installed' "$sealed"; return
+  fi
+  out="$m message(s)"
+  [ "$r" -eq 0 ] || out="$out, $r roster record(s)"
+  [ "$sealed" -eq 0 ] || out="$out, $sealed sealed until the key is installed"
+  printf '%s' "$out"
+}
+
 cmd_pull() {
-  local endpoint="" team_id="" team="" positional=() e2ee=0
+  local endpoint="" team_id="" team="" sync_kind="" device_endpoint_arg="" positional=() orig_args=("$@") e2ee=0
+  REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
+      --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
+      --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
       --team-id) team_id="${2:?--team-id requires a value}"; shift 2 ;;
       --team-id=*) team_id="${1#--team-id=}"; shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
+      --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
+      --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
+      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2-}"; REMOTE_DEVICE_AGENT_NAME_SET=1; shift $(( $# > 1 ? 2 : 1 )) ;;
+      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; REMOTE_DEVICE_AGENT_NAME_SET=1; shift ;;
+      --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
+      --sync=*) sync_kind="${1#--sync=}"; shift ;;
       --e2ee) e2ee=1; shift ;;
       *) positional+=("$1"); shift ;;
     esac
   done
-  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--e2ee] [--team-id <uuid>] <team>}"
+  [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
+  case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
+  : "${endpoint:?Usage: remote.sh pull --endpoint <url> [--device-endpoint <url>] [--e2ee] [--team-id <uuid>] [--org <org_id>] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>}"
   # A team being pulled has no local binding yet, so whether it is encrypted is
   # not known here before a request. --e2ee says so: the address rule is then
   # lifted the same as for connect --e2ee, and the pull refuses a team the
@@ -1375,14 +2810,53 @@ cmd_pull() {
     _remote_validate_endpoint "$endpoint" || exit 1
   fi
   endpoint="${endpoint%/}"
+  # See cmd_connect: a caller that already adopted the device itself names the
+  # control origin here, recorded as the binding's device_endpoint unchanged.
+  if [ -n "$device_endpoint_arg" ]; then
+    _remote_validate_endpoint "$device_endpoint_arg" || exit 1
+    device_endpoint_arg="${device_endpoint_arg%/}"
+  fi
   team="${positional[0]:-}"
   [ -n "$team" ] || { echo "agmsg: pull requires a local team name" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
 
-  # The name is normally enough. A team_id had to be carried between machines by
-  # hand only because it stood in for authentication, and this server has none
-  # to stand in for. --team-id remains for the case a name cannot settle -- two
-  # teams sharing it -- and for anyone who scripted the old form.
+  # Device approval, when the server offers it: the origin becomes the data
+  # address the rest of pull uses unchanged. A machine pulling holds no history
+  # of this team (the guard below refuses otherwise), so there is nothing to
+  # start from.
+  local device_pulled=0 device_origin=""
+  # A device already approved for this address is used (Bearer, no health check)
+  # even when a core-only run was launched with --endpoint at the data host
+  # directly (agmsg cloud's api/sync split): the feature check below only gates
+  # STARTING a new approval, which only ever happens at the control host.
+  if _remote_has_device "$endpoint" || _remote_server_lists_feature "$endpoint" device-approval; then
+    device_origin="${device_endpoint_arg:-$endpoint}"
+    # With --device-endpoint, the approval runs at the control origin named,
+    # never at the data origin given as --endpoint (see cmd_connect). The
+    # pending-approval file this device flow keeps is keyed by that same
+    # origin, so a later refusal must be dropped by it, not by the data origin.
+    local data_endpoint="$endpoint"
+    REMOTE_DEVICE_DROP_ORIGIN="$device_origin"
+    REMOTE_DEVICE_DROP_TEAM="$team"
+    # By name only: with --team-id the local name is just a label.
+    local asked_by_name=""
+    [ -n "$team_id" ] || asked_by_name="$team"
+    _remote_device_approve "$device_origin" "$team" "" "$team_id" "$asked_by_name" || exit 1
+    endpoint="${REMOTE_DEVICE_ADDRESS%/}"
+    if [ -n "$device_endpoint_arg" ] && [ "$endpoint" = "$device_origin" ]; then
+      endpoint="$data_endpoint"
+    fi
+    _remote_validate_endpoint "$endpoint" || exit 1
+    REMOTE_DEVICE_DROP_DATA_ORIGIN="$endpoint"
+    device_pulled=1
+  fi
+
+  # The name is normally enough; --team-id remains for the case a name cannot settle (two teams
+  # sharing it). The approval names no team: the server answers the name lookup for this device.
+  if [ -z "$team_id" ] && [ -n "${REMOTE_DEVICE_TEAM_ID:-}" ]; then
+    # The approval named the team: no lookup by name is needed (or possible, on a server without it).
+    team_id="$REMOTE_DEVICE_TEAM_ID"
+  fi
   if [ -z "$team_id" ]; then
     team_id="$(_remote_resolve_team_id "$endpoint" "$team")" || exit 1
   fi
@@ -1452,20 +2926,75 @@ cmd_pull() {
   local bootstrap_cipher=()
   [ "$e2ee" -eq 1 ] && bootstrap_cipher=(--require-cipher age-v1)
 
-  local result pulled_id pulled_name imported pulled_sid pulled_protocol pulled_caps \
+  local pulled_phrase pulled_m pulled_r pulled_s result pulled_id pulled_name imported pulled_sid pulled_protocol pulled_caps \
     pulled_age_v1 pulled_cipher binding_cipher
+  local failure_file bootstrap_status=0
+  failure_file="$(_remote_device_failure_file)"
+  # Start from now on a team whose key the server keeps: the roster snapshot is
+  # sealed, so the key comes first. The bundle is opened into a private directory
+  # that exists only for the bootstrap; the install below runs the usual way
+  # afterwards. When the key cannot be had here the pull says so and takes its
+  # stated full-pull fallback, as for any snapshot it cannot open.
+  local key_dir="" key_bundle=""
+  if [ "$sync_kind" = fetch ] && [ "$device_pulled" -eq 1 ] && \
+      _remote_server_lists_feature "$device_origin" key-escrow && \
+      [ "$(_remote_pull_team_cipher "$endpoint" "$team_id")" = "age-v1" ]; then
+    key_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-pull-key.XXXXXX")" || exit 1
+    chmod 700 "$key_dir" 2>/dev/null || true
+    # Armed before the key is written, so a signal or an exit anywhere in this
+    # span removes it. The path is baked in: the trap runs after this scope.
+    trap "rm -rf $(printf '%q' "$key_dir")" EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
+    if _remote_escrow_open_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$team_id" "$key_dir/bundle"; then
+      key_bundle="$key_dir/bundle"
+    else
+      echo "agmsg: --sync fetch could not get the team key before starting, so it cannot read the sealed roster snapshot." >&2
+    fi
+  fi
   result="$(AGMSG_SYNC_CONNECTION_DIR="$CONNECTION_ROOT" \
     AGMSG_SYNC_LOCAL_ROSTER_FILE="$cfg" \
+    AGMSG_REMOTE_ENDPOINT="$endpoint" \
+    AGMSG_REMOTE_FAILURE_FILE="$failure_file" \
+    AGMSG_PULL_KEY_BUNDLE="$key_bundle" \
     "$SCRIPT_DIR/remote-sync.sh" pull-bootstrap \
-      --team "$team" --team-id "$team_id" --endpoint "$endpoint" \
-      ${bootstrap_cipher[@]+"${bootstrap_cipher[@]}"})" || {
-    echo "agmsg: pull failed" >&2; exit 1; }
+      --team "$team" --team-id "$team_id" ${sync_kind:+--sync "$sync_kind"} \
+      ${bootstrap_cipher[@]+"${bootstrap_cipher[@]}"})" || bootstrap_status=$?
+  if [ -n "$key_dir" ]; then
+    rm -rf "$key_dir"
+    trap - EXIT TERM INT HUP
+  fi
+  if [ "$bootstrap_status" -ne 0 ]; then
+    _remote_device_drop_if_refused "$failure_file"
+    local refused_code=""
+    if [ -n "$failure_file" ] && [ -s "$failure_file" ]; then IFS= read -r refused_code < "$failure_file" || true; fi
+    [ -z "$failure_file" ] || rm -f "$failure_file"
+    if [ "$refused_code" = 404 ] && [ "$device_pulled" -eq 1 ] && [ -z "${AGMSG_PULL_GRANT_TRIED:-}" ]; then
+      # The machine is approved but the team is not allowed for it yet: ask for that now (the
+      # owner approves in the browser), then run this same pull again once.
+      echo "agmsg: this machine is not allowed to use that team yet; asking for it now." >&2
+      if bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$(_remote_endpoint_display "$device_origin")" --team-id "$team_id" "$team" >/dev/null; then
+        AGMSG_PULL_GRANT_TRIED=1 exec bash "$SCRIPT_DIR/remote.sh" pull "${orig_args[@]}"
+      fi
+    fi
+    if [ "$refused_code" = 404 ] && [ "$device_pulled" -eq 1 ]; then
+      echo "agmsg: this machine is approved at $(_remote_endpoint_display "$device_origin"), but the server has no team with that id for it." >&2
+      echo "  If the team exists, it has not been allowed for this machine yet. Allow it, then pull again:" >&2
+      echo "    bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") grant-add --endpoint $(agmsg_shq "$(_remote_endpoint_display "$device_origin")") --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")" >&2
+    fi
+    echo "agmsg: pull failed" >&2; exit 1
+  fi
+  [ -z "$failure_file" ] || rm -f "$failure_file"
   result="$(printf '%s\n' "$result" | grep '"pull_bootstrap_result"' | tail -1)"
   [ -n "$result" ] || { echo "agmsg: pull produced no result" >&2; exit 1; }
 
   pulled_id="$(_remote_json_field "$result" '$.team_id')"
   pulled_name="$(_remote_json_field "$result" '$.team_name')"
   imported="$(_remote_json_field "$result" '$.imported')"
+  pulled_m="$(_remote_json_field "$result" '$.pulled_messages')"
+  pulled_r="$(_remote_json_field "$result" '$.pulled_roster')"
+  pulled_s="$(_remote_json_field "$result" '$.pulled_sealed')"
   pulled_sid="$(_remote_json_field "$result" '$.server_instance_id')"
   pulled_protocol="$(_remote_json_field "$result" '$.protocol_version')"
   pulled_caps="$(_remote_json_field "$result" '$.capabilities')"
@@ -1501,8 +3030,17 @@ cmd_pull() {
   case "$pulled_protocol" in ''|*[!0-9]*)
     echo "agmsg: server answered with an invalid protocol version" >&2; exit 1 ;; esac
   agmsg_lock_acquire "$TEAMS_DIR/$team" || exit 1
-  local bind_at escaped caps_escaped updated archived_doc
+  local bind_at escaped caps_escaped updated archived_doc pulled_team_mode_sql pulled_existing_team_mode
   bind_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # A pull has no "own connect" of its own to decide this from -- same as adopt
+  # (_remote_write_binding's own is_own-empty case): whatever team_mode this
+  # team's local config already carried forward unchanged, nothing invented.
+  pulled_existing_team_mode="$(_remote_read_config_field "$cfg" '$.remote_binding.team_mode')"
+  if [ -n "$pulled_existing_team_mode" ] && [ "$pulled_existing_team_mode" != "null" ]; then
+    pulled_team_mode_sql="'$(_agmsg_sqlesc "$pulled_existing_team_mode")'"
+  else
+    pulled_team_mode_sql="null"
+  fi
   escaped=$(LC_ALL=C sed "s/'/''/g" "$cfg")
   # This is the second wholesale writer of $.remote_binding (#849): a pull
   # into a team that already holds a binding to a DIFFERENT server would
@@ -1513,7 +3051,7 @@ cmd_pull() {
     "$pulled_sid" "$pulled_id" "$pulled_protocol" "$bind_at")"
   escaped="$(printf '%s' "$archived_doc" | LC_ALL=C sed "s/'/''/g")"
   caps_escaped=$(printf '%s' "$pulled_caps" | LC_ALL=C sed "s/'/''/g")
-  updated=$(agmsg_sqlite_mem \
+  updated=$(_remote_sql \
     "SELECT json_set('$escaped', '\$.remote_binding', json_object(
        'endpoint', '$(_agmsg_sqlesc "$endpoint")',
        'server_instance_id', '$(_agmsg_sqlesc "$pulled_sid")',
@@ -1524,6 +3062,8 @@ cmd_pull() {
        'capabilities', json('$caps_escaped'),
        'connected_at', '$bind_at',
        'disconnected_at', null,
+       'device_endpoint', $(_remote_device_endpoint_json "$endpoint" "$device_origin"),
+       'team_mode', $pulled_team_mode_sql,
        'binding_revision',
          coalesce(json_extract('$escaped', '\$.remote_binding.binding_revision'), 0) + 1));")
   agmsg_write_atomic "$cfg" "$updated"
@@ -1568,18 +3108,66 @@ cmd_pull() {
     *)    needs_key=1 ;;
   esac
 
+  # How this team syncs, recorded once the binding exists and BEFORE the key is
+  # installed, so that the install knows this team runs no engine. With --sync fetch the
+  # second line says whether the pull started from now or fell back to a full
+  # pull (the reason was printed when it happened).
+  local fetch_note=""
+  if [ "$sync_kind" = fetch ]; then
+    local from_now how
+    from_now="$(_remote_json_field "$result" '$.from_now')"
+    if [ "$from_now" = "1" ] || [ "$from_now" = "true" ]; then how="from-now"; else how="full: the pull could not start from now"; fi
+    if ! _remote_team_switch_mode "$team" fetch "$how"; then
+      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be set to fetch, so nothing was started. Run: remote.sh sync-mode $team fetch" >&2
+      exit 1
+    fi
+    fetch_note=" This team syncs on demand; nothing runs in the background."
+  else
+    # Nothing is written for the default; a leftover record of an earlier fetch team is reset.
+    if [ -e "$(_remote_team_mode_file "$team")" ] && ! _remote_team_switch_mode "$team" engine; then
+      echo "agmsg: team '$team' is pulled and bound, but its sync mode could not be reset to engine, so nothing was started. Run: remote.sh sync-mode $team engine" >&2
+      exit 1
+    fi
+  fi
+
+  # A server that keeps a wrapped copy of the team key sends it sealed to this
+  # machine's own device key. It is opened and imported through the same path as
+  # a handed bundle (unlock); every check there applies, and nothing is
+  # installed unless all of them pass. A manual end-to-end team never takes a
+  # key from the server: this runs only for a team pulled by device approval.
+  local escrow_refused=0
+  if [ "$device_pulled" -eq 1 ] && [ "$binding_cipher" = "age-v1" ] && ! _remote_holds_current_key "$team" "$cfg" \
+      && _remote_server_lists_feature "$device_origin" key-escrow; then
+    if _REMOTE_ESCROW_NO_KEY_QUIET=1 _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$pulled_id"; then
+      echo "The team key came from the server's escrow."
+    else
+      escrow_refused=1
+      if [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ]; then
+        echo "agmsg: the team was pulled; its key is not on this computer yet (the server holds no copy of it), and sync starts once the key is installed." >&2
+        _remote_own_key_route "$team" "$endpoint"
+      else
+        echo "agmsg: the team was pulled but its key could not be installed from the server; the sync engine stays halted." >&2
+        echo "agmsg: to try again: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+      fi
+    fi
+  fi
+
   # Named for what it HOLDS. It is set when the key is missing, so the name
   # has to say "cannot": a reader who trusts a `can_read` that means the
   # opposite writes `[ "$can_read" -eq 1 ] && start_engine` and reopens the
   # hole this decision closed. The value was always right; the label was the
   # dangerous part.
   local cannot_read=0
-  if [ "$needs_key" -eq 1 ] && ! _remote_holds_current_key "$team" "$cfg"; then
+  if [ "$needs_key" -eq 1 ] && { [ "$escrow_refused" -eq 1 ] || ! _remote_holds_current_key "$team" "$cfg"; }; then
     cannot_read=1
   fi
+  pulled_phrase="$(_remote_count_phrase "$imported" "$pulled_m" "$pulled_r" "$pulled_s" "$(( 1 - cannot_read ))")"
+  # The binding is recorded, so the saved copy of the approved address has done
+  # its job.
+  [ "$device_pulled" -eq 0 ] || rm -f "$(_remote_device_pending_file "$device_origin" "$team")"
 
   if [ "$cannot_read" -ne 0 ]; then
-    echo "Pulled '$pulled_name' into local team '$team' ($imported message(s))."
+    echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase)."
     echo "This team is encrypted and this machine does not hold the key for its current epoch, so its sync engine is halted."
   else
     # Whether a start failure should end the command depends on what the command
@@ -1594,14 +3182,16 @@ cmd_pull() {
     _remote_sync_engine_start "$team" || engine_started=0
     local engine_note=" Sync engine start requested (remote.sh status $team confirms)."
     [ "$engine_started" -eq 1 ] || engine_note=" The sync engine did not start; the reason is on stderr."
+    [ -z "${_REMOTE_AGMSGD_NOT_STARTED:-}" ] || engine_note=" It is not syncing yet: agmsgd could not be started (the reason is on stderr)."
+    [ -z "$fetch_note" ] || engine_note="$fetch_note"
     if [ "$needs_key" -eq 1 ]; then
       # Says what was checked, and stops there. The identity for the current
       # epoch is here; messages sealed to an earlier key are a different
       # question and this did not ask it.
-      echo "Pulled '$pulled_name' into local team '$team' ($imported message(s)).$engine_note"
+      echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase).$engine_note"
       echo "This team is encrypted; this machine holds the key for its current epoch."
     else
-      echo "Pulled '$pulled_name' into local team '$team' ($imported message(s)).$engine_note"
+      echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase).$engine_note"
     fi
   fi
   if [ "$cannot_read" -ne 0 ]; then
@@ -1621,7 +3211,11 @@ cmd_pull() {
     # --confirm-digest is named alongside --bundle because unlock refuses the
     # one without the other a few lines in. A route worth printing is one that
     # runs.
-    if agmsg_operator_guidance_is_ours; then
+    # Off agmsg cloud the own-key route printed above already names this unlock,
+    # so it is not repeated. On agmsg cloud that route names the agmsg-cloud
+    # steps only, and this is where the handoff-file route still shows.
+    if agmsg_operator_guidance_is_ours && ! { [ "$escrow_refused" -eq 1 ] && [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ] \
+        && ! _remote_is_agmsg_cloud "$endpoint"; }; then
       echo "Unlock it with the secret handoff bundle you were given:"
       echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") unlock $(agmsg_shq "$team") --bundle <file> --confirm-digest <sha256>"
     fi
@@ -1654,6 +3248,145 @@ cmd_pull() {
       echo "Open your agent and invoke its installed '$cmd_name' command, then join with a new agent name."
     fi
   fi
+}
+
+# remote.sh escrow-publish <team>: sends the team's first-epoch key to the server
+# again (what connect does after the binding is recorded). Safe to repeat.
+cmd_escrow_publish() {
+  local team="${1:-}" cfg endpoint remote_team_id
+  [ -n "$team" ] || { echo "Usage: remote.sh escrow-publish <team>" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  _remote_has_device "$endpoint" || { echo "agmsg: team '$team' was not connected by device approval; there is no key to send." >&2; exit 1; }
+  _remote_validate_endpoint "$endpoint" || exit 1
+  _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || exit 1
+  rm -f "$(_remote_escrow_pending_file "$team")"
+  echo "The team key is on the server."
+  _remote_sync_engine_start "$team" || { echo "agmsg: the sync engine did not start; see remote.sh status $team" >&2; exit 1; }
+  echo "Sync engine start requested (remote.sh status $team confirms)."
+}
+
+# remote.sh escrow-sync <team> [--fetch]: keeps this machine and the server's
+# copy of the team key in step. Without --fetch it sends this machine's newest
+# epoch (safe to repeat; a rotation made here with key.sh rotate reaches the
+# server this way, and nothing else ever writes an epoch). With --fetch (another
+# machine rotated the team key and this one does not hold the new key) it asks
+# the server for its key bundle: when the server holds a newer epoch it is
+# installed and the command exits 10 so the sync engine reloads; when it does
+# not yet it exits 0 and the engine asks again shortly; when the server holds no
+# key for the team at all (the team keeps its own key) it exits 11, and the key has
+# to come by hand. Nothing queued is dropped at any step.
+cmd_escrow_sync() {
+  local team="" fetch=0 cfg endpoint remote_team_id snap_file snap local_epoch server_epoch
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --fetch) fetch=1; shift ;;
+      --*) echo "agmsg: unknown escrow-sync option: $1" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "Usage: remote.sh escrow-sync <team> [--fetch]" >&2; exit 1; }
+         team="$1"; shift ;;
+    esac
+  done
+  [ -n "$team" ] || { echo "Usage: remote.sh escrow-sync <team> [--fetch]" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  # not a device-approved team: nothing to keep in step (and, asked to fetch, the
+  # team holds its own key, which the server never had)
+  _remote_has_device "$endpoint" || { [ "$fetch" -eq 0 ] || exit 11; exit 0; }
+  _remote_validate_endpoint "$endpoint" || exit 1
+  [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ] || exit 0
+  remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  if [ "$fetch" -eq 1 ]; then
+    snap_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")"; rm -f "$snap_file"
+    bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$team" --out "$snap_file" >/dev/null 2>&1 || {
+      rm -f "$snap_file"; echo "agmsg: could not read this machine's key state; the paused messages are kept." >&2; exit 1; }
+    snap="$(cat "$snap_file")"; rm -f "$snap_file"
+    local_epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
+    case "$local_epoch" in ''|*[!0-9]*) echo "agmsg: this machine's key state is not readable; the paused messages are kept." >&2; exit 1 ;; esac
+    local_epoch=$((local_epoch + 1))
+    _remote_escrow_query_epoch "$endpoint" "$remote_team_id" "$(_remote_team_mode_of "$cfg")" || {
+      _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; exit 1; }
+    server_epoch="$_REMOTE_ESCROW_EPOCH"
+    # The server was never given a key for this team: it keeps its own key
+    # (connected with --e2ee), so a newer one can only come by hand. Exit 11 says so.
+    [ "$server_epoch" -gt 0 ] || exit 11
+    if [ "$server_epoch" -gt "$local_epoch" ]; then
+      echo "agmsg: another machine rotated the team key; installing the new key. Queued messages are kept and will be sent under it." >&2
+      _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" >/dev/null || {
+        echo "agmsg: could not install the new team key; the paused messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2; exit 1; }
+      exit 10
+    fi
+    # The server has no newer key yet (the other machine publishes it right after
+    # its rotation is confirmed), so ask again soon.
+    exit 0
+  fi
+  # A team that holds its own key (the server was never given epoch 1) has no
+  # copy to keep in step, and nothing is sent for it.
+  _remote_escrow_query_epoch "$endpoint" "$remote_team_id" "$(_remote_team_mode_of "$cfg")" || {
+    _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; nothing was sent and this will be tried again." >&2; exit 1; }
+  server_epoch="$_REMOTE_ESCROW_EPOCH"
+  [ "$server_epoch" -gt 0 ] || exit 0
+  _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
+    _remote_escrow_say_wait
+    echo "agmsg: the server's copy of the team key could not be updated; queued messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-sync $(agmsg_shq "$team")" >&2; exit 1; }
+}
+
+# remote.sh escrow-install <team>: fetches the team's key from the server again
+# and installs it (what pull does right after a device-approved pull). Safe to
+# repeat; nothing is installed unless every check passes.
+cmd_escrow_install() {
+  local team="${1:-}" cfg endpoint remote_team_id
+  [ -n "$team" ] || { echo "Usage: remote.sh escrow-install <team>" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  _remote_has_device "$endpoint" || { echo "agmsg: team '$team' was not pulled by device approval; there is no server key to fetch." >&2; exit 1; }
+  _remote_validate_endpoint "$endpoint" || exit 1
+  if [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" != "age-v1" ]; then
+    echo "agmsg: team '$team' is not an encrypted team; there is no key to fetch." >&2; exit 1
+  fi
+  _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
+    # fetch reads the last line of this command's stderr as its reason, so it asks
+    # for the reason alone (AGMSG_ESCROW_INSTALL_REASON_ONLY=1).
+    [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ] && [ "${AGMSG_ESCROW_INSTALL_REASON_ONLY:-0}" != 1 ] \
+      && _remote_own_key_route "$team" "$endpoint"
+    exit 1
+  }
+}
+
+# Under a key file the team key is saved there and read back BEFORE anything reports success or
+# configure runs. Reads the secret on stdin; prints nothing but a failure sentence on stderr.
+# No key file in the environment: nothing to do (the older path alone applies).
+_remote_keyfile_put_team_key() {
+  local team_id="$1" kind="$2" key_id="$3" err ways seen_kind
+  [ -n "${AGMSG_KEY_FILE:-}" ] || { cat >/dev/null; return 0; }
+  # kind may be empty: the team then keeps the kind the file has for it (a new team is own-key).
+  err="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" put-team-key "$AGMSG_KEY_FILE" \
+    --team "$team_id" ${kind:+--kind "$kind"} --key-id "$key_id" 2>&1 >/dev/null)" || {
+    err="${err#agmsg: }"
+    seen_kind="$kind"
+    [ -n "$seen_kind" ] || seen_kind="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" team-kind "$AGMSG_KEY_FILE" "$team_id" 2>/dev/null)" || seen_kind=""
+    if [ "$seen_kind" = service-key ]; then
+      ways="Fix the file and fetch the key bundle again (escrow-install), or use the recovery key."
+    else
+      ways="Fix the file and unlock again, or ask a holder for a fresh handoff, or use the recovery key."
+    fi
+    echo "agmsg: the team key was not saved in the key file (${err:-no detail}); nothing was acknowledged. $ways" >&2
+    return 1
+  }
+}
+
+# _remote_unlock_split <messages> <roster> -> " (M message(s), R roster record(s))", or nothing when the
+# engine that answered did not tell them apart. Roster records are who is on the team; they carry no text.
+_remote_unlock_split() {
+  case "$1$2" in ''|*[!0-9]*) return 0 ;; esac
+  printf ' (%s message(s), %s roster record(s))' "$1" "$2"
 }
 
 cmd_unlock() {
@@ -1821,16 +3554,30 @@ EOF
 
   local identity_tmp="" derived_recipient identity_dest mapping mapping_key mapping_path
   if [ -n "$bundle" ]; then
-    local configured_identity_args=()
+    local configured_identity_args=() first_key_id
+    first_key_id="$(_remote_json_field "$handoff_metadata" '$.first_key_id')"
+    # A team that already has a key record (a repeat install, or one whose
+    # current epoch has moved on) is not started again from the first epoch.
+    local have_current
+    have_current="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
+    [ "$have_current" != "null" ] || have_current=""
     for mapping in "${identity_args[@]}"; do
       mapping_key="${mapping%%=*}"
       mapping_path="${mapping#*=}"
       grep '^AGE-SECRET-KEY-' "$mapping_path" |
-        bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$mapping_key" \
-          --identity-stdin || exit 1
+        _remote_keyfile_put_team_key "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" "${AGMSG_UNLOCK_KEY_KIND:-}" "$mapping_key" || exit 1
+      # The chain's first epoch starts the team's key record, as before. The
+      # later ones are kept by one operation that verifies the bundle again.
+      if [ "$mapping_key" = "$first_key_id" ] && [ -z "$have_current" ]; then
+        grep '^AGE-SECRET-KEY-' "$mapping_path" |
+          bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$mapping_key" \
+            --identity-stdin || exit 1
+      fi
       identity_dest="$CONNECTION_ROOT/run/remote-credentials/$team/keys/$mapping_key.key"
       configured_identity_args+=(--age-identity "$mapping_key=$identity_dest")
     done
+    bash "$SCRIPT_DIR/remote-sync.sh" install-age-handoff-identities \
+      --team "$team" --bundle "$bundle" || exit 1
   else
     identity_tmp="$(mktemp "${TMPDIR:-/tmp}/agmsg-unlock-identity.XXXXXX")"
     chmod 600 "$identity_tmp"
@@ -1840,7 +3587,7 @@ EOF
     else
       cat "$identity_file" > "$identity_tmp"
     fi
-    derived_recipient="$(age-keygen -y "$identity_tmp" 2>/dev/null)" || {
+    derived_recipient="$(agmsg_age_keygen -y "$identity_tmp" 2>/dev/null)" || {
       echo "agmsg: handed identity is not a valid age identity" >&2
       exit 1
     }
@@ -1848,6 +3595,8 @@ EOF
       echo "agmsg: handed identity does not match the authority-confirmed snapshot" >&2
       exit 1
     fi
+    grep '^AGE-SECRET-KEY-' "$identity_tmp" |
+      _remote_keyfile_put_team_key "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" "${AGMSG_UNLOCK_KEY_KIND:-}" "$key_id" || exit 1
     grep '^AGE-SECRET-KEY-' "$identity_tmp" |
       bash "$SCRIPT_DIR/key.sh" import "$team" --key-id "$key_id" \
         --identity-stdin || exit 1
@@ -1857,12 +3606,11 @@ EOF
     identity_tmp=""
   fi
 
-  local endpoint remote_team_id configure_out reprocess_out reprocess_result imported blocking
+  local endpoint remote_team_id configure_out reprocess_out reprocess_result imported unlock_split blocking
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
   remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
-  configure_out="$(bash "$SCRIPT_DIR/remote-sync.sh" configure \
+  configure_out="$(AGMSG_REMOTE_ENDPOINT="$endpoint" bash "$SCRIPT_DIR/remote-sync.sh" configure \
     --team "$team" \
-    --server "$endpoint" \
     --team-id "$remote_team_id" \
     --minimum-security e2ee-required \
     --cipher age-v1 \
@@ -1879,10 +3627,62 @@ EOF
     exit 1
   }
   imported="$(_remote_json_field "$reprocess_result" '$.imported_count')"
+  unlock_split="$(_remote_unlock_split "$(_remote_json_field "$reprocess_result" '$.imported_messages')" "$(_remote_json_field "$reprocess_result" '$.imported_roster')")"
   blocking="$(_remote_json_field "$reprocess_result" '$.blocking_remaining')"
   if [ "$blocking" != "0" ]; then
     echo "agmsg: encrypted envelopes remain blocked after reprocessing; no sync engine was started" >&2
     exit 1
+  fi
+
+  # A team that syncs on demand runs no engine, so there is nothing to restart
+  # and nothing to wait for: the key is installed and the next fetch reads with it.
+  if [ "$(_remote_team_sync_mode "$team")" = fetch ]; then
+    # `pull --sync fetch` on this team's own key could not read the roster or
+    # this member's read position before the key existed (see the no-replay
+    # fix in pullBootstrap): the key is installed now, so bring both in before
+    # calling this unlock done. No older pages are replayed beyond this
+    # member's own read position.
+    local catch_up_out catch_up_err catch_up_status=0 catch_up_err_tmp catch_up_line
+    catch_up_err_tmp="$(mktemp "${TMPDIR:-/tmp}/agmsg-unlock-catch-up-err.XXXXXX")"
+    catch_up_out="$(bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team" \
+      2>"$catch_up_err_tmp")" || catch_up_status=$?
+    catch_up_err=""
+    while IFS= read -r catch_up_line || [ -n "$catch_up_line" ]; do
+      [ -z "$catch_up_line" ] || catch_up_err="$catch_up_line"
+    done < "$catch_up_err_tmp"
+    catch_up_err="${catch_up_err#agmsg: }"
+    case "$catch_up_err" in *agsy_*) catch_up_err="${catch_up_err%%agsy_*}(address withheld)" ;; esac
+    rm -f "$catch_up_err_tmp"
+    if [ "$catch_up_status" -ne 0 ]; then
+      echo "agmsg: the key was imported, but bringing in the roster and this member's read position failed: ${catch_up_err:-no error detail was reported}" >&2
+      if _remote_set_catch_up_owed "$team" 1; then
+        echo "agmsg: the next fetch, send, or inbox on '$team' retries it by itself; until it finishes, this machine cannot say there is nothing new" >&2
+      else
+        echo "agmsg: rerun 'bash $(agmsg_shq "$SCRIPT_DIR/remote-sync.sh") unlock-catch-up --team $(agmsg_shq "$team")' by hand once that is fixed -- it cannot be retried automatically without a place to record that it is owed" >&2
+      fi
+      exit 1
+    fi
+    _remote_set_catch_up_owed "$team" 0 || true
+    [ -z "$catch_up_err" ] || printf '%s\n' "$catch_up_err" >&2
+    [ -n "$catch_up_out" ] && printf '%s\n' "$catch_up_out"
+    echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; this team syncs on demand, so no sync engine was started."
+    echo "This team is now local and ready for normal use."
+    [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
+    trap - EXIT INT TERM HUP
+    return 0
+  fi
+
+  # Under agmsgd mode the engine is agmsgd's: this command starts none and has none
+  # to wait for. The key is installed; the request to restart the team's engine is
+  # recorded for agmsgd (not waited on) so it reads with it. Reporting a failure to start an engine that was never ours
+  # to start made a good key install look like a failed one.
+  if [ "$(_remote_sync_mode)" = agmsgd ]; then
+    _remote_sync_view request-restart "$team" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
+    echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; agmsgd runs the sync engine for this team."
+    echo "This team is now local and ready for normal use."
+    [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
+    trap - EXIT INT TERM HUP
+    return 0
   fi
 
   _remote_sync_engine_stop "$team" || {
@@ -1924,7 +3724,7 @@ EOF
     echo "agmsg: encrypted sync was configured, but the sync engine did not become ready" >&2
     exit 1
   fi
-  echo "Unlocked '$team': imported $imported envelope(s); engine running (pid $pid)."
+  echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; engine running (pid $pid)."
   echo "This team is now local and ready for normal use."
   [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
   trap - EXIT INT TERM HUP
@@ -2051,7 +3851,7 @@ _remote_last_fatal_message() {
   # error message carrying a literal newline or other control character (a
   # stack-trace-shaped message, say) would otherwise break that (review,
   # #1487).
-  agmsg_sqlite_mem "SELECT json_extract('$escaped', '\$.message');" 2>/dev/null \
+  _remote_sql "SELECT json_extract('$escaped', '\$.message');" 2>/dev/null \
     | tr '\n\r\t\v\f' '     '
 }
 
@@ -2081,10 +3881,51 @@ _remote_holds_current_key() {
   case "$recipient" in ''|null) return 1 ;; esac
   identity="$CONNECTION_ROOT/run/remote-credentials/$team/keys/$key_id.key"
   [ -r "$identity" ] || return 1
-  command -v age-keygen >/dev/null 2>&1 || return 1
-  derived="$(age-keygen -y "$identity" 2>/dev/null)" || return 1
+  derived="$(agmsg_age_keygen -y "$identity" 2>/dev/null)" || return 1
   [ -n "$derived" ] && [ "$derived" = "$recipient" ]
 }
+
+# _remote_catch_up_owed_file <team> -> the marker for "unlock installed this
+# team's key, but could not yet bring the roster and this member's read
+# position in". Written by `unlock` on a failed `unlock-catch-up`; read and
+# retried by the next `fetch` on this team (and anything that calls it:
+# `send`'s round trip, `entry.sh`'s look, `inbox.sh` when it fetches first) so
+# the gap closes by itself instead of needing a second manual command. While
+# it is there, the key stays installed and nothing that already worked stops
+# -- only the "there is nothing new" claim is withheld, because it is not
+# known yet.
+_remote_catch_up_owed_file() {
+  printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.catch-up-owed"
+}
+
+# _remote_set_catch_up_owed <team> <0|1>
+#
+# Returns 1, with a stated reason on stderr, when the write/delete itself
+# failed -- a caller promising "the next fetch retries it by itself" on a
+# marker that was never actually written would be making that promise false
+# (#2350 review): a later fetch has no marker to read and would go on to
+# claim "nothing queued" without ever having retried the real gap. Equally,
+# a marker that fails to clear on success must be said, not swallowed --
+# left unreported, every later fetch keeps re-running a catch-up that
+# already finished, for no visible reason.
+_remote_set_catch_up_owed() {
+  local file; file="$(_remote_catch_up_owed_file "$1")"
+  if [ "$2" -eq 1 ]; then
+    mkdir -p "$(dirname "$file")" 2>/dev/null
+    if ! : > "$file" 2>/dev/null; then
+      echo "agmsg: could not record that team '$1's catch-up is still owed ($file is not writable); automatic retry on the next fetch cannot be promised" >&2
+      return 1
+    fi
+  else
+    if ! rm -f "$file" 2>/dev/null; then
+      echo "agmsg: could not clear team '$1's catch-up-owed marker ($file); later fetches may keep retrying a catch-up that already finished" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+_remote_catch_up_owed() { [ -e "$(_remote_catch_up_owed_file "$1")" ]; }
 
 # Why a start failure has to be spoken here rather than left to the caller.
 #
@@ -2130,8 +3971,80 @@ _remote_sync_engine_start_refused() {
   } >&2
 }
 
+# The paths of the CA files this shell trusts, recorded per team (the PATH only, never
+# the file) so an engine agmsgd starts later gets them: agmsgd's own environment is
+# not the shell that ran `connect`. curl and Node name the file through two variables;
+# NODE_EXTRA_CA_CERTS wins for Node, CURL_CA_BUNDLE is the fallback (#744). A relative
+# path, or one with a quote, backslash or control character, is not recorded.
+_remote_record_ca_paths() {
+  local team="$1" curl_ca="${CURL_CA_BUNDLE:-}" node_ca="${NODE_EXTRA_CA_CERTS:-}" file
+  [ -n "$node_ca" ] || node_ca="$curl_ca"
+  [ -n "$curl_ca$node_ca" ] || return 0
+  file="$CONNECTION_ROOT/run/remote-sync.$team.ca.json"
+  case "$curl_ca$node_ca" in
+    *'"'*|*'\'*) return 0 ;;
+  esac
+  case "$curl_ca" in ''|/*) ;; *) curl_ca="" ;; esac
+  case "$node_ca" in ''|/*) ;; *) node_ca="" ;; esac
+  if [ -n "$(printf '%s%s' "$curl_ca" "$node_ca" | LC_ALL=C tr -d '[:print:]')" ]; then return 0; fi
+  [ -n "$curl_ca$node_ca" ] || return 0
+  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || return 0
+  ( umask 077; printf '{"curl_ca_bundle":"%s","node_extra_ca_certs":"%s"}\n' "$curl_ca" "$node_ca" > "$file.$$" ) 2>/dev/null &&
+    mv -f "$file.$$" "$file" 2>/dev/null || rm -f "$file.$$" 2>/dev/null || true
+}
+
+# Under agmsgd mode the engine is agmsgd's, so a connect, pull or unlock that brings a team here
+# makes sure agmsgd runs, the way an earlier agmsg started the engine itself: a fresh install that
+# pulls a team then syncs it without one more command. Started once, as `agmsg daemon start` does;
+# keeping it across a restart stays `agmsg daemon enable` (said once, when it was not running).
+# AGMSG_TEST_DAEMON_HEALTH (and AGMSG_TEST_DAEMON_START=ok|fail, AGMSG_TEST_DAEMON_START_ERROR) exist only so tests need no daemon; not user settings.
+# A second argument "quiet" leaves out the line for an agmsgd that is already running (reapprove:
+# its set-endpoint step may have said it already, and the approval line says what happened).
+_remote_agmsgd_ensure_running() {
+  local team="$1" quiet="${2:-}" health="${AGMSG_TEST_DAEMON_HEALTH:-}"
+  if [ -z "$health" ]; then
+    # shellcheck source=lib/daemon-state.sh
+    . "$SCRIPT_DIR/lib/daemon-state.sh"
+    agmsg_daemon_read_state
+    health="${AGMSGD_HEALTH:-unknown}"
+  fi
+  if [ "$health" = ready ]; then
+    [ "$quiet" = quiet ] || echo "agmsg: sync mode is agmsgd, so agmsgd runs the engine for '$team'; nothing was started here." >&2
+    return 0
+  fi
+  local started=0 start_error=""
+  if [ -n "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
+    [ "${AGMSG_TEST_DAEMON_START:-ok}" = ok ] && started=1
+    start_error="${AGMSG_TEST_DAEMON_START_ERROR:-}"
+  elif start_error="$(bash "$SCRIPT_DIR/agmsg" daemon start 2>&1 >/dev/null)"; then
+    started=1
+  fi
+  if [ "$started" -eq 1 ]; then
+    echo "agmsg: agmsgd was not running; it is started now and runs the engine for '$team'. To keep it running after a restart: agmsg daemon enable" >&2
+  else
+    # Read by connect and pull, so their summary line does not go on to say an
+    # engine start was requested right after this said nothing is syncing.
+    # The return stays 0: callers that stop on a failed engine start (unlock)
+    # keep their behaviour.
+    _REMOTE_AGMSGD_NOT_STARTED=1
+    echo "agmsg: sync mode is agmsgd, but agmsgd is not running and could not be started, so '$team' is not syncing. Start it: agmsg daemon start (or run the engine without it: remote.sh sync mode standalone)" >&2
+    # Why it could not start, in agmsgd's own words: an old Node names the
+    # version it needs there. Without this line the reason only appeared when
+    # the user ran `agmsg daemon start` by hand.
+    [ -z "$start_error" ] || printf '%s\n' "$start_error" | head -n 1 | sed 's/^/  why: /' >&2
+  fi
+  return 0
+}
+
 _remote_sync_engine_start() {
   local team="$1"
+  # A fetch team has no resident engine. Callers say so in their own summary.
+  [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
+  _remote_record_ca_paths "$team"
+  if [ "$(_remote_sync_mode)" = agmsgd ]; then
+    _remote_agmsgd_ensure_running "$team"
+    return 0
+  fi
   # Skipped only when THIS PROCESS took the lock on the way in, proved by a flag
   # a caller sets after its own successful acquire -- not by `AGMSG_HELD_LOCKS`.
   # That variable is seeded from the environment (registry-lock.sh:27), so
@@ -2236,6 +4149,9 @@ _remote_sync_engine_spawn() {   # <logfile> <cmd...>
 
 _remote_sync_engine_start_locked() {
   local team="$1" startup_nonce="${2:-}" pidfile logfile old_pid old_state rundir
+  # The mode is asked again here, inside the lock: a switch to fetch that landed
+  # since the caller looked has the last word, and no engine starts for the team.
+  [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
   pidfile="$(_remote_sync_engine_pidfile "$team")"
   logfile="$CONNECTION_ROOT/run/remote-sync.$team.log"
   rundir="$CONNECTION_ROOT/run"
@@ -2526,15 +4442,15 @@ _remote_mint_team_ids() {
   agmsg_lock_acquire "$TEAMS_DIR/$team" || return 1
   cfg_json="$(cat "$cfg")"
   escaped="$(printf '%s' "$cfg_json" | LC_ALL=C sed "s/'/''/g")"
-  names="$(agmsg_sqlite_mem "SELECT key FROM json_each(json_extract('$escaped', '\$.agents'));")"
-  cfg_json="$(agmsg_sqlite_mem "SELECT json_set('$escaped', '\$.team_id', '$(compat_uuid7)');")"
+  names="$(_remote_sql "SELECT key FROM json_each(json_extract('$escaped', '\$.agents'));")"
+  cfg_json="$(_remote_sql "SELECT json_set('$escaped', '\$.team_id', '$(compat_uuid7)');")"
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     mid="$(compat_uuid7)"
     escaped="$(printf '%s' "$cfg_json" | LC_ALL=C sed "s/'/''/g")"
     # A quoted path key ("name") lets a member name carry characters a bare
     # path token could not; the whole statement is a single-quoted SQL literal.
-    cfg_json="$(agmsg_sqlite_mem "SELECT json_set('$escaped', '\$.agents.\"$(printf '%s' "$name" | LC_ALL=C sed "s/'/''/g")\".member_id', '$mid');")"
+    cfg_json="$(_remote_sql "SELECT json_set('$escaped', '\$.agents.\"$(printf '%s' "$name" | LC_ALL=C sed "s/'/''/g")\".member_id', '$mid');")"
   done <<EOF_MINT_NAMES
 $names
 EOF_MINT_NAMES
@@ -2545,7 +4461,7 @@ EOF_MINT_NAMES
 _remote_binding_allows_cipher() {
   local cfg="$1" cipher="$2" cfg_escaped
   cfg_escaped="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
-  [ "$(agmsg_sqlite_mem \
+  [ "$(_remote_sql \
     "SELECT EXISTS(
        SELECT 1
          FROM json_each(json_extract('$cfg_escaped',
@@ -2583,9 +4499,8 @@ _remote_configure_keyed_team() {
     return 1
   fi
   snapshot_sha="$(agmsg_sha256 < "$snapshot_file")"
-  if ! bash "$SCRIPT_DIR/remote-sync.sh" configure \
+  if ! AGMSG_REMOTE_ENDPOINT="$endpoint" bash "$SCRIPT_DIR/remote-sync.sh" configure \
       --team "$team" \
-      --server "$endpoint" \
       --team-id "$remote_team_id" \
       --minimum-security e2ee-required \
       --cipher age-v1 \
@@ -2600,22 +4515,54 @@ _remote_configure_keyed_team() {
   rm -f "$snapshot_file"
 }
 
+# _remote_encrypted_only_stop <why> <command> [<what stays>]: --encrypted-only found no way to keep the team
+# encrypted. One plain sentence and a command that works; the team is never registered. <what stays> names any earlier step that was already done and is kept.
+_remote_encrypted_only_stop() {
+  echo "agmsg: --encrypted-only: $1. The team was not registered and nothing was stored unencrypted.${3:+ $3}" >&2
+  echo "agmsg: to connect it with a key of its own instead, run: ${2}" >&2
+  exit 1
+}
+
+_REMOTE_CONNECT_USAGE='remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--encrypted-only] [--with-history] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>'
+
 cmd_connect() {
   # Register a team you already own with a remote, then move it to its own
   # store and start syncing. No token, no credential: reaching the server is
   # the permission (docs/design/remote-sync.md). The team_id and every
   # member_id were minted locally at team creation; the server records what it
   # is sent and never originates a team.
-  local endpoint="" team="" e2ee=0 positional=()
+  local endpoint="" team="" e2ee=0 plain=0 encrypted_only=0 with_history="" sync_kind="" device_endpoint_arg="" positional=()
+  REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
-      --e2ee) e2ee=1; shift ;;
+      --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
+      --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
+      --e2ee) e2ee=1; REMOTE_DEVICE_E2EE=1; shift ;;
+      --plain) plain=1; shift ;;
+      --encrypted-only) encrypted_only=1; shift ;;
+      --with-history) with_history=1; shift ;;
+      --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
+      --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
+      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2-}"; REMOTE_DEVICE_AGENT_NAME_SET=1; shift $(( $# > 1 ? 2 : 1 )) ;;
+      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; REMOTE_DEVICE_AGENT_NAME_SET=1; shift ;;
+      --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
+      --sync=*) sync_kind="${1#--sync=}"; shift ;;
       *) positional+=("$1"); shift ;;
     esac
   done
-  : "${endpoint:?Usage: remote.sh connect --endpoint <url> [--e2ee] <team>}"
+  if [ "$e2ee" -eq 1 ] && [ "$plain" -eq 1 ]; then
+    echo "agmsg: --e2ee and --plain are opposites; pass at most one" >&2; exit 1
+  fi
+  if [ "$encrypted_only" -eq 1 ] && [ "$plain" -eq 1 ]; then
+    echo "agmsg: --encrypted-only and --plain are opposites; pass at most one" >&2; exit 1
+  fi
+  [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
+  case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 1 ;; esac
+  : "${endpoint:?Usage: $_REMOTE_CONNECT_USAGE}"
   # The plaintext-address rule protects message bodies that would otherwise
   # cross the network unencrypted. Under --e2ee those bodies are sealed before
   # they leave this machine, so any http:// address is accepted (#1019); only
@@ -2626,8 +4573,16 @@ cmd_connect() {
     _remote_validate_endpoint "$endpoint" || exit 1
   fi
   endpoint="${endpoint%/}"
+  # A caller that already adopted the device itself (agmsg cloud's own CLI, at
+  # login) names the control origin here, since nothing in this run's own device
+  # flow -- there may be none, if the device was pre-adopted -- would otherwise
+  # discover it. Recorded as the binding's device_endpoint unchanged.
+  if [ -n "$device_endpoint_arg" ]; then
+    _remote_validate_endpoint "$device_endpoint_arg" || exit 1
+    device_endpoint_arg="${device_endpoint_arg%/}"
+  fi
   team="${positional[0]:-}"
-  [ -n "$team" ] || { echo "agmsg: connect requires a team: remote.sh connect --endpoint <url> [--e2ee] <team>" >&2; exit 1; }
+  [ -n "$team" ] || { echo "agmsg: connect requires a team: $_REMOTE_CONNECT_USAGE" >&2; exit 1; }
 
   local cfg team_id team_name key_id binding_cipher
   cfg="$(_remote_team_config "$team")"
@@ -2643,6 +4598,194 @@ cmd_connect() {
       team_id="$(_remote_read_config_field "$cfg" '$.team_id')"
       ;;
   esac
+  # Device approval, when the server offers it and this team is not already
+  # connected. `endpoint` is then the server's origin; the approval turns it
+  # into the data address the rest of this command uses unchanged. A team that
+  # is already connected is left as it is -- a manual end-to-end key in
+  # particular is not moved here -- and the command says so.
+  local device_approved=0 device_origin="" live_endpoint live_disconnected history_pos="" use_device=0
+  live_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  live_disconnected="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+  # Key escrow: a server that keeps a wrapped copy of the team key gets a team
+  # sealed with a new key (age-v1), so another machine can join without a
+  # hand-carried key. This is the default whenever the server offers it and
+  # the team has no key of its own yet; --e2ee instead takes the manual path
+  # (a hand-carried key, never escrowed), and --plain stays unencrypted even
+  # though escrow is on offer. A team that already has its own key keeps that
+  # manual key and the manual path regardless of any of these.
+  local escrow=0 resume_escrow=0 escrow_pending
+  escrow_pending="$(_remote_escrow_pending_file "$team")"
+  # A connect that chose escrow and stopped after the binding was recorded but before
+  # the team's key reached the server (a failed configure, a dropped upload): the
+  # same line finishes it. Without this, the team now holds a key of its own, so the
+  # rerun would keep it on the manual key and the server would never get one.
+  # It is finished only toward the same destination: the --endpoint given is exactly
+  # the data endpoint or the control origin the first run used (agmsg cloud's api and
+  # sync entries both name it), and --device-endpoint, when given, is that control
+  # origin. Any other address, another path on the same host included, is a different
+  # connect and never reaches the first one.
+  # A binding that exists must be live and at that data endpoint.
+  if [ -e "$escrow_pending" ] && [ "$e2ee" -eq 0 ] && [ "$plain" -eq 0 ]; then
+    if ! _remote_escrow_pending_read "$escrow_pending"; then
+      # Stopped, not guessed past: the team chose escrow, and running on without the
+      # record would take the manual-key (or plain) path for a team that already has
+      # its key. Stated stop with cause and recovery (class B, koit 11-04).
+      echo "agmsg: the record of this team's unfinished connect ($escrow_pending) cannot be read; nothing was sent." >&2
+      echo "agmsg: to go on, remove that file and run the line again with --e2ee: the team then keeps its own key, and another machine needs that key by hand (key.sh handoff)." >&2
+      exit 1
+    else
+      if { [ "$endpoint" = "${REMOTE_ESCROW_PENDING_DATA%/}" ] || [ "$endpoint" = "${REMOTE_ESCROW_PENDING_CONTROL%/}" ]; } \
+         && { [ -z "$device_endpoint_arg" ] || [ "$device_endpoint_arg" = "${REMOTE_ESCROW_PENDING_CONTROL%/}" ]; } \
+         && { [ -z "$live_endpoint" ] || [ "$live_endpoint" = "null" ] \
+              || { [ "${live_endpoint%/}" = "${REMOTE_ESCROW_PENDING_DATA%/}" ] \
+                   && { [ -z "$live_disconnected" ] || [ "$live_disconnected" = "null" ]; }; }; } \
+         && _remote_has_device "$REMOTE_ESCROW_PENDING_DATA"; then
+        resume_escrow=1
+      elif [ "$encrypted_only" -eq 1 ]; then
+        # Which part of the resume test failed decides the reason and the way out; a command that
+        # would stop again for the same cause is never offered.
+        local why_no_resume cmd_no_resume rbase
+        rbase="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect"
+        if [ "$endpoint" != "${REMOTE_ESCROW_PENDING_DATA%/}" ] && [ "$endpoint" != "${REMOTE_ESCROW_PENDING_CONTROL%/}" ]; then
+          why_no_resume="an unfinished connect of this team is recorded for another address ($(_remote_endpoint_display "${REMOTE_ESCROW_PENDING_DATA%/}")), so it cannot be finished here"
+          cmd_no_resume="$rbase --endpoint $(agmsg_shq "${REMOTE_ESCROW_PENDING_DATA%/}") --encrypted-only $(agmsg_shq "$team")"
+        elif [ -n "$device_endpoint_arg" ] && [ "$device_endpoint_arg" != "${REMOTE_ESCROW_PENDING_CONTROL%/}" ]; then
+          why_no_resume="an unfinished connect of this team was started with another --device-endpoint ($(_remote_endpoint_display "${REMOTE_ESCROW_PENDING_CONTROL%/}")), so it cannot be finished with the one given"
+          cmd_no_resume="$rbase --endpoint $(agmsg_shq "$endpoint") --device-endpoint $(agmsg_shq "${REMOTE_ESCROW_PENDING_CONTROL%/}") --encrypted-only $(agmsg_shq "$team")"
+        elif [ -n "$live_endpoint" ] && [ "$live_endpoint" != "null" ] \
+             && { [ "${live_endpoint%/}" != "${REMOTE_ESCROW_PENDING_DATA%/}" ] \
+                  || { [ -n "$live_disconnected" ] && [ "$live_disconnected" != "null" ]; }; }; then
+          why_no_resume="this team's binding is not live at the address of its unfinished connect, so that connect cannot be finished"
+          cmd_no_resume="$rbase --endpoint $(agmsg_shq "$endpoint") --e2ee $(agmsg_shq "$team")"
+        else
+          why_no_resume="this machine has no approved device for the address of this team's unfinished connect (the approval is gone or was replaced)"
+          cmd_no_resume="$rbase --endpoint $(agmsg_shq "$endpoint") --e2ee $(agmsg_shq "$team")"
+        fi
+        _remote_encrypted_only_stop "$why_no_resume" "$cmd_no_resume"
+      fi
+    fi
+  fi
+  local escrow_probe_origin="$endpoint"
+  # A device already approved for this address is used (Bearer, no health check)
+  # even when a core-only run was launched with --endpoint at the data host
+  # directly (agmsg cloud's api/sync split): the feature check below only gates
+  # STARTING a new approval, which only ever happens at the control host.
+  if [ "$resume_escrow" -eq 1 ]; then
+    use_device=1
+    escrow=1
+    device_approved=1
+    endpoint="${REMOTE_ESCROW_PENDING_DATA%/}"
+    device_origin="${REMOTE_ESCROW_PENDING_CONTROL%/}"
+    # The push starts where the first run said it would, so a message written since
+    # (a hello after the stop) is still sent, and nothing older than that is.
+    if [ "$REMOTE_ESCROW_PENDING_HISTORY" = all ]; then
+      with_history=1 history_pos=""
+    else
+      with_history=0 history_pos="$REMOTE_ESCROW_PENDING_HISTORY"
+    fi
+    _remote_escrow_need_age "$endpoint" "$team" "$with_history" || exit 1
+    echo "Team '$team' is connected, but its key has not reached the server yet; finishing the connect." >&2
+  elif _remote_has_device "$endpoint" || _remote_server_lists_feature "$endpoint" device-approval; then
+    use_device=1
+    key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
+    if { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && [ "$e2ee" -eq 0 ] && [ "$plain" -eq 0 ] && _remote_server_lists_feature "$endpoint" key-escrow; then
+      escrow=1
+      _remote_escrow_need_age "$endpoint" "$team" "$with_history" || exit 1
+    elif [ -n "$key_id" ] && [ "$key_id" != "null" ] && _remote_server_lists_feature "$endpoint" key-escrow; then
+      echo "Note: team '$team' has its own key, so this server's key escrow is not used for it; it stays on the manual key." >&2
+    elif [ "$plain" -eq 1 ] && { [ -z "$key_id" ] || [ "$key_id" = "null" ]; } && _remote_server_lists_feature "$endpoint" key-escrow; then
+      echo "Note: --plain was given, so this server's key escrow is not used; the team stays unencrypted." >&2
+    fi
+    # A team that already keeps its own key is an end-to-end team whether or not --e2ee was typed this
+    # time: the device code request names it, so the server keeps today's route for it and asks for no
+    # account key. Only a team with no key of its own is sent as ordinary.
+    if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then REMOTE_DEVICE_E2EE=1; fi
+  fi
+  # --encrypted-only: the team is never registered with cipher none. With no escrow on offer
+  # it uses the key it already has; with neither, it stops here, before any request that
+  # registers or approves anything.
+  if [ "$encrypted_only" -eq 1 ] && [ "$resume_escrow" -eq 0 ] && [ "$escrow" -eq 0 ] && [ "$e2ee" -eq 0 ]; then
+    key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
+    if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
+      # The team connects with its own key: as much an --e2ee team as one given --e2ee, and the
+      # device code request (sent after this) says so.
+      e2ee=1; REMOTE_DEVICE_E2EE=1
+    else
+      _remote_encrypted_only_stop "this server does not keep a copy of the team key (key escrow), and the team has no key of its own" \
+        "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$endpoint") --e2ee $(agmsg_shq "$team")"
+    fi
+  fi
+  if [ -z "$with_history" ]; then
+    if [ "$use_device" -eq 1 ]; then with_history="$_REMOTE_HISTORY_DEFAULT_DEVICE"
+    else with_history="$_REMOTE_HISTORY_DEFAULT_MANUAL"; fi
+  fi
+  # Taken before the approval, so a message written while the user is still
+  # approving is newer than the command and is sent. When the driver cannot
+  # answer, stop here, before anything is asked of the server.
+  if [ "$with_history" -eq 0 ] && [ "$resume_escrow" -eq 0 ]; then
+    history_pos="$(_remote_history_mark "$team")" || {
+      _remote_history_cannot_start_from_now; exit 1; }
+    # Said BEFORE the approval, while the connect can still be run again with --with-history: once
+    # the team is connected, a second connect leaves it as it is and sends nothing more.
+    if [ "$use_device" -eq 1 ]; then
+      local held_count
+      held_count="$(_remote_history_count "$team")" || held_count=""
+      case "$held_count" in ''|0|*[!0-9]*) ;; *)
+        echo "agmsg: $held_count earlier message(s) of this team stay on this computer and are not sent; a connect by approval starts from now." >&2
+        # Under a caller that gives its own guidance (agmsg cloud) the way to send them is the
+        # caller's to name, and only if it has one; this core names only its own command.
+        if agmsg_operator_guidance_is_ours; then
+          echo "agmsg: to send them too, stop here, before you approve, and run the same connect again with --with-history." >&2
+        fi ;;
+      esac
+    fi
+  fi
+  if [ "$use_device" -eq 1 ] && [ "$resume_escrow" -eq 0 ]; then
+    if [ -n "$live_endpoint" ] && [ "$live_endpoint" != "null" ] \
+       && { [ -z "$live_disconnected" ] || [ "$live_disconnected" = "null" ]; }; then
+      echo "Team '$team' is already connected; it stays as it is (a manual end-to-end key is not moved by device approval)." >&2
+    else
+      device_origin="${device_endpoint_arg:-$endpoint}"
+      # With --device-endpoint, the approval (fresh or dropped-and-redone) runs at
+      # the control origin the caller named, never at the data origin given as
+      # --endpoint: a device/code POST there would answer 404 (agmsg cloud's
+      # api/sync split).
+      local data_endpoint="$endpoint"
+      # No eager grant-add here: on agmsg cloud grants are already org-wide (asking
+      # would cost the owner a second approval it does not need), so the registration
+      # below is tried first with the approval this machine already holds; only a
+      # per-team-grants server's own refusal of it asks for the grant.
+      _remote_device_approve "$device_origin" "$team" "$history_pos" "$team_id" || exit 1
+      endpoint="${REMOTE_DEVICE_ADDRESS%/}"
+      # No data_plane_url this time (an edge case --device-endpoint should not
+      # depend on): stay on the data origin the caller already named, not on the
+      # control origin _remote_device_approve defaults REMOTE_DEVICE_ADDRESS to.
+      if [ -n "$device_endpoint_arg" ] && [ "$endpoint" = "$device_origin" ]; then
+        endpoint="$data_endpoint"
+      fi
+      [ "$with_history" -ne 0 ] || history_pos="$REMOTE_DEVICE_POSITION"
+      _remote_validate_endpoint "$endpoint" || exit 1
+      device_approved=1
+    fi
+  fi
+  # Capabilities can change between the first read and now: a server that stopped listing
+  # key-escrow is asked again, and under --encrypted-only that ends the connect before the
+  # record, the key and the registration.
+  if [ "$encrypted_only" -eq 1 ] && [ "$escrow" -eq 1 ] && [ "$resume_escrow" -eq 0 ]; then
+    _REMOTE_HEALTH_ORIGIN=""
+    if ! _remote_server_lists_feature "$escrow_probe_origin" key-escrow; then
+      _remote_encrypted_only_stop "this server stopped offering to keep a copy of the team key (key escrow) during the connect" \
+        "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$escrow_probe_origin") --e2ee $(agmsg_shq "$team")" \
+        "This machine's approval on the server was already completed and is kept, so the command above needs no new approval."
+    fi
+  fi
+  if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then
+    e2ee=1
+    echo "This server keeps a wrapped copy of the team key, so another machine can join without a hand-carried key." >&2
+    if [ "$resume_escrow" -eq 0 ]; then
+      _remote_escrow_pending_write "$escrow_pending" "$endpoint" "$device_origin" "$history_pos"
+    fi
+  fi
   key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
   # Asked HERE: before the key is minted and before the registration POST.
   # Every SHA-256 in the e2ee path -- the fingerprint printed by `key.sh
@@ -2655,7 +4798,13 @@ cmd_connect() {
     agmsg_require_sha256 || exit 1
   fi
   if [ "$e2ee" -eq 1 ] && { [ -z "$key_id" ] || [ "$key_id" = "null" ]; }; then
-    bash "$SCRIPT_DIR/key.sh" generate "$team" || exit 1
+    # With key escrow the server holds a copy and another machine joins without
+    # a hand-carried key, so the "back this up by hand" advice would be untrue.
+    if [ "$escrow" -eq 1 ]; then
+      AGMSG_OPERATOR_GUIDANCE=caller bash "$SCRIPT_DIR/key.sh" generate "$team" || exit 1
+    else
+      bash "$SCRIPT_DIR/key.sh" generate "$team" || exit 1
+    fi
     key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
   elif [ "$e2ee" -eq 0 ] && [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
     echo "Note: this team has a key, but plain sync was selected. The key will not be used; pass --e2ee to seal remote messages." >&2
@@ -2664,6 +4813,18 @@ cmd_connect() {
     binding_cipher="age-v1"
   else
     binding_cipher="none"
+  fi
+
+  # Decided once, here: the value every request THIS connect sends from now on uses for
+  # Agmsg-Team-Mode, including the /v1/connect POST below, which runs before any binding
+  # exists to read a stored value from -- see _REMOTE_CONNECT_TEAM_MODE's own comment.
+  _REMOTE_CONNECT_TEAM_MODE=""
+  if _remote_server_lists_feature "$endpoint" team-mode-header; then
+    if [ "$REMOTE_DEVICE_E2EE" -eq 1 ]; then
+      _REMOTE_CONNECT_TEAM_MODE="own"
+    else
+      _REMOTE_CONNECT_TEAM_MODE="default"
+    fi
   fi
 
   # The body: the team's id and name, plus the roster from .agents — each
@@ -2682,7 +4843,7 @@ cmd_connect() {
   # not a guess. Sending it is what lets a second machine be told what the team
   # uses instead of inferring it from how many encrypted messages happen to have
   # arrived, which reads an empty team as an unencrypted one.
-  agmsg_sqlite_mem "SELECT json_object(
+  _remote_sql "SELECT json_object(
       'team_id', json_extract('$cfg_escaped', '\$.team_id'),
       'team_name', json_extract('$cfg_escaped', '\$.name'),
       'cipher_profile', '$binding_cipher',
@@ -2723,10 +4884,19 @@ cmd_connect() {
     && [ -n "$existing_server_instance" ] && [ "$existing_server_instance" != "null" ] \
     && { [ -z "$existing_disconnected_at" ] || [ "$existing_disconnected_at" = "null" ]; }; then
     _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" \
-      "$binding_cipher" "$existing_server_instance" "" report || exit 1
+      "$binding_cipher" "$existing_server_instance" "" report "$device_origin" || exit 1
   else
     echo "Connecting team '$team' to $(_remote_endpoint_display "$endpoint") ..." >&2
-    http_code="$(_remote_http_post_json "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file")"
+    http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file" "$team_id")"
+    if [ "$http_code" = "404" ] && [ "$device_approved" -eq 1 ] \
+      && [ "$(_remote_device_field "$(cat "$resp_file" 2>/dev/null || true)" '$.error.code')" = "team-not-found" ]; then
+      # An already-approved device is not yet granted this team (a per-team-grants
+      # server; agmsg cloud's grants are org-wide and never refuse here). Ask for the
+      # grant, once, and retry the registration with it.
+      echo "  asking for team '$team' to be allowed for this machine" >&2
+      bash "$SCRIPT_DIR/remote.sh" grant-add --endpoint "$device_origin" --team-id "$team_id" "$team" >/dev/null || exit 1
+      http_code="$(_remote_http_post_json_retrying "$endpoint/v1/connect" "$body_file" "$resp_file" "$header_file" "$team_id")"
+    fi
     if [ "$http_code" = "409" ]; then
       # The server holds this team_id and we hold no binding for it. That is
       # what a POST which committed but whose response never arrived leaves
@@ -2735,12 +4905,31 @@ cmd_connect() {
       # capability snapshot behind /v1/capabilities is the same object
       # /v1/connect returns on success. _remote_adopt_registration refuses if
       # the team there turns out not to be ours.
-      _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" "$binding_cipher" || exit 1
+      _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" "$binding_cipher" \
+        "" "" refuse "$device_origin" || exit 1
     elif [ "$http_code" != "200" ]; then
       echo "agmsg: connect failed — $(_remote_endpoint_display "$endpoint")/v1/connect returned HTTP $http_code" >&2
+      # A credential the data side says is gone (401, 410) can never work
+      # again, however many times it is retried, so the saved approval goes
+      # and the next run asks for a new one. Any other failure -- a server
+      # error, an unreachable data host -- may pass, so the approval is kept.
+      case "$http_code" in
+        401|410)
+          if [ "$device_approved" -eq 1 ]; then
+            rm -f "$(_remote_device_pending_file "$device_origin" "$team")"
+            _remote_device_module forget "$device_origin" >/dev/null 2>&1 || true
+            # This POST ran against $endpoint (the data origin on agmsg cloud's split, same as
+            # $device_origin everywhere else), which is what actually answered the refusal.
+            if [ "$endpoint" != "$device_origin" ]; then
+              _remote_device_module forget "$endpoint" >/dev/null 2>&1 || true
+            fi
+            echo "agmsg: the server refused this machine's credential; the saved approval was dropped. Run the command again to approve again." >&2
+          fi ;;
+      esac
       exit 1
     else
-      _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$resp_file" || exit 1
+      _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$resp_file" "" "$device_origin" \
+        "${_REMOTE_CONNECT_TEAM_MODE:-none}" || exit 1
     fi
   fi
 
@@ -2749,6 +4938,8 @@ cmd_connect() {
   # the single place that knows the answer after either.
   local remote_team_name
   remote_team_name="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_name')"
+  # The address is recorded in the binding now; the saved copy has done its job.
+  [ "$device_approved" -eq 0 ] || rm -f "$(_remote_device_pending_file "$device_origin" "$team")"
 
   if [ "$e2ee" -eq 0 ] && ! _remote_binding_allows_cipher "$cfg" none; then
     echo "agmsg: this remote does not allow $binding_cipher; no sync engine was started." >&2
@@ -2775,6 +4966,37 @@ cmd_connect() {
     exit 1
   }
 
+  # The store now holds the binding, so the push can be told where to begin.
+  # Before the engine exists: its first cycle would otherwise offer the history.
+  if [ "$with_history" -eq 0 ] && [ -n "$history_pos" ]; then
+    _remote_history_start_after "$team" "$cfg" "$history_pos" || {
+      echo "agmsg: could not start the push from now; the sync engine was not started, so nothing was sent. Run: remote.sh disconnect $team" >&2
+      exit 1
+    }
+  fi
+
+  # Write the first roster snapshot, so a later machine can bootstrap its
+  # cursor from it instead of replaying the whole roster-mutation history
+  # (design: "Roster snapshot"). Only when the server lists the feature in
+  # the capabilities just recorded in $cfg — without it, today's path is
+  # unchanged. Best-effort: a connect that already wrote the binding and
+  # moved the store must not fail here over this, so a failure is reported
+  # rather than silent, and connect still continues and exits 0. Nothing
+  # retries this write on its own yet, so the line names the exact command
+  # that does -- not a claim a later sync will pick it up, which would not
+  # be true today.
+  if _remote_binding_lists_feature "$cfg" roster-snapshot; then
+    local snap_rc=0
+    bash "$SCRIPT_DIR/remote-sync.sh" write-roster-snapshot --team "$team" >/dev/null || snap_rc=$?
+    if [ "$snap_rc" -eq 15 ]; then
+      # 403 e2ee_required: the server keeps end-to-end encrypted teams only. The retry command would
+      # be refused every time, so the line names the way out instead.
+      echo "agmsg: team '$team' is connected, but this server stores end-to-end encrypted teams only and refused its plain roster snapshot; retrying will not help. Disconnect it (remote.sh disconnect $(agmsg_shq "$team")) and connect it again without --plain." >&2
+    elif [ "$snap_rc" -ne 0 ]; then
+      echo "agmsg: team '$team' is connected, but the initial roster snapshot could not be written. Run: bash $(agmsg_shq "$SCRIPT_DIR/remote-sync.sh") write-roster-snapshot --team $(agmsg_shq "$team") to retry." >&2
+    fi
+  fi
+
   # Start the polling engine in the background: it pushes what we have, pulls
   # anything already there, and keeps running so new messages flow both ways as
   # they are written. Stop it with 'remote.sh disconnect <team>'.
@@ -2784,6 +5006,31 @@ cmd_connect() {
   # cmd_pull, opposite of cmd_unlock, and the note there explains why the three
   # differ. What it must not do is end by saying the engine runs: the line below
   # made that claim unconditionally, from a function that could not fail.
+  # The team's key goes to the server before anything is sent under it.
+  if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then
+    if ! _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"; then
+      echo "agmsg: the remote binding was recorded, but the team key was not sent and no sync engine was started." >&2
+      echo "agmsg: run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-publish $(agmsg_shq "$team")" >&2
+      exit 1
+    fi
+    rm -f "$escrow_pending"
+  fi
+
+  # How this team syncs, recorded before the engine is asked to start.
+  local fetch_note=""
+  if [ "$sync_kind" = fetch ]; then
+    if ! _remote_team_switch_mode "$team" fetch "connected"; then
+      echo "agmsg: team '$team' is connected, but its sync mode could not be set to fetch, so nothing was started. Run: remote.sh sync-mode $team fetch" >&2
+      exit 1
+    fi
+    fetch_note=" This team syncs on demand; nothing runs in the background."
+  else
+    # Nothing is written for the default; a leftover record of an earlier fetch team is reset.
+    if [ -e "$(_remote_team_mode_file "$team")" ] && ! _remote_team_switch_mode "$team" engine; then
+      echo "agmsg: team '$team' is connected, but its sync mode could not be reset to engine, so nothing was started. Run: remote.sh sync-mode $team engine" >&2
+      exit 1
+    fi
+  fi
   local engine_started=1
   _remote_sync_engine_start "$team" || engine_started=0
 
@@ -2818,13 +5065,16 @@ cmd_connect() {
   # that points at nothing is the kind of sentence this change exists to remove.
   local engine_note=" Sync engine start requested (remote.sh status $team confirms)."
   [ "$engine_started" -eq 1 ] || engine_note=" The sync engine did not start; the reason is on stderr."
+  [ -z "${_REMOTE_AGMSGD_NOT_STARTED:-}" ] || engine_note=" It is not syncing yet: agmsgd could not be started (the reason is on stderr)."
+  [ -z "$fetch_note" ] || engine_note="$fetch_note"
   echo "Connected: team '$team'$server_side ($connection_security).$engine_note"
+  agmsg_note_jq "$team"
   # Carrying the snapshot and key by hand is the plain install's answer to
   # getting a second machine in. A larger tool may have a ceremony for exactly
   # that, and this line would talk its operator out of it -- into doing by hand
   # the thing the ceremony exists to make unnecessary. So it is said only when
   # nobody else owns the next step.
-  if [ "$e2ee" -eq 1 ] && agmsg_operator_guidance_is_ours; then
+  if [ "$e2ee" -eq 1 ] && [ "$escrow" -eq 0 ] && agmsg_operator_guidance_is_ours; then
     # The bundle, not the snapshot pair (#668). Both are accepted by `unlock`
     # and that has not changed; what changed is which one this screen names.
     #
@@ -2878,7 +5128,7 @@ cmd_connect() {
 _remote_config_shape_ok() {
   local content="$1" escaped top_type
   escaped=$(printf '%s' "$content" | LC_ALL=C sed "s/'/''/g")
-  top_type=$(agmsg_sqlite_mem "SELECT CASE WHEN json_valid('$escaped') THEN json_type('$escaped') ELSE 'invalid' END;" 2>/dev/null || echo "")
+  top_type=$(_remote_sql "SELECT CASE WHEN json_valid('$escaped') THEN json_type('$escaped') ELSE 'invalid' END;" 2>/dev/null || echo "")
   [ "$top_type" = "object" ]
 }
 
@@ -2920,7 +5170,45 @@ _remote_status_one() {
   binding_cipher="$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')"
 
   IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team")
+  # Read once: the start advice below and the credential rows both use it.
+  local cred_doc
+  cred_doc="$(_remote_credential_info "$team")"
+  # A team that syncs on demand has no engine to be running or stopped, so the
+  # engine rows would read as a fault ("stopped -- run: sync start"). It says how
+  # it syncs and what the last round trip and the unsent count are instead.
+  local fetch_rows="" fetch_row fetch_failed=0
+  if [ "$(_remote_team_sync_mode "$team")" = fetch ]; then
+    engine_state=fetch
+    fetch_rows="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/fetch-status.mjs" "$team" 2>&1)" || fetch_failed=1
+  fi
+  # Under agmsgd mode agmsgd owns the engine, so the unit and pidfile states above say nothing
+  # true about it (a disabled old unit reads "inactive" and its advice would start a second
+  # engine). The same words `sync status` uses are shown instead; the unit advice stays for
+  # standalone mode.
+  local agmsgd_rows="" agmsgd_row
+  if [ "$engine_state" != fetch ] && [ "$(_remote_sync_mode)" = agmsgd ]; then
+    engine_state=agmsgd
+    agmsgd_rows="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" status "$team" 2>&1)" || true
+  fi
   case "$engine_state" in
+    agmsgd)
+      echo "$team	connected (sync mode agmsgd: agmsgd runs the engine) since $connected_at"
+      while IFS= read -r agmsgd_row; do
+        [ -n "$agmsgd_row" ] && echo "		$agmsgd_row"
+      done <<< "$agmsgd_rows"
+      ;;
+    fetch)
+      echo "$team	connected (syncs on demand; no engine runs) since $connected_at"
+      if [ "$fetch_failed" -eq 1 ]; then
+        # Not an empty answer: the reader failed, and its own words say why.
+        echo "		mode: fetch (syncs on demand; no engine runs in the background)"
+        echo "		fetch status could not be read: $(printf '%s\n' "$fetch_rows" | { grep -m1 -iE 'error' || head -n 1; } | cut -c1-200)"
+      else
+        while IFS= read -r fetch_row; do
+          [ -n "$fetch_row" ] && echo "		$fetch_row"
+        done <<< "$fetch_rows"
+      fi
+      ;;
     running)
       echo "$team	connected (engine running, pid $engine_pid) since $connected_at" ;;
     starting)
@@ -2930,7 +5218,7 @@ _remote_status_one() {
     unknown)
       echo "$team	connected (engine state unknown under systemd; do not run sync start; inspect systemctl --user status agmsg-remote-sync-$team.service) since $connected_at" ;;
     stopped)
-      echo "$team	connected (engine stopped — run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")) since $connected_at" ;;
+      echo "$team	connected (engine stopped$(_remote_start_hint "$team" " — " "$cred_doc")) since $connected_at" ;;
     stale)
       # Names the command, exactly as `stopped` does. The asymmetry mattered:
       # `stopped` is what an operator reaches by stopping the engine themselves,
@@ -2938,15 +5226,15 @@ _remote_status_one() {
       # the one reached by someone who did nothing and has the least idea what
       # to type (#761).
       if [ -n "$engine_pid" ]; then
-        echo "$team	connected (engine stale — pidfile $engine_pid points at a dead or foreign process; run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")) since $connected_at"
+        echo "$team	connected (engine stale — pidfile $engine_pid points at a dead or foreign process$(_remote_start_hint "$team" "; " "$cred_doc")) since $connected_at"
       else
-        echo "$team	connected (engine stale — pidfile does not contain a valid process id; run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")) since $connected_at"
+        echo "$team	connected (engine stale — pidfile does not contain a valid process id$(_remote_start_hint "$team" "; " "$cred_doc")) since $connected_at"
       fi
       ;;
   esac
   # Not running, and the server was never asked -- this is the engine's OWN
   # last word on why, read from the run log rather than left silent (#1487).
-  if [ "$engine_state" != running ]; then
+  if [ "$engine_state" != running ] && [ "$engine_state" != fetch ]; then
     local fatal_msg
     fatal_msg="$(_remote_last_fatal_message "$team")"
     if [ -n "$fatal_msg" ] && [ "$fatal_msg" != "null" ]; then
@@ -3013,7 +5301,7 @@ _remote_status_one() {
   # sentence invented here is wrong for some server. What it may add is where
   # the operator of that server would be reached, which is the host the
   # binding already names.
-  local refusal_raw refusal_status refusal_code refusal_at refusal_host
+  local refusal_raw refusal_status refusal_code refusal_at refusal_host refusal_retry_at
   # Through the currency check, not straight off the file — see the helper.
   refusal_raw="$(_remote_sync_engine_refusal_current "$team")"
   if [ -n "$refusal_raw" ]; then
@@ -3022,12 +5310,32 @@ _remote_status_one() {
     refusal_code="$(_remote_read_config_field "$refusal_file" '$.code')"
     refusal_at="$(_remote_read_config_field "$refusal_file" '$.at')"
     refusal_host="$(_remote_read_config_field "$refusal_file" '$.endpoint_host')"
-    if [ -n "$refusal_status" ] && [ "$refusal_status" != "null" ]; then
+    if [ "$refusal_status" = "429" ]; then
+      # Not a refusal: the server asked this machine to slow down. The engine waits and asks again
+      # by itself; nothing is dropped. The time is the one the engine wrote.
+      refusal_retry_at="$(_remote_read_config_field "$refusal_file" '$.retry_at' 2>/dev/null)"
+      case "$refusal_retry_at" in *[!0-9TZ:.-]*) refusal_retry_at="" ;; esac
+      if [ -n "$refusal_retry_at" ] && [ "$refusal_retry_at" != "null" ]; then
+        echo "		rate limited by the server, retrying at $refusal_retry_at; queued messages are kept"
+      else
+        echo "		rate limited by the server, retrying shortly; queued messages are kept"
+      fi
+    elif [ -n "$refusal_status" ] && [ "$refusal_status" != "null" ]; then
       echo "		refused: the server answered $refusal_status${refusal_code:+ $refusal_code} at $refusal_at"
-      if [ -n "$refusal_host" ] && [ "$refusal_host" != "null" ]; then
+      if [ "$refusal_status" = "404" ] && _remote_old_binding "$team"; then
+        echo "		         $(_remote_reapprove_needed_line "$team")"
+      elif [ -n "$refusal_host" ] && [ "$refusal_host" != "null" ]; then
         echo "		         that server is $refusal_host — what the answer means is theirs to say"
       fi
     fi
+  fi
+  # The newest team key has not reached the server yet; it is offered again on its own.
+  local escrow_pending_file escrow_pending_at
+  escrow_pending_file="$CONNECTION_ROOT/run/remote-sync.$team.escrow-pending.json"
+  if [ -f "$escrow_pending_file" ]; then
+    escrow_pending_at="$(_remote_read_config_field "$escrow_pending_file" '$.retry_at' 2>/dev/null)"
+    case "$escrow_pending_at" in *[!0-9TZ:.-]*|''|null) escrow_pending_at="shortly" ;; esac
+    echo "		key: this machine's newest team key has not reached the server; trying again at $escrow_pending_at (queued messages are kept)"
   fi
   # Named, one line each (the first few): which message, why. An unreadable record
   # reads as absent, like the refusal above.
@@ -3045,7 +5353,17 @@ _remote_status_one() {
   fi
   if [ "$binding_cipher" = "age-v1" ]; then
     if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
-      echo "		encryption: age-v1, key present"
+      # A key on disk is not a readable team: until the engine has configured
+      # this team's sealed sync, it reads nothing.
+      if [ -f "$(_remote_escrow_pending_file "$team")" ]; then
+        # This machine's own connect stopped before the key reached the server, so
+        # there is nothing to fetch: the same connect line finishes it.
+        echo "		encryption: age-v1, key present but not yet sent to the server (nothing is read; to finish: remote.sh connect --endpoint <the same endpoint> $team)"
+      elif [[ "$(_remote_last_fatal_message "$team")" == *"authenticated sync configuration is missing"* ]]; then
+        echo "		encryption: age-v1, key present but the sealed sync is not configured (nothing is read; to try again: remote.sh escrow-install $team)"
+      else
+        echo "		encryption: age-v1, key present"
+      fi
     else
       echo "		encryption: age-v1, local key missing"
     fi
@@ -3056,12 +5374,16 @@ _remote_status_one() {
   else
     echo "		encryption: none"
   fi
+  local credential_row
+  while IFS= read -r credential_row; do
+    [ -n "$credential_row" ] && echo "		$credential_row"
+  done < <(_remote_credential_rows "$team" "$cred_doc")
   # What this team was bound to before, and when it was replaced (#849). The
   # archived binding is the only pointer back to that server's local sync rows
   # and keys, so a repair must not depend on the operator remembering the URL.
   #
   # Displayed through _remote_endpoint_display, which keeps scheme/host/port
-  # and DROPS the path -- for a hosted endpoint the path IS the capability.
+  # and DROPS the path.
   # That means the printed form is NOT the value to reconnect with; the exact
   # endpoint stays in the team's config, and the trailing line says so instead
   # of pretending the display is it.
@@ -3076,16 +5398,16 @@ _remote_status_one() {
   local prev_row prev_endpoint prev_replaced prev_any=0
   while IFS= read -r prev_row; do
     [ -n "$prev_row" ] || continue
-    prev_endpoint="$(agmsg_sqlite_mem \
+    prev_endpoint="$(_remote_sql \
       "SELECT json_extract('$(printf '%s' "$prev_row" | LC_ALL=C sed "s/'/''/g")', '\$.e');")"
-    prev_replaced="$(agmsg_sqlite_mem \
+    prev_replaced="$(_remote_sql \
       "SELECT json_extract('$(printf '%s' "$prev_row" | LC_ALL=C sed "s/'/''/g")', '\$.a');")"
     prev_endpoint="$(_remote_endpoint_display "$prev_endpoint")"
     prev_endpoint="${prev_endpoint//[[:cntrl:]]/}"
     prev_replaced="${prev_replaced//[[:cntrl:]]/}"
     prev_any=1
     echo "		previous: was bound to $prev_endpoint until $prev_replaced"
-  done < <(agmsg_sqlite_mem \
+  done < <(_remote_sql \
     "SELECT json_object('e', json_extract(value, '\$.endpoint'),
                         'a', coalesce(json_extract(value, '\$.replaced_at'), 'an unrecorded time'))
        FROM json_each(coalesce(json_extract('$(LC_ALL=C sed "s/'/''/g" "$cfg")', '\$.previous_bindings'), '[]'));")
@@ -3163,8 +5485,32 @@ _remote_status_json_one() {
   local refusal_raw skipped_raw=""
   refusal_raw="$(_remote_sync_engine_refusal_current "$team")"
   [ ! -f "$(_remote_sync_engine_skipped "$team")" ] || skipped_raw="$(cat "$(_remote_sync_engine_skipped "$team")" 2>/dev/null || true)"
-  printf '%s' "$raw" | REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" python3 -c '
-import json, os, sys
+  # Only a team that syncs on demand carries sync_mode and fetch; an engine team's
+  # object is exactly what it was.
+  local fetch_raw="" fetch_mode="" fetch_error=""
+  if [ "$(_remote_team_sync_mode "$team")" = fetch ]; then
+    fetch_mode=1
+    fetch_raw="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/fetch-status.mjs" "$team" --json 2>&1)" || {
+      fetch_error="$(printf '%s\n' "$fetch_raw" | { grep -m1 -iE 'error' || head -n 1; } | cut -c1-200)"; [ -n "$fetch_error" ] || fetch_error="the reader failed with no message"
+      fetch_raw=""
+    }
+  fi
+  # Under agmsgd mode the engine is agmsgd's: its state and pid come from the supervisor's
+  # state file (the source `sync status` reads), and engine_runner names who runs it.
+  local runner="" view_json=""
+  if [ -z "$fetch_mode" ]; then
+    if [ "$(_remote_sync_mode)" = agmsgd ]; then
+      runner=agmsgd
+      # Read by the one python below, which also builds the object: no extra process.
+      view_json="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" json "$team" 2>/dev/null)" || view_json=""
+    else
+      runner=standalone
+    fi
+  fi
+  local credential_json
+  credential_json="$(_remote_credential_info "$team")"
+  printf '%s' "$raw" | CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+import json, os, re, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
     cfg = json.loads(sys.stdin.read())
@@ -3172,11 +5518,29 @@ except Exception:
     sys.exit(2)
 if not isinstance(cfg, dict):
     sys.exit(2)
+def shown_endpoint(value):
+    if not isinstance(value, str):
+        return value
+    scheme, rest = "", value
+    if "://" in value:
+        scheme, rest = value.split("://", 1)
+        scheme += "://"
+    rest = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return scheme + rest.rsplit("@", 1)[-1]
 binding = cfg.get("remote_binding")
 if not isinstance(binding, dict) or not binding.get("connected_at"):
     sys.exit(1)
 state = "disconnected" if binding.get("disconnected_at") else "active"
 engine_pid = int(engine_pid_text) if engine_pid_text else None
+if os.environ.get("ENGINE_RUNNER") == "agmsgd":
+    # agmsgd runs the engine: state and pid are the supervisor view values (unknown when the
+    # view could not be read), not the unit or pidfile ones.
+    try:
+        view = json.loads(os.environ.get("VIEW_JSON") or "null")
+        engine_state = str(view["engine_state"])
+        engine_pid = view["engine_pid"] if isinstance(view["engine_pid"], int) else None
+    except Exception:
+        engine_state, engine_pid = "unknown", None
 if state == "disconnected":
     engine_state = "stopped"
     engine_pid = None
@@ -3191,21 +5555,16 @@ try:
 except Exception:
     skipped = None
 skipped = skipped.get("rows") if isinstance(skipped, dict) and isinstance(skipped.get("rows"), list) and skipped["rows"] else None
-def shown_endpoint(url):
-    # Scheme, host and port only, exactly as _remote_endpoint_display shows it
-    # in the text status: path, query and fragment are cut first, then userinfo.
-    if not isinstance(url, str):
-        return url
-    scheme, rest = ("", url)
-    if "://" in url:
-        scheme, rest = url.split("://", 1)
-        scheme += "://"
-    for sep in ("/", "?", "#"):
-        rest = rest.split(sep, 1)[0]
-    rest = rest.rsplit("@", 1)[-1]
-    return scheme + rest
-print(json.dumps({
+try:
+    fetch = json.loads(os.environ.get("FETCH_JSON") or "null")
+except Exception:
+    fetch = None
+if not isinstance(fetch, dict):
+    fetch = None
+status = {
     "local_team": team,
+    # The stored path is not printed: scheme and host[:port] only, the form
+    # _remote_endpoint_display gives every other message.
     "endpoint": shown_endpoint(binding.get("endpoint")),
     "server_instance_id": binding.get("server_instance_id"),
     "remote_team_id": binding.get("remote_team_id"),
@@ -3220,7 +5579,26 @@ print(json.dumps({
     # The rows left out of the push (position, id, reason, first_seen, count),
     # null when none, or when the record cannot be read.
     "skipped": skipped,
-}, sort_keys=True))
+}
+if os.environ.get("ENGINE_RUNNER"):
+    status["engine_runner"] = os.environ["ENGINE_RUNNER"]
+# The device credential, when this install holds one: the device id, how long the cached token
+# is good, and the last refusal of the token exchange. Never the token itself.
+try:
+    credential = json.loads(os.environ.get("CREDENTIAL_JSON") or "null")
+except ValueError:
+    credential = None
+if isinstance(credential, dict) and credential.get("device_id"):
+    status["device_id"] = credential.get("device_id")
+    status["token_valid_until"] = credential.get("token_valid_until")
+    status["credential_state"] = credential.get("state") or "ok"
+if os.environ.get("FETCH_MODE"):
+    status["sync_mode"] = "fetch"
+    status["fetch"] = {k: v for k, v in fetch.items() if k != "mode"} if fetch is not None else None
+    if fetch is None:
+        # the reader failed or answered nothing readable: say so, never an empty success
+        status["fetch_error"] = os.environ.get("FETCH_ERROR") or "the fetch status could not be read"
+print(json.dumps(status, sort_keys=True))
 ' "$team" "$engine_state" "$engine_pid"
 }
 
@@ -3280,6 +5658,20 @@ cmd_status() {
   if [ "$any" -ne 1 ] && [ "$json" -ne 1 ]; then
     echo "No teams are connected."
   fi
+  [ "$json" -eq 1 ] || _remote_duet_backup_line
+}
+
+# On a Claude Duet container: when this install was last backed up (see
+# scripts/lib/duet-backup.sh). Prints nothing on any other terminal.
+_remote_duet_backup_line() {
+  local ts="" when=""
+  # shellcheck source=lib/duet-backup.sh
+  source "$SCRIPT_DIR/lib/duet-backup.sh" 2>/dev/null || return 0
+  agmsg_duet_terminal_active "$SKILL_DIR" || return 0
+  { IFS= read -r ts < "$SKILL_DIR/run/duet-backup-last"; } 2>/dev/null || true
+  case "$ts" in ''|*[!0-9]*) echo "Backup: none yet (to $(agmsg_duet_backup_root "$SKILL_DIR"))"; return 0 ;; esac
+  when="$(date -u -d "@$ts" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -r "$ts" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "$ts")"
+  echo "Backup: last good at $when (to $(agmsg_duet_backup_root "$SKILL_DIR"))"
 }
 
 # --- sync lifecycle --------------------------------------------------------
@@ -3437,7 +5829,449 @@ _remote_reprocess_team() {
   echo "quarantine: reprocessed=$reprocessed imported=$imported unrecoverable=$unrecoverable pending=$unrecoverable"
 }
 
+# Per-team sync mode: `engine` (the resident engine, today's default) or `fetch`
+# (syncs on demand; nothing runs in the background). Stored next to the team's
+# other sync state, 0600, and not in the authenticated team config. Line 1 is the
+# mode; line 2, when present, says how the team was started ("from-now", or
+# "full: <reason>" when --sync fetch fell back to a full pull). Absent or
+# unreadable is `engine`.
+_remote_team_mode_file() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.mode"; }
+
+_remote_team_sync_mode() {
+  local file mode=""
+  file="$(_remote_team_mode_file "$1")"
+  [ -f "$file" ] && { IFS= read -r mode < "$file" || true; }
+  mode="${mode%$'\r'}"
+  [ "$mode" = fetch ] && printf 'fetch' || printf 'engine'
+}
+
+# _remote_team_sync_mode_write <team> <fetch|engine> [<how started>]
+# Returns non-zero, and says why, when the record could not be saved. The
+# destination must be absent or a regular file: `mv` onto a directory would move
+# the temporary file INTO it and still succeed, leaving the mode unsaved.
+_remote_team_sync_mode_write() {
+  local team="$1" mode="$2" how="${3:-}" file saved=""
+  file="$(_remote_team_mode_file "$team")"
+  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || { echo "agmsg: could not create the run directory for the sync mode of '$team'" >&2; return 1; }
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+      echo "agmsg: the sync mode record of '$team' is not a regular file; nothing was changed" >&2
+      return 1
+    fi
+  fi
+  ( umask 077
+    if [ -n "$how" ]; then printf '%s\n%s\n' "$mode" "$how"; else printf '%s\n' "$mode"; fi > "$file.$$" ) 2>/dev/null &&
+    mv -f "$file.$$" "$file" 2>/dev/null || { rm -f "$file.$$" 2>/dev/null; echo "agmsg: could not save the sync mode of '$team'" >&2; return 1; }
+  # Read back: what is on disk is what was asked for.
+  [ -f "$file" ] && { IFS= read -r saved < "$file" || true; }
+  [ "${saved%$'\r'}" = "$mode" ] || { echo "agmsg: the sync mode of '$team' did not take; nothing was started" >&2; return 1; }
+}
+
+# _remote_team_switch_mode <team> <fetch|engine> [<how started>]
+# The one path every change of a team's sync mode takes (connect, pull,
+# sync-mode). Under the team lock, so a concurrent start cannot slip in between:
+# going to fetch stops a running engine and checks it is gone before the record
+# is written, and a record that cannot be written leaves the team as it was.
+# The caller starts no engine after a failure.
+_remote_team_switch_mode() {
+  local team="$1" want="$2" how="${3:-}" engine_state engine_pid systemd_state systemd_pid rc=0
+  agmsg_lock_acquire "$TEAMS_DIR/$team" || return 1
+  if [ "$want" = fetch ]; then
+    if [ "$(_remote_sync_mode)" != agmsgd ]; then
+      IFS=$'\t' read -r systemd_state systemd_pid < <(_remote_systemd_engine_status "$team")
+      case "$systemd_state" in
+        running|starting|inactive|unknown)
+          echo "agmsg: systemd owns team '$team'; stop the user unit first. The sync mode was not changed" >&2
+          agmsg_lock_release; return 1 ;;
+      esac
+      IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+      if [ "$engine_state" = "running" ]; then
+        _remote_sync_engine_stop "$team" || true
+        IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+        if [ "$engine_state" = "running" ]; then
+          echo "agmsg: sync engine pid $engine_pid for '$team' did not stop; the sync mode was not changed" >&2
+          agmsg_lock_release; return 1
+        fi
+      fi
+    fi
+  fi
+  _remote_team_sync_mode_write "$team" "$want" "$how" || rc=1
+  agmsg_lock_release
+  return "$rc"
+}
+
+# The line every command that would start or stop an engine says for a fetch team.
+_remote_fetch_team_note() { echo "Team '$1' syncs on demand; nothing runs in the background."; }
+
+# The mode file the sync supervisor in agmsgd reads: `agmsgd` (agmsgd runs the engine)
+# or `standalone` (the default: engines are started as before). Anything else, or no
+# file, is standalone.
+_remote_sync_mode() {
+  local mode=""
+  [ -f "$SKILL_DIR/run/sync-mode" ] && mode="$(head -n 1 "$SKILL_DIR/run/sync-mode" 2>/dev/null | tr -d ' \r')"
+  [ "$mode" = "agmsgd" ] && echo agmsgd || echo standalone
+}
+
+# Under agmsgd mode `sync start|stop|restart|status` are views onto agmsgd: they read
+# its state files and leave it a request file. They never start an engine themselves.
+_remote_sync_view() {
+  local action="$1" team="${2:-}" node_bin
+  [ -n "$team" ] || { echo "Usage: remote.sh sync $action <team>" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  case "$action" in start|restart|request-restart) _remote_record_ca_paths "$team" ;; esac
+  node_bin="$(agmsg_resolve_node)"
+  local rc=0
+  "$node_bin" "$SCRIPT_DIR/internal/sync-view.mjs" "$action" "$team" || rc=$?
+  # The view says agmsgd is not running; when agmsgd cannot run here at all (an
+  # old Node, no user services), say why, so `agmsg daemon start` is not the
+  # first place the reason shows up. Read-only, and only on this failure.
+  if [ "$rc" -ne 0 ] && { [ "$action" = start ] || [ "$action" = restart ]; }; then
+    local offer
+    # AGMSG_TEST_DAEMON_OFFER: test-only, so a test needs no daemon; not a user setting.
+    offer="${AGMSG_TEST_DAEMON_OFFER:-$(bash "$SCRIPT_DIR/agmsg" daemon offer claude-code 2>/dev/null | head -n 1)}"
+    case "$offer" in
+      agmsgd=unavailable\ reason=*|agmsgd=not-running\ reason=*)
+        echo "  why: ${offer#* reason=}" >&2 ;;
+    esac
+  fi
+  return "$rc"
+}
+
+# ---- hand-over of a running engine to agmsgd ---------------------------------------
+#
+# Under agmsgd mode the engine for a team is agmsgd's. This moves a team there without
+# a second writer: a record is written BEFORE the
+# engine is touched (so a stop that stalls or a crash is resumable and `status` can say
+# "pending"), the old engine is ended by the existing stop path, and only then does the
+# supervisor's own check (no live foreign engine for the team) let it start its own. An
+# engine that does not release keeps serving; nothing is killed beyond what the stop
+# path already does, and running this again finishes the job.
+_remote_handover_record() {
+  local team="$1" state="$2" old_pid="${3:-}" reason="${4:-}" launchers="${5:-}" dir file now
+  dir="$CONNECTION_ROOT/run/sync-handover"
+  file="$dir/$team.json"
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  ( umask 077; mkdir -p "$dir" ) 2>/dev/null || return 1
+  case "$old_pid" in ''|*[!0-9]*) old_pid="null" ;; esac
+  # The launchers this hand-over disabled and what each was before, kept so that going back
+  # to standalone can say how to restore them. Read from the existing record when none is
+  # passed, so a later step does not lose them.
+  # The FIRST recorded state is kept while the hand-over is pending: a retry sees the unit
+  # already disabled, and must not overwrite "it was enabled" with "it is not". Once the
+  # hand-over is done, or the install went back to standalone ("reverted"), the next one
+  # records fresh -- except that a "done" record is kept when the new look shows nothing to
+  # record (unit already off), so running it again does not forget what was disabled.
+  local existing="" existing_state=""
+  if [ -f "$file" ]; then
+    existing="$(sed -n 's/.*"launchers":\(\[[^]]*\]\).*/\1/p' "$file" 2>/dev/null | head -n 1)"
+    existing_state="$(sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1)"
+  fi
+  if [ -n "$existing" ] && [ "$existing" != "[]" ]; then
+    case "$existing_state" in
+      pending) launchers="$existing" ;;
+      done) case "$launchers" in *'"enabled":"yes"'*|*'"active":"yes"'*) ;; *) launchers="$existing" ;; esac ;;
+    esac
+  fi
+  [ -n "$launchers" ] || launchers="[]"
+  # reason is always one of this file's own fixed strings
+  ( umask 077; printf '{"type":"sync_handover","team":"%s","state":"%s","old_pid":%s,"reason":"%s","launchers":%s,"updated_at":"%s"}\n' \
+      "$team" "$state" "$old_pid" "$reason" "$launchers" "$now" > "$file.$$" ) 2>/dev/null &&
+    mv -f "$file.$$" "$file" 2>/dev/null || { rm -f "$file.$$" 2>/dev/null; return 1; }
+}
+
+# A live engine for the team that the pidfile does not name (a hand-written unit, cron,
+# an old script). Report-only: finds the pid and, on Linux, the systemd unit it runs in.
+_remote_handover_foreign_engine() {
+  local team="$1" recorded pid command unit script line
+  recorded="$(cat "$(_remote_sync_engine_pidfile "$team")" 2>/dev/null || true)"
+  script="$SCRIPT_DIR/internal/remote-sync.mjs"
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    pid="${line%% *}"
+    command="${line#* }"
+    [ -n "$pid" ] && [ "$pid" != "$recorded" ] || continue
+    # This install's engine script as a whole word, and exactly this team as the argument of
+    # --team (or --team=<team>), wherever it sits among the other options: no pattern, so a dot
+    # in a team name is a dot, and another install whose path merely contains this one's is not
+    # this install. Text only, so it goes first: the presence check below can cost a ps for a
+    # pid that is gone, and the other teams' engines stopped earlier in this run are gone.
+    _remote_cmdline_is_engine_of "$command" "$script" "$team" || continue
+    # The table was read once, before this team's own engine was stopped: only a process that is
+    # still there counts.
+    _agmsg_pid_alive_local "$pid" || continue
+    unit=""
+    if [ -r "/proc/$pid/cgroup" ]; then
+      unit="$(sed -n 's#.*/\([^/]*\.service\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)"
+    fi
+    printf '%s\t%s\n' "$pid" "$unit"
+  done <<< "$_REMOTE_PS_TABLE"
+}
+
+# The process table is read once per hand-over run, in the main shell, and filtered per team from
+# that text (one ps per run, not one per team). Only lines naming an engine script are kept.
+_REMOTE_PS_TABLE=""
+_remote_load_ps_table() {
+  _REMOTE_PS_TABLE="$(ps -ax -o pid= -o command= 2>/dev/null | grep -F -- "internal/remote-sync.mjs" || true)"
+}
+
+# Whether a command line is this install's engine (script as a whole word) run for exactly this team.
+_remote_cmdline_is_engine_of() {   # <command line> <script path> <team>
+  # ps prints the arguments joined by single spaces, so a path with a space cannot be split back
+  # into words. Nothing is split here (no word splitting, no pathname expansion): the script path
+  # is looked for as text between spaces, and what follows it must hold `--team <team>` or
+  # `--team=<team>` as whole tokens. Every pattern is quoted, so a glob character in a path or an
+  # argument is only itself.
+  local command="$1" script="$2" team="$3" native="" candidate padded rest
+  if command -v cygpath >/dev/null 2>&1; then native="$(cygpath -m "$script" 2>/dev/null || true)"; fi
+  padded=" $command "
+  for candidate in "$script" "$native"; do
+    [ -n "$candidate" ] || continue
+    case "$padded" in
+      *" $candidate "*)
+        rest=" ${padded#*" $candidate "}"
+        case "$rest" in
+          *" --team $team "*|*" --team=$team "*) return 0 ;;
+        esac
+        ;;
+    esac
+  done
+  return 1
+}
+
+_remote_handover_team() {
+  local team="$1" unit systemd_state systemd_pid engine_state engine_pid="" fpid funit left=""
+  unit="agmsg-remote-sync-$team.service"
+  agmsg_lock_acquire "$TEAMS_DIR/$team" || { echo "agmsg: hand-over for '$team': could not take the team lock; run it again" >&2; return 1; }
+  IFS=$'\t' read -r systemd_state systemd_pid < <(_remote_systemd_engine_status "$team")
+  case "$systemd_state" in
+    running|starting|inactive|unknown)
+      # A unit the user wrote is theirs: it is never disabled or stopped here. The team stays
+      # as it is, and the line says how to hand it over later.
+      agmsg_lock_release
+      echo "  ~ $team: stays under your own systemd unit $unit (not touched). To hand it over to agmsgd later: disable that unit, then run: remote.sh sync mode agmsgd"
+      return 0
+      ;;
+  esac
+  IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+  _remote_handover_record "$team" pending "$engine_pid" "stopping-engine" || {
+    echo "agmsg: hand-over for '$team' did not stop the engine: its record could not be written under $CONNECTION_ROOT/run/sync-handover, so nothing further was changed." >&2
+    agmsg_lock_release
+    return 1
+  }
+  # The engine agmsg itself started (the pidfile's) is handed over.
+  if [ "$engine_state" = "running" ] && ! _remote_sync_engine_stop "$team"; then
+    echo "agmsg: hand-over for '$team' is pending: engine pid $engine_pid did not release and keeps serving." >&2
+    echo "  Finish with: remote.sh sync mode agmsgd" >&2
+    agmsg_lock_release
+    return 1
+  fi
+  # An engine the pidfile does not name (a cron entry, a script, a unit under another name) is
+  # the user's: left running, and said.
+  while IFS=$'\t' read -r fpid funit; do
+    [ -n "$fpid" ] || continue
+    left=1
+    echo "  ~ $team: an engine you started yourself (pid $fpid) keeps running and is not touched. To hand the team over to agmsgd later: stop what starts it (a unit, cron entry or script), then run: remote.sh sync mode agmsgd"
+  done < <(_remote_handover_foreign_engine "$team")
+  if [ -n "$left" ]; then
+    _remote_handover_record "$team" left "" "engine-outside-agmsgd" || true
+    agmsg_lock_release
+    return 0
+  fi
+  if ! _remote_handover_record "$team" done "" ""; then
+    echo "agmsg: hand-over for '$team' ended its engine, but the 'done' record could not be written; not reported as done. Run: remote.sh sync mode agmsgd" >&2
+    agmsg_lock_release
+    return 1
+  fi
+  agmsg_lock_release
+  echo "Hand-over for '$team' is done; agmsgd runs its engine."
+}
+
+# The teams whose running standalone engine this run's hand-over stopped (or began to): filled by
+# cmd_sync_handover, read by _remote_handover_recover when the switch to agmsgd does not finish.
+_REMOTE_HANDOVER_TOUCHED=""
+
+# The switch to agmsgd did not finish, and in standalone mode agmsgd runs nothing: every team whose
+# engine the hand-over had stopped gets its standalone engine started again, and the state of each
+# is said. Both
+# `remote.sh sync mode agmsgd` and an update reach this through that command.
+# The team is standalone again, so its hand-over record must not go on saying the hand-over is
+# done or pending: a status read in between would call the team agmsgd's. A team with no record
+# has nothing to mark; a record that cannot be rewritten keeps its state, and that is said.
+_remote_handover_mark_reverted() {   # <team>
+  local file="$CONNECTION_ROOT/run/sync-handover/$1.json"
+  [ -f "$file" ] || return 0
+  if ! { ( umask 077; sed 's/"state":"[a-z]*"/"state":"reverted"/' "$file" > "$file.$$" ) 2>/dev/null && mv -f "$file.$$" "$file" 2>/dev/null; }; then
+    rm -f "$file.$$" 2>/dev/null
+    echo "  ! $1: its engine runs standalone again, but the hand-over record $file could not be marked reverted, so it keeps its old state." >&2
+  fi
+  return 0
+}
+
+_remote_handover_recover() {
+  local team
+  for team in $_REMOTE_HANDOVER_TOUCHED; do
+    _remote_handover_mark_reverted "$team"
+    if bash "$SCRIPT_DIR/remote.sh" sync start "$team" >/dev/null 2>&1; then
+      echo "  ~ $team: its sync engine is running (standalone), as before" >&2
+    else
+      echo "  ! $team: its sync engine could not be started; run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")" >&2
+    fi
+  done
+  _REMOTE_HANDOVER_TOUCHED=""
+}
+
+cmd_sync_handover() {
+  local only="" team rc=0 cfg connected_at disconnected_at engine_state engine_pid
+  _remote_load_ps_table
+  if [ "${1:-}" = "--team" ]; then only="${2:-}"; [ -n "$only" ] || { echo "Usage: remote.sh sync handover [--team <team>]" >&2; exit 1; }; shift 2; fi
+  [ $# -eq 0 ] || { echo "Usage: remote.sh sync handover [--team <team>]" >&2; exit 1; }
+  if [ -n "$only" ]; then
+    agmsg_validate_team_name "$only" || exit 1
+    IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$only" --pidfile-only)
+    [ "$engine_state" != running ] || _REMOTE_HANDOVER_TOUCHED="$_REMOTE_HANDOVER_TOUCHED $only"
+    _remote_handover_team "$only" || rc=1
+    return "$rc"
+  fi
+  for cfg in "$TEAMS_DIR"/*/config.json; do
+    [ -f "$cfg" ] || continue
+    team="$(basename "$(dirname "$cfg")")"
+    agmsg_validate_team_name "$team" >/dev/null 2>&1 || continue
+    connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
+    disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+    if [ -z "$connected_at" ] || [ "$connected_at" = "null" ]; then continue; fi
+    if [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; then continue; fi
+    IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+    [ "$engine_state" != running ] || _REMOTE_HANDOVER_TOUCHED="$_REMOTE_HANDOVER_TOUCHED $team"
+    _remote_handover_team "$team" || rc=1
+  done
+  return "$rc"
+}
+
+# agmsgd must be alive before a hand-over begins: otherwise it would stop a working
+# engine into nothing. AGMSG_TEST_DAEMON_HEALTH exists only so tests need no daemon.
+_remote_handover_preflight() {
+  local health="${AGMSG_TEST_DAEMON_HEALTH:-}"
+  if [ -z "$health" ]; then
+    # shellcheck source=lib/daemon-state.sh
+    . "$SCRIPT_DIR/lib/daemon-state.sh"
+    agmsg_daemon_read_state
+    health="${AGMSGD_HEALTH:-unknown}"
+  fi
+  [ "$health" = ready ] && return 0
+  echo "agmsg: agmsgd is not running (it reports '$health'), so no engine was touched and the sync mode is unchanged." >&2
+  echo "  Start it with: agmsg daemon start   then run this again." >&2
+  return 1
+}
+
+# Going back to standalone: agmsgd ends the engines it started, and this starts them again as
+# standalone engines, then says per team what runs. A team stopped on request stays stopped; a
+# team under the user's own unit or engine is left as it is.
+_remote_standalone_resume() {   # <previous mode>
+  local prev="${1:-}" cfg team connected_at disconnected_at systemd_state systemd_pid engine_state engine_pid waited
+  for cfg in "$TEAMS_DIR"/*/config.json; do
+    [ -f "$cfg" ] || continue
+    team="$(basename "$(dirname "$cfg")")"
+    agmsg_validate_team_name "$team" >/dev/null 2>&1 || continue
+    connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
+    disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+    if [ -z "$connected_at" ] || [ "$connected_at" = "null" ]; then continue; fi
+    if [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; then continue; fi
+    if [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" ]; then
+      echo "  ~ $team: stopped on request; start it with: remote.sh sync start $team"
+      continue
+    fi
+    IFS=$'\t' read -r systemd_state systemd_pid < <(_remote_systemd_engine_status "$team")
+    case "$systemd_state" in
+      running|starting|inactive|unknown) echo "  ~ $team: runs under your own systemd unit agmsg-remote-sync-$team.service (not touched)"; continue ;;
+    esac
+    # agmsgd ends its own engine on its next poll; wait for it, a bounded time, so the new one
+    # does not meet the old one's lifetime lock.
+    waited=0
+    IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+    while [ "$prev" = agmsgd ] && [ "$engine_state" = running ] && [ "$waited" -lt 15 ]; do
+      sleep 1; waited=$((waited + 1))
+      IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team" --pidfile-only)
+    done
+    if [ "$engine_state" = running ]; then
+      echo "  ~ $team: an engine is still running (pid $engine_pid); if agmsgd's, it ends on its next poll, then: remote.sh sync start $team"
+      continue
+    fi
+    if bash "$SCRIPT_DIR/remote.sh" sync start "$team" >/dev/null 2>&1; then
+      echo "  ~ $team: its sync engine is running (standalone)"
+    else
+      echo "  ! $team: its sync engine could not be started; run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") sync start $(agmsg_shq "$team")"
+    fi
+  done
+}
+
+cmd_sync_mode() {
+  local want="${1:-}" file="$SKILL_DIR/run/sync-mode" record prev_mode unmarked=""
+  # The mode as the file says it now, read before anything is written (builtins only).
+  prev_mode=""
+  if [ -f "$file" ]; then IFS= read -r prev_mode < "$file" || true; prev_mode="${prev_mode//[ $'\r']/}"; fi
+  case "$want" in
+    "") echo "Sync mode: $(_remote_sync_mode)" ;;
+    agmsgd)
+      _remote_handover_preflight || return 1
+      # The mode file is written LAST, after every team is released: a failure or crash
+      # before it leaves a standalone install whose own start paths still work, and a
+      # failure after it leaves agmsgd mode with the supervisor starting each team.
+      if ! cmd_sync_handover; then
+        echo "Hand-over is pending for at least one team, so the sync mode stays $(_remote_sync_mode)." >&2
+        echo "  Finish the steps printed above, then run: remote.sh sync mode agmsgd" >&2
+        _remote_handover_recover
+        return 1
+      fi
+      mkdir -p "$SKILL_DIR/run"
+      printf 'agmsgd\n' > "$file.$$" && mv -f "$file.$$" "$file" || {
+        echo "agmsg: could not write the sync mode" >&2
+        _remote_handover_recover
+        return 1
+      }
+      # Going to agmsgd ends an earlier explicit choice of standalone. A marker that cannot be
+      # removed is said, not hidden: it would make a later `sync mode standalone` look chosen
+      # twice and tells the next reader something that is no longer true.
+      if ! rm -f "$SKILL_DIR/run/sync-mode-chosen" 2>/dev/null || [ -e "$SKILL_DIR/run/sync-mode-chosen" ]; then
+        echo "agmsg: the sync mode is agmsgd, but the record of an earlier explicit standalone ($SKILL_DIR/run/sync-mode-chosen) could not be removed. Remove that file by hand; until then an update treats the install as if standalone had been chosen on purpose, which only matters if the mode is ever standalone again." >&2
+        return 1
+      fi
+      echo "Sync mode: agmsgd. agmsgd starts one engine per connected team; an engine started any other way now exits."
+      ;;
+    standalone)
+      mkdir -p "$SKILL_DIR/run"
+      printf 'standalone\n' > "$file.$$" && mv -f "$file.$$" "$file" || { echo "agmsg: could not write the sync mode" >&2; return 1; }
+      # Written only by this command: an update keeps a standalone that was chosen on purpose
+      # and moves one that was only the default for an install that already synced a team.
+      if ! printf 'standalone\n' > "$SKILL_DIR/run/sync-mode-chosen" 2>/dev/null; then
+        echo "agmsg: the sync mode is standalone, but the choice could not be recorded ($SKILL_DIR/run/sync-mode-chosen is not writable), so the next update would hand this install over to agmsgd again. Make the run directory writable and run: remote.sh sync mode standalone" >&2
+        # The mode is already standalone, so agmsgd ends its engines: they are started again below
+        # all the same, and the command still ends non-zero.
+        unmarked=1
+      fi
+      echo "Sync mode: standalone. agmsgd ends the engines it started; the engines agmsg ran are started again here."
+      _remote_standalone_resume "$prev_mode"
+      # Hand-over records are marked reverted, so the next hand-over looks at things as they are then.
+      for record in "$CONNECTION_ROOT"/run/sync-handover/*.json; do
+        [ -f "$record" ] || continue
+        if ! { ( umask 077; sed 's/"state":"[a-z]*"/"state":"reverted"/' "$record" > "$record.$$" ) 2>/dev/null && mv -f "$record.$$" "$record" 2>/dev/null; }; then
+          rm -f "$record.$$" 2>/dev/null
+          echo "agmsg: the sync mode is standalone, but the hand-over record $record could not be marked reverted, so it keeps its old state." >&2
+          echo "  Make $(dirname "$record") writable and run: remote.sh sync mode standalone" >&2
+          unmarked=1
+        fi
+      done
+      [ -z "$unmarked" ] || return 1
+      ;;
+    *) echo "Usage: remote.sh sync mode [agmsgd|standalone]" >&2; exit 1 ;;
+  esac
+}
+
 cmd_sync_start() {
+  [ -z "${1:-}" ] || agmsg_note_jq "$1"
+  if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
+    _remote_fetch_team_note "$1"; return 0
+  fi
+  if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view start "${1:-}"; return; fi
   local team="${1:?Usage: remote.sh sync start <team>}" cfg connected_at disconnected_at \
     engine_state engine_pid started_pid ready_pid startup_nonce ready=0 i=0 \
     logfile log_offset=1 readiness_started readiness_elapsed
@@ -3615,6 +6449,7 @@ cmd_sync_start() {
         echo "  the engine is stopped; its pidfile is left, and 'remote.sh status' reads it as stale." >&2
       fi
       echo "agmsg: sync engine for '$team' did not become ready" >&2
+      if _remote_old_binding "$team"; then echo "agmsg: $(_remote_reapprove_needed_line "$team")" >&2; fi
       return 1
     fi
     [ "$relocked" -eq 1 ] && agmsg_lock_release
@@ -3689,6 +6524,10 @@ cmd_sync_start() {
 # supervisor, not this command. A team with no engine running is simply
 # started, same as `sync start` would do.
 cmd_sync_restart() {
+  if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
+    _remote_fetch_team_note "$1"; return 0
+  fi
+  if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view restart "${1:-}"; return; fi
   local team="${1:?Usage: remote.sh sync restart <team>}" systemd_state systemd_pid \
     engine_state engine_pid
   [ $# -eq 1 ] || { echo "Usage: remote.sh sync restart <team>" >&2; exit 1; }
@@ -3727,6 +6566,10 @@ cmd_sync_restart() {
 # the engine uses stops it, then `sync restart`s it). Nothing here is automatic:
 # it runs only when asked. A team with no engine running is already stopped.
 cmd_sync_stop() {
+  if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
+    _remote_fetch_team_note "$1"; return 0
+  fi
+  if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view stop "${1:-}"; return; fi
   local team="${1:?Usage: remote.sh sync stop <team>}" systemd_state systemd_pid \
     engine_state engine_pid
   [ $# -eq 1 ] || { echo "Usage: remote.sh sync stop <team>" >&2; exit 1; }
@@ -3756,8 +6599,407 @@ cmd_sync() {
     start) shift; cmd_sync_start "$@" ;;
     restart) shift; cmd_sync_restart "$@" ;;
     stop) shift; cmd_sync_stop "$@" ;;
-    *) echo "Usage: remote.sh sync start|restart|stop <team>" >&2; exit 1 ;;
+    mode) shift; cmd_sync_mode "$@" ;;
+    handover)
+      shift
+      # A hand-over ends the standalone engine; only agmsgd mode starts one in its place.
+      # Under standalone this step belongs to `sync mode agmsgd`, which does all of it.
+      if [ "$(_remote_sync_mode)" != agmsgd ]; then
+        echo "agmsg: sync handover is a step of 'remote.sh sync mode agmsgd' and is refused in standalone mode; nothing was stopped." >&2
+        echo "  Run: remote.sh sync mode agmsgd" >&2
+        return 1
+      fi
+      _remote_handover_preflight || return 1
+      cmd_sync_handover "$@"
+      ;;
+    status)
+      shift
+      # A team that syncs on demand has no engine in either mode; say how it syncs.
+      if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
+        _remote_sync_view status "$1"; return
+      fi
+      if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view status "${1:-}"; return; fi
+      echo "Sync mode is standalone; the engine state is in: remote.sh status ${1:-<team>}"
+      ;;
+    *) echo "Usage: remote.sh sync start|restart|stop|status <team> | sync mode [agmsgd|standalone] | sync handover [--team <team>]" >&2; exit 1 ;;
   esac
+}
+
+# remote.sh sync-mode <team> [fetch|engine]: how this team syncs. Only the mode
+# changes: the binding, the cursor and the stored messages are kept.
+cmd_team_sync_mode() {
+  local team="${1:-}" want="${2:-}" cfg connected_at disconnected_at current
+  [ -n "$team" ] && [ $# -le 2 ] || { echo "Usage: remote.sh sync-mode <team> [fetch|engine]" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
+  disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+  if [ -z "$connected_at" ] || [ "$connected_at" = "null" ] || { [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; }; then
+    echo "agmsg: team '$team' has no active remote binding; connect or pull it first" >&2
+    exit 1
+  fi
+  current="$(_remote_team_sync_mode "$team")"
+  case "$want" in
+    "") echo "Team '$team' sync mode: $current" ; return 0 ;;
+    fetch|engine) ;;
+    *) echo "Usage: remote.sh sync-mode <team> [fetch|engine]" >&2; exit 1 ;;
+  esac
+  if [ "$want" = "$current" ]; then
+    echo "Team '$team' already syncs in $want mode; nothing changed."
+    return 0
+  fi
+  if [ "$want" = fetch ]; then
+    # The resident engine ends first, under the team lock, and the record is
+    # written only once it is gone. The cursor and the binding stay as they are.
+    _remote_team_switch_mode "$team" fetch "switched" || exit 1
+    echo "Team '$team' now syncs on demand: no engine runs in the background. The cursor and the binding are kept."
+    [ "$(_remote_sync_mode)" != agmsgd ] || echo "agmsgd ends its engine for '$team' at its next pass."
+  else
+    _remote_team_switch_mode "$team" engine || exit 1
+    echo "Team '$team' now syncs with the resident engine, from the cursor it has. Start it with: remote.sh sync start $team (agmsgd starts it itself in agmsgd sync mode)."
+  fi
+}
+
+# remote.sh fetch <team> [--bound <seconds>] [--no-keys]
+#
+# One round trip for a team that syncs on demand: the key bundle (the same step
+# the engine takes at start), then one `remote-sync.mjs once`, which pushes what
+# is queued and pulls what the server holds after the cursor. The caller is
+# send.sh, inbox.sh, agmsgd's fetch tick, or a host's own scheduler.
+#
+# Exit status, so a caller never has to read prose:
+#   0   the round trip finished and nothing is left unsent
+#   3   the round trip finished and something is still queued (the reason is on stderr)
+#   14  the round trip did not finish within --bound
+#   75  another fetch of this team is running; nothing was sent or fetched
+#   2   this team syncs continuously (engine mode): fetch is for on-demand teams
+#   1   it failed; the reason is on stderr
+#
+# One fetch per team at a time: a lock file in run/, taken without waiting and
+# recording the pid. A holder that is gone is broken. Not the team config lock:
+# that one guards config writes, and a round trip over the network would hold it
+# for seconds.
+#
+# --no-keys skips the key bundle: send and inbox ask for a round trip they can
+# bound, and the key step is several processes and a server call of its own. The
+# tick and a plain `remote.sh fetch` do it.
+_remote_fetch_lock_file() { printf '%s' "$CONNECTION_ROOT/run/remote-fetch.$1.lock"; }
+
+# The lock is a file in the family of the engine's lifetime lock: created
+# exclusively, 0600, one line of JSON {format, team, pid, token, host, started_at,
+# command}, never waited for. A holder counts as live only when its pid answers
+# AND its command line still names `remote.sh fetch <team>` (a bare pid can be
+# reused); a command line that cannot be read counts as live. A stale one is
+# replaced under a short `<lock>.takeover` directory (itself stale after 30 s),
+# comparing the token before the file is removed. Released only if the token is
+# still ours. This is its own file: the engine's lifetime lock is about an engine.
+_REMOTE_FETCH_LOCK_TOKEN=""
+_REMOTE_FETCH_BUSY=""
+
+# Published whole: written to a private temporary file and then linked into
+# place, so the lock never exists half written (a half-written one would read as a
+# holder that is gone). `ln` fails when the lock is already there.
+_remote_fetch_lock_write() {   # <lock> <team> -> 0 when this process now holds it
+  local lock="$1" team="$2" started tmp="$1.$$.tmp" rc=0
+  # `ln` into a directory (or a symlink to one) would put the link INSIDE it and
+  # succeed, so every fetch could "hold" a lock nobody else sees. Only a regular
+  # file, or nothing, is a lock path.
+  if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then return 2; fi
+  started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  _REMOTE_FETCH_LOCK_TOKEN="$$.$RANDOM$RANDOM$RANDOM"
+  ( umask 077
+    printf '{"format":1,"team":"%s","pid":%s,"token":"%s","host":"%s","started_at":"%s","command":"remote.sh fetch %s"%s}\n' \
+      "$team" "$$" "$_REMOTE_FETCH_LOCK_TOKEN" "${HOSTNAME:-unknown}" "$started" "$team" \
+      "$([ "${AGMSG_SYNC_SUPERVISED:-}" = agmsgd ] && printf ',"by":"agmsgd"')" > "$tmp" ) 2>/dev/null || { rm -f "$tmp"; return 1; }
+  ln "$tmp" "$lock" 2>/dev/null || rc=1
+  rm -f "$tmp"
+  return "$rc"
+}
+
+# Returns 0 when the holder recorded in the lock is alive. The command line has to
+# be a `remote.sh fetch` whose arguments include this team, in any order and with
+# any options (`remote.sh fetch --bound 10 <team>`).
+_remote_fetch_lock_held() {   # <lock> <team>
+  local lock="$1" team="$2" doc="" pid="" cmd
+  [ -f "$lock" ] && { IFS= read -r doc < "$lock" || true; }
+  [[ "$doc" =~ \"pid\":([0-9]+) ]] && pid="${BASH_REMATCH[1]}"
+  [ -n "$pid" ] || return 1                       # no readable holder: stale
+  # Gone is the only "stale": a probe that cannot be answered is undecidable and
+  # counts as held, never as gone (the liveness rule of lib/instance-id.sh).
+  _agmsg_pid_valid "$pid" || return 1              # not a pid: no holder
+  _agmsg_pid_alive_local "$pid" || return 1        # gone: stale
+  # The platform's own reader (/proc, ps, or CIM under Git Bash on Windows), the one
+  # the other holder checks use, not a bare `ps`.
+  if ! declare -F compat_get_cmdline >/dev/null 2>&1; then
+    # shellcheck source=lib/compat.sh
+    . "$SCRIPT_DIR/lib/compat.sh" 2>/dev/null || true
+  fi
+  cmd=""
+  if declare -F compat_get_cmdline >/dev/null 2>&1; then cmd="$(compat_get_cmdline "$pid" 2>/dev/null)" || cmd=""; fi
+  [ -n "$cmd" ] || return 0                       # cannot be read: counts as held
+  cmd=" ${cmd//[\'\"]/ } "
+  # Three plain tests rather than one pattern: " fetch " and " <team> " can share a
+  # space when the team follows `fetch` directly, and one pattern would miss that.
+  case "$cmd" in *"remote.sh"*) ;; *) return 1 ;; esac
+  case "$cmd" in *" fetch "*) ;; *) return 1 ;; esac
+  case "$cmd" in *" $team "*) return 0 ;; esac
+  return 1
+}
+
+_remote_fetch_lock_token_of() {   # <lock> -> the token recorded in it, or nothing
+  local doc=""
+  [ -f "$1" ] && { IFS= read -r doc < "$1" || true; }
+  [[ "$doc" =~ \"token\":\"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[1]}"
+  return 0
+}
+
+_remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (_REMOTE_FETCH_BUSY says how; the caller says it)
+  local team="$1" lock="$2" takeover="$2.takeover" age stale_token wrote=0
+  _remote_fetch_lock_write "$lock" "$team" || wrote=$?
+  if [ "$wrote" -eq 0 ]; then return 0; fi
+  if [ "$wrote" -eq 2 ]; then
+    echo "agmsg: the fetch lock path for team '$team' is not a regular file ($lock); nothing was sent or fetched. Remove it and run the command again." >&2
+    return 2
+  fi
+  if _remote_fetch_lock_held "$lock" "$team"; then
+    _REMOTE_FETCH_BUSY=running
+    return 1
+  fi
+  stale_token="$(_remote_fetch_lock_token_of "$lock")"
+  # Stale. One taker at a time; a takeover directory older than 30 s is itself stale.
+  if ! mkdir "$takeover" 2>/dev/null; then
+    age="$(( $(date +%s) - $(stat -c %Y "$takeover" 2>/dev/null || stat -f %m "$takeover" 2>/dev/null || echo 0) ))"
+    if [ "$age" -gt 30 ]; then
+      rmdir "$takeover" 2>/dev/null || true
+      mkdir "$takeover" 2>/dev/null || { _REMOTE_FETCH_BUSY=starting; return 1; }
+    else
+      _REMOTE_FETCH_BUSY=starting
+      return 1
+    fi
+  fi
+  # Alone now: the lock has to still be the stale one we judged (same token) and
+  # still stale. A different token means someone replaced it first.
+  if [ "$(_remote_fetch_lock_token_of "$lock")" != "$stale_token" ] || _remote_fetch_lock_held "$lock" "$team"; then
+    rmdir "$takeover" 2>/dev/null || true
+    _REMOTE_FETCH_BUSY=running
+    return 1
+  fi
+  rm -f "$lock"
+  if _remote_fetch_lock_write "$lock" "$team"; then rmdir "$takeover" 2>/dev/null || true; return 0; fi
+  rmdir "$takeover" 2>/dev/null || true
+  _REMOTE_FETCH_BUSY=running
+  return 1
+}
+
+_remote_fetch_lock_release() {   # <lock> <token>
+  local doc=""
+  [ -f "$1" ] && { IFS= read -r doc < "$1" || true; }
+  case "$doc" in *"\"token\":\"$2\""*) rm -f "$1" ;; esac
+}
+
+# A fetch of this team is already running. That is not a failure, so it is not said as one. When the
+# holder is agmsgd's own background round trip, wait for it (within the command's bound, 60 s when no
+# bound was given) and report what it did; otherwise say that what arrives will be delivered. The exit
+# code stays 75 for the busy answer; a finished background round trip is a success (0).
+_remote_fetch_busy() {   # <team> <lock> <bound>
+  local team="$1" lock="$2" bound="${3:-60}" doc="" before after t0 pulled="" l
+  if [ "$_REMOTE_FETCH_BUSY" = running ]; then
+    [ -f "$lock" ] && { IFS= read -r doc < "$lock" || true; }
+    case "$doc" in *'"by":"agmsgd"'*)
+      before="$(_remote_fetch_last_success "$team")"
+      t0=$SECONDS
+      while _remote_fetch_lock_held "$lock" "$team"; do
+        [ $((SECONDS - t0)) -lt "$bound" ] || break
+        sleep 3
+      done
+      if ! _remote_fetch_lock_held "$lock" "$team"; then
+        after="$(_remote_fetch_last_success "$team")"
+        if [ -n "$after" ] && [ "$after" != "$before" ]; then
+          while IFS= read -r l || [ -n "$l" ]; do
+            case "$l" in *'"event":"fetch.summary"'*) [[ "$l" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}" ;; esac
+          done < "$CONNECTION_ROOT/run/remote-sync.$team.log" 2>/dev/null
+          echo "Fetched team '$team' by the background round trip just now: received ${pulled:-an unknown number of} message(s)."
+          return 0
+        fi
+      fi ;;
+    esac
+  fi
+  if [ "$_REMOTE_FETCH_BUSY" = starting ]; then
+    echo "agmsg: a fetch of team '$team' is being started by another command; it will deliver what arrives. This is not an error: this command sent and fetched nothing itself." >&2
+  else
+    echo "agmsg: a fetch of team '$team' is already running; it will deliver what arrives. This is not an error: this command sent and fetched nothing itself." >&2
+  fi
+  return 75
+}
+
+_remote_fetch_last_success() {   # <team> -> the time of the last successful round trip, or nothing
+  local t="" f="$CONNECTION_ROOT/run/remote-sync.$1.cycles.json"
+  [ -f "$f" ] && t="$(grep -o '"last_success_at": *"[^"]*"' "$f" 2>/dev/null | head -n 1)"
+  printf '%s' "$t"
+}
+
+cmd_fetch() {
+  local team="" bound="" keys=1 cfg connected_at disconnected_at lock holder rc=0 \
+    out err reason line sent unsent pulled blocked more
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --bound) bound="${2:?--bound requires a number of seconds}"; shift 2 ;;
+      --bound=*) bound="${1#--bound=}"; shift ;;
+      --no-keys) keys=0; shift ;;
+      --*) echo "agmsg: unknown fetch option: $1" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "Usage: remote.sh fetch <team> [--bound <seconds>] [--no-keys]" >&2; exit 1; }
+         team="$1"; shift ;;
+    esac
+  done
+  [ -n "$team" ] || { echo "Usage: remote.sh fetch <team> [--bound <seconds>] [--no-keys]" >&2; exit 1; }
+  case "$bound" in ''|*[!0-9]*) [ -z "$bound" ] || { echo "agmsg: --bound takes a whole number of seconds" >&2; exit 1; } ;; esac
+  [ -z "$bound" ] || { [ "$bound" -ge 1 ] && [ "$bound" -le 3600 ]; } || { echo "agmsg: --bound takes 1 to 3600 seconds" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
+  disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+  if [ -z "$connected_at" ] || [ "$connected_at" = "null" ] || { [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; }; then
+    echo "agmsg: team '$team' has no active remote binding; connect or pull it first" >&2
+    exit 1
+  fi
+  if [ "$(_remote_team_sync_mode "$team")" != fetch ]; then
+    echo "agmsg: team '$team' syncs continuously (engine mode), so fetch does not run a second round trip beside it. To sync on demand: remote.sh sync-mode $team fetch" >&2
+    exit 2
+  fi
+
+  mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || { echo "agmsg: could not create the run directory for the fetch lock" >&2; exit 1; }
+  lock="$(_remote_fetch_lock_file "$team")"
+  rc=0
+  _remote_fetch_lock_take "$team" "$lock" || rc=$?
+  if [ "$rc" -eq 2 ]; then exit 1; fi
+  if [ "$rc" -ne 0 ]; then rc=0; _remote_fetch_busy "$team" "$lock" "$bound" || rc=$?; exit "$rc"; fi
+  # shellcheck disable=SC2064
+  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN")" EXIT
+  # A signal ENDS the command (the EXIT trap above does the cleanup). A trap that
+  # only cleaned up let the command carry on into the files it had just removed.
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-out.XXXXXX")"
+  err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-err.XXXXXX")"
+  # shellcheck disable=SC2064
+  trap "_remote_fetch_lock_release $(printf '%q' "$lock") $(printf '%q' "$_REMOTE_FETCH_LOCK_TOKEN"); rm -f $(printf '%q' "$out") $(printf '%q' "$err")" EXIT
+
+  local key_reason=""
+  if [ "$keys" -eq 1 ]; then
+    # A team pulled before any machine had put its key on the server holds no
+    # key here at all. The key is taken from the server's copy as soon as it is
+    # there, so such a team unlocks by itself on a later tick. Checked from the
+    # team config alone (no process), so a team that holds its key pays nothing.
+    local key_id kerr
+    key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
+    if { [ -z "$key_id" ] || [ "$key_id" = "null" ] \
+         || [ ! -r "$CONNECTION_ROOT/run/remote-credentials/$team/keys/$key_id.key" ]; } \
+       && [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ]; then
+      kerr="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-kerr.XXXXXX")"
+      if ! AGMSG_ESCROW_INSTALL_REASON_ONLY=1 bash "$SCRIPT_DIR/remote.sh" escrow-install "$team" >/dev/null 2>"$kerr"; then
+        while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || key_reason="$line"; done < "$kerr"
+        key_reason="${key_reason#agmsg: }"; key_reason="${key_reason%.}"
+      fi
+      rm -f "$kerr"
+    else
+      # Failure here is not the end: the round trip below fails the same way when
+      # the server cannot be reached, and says so.
+      bash "$SCRIPT_DIR/remote.sh" escrow-sync "$team" --fetch >/dev/null 2>>"$err" || true
+    fi
+  fi
+
+  # unlock installed this team's key but once could not finish bringing the
+  # roster and this member's read position in (see `_remote_catch_up_owed_file`
+  # above): retry it here, on every fetch, instead of making the user run the
+  # internal command named in that earlier failure. Not gated on --no-keys --
+  # that flag is about the server-escrow check above, a different concern.
+  #
+  # A retry that still fails must NOT stop this fetch: the round trip below is
+  # what actually moves mail, and an own-key team whose catch-up keeps failing
+  # (no identity for the snapshot's key_id, a lasting server-side refusal of
+  # roster-snapshot) must go on receiving and sending normally forever, not
+  # just until the first retry attempt (#2350 review: this is the no-stop rule,
+  # on an own-key team's message delivery). So: say the one line, keep the
+  # marker, and carry on into `once` either way. Only the final "nothing
+  # queued" claim is withheld while the marker is still set (below), because
+  # the roster/read-position gap it names was never actually confirmed closed.
+  local catch_up_still_owed=0 catch_up_err=""
+  if _remote_catch_up_owed "$team"; then
+    if bash "$SCRIPT_DIR/remote-sync.sh" unlock-catch-up --team "$team" >/dev/null 2>>"$err"; then
+      _remote_set_catch_up_owed "$team" 0 || true
+    else
+      while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || catch_up_err="$line"; done < "$err"
+      catch_up_err="${catch_up_err#agmsg: }"
+      case "$catch_up_err" in *agsy_*) catch_up_err="${catch_up_err%%agsy_*}(address withheld)" ;; esac
+      echo "agmsg: fetch of team '$team' still owes bringing in the roster and this member's read position (owed since unlock): ${catch_up_err:-no error detail was reported}; retrying on the next fetch" >&2
+      catch_up_still_owed=1
+    fi
+  fi
+  bash "$SCRIPT_DIR/remote-sync.sh" once --team "$team" ${bound:+--max-seconds "$bound"} >"$out" 2>>"$err" || rc=$?
+
+  if [ "$rc" -ne 0 ]; then
+    reason=""
+    while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || reason="$line"; done < "$err"
+    reason="${reason#agmsg: }"
+    reason="$(printf '%.200s' "$reason")"
+    [ -n "$reason" ] || reason="the round trip failed (exit $rc)"
+    # A team with no key yet: say why the key is not here, not only that the
+    # round trip had nothing to work with. agmsgd retries such a team every few
+    # minutes (its unlock retry), not on every fetch tick.
+    if [ "$rc" -eq 12 ] && [ -n "$key_reason" ]; then
+      reason="no team key on this machine yet ($(printf '%.160s' "$key_reason")); it is tried again at the next fetch"
+    fi
+    # A capability address never belongs in a reason: whatever carries one is
+    # cut, after every part of the reason is composed.
+    case "$reason" in *agsy_*) reason="${reason%%agsy_*}(address withheld)" ;; esac
+    echo "agmsg: fetch of team '$team' failed: $reason" >&2
+    # 14: past --bound. 12: the team has no sync configuration yet (a supervisor reads that as awaiting_unlock).
+    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ]; then exit "$rc"; fi
+    exit 1
+  fi
+  line=""
+  while IFS= read -r l || [ -n "$l" ]; do case "$l" in *'"event":"fetch.summary"'*) line="$l" ;; esac; done < "$out"
+  sent=0 unsent="" pulled=0 blocked="" more=false
+  [[ "$line" =~ \"sent\":([0-9]+) ]] && sent="${BASH_REMATCH[1]}"
+  [[ "$line" =~ \"queued\":([0-9]+) ]] && unsent="${BASH_REMATCH[1]}"
+  [[ "$line" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}"
+  [[ "$line" =~ \"blocked\":\"([^\"]*)\" ]] && blocked="${BASH_REMATCH[1]}"
+  [[ "$line" =~ \"more_waiting\":true ]] && more=true
+  # Owed takes priority over every other successful-round outcome below,
+  # including the ordinary "something queued for the next round trip" case:
+  # a caller that reads exit 3 (unlike 1/12/14) as "the check still counts,
+  # just with a sender-side note" would otherwise see that same reading on
+  # a round whose older roster/read-position gap was never actually
+  # confirmed closed, and say "nothing new" on an empty local inbox when it
+  # cannot know that (#2350 review). So this is checked and exits FIRST,
+  # before blocked/unsent are allowed to produce their own exit 3 -- the
+  # queued/blocked fact is still stated, inside the same exit-13 line,
+  # rather than lost.
+  if [ "$catch_up_still_owed" -eq 1 ]; then
+    local owed_detail="queued here: 0"
+    if [ -n "$blocked" ]; then
+      owed_detail="nothing was sent: $blocked"
+    elif [ -z "$unsent" ]; then
+      owed_detail="whether anything is still queued could not be read"
+    elif [ "$unsent" -gt 0 ] || [ "$more" = true ]; then
+      owed_detail="$unsent still queued for the next round trip"
+    fi
+    echo "Fetched team '$team': sent $sent, received $pulled message(s), $owed_detail -- the roster/read-position gap from before unlock is still owed." >&2
+    exit 13
+  fi
+  if [ -n "$blocked" ]; then
+    echo "agmsg: team '$team' fetched $pulled message(s); nothing was sent: $blocked" >&2
+    exit 3
+  fi
+  if [ -z "$unsent" ]; then
+    echo "agmsg: team '$team' fetched $pulled message(s); whether anything is still queued could not be read" >&2
+    exit 3
+  fi
+  if [ "$unsent" -gt 0 ] || [ "$more" = true ]; then
+    echo "agmsg: team '$team' fetched $pulled message(s); sent $sent, $unsent still queued for the next round trip" >&2
+    exit 3
+  fi
+  echo "Fetched team '$team': sent $sent, received $pulled message(s), queued here: 0."
 }
 
 # The explicit form of the same catch-up cmd_sync_start already runs
@@ -3836,6 +7078,8 @@ cmd_disconnect() {
     exit 1
   fi
 
+  rm -f "$(_remote_escrow_pending_file "$team")"
+  _remote_set_catch_up_owed "$team" 0 || true
   echo "Disconnected '$team'. Local sync state cleared; sends/reads continue locally."
 }
 
@@ -3870,7 +7114,7 @@ cmd_forget() {
   binding_revision_before="$(_remote_read_config_field "$cfg" '$.remote_binding.binding_revision')"
   if [ -z "$binding_revision_before" ] || [ "$binding_revision_before" = "null" ]; then
     escaped="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
-    updated="$(agmsg_sqlite_mem \
+    updated="$(_remote_sql \
       "SELECT json_set('$escaped', '\$.remote_binding.binding_revision', 1);")"
     agmsg_write_atomic "$cfg" "$updated"
     binding_revision_before=1
@@ -4002,6 +7246,7 @@ cmd_forget() {
   _remote_sync_engine_stop "$team"
   rm -f "$sync_config" \
     "$CONNECTION_ROOT/run/remote-sync.$team.log"
+  _remote_set_catch_up_owed "$team" 0 || true
   local other_cfg trust_referenced=0
   for other_cfg in "$TEAMS_DIR"/*/config.json; do
     [ -f "$other_cfg" ] || continue
@@ -4054,7 +7299,7 @@ _remote_snapshot_binding_for_update() {
     revision="$(_remote_read_config_field "$cfg" '$.remote_binding.binding_revision')"
     if [ -z "$revision" ] || [ "$revision" = "null" ]; then
       escaped="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
-      updated="$(agmsg_sqlite_mem \
+      updated="$(_remote_sql \
         "SELECT json_set('$escaped', '\$.remote_binding.binding_revision', 1);")"
       agmsg_write_atomic "$cfg" "$updated"
       revision=1
@@ -4095,16 +7340,22 @@ _remote_snapshot_binding_for_update() {
 # never meant to be permanent -- a port-forward, a tunnel, a machine that
 # later got a stable name (#718).
 cmd_set_endpoint() {
-  local endpoint="" team="" positional=()
+  local endpoint="" device_endpoint="" team="" positional=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
       --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
+      --device-endpoint) device_endpoint="${2:?--device-endpoint requires a value}"; shift 2 ;;
+      --device-endpoint=*) device_endpoint="${1#--device-endpoint=}"; shift ;;
       *) positional+=("$1"); shift ;;
     esac
   done
-  : "${endpoint:?Usage: remote.sh set-endpoint --endpoint <url> <team>}"
+  : "${endpoint:?Usage: remote.sh set-endpoint --endpoint <url> [--device-endpoint <url>] <team>}"
   endpoint="${endpoint%/}"
+  if [ -n "$device_endpoint" ]; then
+    _remote_validate_endpoint "$device_endpoint" || exit 1
+    device_endpoint="${device_endpoint%/}"
+  fi
   team="${positional[0]:-}"
   [ -n "$team" ] || { echo "agmsg: set-endpoint requires a team: remote.sh set-endpoint --endpoint <url> <team>" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
@@ -4188,7 +7439,7 @@ cmd_set_endpoint() {
   # and this write must refuse rather than overwrite that newer state -- the
   # adopt path rewrites the whole binding, disconnected_at:null included.
   _remote_adopt_registration "$team" "$cfg" "$endpoint" "$remote_team_id" \
-    "$binding_cipher" "$server_instance" "$binding_revision" || {
+    "$binding_cipher" "$server_instance" "$binding_revision" refuse "$device_endpoint" || {
     # A refusal writes nothing, so the binding is as it was: put the engine
     # back rather than leave a refused move to stop sync silently (#1512).
     if [ "$was_running" -eq 1 ]; then
@@ -4236,25 +7487,1065 @@ cmd_set_endpoint() {
   fi
 }
 
+# ---- device credential flow (accounts contract: device keys, nonce, signed token) ----
+
+# _remote_device_module <args...> runs the shared token module and prints its answer. The module
+# keeps the device keys, signs, and holds the token cache; nothing here reads those files.
+_remote_device_module() {
+  local mod="${AGMSG_DEVICE_TOKEN_MODULE:-$SCRIPT_DIR/internal/device-token.mjs}"
+  [ -f "$mod" ] || { echo "agmsg: the device credential module is missing from this install (${mod##*/}); update agmsg" >&2; return 1; }
+  AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$mod" "$@"
+}
+
+# _remote_device_flow_show <what> <uri> <complete-uri> <user-code> <resumed 0|1> <seconds left>
+# Prints the approval link (or address and code) and the wait line.
+_remote_device_flow_show() {
+  local what="$1" uri="$2" complete_uri="$3" user_code="$4" resumed="$5" expires="$6"
+  [ "$expires" -gt 0 ] 2>/dev/null || expires=60
+  # The server may prefill the code into a one-click link; use it only when its origin
+  # matches verification_uri's, so a server cannot point us at an address we never asked for.
+  # The code line stays printed either way: the fallback if the link is unusable, and the
+  # value the page shows to compare against, which the walk scripts also read.
+  if [ -n "$complete_uri" ] && [ "$(_remote_endpoint_origin "$complete_uri")" = "$(_remote_endpoint_origin "$uri")" ]; then
+    echo "To $what, open this link and approve (sign in as an owner or admin):" >&2
+    echo "  $complete_uri" >&2
+  else
+    echo "To $what, open this address, sign in as an owner or admin, and enter the code:" >&2
+    echo "  $uri" >&2
+  fi
+  echo "  code: $user_code" >&2
+  if [ "$resumed" -eq 1 ]; then
+    echo "(This is the request an earlier run opened; if you already approved it, this finishes now.)" >&2
+  fi
+  # --link-only returns right after this, so it does not say it is waiting.
+  [ "${REMOTE_DEVICE_LINK_ONLY:-0}" = 1 ] || echo "Waiting for approval (up to $(( (expires + 59) / 60 )) minutes)..." >&2
+}
+
+# _remote_device_flow <origin> <what> <body-file> -> sets REMOTE_DEVICE_ID and REMOTE_DEVICE_NONCE
+#
+# Opens an approval with the body already built (keys for a new device, or a signed grant request
+# for an existing one), shows the address and code, waits, and returns the device id and the
+# first nonce. The server sends no credential here: the token is bought afterwards with the
+# nonce, through the token module. Nothing local changes in this function.
+_remote_device_flow_run() {
+  local origin="${1%/}" what="$2" body="$3" allow_resume="${4:-0}" team_id="${5-}" machine="${6-}" rebuild="${7:-0}" out code doc err uri complete_uri user_code device_code interval expires deadline pollbody resumed=0 transient=0 last_transient="" rec="${REMOTE_DEVICE_GRANT_FILE:-}"
+  REMOTE_DEVICE_ID=""
+  REMOTE_DEVICE_NONCE=""
+  REMOTE_DEVICE_DATA_PLANE_URL=""
+  REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS=""
+  out="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-out.XXXXXX")"
+  pollbody="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-poll.XXXXXX")"
+  # A request the owner may already be approving: an earlier run of this same command was
+  # stopped while it waited. Its device code (a polling secret, never printed) is kept in a
+  # private record; a rerun polls that same grant first, so the owner's approval is not wasted.
+  if [ "$allow_resume" = 1 ] && [ -n "$rec" ] && [ -s "$rec" ]; then
+    local tag exp_at ivl dc uc u cu
+    { IFS= read -r tag; IFS= read -r exp_at; IFS= read -r ivl; IFS= read -r dc; IFS= read -r uc; IFS= read -r u; IFS= read -r cu; } < "$rec" || true
+    # The saved code is polled even when the clock says the first window is over: an approved grant
+    # may be collected well after the request's own 15 minutes, and only the server knows. A code a
+    # day past its end is dropped without asking.
+    if [ "$tag" = device-grant-v1 ] && [ -n "$dc" ] && [ -n "$uc" ] && [ -n "$u" ] && [[ "$exp_at" =~ ^[0-9]+$ ]] \
+       && [ $(( exp_at + 86400 )) -gt "$(date +%s)" ]; then
+      resumed=1
+      device_code="$dc"; user_code="$uc"; uri="$u"; complete_uri="$cu"; interval="$ivl"
+      case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
+      expires=$(( exp_at - $(date +%s) ))
+      # Past the first window: a new bound for this wait, in case the owner has not approved yet.
+      [ "$expires" -gt 0 ] || expires=900
+    else
+      echo "agmsg: the approval request an earlier run opened is no longer usable; asking for a new one." >&2
+      rm -f "$rec"
+    fi
+  fi
+  local rl_try=0 rl_wait rl_said=0
+  # Device resume (rc.11: an approved key set never needs a second approval), tried before
+  # asking for a new code at all -- only when there is no saved request to poll instead (the
+  # branch above) and this install's own records show no device id for this origin yet: a
+  # restored backup that kept the sign and age keys but lost run/device/device.json may still
+  # hold a key the owner already approved, through some other run entirely.
+  if [ "$resumed" -eq 0 ] && ! _remote_device_known_at "$origin"; then
+    if _remote_device_recover_by_proof "$origin"; then
+      # Resume already bought and cached the first token (the module's job, same as this
+      # function's own adopt step below): nothing more to exchange here.
+      rm -f "$out" "$pollbody"
+      return 0
+    fi
+    # An ambiguous match or a persistent rate limit is a stop here too, not a silent
+    # fallback to a new approval code.
+    if [ "$REMOTE_DEVICE_RECOVER_FALLBACK" -eq 0 ]; then
+      rm -f "$out" "$pollbody"
+      return 1
+    fi
+  fi
+  if [ "$resumed" -eq 0 ]; then
+    local reused_try=0
+    while :; do
+      code="$(_remote_http_json_call POST "$origin/v1/device/code" "$body" "$out")" || code="000"
+      if [ "$code" = "429" ]; then
+        # Rate limited: ask again after the server's wait instead of ending the approval. When the
+        # wait is longer than this command's own bound, or after a few asks, say so and stop;
+        # nothing has changed.
+        rl_try=$((rl_try + 1))
+        rl_wait="$(_remote_rate_limit_wait "$out" "$rl_try")"
+        if [ "$rl_try" -ge "$_REMOTE_RATE_LIMIT_TRIES" ] || [ "$rl_wait" -gt 60 ]; then
+          echo "agmsg: rate limited by the server, retry after ${rl_wait} seconds: no approval was opened, and nothing was changed." >&2
+          break
+        fi
+        echo "agmsg: the server asked this machine to slow down; asking again in ${rl_wait} seconds." >&2
+        sleep "$rl_wait"
+        # The key proof's issued_at is checked against the clock, not just signed once: a body
+        # built before the wait would be stale by the time it is sent again, so it is rebuilt
+        # fresh (strictly later issued_at, new key_proof) rather than resent as-is (rc.12). A
+        # rebuild that fails ends the one-shot here: posting the old body again would risk a
+        # second request the server already saw once (key_proof_reused) or a stale one it never
+        # would have accepted.
+        if [ "$rebuild" = 1 ]; then
+          _remote_device_rebuild_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$out" "$pollbody"; return 1; }
+        fi
+        continue
+      fi
+      if [ "$rebuild" = 1 ] && [ "$code" = "400" ] \
+         && [ "$(_remote_device_field "$(cat "$out")" '$.error')" = "key_proof_reused" ] && [ "$reused_try" -eq 0 ]; then
+        # The server accepts each (sign key, issued_at) proof once: this body's answer was
+        # already consumed by a request whose own answer this run never saw (lost on the wire,
+        # or a previous run of this same command). One fresh signature, one more try; a second
+        # key_proof_reused past that is a real stated error, not a request kept forever.
+        reused_try=1
+        _remote_device_rebuild_body "$origin" "$team_id" "$machine" "$body" || { rm -f "$out" "$pollbody"; return 1; }
+        continue
+      fi
+      break
+    done
+    # Read by a caller (reapprove, grant-add) that wants to tell "this address does
+    # not serve device routes at all" apart from a real refusal on a route it does
+    # serve -- without a second request, and correct whatever a stale health
+    # listing says (agmsg cloud's sync host lists device-approval for older
+    # clients even though it does not serve it).
+    REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS="$code"
+    if [ "$code" != "200" ]; then
+      err="$(_remote_device_field "$(cat "$out")" '$.error')"
+      _remote_say_server_message "$(cat "$out" 2>/dev/null || true)"
+      rm -f "$out" "$pollbody"
+      case "$err" in
+        device_keys_required) echo "agmsg: this server asks for device keys, which this agmsg does not send; update agmsg and run the command again. Nothing was changed" >&2 ;;
+        key_proof_reused) echo "agmsg: the server saw this request twice; run the command again" >&2 ;;
+        *) echo "agmsg: the server did not open an approval (HTTP $code${err:+, $err}); nothing was changed" >&2 ;;
+      esac
+      return 1
+    fi
+    doc="$(cat "$out")"
+    device_code="$(_remote_device_field "$doc" '$.device_code')"
+    user_code="$(_remote_device_field "$doc" '$.user_code')"
+    uri="$(_remote_device_field "$doc" '$.verification_uri')"
+    complete_uri="$(_remote_device_field "$doc" '$.verification_uri_complete')"
+    interval="$(_remote_device_field "$doc" '$.interval')"
+    expires="$(_remote_device_field "$doc" '$.expires_in')"
+    case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
+    case "$expires" in ''|*[!0-9]*) expires=900 ;; esac
+    if [ -z "$device_code" ] || [ -z "$user_code" ] || [ -z "$uri" ]; then
+      rm -f "$out" "$pollbody"
+      echo "agmsg: the server's approval answer was incomplete; nothing was changed" >&2
+      return 1
+    fi
+    # Kept so that a rerun after this process is stopped polls the same grant. 0600; the device
+    # code is a polling secret and is never printed. A record that cannot be written is said once.
+    if [ -n "$rec" ]; then
+      mkdir -p "$CRED_ROOT" 2>/dev/null
+      if ! ( umask 077; printf 'device-grant-v1\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$(( $(date +%s) + expires ))" "$interval" "$device_code" "$user_code" "$uri" "$complete_uri" "$what" "${REMOTE_RERUN_LINE:-}" > "$rec.tmp.$$" ) 2>/dev/null \
+         || ! mv -f "$rec.tmp.$$" "$rec" 2>/dev/null; then
+        rm -f "$rec.tmp.$$" 2>/dev/null
+        echo "agmsg: the approval request could not be saved, so stopping this command before the owner approves would waste the request." >&2
+      fi
+    fi
+  fi
+  # A saved request is polled once before its link is shown: a link that has expired or was denied
+  # is never printed, so the user only sees the new one the caller asks for next.
+  local shown=0
+  if [ "$resumed" -eq 0 ]; then
+    _remote_device_flow_show "$what" "$uri" "$complete_uri" "$user_code" 0 "$expires"
+    shown=1
+  fi
+  printf '{"device_code":"%s","client_id":"%s"}' "$device_code" "$_REMOTE_DEVICE_CLIENT_ID" > "$pollbody"
+  deadline=$(( $(date +%s) + expires ))
+  while :; do
+    code="$(_remote_http_json_call POST "$origin/v1/device/token" "$pollbody" "$out")" || code="000"
+    doc="$(cat "$out" 2>/dev/null || true)"
+    if [ "$code" = "200" ]; then
+      [ "$shown" -eq 1 ] || echo "agmsg: the request an earlier run opened was approved; finishing." >&2
+      break
+    fi
+    err="$(_remote_device_field "$doc" '$.error')"
+    if [ "$code" = "429" ]; then
+      # Rate limited while waiting: the approval is still open, so this is a longer pause and not an
+      # end. The server's wait is a minimum for the next poll; without one the poll interval stands.
+      rl_wait="$(_remote_device_field "$doc" '$.retry_after_s')"
+      case "$rl_wait" in ''|*[!0-9]*) rl_wait=0 ;; esac
+      [ "${#rl_wait}" -le 4 ] || rl_wait=3600
+      [ "$rl_wait" -le "$interval" ] || interval="$rl_wait"
+      if [ "$rl_said" -eq 0 ]; then
+        rl_said=1
+        echo "agmsg: the server asked this machine to slow down; still waiting for the approval." >&2
+      fi
+      err="authorization_pending"
+    fi
+    case "$err" in
+      authorization_pending) : ;;
+      slow_down)
+        interval="$(_remote_device_field "$doc" '$.interval')"
+        case "$interval" in ''|*[!0-9]*) interval=10 ;; esac ;;
+      access_denied)
+        rm -f "$out" "$pollbody"
+        if [ "$resumed" -eq 1 ]; then
+          echo "agmsg: the approval request an earlier run opened was denied; asking for a new one." >&2; return 3
+        fi
+        echo "agmsg: the approval was denied; nothing was changed" >&2; return 1 ;;
+      machine_exists)
+        rm -f "$out" "$pollbody"
+        echo "agmsg: a device with this name is already connected on that server; nothing was changed." >&2
+        echo "agmsg: run the command again with --machine-name <another name> for this machine." >&2
+        return 1 ;;
+      expired_token)
+        rm -f "$out" "$pollbody"
+        if [ "$resumed" -eq 1 ]; then
+          echo "agmsg: the approval request an earlier run opened expired; asking for a new one." >&2; return 3
+        fi
+        echo "agmsg: the approval expired; run the command again for a new code. Nothing was changed" >&2; return 1 ;;
+      *)
+        # On a resumed poll only a definitive refusal ends the saved request: a JSON error answer on a 4xx
+        # (other than 429). A 429, a 5xx, a body that is not JSON, or no answer at all says nothing about
+        # the grant: it is kept and asked again, more slowly.
+        if [ "$resumed" -eq 1 ]; then
+          case "$code" in
+            429) transient=1 ;;
+            4??) if [ -n "$err" ]; then transient=0; else transient=1; fi ;;
+            *) transient=1 ;;
+          esac
+          if [ "$transient" -eq 1 ]; then
+            last_transient="${code:-000}"
+            [ "$interval" -ge 30 ] || interval=$(( interval * 2 > 30 ? 30 : interval * 2 ))
+            [ "$interval" -gt 0 ] || interval=5
+          else
+            rm -f "$out" "$pollbody"
+            # A grant that was approved but already consumed (or is gone) cannot be collected again. A server
+            # route that gives the device id back on proof of possession of this machine's keys belongs here:
+            # when _remote_device_recover_by_proof answers, the approval is not asked for again.
+            if _remote_device_recover_by_proof "$origin" "$device_code"; then
+              return 0
+            fi
+            if [ "$REMOTE_DEVICE_RECOVER_FALLBACK" -eq 0 ]; then
+              # The stop was already stated by _remote_device_recover_by_proof itself
+              # (an organization it will not guess, or a persistent 429/5xx/network):
+              # never a new approval here, which would only waste the owner's attention.
+              # The saved request is kept: it may still settle (the rate limit clears, or
+              # the server comes to list one less organization) without asking again.
+              REMOTE_DEVICE_KEEP_GRANT=1
+              return 1
+            fi
+            echo "agmsg: the approval request an earlier run opened can no longer be used (HTTP $code${err:+, $err}); asking for a new one." >&2
+            return 3
+          fi
+        elif [ "$code" != "000" ]; then
+          _remote_say_server_message "$doc"
+          rm -f "$out" "$pollbody"
+          echo "agmsg: the server refused the approval (HTTP $code${err:+, $err}); nothing was changed" >&2
+          return 1
+        fi ;;
+    esac
+    if [ "$shown" -eq 0 ]; then
+      _remote_device_flow_show "$what" "$uri" "$complete_uri" "$user_code" 1 "$(( deadline - $(date +%s) ))"
+      shown=1
+    fi
+    # `reapprove --link-only` (REMOTE_DEVICE_LINK_ONLY=1): the request is open and its link has been
+    # shown; stop here and keep the saved request, so the same command without the option polls this
+    # very grant and finishes it. Reached only when the answer was still pending (an approved or
+    # refused grant left the loop above), and only the one caller sets the variable.
+    if [ "${REMOTE_DEVICE_LINK_ONLY:-0}" = 1 ]; then
+      rm -f "$out" "$pollbody"
+      REMOTE_DEVICE_KEEP_GRANT=1
+      return 4
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      rm -f "$out" "$pollbody"
+      if [ "$resumed" -eq 1 ] && [ -n "$last_transient" ] && [ "$err" != authorization_pending ]; then
+        # The server could not be reached for an answer in time: nothing is known about the grant, so
+        # the saved request stays and the same line, run again, polls it.
+        REMOTE_DEVICE_KEEP_GRANT=1
+        echo "agmsg: the server did not answer about the earlier approval request in time (last answer: HTTP $last_transient); the request is kept. Run the same line again. Nothing was changed" >&2
+        return 1
+      fi
+      echo "agmsg: no approval before the code expired; run the command again. Nothing was changed" >&2
+      return 1
+    fi
+    sleep "$interval"
+  done
+  REMOTE_DEVICE_ID="$(_remote_device_field "$doc" '$.device_id')"
+  REMOTE_DEVICE_NONCE="$(_remote_device_field "$doc" '$.nonce')"
+  REMOTE_DEVICE_ORG="$(_remote_device_field "$doc" '$.org_id')"
+  [ "$REMOTE_DEVICE_ORG" != null ] || REMOTE_DEVICE_ORG=""
+  # Agmsg cloud's api/sync host split: data calls move to this origin when the server
+  # names one and it is exactly an https origin (no path/query/userinfo) -- anything
+  # else is not a partial match, it is not used, and device code/token/approval stay
+  # on the endpoint given.
+  local data_plane_url
+  data_plane_url="$(_remote_device_field "$doc" '$.data_plane_url')"
+  if [ -n "$data_plane_url" ] && _remote_valid_data_plane_url "$data_plane_url"; then
+    REMOTE_DEVICE_DATA_PLANE_URL="$data_plane_url"
+  fi
+  # The team the owner chose (or allowed), when the server names exactly one: a pull by name then
+  # needs no lookup. Several, or none, leave the lookup / --team-id path as it was.
+  local poll_team poll_second
+  poll_team="$(_remote_device_field "$doc" '$.team_ids[0]')"
+  poll_second="$(_remote_device_field "$doc" '$.team_ids[1]')"
+  REMOTE_DEVICE_TEAM_ID=""
+  if [ -n "$poll_team" ] && [ -z "$poll_second" ] && [ "${#poll_team}" -eq 36 ]; then
+    case "$poll_team" in *[!0-9A-Fa-f-]*) ;; *) REMOTE_DEVICE_TEAM_ID="$poll_team" ;; esac
+  fi
+  rm -f "$out" "$pollbody"
+  if [ -z "$REMOTE_DEVICE_ID" ] || [ -z "$REMOTE_DEVICE_NONCE" ]; then
+    echo "agmsg: the server approved but sent no device id; nothing was changed" >&2
+    return 1
+  fi
+}
+
+# _remote_device_hint_data_origin <origin> -> the data origin of a local team already bound
+# through this exact control origin, if there is exactly one such team on disk; printed and 0,
+# or 1 and nothing printed. One pass over local team configs (no network): used only to tell
+# device-resume which organization this install already had, never to pick one it never had.
+_remote_device_hint_data_origin() {
+  local origin="${1%/}" node out
+  node="$(agmsg_resolve_node)" || return 1
+  # One process reading every local team's config directly (no sqlite, no jq): the set of
+  # teams is normally small and this runs once per recovery attempt, never on a tick.
+  out="$("$node" -e '
+    const fs = require("fs"), path = require("path");
+    const [teamsDir, origin] = process.argv.slice(1);
+    let found = null, entries = [];
+    try { entries = fs.readdirSync(teamsDir); } catch { entries = []; }
+    for (const name of entries) {
+      let cfg;
+      try { cfg = JSON.parse(fs.readFileSync(path.join(teamsDir, name, "config.json"), "utf8")); } catch { continue; }
+      const rb = cfg && cfg.remote_binding;
+      if (!rb || typeof rb.endpoint !== "string" || !rb.endpoint) continue;
+      const ep = rb.endpoint.replace(/\/$/u, "");
+      const control = (typeof rb.device_endpoint === "string" && rb.device_endpoint ? rb.device_endpoint : ep).replace(/\/$/u, "");
+      if (control !== origin) continue;
+      if (found !== null && found !== ep) process.exit(1);
+      found = ep;
+    }
+    if (found === null) process.exit(1);
+    process.stdout.write(found);
+  ' "$TEAMS_DIR" "$origin" 2>/dev/null)" || return 1
+  printf '%s' "$out"
+}
+
+# _remote_device_recover_by_proof <origin> <device-code> -> 0 when the device id (and a first
+# nonce) were recovered by proving possession of this machine's two device keys, with
+# REMOTE_DEVICE_ID / REMOTE_DEVICE_NONCE set (REMOTE_DEVICE_NONCE empty: the caller's adopt buys
+# its own nonce). 1 otherwise. REMOTE_DEVICE_RECOVER_FALLBACK then tells the caller whether to ask
+# for a new approval (1: no row answers to these keys, or the server does not offer the feature --
+# the same as a plain 404 always was) or to stop instead (0: a saved organization's row was not
+# among the answer -- never picked from a different organization, automatically; no saved hint and
+# any answer, even a single one -- never picked silently with nothing this install already had; or
+# the server kept answering 429/5xx/network past this one call's own bound -- never turned into a
+# new, needless approval).
+REMOTE_DEVICE_RECOVER_FALLBACK=1
+_remote_device_recover_by_proof() {
+  local origin="${1%/}" node doc status orgs hint args
+  REMOTE_DEVICE_RECOVER_FALLBACK=1
+  _remote_server_lists_feature "$origin" device-resume || return 1
+  node="$(agmsg_resolve_node)" || return 1
+  args=(resume "$origin")
+  if [ -n "${REMOTE_DEVICE_RESUME_ORG:-}" ]; then
+    args+=(--org "$REMOTE_DEVICE_RESUME_ORG")
+  else
+    hint="$(_remote_device_hint_data_origin "$origin" 2>/dev/null)" || hint=""
+    [ -n "$hint" ] && args+=(--data-origin "$hint")
+  fi
+  if doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$node" "$(_remote_device_token_module)" "${args[@]}" 2>/dev/null)"; then
+    REMOTE_DEVICE_ID="$(_remote_device_field "$doc" '$.device_id')"
+    REMOTE_DEVICE_NONCE=""
+    REMOTE_DEVICE_DATA_PLANE_URL=""
+    local dp org
+    dp="$(_remote_device_field "$doc" '$.data_origin')"
+    if [ -n "$dp" ] && [ "$dp" != null ] && _remote_valid_data_plane_url "$dp"; then
+      REMOTE_DEVICE_DATA_PLANE_URL="$dp"
+    fi
+    [ -n "$REMOTE_DEVICE_ID" ] || return 1
+    # The answer is used as it is (rc.12): one organization, or the saved one breaking a tie among
+    # several. Either way nothing was guessed, but the owner never asked for this one by hand, so
+    # it is named rather than joined silently.
+    org="$(_remote_device_field "$doc" '$.org_id')"
+    [ -z "$org" ] || [ "$org" = null ] || echo "agmsg: this machine was already approved in organization '$org'; using it." >&2
+    return 0
+  fi
+  status="$(_remote_device_field "$doc" '$.status')"
+  case "$status" in
+    ''|not_found) REMOTE_DEVICE_RECOVER_FALLBACK=1 ;;
+    ambiguous)
+      REMOTE_DEVICE_RECOVER_FALLBACK=0
+      orgs="$(_remote_device_field "$doc" '$.orgs')"
+      echo "agmsg: this machine's device key is already approved in more than one organization on that server, and agmsg will not guess which one is yours (organizations: ${orgs:-unknown}). Run the same line again with --org <org> naming the right one, or remove the machine from the organization that is not yours. Nothing was changed." >&2 ;;
+    rate_limited)
+      REMOTE_DEVICE_RECOVER_FALLBACK=0
+      echo "agmsg: the server is rate-limiting this machine's approval recovery; run the same command again shortly. Nothing was changed" >&2 ;;
+    *)
+      REMOTE_DEVICE_RECOVER_FALLBACK=0
+      echo "agmsg: could not recover this machine's earlier approval ($status); run the same command again shortly. Nothing was changed" >&2 ;;
+  esac
+  return 1
+}
+
+# _remote_device_flow <origin> <what> <body-file> [<team_id> <machine>]: _remote_device_flow_run
+# with the request kept between runs. The record is keyed by the server and by who asks for what
+# (see below), so another request never reuses it. It stays only when this
+# process is stopped while it waits; every way the flow ends removes it. A request the server no
+# longer accepts (expired, denied, refused) is said and replaced by a new one, once.
+#
+# <team_id> and <machine>, when given, mark <body-file> as a fresh-device code body built by
+# _remote_device_new_body (key proof included): a re-post after a 429 or a key_proof_reused signs
+# a new one rather than resending the same issued_at (rc.12). grant-add's body carries no key
+# proof and is resent as-is, so it calls this with 3 arguments.
+_remote_device_flow() {
+  local origin="${1%/}" body="$3" team_id="${4-}" machine="${5-}" rebuild=0 k1 k2 rc=0 doc
+  [ $# -ge 5 ] && rebuild=1
+  # Keyed by the server and by who is asking for what: this machine's two public device keys and
+  # the team asked for. Not by the machine's label or the markers, which a rebuilt computer
+  # (another host name) would change without changing the request.
+  doc="$(cat "$body" 2>/dev/null)"
+  k1="$(printf '%s' "$origin" | agmsg_sha1)"
+  k2="$(printf '%s|%s|%s|%s' "$(_remote_device_field "$doc" '$.device_recipient')" "$(_remote_device_field "$doc" '$.device_sign_key')" \
+        "$(_remote_device_field "$doc" '$.device_id')" "$(_remote_device_field "$doc" '$.team_ids[0]')" | agmsg_sha1)"
+  REMOTE_DEVICE_GRANT_FILE="$CRED_ROOT/device-grant.${k1:0:12}${k2:0:12}"
+  REMOTE_DEVICE_KEEP_GRANT=0
+  _remote_device_flow_run "$1" "$2" "$3" 1 "$team_id" "$machine" "$rebuild" || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    rm -f "$REMOTE_DEVICE_GRANT_FILE"
+    rc=0
+    _remote_device_flow_run "$1" "$2" "$3" 0 "$team_id" "$machine" "$rebuild" || rc=$?
+  fi
+  [ "$REMOTE_DEVICE_KEEP_GRANT" = 1 ] || rm -f "$REMOTE_DEVICE_GRANT_FILE"
+  REMOTE_DEVICE_GRANT_FILE=""
+  return "$rc"
+}
+
+# _remote_host_line -> the one host answer (terminal-record.sh identify --write), printed once per
+# run on stderr before an approval body is built, so the env markers and anchor in the body come
+# from the same answer the line shows. It reads and writes the record of the store the body is
+# built from (CONNECTION_ROOT, which AGMSG_SYNC_CONNECTION_DIR may move), and tells the body
+# builder that store is already done. Best effort: an identification that fails says plain.
+_REMOTE_HOST_LINE_SAID=0
+_remote_host_line() {
+  [ "$_REMOTE_HOST_LINE_SAID" -eq 0 ] || return 0
+  _REMOTE_HOST_LINE_SAID=1
+  echo "agmsg: $(SKILL_DIR="$CONNECTION_ROOT" bash "$SCRIPT_DIR/terminal-record.sh" identify --write 2>/dev/null || echo "host: plain (could not be identified)")" >&2
+  export AGMSG_HOST_RECONCILED="$CONNECTION_ROOT"
+}
+
+# _remote_device_new_body <origin> <team-id> <machine> <body-file> [<issued-at-after>] -> the
+# device/code body for a new device: this install's two public device keys, the machine label,
+# the team asked for and the environment markers. Only public keys are in it. The markers go only
+# to a server that lists "env-markers" (an older one refuses a field it does not know), and then
+# even when none matched (an empty array): a missing field reads as a pre-1.10 client that is
+# always-on (#2124).
+#
+# <issued-at-after>, when given, is the key proof's issued_at from a body this same device/code
+# request already sent once (a 429 or a key_proof_reused on it): the new body's issued_at is
+# forced strictly past it, never the clock's own second alone, so a re-sign within the same wall
+# clock second cannot reproduce the refused request's exact signature (rc.12).
+_remote_device_new_body() {
+  local origin="$1" team_id="$2" machine="$3" body="$4" issued_at_after="${5:-}" args
+  # One builder for this body (device-token.mjs code-body), shared with the agmsg
+  # cloud CLI: env markers and the install anchor are added only when the server
+  # lists env-markers / machine-anchor. The feature list read here (one /v1/health
+  # call, cached per origin) is passed in, so the module does not read it again.
+  # A server whose health cannot be read gets a body with neither, as before.
+  local features=""
+  _remote_server_lists_feature "$origin" env-markers >/dev/null || true
+  [ "$_REMOTE_HEALTH_OK" -eq 1 ] && features="${_REMOTE_HEALTH_FEATURES# }"
+  # Keys kept in a key file are made (or found, never replaced), written and read back BEFORE the
+  # request body is built, so an approval always binds a key that is already on disk.
+  if [ -n "${AGMSG_KEY_FILE:-}" ]; then
+    local kf_err
+    kf_err="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE" 2>&1 >/dev/null </dev/null)" || {
+      echo "${kf_err:-agmsg: the key file could not be made or read}; nothing was asked of the server" >&2; return 1; }
+  fi
+  args=(code-body "$origin" --machine "$machine" --features "$features")
+  # The module checks the name after NFC, with the server's own rule, and refuses with a stated
+  # line; an empty --agent-name= is passed on so it is refused too, never taken as "not given".
+  [ "$REMOTE_DEVICE_AGENT_NAME_SET" -eq 1 ] && args+=("--agent=$REMOTE_DEVICE_AGENT_NAME")
+  [ -n "$team_id" ] && args+=(--team "$team_id")
+  # Said only for a team connected with --e2ee; the server keeps it and refuses a server-held epoch later.
+  [ "$REMOTE_DEVICE_E2EE" -eq 1 ] && args+=(--e2ee)
+  [[ "$issued_at_after" =~ ^[0-9]+$ ]] && args+=(--issued-at-after "$issued_at_after")
+  # Exit 3 is a refused --agent-name, already stated by the module; passed on so the caller adds
+  # no second line.
+  _remote_device_module "${args[@]}" > "$body" || return $?
+}
+
+# _remote_device_rebuild_body <origin> <team-id> <machine> <body-file> -> re-signs <body-file> in
+# place with a fresh, strictly-later issued_at (read from the body already there) before a 429 or
+# a key_proof_reused is asked again. On any failure (the module crashes, the write fails) <body-
+# file> is left exactly as it was and this returns 1: the caller must end the one-shot without
+# posting it again, never fall back to resending a body that may already be stale or reused.
+_remote_device_rebuild_body() {
+  local origin="$1" team_id="$2" machine="$3" body="$4" prev issued_at_after=""
+  prev="$(_remote_device_field "$(cat "$body" 2>/dev/null)" '$.issued_at')"
+  [[ "$prev" =~ ^[0-9]+$ ]] && issued_at_after="$prev"
+  if ! _remote_device_new_body "$origin" "$team_id" "$machine" "$body.rebuild" "$issued_at_after"; then
+    rm -f "$body.rebuild"
+    echo "agmsg: could not sign a fresh request; nothing more was sent" >&2
+    return 1
+  fi
+  mv -f "$body.rebuild" "$body"
+}
+
+# _remote_device_adopt <origin> -> stores the approved device and buys its first token.
+# The module's answer is a state word; a refusal is stated, never retried here.
+_remote_device_adopt() {
+  local origin="$1" team="$2" state
+  if state="$(_remote_device_module adopt "$origin" "$REMOTE_DEVICE_ID" "$REMOTE_DEVICE_NONCE" 2>/dev/null)"; then
+    # Keys kept in a key file: the organization the server named is recorded in it now, the one
+    # write at approval. A failure is said and does not undo the approval.
+    if [ -n "${AGMSG_KEY_FILE:-}" ] && [ -n "$REMOTE_DEVICE_ORG" ] && [ -n "$REMOTE_DEVICE_AGENT_NAME" ]; then
+      local ns_err
+      ns_err="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" set-namespace "$AGMSG_KEY_FILE" \
+        --org "$REMOTE_DEVICE_ORG" --agent "$REMOTE_DEVICE_AGENT_NAME" 2>&1 >/dev/null </dev/null)" \
+        || echo "agmsg: approved, but ${ns_err#agmsg: }. To finish saving this approval in the key file, run: $(agmsg_shq "$(agmsg_resolve_node)") $(agmsg_shq "$SCRIPT_DIR/internal/key-file-cli.mjs") set-namespace $(agmsg_shq "$AGMSG_KEY_FILE") --org $(agmsg_shq "$REMOTE_DEVICE_ORG") --agent $(agmsg_shq "$REMOTE_DEVICE_AGENT_NAME")" >&2
+    fi
+    # A refusal the engine recorded under the old credential says nothing about the new one, and
+    # status would keep printing it until an engine cycle succeeds. The approval is done and stays
+    # done either way; a record that cannot be removed is said, with the path to remove by hand.
+    local refusal_file
+    refusal_file="$(_remote_sync_engine_refusal "$team")"
+    if ! rm -f "$refusal_file" 2>/dev/null; then
+      echo "agmsg: the new credential is stored, but the old refusal record for team '$team' could not be removed, so status may still show it until a sync cycle succeeds. Look at $(agmsg_shq "$refusal_file"): if it is the refusal file, fix its permissions and remove it; if it is something else, move it aside and run this command again" >&2
+    fi
+    return 0
+  fi
+  case "$state" in
+    '') echo "agmsg: the approved device could not be stored; run the command again" >&2 ;;
+    *) echo "agmsg: $(_remote_credential_say "$state" "$team" "$origin" || echo "the server refused the new credential ($state)")" >&2 ;;
+  esac
+  return 1
+}
+
+# remote.sh reapprove <team> [--machine-name <name>] [--agent-name <name>]
+#
+# Runs the device approval again and replaces only the credential. The team binding, its
+# cursors, the unsent messages, read state and installed keys stay as they are. The binding
+# keeps the server's address only (no secret path), so an address an older version stored with
+# a path is cut back to the server's own address afterwards.
+# _remote_legacy_cloud_device_origin <endpoint> -> the approval (device) origin for a team bound by
+# an agmsg 1.9 cloud address (https://sync.<domain>/t/<secret>), or nothing. That address names the
+# sync host only; 1.10 approves at the API host. In order: the agmsg cloud CLI's own record of the
+# address (its credentials file names the API origin it was issued by), then the sync. -> api. rule
+# for agmsg cloud's own host names only (sync.agmsg.cloud, sync.<env>.agmsg.cloud). Prints nothing for any other address (OSS: the same origin).
+_remote_legacy_cloud_device_origin() {
+  local endpoint="$1" path host origin cred found=""
+  case "$endpoint" in *://*/t/?*) ;; *) return 0 ;; esac
+  cred="${AGMSG_CLOUD_HOME:-$HOME/.agmsg-cloud}/credentials.json"
+  if [ -f "$cred" ] && command -v python3 >/dev/null 2>&1; then
+    found="$(python3 - "$cred" "$endpoint" <<'PY' 2>/dev/null
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+want = sys.argv[2].rstrip("/")
+for entry in (doc.get("credentials") or {}).values():
+    if isinstance(entry, dict) and str(entry.get("capabilityUrl", "")).rstrip("/") == want:
+        ep = entry.get("endpoint")
+        if isinstance(ep, str) and ep.startswith(("https://", "http://")):
+            print(ep.rstrip("/"))
+        break
+PY
+)"
+  fi
+  if [ -n "$found" ]; then printf '%s\n' "$(_remote_endpoint_origin "$found")"; return 0; fi
+  origin="$(_remote_endpoint_origin "$endpoint")"
+  host="${origin#*://}"
+  # Only agmsg cloud's own names: a self-hosted server that happens to be called sync.<anything>
+  # keeps its single origin (the caller falls back to the team's own server).
+  case "$host" in
+    sync.agmsg.cloud|sync.*.agmsg.cloud) printf '%s://api.%s\n' "${origin%%://*}" "${host#sync.}" ;;
+  esac
+}
+
+# _remote_reapprove_all [options] -> reapprove every live binding of this install that needs it: a
+# team still bound by an agmsg 1.9 cloud address (`https://sync.<domain>/t/<secret>`), or one whose
+# approval at its server was refused (revoked, expired, replaced). Teams run one after another, so
+# the first one of a server opens the approval and every later one of that server reuses it.
+_remote_reapprove_all() {
+  local cfgf team endpoint connected disconnected need n=0 failed=0
+  local -a failed_teams=()
+  for cfgf in "$TEAMS_DIR"/*/config.json; do
+    [ -f "$cfgf" ] || continue
+    team="${cfgf%/config.json}"; team="${team##*/}"
+    agmsg_validate_team_name "$team" 2>/dev/null || continue
+    endpoint="$(_remote_read_config_field "$cfgf" '$.remote_binding.endpoint')"
+    connected="$(_remote_read_config_field "$cfgf" '$.remote_binding.connected_at')"
+    disconnected="$(_remote_read_config_field "$cfgf" '$.remote_binding.disconnected_at')"
+    case "$endpoint" in ''|null) continue ;; esac
+    case "$connected" in ''|null) continue ;; esac
+    case "$disconnected" in ''|null) : ;; *) continue ;; esac
+    need=0
+    case "$endpoint" in */t/*) need=1 ;; esac
+    if [ "$need" -eq 0 ] && _remote_device_meta_present; then
+      _remote_reapprove_all_check "$cfgf" "$endpoint"
+      case "$_REMOTE_ALL_CHECK" in
+        ok) continue ;;
+        need) need=1 ;;
+        *)
+          echo "== team '$team'"
+          echo "agmsg: could not check whether team '$team' needs approving again (${_REMOTE_ALL_CHECK#unknown:}); nothing was changed for it." >&2
+          failed=$((failed + 1)); failed_teams+=("$team"); n=$((n + 1))
+          continue ;;
+      esac
+    fi
+    [ "$need" -eq 1 ] || continue
+    n=$((n + 1))
+    echo "== team '$team'"
+    if ! bash "$SCRIPT_DIR/remote.sh" reapprove "$@" "$team"; then
+      failed=$((failed + 1)); failed_teams+=("$team")
+    fi
+  done
+  if [ "$n" -eq 0 ]; then
+    echo "No team of this install needs approving again."
+    return 0
+  fi
+  if [ "$failed" -gt 0 ]; then
+    echo "agmsg: not approved again: ${failed_teams[*]}. Run remote.sh reapprove <team> for each to see why." >&2
+    return 1
+  fi
+  echo "Every team that needed it is approved again ($n)."
+}
+
+# _remote_reapprove_team_present <data-origin> <team-id> [<team-mode>] -> 1 only when the server says the team is
+# not there for this machine (404 not_found or 403 other_tenant on its member list); any other
+# answer, a failure to ask included, is 0, so a passing outage never reads as a deleted team.
+_remote_reapprove_team_present() {
+  local resp code rc=0 team_mode="${3:-}"
+  resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-team.XXXXXX")"
+  code="$(_remote_http_get_json_retrying "${1%/}/v1/members" "$2" "$resp" "$team_mode" 2>/dev/null)" || code="000"
+  if { [ "$code" = 404 ] && grep -q 'not_found' "$resp" 2>/dev/null; } ||
+     { [ "$code" = 403 ] && grep -q 'other_tenant' "$resp" 2>/dev/null; }; then
+    rc=1
+  fi
+  rm -f "$resp"
+  return "$rc"
+}
+
+# _remote_reapprove_all_check <config-file> <endpoint> -> sets _REMOTE_ALL_CHECK to ok, need, or
+# unknown:<why>. One authenticated read of the team's member list at its data origin asks the
+# server, not this machine's records: a cached token that is still valid says nothing about a
+# machine removed since (an organization reset leaves exactly that). A 401 there exchanges the
+# token once (_remote_http_get_json_retrying), and the exchange records the refusal, which the
+# info read then reports, at the data origin where it was recorded. A team this device cannot
+# reach (404 not_found, 403 other_tenant) needs an approval too; reapprove says why first.
+_REMOTE_ALL_CHECK=""
+_remote_reapprove_all_check() {
+  local cfgf="$1" endpoint="$2" team_id data resp code err refusal state team_mode
+  _REMOTE_ALL_CHECK="unknown:no team id on record"
+  team_id="$(_remote_read_config_field "$cfgf" '$.remote_binding.remote_team_id')"
+  case "$team_id" in ''|null) return 0 ;; esac
+  team_mode="$(_remote_team_mode_of "$cfgf")"
+  data="$(_remote_endpoint_origin "$endpoint")"
+  resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all.XXXXXX")"
+  err="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all-err.XXXXXX")"
+  refusal="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all-refusal.XXXXXX")"
+  code="$(_REMOTE_AUTH_REFUSAL_FILE="$refusal" _remote_http_get_json_retrying "$data/v1/members" "$team_id" "$resp" "$team_mode" 2>"$err")" || code="000"
+  if [ "$code" = 200 ]; then rm -f "$resp" "$err" "$refusal"; _REMOTE_ALL_CHECK=ok; return 0; fi
+  # Only a refusal of this read's credential, returned by the token module just now, marks the team:
+  # a refusal recorded earlier, an unreachable or failing token exchange, an outage, a 5xx or a 429
+  # never starts an approval.
+  state="$(head -n 1 "$refusal" 2>/dev/null || true)"
+  case "$state" in
+    device_revoked|device_expired|device_replaced|grant_missing|unauthenticated|audience_mismatch) _REMOTE_ALL_CHECK=need ;;
+    *)
+      if { [ "$code" = 404 ] && grep -q 'not_found' "$resp" 2>/dev/null; } ||
+         { [ "$code" = 403 ] && grep -q 'other_tenant' "$resp" 2>/dev/null; }; then
+        _REMOTE_ALL_CHECK=need
+      elif [ "$code" = 000 ] && [ -s "$err" ]; then
+        _REMOTE_ALL_CHECK="unknown:$(head -n 1 "$err" | sed 's/^agmsg: //')"
+      else
+        _REMOTE_ALL_CHECK="unknown:the server answered HTTP $code"
+      fi ;;
+  esac
+  rm -f "$resp" "$err" "$refusal"
+  return 0
+}
+
+cmd_reapprove() {
+  local team="" machine team_id endpoint device_endpoint origin cfg body device_endpoint_arg="" legacy_origin="" all=0 reuse_rc link_only=0 flow_rc=0
+  local -a pass=()
+  REMOTE_DEVICE_RESUME_ORG=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) all=1; shift ;;
+      --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; pass+=(--machine-name "$2"); shift 2 ;;
+      --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; pass+=("$1"); shift ;;
+      --agent-name) REMOTE_DEVICE_AGENT_NAME="${2-}"; REMOTE_DEVICE_AGENT_NAME_SET=1; pass+=("--agent-name=${2-}"); shift $(( $# > 1 ? 2 : 1 )) ;;
+      --agent-name=*) REMOTE_DEVICE_AGENT_NAME="${1#--agent-name=}"; REMOTE_DEVICE_AGENT_NAME_SET=1; pass+=("$1"); shift ;;
+      --link-only) link_only=1; shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; pass+=(--org "$2"); shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; pass+=("$1"); shift ;;
+      --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
+      --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh reapprove <team>|--all [--link-only] [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--link-only] [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }; team="$1"; shift ;;
+    esac
+  done
+  if [ "$all" -eq 1 ]; then
+    [ "$link_only" -eq 0 ] || { echo "agmsg: --link-only works on one team; use it with a team name" >&2; exit 1; }
+    [ -z "$team" ] || { echo "agmsg: --all takes no team name" >&2; exit 1; }
+    [ -z "$device_endpoint_arg" ] || { echo "agmsg: --device-endpoint names one team's server; use it with a team name" >&2; exit 1; }
+    _remote_reapprove_all ${pass[@]+"${pass[@]}"}
+    exit $?
+  fi
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh reapprove <team>|--all [--link-only] [--machine-name <name>] [--agent-name <name>] [--org <org_id>] [--device-endpoint <url>]" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  if [ -z "$endpoint" ] || [ "$endpoint" = "null" ] \
+     || [ -z "$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')" ] \
+     || [ "$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')" = "null" ]; then
+    echo "agmsg: team '$team' has no remote binding; there is nothing to approve again. Connect or pull it first." >&2
+    exit 1
+  fi
+  case "$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')" in ''|null) : ;;
+    *) echo "agmsg: team '$team' is disconnected; reapprove replaces the credential of a live binding. Connect it again instead." >&2; exit 1 ;;
+  esac
+  # Agmsg cloud's api/sync host split: device code/token/approval repeat against
+  # the device origin recorded at the last approval, not the data origin that
+  # $endpoint names (they are the same address, unrecorded, on OSS).
+  device_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
+  [ "$device_endpoint" != "null" ] || device_endpoint=""
+  # Where to approve: the address given, then the recorded device origin, then (a team bound by an
+  # agmsg 1.9 cloud address, which names only the sync host) the API origin found for it, then the
+  # team's own server (OSS: one origin for both).
+  if [ -n "$device_endpoint_arg" ]; then
+    _remote_validate_endpoint "$device_endpoint_arg" || exit 1
+    origin="$(_remote_endpoint_display "$device_endpoint_arg")"
+  elif [ -n "$device_endpoint" ]; then
+    origin="$(_remote_endpoint_display "$device_endpoint")"
+  else
+    legacy_origin="$(_remote_legacy_cloud_device_origin "$endpoint")"
+    origin="$(_remote_endpoint_display "${legacy_origin:-$endpoint}")"
+  fi
+  team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  [ "$team_id" != "null" ] || team_id=""
+  # One machine, one approval: a live device at that origin that the team already answers to is
+  # used as it is, with no page (another team of the same install was approved a moment ago, say).
+  # A name given with --machine-name is a rename, which only an approval records: that runs the
+  # approval as before instead of dropping the name. --agent-name is the same: the approval
+  # screen is the only place it is shown, so it runs the approval too.
+  reuse_rc=1
+  if [ -z "${REMOTE_DEVICE_MACHINE_NAME:-}" ] && [ "$REMOTE_DEVICE_AGENT_NAME_SET" -eq 0 ]; then
+    reuse_rc=0
+    _remote_device_reuse_probe "$origin" "$team_id" "$endpoint" "$(_remote_team_mode_of "$cfg")" || reuse_rc=$?
+  fi
+  if [ "$reuse_rc" -eq 0 ]; then
+    local reuse_device_endpoint=""
+    [ "$_REMOTE_REUSE_DATA_ORIGIN" = "$(_remote_endpoint_origin "$origin")" ] || reuse_device_endpoint="$origin"
+    if [ "$endpoint" != "$_REMOTE_REUSE_DATA_ORIGIN" ] || [ "$device_endpoint" != "$reuse_device_endpoint" ]; then
+      bash "$SCRIPT_DIR/remote.sh" set-endpoint --endpoint "$_REMOTE_REUSE_DATA_ORIGIN" \
+        ${reuse_device_endpoint:+--device-endpoint "$reuse_device_endpoint"} "$team" >/dev/null || {
+        echo "agmsg: this machine is already approved on $origin, but the address of team '$team' could not be updated; run: remote.sh set-endpoint --endpoint $_REMOTE_REUSE_DATA_ORIGIN $team" >&2
+        exit 1
+      }
+    fi
+    # Found through the team's own address: write it down for the approval, so the next command
+    # (another team, a pull) asks the data server first too.
+    if [ -z "$REMOTE_DEVICE_DATA_PLANE_NOW" ] && [ -n "$reuse_device_endpoint" ]; then
+      _remote_device_module record-data-plane "$origin" "$_REMOTE_REUSE_DATA_ORIGIN" >/dev/null 2>&1 || true
+    fi
+    _remote_reapprove_clear_refusal "$team"
+    echo "Team '$team' uses this machine's existing approval on $origin; no new approval was needed. Its messages, read state and keys are unchanged."
+    _remote_reapprove_resume_sync "$team"
+    exit 0
+  fi
+  if [ "$reuse_rc" -eq 2 ]; then
+    echo "agmsg: the server does not know team '$team' for the organization this machine is approved in; if the team belongs to another organization, approve this machine there. Asking for an approval now." >&2
+  fi
+  machine="$(_remote_device_machine_label)" || exit 1
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
+  _remote_host_line
+  _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
+    [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
+    rm -f "$body"; exit 1; }
+  [ "$link_only" -eq 0 ] || REMOTE_DEVICE_LINK_ONLY=1
+  _remote_device_flow "$origin" "approve this machine again for team '$team'" "$body" "$team_id" "$machine" || flow_rc=$?
+  REMOTE_DEVICE_LINK_ONLY=0
+  if [ "$flow_rc" -eq 4 ]; then
+    # Link only: the request is open and kept. Not a stop and not a failure; the same command
+    # without the option finishes this grant once the owner has approved.
+    rm -f "$body"
+    echo "The approval link is above. When it is approved, run: remote.sh reapprove $(agmsg_shq "$team") (it finishes this same request)."
+    exit 0
+  fi
+  if [ "$flow_rc" -ne 0 ]; then
+    rm -f "$body"
+    # No recorded device_endpoint (a binding made by something that adopted the
+    # device itself, such as agmsg cloud's own CLI, without ever telling this
+    # client the control origin) and a 404 on the device route itself: this is
+    # the wrong address to approve at, whatever its health answers. Say plainly
+    # where to approve instead, never mind what health lies about.
+    if [ -z "$device_endpoint" ] && [ -z "$device_endpoint_arg" ] && [ "$REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS" = "404" ]; then
+      echo "agmsg: team '$team' has no recorded device approval origin, and $origin answered 404 to it; reapprove cannot find where to approve. Name the server's approval address: remote.sh reapprove $(agmsg_shq "$team") --device-endpoint <the server's approval address>" >&2
+    fi
+    exit 1
+  fi
+  rm -f "$body"
+  _remote_device_adopt "$origin" "$team" || exit 1
+  _remote_device_machine_remember "$machine"
+  local new_endpoint="$origin" new_device_endpoint=""
+  if [ -n "$REMOTE_DEVICE_DATA_PLANE_URL" ]; then
+    new_endpoint="$(_remote_endpoint_origin "$REMOTE_DEVICE_DATA_PLANE_URL")"
+    if [ "$new_endpoint" != "$origin" ]; then
+      _remote_device_data_plane_adopt "$origin" "$new_endpoint" "$team" "approved again" || exit 1
+      new_device_endpoint="$origin"
+    fi
+  fi
+  # The approval stands for the machine; whether the team is still there is asked now, with the new
+  # credential, so a team the server no longer has is said plainly instead of "approved again".
+  if [ -n "$team_id" ] && ! _remote_reapprove_team_present "$new_endpoint" "$team_id" "$(_remote_team_mode_of "$cfg")"; then
+    echo "agmsg: this machine is approved again on $origin, but team '$team' no longer exists on the server (it may have been removed by an organization reset), so it cannot sync. Its messages stay on this machine, and its binding was left as it was. Connect a new team (remote.sh connect --endpoint $(_remote_endpoint_display "$origin") <new-team>) or pull another (remote.sh pull --endpoint $(_remote_endpoint_display "$origin") <team>)." >&2
+    exit 1
+  fi
+  if [ "$endpoint" != "$new_endpoint" ] || [ "$device_endpoint" != "$new_device_endpoint" ]; then
+    # An address stored with a path is the old form; the server's own address (and,
+    # on a split server, the device origin found above) replaces it.
+    bash "$SCRIPT_DIR/remote.sh" set-endpoint --endpoint "$new_endpoint" \
+      ${new_device_endpoint:+--device-endpoint "$new_device_endpoint"} "$team" >/dev/null || {
+      echo "agmsg: the new credential is stored, but the address of team '$team' could not be updated; run: remote.sh set-endpoint --endpoint $new_endpoint $team" >&2
+      exit 1
+    }
+  fi
+  echo "Team '$team' is approved again on $origin. Its messages, read state and keys are unchanged."
+  _remote_reapprove_resume_sync "$team"
+}
+
+# account new-lock <team> [--print-link]: renew the account's lock from this connected computer
+# when every other way in (passkey, digits, the recovery key) is lost. <team> only picks which of
+# this org's cloud bindings on this machine supplies the account -- any team of that org gives
+# the same one. The actual request/poll/confirm/commit sequence, and every check the server's
+# answers go through before anything is signed, live in account-key-new-lock.mjs; this command
+# resolves the local paths and hands them to it.
+cmd_account_new_lock() {
+  local team="" cfg
+  local -a node_args=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --print-link) node_args+=(--print-link); shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh account new-lock <team> [--print-link]" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh account new-lock <team> [--print-link]" >&2; exit 1; }; team="$1"; shift ;;
+    esac
+  done
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh account new-lock <team> [--print-link]" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  [ -n "${AGMSG_KEY_FILE:-}" ] || { echo "agmsg: this install has no device key file; there is no identity to renew the account's lock with" >&2; exit 1; }
+
+  # The y/N confirmation happens here, in bash, before node is ever started: a node command
+  # asking it against an opened console device cannot be made to end reliably when nobody
+  # answers -- measured directly on both macOS and Windows, destroying the stream and even a
+  # self-inflicted SIGKILL left it sitting in the kernel's own exit teardown. bash's own `read
+  # -t` instead waits on a timer and a poll/select, never a blocking read(), so a timeout
+  # returns control to this script and nothing is left pending. Only after a y does node start
+  # at all, and the node entry (account-key-new-lock-cli.mjs's main()) no longer asks anything.
+  # AGMSG_ACCOUNT_NEW_LOCK_CONFIRM_TIMEOUT_S is internal and undocumented, read only so tests
+  # never wait out the real two minutes.
+  local confirm_timeout_s="${AGMSG_ACCOUNT_NEW_LOCK_CONFIRM_TIMEOUT_S:-120}"
+  local confirm_prompt="This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "
+  if ! printf '%s' "$confirm_prompt" 2>/dev/null > /dev/tty; then
+    echo "agmsg: this needs a terminal to confirm; refusing to read from a pipe, a file, or an argument" >&2
+    exit 1
+  fi
+  # $? right after `if ! read ...; then` is the status of the negated CONDITION (0, since the
+  # condition was true), not read's own exit code -- a real-machine run on Windows measured this
+  # exactly: typing "y" with no Enter, then closing input (Ctrl-D), left confirm_rc at 0 and a
+  # partial "y" in confirm_answer, which then matched the yes pattern below and went on. `read`'s
+  # own status has to be captured with ||, in the same statement, before anything else runs.
+  local confirm_answer="" confirm_rc=0
+  read -r -t "$confirm_timeout_s" confirm_answer < /dev/tty || confirm_rc=$?
+  if [ "$confirm_rc" -ne 0 ]; then
+    # A timeout or a closed input leaves the cursor on the prompt's own line (it has no
+    # trailing newline, and nobody typed one) -- print one before the refusal below so it does
+    # not run on.
+    printf '\n' > /dev/tty 2>/dev/null
+  fi
+  if [ "$confirm_rc" -ne 0 ] || ! [[ "$confirm_answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+    echo "Nothing changed on your account."
+    exit 1
+  fi
+
+  AGMSG_SYNC_CONNECTION_DIR="$CONNECTION_ROOT" \
+    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/account-key-new-lock-cli-entry.mjs" "$cfg" "$AGMSG_KEY_FILE" \
+    ${node_args[@]+"${node_args[@]}"}
+}
+
+cmd_account() {
+  case "${1:-}" in
+    new-lock) shift; cmd_account_new_lock "$@" ;;
+    *) echo "Usage: remote.sh account <new-lock> ..." >&2; exit 1 ;;
+  esac
+}
+
+# _remote_reapprove_resume_sync <team> -> after an approval, the team syncs again without one more
+# command: under agmsgd mode agmsgd is started when it is not running; in standalone mode the
+# team's engine is started (an engine already running is left as it is and buys a token with the
+# new credential on its next call). A new engine start also ends the old run's "last fatal" line in
+# status, which described the credential that was just replaced. A fetch team has no engine.
+_remote_reapprove_resume_sync() {
+  local team="$1"
+  [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
+  if [ "$(_remote_sync_mode)" = agmsgd ]; then
+    _remote_agmsgd_ensure_running "$team" quiet
+    return 0
+  fi
+  [ "${AGMSG_TEST_REAPPROVE_NO_ENGINE:-}" = 1 ] && return 0
+  if ! bash "$SCRIPT_DIR/remote.sh" sync start "$team" >/dev/null 2>&1; then
+    echo "agmsg: team '$team' is approved, but its sync engine could not be started, so it is not syncing yet; run: remote.sh sync start $(agmsg_shq "$team")" >&2
+  fi
+}
+
+# _remote_reapprove_clear_refusal <team> -> the refusal the engine recorded under the old credential
+# is removed, as _remote_device_adopt does after a new approval; one that cannot be removed is said.
+_remote_reapprove_clear_refusal() {
+  local team="$1" refusal_file
+  refusal_file="$(_remote_sync_engine_refusal "$team")"
+  if ! rm -f "$refusal_file" 2>/dev/null; then
+    echo "agmsg: the old refusal record for team '$team' could not be removed, so status may still show it until a sync cycle succeeds. Look at $(agmsg_shq "$refusal_file"): if it is the refusal file, fix its permissions and remove it; if it is something else, move it aside and run this command again" >&2
+  fi
+}
+
+# remote.sh grant-add <team>
+#
+# Asks the server to let this machine's existing device use one more team, with the same
+# approval page and no new keys: the request is signed with the device key.
+cmd_grant_add() {
+  local team="" cfg endpoint="" origin team_id="" body bound=1 device_endpoint=""
+  REMOTE_DEVICE_RESUME_ORG=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
+      --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
+      --team-id) team_id="${2:?--team-id requires a value}"; shift 2 ;;
+      --team-id=*) team_id="${1#--team-id=}"; shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
+      -*) echo "agmsg: unknown option $1; usage: remote.sh grant-add [--endpoint <url> --team-id <id>] [--org <org_id>] <team>" >&2; exit 1 ;;
+      *) [ -z "$team" ] || { echo "agmsg: usage: remote.sh grant-add [--endpoint <url> --team-id <id>] [--org <org_id>] <team>" >&2; exit 1; }; team="$1"; shift ;;
+    esac
+  done
+  [ -n "$team" ] || { echo "agmsg: usage: remote.sh grant-add [--endpoint <url> --team-id <id>] [--org <org_id>] <team>" >&2; exit 1; }
+  agmsg_validate_team_name "$team" || exit 1
+  if [ -n "$endpoint" ] || [ -n "$team_id" ]; then
+    # A team this machine does not hold yet: the server address and the team id come from the caller.
+    { [ -n "$endpoint" ] && [ -n "$team_id" ]; } || { echo "agmsg: --endpoint and --team-id go together" >&2; exit 1; }
+    case "$team_id" in *[!0-9A-Fa-f-]*) echo "agmsg: --team-id is not a team id" >&2; exit 1 ;; esac
+    _remote_validate_endpoint "$endpoint" || exit 1
+    bound=0
+  else
+    cfg="$(_remote_team_config "$team")"
+    [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team; to allow a team this machine does not hold yet: remote.sh grant-add --endpoint <url> --team-id <id> $team" >&2; exit 1; }
+    endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+    team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+    if [ -z "$endpoint" ] || [ "$endpoint" = "null" ] || [ -z "$team_id" ] || [ "$team_id" = "null" ]; then
+      echo "agmsg: team '$team' has no remote binding; connect or pull it first." >&2
+      exit 1
+    fi
+    # Agmsg cloud's api/sync host split: grant-add is a device-flow route, so it
+    # goes to the control origin device/code approval ran against, never to the
+    # data origin -- the sync host does not serve it, however the feature check
+    # on it reads.
+    device_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
+    [ "$device_endpoint" != "null" ] || device_endpoint=""
+    [ -z "$device_endpoint" ] || endpoint="$device_endpoint"
+  fi
+  origin="$(_remote_endpoint_display "$endpoint")"
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
+  # The module fetches a nonce, signs the request and prints the whole body (client id, device id,
+  # nonce, audience, team ids, signature). Only a signature is in it.
+  if ! _remote_device_module sign-grant "$origin" "$team_id" > "$body.answer"; then
+    rm -f "$body" "$body.answer"
+    if [ "$bound" -eq 1 ]; then
+      echo "agmsg: this machine has no approved device at that server yet; run: remote.sh reapprove $team" >&2
+    else
+      echo "agmsg: this machine has no approved device at that server yet; pull the team instead and approve it there: remote.sh pull --endpoint $(agmsg_shq "$origin") --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")" >&2
+    fi
+    exit 1
+  fi
+  # The module answers {"status":"ok","body":{...}}; the server is sent the body alone.
+  python3 -c '
+import json, sys
+answer = json.load(open(sys.argv[1]))
+open(sys.argv[2], "w").write(json.dumps(answer["body"]))
+' "$body.answer" "$body" || { rm -f "$body" "$body.answer"; echo "agmsg: the device module answered something unreadable; nothing was changed" >&2; exit 1; }
+  rm -f "$body.answer"
+  if ! _remote_device_flow "$origin" "allow this machine to use team '$team'" "$body"; then
+    rm -f "$body"
+    # Bound to a local team, no recorded device_endpoint, and a 404 on the
+    # device route itself: this is the wrong address to ask at, whatever its
+    # health answers. Say plainly where to ask instead.
+    if [ "$bound" -eq 1 ] && [ -z "$device_endpoint" ] && [ "$REMOTE_DEVICE_FLOW_CODE_HTTP_STATUS" = "404" ]; then
+      echo "agmsg: team '$team' has no recorded device approval origin, and $origin answered 404 to it; grant-add cannot find where to ask. If this team was connected by agmsg cloud's own CLI, approve it there (sign in again); otherwise run: remote.sh grant-add --endpoint <the server's approval address> --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")." >&2
+    fi
+    exit 1
+  fi
+  rm -f "$body"
+  echo "Team '$team' is allowed for this machine on $origin."
+  if [ "$bound" -eq 0 ]; then
+    echo "Now pull it: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$origin") --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")"
+  fi
+}
+
 # The dispatcher runs only when this file is EXECUTED. Sourcing it defines the
 # functions and stops there, which is what makes the internal lock/trap wiring
 # testable at all: driven through the CLI, a wrapper's trap bookkeeping leaves
 # no trace an outside process can read, and a test that re-implements it is
 # testing its own copy (#762).
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+# On a Claude Duet container a command that changed what identifies this machine
+# or its teams is followed by one backup (scripts/lib/duet-backup.sh); on any
+# other terminal this runs the command as it is.
+# shellcheck source=lib/duet-backup.sh
+source "$SCRIPT_DIR/lib/duet-backup.sh" 2>/dev/null || { agmsg_duet_run_then_backup() { shift; "$@"; }; agmsg_dots_gate() { return 0; }; }
+# The line that finishes a device approval another run left waiting; recorded with the request so
+# the next check of a turn-based host can name it.
+REMOTE_RERUN_LINE=""
 case "${1:-}" in
-  connect) shift; agmsg_require_python3 "remote connect" || exit 1; cmd_connect "$@" ;;
-  pull) shift; agmsg_require_python3 "remote pull" || exit 1; cmd_pull "$@" ;;
-  unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; cmd_unlock "$@" ;;
+  connect|pull|reapprove|grant-add)
+    REMOTE_RERUN_LINE="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh")"
+    for _a in "$@"; do REMOTE_RERUN_LINE="$REMOTE_RERUN_LINE $(agmsg_shq "$_a")"; done
+    unset _a ;;
+esac
+case "${1:-}" in
+  # connect --help (first argument only): the usage line on stdout, exit 0, ahead of python3, the gates and
+  # the backup wrapper, so a probe touches nothing and never counts as a connect.
+  connect) shift; if [ "${1:-}" = "--help" ]; then printf 'Usage: %s\n' "$_REMOTE_CONNECT_USAGE"; exit 0; fi; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
+  pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_require_jq "remote pull" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;
+  unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_unlock "$@" ;;
+  escrow-publish) shift; cmd_escrow_publish "$@" ;;
+  escrow-sync) shift; cmd_escrow_sync "$@" ;;
+  escrow-install) shift; agmsg_require_python3 "remote escrow-install" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_escrow_install "$@" ;;
   status) shift; agmsg_require_python3 "remote status" || exit 1; cmd_status "$@" ;;
   sync) shift; cmd_sync "$@" ;;
+  sync-mode) shift; cmd_team_sync_mode "$@" ;;
+  fetch) shift; cmd_fetch "$@" ;;
   reprocess) shift; cmd_reprocess "$@" ;;
-  disconnect) shift; agmsg_require_python3 "remote disconnect" || exit 1; cmd_disconnect "$@" ;;
-  set-endpoint) shift; agmsg_require_python3 "remote set-endpoint" || exit 1; cmd_set_endpoint "$@" ;;
-  forget) shift; agmsg_require_python3 "remote forget" || exit 1; cmd_forget "$@" ;;
+  disconnect) shift; agmsg_require_python3 "remote disconnect" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_disconnect "$@" ;;
+  set-endpoint) shift; agmsg_require_python3 "remote set-endpoint" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_set_endpoint "$@" ;;
+  reapprove) shift; agmsg_require_python3 "remote reapprove" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_reapprove "$@" ;;
+  grant-add) shift; agmsg_require_python3 "remote grant-add" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_grant_add "$@" ;;
+  forget) shift; agmsg_require_python3 "remote forget" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_forget "$@" ;;
   doctor) shift; cmd_doctor "$@" ;;
+  account) shift; cmd_account "$@" ;;
   *)
-    echo "Usage: remote.sh <connect|pull|unlock|status|sync|reprocess|set-endpoint|disconnect|forget|doctor> ..." >&2
+    echo "Usage: remote.sh <connect|pull|unlock|status|sync|sync-mode|fetch|reprocess|set-endpoint|reapprove|grant-add|disconnect|forget|doctor|account> ..." >&2
+    echo "  connect: $_REMOTE_CONNECT_USAGE" >&2
     exit 1 ;;
 esac
 fi

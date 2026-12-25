@@ -1,20 +1,26 @@
 #!/usr/bin/env node
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { spawn } from "node:child_process";
-import { appendFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { appendFile, chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { acquireEngineLock, EXIT_SYNC_HELD } from "./engine-lock.mjs";
+import { unsentCount } from "./fetch-status.mjs";
 import process from "node:process";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmdirSync,
   rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { ageMode, jsDecrypt, jsEncrypt } from "./age-lib.mjs";
 import { ageExecutableVersion, CipherStateError, decryptConcurrency, openEnvelope,
-  readNativeAgeIdentity } from "./sync-cipher.mjs";
+  openRosterSnapshot, readNativeAgeIdentity, sealRosterSnapshot } from "./sync-cipher.mjs";
+import { apiOriginOf, epochV2SignedText, nonceFromRefusal, retryAfterOf, signEpoch, signEpochText, tokenFor } from "./device-token.mjs";
 import { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
-import { STORAGE_ROSTER_KINDS } from "./wire-kinds.mjs";
+import { MEMBER_JOINED_KIND, STORAGE_ROSTER_KINDS } from "./wire-kinds.mjs";
 export { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
 
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -71,12 +77,18 @@ function usage() {
   remote-sync.sh verify-age-snapshot --team NAME --age-snapshot FILE
   remote-sync.sh export-age-handoff --team NAME --out FILE
   remote-sync.sh verify-age-handoff --team NAME --bundle FILE --out-dir DIRECTORY
+  remote-sync.sh install-age-handoff-identities --team NAME --bundle FILE
+  remote-sync.sh escrow-epoch-body --epoch N --key-id ID --recipient AGE1 --identity FILE --snapshot FILE
+  remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
   remote-sync.sh once --team NAME [--limit N]
+  remote-sync.sh history --team NAME [--limit N]
   remote-sync.sh run --team NAME [--limit N] [--interval SECONDS]
   remote-sync.sh reprocess --team NAME [--limit N] [--scope malformed]
   remote-sync.sh resync --team NAME --accept-floor SEQUENCE
   remote-sync.sh unblock-read --team NAME --member-id UUID
   remote-sync.sh set-endpoint --team NAME
+  remote-sync.sh write-roster-snapshot --team NAME
+  remote-sync.sh unlock-catch-up --team NAME
 
 Run remote.sh connect first. The engine reads that team's connection binding
 directly; the remote-sync data plane carries no per-request credential — see
@@ -130,10 +142,10 @@ function teamConfigPath(team) {
   return join(connectionRoot, "teams", team, "config.json");
 }
 
-function replacementIdentityPath(team, epoch) {
+function replacementIdentityPath(team, keyId) {
   const connectionRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (!connectionRoot) throw new Error("sync connection root is unavailable");
-  return join(connectionRoot, "run", "remote-credentials", team, "keys", `${epoch}.key`);
+  return join(connectionRoot, "run", "remote-credentials", team, "keys", `${keyId}.key`);
 }
 
 function rosterJournalPath(team) {
@@ -217,7 +229,7 @@ function cycleStampPath(team) {
 // write is that `status` under-reports -- it says "no cycle recorded" when one
 // happened -- and that direction is the safe one. Claiming a success that did
 // not happen is the failure this exists to prevent.
-async function recordCycleSuccess(team, at, writeFileCall = writeFile) {
+export async function recordCycleSuccess(team, at, writeFileCall = writeFile, durationMs = null, engineId = null) {
   try {
     const path = cycleStampPath(team);
     let first = at;
@@ -227,6 +239,8 @@ async function recordCycleSuccess(team, at, writeFileCall = writeFile) {
     } catch { /* no stamp yet, or unreadable: this cycle is the first we can name */ }
     await writeFileCall(path, `${JSON.stringify({
       type: "sync_cycle_stamp", first_success_at: first, last_success_at: at,
+      ...(Number.isFinite(durationMs) ? { last_duration_ms: Math.round(durationMs) } : {}),
+      ...(typeof engineId === "string" && engineId !== "" ? { engine_id: engineId } : {}),
     })}\n`);
   } catch { /* best-effort: never fail a working cycle over its own bookkeeping */ }
 }
@@ -459,6 +473,17 @@ export function isRefusal(error) {
  * Write the refusal down. Best-effort, like the cycle stamp and for the same
  * reason: bookkeeping must never be the thing that takes syncing down.
  */
+// While the newest key epoch has not reached the server, a record `status` shows. Removed when it lands.
+function escrowPendingPath(team) {
+  return refusalPath(team).replace(/\.refusal\.json$/u, ".escrow-pending.json");
+}
+async function setEscrowPending(team, fact) {
+  try {
+    if (fact === null) await rm(escrowPendingPath(team), { force: true });
+    else await writeFile(escrowPendingPath(team), `${JSON.stringify({ type: "escrow_publish_pending", ...fact })}\n`);
+  } catch { /* best-effort */ }
+}
+
 async function recordRefusal(team, fact, writeFileCall = writeFile) {
   try {
     await writeFileCall(refusalPath(team), `${JSON.stringify({
@@ -521,6 +546,29 @@ function causeOf(error) {
   return { code, ...(cause === null ? {} : { cause }) };
 }
 
+// Node's undici reports every transport failure as the bare `fetch failed` and keeps the real reason
+// in `cause`. A line a person reads says it: `fetch failed (ECONNRESET)`: the cause's code, or its
+// message when it has no code, with any address cut out. Never a URL, header or body.
+export function failureText(error) {
+  // Our own deadline reads as a timeout, not as a network failure: one request has a limit of 15 s.
+  if (error?.name === "TimeoutError") return "a request timed out after 15 s (the limit for one request)";
+  const message = String(error?.message ?? error);
+  if (!/^fetch failed/u.test(message) || !error?.cause) return message;
+  const { code, cause } = causeOf(error);
+  // A code is printed only when it has the shape of one. Otherwise the cause's message is used, and
+  // it is untrusted text: the same terminal-safe reduction a server's explanation gets
+  // (refusalDetail), then every address and anything that reads like a secret is cut out.
+  let why = typeof code === "string" && /^[A-Z0-9_]{1,40}$/u.test(code) ? code : "";
+  if (!why && typeof cause === "string") {
+    why = refusalDetail({ error: { message: cause } })
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/giu, "<address>")
+      .replace(/\bagsy_\S*/gu, "<hidden>")
+      .replace(/\b(token|secret|password|authorization|bearer|api[_-]?key)\b\s*[:=]?\s*\S+/giu, "$1 <hidden>")
+      .slice(0, 80).trim();
+  }
+  return why && !message.includes(why) ? `${message} (${why})` : message;
+}
+
 async function journalKeyRotations(config) {
   let records;
   try {
@@ -538,6 +586,30 @@ async function journalKeyRotations(config) {
     .map((record) => ({ ...record, server_seq: sequences.get(record.id) }))
     .sort((left, right) => BigInt(left.server_seq) < BigInt(right.server_seq) ? -1 :
       BigInt(left.server_seq) > BigInt(right.server_seq) ? 1 : 0);
+}
+
+// Whether this machine has announced (or been told of) a key rotation that is
+// not yet in force here. While one is pending, new messages are not sealed: the
+// storage driver seals a row the first time it prepares it and keeps that seal,
+// so a row sealed now would carry the old key into positions where the new key
+// is required, and every machine (this one included) would quarantine it. They
+// are sealed on a later cycle, once the rotation is active.
+export async function keyRotationPending(config) {
+  if (config.cipher_profile !== "age-v1" || !config.age_v1) return false;
+  let text;
+  try {
+    text = await readFile(rosterJournalPath(config.local_team), "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+  if (!text.includes('"key_rotated"')) return false;
+  const history = ageHistory(config);
+  const revision = BigInt(history.at(-1)?.epoch_revision ?? "0");
+  return parseStrictJsonl(text).some((record) => {
+    if (record.type !== "key_rotated") return false;
+    try { return BigInt(record.epoch) > revision; } catch { return false; }
+  });
 }
 
 export async function activateKeyRotations(config) {
@@ -579,9 +651,11 @@ export async function activateKeyRotations(config) {
     }
     const confirmedAgeSnapshot = ageSnapshots[Number(expectedRevision)];
     if (!confirmedAgeSnapshot) {
-      throw new Error(
+      const missingSnapshot = new Error(
         `key rotation at server sequence ${rotation.server_seq} selected epoch ` +
         `${rotation.epoch}; import its authority-confirmed epoch snapshot before sync can continue`);
+      missingSnapshot.code = KEY_IMPORT_REQUIRED;
+      throw missingSnapshot;
     }
     if (BigInt(rotation.server_seq) === MAX_SEQUENCE) {
       throw new Error("key rotation cannot be activated at the final server sequence");
@@ -603,10 +677,12 @@ export async function activateKeyRotations(config) {
       await lstat(identityPath);
     } catch (error) {
       if (error?.code === "ENOENT") {
-        throw new Error(
+        const missing = new Error(
           `key rotation at server sequence ${rotation.server_seq} selected epoch ` +
           `${rotation.epoch} with key_id=${rotation.key_id}; import that key out of band ` +
           "before sync can continue");
+        missing.code = KEY_IMPORT_REQUIRED;
+        throw missing;
       }
       throw error;
     }
@@ -1044,8 +1120,10 @@ export async function loadConfig(team) {
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
     if (selectedCipher !== "none") {
-      throw new Error(
+      const missing = new Error(
         `connected team selected ${selectedCipher} but its authenticated sync configuration is missing`);
+      missing.code = SYNC_CONFIG_MISSING;
+      throw missing;
     }
     if (!binding.capabilities.write_allowed_ciphers.includes("none")) {
       throw new Error("connected team requires an authenticated age-v1 sync configuration");
@@ -1087,7 +1165,21 @@ export async function loadConfig(team) {
     await validateRetainedAgeCheckpoint(value);
   }
   else if (value.cipher_profile !== "none") throw new Error("sync cipher profile is unsupported");
+  // Read live from the binding, not persisted into the stored sync config: this is the
+  // same own/default-or-absent value remote.sh's connect already decided and wrote, and a
+  // fresh read here means an old sync config file never needs a migration for it.
+  value.team_mode = binding.team_mode;
   return value;
+}
+
+// teamHeaders(config) -> the two headers every request naming a team sends together:
+// Agmsg-Team-ID always, Agmsg-Team-Mode only when this team's binding has one (an unbound
+// team, or one connected before this build, or to a server with no opinion on it, sends
+// Agmsg-Team-ID alone -- no record is exactly the right answer for all three).
+function teamHeaders(config) {
+  const headers = { "Agmsg-Team-ID": config.remote_team_id };
+  if (config.team_mode) headers["Agmsg-Team-Mode"] = config.team_mode;
+  return headers;
 }
 
 async function localAgentRoster(team) {
@@ -1251,22 +1343,27 @@ async function provisionLocalAgeSnapshot(config, rotation) {
   return true;
 }
 
-export async function exportAgeSnapshot(args) {
-  const team = requireName(args.team, "team");
+// Every epoch's snapshot this machine holds, oldest first (the first epoch is
+// the whole chain before any sync configuration exists).
+async function localSnapshotChain(team) {
   const bytes = await readBoundedAuthorityFile(
     teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
   const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  let snapshot;
   try {
     const config = await readStoredSyncConfig(team);
     if (config.cipher_profile !== "age-v1") throw new Error("team is not configured for age-v1");
     validateAgeConfiguration(config);
     await validateRetainedAgeCheckpoint(config);
-    snapshot = ageSnapshotChain(config.age_v1).at(-1);
+    return ageSnapshotChain(config.age_v1);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    snapshot = initialAgeSnapshot(teamConfig, team);
+    return [initialAgeSnapshot(teamConfig, team)];
   }
+}
+
+export async function exportAgeSnapshot(args) {
+  const team = requireName(args.team, "team");
+  const snapshot = (await localSnapshotChain(team)).at(-1);
   const canonical = canonicalJson(snapshot);
   const outputPath = args.out ? resolve(args.out) : null;
   if (outputPath) {
@@ -1386,11 +1483,69 @@ export async function verifyAgeHandoff(args) {
     type: "age_handoff_verified",
     snapshot_sha256: digest,
     epoch_revision: latest.epoch_revision,
+    first_key_id: bundle.snapshots[0].history[0].key_id,
+    first_epoch: { key_id: bundle.snapshots[0].history[0].key_id,
+      recipients: bundle.snapshots[0].history[0].recipients },
     snapshot_paths: snapshotPaths,
     identities: identityMappings,
   };
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  if (!args.quiet) process.stdout.write(`${JSON.stringify(result)}\n`);
   return result;
+}
+
+// Puts `sourcePath`'s identity at `destination` only if nothing is there: the
+// file is linked into place, which fails when the name exists, so two writers
+// cannot both succeed with different keys. A name already held for the same key
+// is left alone; held for a different key is an error and is never replaced.
+export async function publishIdentityExclusive(destination, sourcePath) {
+  const incoming = readNativeAgeIdentity(sourcePath);
+  await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+  const temporary = `${destination}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(temporary, `${(await readFile(sourcePath, "utf8")).trim()}\n`, { mode: 0o600, flag: "wx" });
+  try {
+    await link(temporary, destination);
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    if (readNativeAgeIdentity(destination).recipient !== incoming.recipient) {
+      throw new Error(`key id ${basename(destination, ".key")} is already held for a different key`);
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+// Keeps this machine's copy of every epoch identity of a handed key bundle, in one operation that first verifies the bundle itself:
+// the whole snapshot chain (each epoch linked to the one before it), each
+// identity against its epoch's recipient manifest, and the chain's first epoch
+// against the first epoch this team was set up with. Nothing is written unless
+// all of that holds, and a file already held under a key id is never replaced by
+// a different key. Starting the team's key record (the first epoch, on a team
+// that has none) is `key.sh import`'s job and happens before this.
+export async function installAgeHandoffIdentities(args) {
+  const team = requireName(args.team, "team");
+  if (!args.bundle) throw new Error("install-age-handoff-identities requires --bundle");
+  const scratch = await mkdtemp(join(tmpdir(), "agmsg-handoff-install-"));
+  try {
+    await chmod(scratch, 0o700);
+    // Everything below is decided from what this one verification read.
+    const verified = await verifyAgeHandoff({ team, bundle: args.bundle, "out-dir": scratch, quiet: true });
+    const bytes = await readBoundedAuthorityFile(
+      teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
+    const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    // The first epoch this team was set up with, which stays put when the
+    // current epoch moves on.
+    const anchor = teamConfig?.remote_key?.epochs?.[0];
+    const first = verified.first_epoch;
+    if (!anchor || anchor.key_id !== first.key_id ||
+        !Array.isArray(first.recipients) || !first.recipients.includes(anchor.recipient)) {
+      throw new Error("the bundle's first epoch is not the first epoch of this team");
+    }
+    for (const mapping of verified.identities) {
+      await publishIdentityExclusive(replacementIdentityPath(team, mapping.key_id), mapping.path);
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 export async function verifyAgeSnapshot(args) {
@@ -1717,6 +1872,22 @@ export async function validateRetainedAgeCheckpoint(config) {
   }
 }
 
+// An ALB-style fixed response for an unknown path answers JSON 404 but, being
+// fixed at the load balancer, cannot set a per-route header -- so a 404 with
+// no agmsg-protocol-version header at all names an address that does not serve
+// this route, not a server speaking a different protocol back. Any other
+// status with no header, or any status with the wrong header value, is still
+// the real mismatch.
+function notFoundNoProtocolError(url) {
+  // A 1.9 agmsg cloud address carries its secret in the path (/t/<secret>/...): never in a message.
+  const shown = String(url).replace(/\/t\/[^/?#]+/u, "/t/<hidden>");
+  const error = new Error(`${shown} does not serve this route (HTTP 404, no agmsg-protocol-version header)`);
+  error.httpStatus = 404;
+  error.status = 404;
+  error.notFoundNoProtocol = true;
+  return error;
+}
+
 function endpoint(base, path) {
   const root = new URL(base);
   if (root.username || root.password || root.search || root.hash) {
@@ -1734,19 +1905,209 @@ function endpoint(base, path) {
 // Raw HTTP never selects a content decoder. Reject an encoded response in
 // the headers callback, before attaching any body consumer. fetch cannot do
 // this: its decoder can receive bytes before its response promise resolves.
+// A bound on one `once` round trip, enforced where a round trip waits on the
+// network: past the deadline the request in flight is aborted and no new one
+// starts, so the round trip ends at its next network call. A running storage or
+// roster driver is never cut: it finishes, which is why the round trip can end a
+// little after its bound but never leaves a driver (and its locks) behind.
+const roundTrip = { controller: null, expired: false, reason: "", timer: null, deadlineAt: null };
+export function roundTripExpired() { return roundTrip.expired; }
+export function startRoundTripDeadline(seconds) {
+  roundTrip.controller = new AbortController();
+  roundTrip.expired = false; roundTrip.reason = "";
+  roundTrip.deadlineAt = seconds === null ? null : Date.now() + seconds * 1000;
+  if (seconds !== null) {
+    roundTrip.timer = setTimeout(() => expireRoundTrip(`the round trip timed out after ${seconds} s (bound ${seconds} s)`), seconds * 1000);
+  }
+}
+export function expireRoundTrip(reason) {
+  if (!roundTrip.controller || roundTrip.expired) return;
+  roundTrip.expired = true; roundTrip.reason = reason;
+  roundTrip.controller.abort(new Error(reason));
+}
+export function stopRoundTripDeadline() {
+  if (roundTrip.timer) clearTimeout(roundTrip.timer);
+  roundTrip.timer = null; roundTrip.controller = null; roundTrip.deadlineAt = null;
+}
+function withRoundTrip(signal) {
+  if (!roundTrip.controller) return signal;
+  if (roundTrip.expired) throw Object.assign(new Error(roundTrip.reason), { code: "round-trip-deadline" });
+  return AbortSignal.any([signal, roundTrip.controller.signal]);
+}
+
+// ---- the proxy named by the environment ------------------------------------
+//
+// The data plane keeps node:https/node:http, so an encoded response is refused
+// before anything is decoded (fetch would feed a decoder what had already
+// arrived). Node's own https client does not take HTTPS_PROXY, so the proxy is
+// applied here, by the same rules the global fetch applies when
+// NODE_USE_ENV_PROXY is set: HTTPS_PROXY/https_proxy for https targets,
+// HTTP_PROXY/http_proxy for http targets, NO_PROXY/no_proxy to bypass. An https
+// target is reached by a CONNECT tunnel we open ourselves; an http target is
+// sent to the proxy as an absolute-URI request.
+//
+// Exactly which rules (measured against Node 24's fetch, which the token module
+// uses): only when NODE_USE_ENV_PROXY is 1/true; https targets read
+// https_proxy, then HTTPS_PROXY; http targets read http_proxy, then HTTP_PROXY
+// (the lower-case name wins, as in fetch); ALL_PROXY is not read by either;
+// NO_PROXY/no_proxy is read as a comma or space list of `*`, `host`, `.suffix`,
+// `*.suffix`, and any of those with `:port`, including a bracketed or bare
+// IPv6 address. Where fetch rejects an unusable value by ending the process at
+// start, the data plane stops the request with an error that names the
+// variable (never its value). A proxy address is http:// or https:// (no
+// scheme means http://).
+function envValue(...names) {
+  for (const name of names) {
+    const value = process.env[name];
+    if (value !== undefined && value !== "") return { name, value };
+  }
+  return null;
+}
+
+function bareHost(hostname) { return hostname.toLowerCase().replace(/^\[|\]$/gu, ""); }
+function authorityOf(hostname, port) {
+  const host = bareHost(hostname);
+  return `${host.includes(":") ? `[${host}]` : host}:${port}`;
+}
+
+function bypassesProxy(target) {
+  const found = envValue("NO_PROXY", "no_proxy");
+  if (found === null) return false;
+  const port = target.port || (target.protocol === "https:" ? "443" : "80");
+  const host = bareHost(target.hostname);
+  for (const raw of found.value.toLowerCase().split(/[,\s]+/u)) {
+    if (raw === "") continue;
+    if (raw === "*") return true;
+    let entry = raw; let entryPort;
+    const bracketed = /^\[([^\]]*)\](?::(\d+))?$/u.exec(raw);
+    if (bracketed) { entry = bracketed[1]; entryPort = bracketed[2]; }
+    else if ((raw.match(/:/gu) ?? []).length === 1) { [entry, entryPort] = raw.split(":"); }
+    if (entryPort !== undefined && entryPort !== "" && entryPort !== port) continue;
+    entry = entry.replace(/^\*?\./u, "");
+    if (entry !== "" && (host === entry || host.endsWith(`.${entry}`))) return true;
+  }
+  return false;
+}
+
+export function proxyFor(target) {
+  if (!["1", "true"].includes(process.env.NODE_USE_ENV_PROXY ?? "")) return null;
+  const found = target.protocol === "https:"
+    ? envValue("https_proxy", "HTTPS_PROXY") : envValue("http_proxy", "HTTP_PROXY");
+  if (found === null || bypassesProxy(target)) return null;
+  let proxy = null;
+  try {
+    proxy = new URL(found.value.includes("://") ? found.value : `http://${found.value}`);
+  } catch { /* named below */ }
+  if (proxy !== null) {
+    // Decode the credentials here, once, so a malformed %-escape is a named
+    // configuration error now and can never throw from a socket callback later.
+    try { decodeURIComponent(proxy.username); decodeURIComponent(proxy.password); } catch { proxy = null; }
+  }
+  if (proxy === null || !["http:", "https:"].includes(proxy.protocol) || proxy.hostname === "") {
+    throw Object.assign(new Error(
+      `${found.name} is not a usable proxy address (use http://host:port or https://host:port); ` +
+      "the request was not sent, and nothing was sent directly instead"), { code: "ERR_PROXY_CONFIG" });
+  }
+  return proxy;
+}
+
+function proxyAuthorization(proxy) {
+  if (proxy.username === "" && proxy.password === "") return {};
+  const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+  return { "Proxy-Authorization": `Basic ${Buffer.from(credentials).toString("base64")}` };
+}
+
+function tunnelRefusal(target, proxy, why, status) {
+  const answer = status === undefined ? why : `proxy answered ${status}`;
+  return Object.assign(new Error(
+    `Failed to establish tunnel to ${authorityOf(target.hostname, target.port || 443)} via ${proxy.host}: ${answer}`),
+    { code: "ERR_PROXY_TUNNEL", proxyStatus: status });
+}
+
+// Opens the CONNECT tunnel and calls back with the TLS-ready raw socket, or
+// with an ERR_PROXY_TUNNEL error that says what the proxy answered.
+function openTunnel(target, proxy, signal, callback) {
+  const port = Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80));
+  const host = bareHost(proxy.hostname);
+  const socket = proxy.protocol === "https:"
+    ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host })
+    : net.connect({ host, port });
+  let settled = false;
+  const finish = (error, value) => {
+    if (settled) return;
+    settled = true;
+    signal?.removeEventListener("abort", onAbort);
+    socket.removeListener("data", onData);
+    socket.removeListener("error", onError);
+    socket.removeListener("close", onClose);
+    if (error) socket.destroy();
+    callback(error, value);
+  };
+  const onAbort = () => finish(signal.reason ?? new Error("aborted"));
+  const onError = (error) => finish(tunnelRefusal(target, proxy, error.code ?? error.message));
+  const onClose = () => finish(tunnelRefusal(target, proxy, "the proxy closed the connection"));
+  let received = Buffer.alloc(0);
+  const onData = (chunk) => {
+    received = Buffer.concat([received, chunk]);
+    const end = received.indexOf("\r\n\r\n");
+    if (end === -1) {
+      if (received.length > 16 * 1024) finish(tunnelRefusal(target, proxy, "the proxy's answer was too long"));
+      return;
+    }
+    const status = Number(/^HTTP\/\d(?:\.\d)? (\d{3})/u.exec(received.subarray(0, end).toString("latin1"))?.[1]);
+    if (!(status >= 200 && status < 300)) { finish(tunnelRefusal(target, proxy, "no valid answer", status || undefined)); return; }
+    const rest = received.subarray(end + 4);
+    if (rest.length) socket.unshift(rest);
+    finish(null, socket);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  socket.on("data", onData);
+  socket.once("error", onError);
+  socket.once("close", onClose);
+  socket.once(proxy.protocol === "https:" ? "secureConnect" : "connect", () => {
+    const authority = authorityOf(target.hostname, target.port || 443);
+    const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`];
+    for (const [name, value] of Object.entries(proxyAuthorization(proxy))) lines.push(`${name}: ${value}`);
+    socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+  });
+}
+
+class TunnelAgent extends https.Agent {
+  constructor(proxy, signal) { super({ keepAlive: false }); this.proxy = proxy; this.signal = signal; }
+  createConnection(options, callback) {
+    const target = new URL(`https://${authorityOf(options.host, options.port)}/`);
+    openTunnel(target, this.proxy, this.signal, (error, socket) => {
+      if (error) { callback(error); return; }
+      const secure = tls.connect({ ...options, socket, servername: options.servername ?? (net.isIP(bareHost(options.host)) ? undefined : bareHost(options.host)) });
+      secure.once("error", () => {});
+      callback(null, secure);
+    });
+  }
+}
+
 export function requestIdentity(url, init = {}) {
   const target = new URL(url);
-  const transport = target.protocol === "https:" ? https : http;
-  const signal = init.signal ?? AbortSignal.timeout(15_000);
+  const signal = withRoundTrip(init.signal ?? AbortSignal.timeout(15_000));
   const headers = { ...init.headers };
   for (const name of Object.keys(headers)) {
     if (name.toLowerCase() === "accept-encoding") delete headers[name];
   }
   headers["Accept-Encoding"] = "identity";
   return new Promise((resolveResponse, rejectResponse) => {
-    const request = transport.request(target, {
-      method: init.method ?? "GET", headers, signal,
-    }, (response) => {
+    const proxy = proxyFor(target);
+    // An http target sent to an https proxy is an https request to the proxy.
+    const transport = (proxy !== null && target.protocol === "http:" ? proxy.protocol : target.protocol) === "https:" ? https : http;
+    // An https target goes through our own CONNECT tunnel; an http target is
+    // sent to the proxy as an absolute-URI request.
+    let destination = target;
+    const options = { method: init.method ?? "GET", headers, signal };
+    if (proxy !== null && target.protocol === "https:") options.agent = new TunnelAgent(proxy, signal);
+    if (proxy !== null && target.protocol === "http:") {
+      destination = new URL(proxy.origin);
+      options.path = target.href;
+      options.headers = { ...headers, Host: target.host, ...proxyAuthorization(proxy) };
+    }
+    const request = transport.request(destination, options, (response) => {
       const encoding = response.headers["content-encoding"];
       if (encoding !== undefined && String(encoding).trim().toLowerCase() !== "identity") {
         response.destroy();
@@ -1784,7 +2145,9 @@ export function requestIdentity(url, init = {}) {
     // Preserve fetch's public transport-error shape while retaining the native
     // diagnosis in cause for sync status and TLS troubleshooting (#726/#744).
     request.once("error", (error) => rejectResponse(signal.aborted
-      ? signal.reason : new TypeError("fetch failed", { cause: error })));
+      ? signal.reason : error?.code === "ERR_PROXY_TUNNEL"
+        ? Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${error.proxyStatus ? ` (proxy answered ${error.proxyStatus})` : ""}`, { cause: error }), { code: "ERR_PROXY_TUNNEL" })
+        : new TypeError("fetch failed", { cause: error })));
     try { request.end(init.body); } catch (error) {
       request.destroy();
       rejectResponse(error);
@@ -1793,27 +2156,129 @@ export function requestIdentity(url, init = {}) {
 }
 
 export async function request(config, path, init = {}) {
-  // The data plane no longer authenticates per request — reaching the server is
-  // the permission (docs/design/remote-sync.md and the server's scopedTeamId).
-  // So request() carries no credential; it is now the same as requestPublic,
-  // kept as the name the pre-pull data-plane callers use.
-  return send(config, path, init, {});
+  return send(config, path, init);
 }
 
-// The pull routes carry no credential, for the reason /v1/connect has none:
-// reaching the server is the permission. Everything after the header -- the
-// protocol check, the binding validation, the retryable classification -- is
-// the same, so it is shared rather than written twice.
+// An authenticated read whose answer has no team binding (the account key, a team's device list).
+export async function requestUnbound(config, path, init = {}) {
+  return send(config, path, { ...init, unbound: true });
+}
+
+// The pull routes take the same credential as every other route on a server
+// that issues one; on a server that does not (the open profile) there is no
+// device for it and nothing is sent.
 export async function requestPublic(config, path, init = {}) {
-  return send(config, path, init, {});
+  return send(config, path, init);
 }
 
-async function send(config, path, init, authHeaders) {
+// Stated stops from the token exchange. A refusal after the signature verified
+// says why, so the engine can tell "approve this machine again" from "removed".
+const AUTH_STOP = {
+  device_revoked: "this machine was removed from the account; it will not sync again until it is approved again",
+  device_expired: "this machine's approval expired from disuse; run `remote.sh reapprove <team>` to approve it again",
+  device_replaced: "this machine was signed in again elsewhere or reinstalled; this copy no longer syncs. If this copy should be the machine, run `remote.sh reapprove <team>`",
+  grant_missing: "this machine is not approved for this team; run `remote.sh reapprove <team>`",
+  audience_mismatch: "the server answers to a different origin than the one this machine signed for",
+  unauthenticated: "the server did not accept this machine's credential; run `remote.sh reapprove <team>`",
+};
+
+async function bearerFor(serverUrl, opts = {}) {
+  const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installDir) return {};
+  let result;
+  try {
+    result = await tokenFor(serverUrl, installDir, opts);
+  } catch (caught) {
+    // A key or storage failure is a stop with its reason. It never falls back
+    // to sending the request without a credential: only an install that holds
+    // no device for this server (device_unapproved) talks to it unauthenticated.
+    const error = new Error(
+      "this machine's device key or token file could not be used" +
+      `${caught && typeof caught.code === "string" ? ` (${caught.code})` : ""}; ` +
+      "nothing was sent. Check the files under run/device, or approve this machine again with `remote.sh reapprove <team>`.");
+    error.code = "device_key_unusable";
+    error.authStop = true;
+    error.retryable = false;
+    throw error;
+  }
+  if (result.status === "device_unapproved") return {};
+  if (result.status !== "ok") {
+    const error = new Error(AUTH_STOP[result.status] ?? `could not get an access token (${result.status})`);
+    error.code = result.status;
+    error.authStop = Object.hasOwn(AUTH_STOP, result.status);
+    error.retryable = !error.authStop;
+    if (result.status === "rate_limited") {
+      // The token exchange was answered with a 429: a wait, not a stop. Carried like any 429 so the
+      // loop waits what the server asked and says so in status.
+      error.status = 429;
+      error.retryAfterS = result.retry_after_s ?? null;
+    }
+    throw error;
+  }
+  const cache = JSON.parse(readFileSync(result.file, "utf8"));
+  return { Authorization: `Bearer ${cache.access_token}` };
+}
+
+// A read cut by the peer before its answer (ECONNRESET: a server task replaced during a deploy, or
+// a connection the edge dropped) is sent once more after a short wait. A read changes nothing, so
+// asking again is safe; a write, an HTTP answer and every other failure are left as they are.
+export const RESET_RETRY_WAIT_MS = 1500;
+let resetRetryWaitMs = RESET_RETRY_WAIT_MS;
+export function setResetRetryWaitForTest(ms) { resetRetryWaitMs = ms; }
+
+function cutBeforeAnswer(error) {
+  if (error?.status !== undefined) return false;
+  return causeOf(error).code === "ECONNRESET" || error?.code === "ECONNRESET";
+}
+
+async function sendOnceRetryingReset(config, path, init, authHeaders) {
+  try {
+    return await sendOnce(config, path, init, authHeaders);
+  } catch (error) {
+    if ((init.method ?? "GET") !== "GET" || !cutBeforeAnswer(error)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, resetRetryWaitMs));
+    return sendOnce(config, path, init, authHeaders);
+  }
+}
+
+async function send(config, path, init) {
+  const authHeaders = await bearerFor(config.server_url);
+  try {
+    return await sendOnceRetryingReset(config, path, init, authHeaders);
+  } catch (error) {
+    if (error.status !== 401 || !authHeaders.Authorization) throw error;
+    // One retry, never a loop: an expired token carries the nonce for the next
+    // one; any other 401 gets one fresh token, and a refusal there is a stop.
+    const nonce = error.code === "token_expired" ? nonceFromRefusal(error.body) : null;
+    const fresh = await bearerFor(config.server_url, { force: true, nonce });
+    return sendOnce(config, path, init, fresh);
+  }
+}
+
+// A gateway or edge answers these with its own page and none of this protocol's headers. They are
+// weather, not a decision of the server and not a version mismatch: the loop waits and asks again.
+// 429 belongs here for the same reason: an edge (a load balancer, a firewall) that limits a client
+// answers with its own body, and that must never end the engine.
+const WEATHER_STATUSES = [429, 502, 503, 504];
+
+function intermediaryFailure(response, json = null) {
+  const error = new Error(response.status === 429
+    ? "HTTP 429 rate limited"
+    : `HTTP ${response.status} intermediary failure`);
+  error.status = response.status; error.retryable = true;
+  if (response.status === 429) error.retryAfterS = retryAfterOf(response.headers, json);
+  return error;
+}
+
+async function sendOnce(config, path, rawInit, authHeaders) {
+  // `unbound`: the answer is not about one team's stream (an account key, a device list), so it
+  // carries no server/team binding to check. Everything else about the request is the same.
+  const { unbound = false, ...init } = rawInit;
   const headers = {
     ...init.headers,
     "Agmsg-Protocol-Version": PROTOCOL,
     "Agmsg-Client-Version": clientVersion(),
-    "Agmsg-Team-ID": config.remote_team_id,
+    ...teamHeaders(config),
     ...authHeaders,
   };
   const url = endpoint(config.server_url, path);
@@ -1834,20 +2299,24 @@ async function send(config, path, init, authHeaders) {
   }
   let body;
   try { body = JSON.parse(text); } catch {
-    if (!response.ok && [502, 503, 504].includes(response.status)) {
-      const error = new Error(`HTTP ${response.status} intermediary failure`);
-      error.status = response.status; error.retryable = true;
-      throw error;
+    if (!response.ok && WEATHER_STATUSES.includes(response.status)) {
+      throw intermediaryFailure(response);
     }
-    throw new Error(`HTTP ${response.status} returned invalid JSON`);
+    // httpStatus, not status: `status` decides whether a failure is retried, and
+    // this error has never been retried. It only lets a caller that has to tell
+    // a refused address (401, 410) from weather read what the server said.
+    const invalid = new Error(`HTTP ${response.status} returned invalid JSON`);
+    invalid.httpStatus = response.status;
+    throw invalid;
   }
   if (protocol !== PROTOCOL) {
-    if (!response.ok && [502, 503, 504].includes(response.status)) {
-      const error = new Error(`HTTP ${response.status} intermediary failure`);
-      error.status = response.status; error.retryable = true;
-      throw error;
+    if (!response.ok && WEATHER_STATUSES.includes(response.status)) {
+      throw intermediaryFailure(response, body);
     }
-    throw new Error("response protocol version mismatch");
+    if (response.status === 404 && protocol === null) throw notFoundNoProtocolError(url);
+    const mismatch = new Error("response protocol version mismatch");
+    mismatch.httpStatus = response.status;
+    throw mismatch;
   }
   if (!response.ok) {
     validateErrorBinding(config, response.status, body);
@@ -1863,12 +2332,14 @@ async function send(config, path, init, authHeaders) {
     // and collapsing them too would erase the hosted edge's snake_case codes
     // -- re-creating the "sync stopped with no reason in the log" failure the
     // errorCode() bridge exists to prevent.
-    const safeCode = /^[a-z][a-z0-9-]{0,63}$/.test(code) ? code : "unknown-error";
-    const error = new Error(`HTTP ${response.status} ${safeCode}`);
+    const safeCode = /^[a-z][a-z0-9_-]{0,63}$/.test(code) ? code : "unknown-error";
+    const detail = refusalDetail(body);
+    const error = new Error(`HTTP ${response.status} ${safeCode}${detail ? ` ${detail}` : ""}`);
     error.status = response.status; error.code = code; error.body = body;
+    if (response.status === 429) error.retryAfterS = retryAfterOf(response.headers, body);
     throw error;
   }
-  validateBinding(config, body);
+  if (!unbound) validateBinding(config, body);
   return body;
 }
 
@@ -1903,6 +2374,23 @@ async function send(config, path, init, authHeaders) {
 // the edge emits the nested shape, DELETE the string branch — leaving it is how
 // "two shapes" quietly becomes the contract and a third implementation picks
 // whichever it likes.
+// The server's own explanation of a refusal (error.message), reduced to one
+// line of printable ASCII-or-text, at most 500 characters. It is server text, so
+// it is untrusted: control and escape characters are removed, whitespace runs
+// collapse to one space, and nothing is added to it. A body without a string
+// message gives "" and the caller's line stays as it was.
+export function refusalDetail(body) {
+  const message = body?.error?.message;
+  if (typeof message !== "string") return "";
+  const clean = message
+    .replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, "")
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return [...clean].slice(0, 500).join("");
+}
+
 export function errorCode(body) {
   const error = body?.error;
   if (typeof error === "string" && error.length > 0) return error;
@@ -1927,22 +2415,79 @@ export function validateErrorBinding(config, status, body) {
   if (claimsIdentity || (!preResolution && claimsProtocol)) validateBinding(config, body);
 }
 
+// A server that issues device credentials keeps its health probe open and does not say which
+// team exists. For a machine that holds a device there, the team is confirmed by an authenticated
+// team read instead: the answer carries the server's own binding (protocol, instance, team) and
+// send() refuses one that disagrees. A server that says nothing and a machine with no device
+// still end with team_id absent, which every caller treats as a disagreement.
+const TEAM_CONFIRM_TTL_MS = 5 * 60_000;
+const teamConfirmedUntil = new Map();
+
+export async function confirmTeamWithCredential(serverUrl, teamId, body) {
+  if (body.team_id !== undefined) return body;
+  const key = `${serverUrl}|${teamId}`;
+  if ((teamConfirmedUntil.get(key) ?? 0) > Date.now()) return { ...body, team_id: teamId };
+  const auth = await bearerFor(serverUrl);
+  if (!auth.Authorization) return body;
+  const capabilities = await send(
+    { server_url: serverUrl, remote_team_id: teamId, server_instance_id: body.server_instance_id },
+    "/v1/capabilities", {});
+  if (capabilities?.team_id !== teamId) return body;
+  teamConfirmedUntil.set(key, Date.now() + TEAM_CONFIRM_TTL_MS);
+  return { ...body, team_id: teamId };
+}
+
 // `teamId` is required, not optional: a health check that does not say which
 // team it is asking about cannot be answered per-team, and an edge that routes
 // by team would have to guess. Same header name as send() — one name for one
 // fact, so a gateway does not have to know two.
-async function health(serverUrl, teamId) {
-  let response;
-  try {
-    response = await requestIdentity(endpoint(serverUrl, "/v1/health"), {
-      headers: { "Agmsg-Team-ID": teamId, "Agmsg-Client-Version": clientVersion() },
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch (error) {
-    error.retryable = true;
-    throw error;
+//
+// It carries this machine's access token when it has one. A hosted gateway answers
+// an anonymous health with "up" and its features only: the server instance, the
+// database state and the bound team are for a signed-in device, so without the
+// token this check could never pass there.
+//
+// A 401 on it is handled as send() handles one on any other route: a hosted gateway answers a
+// revoked or unknown token with a bare "unauthenticated" (only the token exchange says why), so
+// the cached token is dropped and exchanged once, and a refusal there is the stated stop (a
+// removed machine says it was removed). Without this, a removed machine whose cached token had
+// not yet expired read the 401 as "server health is unavailable or unbound".
+// <teamMode>: own/default/undefined, read by the caller from its own binding -- this
+// function has only a bare serverUrl and teamId, never a binding to read one from
+// itself. Carried whenever given, authenticated or not, the same as Agmsg-Team-ID
+// right next to it: this request authenticates exactly when this machine already
+// holds an approved device for the server (the `auth` built below), making it, like
+// any other authenticated request naming the team, one Agmsg-Team-Mode belongs on.
+export async function health(serverUrl, teamId, teamMode) {
+  const ask = async (auth) => {
+    try {
+      return await requestIdentity(endpoint(serverUrl, "/v1/health"), {
+        headers: { ...auth, "Agmsg-Team-ID": teamId,
+          ...(teamMode ? { "Agmsg-Team-Mode": teamMode } : {}),
+          "Agmsg-Client-Version": clientVersion() },
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (error) {
+      error.retryable = true;
+      throw error;
+    }
+  };
+  const auth = await bearerFor(serverUrl);
+  let response = await ask(auth);
+  if (response.status === 401 && auth.Authorization) {
+    // One retry, never a loop: an expired token carries the nonce for the next one.
+    let refusal = null;
+    try { refusal = JSON.parse(await response.text()); } catch { /* no body: a plain fresh token */ }
+    const nonce = errorCode(refusal) === "token_expired" ? nonceFromRefusal(refusal) : null;
+    response = await ask(await bearerFor(serverUrl, { force: true, nonce }));
   }
   if (response.headers.get("agmsg-protocol-version") !== PROTOCOL) {
+    // A 429's body may carry the wait when no header does; read it (bounded by the response limit)
+    // before the response is thrown away.
+    let limitedBody = null;
+    if (response.status === 429) {
+      try { limitedBody = JSON.parse(await response.text()); } catch { /* the header alone, or the default */ }
+    }
     response.discard();
     // AN ERROR PAGE IS NOT A PROTOCOL MISMATCH.
     //
@@ -1957,22 +2502,33 @@ async function health(serverUrl, teamId) {
     // The distinction is what makes this safe: a 200 whose header says a
     // different version IS a real mismatch and must still be fatal. Only an
     // unsuccessful 502/503/504 is treated as weather.
-    if (!response.ok && [502, 503, 504].includes(response.status)) {
-      const error = new Error(`HTTP ${response.status} intermediary failure`);
-      error.status = response.status;
-      error.retryable = true;
-      throw error;
+    if (!response.ok && WEATHER_STATUSES.includes(response.status)) {
+      throw intermediaryFailure(response, limitedBody);
+    }
+    // A 404 with no protocol header at all is an address this server no longer serves (the
+    // 1.9 agmsg cloud address after the move to 1.10 answers exactly this), not a server that
+    // speaks another protocol: it is a refusal, so status can name the step that fixes it.
+    if (response.status === 404 && response.headers.get("agmsg-protocol-version") === null) {
+      throw notFoundNoProtocolError(endpoint(serverUrl, "/v1/health"));
     }
     throw new Error("health protocol version mismatch");
+  }
+  // A 429 is weather whatever its body is: it is settled BEFORE the body is parsed, so a text or
+  // malformed body that carries the protocol header (a gateway backfills it) cannot end the engine.
+  if (response.status === 429) {
+    let limited = null;
+    try { limited = JSON.parse(await response.text()); } catch { /* header or default */ }
+    throw intermediaryFailure(response, limited);
   }
   const body = await response.json();
   if (!response.ok || body.status !== "ok" || body.database !== "ok" || !UUID_V7.test(body.server_instance_id)) {
     const error = new Error("server health is unavailable or unbound");
     error.status = response.status;
-    error.retryable = response.status === 503;
+    error.retryable = response.status === 503 || response.status === 429;
+    if (response.status === 429) error.retryAfterS = retryAfterOf(response.headers, body);
     throw error;
   }
-  return body;
+  return confirmTeamWithCredential(serverUrl, teamId, body);
 }
 
 function validateBinding(config, body) {
@@ -2217,7 +2773,7 @@ export function storageDriverExitGraceMs(busyTimeoutEnv = process.env.AGMSG_BUSY
   return usable + 5000;
 }
 
-function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
+export function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
   holdsRegistryLock = false, onNotice = null }) {
   return new Promise((resolve, reject) => {
     const childEnvironment = { ...process.env };
@@ -2280,11 +2836,22 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
         stdin = "ignore";
       }
       // windowsHide: the same disconnect fails every child created without it.
+      // On POSIX the driver leads its own process group, so a timeout or a stopped engine can end the
+      // whole group: a sqlite3 started by the driver is a grandchild, and killing only the driver's pid
+      // left it running (and holding the store's writer lock) after the engine had given up on it.
       child = spawn("bash", childArgs, {
         stdio: [stdin, "pipe", "pipe"],
         env: childEnvironment,
         windowsHide: true,
+        detached: process.platform !== "win32",
       });
+      // A driver that holds the team's registry lock is NOT put on the list the engine ends at exit: that
+      // driver releases the lock from its own trap, and the group kill is a SIGKILL, which runs no trap. An
+      // engine stopped while such a driver was between moving its holder record aside and removing the lock
+      // left `.config.lock` behind with no holder, and the next command for the team waited 10 s on it. It
+      // still leads its own group and ends by itself; only the storage drivers (a sqlite3 under them holds
+      // the store's writer lock) are ended with the engine.
+      if (process.platform !== "win32" && child.pid && !holdsRegistryLock) liveDriverGroups.add(child.pid);
       if (inputSupplied && process.platform === "win32") {
         // The child opens the file by name; this handle was only for the
         // unlink attempt in stageInput.
@@ -2328,6 +2895,7 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
       for (const stream of [child.stdin, child.stdout, child.stderr]) {
         stream?.destroy();
       }
+      endDriverGroup(child);
       if (running) {
         try {
           // Unchanged, and it still matters: on the pipe path a write that
@@ -2336,7 +2904,7 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
           // exit". What changed is only who can be on that path -- a driver
           // holding the registry lock is handed a file instead, so it is never
           // the one being killed. See the note on stageInput.
-          child.kill("SIGKILL");
+          killDriverGroup(child);
           return;
         } catch { /* already gone; fall through and settle now */ }
       }
@@ -2403,6 +2971,9 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
     // would then wait forever for output nobody is going to end. Only success
     // goes on to 'close', because only success has to parse all of stdout.
     child.on("exit", (code, signal) => {
+      // The driver itself is gone, whatever its status: anything it started (a sqlite3 holding the
+      // store's writer lock) goes with it, and the group is no longer ours to signal afterwards.
+      endDriverGroup(child);
       if (failure) { fail(failure); return; }
       // A clean exit after a broken write is not a clean sync: the child cannot
       // have read input the parent never finished sending, so a "success" here
@@ -2431,6 +3002,7 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
       fail(error);
     });
     child.on("close", () => {
+      if (child.pid) liveDriverGroups.delete(child.pid);
       if (failure) { settle(failure, null); return; }
       // Order-independent with the exit above: whichever of them ran, a stdin
       // write that lost its reader means the child cannot have received the
@@ -2495,10 +3067,34 @@ const STORAGE_BUSY_RETRY_BUDGET_MS = 300000;
 export async function driver(operation, config, input, extra = [], dependencies = {}) {
   const script = process.env.AGMSG_SYNC_DRIVER;
   if (!script) throw new Error("AGMSG_SYNC_DRIVER is not set");
-  const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  // The wait between busy retries ends early when the round trip's bound passes.
+  const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    roundTrip.controller?.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  }));
   const eventCall = dependencies.eventCall ?? event;
-  const budgetMs = STORAGE_BUSY_RETRY_BUDGET_MS;
-  const run = () => runDriver({
+  const budgetMs = dependencies.busyBudgetMs ?? STORAGE_BUSY_RETRY_BUDGET_MS;
+  // A caller that must finish by a wall-clock time passes `deadlineAt` (ms since
+  // the epoch). It then bounds every call by real elapsed time, not by the sum of
+  // the waits: each call's store wait is capped at what is left, and no retry
+  // starts or sleeps past it.
+  // A bounded round trip is such a caller: its bound caps each store wait too.
+  const deadlineAt = dependencies.deadlineAt ?? roundTrip.deadlineAt ?? null;
+  const deadlineError = (reason) => Object.assign(
+    new Error(`storage sync ${operation} for team '${config.local_team}': ${reason}`),
+    { code: "storage-busy", retryable: true });
+  // runDriver copies the environment when it is called, so the cap on the child's
+  // store wait is set around that one call and put back at once; runDriver itself
+  // takes no environment parameter (the secret boundary stays a single named value).
+  const run = () => {
+    if (deadlineAt === null) return start();
+    const previous = process.env.AGMSG_BUSY_TIMEOUT;
+    process.env.AGMSG_BUSY_TIMEOUT = String(Math.min(5000, Math.max(0, Math.floor(deadlineAt - Date.now()))));
+    try { return start(); } finally {
+      if (previous === undefined) delete process.env.AGMSG_BUSY_TIMEOUT; else process.env.AGMSG_BUSY_TIMEOUT = previous;
+    }
+  };
+  const start = () => runDriver({
     args: [script, operation, config.local_team, config.server_instance_id,
       config.remote_team_id, String(config.protocol_version), ...extra],
     label: "storage sync",
@@ -2517,13 +3113,25 @@ export async function driver(operation, config, input, extra = [], dependencies 
   // last statement was the busy one -- the operation returned at that point.
   let waitedMs = 0;
   for (let attempt = 1; ; attempt += 1) {
+    // A bounded round trip that has expired starts no new driver call: only a call
+    // already running is waited for.
+    if (roundTrip.expired) throw Object.assign(new Error(roundTrip.reason), { code: "round-trip-deadline" });
+    if (deadlineAt !== null && Date.now() >= deadlineAt) {
+      throw deadlineError("the store did not come free before this command's deadline; nothing was started");
+    }
     try {
       return await run();
     } catch (error) {
       const busy = error?.driverExitCode === STORAGE_BUSY_EXIT;
       if (!busy && !(STORAGE_OPEN_RETRY_OPERATIONS.has(operation) && STORAGE_OPEN_FAILURE.test(error?.driverStderr ?? ""))) throw error;
       const waitMs = Math.min(STORAGE_BUSY_WAIT_CAP_MS, 1000 * 2 ** (attempt - 1));
-      if (waitedMs + waitMs > budgetMs) {
+      if (deadlineAt !== null && Date.now() + waitMs >= deadlineAt) {
+        error.message += " -- the store did not come free before this command's deadline";
+        error.code = busy ? "storage-busy" : "storage-unavailable";
+        error.retryable = true;
+        throw error;
+      }
+      if (deadlineAt === null && waitedMs + waitMs > budgetMs) {
         // The driver's own sentence stays in front; what is added is how long
         // this waited, so the operator can tell "held for minutes" from
         // "held forever".
@@ -2649,6 +3257,21 @@ function ageHistory(config) {
     ...initial,
     ...(config.age_v1_runtime_history ?? []),
   ];
+}
+
+// The epoch a roster snapshot AT `sequence` is sealed under: the one
+// effective for the message that would come right after it (effective_from_seq
+// <= sequence + 1), not currentAgeEpoch's own target (effective_from_seq <=
+// sequence) -- that selector answers "which epoch sealed the message AT this
+// sequence", and a snapshot taken before any message exists (sequence "0",
+// a fresh connect) has no message at sequence 0 to ask that of: every epoch's
+// effective_from_seq is >= "1", so currentAgeEpoch(config, "0") always finds
+// no candidate and a first E2EE snapshot could never be written. A snapshot
+// describes the roster as of `sequence`, sealed under whichever key is
+// current for whatever comes next, which is well-defined even when nothing
+// has been written yet.
+function rosterSnapshotAgeEpoch(config, sequence) {
+  return currentAgeEpoch(config, String(BigInt(sequence) + 1n));
 }
 
 function currentAgeEpoch(config, serverSeq) {
@@ -3112,12 +3735,13 @@ export async function configure(args) {
       (cipherProfile === "age-v1" && minimumSecurity !== "e2ee-required")) {
     throw new Error(`${cipherProfile} requires its explicit matching minimum-security mode`);
   }
-  const serverUrl = new URL(args.server).toString().replace(/\/$/, "");
+  // An address that is itself a credential arrives in the environment, not in argv.
+  const serverUrl = new URL(args.server ?? process.env.AGMSG_REMOTE_ENDPOINT).toString().replace(/\/$/, "");
   const binding = await readConnectedBinding(team);
   if (serverUrl !== binding.endpoint || args["team-id"] !== binding.remote_team_id) {
     throw new Error("configure binding does not match remote.sh connect");
   }
-  const ready = await health(serverUrl, binding.remote_team_id);
+  const ready = await health(serverUrl, binding.remote_team_id, binding.team_mode);
   if (ready.server_instance_id !== binding.server_instance_id) {
     throw new Error("health server instance does not match remote.sh connect");
   }
@@ -3188,9 +3812,11 @@ export async function configure(args) {
       throw new Error("existing sync config binding is invalid");
     }
     validateLocalSecurityHistory(previous.local_security_history);
+    // The same server and the same team under a new address (a 1.9 agmsg cloud address that a
+    // new approval replaced with the server's own) is the same binding: the address follows,
+    // as set-endpoint does. Another server, team or cipher is still refused.
     if (previous.server_instance_id !== config.server_instance_id ||
         previous.remote_team_id !== config.remote_team_id ||
-        previous.server_url !== config.server_url ||
         previous.cipher_profile !== config.cipher_profile) {
       throw new Error("configure cannot replace an existing binding or cipher profile");
     }
@@ -3255,6 +3881,19 @@ export async function rosterSequencesFor(config, dependencies = {}) {
   const rosterFile = dependencies.rosterFile ?? rosterFileFor(config.local_team);
   if (!rosterFile) return [];
   const journalPath = join(dirname(rosterFile), "roster.jsonl");
+  // The journal only grows, and every cycle used to read and parse all of it. Its size, modification
+  // time and inode name the content closely enough to reuse the answer; any change reads it again,
+  // and only an answer from a journal that parsed whole is kept. Injected readers (tests) skip it.
+  const cacheKey = dependencies.readFileCall ? null : `${journalPath}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`;
+  let signature = null;
+  if (cacheKey) {
+    try {
+      const info = await (dependencies.statCall ?? stat)(journalPath);
+      signature = `${info.size}:${info.mtimeMs}:${info.ino}`;
+      const kept = rosterSequenceCache.get(cacheKey);
+      if (kept && kept.signature === signature) return [...kept.sequences];
+    } catch { signature = null; }
+  }
   let text;
   try { text = await readFileCall(journalPath, "utf8"); }
   catch (error) {
@@ -3299,8 +3938,37 @@ export async function rosterSequencesFor(config, dependencies = {}) {
     }
     sequences.add(record.server_seq);
   }
-  return [...sequences].sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1);
+  const sorted = [...sequences].sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1);
+  if (cacheKey && signature) rosterSequenceCache.set(cacheKey, { signature, sequences: sorted });
+  return sorted;
 }
+const rosterSequenceCache = new Map();
+
+// Driver processes this engine started that lead their own process group (POSIX). Killing the group
+// ends the driver and anything it started, which killing the driver's pid alone does not.
+export const liveDriverGroups = new Set();
+export function killDriverGroup(child) {
+  if (process.platform !== "win32" && child.pid) {
+    try { process.kill(-child.pid, "SIGKILL"); liveDriverGroups.delete(child.pid); return; }
+    catch { /* the group is gone, or never existed; fall back to the pid */ }
+  }
+  child.kill("SIGKILL");
+}
+// Ends the group of a driver this engine started and forgets it. Safe to call again: a group that is
+// already gone, or already forgotten, is left alone (its leader's pid cannot be reused while a
+// member of the group is alive, and nothing is signalled once it is forgotten).
+export function endDriverGroup(child) {
+  if (process.platform === "win32" || !child.pid || !liveDriverGroups.has(child.pid)) return;
+  liveDriverGroups.delete(child.pid);
+  try { process.kill(-child.pid, "SIGKILL"); } catch { /* nothing left in the group */ }
+}
+export function killAllDriverGroups() {
+  for (const pid of liveDriverGroups) {
+    try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ }
+  }
+  liveDriverGroups.clear();
+}
+process.on("exit", killAllDriverGroups);
 
 // The member ids in this team's local roster, and the ids its roster journal
 // records as having left. Null when either cannot be read, so the caller
@@ -3313,9 +3981,11 @@ export async function localMemberIds(config, dependencies = {}) {
     const value = JSON.parse(await readFileCall(rosterFile, "utf8"));
     if (!value?.agents || typeof value.agents !== "object" || Array.isArray(value.agents)) return null;
     const ids = new Set();
-    for (const agent of Object.values(value.agents)) {
+    const names = new Map();
+    for (const [name, agent] of Object.entries(value.agents)) {
       if (typeof agent?.member_id !== "string" || !agent.member_id) return null;
       ids.add(agent.member_id);
+      names.set(agent.member_id, name);
     }
     const left = new Set();
     let text = "";
@@ -3327,28 +3997,70 @@ export async function localMemberIds(config, dependencies = {}) {
       try { record = JSON.parse(line); } catch { return null; }
       if (record?.type === "member_left" && typeof record.member_id === "string") left.add(record.member_id);
     }
-    return { ids, left };
+    return { ids, left, names };
   } catch {
     return null;
   }
 }
 
+// The members this machine syncs read state for, beyond the server's list.
+//
+// The server's members table is the roster the team registered with. A member
+// who joins afterwards is announced only by member_joined inside the encrypted
+// message stream, which the server cannot read, so it never gets a row there --
+// and read state built from /v1/members alone never carried that member's read
+// marks to any other machine (measured on a reference server: only the founding
+// member had read state; three members who joined later had none).
+//
+// Only when the server lists "unlisted-member-read-state": that server answers
+// for these ids when asked, and an older server does not, so against it this
+// returns nothing and read state stays exactly as it was. A member that left is
+// not sent; an id without a valid UUIDv7 is not sent.
+export function unlistedReadMembers(capabilities, members, known) {
+  const features = Array.isArray(capabilities?.features) ? capabilities.features : [];
+  if (!features.includes("unlisted-member-read-state") || !known?.names) return [];
+  const listed = new Set(members.map((member) => member.member_id));
+  const result = [];
+  for (const [memberId, name] of known.names) {
+    if (listed.has(memberId) || known.left.has(memberId) || !UUID_V7.test(memberId)) continue;
+    result.push({ member_id: memberId, name });
+  }
+  return result.sort((a, b) => (a.member_id < b.member_id ? -1 : a.member_id > b.member_id ? 1 : 0));
+}
+
+// `roundCapabilities`: the capabilities the round trip that is calling this
+// already read (and validated). With it, this does not ask the server a second
+// time; without it (a caller on its own) it reads them itself.
 // The last missing set `roster.incomplete` reported, per local team, for this
 // engine process (see readStateCycle).
 const rosterNoticeLogged = new Map();
 
-export async function readStateCycle(config, limit, dependencies = {}) {
+const driverCapabilitiesMemo = new Map();
+export async function driverCapabilitiesOnce(config, driverCall) {
+  const key = `${process.env.AGMSG_SYNC_DRIVER ?? ""}\0${config.local_team}`;
+  if (driverCapabilitiesMemo.has(key)) return driverCapabilitiesMemo.get(key);
+  const value = await driverCall("capabilities", config, []);
+  driverCapabilitiesMemo.set(key, value);
+  return value;
+}
+
+export async function readStateCycle(config, limit, dependencies = {}, roundCapabilities = null) {
   const driverCall = dependencies.driverCall ?? driver;
   const requestCall = dependencies.requestCall ?? request;
   const eventCall = dependencies.eventCall ?? event;
   const localAgentsCall = dependencies.localAgentsCall ?? localAgentRoster;
   const rosterSequencesCall = dependencies.rosterSequencesCall ?? rosterSequencesFor;
-  const driverCapabilities = await driverCall("capabilities", config, []);
+  // What the storage driver can do does not change while this process runs, so the resident engine
+  // asks once per team and driver instead of starting a driver process every cycle. A driver supplied
+  // by a caller (a test) is asked every time, as before.
+  const driverCapabilities = dependencies.driverCall
+    ? await driverCall("capabilities", config, [])
+    : await driverCapabilitiesOnce(config, driverCall);
   if (!stage2ReadStateSupported(driverCapabilities)) {
     await eventCall("read-state.skipped", { reason: "driver-capability-not-advertised" });
     return;
   }
-  const initialCapabilities = await requestCall(config, "/v1/capabilities");
+  const initialCapabilities = roundCapabilities ?? await requestCall(config, "/v1/capabilities");
   validateCapabilities(config, initialCapabilities);
   const { capabilities, members } = await consistentReadStateContext(
     config, initialCapabilities, requestCall,
@@ -3411,11 +4123,29 @@ export async function readStateCycle(config, limit, dependencies = {}) {
     });
     noticeMemo.delete(config.local_team);
   }
+  // Members who joined after the team was registered (see
+  // unlistedReadMembers). Empty against a server that does not offer it.
+  const unlisted = unlistedReadMembers(capabilities, members, known);
+  const askUnlisted = Array.isArray(capabilities?.features) &&
+    capabilities.features.includes("unlisted-member-read-state");
+  const readMembers = [...members, ...unlisted];
+  const readMemberIds = new Set(readMembers.map((member) => member.member_id));
+  const pageRequest = (updates, pageAfter, pageLimit) => JSON.stringify(askUnlisted
+    ? { updates, page_after: pageAfter, page_limit: pageLimit, include_unlisted_members: true }
+    : { updates, page_after: pageAfter, page_limit: pageLimit });
   const rosterSeqs = await rosterSequencesCall(config, dependencies);
   const prepared = await driverCall("read-prepare", config, [{ type: "sync_read_context",
     min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
-    members, local_agents: localAgents, roster_seqs: rosterSeqs }]);
-  const batches = readStateUpdateBatches(members, prepared);
+    members: readMembers, local_agents: localAgents, roster_seqs: rosterSeqs }]);
+  // The driver could not settle a consistent answer this cycle (what it read changed under it, twice,
+  // and a change that could lower an answer came in): nothing was written, no mark moved, and the
+  // next cycle works it out again. An ordinary outcome, said in the log -- never a long lock.
+  const skipped = prepared.find((record) => record?.type === "sync_read_skipped");
+  if (skipped) {
+    await eventCall("read-state.skipped", { reason: String(skipped.reason ?? "unknown") });
+    return;
+  }
+  const batches = readStateUpdateBatches(readMembers, prepared);
   const pageLimit = Math.min(limit, 1000);
   let page;
   const blockedThisCycle = new Set();
@@ -3425,7 +4155,7 @@ export async function readStateCycle(config, limit, dependencies = {}) {
       try {
         page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ updates: remaining, page_after: null, page_limit: pageLimit }) });
+          body: pageRequest(remaining, null, pageLimit) });
         break;
       } catch (error) {
         const reportedMemberId = error?.body?.error?.details?.member_id;
@@ -3433,7 +4163,7 @@ export async function readStateCycle(config, limit, dependencies = {}) {
           ? reportedMemberId
           : remaining.find((update) => update.exact_wire_ids.length > 0)?.member_id;
         if (error?.code !== "read-state-limit-exceeded" || !UUID_V7.test(reportedMemberId ?? "") ||
-            !members.some((member) => member.member_id === reportedMemberId) ||
+            !readMemberIds.has(reportedMemberId) ||
             !UUID_V7.test(memberId ?? "") || blockedThisCycle.has(memberId)) {
           throw error;
         }
@@ -3453,7 +4183,7 @@ export async function readStateCycle(config, limit, dependencies = {}) {
     if (pageAfter !== null) {
       page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ updates: [], page_after: pageAfter, page_limit: pageLimit }) });
+        body: pageRequest([], pageAfter, pageLimit) });
     }
     validateReadStatePage(config, page, pageLimit, pageAfter);
     for (const item of page.items) {
@@ -3462,9 +4192,12 @@ export async function readStateCycle(config, limit, dependencies = {}) {
       }
       if (item.kind === "frontier") seenFrontiers.add(item.member_id);
     }
+    // A member another machine has but this one has not materialised yet is
+    // left for a later cycle: the driver applies read state only for members
+    // it was given, and that member's marks are useless here until it exists.
     const records = [{ type: "sync_read_snapshot",
       min_available_seq: page.min_available_seq, current_seq: page.current_seq },
-    ...page.items.map((item) => item.kind === "frontier" ?
+    ...page.items.filter((item) => readMemberIds.has(item.member_id)).map((item) => item.kind === "frontier" ?
       { type: "sync_read_frontier", member_id: item.member_id, server_seq: item.server_seq } :
       { type: "sync_read_exact", member_id: item.member_id, wire_id: item.wire_id })];
     const applied = await driverCall("read-apply", config, records);
@@ -3477,7 +4210,11 @@ export async function readStateCycle(config, limit, dependencies = {}) {
     if (!page.has_more) break;
     pageAfter = page.next_page_after;
   }
-  if (seenFrontiers.size !== members.length ||
+  // Every listed member must be answered. When unlisted members were asked
+  // for, the server also answers for late joiners -- this machine's and other
+  // machines' -- so the stream may carry more than the listed set; without the
+  // request it must be exactly that set, as before.
+  if ((!askUnlisted && seenFrontiers.size !== members.length) ||
       members.some((member) => !seenFrontiers.has(member.member_id))) {
     throw new Error("read-state stream omitted a member frontier");
   }
@@ -3727,8 +4464,10 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // Only the storage driver is told what to leave out, and only when there is
     // something: its input is otherwise byte-for-byte what it always was.
     const plan = skipPlan(skips);
-    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? prepareInput :
-      [{ ...prepareInput[0],
+    const rotationPending = writeProfile.eligible && await keyRotationPending(config);
+    const storageBase = rotationPending ? [{ ...prepareInput[0], allow_new: false }] : prepareInput;
+    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? storageBase :
+      [{ ...storageBase[0],
         ...(plan.positions.length > 0 ? { skip_positions: plan.positions } : {}),
         ...(plan.recheck.length > 0 ? { recheck_positions: plan.recheck } : {}) }];
     const [prepared, rosterPrepared] = await Promise.all([
@@ -3757,11 +4496,16 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       .map((record) => ({ ...record, sync_axis: "roster" }));
     const rotationIndex = rosterCandidates.findIndex((record) =>
       record.projection?.kind === "key_rotated");
-    candidates = (rotationIndex === -1 ? [
-      ...rosterCandidates,
-      ...prepared.filter((record) => record.type === "sync_push_candidate")
-        .map((record) => ({ ...record, sync_axis: "messages" })),
-    ] : rosterCandidates.slice(0, rotationIndex + 1)).slice(0, pushLimit);
+    const messageCandidates = prepared.filter((record) => record.type === "sync_push_candidate")
+      .map((record) => ({ ...record, sync_axis: "messages" }));
+    // Rows already sealed to the old key go out BEFORE the announcement: they
+    // then sit ahead of the position where the new key takes over and stay
+    // valid. Only when none is left does the announcement go, alone; nothing new
+    // was sealed in the meantime (the storage driver was told not to), and what
+    // is written afterwards is sealed to the new key once it is in force.
+    candidates = (rotationIndex === -1 ? [...rosterCandidates, ...messageCandidates] :
+      messageCandidates.length > 0 ? [...rosterCandidates.slice(0, rotationIndex), ...messageCandidates] :
+        rosterCandidates.slice(0, rotationIndex + 1)).slice(0, pushLimit);
     if (!state) throw new Error("driver omitted sync_state");
     sequence(state.transport_cursor, "transport_cursor");
     await eventCall("push.prepared", { count: candidates.length, local_positions: candidates.map((item) => item.local_position),
@@ -3872,6 +4616,15 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // failing path above reports through note().
     await note(eventCall, "push.posted", { count: posted.acks.length });
     await reportAcks(eventCall, await recordAcks(posted.acks));
+    // This machine's own rotation announcement is now confirmed at a server
+    // sequence. It comes back in the pull below as a row this machine already
+    // holds (reconciled), which never activates anything, so without this the
+    // new epoch would stay unused until the engine restarted: the next message
+    // is sealed to the old key at a position where the new one is in force, and
+    // every machine quarantines it, this one included.
+    if (candidates.some((candidate) => candidate.projection?.kind === "key_rotated")) {
+      await activateKeyRotationsCall(config);
+    }
   }
   // A full push page (and eligible) means at least a full page was available,
   // so the loop treats it as "more remains" and stays in catch-up. An exactly-
@@ -3933,16 +4686,36 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // The storage cursor is the transport checkpoint. Apply the idempotent
     // roster side first so a registry failure cannot advance past an event it
     // did not durably record; a later storage failure simply replays roster.
-    const applied = await driverCall("apply", config, messageRecords);
-    await logApplyCall(config, messageRecords, applied);
+    // A page that brought nothing and did not move the cursor changes nothing in the store, so the
+    // idle cycle does not start a driver process to say so; the event is still written.
+    const nothingPulled = page.messages.length === 0 && page.next_after === cursor &&
+      messageRecords.length === 1 && messageRecords[0] === cursorRecord && rosterRecords.length === 0;
+    const applied = nothingPulled ? [] : await driverCall("apply", config, messageRecords);
+    if (!nothingPulled) await logApplyCall(config, messageRecords, applied);
     await eventCall("pull.applied", {
       result: applied[0] ?? null,
       roster_result: rosterApplied[0] ?? null,
+      ...(nothingPulled ? { skipped: "nothing pulled" } : {}),
     });
     cursor = page.next_after;
     if (!page.has_more) break;
   }
-  await readStateCycleCall(config, pullLimit, dependencies);
+  // The read-state round and the roster-snapshot check that follows it use what
+  // this round trip already read, not a second and third GET /v1/capabilities.
+  // The one re-read that guards against the server changing mid-round stays: the
+  // pull loop above asks again when a page runs past `current_seq`, and
+  // consistentReadStateContext asks again when the member list disagrees on
+  // `min_available_seq`. `pullCapabilities` is the freshest of those.
+  if (dependencies.roundCapabilities) dependencies.roundCapabilities.value = pullCapabilities;
+  // An engine that agmsgd runs only for a wait on an on-demand team (AGMSG_SYNC_READ_STATE_IDLE_MS,
+  // an on/off flag: the interval itself is the idle safety net, IDLE_SAFETY_NET_MS)
+  // does the read-state round, which starts driver processes, only when something moved: a pulled
+  // message, a local change (the push prepare ran), or at the idle safety net, once a minute. That is
+  // the freshness of the fetch tick it replaces. Every other engine runs it every cycle, as before.
+  const idleReadState = (dependencies.readStateIdle ?? (Number(process.env.AGMSG_SYNC_READ_STATE_IDLE_MS) > 0)) &&
+    skipPrepare && pulledCount === 0;
+  if (idleReadState) await eventCall("read-state.skipped", { reason: "idle-wait-engine" });
+  else await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what
   // the caller reads as "this cycle moved data". `checkpoint` arms or carries
   // the idle skip: non-null when this cycle ran an eligible `prepare` that
@@ -3990,7 +4763,8 @@ export { collectInstallBaseline, installChangedAgainst };
 // restart from a detached helper that outlives it. The helper notes the pid in
 // the team's pidfile (the predecessor's), then waits and runs
 // `remote.sh sync start`, again on a growing wait, until a start reports
-// "started" or reports an engine already running under a DIFFERENT pid (someone
+// "started", or says agmsgd runs the engine (`remote.sh sync start` answers "... running under
+// agmsgd (pid N)" for a team under sync mode agmsgd), or reports an engine already running under a DIFFERENT pid (someone
 // else restarted it). An "already running" under the predecessor's own pid only
 // means it has not exited yet, so that attempt is retried. A start that fails --
 // the update is still copying files, say -- is just another attempt; `sync
@@ -4029,6 +4803,7 @@ const standDownRestartScript = (polls, interval) => [
   '  [ "$rc" = 0 ] || continue',
   '  case "$out" in',
   '    *started*) note_up; exit 0 ;;',
+  '    *"running under agmsgd"*) note_up; exit 0 ;;',
   '    *already*running*) case "$out" in *"pid $old)"*) ;; *) note_up; exit 0 ;; esac ;;',
   '  esac',
   'done',
@@ -4055,6 +4830,95 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
   return child;
 }
 
+// Keeps the server's copy of the team key in step (remote.sh escrow-sync). A
+// team not joined by device approval has nothing to keep, and the command
+// exits 0 quietly there. Stderr is inherited so its one stated line reaches the
+// log; the key id is passed on the command line (it is not a secret), nothing
+// else is. Resolves to the exit status (ESCROW_SYNC_INSTALLED when a newer key
+// was installed, so this engine must reload its configuration), 1 when it
+// could not be started.
+export const ESCROW_SYNC_INSTALLED = 10;
+// remote.sh escrow-sync --fetch exits with this when the server holds no key for the
+// team at all: the team keeps its own key (connected with --e2ee), so a newer key can
+// only come by hand from the machine that rotated it.
+export const ESCROW_SYNC_OWN_KEY = 11;
+
+// What to run when this machine does not hold the team's current key. A team that
+// keeps its own key (connected with --e2ee) gets it by hand from the machine that
+// rotated it; any other team takes it from the server again.
+export function keyImportRoute(team, scriptsRoot, ownKey) {
+  const name = shellQuote(team);
+  const keySh = shellQuote(join(scriptsRoot, "key.sh"));
+  const remoteSh = shellQuote(join(scriptsRoot, "remote.sh"));
+  return ownKey
+    ? `On the machine that rotated it, run: key.sh show <the team's name there> --key-id <key-id> --reveal-secret (that machine's own key.sh and team name, which may differ from this one's; the key id is the one key.sh rotate printed there). Here, run: bash ${keySh} import ${name} --key-id <key-id> --identity-stdin and paste that key, then bash ${remoteSh} sync start ${name}`
+    : `Run: bash ${remoteSh} escrow-install ${name} and then bash ${remoteSh} sync start ${name}`;
+}
+// The engine ends with this status when the team has no sync configuration yet, so
+// a supervisor can tell "waiting for unlock" from a crash by the exit status alone.
+export const EXIT_SYNC_CONFIG_MISSING = 12;
+export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
+export const EXIT_ONCE_TIMEOUT = 14;
+// write-roster-snapshot: the server stores end-to-end encrypted teams only (403 e2ee_required) and
+// refused a plain team's snapshot. Retrying cannot help; the caller names the way out instead.
+export const EXIT_SNAPSHOT_E2EE_REQUIRED = 15;
+const SYNC_CONFIG_MISSING = "sync-config-missing";
+export const KEY_IMPORT_REQUIRED = "key-import-required";
+
+// `report` (optional) receives `retryAfterS` when escrow-sync printed a 'retry-after <s>' line: the wait
+// the server asked for after a 429, which the caller's retry schedule must not undercut.
+export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn, report = {}) {
+  return new Promise((resolveStatus) => {
+    const childEnvironment = { ...process.env };
+    for (const key of Object.keys(childEnvironment)) {
+      if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY|AGMSG_SYNC_TOKEN)/u.test(key)) delete childEnvironment[key];
+    }
+    const args = [join(scriptsRoot, "remote.sh"), "escrow-sync", team,
+      ...(fetchNewer ? ["--fetch"] : [])];
+    let child;
+    try {
+      child = spawnCall("bash", args, { stdio: ["ignore", "pipe", "inherit"], env: childEnvironment, windowsHide: true });
+    } catch { resolveStatus(1); return; }
+    let said = "";
+    child.stdout?.on?.("data", (chunk) => { if (said.length < 4096) said += String(chunk); });
+    child.stdout?.on?.("error", () => {});
+    child.on?.("close", () => {
+      const match = /^retry-after (\d{1,4})$/mu.exec(said);
+      if (match) report.retryAfterS = Number(match[1]);
+    });
+    const timer = setTimeout(() => { try { child.kill?.(); } catch { /* gone */ } }, 120000);
+    child.on?.("error", () => { clearTimeout(timer); resolveStatus(1); });
+    child.on?.("close", (code) => { clearTimeout(timer); resolveStatus(code ?? 1); });
+  });
+}
+
+export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies = {}) {
+  const load = dependencies.loadConfigCall ?? loadConfig;
+  const sync = dependencies.escrowSyncCall ?? ((name, fetchNewer, report) => runEscrowSync(name, scriptsRoot, true, spawn, report));
+  const sleep = dependencies.sleepCall ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+  let ownKey = false;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await load(team);
+    } catch (error) {
+      if (error?.code !== KEY_IMPORT_REQUIRED) throw error;
+      if (attempt > 10) {
+        // The last answer decides the route: a team that keeps its own key gets
+        // the newer one by hand, any other from the server again.
+        error.message = `${error.message}. ${keyImportRoute(team, scriptsRoot, ownKey)}`;
+        throw error;
+      }
+      const asked = {};
+      const status = await sync(team, true, asked);
+      ownKey = status === ESCROW_SYNC_OWN_KEY;
+      if (status !== ESCROW_SYNC_INSTALLED) {
+        const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, 15 * 60_000) : 0;
+        await sleep(Math.max(3000, askedMs));
+      }
+    }
+  }
+}
+
 export async function runLoop(config, options, dependencies = {}) {
   const cycleCall = dependencies.cycleCall ?? cycle;
   const sleepCall = dependencies.sleepCall ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -4069,6 +4933,24 @@ export async function runLoop(config, options, dependencies = {}) {
   const installChangedCall = dependencies.installChangedCall ?? installChangedAgainst;
   const scriptsRoot = dependencies.scriptsRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const restartCall = dependencies.restartCall ?? restartAfterStandDown;
+  const escrowSyncCall = dependencies.escrowSyncCall ??
+    ((team, fetchNewer, report) => runEscrowSync(team, scriptsRoot, fetchNewer, spawn, report));
+  const loadConfigCall = dependencies.loadConfigCall ?? loadConfig;
+  const KEY_FETCH_LIMIT = 40;
+  const KEY_FETCH_WAIT_MS = 3000;
+  let keyFetchAttempts = 0;
+  let escrowEpochsSeen = null;
+  // The post-rotation publish of the newest key epoch can fail (the server limiting this machine, a
+  // network fault). It is offered again at a spaced cadence, not every cycle: each attempt runs a
+  // short chain of processes, so the spacing is what bounds the cost of a failure that stays.
+  const clockMsCall = dependencies.clockMsCall ?? Date.now;
+  const ESCROW_RETRY_BASE_MS = 60_000;
+  const ESCROW_RETRY_CAP_MS = 15 * 60_000;
+  const escrowPendingCall = dependencies.escrowPendingCall ?? setEscrowPending;
+  let escrowRetry = null;
+  // A 429 never waits less than this, whatever the exponential step says: an edge that limits a
+  // client and sends no Retry-After must not be asked again a second later.
+  const RATE_LIMIT_FLOOR_MS = 5000;
 
   // An explicit --limit is a ceiling for BOTH push and pull (request size /
   // memory / slow-link timeout); only the default lets the loop go large.
@@ -4127,9 +5009,46 @@ export async function runLoop(config, options, dependencies = {}) {
     const pushLimit = ceiling ?? (catchUp ? LARGE_LIMIT : STEADY_PUSH_LIMIT);
     const pullLimit = ceiling ?? LARGE_LIMIT;
     try {
+      // When this cycle began, so the stamp can say how long it took: a reader that needs "a cycle
+      // that began after time T finished" (agmsgd's wait on a server-bound team) reads
+      // last_success_at minus last_duration_ms. No extra work: the clock is read twice.
+      const cycleBeganMs = clockMsCall();
       const result = await cycleCall(config,
         { pushLimit, pullLimit, idleCheckpoint, watchPaths, skips }, dependencies);
       consecutiveFailures = 0;
+      keyFetchAttempts = 0;
+      {
+        // A key rotation became effective (pulled and activated), or the engine
+        // just started on a team that has rotated: send the newest epoch to the
+        // server so a second machine and the console can read it.
+        const seen = config.age_v1_runtime_history?.length ?? 0;
+        const pending = escrowEpochsSeen === null ? seen > 0 : seen !== escrowEpochsSeen;
+        if (pending && (escrowRetry === null || clockMsCall() >= escrowRetry.notBefore)) {
+          const asked = {};
+          const status = await escrowSyncCall(config.local_team, false, asked);
+          try { await eventCall("escrow.sync", { status }); } catch { /* best-effort */ }
+          if (status === 0 || status === ESCROW_SYNC_INSTALLED) {
+            escrowEpochsSeen = seen;
+            if (escrowRetry !== null) await escrowPendingCall(config.local_team, null);
+            escrowRetry = null;
+          } else {
+            // Never given up: other machines need this key to read new messages, so the next cycle
+            // after the wait asks again, doubling to the cap. `status` says it while it keeps failing.
+            const attempts = (escrowRetry?.attempts ?? 0) + 1;
+            // The server's own wait is a minimum, within the same 15 min cap as every background wait.
+            const askedMs = Number.isFinite(asked.retryAfterS) ? asked.retryAfterS * 1000 : 0;
+            const waitMs = Math.min(ESCROW_RETRY_CAP_MS,
+              Math.max(ESCROW_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 20), askedMs));
+            escrowRetry = { attempts, notBefore: clockMsCall() + waitMs };
+            await escrowPendingCall(config.local_team, {
+              attempts, at: nowCall(), retry_at: new Date(clockMsCall() + waitMs).toISOString(),
+            });
+          }
+        } else if (!pending) {
+          if (escrowRetry !== null) await escrowPendingCall(config.local_team, null);
+          escrowRetry = null;
+        }
+      }
       idleCheckpoint = result?.checkpoint ?? null;
       watchPaths = result?.watchPaths ?? null;
       // Here, and nowhere earlier: this is the one point at which a cycle is
@@ -4141,7 +5060,7 @@ export async function runLoop(config, options, dependencies = {}) {
       // The loop's rule is that nothing about recording a success may cost the
       // success. Same shape as the `cycle.error` logging below.
       try {
-        await recordCycleCall(config.local_team, nowCall());
+        await recordCycleCall(config.local_team, nowCall(), undefined, Math.max(0, clockMsCall() - cycleBeganMs), process.env.AGMSG_SYNC_ENGINE_ID || null);
         // A success outdates any refusal on record. Cleared HERE, beside the
         // stamp, so a reader that never looks at the timestamps still sees the
         // right thing most of the time — but the guarantee is the reader's
@@ -4181,6 +5100,50 @@ export async function runLoop(config, options, dependencies = {}) {
       // with nobody typing anything. So this backs off to the longest interval
       // and keeps asking quietly, and the failure count is not advanced —
       // a refusal is not evidence that the transport is degrading.
+      // Another machine rotated the team key and this one does not hold the new
+      // one yet. The server keeps a copy for a team that uses its key escrow:
+      // fetch it (this engine then reloads its configuration and goes on), or
+      // ask again. The first KEY_FETCH_LIMIT tries are KEY_FETCH_WAIT_MS apart;
+      // after that it says once what to run and asks once a minute, because the
+      // key may still arrive and the engine must not end while messages wait.
+      if (error?.code === KEY_IMPORT_REQUIRED) {
+        keyFetchAttempts += 1;
+        const asked = {};
+        const status = await escrowSyncCall(config.local_team, true, asked);
+        try { await eventCall("escrow.fetch", { attempt: keyFetchAttempts, status }); } catch { /* best-effort */ }
+        if (status === ESCROW_SYNC_INSTALLED) {
+          try {
+            const fresh = await loadConfigCall(config.local_team);
+            for (const key of Object.keys(config)) delete config[key];
+            Object.assign(config, fresh);
+            escrowEpochsSeen = config.age_v1_runtime_history?.length ?? 0;
+            keyFetchAttempts = 0;
+          } catch (reloadError) {
+            process.stderr.write(`agmsg: the new team key was installed but could not be loaded (${reloadError.message}); queued messages are kept. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
+          }
+          continue;
+        }
+        // A team that keeps its own key never gets one from the server, so asking
+        // KEY_FETCH_LIMIT times first only delays the instruction: say it now.
+        const ownKey = status === ESCROW_SYNC_OWN_KEY;
+        if (ownKey && keyFetchAttempts < KEY_FETCH_LIMIT) keyFetchAttempts = KEY_FETCH_LIMIT;
+        if (keyFetchAttempts === KEY_FETCH_LIMIT) {
+          // `remote.sh status` shows a refusal record, so the waiting is visible
+          // there too; the next good cycle clears it.
+          try {
+            await recordRefusalCall(config.local_team, {
+              status: null, code: KEY_IMPORT_REQUIRED, at: nowCall(), endpoint_host: hostOf(config.endpoint),
+            });
+          } catch { /* best-effort */ }
+          process.stderr.write(ownKey
+            ? `agmsg: another machine rotated the team key, and the server holds no copy of it; queued messages are kept and it will keep asking once a minute. If this team keeps its own key (it was connected with --e2ee), the new one comes by hand. ${keyImportRoute(config.local_team, scriptsRoot, true)}\n`
+            : `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. ${keyImportRoute(config.local_team, scriptsRoot, false)}\n`);
+        }
+        // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.
+        const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, ESCROW_RETRY_CAP_MS) : 0;
+        await sleepCall(Math.max(keyFetchAttempts >= KEY_FETCH_LIMIT ? MAX_BACKOFF_MS : KEY_FETCH_WAIT_MS, askedMs));
+        continue;
+      }
       if (isRefusalCall(error)) {
         try {
           await recordRefusalCall(config.local_team, {
@@ -4203,7 +5166,27 @@ export async function runLoop(config, options, dependencies = {}) {
 
       if (!isRetryableCall(error)) throw error;
       consecutiveFailures += 1;
-      const backoffMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** (consecutiveFailures - 1));
+      let backoffMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** (consecutiveFailures - 1));
+      if (error?.status === 429) {
+        // RATE LIMITED: the server (or an edge in front of it) asked this machine to slow down. It is
+        // weather of the class that retries on its own: nothing is dropped, queued messages stay, and
+        // the next cycle asks again -- but not before Retry-After, which is a MINIMUM wait, and never
+        // sooner than the floor. The wait is written down, so `status` and agmsgd say "rate limited,
+        // retrying at <time>" instead of showing an engine that looks running and then stalled.
+        const askedMs = Number.isFinite(error.retryAfterS) ? Math.min(error.retryAfterS * 1000, 15 * 60_000) : 0;
+        backoffMs = Math.max(backoffMs, askedMs, RATE_LIMIT_FLOOR_MS);
+        const at = nowCall();
+        const startedMs = Date.parse(at);
+        try {
+          await recordRefusalCall(config.local_team, {
+            status: 429, code: "rate_limited", at, endpoint_host: hostOf(config.endpoint),
+            retry_at: new Date((Number.isFinite(startedMs) ? startedMs : clockMsCall()) + backoffMs).toISOString(),
+          });
+        } catch { /* best-effort */ }
+        try {
+          await eventCall("cycle.rate_limited", { retry_after_s: error.retryAfterS ?? null, wait_ms: backoffMs });
+        } catch { /* logging is best-effort */ }
+      }
       await sleepCall(backoffMs); // always back off after a failure, in either cadence
     }
   }
@@ -4286,6 +5269,7 @@ export async function reprocessCycle(config, limit, dependencies = {}, scope = "
   let stableState = null;
   let total = 0;
   let imported = 0;
+  let importedMessages = 0;
   let pageCount = 0n;
   const retentionFloor = BigInt(capabilities.min_available_seq);
   // Locally retained quarantine may cover both the server-retained suffix and
@@ -4426,10 +5410,14 @@ export async function reprocessCycle(config, limit, dependencies = {}, scope = "
       await logApplyCall(config, messageRecords, applied.filter((record) =>
         record.type !== "sync_apply_outcome" || messageIds.has(record.id)));
       const candidateIds = new Set(candidates.map((candidate) => candidate.id));
-      imported += applied.filter((record) =>
+      const importedHere = applied.filter((record) =>
         record.type === "sync_apply_outcome" &&
         candidateIds.has(record.id) &&
-        ["imported", "reconciled"].includes(record.status)).length;
+        ["imported", "reconciled"].includes(record.status));
+      imported += importedHere.length;
+      // What a person can read afterwards is a message; a roster record changes who is on the team
+      // and shows up as no text. The two are told apart so the count is not read as mail.
+      importedMessages += importedHere.filter((record) => messageIds.has(record.id)).length;
       total += candidates.length;
     }
     if (!page.has_more) break;
@@ -4444,6 +5432,8 @@ export async function reprocessCycle(config, limit, dependencies = {}, scope = "
   const result = {
     count: total,
     imported_count: imported,
+    imported_messages: importedMessages,
+    imported_roster: imported - importedMessages,
     blocking_remaining: remaining.candidates.length > 0,
     transport_cursor: stableState.transport_cursor,
   };
@@ -4552,6 +5542,454 @@ function pullProgress(startedAt, message) {
   process.stderr.write(`agmsg: [${elapsed}s] ${message}\n`);
 }
 
+// The member list in exactly the /v1/connect shape: {member_id, name} pairs,
+// sorted ascending and duplicate-free by member_id -- canonicalRosterSnapshot
+// enforces this (and the server cannot, since the blob is opaque to it), so
+// sorting here is required, not cosmetic.
+async function localRosterMembers(team) {
+  const path = teamConfigPath(team);
+  const value = JSON.parse(await readFile(path, "utf8"));
+  if (!value?.agents || typeof value.agents !== "object" || Array.isArray(value.agents)) {
+    throw new Error("local team roster is invalid");
+  }
+  return Object.entries(value.agents)
+    .map(([name, agent]) => ({ member_id: agent?.member_id, name: requireName(name, "local agent name") }))
+    .sort((left, right) => (left.member_id < right.member_id ? -1 : left.member_id > right.member_id ? 1 : 0));
+}
+
+// Connect writes the first roster snapshot, when the server lists the
+// feature, so a second machine can later bootstrap from it instead of
+// replaying the whole roster-mutation history (design: "Roster snapshot").
+// Without the feature this is a no-op -- today's path is unchanged.
+export async function writeRosterSnapshot(args, dependencies = {}) {
+  const requestCall = dependencies.requestCall ?? request;
+  const team = requireName(args.team, "team");
+  const config = await loadConfig(team);
+  // Fetched fresh, not read from the binding's connect-time capabilities: a
+  // retry runs long after connect, and `features` can have changed, but more
+  // importantly the stored current_seq is frozen at connect time while
+  // `localRosterMembers` below always reads the CURRENT local roster -- pairing
+  // a stale sequence with a fresh roster would write a snapshot whose "as of"
+  // claim does not match what it actually contains. Fetching current_seq here,
+  // immediately before reading the roster, keeps the two as close together as
+  // this client can get them.
+  const capabilities = await requestCall(config, "/v1/capabilities");
+  const features = Array.isArray(capabilities?.features) ? capabilities.features : [];
+  if (!features.includes("roster-snapshot")) {
+    return { type: "roster_snapshot_skipped", reason: "server does not list roster-snapshot" };
+  }
+  // Valid "0" (a genuinely fresh team) and a missing/malformed current_seq
+  // are different things -- `sequence()` throws on the latter rather than
+  // silently treating it as "0", which would write a snapshot whose "as of"
+  // claim does not match what the server actually holds.
+  const rosterSequence = sequence(capabilities.current_seq, "fresh capabilities current_seq");
+  const members = await localRosterMembers(team);
+  let epoch = "0";
+  let cipher = "none";
+  let keyId;
+  let recipients;
+  if (config.cipher_profile === "age-v1") {
+    const effectiveEpoch = rosterSnapshotAgeEpoch(config, rosterSequence);
+    if (!effectiveEpoch) throw new Error("no age-v1 epoch is effective at the connect sequence");
+    epoch = String(effectiveEpoch.epoch_revision);
+    cipher = "age-v1";
+    keyId = effectiveEpoch.key_id;
+    recipients = effectiveEpoch.recipients;
+  }
+  const blob = sealRosterSnapshot({
+    teamId: config.remote_team_id, epoch, sequence: rosterSequence, cipher, keyId, recipients,
+    maxBlobBytes: 1_048_576, protocolVersion: config.protocol_version,
+    projection: { kind: "roster_snapshot", epoch, sequence: rosterSequence, members },
+  });
+  const result = await requestCall(config, "/v1/roster-snapshot", { method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sequence: rosterSequence, epoch: Number(epoch), blob }) });
+  return { type: "roster_snapshot_written", sequence: result.sequence, epoch: result.epoch };
+}
+
+// The newest roster event this machine knows, by server sequence: the largest
+// `server_seq` of a `roster_synced` record of this binding in the local journal.
+// A snapshot older than that, or older than what the server still holds, hands a
+// new machine a roster that is behind; a member's own round trip is what mends it.
+async function lastKnownRosterSequence(config) {
+  let text = "";
+  try { text = await readFile(rosterJournalPath(config.local_team), "utf8"); } catch { return 0n; }
+  let newest = 0n;
+  for (const line of text.split("\n")) {
+    if (!line.includes('"roster_synced"')) continue;
+    let record;
+    try { record = JSON.parse(line); } catch { continue; }
+    if (record?.type !== "roster_synced" || record.server_instance_id !== config.server_instance_id ||
+        record.remote_team_id !== config.remote_team_id || !SEQUENCE.test(String(record.server_seq))) continue;
+    const seq = BigInt(record.server_seq);
+    if (seq > newest) newest = seq;
+  }
+  return newest;
+}
+
+// After a round trip: when the server's roster snapshot is older than the newest
+// roster event this machine knows, or sits below the retention floor, write a
+// fresh one (the machine just pulled to the end, so its roster is current as of
+// the server's sequence). Best-effort: a failure is said and never fails the
+// round trip, and a server that lists no roster-snapshot is left alone.
+export const SNAPSHOT_LAG = 100n;
+// What a round trip says when mending the roster snapshot failed. A server that keeps end-to-end
+// encrypted teams only (403 e2ee_required) refuses a plain team's snapshot every time, so the line
+// names the way out instead of promising a retry that cannot succeed.
+export function rosterRepairFailureLine(team, error) {
+  if (error?.code === "e2ee_required") {
+    return `agmsg: this server stores end-to-end encrypted teams only, so it refused the roster snapshot of plain team '${team}'; retrying will not help. Disconnect the team and connect it again without --plain.`;
+  }
+  return `agmsg: the roster snapshot could not be checked or rewritten (${error?.message}); it will be tried again at the next round trip`;
+}
+
+export async function repairRosterSnapshot(config, dependencies = {}) {
+  const requestCall = dependencies.requestCall ?? request;
+  const publicCall = dependencies.publicCall ?? requestPublic;
+  const writeCall = dependencies.writeCall ?? writeRosterSnapshot;
+  const capabilities = dependencies.capabilities ?? await requestCall(config, "/v1/capabilities");
+  if (!Array.isArray(capabilities?.features) || !capabilities.features.includes("roster-snapshot")) {
+    return { repaired: false, reason: "no-feature" };
+  }
+  const floor = BigInt(sequence(capabilities.min_available_seq, "min_available_seq"));
+  const current = BigInt(sequence(capabilities.current_seq, "current_seq"));
+  const snapshot = await publicCall(config, "/v1/roster-snapshot");
+  const known = await (dependencies.lastKnownCall ?? lastKnownRosterSequence)(config);
+  const snapshotSeq = snapshot?.sequence === null || snapshot?.sequence === undefined ? null : BigInt(sequence(snapshot.sequence, "snapshot sequence"));
+  // `SNAPSHOT_LAG`: a quiet team's snapshot stays where connect wrote it, and a new
+  // machine that starts from it replays every message since. One rewrite (one POST)
+  // per this many messages keeps "start from now" close to now.
+  const lag = snapshotSeq === null ? current : current - snapshotSeq;
+  const behind = snapshotSeq === null ? (known > 0n || current > SNAPSHOT_LAG)
+    : (snapshotSeq < known || snapshotSeq < floor || lag > SNAPSHOT_LAG);
+  if (!behind) return { repaired: false, reason: "current" };
+  await writeCall({ team: config.local_team });
+  return { repaired: true, snapshot_sequence: snapshotSeq === null ? null : String(snapshotSeq),
+    known_roster_sequence: String(known), retention_floor: String(floor), current_sequence: String(current) };
+}
+
+// The exact command that re-runs this pull, for an error that must not be
+// swallowed into a silent fallback: a pull that goes on to replay the roster
+// from scratch after retention has cut its early history would reconstruct
+// the WRONG roster with no indication anything went wrong, which is worse
+// than stopping and saying so.
+//
+// `serverUrl`, not `args.endpoint`: cmd_pull never puts the endpoint on
+// argv at all -- it passes it as AGMSG_REMOTE_ENDPOINT, which `args.endpoint`
+// is never set from. `serverUrl` is this function's caller's already-
+// resolved value (args.endpoint ?? the env var), so this prints what was
+// actually used instead of "--endpoint undefined".
+//
+// Absolute path + shellQuote, the same convention remote.sh's own printed
+// recovery commands use (e.g. the stale-engine line in `status`): a bare
+// "remote.sh" is not on PATH, and an unquoted team name or endpoint breaks
+// on a space or a quote the same way the connect-side fix for this (#2081)
+// had to stop assuming too.
+function pullRerunCommand(args, serverUrl) {
+  const remoteSh = resolve(dirname(fileURLToPath(import.meta.url)), "..", "remote.sh");
+  const parts = ["bash", shellQuote(remoteSh), "pull", "--endpoint", shellQuote(serverUrl)];
+  if (args["team-id"]) parts.push("--team-id", shellQuote(args["team-id"]));
+  parts.push(shellQuote(args.team));
+  return parts.join(" ");
+}
+
+// A synthetic mutation_id for a seeded member_joined, in the same spirit as
+// rosterSnapshotWireId: derived from the snapshot's own identity (team,
+// epoch, sequence) and the member, not random, so a repeated bootstrap (a
+// retry after a failure) produces the identical record rather than a
+// duplicate. UUID v7 shaped, not v4: this is a roster mutation_id, and
+// canonicalRosterMutation (and the wire's own convention) requires that
+// shape for one. Nothing here is ever sealed or sent back to a server under
+// this id -- it exists purely as this journal's own bookkeeping key.
+function seededMutationId(teamId, epoch, sequence, memberId) {
+  const digest = createHash("sha256")
+    .update("agmsg-roster-snapshot-seed\0").update(String(teamId)).update("\0")
+    .update(String(epoch)).update("\0").update(String(sequence)).update("\0")
+    .update(String(memberId)).digest();
+  const bytes = Buffer.from(digest.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x70;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// Opens and validates a roster snapshot at sequence S, WITHOUT writing
+// anything -- kept separate from applySeededRoster below so a failure here
+// (a network error, a bad binding id, a bad digest, a non-canonical form)
+// is distinguishable from a failure writing what this already validated.
+// Conflating the two would tell an operator the SERVER's data is bad when
+// the real problem is this machine's own local storage, or the reverse.
+async function openSnapshotForSeed(config, snapshot, identityFile, expectedRecipients) {
+  const seedSequence = sequence(snapshot.sequence, "roster snapshot sequence");
+  const opened = await openRosterSnapshot({
+    teamId: config.remote_team_id, epoch: snapshot.epoch, sequence: snapshot.sequence,
+    blob: snapshot.blob, protocolVersion: config.protocol_version, maxBlobBytes: 1_048_576,
+    ...(identityFile ? { identityFile, expectedRecipients } : {}),
+  });
+  return { seedSequence, epoch: snapshot.epoch, members: opened.members };
+}
+
+// A sealed roster snapshot needs the team key to open. `pull --sync fetch` on a
+// team that keeps its key with the server gets the key bundle BEFORE this runs
+// (remote.sh opens it into AGMSG_PULL_KEY_BUNDLE); the identity for the key the
+// snapshot was sealed to is written to a private file only for the one open and
+// removed after. Returns null when there is no bundle or no identity for that key,
+// which leaves the snapshot unreadable and the pull on its stated full-pull fallback.
+export async function withSnapshotIdentity(blob, bundlePath, use) {
+  if (!bundlePath) return use(null, null);
+  let keyId;
+  try {
+    keyId = JSON.parse(Buffer.from(blob, "base64").toString("utf8"))?.key_id;
+  } catch { return use(null); }
+  let identity;
+  let recipients;
+  try {
+    const bundle = JSON.parse(await readFile(bundlePath, "utf8"));
+    identity = (bundle.identities ?? []).find((entry) => entry?.key_id === keyId)?.identity;
+    recipients = (bundle.snapshots?.at(-1)?.history ?? []).find((epoch) => epoch?.key_id === keyId)?.recipients;
+  } catch { return use(null); }
+  if (typeof keyId !== "string" || typeof identity !== "string" || !Array.isArray(recipients)) return use(null);
+  const scratch = await mkdtemp(join(tmpdir(), "agmsg-pull-key-"));
+  // A terminating signal skips `finally`, so the secret file is removed from the
+  // handler itself, synchronously, and the process ends with the signal's code.
+  const handlers = [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129]].map(([signal, code]) => {
+    const handler = () => { try { rmSync(scratch, { recursive: true, force: true }); } catch { /* best effort */ } process.exit(code); };
+    process.on(signal, handler);
+    return [signal, handler];
+  });
+  try {
+    await chmod(scratch, 0o700);
+    const file = join(scratch, "identity");
+    await writeFile(file, `${identity.trim()}\n`, { mode: 0o600, flag: "wx" });
+    return await use(file, recipients);
+  } finally {
+    for (const [signal, handler] of handlers) process.removeListener(signal, handler);
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+// Writes the validated snapshot's member list AS OF S as synthetic
+// member_joined records, so the driver's own roster state ends up holding
+// exactly that membership before any real mutation is replayed.
+//
+// Returns the BigInt sequence S so the caller can skip any roster mutation
+// at or before it -- replaying one after the seed can regress state (an
+// older rename or leave undoing what the snapshot already reflects), and
+// idempotence by mutation_id does not help here because these synthetic ids
+// are not the real mutation_ids those messages carry.
+// A fixed sentinel, not wall-clock time: a retried bootstrap must produce
+// the IDENTICAL record on every attempt, not just the identical
+// mutation_id. roster-sync.mjs's own apply() compares a mutation_id's
+// full projection content across attempts (sameRecord) and throws "roster
+// mutation id maps to different content" the moment anything -- including
+// occurred_at -- differs from what an earlier attempt already journaled.
+// The seed has no real "when" to report anyway; it is a reconstruction as
+// of a sequence, not an event that happened at a moment.
+const SEEDED_ROSTER_OCCURRED_AT = "1970-01-01T00:00:00.000000Z";
+
+// This install's local members' current read state from the server, read
+// only (no update is pushed -- a fresh or emptied store has generated none
+// yet). Goes through the same capability-aware contract `readStateCycle`
+// negotiates -- `consistentReadStateContext` for a matching
+// capabilities/members pair, and `unlistedReadMembers` plus
+// `include_unlisted_members` when the server offers it -- because a member
+// who joined after the team's own registration has no row in `/v1/members`
+// at all; without that negotiation this install's own member can look like
+// it has never read anything, on a server that has the answer and would
+// have given it if asked the right way. Results are applied to local
+// storage with the same record shapes `readStateCycle` writes, so a message
+// in the gap this walks back over is marked read, not surfaced as new, when
+// it was already read by frontier or by an exact out-of-order mark before
+// the wipe. Scoped to `memberIds` (never the whole roster) and paginated the
+// same way, with the same bounded-stream guard.
+//
+// Returns the LOWEST frontier among the members of `memberIds` that are
+// trusted to have one, or null when none are. Only a member already in
+// `seededMemberIds` -- the roster the snapshot just seeded, i.e. a member
+// that already existed in the team's roster at the moment this install
+// pulled it -- has its server frontier trusted, floor included. The server
+// cannot otherwise tell "never read" from "read everything through the
+// floor": a listed member with no recorded read gets a frontier SYNTHESIZED
+// at the floor (measured against the reference server's own query --
+// GREATEST(COALESCE(frontier, 0), floor) -- for every listed member, not
+// only ones with a real row), indistinguishable on the wire from a member
+// who genuinely read that far. A member this install did not just pull as
+// part of an existing roster has nothing to walk back for regardless of
+// what the server reports; stage 2 is expected to return explicit presence
+// and remove the need for this distinction at all.
+async function committedReadPosition(config, memberIds, known, seededMemberIds, pageLimit, dependencies = {}) {
+  const requestCall = dependencies.requestCall ?? request;
+  const driverCall = dependencies.driverCall ?? driver;
+  const rosterSequencesCall = dependencies.rosterSequencesCall ?? rosterSequencesFor;
+  const consistentReadStateContextCall =
+    dependencies.consistentReadStateContextCall ?? consistentReadStateContext;
+  const walkable = new Set([...memberIds].filter((id) => seededMemberIds.has(id)));
+  if (walkable.size === 0) return null;
+
+  const driverCapabilities = await driverCall("capabilities", config, []);
+  if (!stage2ReadStateSupported(driverCapabilities)) return null;
+  const initialCapabilities = await requestCall(config, "/v1/capabilities");
+  validateCapabilities(config, initialCapabilities);
+  const { capabilities, members } = await consistentReadStateContextCall(
+    config, initialCapabilities, requestCall);
+
+  const unlisted = unlistedReadMembers(capabilities, members, known);
+  const askUnlisted = Array.isArray(capabilities?.features) &&
+    capabilities.features.includes("unlisted-member-read-state");
+  const readMembers = [...members, ...unlisted].filter((member) => walkable.has(member.member_id));
+  if (readMembers.length === 0) return null;
+  const readMemberIds = new Set(readMembers.map((member) => member.member_id));
+
+  const rosterSeqs = await rosterSequencesCall(config, dependencies);
+  // The driver may answer "skipped" (what it read changed under it) and then wrote nothing: no
+  // member row is activated, so the apply below would be refused or silently record nothing for
+  // them. This is a one-shot, not a cycle that tries again soon, so ask again a few times, and when
+  // it still will not settle say so (the callers state it and the unread gap stays open) rather
+  // than apply against rows this call never wrote.
+  let prepared = null;
+  for (let attempt = 0; attempt < 4 && prepared === null; attempt += 1) {
+    const answer = await driverCall("read-prepare", config, [{ type: "sync_read_context",
+      min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
+      members: readMembers, local_agents: [...new Set(readMembers.map((member) => member.name))],
+      roster_seqs: rosterSeqs }]);
+    if (!Array.isArray(answer) || !answer.some((record) => record?.type === "sync_read_skipped")) prepared = answer ?? [];
+  }
+  if (prepared === null) throw new Error("the read state would not settle (it kept changing while it was read)");
+
+  const pageRequest = (pageAfter) => JSON.stringify(askUnlisted
+    ? { updates: [], page_after: pageAfter, page_limit: pageLimit, include_unlisted_members: true }
+    : { updates: [], page_after: pageAfter, page_limit: pageLimit });
+
+  const frontiers = new Map();
+  const seenFrontiers = new Set();
+  let pageAfter = null;
+  let pageCount = 0;
+  for (;;) {
+    const page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: pageRequest(pageAfter) });
+    validateReadStatePage(config, page, pageLimit, pageAfter);
+    // The same stream-integrity checks `readStateCycle` already runs:
+    // `validateReadStatePage` only validates ONE page at a time, not that
+    // the whole stream is coherent or complete. A member repeated across
+    // pages, or a listed member the stream never answers at all, must stop
+    // this with a visible error -- never a silent "nothing to walk for",
+    // which would quietly drop the unread recovery this function exists for.
+    for (const item of page.items) {
+      if (item.kind === "frontier" && seenFrontiers.has(item.member_id)) {
+        throw new Error("read-state stream repeated a member frontier");
+      }
+      if (item.kind === "frontier") seenFrontiers.add(item.member_id);
+    }
+    const records = [{ type: "sync_read_snapshot",
+      min_available_seq: page.min_available_seq, current_seq: page.current_seq },
+    ...page.items.filter((item) => readMemberIds.has(item.member_id)).map((item) => item.kind === "frontier" ?
+      { type: "sync_read_frontier", member_id: item.member_id, server_seq: item.server_seq } :
+      { type: "sync_read_exact", member_id: item.member_id, wire_id: item.wire_id })];
+    await driverCall("read-apply", config, records);
+    for (const item of page.items) {
+      if (item.kind === "frontier" && readMemberIds.has(item.member_id)) {
+        frontiers.set(item.member_id, BigInt(item.server_seq));
+      }
+    }
+    pageCount += 1;
+    if (pageCount > 65_536) throw new Error("read-state pagination exceeded the bounded stream size");
+    if (!page.has_more) break;
+    pageAfter = page.next_page_after;
+  }
+  // The size check is against the FULL listed roster (`members`), not the
+  // `readMembers` this call happens to care about: without
+  // `include_unlisted_members` the server answers for every listed member
+  // regardless of which ones this lookup is walkable for, exactly as
+  // `readStateCycle`'s own check (`members.length`) assumes. Comparing
+  // against the filtered `readMembers` instead made a perfectly complete
+  // stream from an older server -- one with a departed member, or a member
+  // outside the pulled snapshot, neither of them walkable here -- fail this
+  // check on every first pull. The presence check stays scoped to
+  // `readMembers`: those are the only members this call actually depends on
+  // an answer for.
+  if ((!askUnlisted && seenFrontiers.size !== members.length) ||
+      readMembers.some((member) => !seenFrontiers.has(member.member_id))) {
+    throw new Error("read-state stream omitted a member frontier");
+  }
+  let lowest = null;
+  for (const id of walkable) {
+    const value = frontiers.get(id);
+    if (value === undefined) continue;
+    if (lowest === null || value < lowest) lowest = value;
+  }
+  return lowest;
+}
+
+// After `--sync fetch` starts from now, walk back with the existing
+// older-page path (`historyPage`) until every page down to `readPosition` is
+// fetched, or the server's retention floor is reached first. `historyPage`
+// already stops at the floor on its own (it is the same path `history
+// --before` uses), so this only adds an upper stop once the gap it exists
+// to close is closed -- it is never asked to walk further than that.
+//
+// Bounded, two ways at once: a server that never lets `from` reach
+// `readPosition` (a bug, or a floor that moved between calls) must not hang
+// this pull, or run away on process count, forever. Each `historyPage` call
+// spawns its own storage-driver child processes on top of its own HTTP
+// request (measured: 2 driver spawns per page), so an unbounded walk during
+// a plain connect is the exact shape review item 4 watches for. A SMALL page
+// count caps that count outright; the shared deadline caps the wall-clock
+// time across every page, not merely the one `historyPage` already gives
+// itself per call. Hitting either bound is "incomplete", not a failure -- the
+// pull still has everything from now on, which is the one guarantee
+// `--sync fetch` makes; it says so and continues rather than throwing.
+const FETCH_GAP_MAX_PAGES = 20;
+const FETCH_GAP_DEADLINE_MS = 10000;
+// Returns { complete: true } only when the walk is known to have reached
+// readPosition (or the server's own floor/complete outcome, which means
+// there was nothing further back to get). Every early-return path -- a page
+// fetch throwing, or the bounded page count running out -- returns
+// { complete: false } instead of silently treating "stopped" as "done": a
+// caller that clears an "owed" marker on this result must see the
+// difference (#2350 review).
+async function fetchDownToReadPosition(config, readPosition, pageLimit, dependencies = {}) {
+  const historyPageCall = dependencies.historyPageCall ?? historyPage;
+  const deadlineAt = dependencies.fetchGapDeadlineAt ?? (Date.now() + FETCH_GAP_DEADLINE_MS);
+  for (let pages = 0; pages < FETCH_GAP_MAX_PAGES; pages += 1) {
+    let result;
+    try {
+      result = await historyPageCall(config, { pageLimit, deadlineAt }, dependencies);
+    } catch (error) {
+      process.stderr.write(
+        `agmsg: could not fetch an older page toward this member's read position (${error.message}); ` +
+        "stopping here -- the gap between now and that position is incomplete.\n");
+      return { complete: false };
+    }
+    if (result.outcome === "complete" || result.outcome === "floor") return { complete: true };
+    // outcome === "fetched": stop once this page's lowest sequence reaches at
+    // or below readPosition -- everything above it is covered -- or once the
+    // server says there is nothing more to fetch even though it has not.
+    if (BigInt(result.from) <= readPosition + 1n || !result.more) return { complete: true };
+  }
+  process.stderr.write(
+    "agmsg: --sync fetch could not walk all the way back to this member's read position within a bounded " +
+    "number of pages; stopping here -- the gap between now and that position is incomplete.\n");
+  return { complete: false };
+}
+
+async function applySeededRoster(config, opened, rosterDriverCall) {
+  const { seedSequence, members } = opened;
+  const occurredAt = SEEDED_ROSTER_OCCURRED_AT;
+  const records = members.map((member) => {
+    const mutationId = seededMutationId(
+      config.remote_team_id, opened.epoch, seedSequence, member.member_id);
+    return {
+      type: "sync_pull_message", id: mutationId, server_seq: seedSequence,
+      server_received_at: occurredAt, status: "importable",
+      projection: { kind: MEMBER_JOINED_KIND, mutation_id: mutationId,
+        member_id: member.member_id, name: member.name, occurred_at: occurredAt },
+    };
+  });
+  await rosterDriverCall("apply", config,
+    [...records, { type: "sync_pull_cursor", next_after: seedSequence }]);
+  return BigInt(seedSequence);
+}
+
 export async function pullBootstrap(args, dependencies = {}) {
   const publicSnapshotCall = dependencies.publicSnapshotCall ?? publicSnapshot;
   const requestPublicCall = dependencies.requestPublicCall ?? requestPublic;
@@ -4562,17 +6000,26 @@ export async function pullBootstrap(args, dependencies = {}) {
   const team = requireName(args.team, "team");
   const teamId = args["team-id"] ?? "";
   if (!UUID_V7.test(teamId)) throw new Error("team-id must be a canonical UUIDv7");
-  const serverUrl = args.endpoint ?? "";
+  // An address that is itself a credential arrives in the environment, not in argv.
+  const serverUrl = args.endpoint ?? process.env.AGMSG_REMOTE_ENDPOINT ?? "";
   if (!serverUrl) throw new Error("endpoint is required");
+  // Decided before any request (the same rule connect/pull's shell wrapper
+  // applies), so this entry point is safe to call on its own, not just safe
+  // behind remote.sh's own check: a plain-http address to an internet host is
+  // refused, unless the caller requires an age-v1 team (pull --e2ee). Then the
+  // bodies are sealed, and the snapshot below refuses any other cipher before
+  // a single message is fetched.
+  const endpointCheck = validateEndpointFor(serverUrl,
+    { sealed: args["require-cipher"] === "age-v1" });
+  if (!endpointCheck.ok) throw new Error(endpointCheck.message);
   const limit = Number(args.limit ?? 1000);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
 
   // There is no connected binding yet, so this one call validates itself
   // rather than going through the checks the rest of the pull relies on.
   const pullStartedAt = Date.now();
-  // THE HOST, NEVER THE ENDPOINT. A hosted endpoint is `https://host/t/<token>`
-  // and that token IS the capability: anyone who reads it off a terminal, a
-  // screen share, or a pasted log can connect as this team. This line is the
+  // THE HOST, NEVER THE ENDPOINT: the host names the destination, and nothing
+  // after it belongs in a line people paste. This line is the
   // one people paste -- it exists because someone sat in front of a silent
   // command for 79 minutes and then wrote an issue about it.
   //
@@ -4622,10 +6069,198 @@ export async function pullBootstrap(args, dependencies = {}) {
     min_available_seq: teamSnapshot.min_available_seq,
   });
 
+  // Decision (2026-11-28): when the server does not advertise
+  // roster-snapshot, nothing here changes -- today's path (replay every
+  // roster mutation from min_available_seq) is exactly what runs below.
+  // Advertised, and the GET or the snapshot's own open/verify fails (a
+  // network error, a bad binding id, a bad digest, a non-canonical form):
+  // (a) if the full roster history is still on the server as of the start
+  // of this pull (min_available_seq here was already as low as it can be,
+  // so a plain replay would still reconstruct the whole roster correctly
+  // on its own) -- warn once, on one stated line, and fall back to that
+  // replay, exactly as today; (b) if retention has already cut that
+  // history, a replay could reconstruct the WRONG roster with nothing to
+  // say so, so this stops before writing anything, with the reason and the
+  // exact rerun command. A failure WRITING a snapshot this machine already
+  // validated (the local roster driver) is kept distinct from a failure
+  // reading or verifying it: that is this machine's own storage, not the
+  // server's data, and always stops the same way (b) does -- a local write
+  // failure here means the replay below would likely fail the same way.
+  // `seedSequence` stays null when there is nothing to skip against
+  // (feature absent, a server that has never written one -- sequence null,
+  // an empty team -- or (a) above): every roster mutation in the stream
+  // applies exactly as it does today.
+  let seedSequence = null;
+  let seededMemberIds = new Set();
+  // Lenient on purpose, unlike `sequence()`'s hard throw: a malformed
+  // min_available_seq is an existing, unrelated display-safety case (the
+  // cursor is shown as a placeholder, not trusted), and must not turn into
+  // a crash of the whole bootstrap just because this feature now reads the
+  // same field. Anything not recognizably canonical is treated as NOT
+  // intact -- the safe default, since it forces the stop-before-writing
+  // path rather than a silent replay fallback on an unverified value.
+  //
+  // Exactly "0", not "<= 1": the server's retention deletes every row with
+  // team_seq <= through and then stores min_available_seq = through, so a
+  // floor of "1" already means the row at sequence 1 itself is gone, not
+  // merely that replay starts there. Only "0" (through has never moved)
+  // means nothing has ever been cut.
+  const historyIntact = teamSnapshot.min_available_seq === "0";
+  // `--sync fetch`: start from now. The roster comes from the snapshot and the
+  // cursor is set to max(snapshot sequence, retention floor) instead of replaying
+  // messages. Anything that stops that (no feature, no snapshot yet, a snapshot
+  // that cannot be read, a floor that is not a sequence) is a stated fallback to
+  // today's full pull, never a silent one.
+  const wantFetch = args.sync === "fetch";
+  let fetchFallback = wantFetch && !(Array.isArray(teamSnapshot.features) &&
+    teamSnapshot.features.includes("roster-snapshot")) ? "the server does not list roster-snapshot" : "";
+  let fetchStart = null;
+  if (Array.isArray(teamSnapshot.features) && teamSnapshot.features.includes("roster-snapshot")) {
+    let opened;
+    let snapshotSequence = null;
+    try {
+      const snapshot = await requestPublicCall(config, "/v1/roster-snapshot");
+      if (snapshot.sequence !== null) {
+        // `sequence` and `epoch` travel outside the sealed blob (see
+        // `sealRosterSnapshot`'s own comment) and are read here whether or
+        // not the blob itself can be opened: on a team that keeps its own
+        // key, this install may not have it YET (key import happens by hand,
+        // through `unlock`, not at pull time) -- `openAge` reports that
+        // distinctly as `pending_key`, below. The sequence alone is enough to
+        // start `--sync fetch` from now without ever reading the roster.
+        snapshotSequence = snapshot.sequence;
+        opened = await withSnapshotIdentity(snapshot.blob, process.env.AGMSG_PULL_KEY_BUNDLE,
+          (identityFile, recipients) => openSnapshotForSeed(config, snapshot, identityFile, recipients));
+      }
+      else if (wantFetch) fetchFallback = "the server holds no roster snapshot yet";
+    } catch (error) {
+      // A missing key is not "the snapshot could not be read": the bytes are
+      // fine, and the plaintext sequence they carry is already in hand. Do
+      // not fall back to replaying everything just because the key has not
+      // been handed over yet (`unlock` is how that happens) -- that would
+      // pull a sealed team's entire retained history before it can even
+      // decrypt any of it, which is exactly what `--sync fetch` exists to
+      // avoid. Start from now on the sequence alone; the roster itself, and
+      // this member's own read position, wait for `unlock`.
+      if (error?.state === "pending_key" && wantFetch) {
+        const floor = teamSnapshot.min_available_seq;
+        if (typeof floor === "string" && /^[0-9]{1,20}$/.test(floor) &&
+            typeof snapshotSequence === "string" && /^[0-9]{1,20}$/.test(snapshotSequence)) {
+          fetchStart = BigInt(floor) > BigInt(snapshotSequence) ? BigInt(floor) : BigInt(snapshotSequence);
+          process.stderr.write(
+            "agmsg: this team's key is not installed yet; starting from now without the roster. " +
+            "Run 'unlock' once you have the key, which brings in this member's read position too.\n");
+        } else {
+          fetchFallback = "the server's retention floor is not a readable sequence";
+        }
+      } else {
+        if (wantFetch) fetchFallback = "the roster snapshot could not be read or verified";
+        if (!historyIntact) {
+          throw new Error(
+            `the server's roster snapshot could not be read or verified (${error.message}), and ` +
+            `retention has already cut the roster history this would otherwise replay; nothing ` +
+            `was written. Rerun: ${pullRerunCommand(args, serverUrl)}`);
+        }
+        process.stderr.write(
+          `agmsg: the server's roster snapshot could not be read or verified (${error.message}); ` +
+          "the full roster history is still on the server, so it will be replayed instead.\n");
+      }
+    }
+    if (opened) {
+      try {
+        seedSequence = await applySeededRoster(config, opened, rosterDriverCall);
+      } catch (error) {
+        throw new Error(
+          `the roster snapshot was read and verified, but could not be written locally (${error.message}); ` +
+          `nothing further was done. Rerun: ${pullRerunCommand(args, serverUrl)}`);
+      }
+      // Members already in the team's roster at the moment this install
+      // pulled it, per the snapshot just seeded -- not members this install
+      // creates afterwards by its own join. The two are indistinguishable in
+      // the server's read-state response alone: a member with no recorded
+      // read gets a frontier synthesized AT THE FLOOR, the same value a
+      // member who genuinely read everything through the floor would show
+      // (measured against the reference server's own query, GREATEST(
+      // COALESCE(frontier, 0), floor)). Stage 2 is expected to return
+      // explicit presence instead; until then, this is what this install
+      // itself can tell -- a member it just pulled INTO an existing roster
+      // did not read anything yet that this bootstrap knows of walking back
+      // for, so only a member from the seeded roster has its frontier
+      // trusted, floor included.
+      seededMemberIds = new Set(opened.members.map((member) => member.member_id));
+      await eventCall("pull.bootstrap.roster_snapshot_seeded", {
+        sequence: String(seedSequence), epoch: opened.epoch,
+      });
+      if (wantFetch) {
+        const floor = teamSnapshot.min_available_seq;
+        if (typeof floor === "string" && /^[0-9]{1,20}$/.test(floor)) {
+          fetchStart = BigInt(floor) > seedSequence ? BigInt(floor) : seedSequence;
+        } else {
+          fetchFallback = "the server's retention floor is not a readable sequence";
+        }
+      }
+    }
+  }
+  if (wantFetch && fetchStart === null) {
+    process.stderr.write(
+      `agmsg: --sync fetch cannot start from now (${fetchFallback || "no roster snapshot was used"}); ` +
+      "pulling the full history instead.\n");
+  }
+
   let cursor = String(teamSnapshot.min_available_seq ?? "0");
   let imported = 0;
+  let pulledMessages = 0;
+  let pulledRoster = 0;
+  let pulledSealed = 0;
   let ageV1Envelopes = 0;
-  for (;;) {
+  if (fetchStart !== null) {
+    // From now: no message is read. The next fetch continues after this cursor.
+    const startCursor = String(fetchStart);
+    await driverCall("apply", config, [{ type: "sync_pull_cursor", next_after: startCursor }]);
+    await eventCall("pull.bootstrap.from_now", { next_after: startCursor });
+    process.stderr.write(
+      `agmsg: --sync fetch starts from now: older history is not pulled; ` +
+      "this member's own unread messages are checked next.\n");
+    cursor = startCursor;
+
+    // A fresh or emptied store starting from now can skip a message sent
+    // just before the roster snapshot above was rewritten: `fetchStart` is
+    // max(snapshot sequence, retention floor), not this member's own read
+    // position, and the snapshot can be rewritten after a message this
+    // member was already sent but never fetched. Close that gap against the
+    // server's own record of what this member has read, never against a
+    // local file -- the store that would hold one is exactly what is
+    // fresh or emptied here.
+    const known = await (dependencies.localMemberIdsCall ?? localMemberIds)(config);
+    const memberIds = known
+      ? new Set([...known.ids].filter((id) => !known.left.has(id)))
+      : new Set();
+    if (memberIds.size > 0) {
+      let readPosition = null;
+      try {
+        readPosition = await (dependencies.committedReadPositionCall ?? committedReadPosition)(
+          config, memberIds, known, seededMemberIds, Math.min(limit, 1000), dependencies);
+      } catch (error) {
+        process.stderr.write(
+          `agmsg: could not check this member's read position before starting from now (${error.message}); ` +
+          "starting from now without it.\n");
+      }
+      if (readPosition !== null && readPosition < fetchStart) {
+        const floor = BigInt(teamSnapshot.min_available_seq ?? "0");
+        if (readPosition < floor) {
+          process.stderr.write(
+            `agmsg: this member's read position (${readPosition}) is below what the server still retains ` +
+            `(${floor}); the messages between them cannot be fetched.\n`);
+          readPosition = floor;
+        }
+        if (readPosition < fetchStart) {
+          await (dependencies.fetchDownToReadPositionCall ?? fetchDownToReadPosition)(
+            config, readPosition, Math.min(limit, 1000), dependencies);
+        }
+      }
+    }
+  }
+  for (; fetchStart === null;) {
     // The cursor is the SERVER's value, and this path does not put it through
     // `sequence()` before using it. A canonical sequence is digits; anything
     // else goes to a terminal as a placeholder rather than as itself, because
@@ -4650,8 +6285,16 @@ export async function pullBootstrap(args, dependencies = {}) {
     if (rosterRecords.length + messageRecords.length !== records.length) {
       throw new Error("pull bootstrap cannot apply this projection kind");
     }
-    const rosterApplied = rosterRecords.length > 0 ?
-      await rosterDriverCall("apply", config, [...rosterRecords, cursorRecord]) : [];
+    // Already in the seed: a roster mutation at or before the snapshot's own
+    // sequence is skipped, never applied, when a snapshot was seeded above.
+    // Replaying it anyway could regress the seeded state (an older rename or
+    // leave undoing what the snapshot already reflects), and these records'
+    // real mutation_ids are not the synthetic ones the seed used, so the
+    // driver's own idempotence-by-mutation_id check would not catch this.
+    const rosterRecordsToApply = seedSequence === null ? rosterRecords :
+      rosterRecords.filter((record) => BigInt(record.server_seq) > seedSequence);
+    const rosterApplied = rosterRecordsToApply.length > 0 ?
+      await rosterDriverCall("apply", config, [...rosterRecordsToApply, cursorRecord]) : [];
     const applied = await driverCall("apply", config, [...messageRecords, cursorRecord]);
     await eventCall("pull.bootstrap.applied", {
       after: cursor, next_after: page.next_after,
@@ -4659,6 +6302,11 @@ export async function pullBootstrap(args, dependencies = {}) {
       roster_result: rosterApplied[0] ?? null,
     });
     imported += page.messages.length;
+    // Told apart for the caller's count: a record that opens as a message, one that opens as a roster
+    // change (no text), and one that stays sealed (no key yet, so what it is is not known).
+    pulledRoster += rosterRecords.length;
+    pulledMessages += messageRecords.filter((record) => record.status === "importable").length;
+    pulledSealed += messageRecords.filter((record) => record.status !== "importable").length;
     cursor = page.next_after;
     if (!page.has_more) break;
   }
@@ -4673,8 +6321,133 @@ export async function pullBootstrap(args, dependencies = {}) {
     protocol_version: config.protocol_version,
     capabilities: teamSnapshot,
     imported,
+    pulled_messages: pulledMessages,
+    pulled_roster: pulledRoster,
+    pulled_sealed: pulledSealed,
     age_v1_envelopes: ageV1Envelopes,
+    ...(wantFetch ? { from_now: fetchStart !== null, cursor: fetchStart !== null ? String(fetchStart) : null } : {}),
   };
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return result;
+}
+
+// `unlock`'s own half of the own-key `--sync fetch` gap `pullBootstrap` above
+// cannot close by itself: on a team that keeps its own key, the key is not
+// available at pull time, so that bootstrap starts from now WITHOUT the
+// roster or this member's own read position (see the `pending_key` branch
+// above). Once `unlock` has imported the key, this brings both in --
+// fetching the latest roster snapshot (now readable), seeding it the same
+// way a bootstrap would, and walking back only as far as this member's own
+// read position -- never replaying the older pages that `--sync fetch`
+// exists to skip.
+//
+// Idempotent and safe to run on a team whose roster was already seeded at
+// pull time (ordinary own-key pull with the key already installed, or a
+// repeat unlock): the seeded member_joined records reuse the same
+// deterministic mutation_id as a plain re-seed at the same sequence, and
+// `committedReadPosition`/`fetchDownToReadPosition` do nothing when this
+// member is already caught up.
+export async function unlockCatchUp(config, dependencies = {}) {
+  const publicCall = dependencies.publicCall ?? requestPublic;
+  const requestCall = dependencies.requestCall ?? request;
+  const driverCall = dependencies.driverCall ?? driver;
+  const rosterDriverCall = dependencies.rosterDriverCall ?? rosterDriver;
+  const localMemberIdsCall = dependencies.localMemberIdsCall ?? localMemberIds;
+  const committedReadPositionCall = dependencies.committedReadPositionCall ?? committedReadPosition;
+  const fetchDownToReadPositionCall = dependencies.fetchDownToReadPositionCall ?? fetchDownToReadPosition;
+  const eventCall = dependencies.eventCall ?? event;
+  const pageLimit = Math.min(Number(dependencies.pageLimit ?? 1000), 1000);
+
+  const snapshot = await publicCall(config, "/v1/roster-snapshot");
+  if (snapshot.sequence === null) {
+    return { type: "unlock_catch_up_result", roster_seeded: false,
+      reason: "the server holds no roster snapshot yet" };
+  }
+  // The snapshot's own key_id, read the same way `withSnapshotIdentity` reads
+  // it at pull time -- from the plaintext envelope metadata, before anything
+  // is decrypted -- so a snapshot sealed under a key this install does not
+  // (yet) have gets a stated reason instead of an opaque cipher error.
+  let keyId;
+  try {
+    keyId = JSON.parse(Buffer.from(snapshot.blob, "base64").toString("utf8"))?.key_id;
+  } catch {
+    throw new Error("the roster snapshot blob is not a sealed envelope");
+  }
+  const epochEntry = typeof keyId === "string" ?
+    ageHistory(config).find((entry) => entry.key_id === keyId) : null;
+  const identityFile = epochEntry ? config.age_v1?.identity_files?.[keyId] : null;
+  if (!identityFile) {
+    throw new Error("this team's key is still not installed for the roster snapshot's key_id");
+  }
+  const opened = await openSnapshotForSeed(config, snapshot, identityFile, epochEntry.recipients);
+  const seedSequence = await applySeededRoster(config, opened, rosterDriverCall);
+  const seededMemberIds = new Set(opened.members.map((member) => member.member_id));
+  await eventCall("unlock.catch_up.roster_snapshot_seeded", {
+    sequence: String(seedSequence), epoch: opened.epoch,
+  });
+
+  const known = await localMemberIdsCall(config);
+  const memberIds = known
+    ? new Set([...known.ids].filter((id) => !known.left.has(id)))
+    : new Set();
+  // Tracks whether the read-position half genuinely finished, as distinct
+  // from "there was nothing to check" (memberIds empty) or "nothing to walk"
+  // (already caught up). Both of those are real completions; a caught
+  // exception or an incomplete page walk are not, and must not be reported
+  // as success -- the caller (cmd_unlock's catch-up-owed marker) clears its
+  // "still owed" state on this function's success alone (#2350 review).
+  let readPositionIncomplete = false;
+  let readPosition = null;
+  if (memberIds.size > 0) {
+    try {
+      readPosition = await committedReadPositionCall(
+        config, memberIds, known, seededMemberIds, pageLimit, dependencies);
+    } catch (error) {
+      readPositionIncomplete = true;
+      process.stderr.write(
+        `agmsg: could not check this member's read position after unlock (${error.message}); ` +
+        "the roster was brought in, but the unread gap could not be closed.\n");
+    }
+  }
+  if (readPosition !== null) {
+    const [bound] = await driverCall("history-bound", config, [], []);
+    if (bound?.type === "sync_history_bound") {
+      let top = BigInt(sequence(bound.transport_cursor, "transport cursor")) + 1n;
+      for (const held of [bound.held_low, bound.marker]) {
+        if (held === null || held === undefined) continue;
+        const value = BigInt(sequence(held, "held history sequence"));
+        if (value < top) top = value;
+      }
+      const capabilities = await requestCall(config, "/v1/capabilities");
+      const floor = BigInt(sequence(capabilities.min_available_seq, "min_available_seq"));
+      if (readPosition < floor) {
+        process.stderr.write(
+          `agmsg: this member's read position (${readPosition}) is below what the server still retains ` +
+          `(${floor}); the messages between them cannot be fetched.\n`);
+        readPosition = floor;
+      }
+      // Nothing to walk when this member's read position already reaches where
+      // this install's own cursor stands: calling `fetchDownToReadPositionCall`
+      // regardless would fetch one page it does not need, which is exactly the
+      // replay `--sync fetch` exists to avoid.
+      if (readPosition < top - 1n) {
+        const gap = await fetchDownToReadPositionCall(config, readPosition, pageLimit, dependencies);
+        if (!gap?.complete) readPositionIncomplete = true;
+      }
+    }
+  }
+  if (readPositionIncomplete) {
+    // The roster is seeded (that part is done and stays done), but the read
+    // position was not actually checked or the gap to it was not actually
+    // closed: a nonzero exit here is what keeps the shell-side "catch-up
+    // owed" marker set, so the next fetch retries just this half instead of
+    // the whole unlock reporting success on an incomplete result.
+    throw new Error("this member's read position could not be fully brought in after unlock " +
+      "(the roster itself is seeded); rerun brings in the rest");
+  }
+  const result = { type: "unlock_catch_up_result", roster_seeded: true,
+    sequence: String(seedSequence), epoch: opened.epoch,
+    read_position: readPosition === null ? null : String(readPosition) };
   process.stdout.write(`${JSON.stringify(result)}\n`);
   return result;
 }
@@ -4683,12 +6456,21 @@ export async function pullBootstrap(args, dependencies = {}) {
 // before any config exists, so it validates its own answer rather than going
 // through the binding checks the rest of the client relies on.
 export async function resolveTeam(args) {
-  const serverUrl = args.endpoint ?? "";
+  // An address that is itself a credential arrives in the environment, not in argv.
+  const serverUrl = args.endpoint ?? process.env.AGMSG_REMOTE_ENDPOINT ?? "";
   if (!serverUrl) throw new Error("endpoint is required");
   const name = args.name ?? "";
   if (!name) throw new Error("name is required");
-  const body = await publicGet(serverUrl,
-    `/v1/teams?name=${encodeURIComponent(name)}`);
+  let body;
+  try {
+    body = await publicGet(serverUrl, `/v1/teams?name=${encodeURIComponent(name)}`);
+  } catch (error) {
+    // A server that has no name lookup answers 404 for the route. That is not
+    // "no such team" (an empty candidate list is a 200) and not weather, so it
+    // gets its own fixed line, which pull turns into the retry instructions.
+    if (error.status === 404) throw new Error("this server cannot look up teams by name");
+    throw error;
+  }
   // Nothing here is trusted. One candidate's team_id becomes this machine's
   // team identity; several are printed for an operator to read. Both happen
   // before a local team exists, so a bad answer has to stop the command rather
@@ -4723,17 +6505,25 @@ export async function resolveTeam(args) {
 
 async function publicGet(serverUrl, path) {
   let response;
+  const auth = await bearerFor(serverUrl);
+  const teamPath = /^\/v1\/teams\/([^/?]+)/u.exec(path);
+  const url = endpoint(serverUrl, path);
   try {
-    response = await requestIdentity(endpoint(serverUrl, path), {
-      headers: { "Agmsg-Protocol-Version": PROTOCOL, "Agmsg-Client-Version": clientVersion() },
+    response = await requestIdentity(url, {
+      headers: {
+        "Agmsg-Protocol-Version": PROTOCOL, "Agmsg-Client-Version": clientVersion(), ...auth,
+        ...(teamPath && auth.Authorization ? { "Agmsg-Team-ID": decodeURIComponent(teamPath[1]) } : {}),
+      },
       signal: AbortSignal.timeout(15_000),
     });
   } catch (error) {
     error.retryable = true;
     throw error;
   }
-  if (response.headers.get("agmsg-protocol-version") !== PROTOCOL) {
+  const protocol = response.headers.get("agmsg-protocol-version");
+  if (protocol !== PROTOCOL) {
     response.discard();
+    if (response.status === 404 && protocol === null) throw notFoundNoProtocolError(url);
     throw new Error("response protocol version mismatch");
   }
   // Parsed from the raw text and the parse failure collapsed to a fixed
@@ -4750,7 +6540,12 @@ async function publicGet(serverUrl, path) {
   }
   let body;
   try { body = JSON.parse(text); } catch {
-    throw new Error(`HTTP ${response.status} returned invalid JSON`);
+    // httpStatus, not status: `status` decides whether a failure is retried, and
+    // this error has never been retried. It only lets a caller that has to tell
+    // a refused address (401, 410) from weather read what the server said.
+    const invalid = new Error(`HTTP ${response.status} returned invalid JSON`);
+    invalid.httpStatus = response.status;
+    throw invalid;
   }
   if (!response.ok) {
     // This message is no longer only for a log: the resolve-team CLI
@@ -4954,19 +6749,486 @@ export async function setEndpoint(args) {
   await event("endpoint.aligned", { team, stored_config: true, changed: true });
 }
 
+// ---- key escrow (the server holds a wrapped copy of an epoch's key) ----------
+//
+// Neither command talks to the server: the shell carries the request through
+// curl (the address is a credential and stays out of a command line), and these
+// only build a request body and open a response, so everything that touches a
+// private key stays in this file.
+
+const AGE_SECRET_KEY_LINE = /^AGE-SECRET-KEY-[0-9A-Z]+$/u;
+
+// ---- v2 registration: the epoch's key sealed to the account key and to every live device ----
+//
+// The body carries NO readable key. The same cumulative handoff document (epochs 1..N, the one
+// escrowOpenBundle opens) is sealed once to the account public key and once to each live device of
+// the team, in this process. The answers of GET /v1/account/key and GET /v1/teams/<id>/devices
+// decide who the seals are for; the server only stores them.
+
+const ACCOUNT_PUB_RE = /^age1[0-9a-z]{58}$/u;
+// The device id is opaque: whatever string the server issued at approval (device-token.mjs stores it
+// per server and sends it in the token routes). No prefix is assumed.
+const DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/u;
+const MAX_DEVICES = 256;
+
+// null when the account has no key yet or the server has no such route (today's body stays).
+export async function readAccountKey(binding, get = (path) => requestUnbound(binding, path, { method: "GET" }),
+  { splitHost = false } = {}) {
+  let body;
+  try { body = await get("/v1/account/key"); } catch (error) {
+    // The v1 body (which carries the readable key) is sent only when the server says this account has
+    // no key (404 no_account_key), or when it is a server with no api/data-plane split (self-hosted,
+    // OSS) and does not route this path at all. On a split host (agmsg cloud) an unknown-route 404
+    // means this read went to the wrong host: that is stated and nothing is sent. Any other failure
+    // is a stop as well.
+    const notFound = error?.status === 404 || error?.httpStatus === 404;
+    if (notFound && errorCode(error.body) === "no_account_key") return null;
+    if (notFound && !splitHost) return null;
+    throw notFound
+      ? new Error("the server did not answer for the account key at the address this computer has recorded for it; nothing was sent. Connect the team again, or update agmsg.")
+      : error;
+  }
+  if (!Number.isInteger(body?.account_key_version) || body.account_key_version < 1 ||
+      typeof body.account_pub !== "string" || !ACCOUNT_PUB_RE.test(body.account_pub)) {
+    throw new Error("the account key the server sent is not in the expected form; nothing was sent");
+  }
+  return { version: body.account_key_version, pub: body.account_pub };
+}
+
+// The live devices of the team (state ok), the calling device included.
+export async function readTeamDevices(binding, get = (path) => requestUnbound(binding, path, { method: "GET" })) {
+  const body = await get(`/v1/teams/${encodeURIComponent(binding.remote_team_id)}/devices`);
+  if (!Array.isArray(body?.devices) || body.devices.length > MAX_DEVICES) {
+    throw new Error("the device list the server sent is not in the expected form; nothing was sent");
+  }
+  const seen = new Set();
+  const live = [];
+  for (const device of body.devices) {
+    if (typeof device?.device_id !== "string" || !DEVICE_ID_RE.test(device.device_id) ||
+        typeof device.recipient !== "string" || !ACCOUNT_PUB_RE.test(device.recipient)) {
+      throw new Error("the device list the server sent is not in the expected form; nothing was sent");
+    }
+    if (device.state !== "ok" || seen.has(device.device_id)) continue;
+    seen.add(device.device_id);
+    live.push({ device_id: device.device_id, recipient: device.recipient });
+  }
+  if (live.length === 0) throw new Error("the server lists no live device for this team; nothing was sent");
+  return live;
+}
+
+// Always in this process, whatever ageMode() says: the recipients are fresh X25519 keys (an account
+// key and device keys), so there is no plugin or hardware-key case for an age binary to honour, and
+// one seal per device must not start one process per device.
+async function sealTo(recipient, plaintext) {
+  return jsEncrypt([recipient], plaintext);
+}
+
+// Pure but for the injected seal and signature: the vectors file drives this with fixed ones.
+//   chain       the snapshots this machine holds, oldest first (index i is epoch i + 1)
+//   identities  key_id -> the age identity text
+export async function buildEscrowBodyV2({ chain, epoch, identities, account, devices, teamId,
+  seal = sealTo, signText }) {
+  if (!Number.isInteger(epoch) || epoch < 1) throw new Error("the epoch is not valid");
+  for (let number = 1; number < epoch; number += 1) {
+    if (!chain[number - 1] || chain[number - 1].epoch_revision !== String(number - 1)) {
+      throw new Error(`this machine does not hold epoch ${number} of the team, so it cannot register epoch ${epoch}; ` +
+        "another computer of the team that holds every epoch can rotate");
+    }
+  }
+  const snapshot = chain[epoch - 1];
+  if (!snapshot || snapshot.epoch_revision !== String(epoch - 1)) throw new Error(`this machine holds no epoch ${epoch} for the team`);
+  const snapshots = chain.slice(0, epoch);
+  const entries = [];
+  const seenKeys = new Set();
+  for (const item of snapshot.history) {
+    if (seenKeys.has(item.key_id)) continue;
+    seenKeys.add(item.key_id);
+    const identity = identities[item.key_id];
+    if (typeof identity !== "string" || !AGE_SECRET_KEY_LINE.test(identity)) throw new Error(`the local key for ${item.key_id} is missing or not an age identity`);
+    entries.push({ key_id: item.key_id, identity });
+  }
+  const plaintext = canonicalJson({ format_version: 1, type: "agmsg_age_v1_handoff", snapshots, identities: entries });
+  const epochs = Array.from({ length: epoch }, (_, index) => index + 1);
+  const last = snapshot.history.at(-1);
+  const snapshotBytes = Buffer.from(canonicalJson(snapshot), "utf8");
+  const accountSealed = Buffer.from(await seal(account.pub, plaintext));
+  const copies = [];
+  for (const device of devices) {
+    copies.push({ device_id: device.device_id, recipient: device.recipient,
+      sealed_b64: Buffer.from(await seal(device.recipient, plaintext)).toString("base64"), epochs });
+  }
+  const body = {
+    v: 2, epoch, key_id: last.key_id, recipient: last.recipients?.[0],
+    snapshot_b64: snapshotBytes.toString("base64"),
+    sig: signText(epochV2SignedText(teamId, epoch, last.key_id, snapshotBytes, account.version, accountSealed)),
+    account: { account_key_version: account.version, account_pub: account.pub, sealed_b64: accountSealed.toString("base64"), epochs },
+    device_copies: copies,
+    account_sig: null,
+  };
+  const text = canonicalJson(body);
+  if (text.includes("AGE-SECRET-KEY") || "identity" in body) throw new Error("the registration body would carry a readable key; nothing was sent");
+  return { body, text };
+}
+
+// The v2 body for a team whose account has a key; null when it has none (today's body then).
+async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
+  const stored = await readConnectedBinding(team);
+  // The account key and the device list are served by the api (app) host, not the data plane.
+  const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installRoot) throw new Error("sync connection root is unavailable");
+  const origin = apiOriginOf(installRoot, stored.endpoint);
+  const binding = { server_url: origin.origin, remote_team_id: stored.remote_team_id,
+    server_instance_id: stored.server_instance_id };
+  const account = await readAccountKey(binding, undefined, { splitHost: origin.split });
+  if (account === null) return null;
+  if (probe) return "v2";
+  const devices = await readTeamDevices(binding);
+  const chain = await localSnapshotChain(team);
+  const identities = {};
+  for (const item of (chain[epoch - 1]?.history ?? [])) {
+    if (identities[item.key_id] !== undefined) continue;
+    const text = await readFile(replacementIdentityPath(team, item.key_id), "utf8").catch(() => "");
+    const lines = text.split("\n").map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
+    if (lines.length === 1) identities[item.key_id] = lines[0];
+  }
+  const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installDir) throw new Error("sync connection root is unavailable");
+  const { text } = await buildEscrowBodyV2({
+    chain, epoch, identities, account, devices, teamId: args["team-id"],
+    signText: (signed) => signEpochText(installDir, signed),
+  });
+  return text;
+}
+
+// The body of POST <address>/v1/keys/epochs. It carries the epoch's private
+// identity, so it goes to stdout for a 0600 file and nowhere else.
+export async function escrowEpochBody(args) {
+  const epoch = Number(args.epoch);
+  if (!Number.isInteger(epoch) || epoch < 1) throw new Error("escrow-epoch-body requires --epoch >= 1");
+  let keyId = args["key-id"];
+  let recipient = args.recipient;
+  let identityPath = args.identity;
+  let snapshot;
+  if (args.team !== undefined) {
+    // The epoch's own snapshot, key and recipient from this machine's chain, so
+    // a run that stopped part way can send the epochs that are missing in order.
+    const team = requireName(args.team, "team");
+    snapshot = (await localSnapshotChain(team))[epoch - 1];
+    if (!snapshot) throw new Error(`this machine holds no epoch ${epoch} for the team`);
+    const entry = snapshot.history.at(-1);
+    keyId = entry.key_id;
+    recipient = entry.recipients?.[0];
+    identityPath = replacementIdentityPath(team, keyId);
+  } else {
+    if (!args.identity || !args.snapshot) throw new Error("escrow-epoch-body requires --identity and --snapshot");
+  }
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(keyId ?? "")) throw new Error("escrow-epoch-body requires a valid --key-id");
+  if (!/^age1[0-9a-z]{58}$/u.test(recipient ?? "")) throw new Error("escrow-epoch-body requires a valid --recipient");
+  if (args.meta !== undefined) {
+    // Only what the server is told in the clear about this epoch (no key
+    // material), so a caller can compare it with the server's answer without
+    // ever reading the body that holds the private key.
+    process.stdout.write(`${canonicalJson({ key_id: keyId, recipient })}\n`);
+    return;
+  }
+  if (args.team !== undefined && args["team-id"] !== undefined) {
+    // A team whose account has a key registers with the v2 body (no readable key in it).
+    // --probe-v2 1: only say which body this team's account takes, so a rotation can fetch its own
+    // bundle before sealing (C6).
+    const probing = args["probe-v2"] !== undefined;
+    const v2 = await escrowEpochBodyV2(args, requireName(args.team, "team"), epoch, { probe: probing });
+    if (probing) { process.stdout.write(`${v2 === null ? "v1" : "v2"}\n`); return; }
+    if (v2 !== null) { process.stdout.write(`${v2}\n`); return; }
+  }
+  const identityLines = (await readFile(resolve(identityPath), "utf8")).split("\n")
+    .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
+  if (identityLines.length !== 1) throw new Error("the key file does not hold exactly one age identity");
+  if (snapshot === undefined) snapshot = parseStrictJson(await readFile(resolve(args.snapshot), "utf8"));
+  // The snapshot travels as base64 text of its canonical JSON so "the bytes as
+  // sent" is one thing: the device signs team id, epoch, key id and the sha256 of
+  // exactly these bytes, and the server hashes the same decoded bytes.
+  const snapshotBytes = Buffer.from(canonicalJson(snapshot), "utf8");
+  const fields = {
+    epoch, key_id: keyId, recipient, identity: identityLines[0], snapshot_b64: snapshotBytes.toString("base64"),
+  };
+  const teamId = args["team-id"];
+  const installDir = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (teamId !== undefined && installDir) {
+    fields.sig = signEpoch(installDir, teamId, epoch, keyId, snapshotBytes);
+  }
+  process.stdout.write(`${canonicalJson(fields)}\n`);
+}
+
+// Opens the answer of GET <address>/v1/keys/bundle with this machine's device
+// key and writes the handoff document it holds, ready for `unlock
+// --authenticated-bundle-stdin`. The digest the server reported is only
+// compared: the one that counts is recomputed here from the snapshot the bundle
+// carries. The chain, the identity-to-key links and the rest are checked again
+// by verify-age-handoff when the bundle is imported.
+export async function escrowOpenBundle(args) {
+  if (!args.response || !args.identity || !args.out) {
+    throw new Error("escrow-open-bundle requires --response, --identity and --out");
+  }
+  const answer = parseStrictJson(await readFile(resolve(args.response), "utf8"));
+  if (!answer || answer.format !== "agmsg_age_v1_handoff" || typeof answer.bundle !== "string" ||
+      !/^[0-9a-f]{64}$/u.test(answer.snapshot_sha256 ?? "") || !Array.isArray(answer.epochs) ||
+      answer.epochs.length < 1 || answer.epochs.some((epoch, index) => epoch !== index + 1)) {
+    throw new Error("the key bundle the server sent is not in the expected form; nothing was installed");
+  }
+  let text;
+  if (ageMode() === "js") {
+    try {
+      text = (await jsDecrypt(await readFile(resolve(args.identity), "utf8"), Buffer.from(answer.bundle, "base64"))).toString("utf8");
+    } catch {
+      throw new Error("could not open the key bundle with this machine's device key; nothing was installed");
+    }
+  } else {
+    const age = process.env.AGMSG_AGE_BIN || "age";
+    const opened = spawnSync(age, ["--decrypt", "--identity", resolve(args.identity)], {
+      input: Buffer.from(answer.bundle, "base64"), maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+    });
+    if (opened.error || opened.status !== 0) {
+      throw new Error("could not open the key bundle with this machine's device key; nothing was installed");
+    }
+    text = opened.stdout.toString("utf8");
+  }
+  let bundle;
+  try { bundle = parseStrictJson(text); } catch {
+    throw new Error("the key bundle is not valid JSON once opened; nothing was installed");
+  }
+  if (text.trim() !== canonicalJson(bundle) || !bundle || bundle.type !== "agmsg_age_v1_handoff" ||
+      !Array.isArray(bundle.snapshots) || bundle.snapshots.length !== answer.epochs.length) {
+    throw new Error("the key bundle does not match what the server described; nothing was installed");
+  }
+  const digest = ageSnapshotDigest(bundle.snapshots.at(-1));
+  if (digest !== answer.snapshot_sha256) {
+    throw new Error("the key bundle's snapshot digest differs from the one the server reported; nothing was installed");
+  }
+  await writeFile(resolve(args.out), `${text.trim()}\n`, { mode: 0o600, flag: "wx" });
+}
+
+// Under agmsgd mode agmsgd runs the engine (it sets AGMSG_SYNC_SUPERVISED when it
+// does). An engine started any other way (a session start, a user unit, an old script)
+// would be a second writer, so it ends here and says who runs sync now.
+function refuseWhenAgmsgdRunsSync(team) {
+  if (process.env.AGMSG_SYNC_SUPERVISED === "agmsgd") return;
+  let mode = "";
+  try { mode = readFileSync(join(resolve(dirname(fileURLToPath(import.meta.url)), "..", ".."), "run", "sync-mode"), "utf8").split("\n")[0].trim(); } catch { /* no file: standalone */ }
+  if (mode !== "agmsgd") return;
+  const lines = [`agmsg: sync for team '${team}' is run by agmsgd (sync mode agmsgd); this engine was started another way and is ending.`,
+    `  See: remote.sh sync status ${team}    Run it yourself again: remote.sh sync mode standalone`];
+  if (process.env.INVOCATION_ID) lines.push(`  This was started by a systemd unit; stop it respawning: systemctl --user disable --now agmsg-remote-sync-${team}.service`);
+  process.stderr.write(`${lines.join("\n")}\n`);
+  process.exit(EXIT_SYNC_RUNS_UNDER_AGMSGD);
+}
+
+// The engine holds this team's lifetime lock for as long as it runs. An engine that cannot
+// take it (another engine for the team is alive) ends here with a stated line instead of
+// becoming a second writer. The lock is released on every ordinary exit; after a hard kill
+// the next engine finds the record stale and replaces it.
+export function takeEngineLifetimeLock(team) {
+  const root = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!root) throw new Error("sync connection root is unavailable");
+  const by = (process.env.AGMSG_SYNC_SUPERVISED_BY ?? "").split(":");
+  const supervisor = process.env.AGMSG_SYNC_SUPERVISED === "agmsgd" && /^[0-9]+$/u.test(by[0] ?? "") && /^[0-9]+$/u.test(by[1] ?? "")
+    ? { pid: Number(by[0]), started_at: new Date(Number(by[1])).toISOString() } : null;
+  const lock = acquireEngineLock({ runDir: join(root, "run"), team, supervisor });
+  if (lock.held) {
+    process.on("exit", () => lock.release());
+    // A stopped engine must release a held team config lock and end its drivers' process groups. The
+    // config-lock handler does the first and exits, and the exit event does the second, so that one
+    // handler is installed here, before anything can take the lock, instead of a second one that
+    // would exit first and skip the release.
+    installTeamConfigLockSignalHandlers();
+    return;
+  }
+  const who = lock.holder ? `pid ${lock.holder.pid}${lock.holder.supervisor ? " (started by agmsgd)" : ""}` : "another process";
+  process.stderr.write(`agmsg: an engine for team '${team}' is already running (${who}); this one is ending so two engines never write at once.\n  See: remote.sh sync status ${team}\n`);
+  process.exit(EXIT_SYNC_HELD);
+}
+
+// The whole of `history --before` -- every storage call in it together -- waits at
+// most this long for a busy store. A person is at the other end, so this is
+// seconds, not the engine's five minutes; the page is written in one
+// transaction, so giving up before that write leaves nothing behind.
+const HISTORY_DEADLINE_MS = 10000;
+
+// One older page of a remotely synced team, fetched on request ("start from
+// now" leaves everything before the start on the server). It reads
+// GET /v1/messages like a pull and goes through the same evaluation and the same
+// storage apply, with three differences that keep it from disturbing the
+// engine: the page lies wholly below what this machine already holds, so the
+// transport cursor is handed back unchanged (the storage driver never lowers
+// it); roster and key events are left out, because applying an old one after a
+// newer one could undo it; and the lowest sequence reached rides in the same
+// apply transaction, so the next call walks back instead of asking for the same
+// page, and a page and its marker are written together or not at all.
+export async function historyPage(config, { pageLimit, deadlineAt = Date.now() + HISTORY_DEADLINE_MS }, dependencies = {}) {
+  const healthCall = dependencies.healthCall ?? health;
+  const requestCall = dependencies.requestCall ?? request;
+  const driverCall = dependencies.driverCall ??
+    ((operation, cfg, input, extra) => driver(operation, cfg, input, extra, {
+      eventCall: dependencies.eventCall, deadlineAt }));
+  const eventCall = dependencies.eventCall ?? event;
+  const evaluateCall = dependencies.evaluateCall ?? evaluatePull;
+  const logApplyCall = dependencies.logApplyCall ?? logApplyOutcomes;
+
+  const ready = await healthCall(config.server_url, config.remote_team_id);
+  if (ready.server_instance_id !== config.server_instance_id) throw new Error("health server instance changed");
+  if (ready.team_id !== config.remote_team_id) throw new Error("health team changed");
+  const capabilities = await requestCall(config, "/v1/capabilities");
+  validateCapabilities(config, capabilities);
+  await eventCall("history.step", { step: "server-read" });
+
+  const [bound] = await driverCall("history-bound", config, [], []);
+  if (bound?.type !== "sync_history_bound") throw new Error("history bound is invalid");
+  sequence(bound.transport_cursor, "transport cursor");
+  // The lowest sequence whose predecessors this machine does not hold yet.
+  let top = BigInt(bound.transport_cursor) + 1n;
+  for (const held of [bound.held_low, bound.marker]) {
+    if (held === null || held === undefined) continue;
+    if (typeof held !== "string") throw new Error("history bound is invalid");
+    const value = BigInt(sequence(held, "held history sequence"));
+    if (value < top) top = value;
+  }
+  await eventCall("history.step", { step: "bound" });
+  const floor = BigInt(capabilities.min_available_seq);
+  if (top - 1n <= floor) {
+    return floor === 0n ?
+      { outcome: "complete" } :
+      { outcome: "floor", floor: floor.toString(), since: bound.held_low_at ?? null };
+  }
+  const after = top - 1n - BigInt(pageLimit) > floor ? top - 1n - BigInt(pageLimit) : floor;
+  const count = Number(top - 1n - after);
+  const page = await requestCall(config, `/v1/messages?after=${after}&limit=${count}`);
+  sequence(page.next_after, "next_after");
+  // Exactly the gap, and nothing else. Everything above `after` up to the
+  // sequence already held exists on the server, so a shorter page is a server
+  // that did not answer the question; the marker below would otherwise move past
+  // rows this call never got.
+  if (!Array.isArray(page.messages) || page.messages.length !== count || typeof page.has_more !== "boolean") {
+    throw new Error("history page is invalid");
+  }
+  let expected = after + 1n;
+  for (const message of page.messages) {
+    sequence(message.server_seq, "message server_seq");
+    if (BigInt(message.server_seq) !== expected) throw new Error("history page sequence is not contiguous");
+    expected += 1n;
+  }
+  if (page.next_after !== (top - 1n).toString()) throw new Error("history page cursor is inconsistent");
+
+  await eventCall("history.step", { step: "page" });
+  const records = [];
+  let left = 0;
+  for (const message of page.messages) {
+    const record = { type: "sync_pull_message", ...message, ...(await evaluateCall(config, capabilities, message)) };
+    if (record.projection?.kind) { left += 1; continue; }
+    records.push(record);
+  }
+  await eventCall("history.step", { step: "evaluated" });
+  // The cursor record is required by the apply and is the cursor already held,
+  // so the apply leaves the transport cursor where it is.
+  const applied = await driverCall("apply", config,
+    [...records, { type: "sync_pull_cursor", next_after: bound.transport_cursor, history_low: (after + 1n).toString() }], []);
+  await logApplyCall(config, records, applied);
+  await eventCall("history.fetched", { after: after.toString(), through: (top - 1n).toString(),
+    messages: page.messages.length, left_out: left });
+  return { outcome: "fetched", fetched: records.filter((r) => r.status === "importable").length,
+    from: (after + 1n).toString(), through: (top - 1n).toString(), more: after > floor };
+}
+
+// `history --team NAME`: stdout carries `fetched=N` (N messages added) and, when a
+// page was fetched, `range=FROM:THROUGH` (the server sequences it covers);
+// everything a person should read goes to stderr. A team with no server binding
+// is a stated no-op, not a failure.
+async function historyCommand(team, args) {
+  const pageLimit = Number(args.limit ?? 100);
+  if (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 1000) throw new Error("limit must be 1..1000");
+  const say = (text) => process.stderr.write(`agmsg: history --before: ${text}\n`);
+  const quiet = async (name, fields = {}) => {
+    if (!process.env.AGMSG_SYNC_LOG_FILE) return;
+    await appendFile(process.env.AGMSG_SYNC_LOG_FILE,
+      `${JSON.stringify({ at: new Date().toISOString(), event: name, ...fields })}\n`, { encoding: "utf8", mode: 0o600 });
+  };
+  let stored;
+  try {
+    stored = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+      await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false)));
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+    stored = null;
+  }
+  if (!stored?.remote_binding) {
+    say("this team is not synced with a server, so there is no older history to fetch");
+    process.stdout.write("fetched=0\n");
+    return;
+  }
+  if (stored.remote_binding.disconnected_at) {
+    say("this team is disconnected from its server, so there is no older history to fetch");
+    process.stdout.write("fetched=0\n");
+    return;
+  }
+  const config = await loadConfig(team);
+  let result;
+  try {
+    result = await historyPage(config, { pageLimit }, { eventCall: quiet });
+  } catch (error) {
+    if (error?.code === "storage-busy") {
+      // Every storage call before the page is written only reads, and the write is
+      // one transaction that a busy store refuses whole: nothing was written.
+      say("another process holds this team's store right now; nothing was fetched or written, try again shortly");
+      process.stdout.write("fetched=0\n");
+      return;
+    }
+    // Exit 14 is "the loaded storage driver has no such operation".
+    if (error?.driverExitCode === 14) {
+      throw new Error("this team's storage driver cannot fetch older history yet (only the sqlite driver can)");
+    }
+    throw error;
+  }
+  if (result.outcome === "complete") {
+    say("nothing older: this machine holds the team's history from its first message");
+  } else if (result.outcome === "floor") {
+    const since = result.since ? ` ${String(result.since).slice(0, 10)}` : "";
+    say(`history before${since || " the oldest message held here"} is no longer on the server (retention floor ${result.floor})`);
+  } else {
+    say(`fetched ${result.fetched} older message(s), server sequence ${result.from}..${result.through}` +
+      (result.more ? "; run it again for the page before" : "; that is as far back as the server keeps"));
+  }
+  process.stdout.write(`fetched=${result.fetched ?? 0}\n`);
+  if (result.outcome === "fetched") process.stdout.write(`range=${result.from}:${result.through}\n`);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
-        "verify-age-handoff", "once", "run", "reprocess", "resync",
-        "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint"].includes(command)) {
+        "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
+        "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
+        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
   if (command === "export-age-snapshot") { await exportAgeSnapshot(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
+  if (command === "escrow-epoch-body") { await escrowEpochBody(args); return; }
+  if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }
   if (command === "export-age-handoff") { await exportAgeHandoff(args); return; }
+  if (command === "write-roster-snapshot") {
+    let written;
+    try {
+      written = await writeRosterSnapshot(args);
+    } catch (error) {
+      if (error?.code !== "e2ee_required") throw error;
+      process.stdout.write(`${JSON.stringify({ type: "roster_snapshot_refused", reason: "e2ee_required" })}\n`);
+      process.exitCode = EXIT_SNAPSHOT_E2EE_REQUIRED;
+      return;
+    }
+    process.stdout.write(`${JSON.stringify(written)}\n`);
+    return;
+  }
   if (command === "verify-age-handoff") { await verifyAgeHandoff(args); return; }
+  if (command === "install-age-handoff-identities") { await installAgeHandoffIdentities(args); return; }
   // Before any local team exists, so neither can go through loadConfig.
   if (command === "resolve-team") { await resolveTeam(args); return; }
   if (command === "pull-bootstrap") { await pullBootstrap(args); return; }
@@ -4974,9 +7236,17 @@ async function main() {
   // the old address, and loadConfig refuses exactly that mismatch.
   if (command === "set-endpoint") { await setEndpoint(args); return; }
   const team = requireName(args.team, "team");
+  if (command === "history") { await historyCommand(team, args); return; }
+  if (command === "run") { refuseWhenAgmsgdRunsSync(team); takeEngineLifetimeLock(team); }
   const limit = Number(args.limit ?? 100);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
-  const config = await loadConfig(team);
+  // The long-running engine (every command but the one-off ones below) may start
+  // on a team another machine has since rotated: it fetches the newer key from the
+  // server's escrow and tries again, a bounded number of times, instead of ending.
+  const scriptsRootForStart = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const config = ["once", "read-flush", "unblock-read", "resync", "reprocess", "unlock-catch-up"].includes(command)
+    ? await loadConfig(team)
+    : await loadConfigFetchingNewerKey(team, scriptsRootForStart);
   if (command === "unblock-read") {
     if (!UUID_V7.test(args["member-id"] ?? "")) throw new Error("member-id must be a canonical UUIDv7");
     const result = await driver("read-unblock", config, [{
@@ -4996,10 +7266,98 @@ async function main() {
     await reprocessCycle(config, limit, {}, args.scope ?? "");
     return;
   }
+  if (command === "unlock-catch-up") {
+    await unlockCatchUp(config);
+    return;
+  }
+  if (command === "read-flush") {
+    // Only this machine's read marks go to the server: the read-state step of a round
+    // trip and nothing else (no push, no pull, no roster). Bounded like `once`; past
+    // the bound it ends with EXIT_ONCE_TIMEOUT. A mark the server did not take stays
+    // here and goes out with the next round trip.
+    let seconds = null;
+    if (args["max-seconds"] !== undefined) {
+      seconds = Number(args["max-seconds"]);
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("max-seconds must be 1..3600");
+    }
+    startRoundTripDeadline(seconds);
+    for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => expireRoundTrip(`the round trip was asked to stop (${signal})`));
+    try {
+      await readStateCycle(config, 1000);
+    } catch (error) {
+      if (roundTripExpired()) {
+        process.stderr.write(`${roundTrip.reason}\n`);
+        process.exitCode = EXIT_ONCE_TIMEOUT;
+        return;
+      }
+      throw error;
+    } finally {
+      stopRoundTripDeadline();
+    }
+    return;
+  }
   // An explicit --limit caps both push and pull; the default lets pull go large.
   const explicitCeiling = args.limit !== undefined ? Math.min(1000, limit) : null;
   if (command === "once") {
-    await cycle(config, { pushLimit: explicitCeiling ?? 100, pullLimit: explicitCeiling ?? 1000 });
+    // `--max-seconds N` bounds one round trip (see startRoundTripDeadline): past it
+    // the round trip ends at its next network call, with EXIT_ONCE_TIMEOUT. What the
+    // server acknowledged before then is already recorded, so a later round resends
+    // nothing. SIGTERM and SIGINT ask the same thing: stop at the next safe point.
+    let seconds = null;
+    if (args["max-seconds"] !== undefined) {
+      seconds = Number(args["max-seconds"]);
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("max-seconds must be 1..3600");
+    }
+    startRoundTripDeadline(seconds);
+    for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => expireRoundTrip(`the round trip was asked to stop (${signal})`));
+    // What this round trip did, said once at the end (`fetch.summary`), for the
+    // caller that has to tell "on the server" from "queued": the count the
+    // server acknowledged, how many were still unsent afterwards (asked of the
+    // store itself, not inferred), why a push was blocked, and how many
+    // messages came back.
+    const tally = { sent: 0, pulled: 0, blocked: null };
+    const roundTripStartedAt = Date.now();
+    const tallyEvent = async (name, fields = {}) => {
+      if (name === "push.ack" && Array.isArray(fields.acks)) tally.sent += fields.acks.length;
+      if (name === "push.blocked") tally.blocked = String(fields.reason ?? "blocked").replace(/[^ -~]/gu, "").slice(0, 120);
+      if (name === "pull.received" && Array.isArray(fields.messages)) tally.pulled += fields.messages.length;
+      return event(name, fields);
+    };
+    try {
+      const roundCapabilities = { value: null };
+      const result = await cycle(config, { pushLimit: explicitCeiling ?? 100, pullLimit: explicitCeiling ?? 1000 }, { eventCall: tallyEvent, roundCapabilities });
+      const unsent = await unsentCount(config.local_team);
+      // `more_waiting`: the push filled its batch, so messages beyond it were not
+      // part of this round trip.
+      await event("fetch.summary", { sent: tally.sent, queued: unsent.queued, pulled: tally.pulled,
+        blocked: tally.blocked, more_waiting: result?.pushSaturated === true });
+      // The same bookkeeping the engine keeps, so `status` and the supervisor
+      // can say when the last round trip succeeded and what a server refused.
+      await recordCycleSuccess(config.local_team, new Date().toISOString(), undefined, Date.now() - roundTripStartedAt);
+      await clearRefusal(config.local_team);
+      // A member's round trip also mends a roster snapshot that has fallen behind.
+      try {
+        const repair = await repairRosterSnapshot(config, { capabilities: roundCapabilities.value ?? undefined });
+        if (repair.repaired) await event("roster-snapshot.repaired", repair);
+      } catch (repairError) {
+        if (!roundTripExpired()) process.stderr.write(`${rosterRepairFailureLine(config.local_team, repairError)}\n`);
+      }
+    } catch (error) {
+      if (roundTripExpired()) {
+        process.stderr.write(`${roundTrip.reason}\n`);
+        process.exitCode = EXIT_ONCE_TIMEOUT;
+        return;
+      }
+      if (isRefusal(error)) {
+        await recordRefusal(config.local_team, {
+          status: error?.status ?? null, code: error?.code ?? null,
+          at: new Date().toISOString(), endpoint_host: hostOf(config.endpoint),
+        });
+      }
+      throw error;
+    } finally {
+      stopRoundTripDeadline();
+    }
     return;
   }
   const interval = Number(args.interval ?? 5);
@@ -5018,8 +7376,16 @@ async function main() {
 if (process.argv[1] &&
     realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   main().catch(async (error) => {
-    await event("fatal", { message: error.message, code: error.code ?? null });
-    process.stderr.write(`${error.message}\n`);
-    process.exitCode = 1;
+    await event("fatal", { message: failureText(error), code: error.code ?? null });
+    process.stderr.write(`${failureText(error)}\n`);
+    // A caller that has to tell "the server no longer accepts this address"
+    // (401, 410) or "does not know this team for this device" (404) from a failure that may pass names a file here, and gets the
+    // status code and nothing else: no URL, no message text.
+    const failureFile = process.env.AGMSG_REMOTE_FAILURE_FILE;
+    const refused = error.httpStatus ?? error.status;
+    if (failureFile && [401, 404, 410].includes(refused)) {
+      try { writeFileSync(failureFile, `${refused}\n`); } catch { /* best effort */ }
+    }
+    process.exitCode = error.code === SYNC_CONFIG_MISSING ? EXIT_SYNC_CONFIG_MISSING : 1;
   });
 }

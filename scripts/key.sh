@@ -39,6 +39,9 @@ source "$SCRIPT_DIR/lib/roster-journal.sh"
 # digest below is either a fingerprint a human compares or an E2EE checkpoint.
 # shellcheck source=lib/hash.sh
 source "$SCRIPT_DIR/lib/hash.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/node.sh"
+source "$SCRIPT_DIR/lib/age.sh"
 
 TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
@@ -55,18 +58,17 @@ _key_cred_dir() {
   printf '%s' "$CRED_ROOT/$1/keys"
 }
 
-# Refuse to proceed without a working age/age-keygen — this is the same
-# preflight `remote.sh connect` runs before its own key-bootstrap prompt
-# (see docs/design/remote-sync.md), duplicated here since key.sh can also be invoked directly
-# (e.g. `key.sh import` ahead of ever running `connect`).
+# End-to-end encryption needs age. The age program is used when it is on PATH; when it is not, the
+# vendored age (scripts/internal/age-lib.mjs) does the same work, so nothing is installed or asked.
+# What it does need is node, which the sync engine needs anyway; without it this stops, saying so.
+# Duplicated from `remote.sh connect` because key.sh can also be invoked directly (e.g.
+# `key.sh import` ahead of ever running `connect`).
 _key_require_age() {
-  if ! command -v age >/dev/null 2>&1 || ! command -v age-keygen >/dev/null 2>&1; then
-    echo "agmsg: 'age' is required for end-to-end encryption and was not found on this device." >&2
-    echo "Install it, then retry:" >&2
-    echo "  macOS (Homebrew):      brew install age" >&2
-    echo "  Debian/Ubuntu:         sudo apt install age" >&2
-    echo "  Windows (winget):      winget install FiloSottile.age" >&2
-    echo "See https://github.com/FiloSottile/age for other install methods." >&2
+  if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! agmsg_resolve_node >/dev/null 2>&1; then
+    echo "agmsg: encryption needs node (or the age and age-keygen programs), and neither was found on this device." >&2
     return 1
   fi
 }
@@ -325,7 +327,7 @@ cmd_generate() {
   identity_file="$cred_dir/$key_id.key"
 
   keygen_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-keygen-err.XXXXXX")"
-  if ! age-keygen -o "$identity_file" 2>"$keygen_err"; then
+  if ! agmsg_age_keygen -o "$identity_file" 2>"$keygen_err"; then
     agmsg_lock_release
     echo "agmsg: age-keygen failed: $(cat "$keygen_err" 2>/dev/null)" >&2
     rm -f "$keygen_err"
@@ -435,7 +437,7 @@ cmd_show() {
       echo "agmsg: local identity file missing for key_id=$key_id ($identity_file)" >&2
       exit 1
     }
-    recipient="$(age-keygen -y "$identity_file" 2>/dev/null)"
+    recipient="$(agmsg_age_keygen -y "$identity_file" 2>/dev/null)"
   else
     recipient="$(_key_read_config_field "$cfg" '$.remote_key.current.recipient')"
   fi
@@ -543,7 +545,7 @@ cmd_import() {
   _key_require_age || exit 1
 
   local recipient
-  recipient="$(printf '%s\n' "$identity" | age-keygen -y 2>/dev/null)" || true
+  recipient="$(printf '%s\n' "$identity" | agmsg_age_keygen -y 2>/dev/null)" || true
   if [ -z "$recipient" ]; then
     echo "agmsg: failed to derive a recipient from the given identity — not a valid age identity." >&2
     exit 1
@@ -755,7 +757,7 @@ EOF
       exit 1
     fi
     local accepted_recipient
-    accepted_recipient="$(age-keygen -y "$cred_dir/$accepted_key_id.key" 2>/dev/null)" || true
+    accepted_recipient="$(agmsg_age_keygen -y "$cred_dir/$accepted_key_id.key" 2>/dev/null)" || true
     if [ -z "$accepted_recipient" ] ||
        [ "$(_key_fingerprint_sha256 "$accepted_recipient")" != "$accepted_fingerprint" ]; then
       agmsg_lock_release
@@ -776,7 +778,7 @@ EOF
   created_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   identity_file="$cred_dir/$key_id.key"
   keygen_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-keygen-err.XXXXXX")"
-  if ! age-keygen -o "$identity_file" 2>"$keygen_err"; then
+  if ! agmsg_age_keygen -o "$identity_file" 2>"$keygen_err"; then
     agmsg_lock_release
     echo "agmsg: age-keygen failed: $(cat "$keygen_err" 2>/dev/null)" >&2
     rm -f "$keygen_err"
@@ -784,6 +786,18 @@ EOF
   fi
   rm -f "$keygen_err"
   chmod 600 "$identity_file"
+  # Under a key file the new key is saved there and read back BEFORE it is staged or announced.
+  if [ -n "${AGMSG_KEY_FILE:-}" ]; then
+    local kf_err
+    kf_err="$(grep '^AGE-SECRET-KEY-' "$identity_file" | "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" \
+      put-team-key "$AGMSG_KEY_FILE" --team "$(_key_read_config_field "$cfg" '$.remote_binding.remote_team_id')" \
+      --key-id "$key_id" 2>&1 >/dev/null)" || {
+      rm -f "$identity_file"
+      agmsg_lock_release
+      echo "agmsg: the new team key was not saved in the key file (${kf_err#agmsg: }); no replacement was announced. Fix the file and rotate again." >&2
+      exit 1
+    }
+  fi
   recipient="$(grep '^# public key:' "$identity_file" | sed 's/^# public key: //')"
   fingerprint="$(_key_fingerprint_sha256 "$recipient")"
   previous_snapshot="$(mktemp "${TMPDIR:-/tmp}/agmsg-age-snapshot.XXXXXX")"
@@ -817,20 +831,43 @@ EOF
 
   local fp_short
   fp_short="$(_key_fingerprint "$recipient")"
-  echo "Generated replacement key for team '$team' (epoch=$next_epoch, key_id=$key_id)."
+  # The epoch named here is the one the server records (the first key is epoch 1);
+  # `next_epoch` counts transitions from the first key, so it is one lower, and is
+  # the number the journal and the key snapshots call the revision.
+  echo "Generated replacement key for team '$team' (epoch=$((next_epoch + 1)), revision=$next_epoch, key_id=$key_id)."
   echo "Recipient fingerprint: $fp_short"
-  echo "The private key was not written to the journal; distribute it out of band."
-  echo "On an interactive terminal, run:"
-  echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") show $(agmsg_shq "$team") --key-id $(agmsg_shq "$key_id") --reveal-secret"
+  # Whether this install holds an approved device for the team's server.
+  local binding_endpoint binding_origin device_doc device_state="plain"
+  binding_endpoint="$(_key_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  if [ -n "$binding_endpoint" ]; then
+    binding_origin="${binding_endpoint%%://*}://$(printf '%s' "${binding_endpoint#*://}" | cut -d/ -f1)"
+    device_doc="$(AGMSG_INSTALL_DIR="$CONNECTION_ROOT" "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/device-token.mjs" info "$binding_origin" 2>/dev/null || true)"
+    case "$device_doc" in *'"device_id":"'*) device_state="device" ;; esac
+  fi
+  case "$device_state" in
+    device)
+      # Joined by device approval: the sync engine sends the new key to the
+      # server once the rotation is confirmed, and another machine fetches it
+      # from there. Nothing to carry by hand.
+      echo "If this team's key is kept on the server, the new key is sent to it once this rotation is confirmed, and your other machines fetch it from there."
+      echo "If it is not (you connected with your own key), carry the new key by hand; on an interactive terminal, run:"
+      echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") show $(agmsg_shq "$team") --key-id $(agmsg_shq "$key_id") --reveal-secret" ;;
+    *)
+      echo "The private key was not written to the journal; distribute it out of band."
+      echo "On an interactive terminal, run:"
+      echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/key.sh") show $(agmsg_shq "$team") --key-id $(agmsg_shq "$key_id") --reveal-secret" ;;
+  esac
   echo "Messages before the acknowledged rotation boundary remain readable with the old key."
 }
 
+# shellcheck source=lib/duet-backup.sh
+source "$SCRIPT_DIR/lib/duet-backup.sh"
 case "${1:-}" in
-  generate) shift; cmd_generate "$@" ;;
+  generate) shift; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_generate "$@" ;;
   show) shift; cmd_show "$@" ;;
   handoff) shift; cmd_handoff "$@" ;;
-  import) shift; cmd_import "$@" ;;
-  rotate) shift; cmd_rotate "$@" ;;
+  import) shift; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_import "$@" ;;
+  rotate) shift; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_rotate "$@" ;;
   *)
     echo "Usage: key.sh <generate|show|handoff|import|rotate> ..." >&2
     exit 1 ;;

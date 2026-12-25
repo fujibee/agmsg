@@ -4,6 +4,7 @@ mod store_fp;
 mod agent_state;
 mod menu_i18n;
 mod pty;
+mod star_prompt;
 
 use pty::PtyManager;
 use serde::Serialize;
@@ -620,6 +621,7 @@ pub fn run() {
             }
         })
         .manage(PtyManager::default())
+        .manage(star_prompt::StarPrompt::default())
         .setup(|app| {
             // The main window is built here (tauri.conf.json has create=false) so the
             // add-on navigation controls and the startup probe are attached to it.
@@ -649,6 +651,8 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_zoom(zoom);
             }
+            // The one-time GitHub star toast: take the first-run time, check the 7-day threshold.
+            star_prompt::on_start(app.handle());
             // Start the agmsg DB watcher so the team room updates live.
             agmsg::start_watcher(app.handle().clone());
             // Members and agents add-ons made before the app last stopped: settle what a crash left half done.
@@ -700,6 +704,9 @@ pub fn run() {
             addons::commands::addon_folder_env_notice,
             addons::commands::addon_feed_init,
             addons::commands::addon_request,
+            star_prompt::star_prompt_star,
+            star_prompt::star_prompt_peek_pending,
+            star_prompt::star_prompt_ack,
             addons::host::addon_probe_report,
             addons::host::addon_gate_status,
             addons::host::addon_recheck,

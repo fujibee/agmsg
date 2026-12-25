@@ -19,6 +19,8 @@ LAUNCHER="$SCRIPT_DIR/daemon/agmsgd-launch.sh"
 source "$SCRIPT_DIR/lib/daemon-state.sh"
 # shellcheck source=lib/storage.sh
 source "$SCRIPT_DIR/lib/storage.sh"
+# shellcheck source=lib/daemon-env.sh
+source "$SCRIPT_DIR/lib/daemon-env.sh"
 # shellcheck source=lib/daemon-seats.sh
 source "$SCRIPT_DIR/lib/daemon-seats.sh"
 # shellcheck source=lib/install-db.sh
@@ -33,6 +35,15 @@ source "$SCRIPT_DIR/lib/hash.sh"
 source "$SCRIPT_DIR/lib/update-command.sh"
 # shellcheck source=lib/down-notice.sh
 source "$SCRIPT_DIR/lib/down-notice.sh"
+# shellcheck source=lib/daemon-tools.sh
+source "$SCRIPT_DIR/lib/daemon-tools.sh"
+# shellcheck source=lib/shquote.sh
+source "$SCRIPT_DIR/lib/shquote.sh"
+
+# A scheduler starts this with its own minimal PATH (cron: /usr/bin:/bin), where the user's
+# ~/.local/bin and version-manager directories are missing. Find sqlite3 and node the way the
+# last `agmsg daemon start` did before anything below needs them.
+agmsg_daemon_extend_path "$SKILL_DIR"
 
 _path_hint() {
   printf 'If agmsg is not found, use "%s/scripts/agmsg" daemon %s.\n' "$SKILL_DIR" "$1"
@@ -53,7 +64,7 @@ AGMSGD_WHOAMI="${AGMSGD_WHOAMI:-}"
 
 _usage() {
   cat >&2 <<'EOF'
-usage: agmsg daemon start|stop|status|enable|disable|offer <type>
+usage: agmsg daemon start|stop|status|enable|disable|offer <type>|env clear
 status options: --json (machine-readable), --all (include older destinations)
 EOF
 }
@@ -61,6 +72,10 @@ EOF
 _require_install_db() {
   if [ ! -f "$INSTALL_DB" ]; then
     echo "agmsg daemon: run/install.db does not exist -- run install.sh first" >&2
+    exit 1
+  fi
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    echo "agmsg daemon: sqlite3 was not found (searched: $(agmsg_daemon_tools_searched), the directories recorded by an earlier agmsg daemon start, and the usual user and package-manager directories). Nothing was changed. Run this from a shell where sqlite3 works, or put its directory on PATH, then run it again." >&2
     exit 1
   fi
 }
@@ -354,6 +369,15 @@ _systemd_user_usable() { "$AGMSGD_SYSTEMCTL" --user show-environment >/dev/null 
 
 _systemd_unit_path() { printf '%s/.config/systemd/user/agmsgd-%s.service' "$HOME" "$(_unit_id)"; }
 
+# The system unit (agmsg daemon enable --system), for hosts that have no systemd user
+# manager. Written only when asked for, and only where this user can write system units;
+# otherwise nothing is changed and the exact admin commands are printed.
+AGMSGD_SYSTEM_UNIT_DIR="${AGMSGD_SYSTEM_UNIT_DIR:-/etc/systemd/system}"
+_systemd_system_unit_path() { printf '%s/agmsgd-%s.service' "$AGMSGD_SYSTEM_UNIT_DIR" "$(_unit_id)"; }
+_systemd_system_unit_registered() { [ -f "$(_systemd_system_unit_path)" ]; }
+# False where there is no systemd system manager to talk to (a container, WSL1).
+_systemd_system_usable() { "$AGMSGD_SYSTEMCTL" show-environment >/dev/null 2>&1; }
+
 # The PATH a systemd --user service gets: the directories holding sqlite3 and
 # the recorded Node, then systemd's own default. systemd --user starts units
 # with a minimal PATH (no ~/.local/bin, no version-manager shims), and the
@@ -409,6 +433,141 @@ WantedBy=default.target
 EOF
   "$AGMSGD_SYSTEMCTL" --user daemon-reload
   "$AGMSGD_SYSTEMCTL" --user enable "$unit_name"
+}
+
+# The text of the system unit: the same ExecStart, PATH and restart policy as the user
+# unit, run as the user that enabled it. User and home are written as plain values; one
+# that cannot be written into a quoted unit line is refused rather than altered.
+_system_unit_text() {
+  local node_path="$1" run_user run_home unit_env
+  run_user="$(id -un)"
+  run_home="$HOME"
+  case "$run_user" in ''|*[!A-Za-z0-9._-]*) echo "agmsg daemon enable --system: the user name '$run_user' cannot be written into a unit; nothing was changed" >&2; return 1 ;; esac
+  case "$run_home" in /*) ;; *) echo "agmsg daemon enable --system: HOME is not an absolute path; nothing was changed" >&2; return 1 ;; esac
+  case "$run_home" in *[\\\"%[:cntrl:]]*) echo "agmsg daemon enable --system: HOME contains a character a unit cannot hold; nothing was changed" >&2; return 1 ;; esac
+  unit_env="$(_systemd_unit_path_dirs "$node_path")"
+  unit_env="${unit_env//%/%%}"
+  cat <<EOF
+[Unit]
+Description=agmsgd ($SKILL_DIR)
+StartLimitIntervalSec=600
+StartLimitBurst=0
+
+[Service]
+User=$run_user
+Environment="HOME=$run_home"
+Environment="PATH=$unit_env"
+ExecStart=$LAUNCHER
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# Can this user write system units: the directory is writable. Anything else is a refusal
+# that names what an administrator would run.
+_system_unit_dir_writable() { [ -d "$AGMSGD_SYSTEM_UNIT_DIR" ] && [ -w "$AGMSGD_SYSTEM_UNIT_DIR" ]; }
+
+# Root, or passwordless sudo, is enough to manage the system unit. `sudo -n` never prompts, so
+# a host that would ask for a password counts as "cannot" here and the command goes on to the
+# next way of keeping agmsgd alive instead of waiting on a prompt. AGMSGD_SUDO exists so tests
+# never run the real sudo.
+AGMSGD_SUDO="${AGMSGD_SUDO:-sudo}"
+AGMSGD_CRONTAB="${AGMSGD_CRONTAB:-crontab}"
+_sudo_passwordless() { command -v "$AGMSGD_SUDO" >/dev/null 2>&1 && "$AGMSGD_SUDO" -n true >/dev/null 2>&1; }
+_system_unit_can_write() { _system_unit_dir_writable || { [ -d "$AGMSGD_SYSTEM_UNIT_DIR" ] && _sudo_passwordless; }; }
+# Runs a command that changes the system unit: as this user where the directory is writable
+# (root), otherwise through passwordless sudo.
+_priv() { if _system_unit_dir_writable; then "$@"; else "$AGMSGD_SUDO" -n "$@"; fi; }
+
+_system_unit_admin_enable_commands() {
+  local staged="$1" unit_path unit_name
+  unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
+  echo "  An administrator completes it (this is the only step that needs root):" >&2
+  echo "    sudo install -m 644 '$staged' '$unit_path' && sudo systemctl daemon-reload && sudo systemctl enable --now '$unit_name'" >&2
+  echo "  Until then 'agmsg daemon status' reports agmsgd stopped while enabled. To cancel instead: agmsg daemon disable. Running 'agmsg daemon enable --system' again after the administrator is done is safe: it accepts the installed unit." >&2
+}
+
+# Registers the system unit. An administrator may already have installed it (the commands
+# a refusal prints): a unit identical to what this would write and already enabled is
+# accepted as it is, so the user can finish the enable (Node, intent) without write access.
+# Every step is checked, and a unit this run wrote is removed again if a later step fails.
+_register_linux_system() {
+  local node_path="$1" unit_path unit_name staged
+  unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
+  mkdir -p "$SKILL_DIR/run"
+  staged="$SKILL_DIR/run/$unit_name.tmp.$$"
+  _system_unit_text "$node_path" > "$staged" || { rm -f "$staged"; return 1; }
+  if [ -f "$unit_path" ] && cmp -s "$staged" "$unit_path" && "$AGMSGD_SYSTEMCTL" is-enabled "$unit_name" >/dev/null 2>&1; then
+    rm -f "$staged"
+    return 0
+  fi
+  # A unit that was already there is put back if a later step fails; one this run created
+  # is removed. Either way a failure leaves the registration as it was before.
+  local previous=""
+  if [ -f "$unit_path" ]; then
+    previous="$SKILL_DIR/run/$unit_name.previous.$$"
+    cp "$unit_path" "$previous" || { rm -f "$staged" "$previous"; echo "agmsg daemon enable --system: could not keep a copy of the existing $unit_path; nothing was changed" >&2; return 1; }
+  fi
+  # Puts the registration back; says what happened and never claims a restore that did not.
+  # If the old unit cannot be written back, its copy is KEPT and named.
+  local undo_note=""
+  _system_unit_undo() {
+    undo_note=""
+    if [ -n "$previous" ]; then
+      if _priv cp "$previous" "$unit_path.tmp.$$" && _priv mv -f "$unit_path.tmp.$$" "$unit_path"; then
+        undo_note="the previous unit file was put back as it was"
+      else
+        _priv rm -f "$unit_path.tmp.$$"
+        undo_note="the previous unit file could NOT be put back; its copy is kept at $previous, and $unit_path now holds the new one. To restore it: sudo cp '$previous' '$unit_path' && sudo systemctl daemon-reload"
+        keep_previous=1
+      fi
+    elif _priv rm -f "$unit_path" 2>/dev/null && [ ! -e "$unit_path" ]; then
+      undo_note="the unit file was removed again"
+    else
+      undo_note="the unit file this run wrote could NOT be removed; remove it with: sudo rm '$unit_path' && sudo systemctl daemon-reload"
+    fi
+    _priv "$AGMSGD_SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+    rm -f "$staged"
+    [ "${keep_previous:-0}" = 1 ] || rm -f "$previous"
+  }
+  local keep_previous=0
+  if ! { _priv cp "$staged" "$unit_path.tmp.$$" && _priv mv -f "$unit_path.tmp.$$" "$unit_path"; }; then
+    _priv rm -f "$unit_path.tmp.$$" 2>/dev/null || true
+    rm -f "$staged" "$previous"
+    echo "agmsg daemon enable --system: could not write $unit_path; the registration is as it was" >&2
+    return 1
+  fi
+  if ! _priv "$AGMSGD_SYSTEMCTL" daemon-reload; then
+    _system_unit_undo
+    echo "agmsg daemon enable --system: systemctl daemon-reload failed; $undo_note; nothing new is registered" >&2
+    return 1
+  fi
+  if ! _priv "$AGMSGD_SYSTEMCTL" enable "$unit_name"; then
+    _system_unit_undo
+    echo "agmsg daemon enable --system: systemctl enable $unit_name failed; $undo_note; nothing new is registered" >&2
+    return 1
+  fi
+  rm -f "$staged" "$previous"
+}
+
+_unregister_linux_system() {
+  local unit_path unit_name
+  unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
+  [ -f "$unit_path" ] || return 0
+  if ! _system_unit_can_write; then
+    echo "agmsg daemon: the system unit $unit_name is registered but this user cannot remove it; nothing was changed. An administrator can run:" >&2
+    echo "    sudo systemctl disable --now '$unit_name' && sudo rm '$unit_path' && sudo systemctl daemon-reload" >&2
+    return 1
+  fi
+  if ! _priv "$AGMSGD_SYSTEMCTL" disable --now "$unit_name"; then
+    echo "agmsg daemon: could not disable the system unit $unit_name (it may need an administrator: sudo systemctl disable --now '$unit_name')" >&2
+    return 1
+  fi
+  _priv rm -f "$unit_path"
+  _priv "$AGMSGD_SYSTEMCTL" daemon-reload
 }
 
 # A unit registered before this fix (StartLimitBurst=5) can still be sitting
@@ -469,7 +628,7 @@ _schtasks_name() { printf 'agmsgd-%s' "$(_unit_id)"; }
 _service_registered() {
   case "$(_os)" in
     darwin) [ -f "$(_launchd_plist_path)" ] ;;
-    linux) [ -f "$(_systemd_unit_path)" ] ;;
+    linux) [ -f "$(_systemd_unit_path)" ] || _systemd_system_unit_registered ;;
     windows) [ -f "$SKILL_DIR/run/$(_schtasks_name).xml" ] ;;
     *) return 1 ;;
   esac
@@ -478,9 +637,50 @@ _service_registered() {
 _start_registered_service() {
   case "$(_os)" in
     darwin) "$AGMSGD_LAUNCHCTL" kickstart "gui/$(id -u)/$(_launchd_label)" ;;
-    linux) "$AGMSGD_SYSTEMCTL" --user start "$(basename "$(_systemd_unit_path)")" ;;
+    linux)
+      if [ -f "$(_systemd_unit_path)" ]; then
+        "$AGMSGD_SYSTEMCTL" --user start "$(basename "$(_systemd_unit_path)")"
+      elif ! "$AGMSGD_SYSTEMCTL" start "$(basename "$(_systemd_system_unit_path)")"; then
+        echo "agmsg daemon start: could not start the system unit $(basename "$(_systemd_system_unit_path)") as this user. An administrator can run: sudo systemctl start '$(basename "$(_systemd_system_unit_path)")'" >&2
+        return 1
+      fi
+      ;;
     windows) _schtasks /Run /TN "$(_schtasks_name)" ;;
     *) echo "agmsg daemon start: unsupported resident manager" >&2; return 1 ;;
+  esac
+}
+
+# A Muse VM (the recorded install terminal; one file read, no process).
+_is_muse_host() {
+  local t=""
+  [ -f "$SKILL_DIR/run/install-terminal" ] && IFS= read -r t < "$SKILL_DIR/run/install-terminal" || true
+  [ "$t" = muse ]
+}
+
+# A system unit left by an older agmsg on a Muse VM: it runs as root without the shell's
+# proxy settings, and it is not ours to remove silently. Said plainly, with the exact line.
+_muse_old_unit_registered() {
+  _is_muse_host && [ "$(_os)" = linux ] && _systemd_system_unit_registered
+}
+_muse_old_unit_note() {
+  local agmsg_cmd
+  agmsg_cmd="$(printf '%q' "$SCRIPT_DIR/agmsg")"
+  echo "agmsg daemon: a system service from an older agmsg is registered here ($(basename "$(_systemd_system_unit_path)")); it runs without your proxy settings, and /etc does not survive a recycle. It was left as it is. To switch to agmsgd running as this user, run: bash $agmsg_cmd daemon disable && bash $agmsg_cmd daemon enable"
+}
+
+# daemon env clear: forget the recorded proxy and CA environment (run/agmsgd-env). A shell with
+# new values rewrites it on the next start; a shell with no proxy keeps the old record until this.
+cmd_env() {
+  case "${1:-}" in
+    clear)
+      [ $# -eq 1 ] || { _usage; return 2; }
+      if [ -e "$SKILL_DIR/run/agmsgd-env" ] || [ -L "$SKILL_DIR/run/agmsgd-env" ]; then
+        rm -f -- "$SKILL_DIR/run/agmsgd-env" || { echo "agmsg daemon env clear: could not remove $SKILL_DIR/run/agmsgd-env" >&2; return 1; }
+        echo "agmsg daemon env clear: the recorded proxy environment was removed; the next start uses only the environment it is run with"
+      else
+        echo "agmsg daemon env clear: nothing was recorded"
+      fi ;;
+    *) _usage; return 2 ;;
   esac
 }
 
@@ -656,7 +856,7 @@ _unregister_windows() {
 _register() {
   case "$(_os)" in
     darwin) _register_darwin "$1" ;;
-    linux) _register_linux "$1" ;;
+    linux) if [ "${AGMSGD_ENABLE_SYSTEM:-0}" = 1 ]; then _register_linux_system "$1"; else _register_linux "$1"; fi ;;
     windows) _register_windows "$1" ;;
     *) echo "agmsg daemon: unsupported OS for resident registration" >&2; return 1 ;;
   esac
@@ -665,7 +865,7 @@ _register() {
 _unregister() {
   case "$(_os)" in
     darwin) _unregister_darwin ;;
-    linux) _unregister_linux ;;
+    linux) _unregister_linux && _unregister_linux_system ;;
     windows) _unregister_windows ;;
     *) return 0 ;;
   esac
@@ -795,7 +995,9 @@ _record_tool_path() {
   local file bins bin found dir out="" old=""
   file="$(_tool_path_file)"
   bins="$(grep -h -E '^[[:space:]]*bin[[:space:]]*=' "$SCRIPT_DIR"/drivers/terminals/*/terminal.conf 2>/dev/null | LC_ALL=C sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//; s/^"(.*)"$/\1/' || true)"
-  for bin in $bins; do
+  # The directories of sqlite3 and node as THIS run found them: a scheduler's own PATH lacks them,
+  # and the next run finds them here (scripts/lib/daemon-tools.sh reads this record).
+  for bin in $bins sqlite3 node; do
     case "$bin" in */*|'') continue ;; esac
     found="$(command -v "$bin" 2>/dev/null || true)"
     case "$found" in /*) ;; *) continue ;; esac
@@ -859,15 +1061,28 @@ _tool_path_restart_hint() {
 }
 
 cmd_start() {
-  local only_gen=""
+  local only_gen="" not_off=0
   case "${1:-}" in
     --only-if-op-gen)
       only_gen="${2:-}"
+      case "$only_gen" in ''|*[!0-9]*) _usage; return 2 ;; esac ;;
+    --unless-off-at-op-gen)
+      # For an agmsgd that was running while its intent was not on: the update starts it again
+      # unless the intent is off now, or any operation (a stop, a disable) bumped op_gen since the
+      # update looked. Decided under the operation lock, like --only-if-op-gen.
+      only_gen="${2:-}"; not_off=1
       case "$only_gen" in ''|*[!0-9]*) _usage; return 2 ;; esac ;;
     '') ;;
     *) _usage; return 2 ;;
   esac
   _require_install_db
+  # On a Muse VM the shell's proxy environment is recorded first, before any early return, so
+  # an agmsgd that already runs (or one started later by the runtime hook) can be given it.
+  local muse_old_unit=0
+  if _is_muse_host; then
+    agmsg_daemon_env_record "$SKILL_DIR" || echo "agmsg daemon start: could not record the proxy environment in $SKILL_DIR/run/agmsgd-env" >&2
+    ! _muse_old_unit_registered || muse_old_unit=1
+  fi
   local running_node observed=""
   running_node="$(_resolve_node 2>/dev/null || true)"
   if [ -n "$running_node" ]; then
@@ -876,9 +1091,16 @@ cmd_start() {
   case "$observed" in
     running:*)
       echo "agmsg daemon start: already running (${observed#running:}); nothing was changed"
+      [ "$muse_old_unit" = 0 ] || _muse_old_unit_note >&2
       _path_hint status
       return 0 ;;
   esac
+  if [ "$muse_old_unit" = 1 ]; then
+    # Not started and not touched: the registered unit is not ours to restart without the proxy.
+    _muse_old_unit_note >&2
+    echo "agmsg daemon start: agmsgd was not started" >&2
+    return 1
+  fi
   _ensure_install_db_schema
   # Record tool paths only when actually starting. A live no-op above must
   # not change the configuration a future daemon would read.
@@ -914,11 +1136,19 @@ cmd_start() {
   fi
   local new_op_gen
   local start_where=""
-  [ -z "$only_gen" ] || start_where=" WHERE desired = 'on' AND op_gen = $only_gen"
-  _with_op_lock "$record_node_sql $codex_fill UPDATE daemon_intent SET desired = 'on', op_gen = op_gen + 1, set_by = 'start', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')$start_where;"
+  if [ -n "$only_gen" ]; then
+    if [ "$not_off" -eq 1 ]; then start_where=" WHERE COALESCE(desired, '') <> 'off' AND op_gen = $only_gen"
+    else start_where=" WHERE desired = 'on' AND op_gen = $only_gen"; fi
+  fi
+  # A guarded start writes its own token as set_by: when several guarded starts of the same op_gen
+  # race, only the one whose UPDATE applied finds its token afterwards (the others find the same
+  # "on" at op_gen+1, written by somebody else's start).
+  local set_by="start"
+  [ -z "$only_gen" ] || set_by="start:$$.$RANDOM"
+  _with_op_lock "$record_node_sql $codex_fill UPDATE daemon_intent SET desired = 'on', op_gen = op_gen + 1, set_by = '$set_by', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')$start_where;"
   new_op_gen="$(agmsg_sqlite "$INSTALL_DB" "SELECT op_gen FROM daemon_intent;")"
   # The guarded UPDATE applied only if it left "on" at op_gen+1 written by start.
-  if [ -n "$only_gen" ] && [ "$(agmsg_sqlite "$INSTALL_DB" "SELECT desired || '|' || op_gen || '|' || set_by FROM daemon_intent;")" != "on|$((only_gen + 1))|start" ]; then
+  if [ -n "$only_gen" ] && [ "$(agmsg_sqlite "$INSTALL_DB" "SELECT desired || '|' || op_gen || '|' || set_by FROM daemon_intent;")" != "on|$((only_gen + 1))|$set_by" ]; then
     echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
     return 0
   fi
@@ -931,6 +1161,14 @@ cmd_start() {
         return 1
       fi
     else
+      # On a Muse VM the shell has the egress proxy and CA variables and the runtime
+      # hook that restarts agmsgd does not: remember the shell's, hand them on.
+      if _is_muse_host; then
+        agmsg_daemon_env_load "$SKILL_DIR"
+        # Which proxy/CA variables this start hands agmsgd (names only), so `daemon status`
+        # can say what the running one was started with.
+        { printf '%s\n' "$(agmsg_daemon_env_names)" > "$SKILL_DIR/run/agmsgd-started-env"; } 2>/dev/null || true
+      fi
       _start_unregistered_launcher
     fi
     ready_rc=0
@@ -1032,6 +1270,9 @@ cmd_status() {
     esac
   done
   if [ "$(_os)" = linux ]; then _linux_recover_if_failed || true; fi
+  if [ "$json" != true ] && [ "$(_os)" = linux ] && _systemd_system_unit_registered; then
+    echo "agmsgd service: system unit $(basename "$(_systemd_system_unit_path)") (runs as $(sed -n 's/^User=//p' "$(_systemd_system_unit_path)" 2>/dev/null | head -n 1)); 'agmsg daemon disable' removes it"
+  fi
   # Show agmsgd's own down_notice record (if any) in the TEXT output only --
   # the JSON contract (status.mjs's object, or the K14 fallback's
   # json_object(...) below) is unchanged (review round 2). The record
@@ -1040,6 +1281,16 @@ cmd_status() {
   # so this is the one place "agmsg daemon status" always surfaces it.
   if [ "$json" != true ]; then
     down_notice_list 2>/dev/null | awk -F'\t' '$1 == "agmsgd"' | _down_notice_text
+  fi
+  if [ "$json" != true ] && _muse_old_unit_registered; then _muse_old_unit_note; fi
+  if [ "$json" != true ] && _is_muse_host && [ -f "$SKILL_DIR/run/agmsgd-started-env" ]; then
+    local started_env=""
+    IFS= read -r started_env < "$SKILL_DIR/run/agmsgd-started-env" || true
+    if [ -n "$started_env" ]; then
+      echo "agmsgd was last started with these proxy/CA variables (names only): $started_env"
+    else
+      echo "agmsgd was last started with no proxy/CA variables; no proxy variables were handed on (run agmsg daemon start from a shell that has them, then agmsg daemon stop and start)"
+    fi
   fi
   local owner_tables
   # Only a database that answers and has no daemon_owner table is "not in use
@@ -1119,10 +1370,167 @@ _codex_shim_sync() {
   return 0
 }
 
+# The statements `enable` runs under the operation lock to record Node and turn agmsgd on.
+_enable_record_sql() {
+  local node_path="$1" node_version codex_path
+  node_version="$("$node_path" -e 'console.log(process.versions.node)')"
+  codex_path="$(_resolve_codex 2>/dev/null || true)"
+  printf "UPDATE meta SET node_path = '%s', node_version = '%s', codex_path = '%s'; UPDATE daemon_intent SET desired = 'on';" \
+    "$(printf '%s' "$node_path" | LC_ALL=C sed "s/'/''/g")" "$node_version" "$(printf '%s' "$codex_path" | LC_ALL=C sed "s/'/''/g")"
+}
+
+# --system: everything that can be refused is refused before anything is changed.
+_enable_system_precheck() {
+  local node_path staged unit_path
+  if [ "$(_os)" != linux ]; then
+    echo "agmsg daemon enable --system: system units are for Linux with systemd; nothing was changed." >&2
+    return 1
+  fi
+  if [ -f "$(_systemd_unit_path)" ]; then
+    echo "agmsg daemon enable --system: agmsgd is registered as a systemd user unit; registering a system unit as well would run it twice. Nothing was changed. Use 'agmsg daemon disable' first." >&2
+    return 1
+  fi
+  if ! _systemd_system_usable; then
+    echo "agmsg daemon enable --system: there is no systemd system manager to talk to here (systemctl show-environment does not work); nothing was changed." >&2
+    return 1
+  fi
+  node_path="$(_resolve_node fresh-first)" || {
+    echo "agmsg daemon enable --system: no usable Node found (need >= 22.13.0 with node:sqlite). Nothing was changed." >&2
+    return 1
+  }
+  unit_path="$(_systemd_system_unit_path)"
+  if ! _system_unit_can_write; then
+    staged="$SKILL_DIR/run/$(basename "$unit_path")"
+    mkdir -p "$SKILL_DIR/run"
+    _system_unit_text "$node_path" > "$staged" || { rm -f "$staged"; return 1; }
+    # An administrator already installed exactly this unit and enabled it: nothing is
+    # written, and the rest of enable (Node, intent, start) goes ahead as this user.
+    if [ -f "$unit_path" ] && cmp -s "$staged" "$unit_path" && "$AGMSGD_SYSTEMCTL" is-enabled "$(basename "$unit_path")" >/dev/null 2>&1; then
+      rm -f "$staged"
+      return 0
+    fi
+    # What needs no administrator is done now: Node is recorded and agmsgd is turned on for
+    # this install, so the unit an administrator installs starts working at once.
+    if _with_op_lock "$(_enable_record_sql "$node_path")" :; then
+      echo "agmsg daemon enable --system: this user cannot write system units in $AGMSGD_SYSTEM_UNIT_DIR, so the unit is NOT registered yet. Done for this install: Node recorded and agmsgd turned on. The unit it would use is written to $staged." >&2
+    else
+      echo "agmsg daemon enable --system: this user cannot write system units in $AGMSGD_SYSTEM_UNIT_DIR, so nothing was registered, and the install could not be updated either. The unit it would use is written to $staged." >&2
+    fi
+    _system_unit_admin_enable_commands "$staged"
+    return 1
+  fi
+}
+
+# How agmsgd is kept alive on this host, chosen without asking. Prints system, user or
+# scheduler:
+#   - Linux with a reachable systemd and root or passwordless sudo -> a system unit (it
+#     survives logout and reboot with no linger setting);
+#   - an already registered unit of either kind is kept as it is;
+#   - systemd --user, launchd or the Windows task scheduler where they exist -> the
+#     registration those already had (user);
+#   - anywhere else -> scheduler: nothing can be registered, so the one line to put in the
+#     host's scheduler is printed.
+# --system and --user on the command line force the first two; they are overrides, not the
+# documented path.
+_enable_auto_mode() {
+  # A Muse VM never gets a system unit: /etc is wiped by a recycle, which left agmsgd
+  # down with nothing to start it. Its own life support starts it from $HOME.
+  if _is_muse_host; then echo muse; return 0; fi
+  case "$(_os)" in
+    linux)
+      if [ -f "$(_systemd_unit_path)" ]; then echo user; return 0; fi
+      if _systemd_system_unit_registered; then echo system; return 0; fi
+      if _systemd_system_usable && _system_unit_can_write; then echo system; return 0; fi
+      if _systemd_user_usable; then echo user; return 0; fi
+      echo scheduler ;;
+    darwin|windows) echo user ;;
+    *) echo scheduler ;;
+  esac
+}
+
+# The one crontab line that keeps agmsgd up. The PATH value and the script path are shell-quoted
+# (a tool or install directory may hold a space), and a % is escaped because cron turns an
+# unescaped % into a newline. The line is what the user pastes, so it has to run as printed.
+_scheduler_cron_line() {   # <node_path>
+  local line
+  line="*/5 * * * * PATH=$(agmsg_shq "$(_systemd_unit_path_dirs "$1")") $(agmsg_shq "$SKILL_DIR/scripts/agmsg") daemon start"
+  printf '%s' "${line//%/\\%}"
+}
+
+# A host with no service manager agmsg can register with: agmsgd is turned on and started now,
+# and the one line that keeps it alive from the host's scheduler is printed. A host with no
+# scheduler either is restarted by the next session start (the self-heal), and says so.
+_enable_scheduler() {
+  local node_path
+  node_path="$(_resolve_node fresh-first)" || {
+    echo "agmsg daemon enable: no usable Node found (need >= 22.13.0 with node:sqlite). Install one and try again." >&2
+    echo 'Install Node from https://nodejs.org/en/download, then run agmsg daemon enable.' >&2
+    _path_hint enable >&2
+    return 1
+  }
+  _with_op_lock "$(_enable_record_sql "$node_path")" : || return 1
+  _codex_shim_sync
+  cmd_start || return 1
+  if command -v "$AGMSGD_CRONTAB" >/dev/null 2>&1; then
+    echo "agmsg daemon enable: this host has no service manager agmsg can register with, so agmsgd is running now but nothing restarts it after a reboot or a crash. Add this one line to your crontab (crontab -e):"
+    echo "  $(_scheduler_cron_line "$node_path")"
+  else
+    echo "agmsg daemon enable: this host has no service manager or scheduler agmsg can use. agmsgd is running now, and the next session start in this install starts it again by itself if it has stopped; nothing else to set up."
+  fi
+}
+
+# A Muse VM: agmsgd runs as this user, from $HOME, started now; the runtime hook's life
+# support (muse-hook.sh) starts it again whenever it is down. No unit is written anywhere.
+_enable_muse() {
+  local node_path
+  node_path="$(_resolve_node fresh-first)" || {
+    echo "agmsg daemon enable: no usable Node found (need >= 22.13.0 with node:sqlite). Install one and try again." >&2
+    _path_hint enable >&2
+    return 1
+  }
+  _with_op_lock "$(_enable_record_sql "$node_path")" : || return 1
+  echo "agmsg daemon enable: this is a Muse VM, so agmsgd runs as this user from $HOME and no system unit is written (/etc does not survive a recycle). The runtime hook starts it again whenever it is down: bash $(printf '%q' "$SCRIPT_DIR/muse-hook.sh") install"
+  cmd_start
+}
+
 cmd_enable() {
+  local AGMSGD_ENABLE_SYSTEM=0 option forced="" mode
+  for option in "$@"; do
+    case "$option" in
+      --system) AGMSGD_ENABLE_SYSTEM=1; forced=system ;;
+      --user) forced=user ;;
+      *) _usage; return 2 ;;
+    esac
+  done
   _ensure_install_db_schema
-  if [ "$(_os)" = linux ] && ! _systemd_user_usable; then
+  if _is_muse_host; then
+    if _muse_old_unit_registered; then
+      agmsg_daemon_env_record "$SKILL_DIR" || true
+      _muse_old_unit_note >&2
+      echo "agmsg daemon enable: nothing was changed" >&2
+      return 1
+    fi
+    if [ "$forced" = system ]; then
+      echo "agmsg daemon enable --system: this is a Muse VM; a system unit lives in /etc, which a recycle wipes, so nothing restarts agmsgd afterwards. Nothing was changed. Run: agmsg daemon enable" >&2
+      return 1
+    fi
+    if [ -z "$forced" ]; then _enable_muse; return $?; fi
+  fi
+  if [ -z "$forced" ]; then
+    mode="$(_enable_auto_mode)"
+    case "$mode" in
+      system) AGMSGD_ENABLE_SYSTEM=1 ;;
+      scheduler) _enable_scheduler; return $? ;;
+    esac
+  fi
+  if [ "$AGMSGD_ENABLE_SYSTEM" = 1 ]; then
+    _enable_system_precheck || return 1
+  elif [ "$(_os)" = linux ] && _systemd_system_unit_registered; then
+    echo "agmsg daemon enable: agmsgd is registered as a system unit ($(basename "$(_systemd_system_unit_path)")); registering a user unit as well would run it twice. Nothing was changed. Use 'agmsg daemon disable' first, or 'agmsg daemon enable --system' to keep the system unit." >&2
+    return 1
+  elif [ "$(_os)" = linux ] && ! _systemd_user_usable; then
     echo "agmsg daemon enable: systemd user services are not available here (systemctl --user does not work), so agmsgd cannot be registered to start on its own. Nothing was changed. 'agmsg daemon start' runs it for this session only." >&2
+    echo "  On a host without systemd --user, 'agmsg daemon enable --system' registers a system unit that runs as this user (it needs permission to write system units, or it prints the commands an administrator would run)." >&2
     _path_hint start >&2
     return 1
   fi
@@ -1216,7 +1624,23 @@ _disable_restore_intent() {
   printf '%s\n' "UPDATE installdb.daemon_intent SET desired = '$DISABLE_PREV_INTENT', op_gen = op_gen + 1, set_by = 'disable', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');" >&8
 }
 
+# A registered system unit this user cannot remove is refused BEFORE agmsgd is touched:
+# disable stops the daemon and turns the intent off first, so a refusal found afterwards
+# would already have changed things.
+_disable_system_precheck() {
+  [ "$(_os)" = linux ] && _systemd_system_unit_registered || return 0
+  _system_unit_can_write && return 0
+  local unit_path unit_name
+  unit_path="$(_systemd_system_unit_path)"; unit_name="$(basename "$unit_path")"
+  echo "agmsg daemon disable: agmsgd is registered as the system unit $unit_name and this user cannot remove it, so nothing was changed (agmsgd was not stopped and stays on)." >&2
+  echo "  1. An administrator removes it:" >&2
+  echo "       sudo systemctl disable --now '$unit_name' && sudo rm '$unit_path' && sudo systemctl daemon-reload" >&2
+  echo "  2. Then, as this user, run 'agmsg daemon disable' again to turn agmsgd off for this install." >&2
+  return 1
+}
+
 cmd_disable() {
+  _disable_system_precheck || return 1
   _ensure_install_db_schema
   # The daemon writes stopping -> none into install.db on its way out, so it
   # must stop while no operation holds that database: commit the intent and
@@ -1369,7 +1793,10 @@ cmd_offer() {
       esac
       ;;
   esac
-  desired="$(sqlite3 -readonly -cmd '.timeout 100' "$INSTALL_DB" 'SELECT desired FROM daemon_intent;' 2>/dev/null | LC_ALL=C tr -d '\r' || true)"
+  if ! desired="$(agmsg_sqlite_capture_ro "$INSTALL_DB" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
+    echo "agmsgd=unavailable reason=could not tell whether agmsgd is turned on: $desired"
+    return 0
+  fi
   if [ "$desired" = on ]; then
     # Turned on is an intent, not proof that notices are being delivered:
     # a failed start or a stopped executor leaves it on with nothing running.
@@ -1382,8 +1809,8 @@ cmd_offer() {
     fi
     return 0
   fi
-  if [ "$(_os)" = linux ] && ! _systemd_user_usable; then
-    echo "agmsgd=unavailable reason=systemd user services are not available here, so agmsgd cannot start on its own"
+  if [ "$(_os)" = linux ] && ! _systemd_user_usable && ! _systemd_system_unit_registered; then
+    echo "agmsgd=unavailable reason=systemd user services are not available here, so agmsgd cannot start on its own (agmsg daemon enable --system registers a system unit)"
     return 0
   fi
   node_path="$(_resolve_node)" || {
@@ -1412,8 +1839,9 @@ case "${1:-}" in
   start) shift; cmd_start "$@" ;;
   stop) cmd_stop ;;
   status) shift; cmd_status "$@" ;;
-  enable) cmd_enable ;;
+  enable) shift; cmd_enable "$@" ;;
   disable) cmd_disable ;;
   offer) shift; cmd_offer "$@" ;;
+  env) shift; cmd_env "$@" ;;
   *) _usage; exit 2 ;;
 esac

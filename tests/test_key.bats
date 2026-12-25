@@ -113,6 +113,30 @@ EOF
   [[ "$output" == *"losing this device loses"* ]]
 }
 
+# Without the age programs on PATH the bundled age makes the key, and nothing is asked of the user.
+@test "key generate: with age and age-keygen off PATH the bundled age makes a key the age program accepts" {
+  skip_if_no_age
+  local bin="$BATS_TEST_TMPDIR/noage" d f name
+  mkdir -p "$bin"
+  for d in $(printf '%s' "$PATH" | tr ':' ' '); do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      name="${f##*/}"
+      case "$name" in age|age-keygen) continue ;; esac
+      [ -e "$bin/$name" ] || ln -s "$f" "$bin/$name" 2>/dev/null || true
+    done
+  done
+  PATH="$bin" run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  case "$output" in *"Generated a new key for team 'testteam'"*) ;; *) false ;; esac
+  case "$output" in *"brew install age"*) false ;; esac
+  local identity recipient
+  identity="$(find "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys" -name '*.key' | head -n1)"
+  [ -n "$identity" ]
+  recipient="$(jq -r '.remote_key.current.recipient' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  [ "$(age-keygen -y "$identity")" = "$recipient" ]
+}
+
 @test "key generate: a caller that owns the guidance gets the facts without ours" {
   skip_if_no_age
   # A larger tool runs this with stdio inherited, so whatever it prints lands
@@ -510,6 +534,9 @@ EOS
   run bash "$SCRIPTS/key.sh" rotate testteam
   [ "$status" -eq 0 ]
   [[ "$output" == *"Generated replacement key"* ]]
+  # From the first key (epoch 1) the replacement is epoch 2, the number the server
+  # records; the journal calls the same transition revision 1.
+  printf '%s\n' "$output" | grep -qF "(epoch=2, revision=1, key_id=epoch-"
   journal="$SCRIPTS/../teams/testteam/roster.jsonl"
   epoch=$(python3 -c "import json; print([json.loads(x) for x in open('$journal') if json.loads(x).get('type') == 'key_rotated'][-1]['epoch'])")
   key_id=$(python3 -c "import json; print([json.loads(x) for x in open('$journal') if json.loads(x).get('type') == 'key_rotated'][-1]['key_id'])")
@@ -569,6 +596,20 @@ EOS
   [ "$status" -eq 0 ]
   [[ "$output" == *"Imported replacement key"* ]]
   [ -f "$identity" ]
+}
+
+@test "key import: no flag combination imports an epoch that was not announced" {
+  skip_if_no_age
+  first=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  second=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  run bash -c "printf '%s' '$first' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-one --identity-stdin"
+  [ "$status" -eq 0 ]
+  for flags in "--chain-member" "--chain-member --key-id epoch-two" "--key-id epoch-two" "--key-id epoch-one --chain-member"; do
+    run bash -c "printf '%s' '$second' | bash '$SCRIPTS/key.sh' import testteam $flags --identity-stdin"
+    [ "$status" -ne 0 ]
+  done
+  [ ! -f "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-two.key" ]
+  [ "$(age-keygen -y "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-one.key")" = "$(printf '%s' "$first" | age-keygen -y)" ]
 }
 
 @test "key import: rejects an authority key id absent from announced rotations" {

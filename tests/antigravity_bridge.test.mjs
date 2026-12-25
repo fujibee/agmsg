@@ -168,13 +168,14 @@ test('a SIGTERM exit of verify while idle is treated as a normal stop',async()=>
   const f=fixture('sqlite','success',{AGMSG_TEST_VERIFY_SIGNAL:signal});
   try {
     await waitFor(()=>f.output().includes('ready'));
+    fs.writeFileSync(`${signal}.arm`,'');
     await waitFor(()=>f.child.exitCode!==null);
     assert.doesNotMatch(f.output(),/NEEDS_ATTENTION/);
     assert.match(f.output(),/stopped/);
     assert.equal(f.state().batch,null);
     assert.equal(fs.readdirSync(path.join(f.install,'run')).some(name=>(name.startsWith('read-reservation.')||name.startsWith('antigravity-reservation.'))&&name.endsWith('.json')),false);
     assert.equal(fs.readdirSync(path.join(f.install,'run')).some(name=>name.startsWith('actas.fixture__worker.')),false);
-  } finally { fs.rmSync(`${signal}.count`,{force:true}); await f.close(); }
+  } finally { fs.rmSync(`${signal}.count`,{force:true}); fs.rmSync(`${signal}.arm`,{force:true}); await f.close(); }
 });
 
 test('an explicit ack recovery of a completed batch does not re-run the model',async()=>{

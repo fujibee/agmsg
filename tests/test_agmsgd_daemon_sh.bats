@@ -81,6 +81,9 @@ _write_heartbeat() {   # [pid_ns]
 
 setup() {
   setup_test_env
+  # Never the real sudo: a CI runner has passwordless sudo, which would turn every "this user
+  # cannot write the system unit directory" fixture into "can". Tests that need one set their own.
+  export AGMSGD_SUDO="$BATS_TEST_TMPDIR/no-such-sudo"
   DAEMON="$SCRIPTS/daemon.sh"
   AGMSGD_TEST_LAUNCH_STDERR_LOG="$TEST_SKILL_DIR/run/agmsgd.stderr.log"
   export AGMSGD_TEST_LAUNCH_STDERR_LOG
@@ -734,6 +737,244 @@ EOF
   [ "${output#*left as it is now}" != "$output" ]
 }
 
+@test "daemon.sh start --unless-off-at-op-gen: an intent never written is started; an off, or a stop after that op_gen, is not undone" {
+  _seed_install_db
+  _write_completion_record
+  local db="$TEST_SKILL_DIR/run/install.db"
+  # stop made after the update read op_gen 0 with the intent empty: no start, intent stays off
+  sqlite3 "$db" "UPDATE daemon_intent SET desired = 'off', op_gen = op_gen + 1, set_by = 'stop';"
+  _run_with_deadline 15 bash "$DAEMON" start --unless-off-at-op-gen 0
+  [ "$status" -eq 0 ]
+  [ "$(sqlite3 "$db" "SELECT desired FROM daemon_intent;")" = "off" ]
+  [ "$(sqlite3 "$db" "SELECT state FROM daemon_owner;")" = "none" ]
+  [ "${output#*left as it is now}" != "$output" ]
+  # an explicit off at the same generation is kept too
+  sqlite3 "$db" "UPDATE daemon_intent SET desired = 'off', op_gen = 4;"
+  _run_with_deadline 15 bash "$DAEMON" start --unless-off-at-op-gen 4
+  [ "$(sqlite3 "$db" "SELECT desired FROM daemon_intent;")" = "off" ]
+  [ "${output#*left as it is now}" != "$output" ]
+}
+
+# Session start under sync mode agmsgd brings a down agmsgd back (the start is decided under the
+# operation lock) unless it was turned off. The launcher is a counting stand-in that never reports
+# ready, so a start that goes through is exactly one line in $TEST_SKILL_DIR/launches.
+_session_start_fixture() {
+  _seed_install_db
+  _write_completion_record
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  printf '#!/usr/bin/env bash\necho x >> "%s/launches"\n' "$TEST_SKILL_DIR" > "$SCRIPTS/daemon/agmsgd-launch.sh"
+  chmod +x "$SCRIPTS/daemon/agmsgd-launch.sh" "$SCRIPTS/remote.sh"
+}
+_session_start() {
+  bash -c '. "$1/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "$1/scripts/remote.sh" alpha' _ "$TEST_SKILL_DIR"
+}
+_launches() { if [ -f "$TEST_SKILL_DIR/launches" ]; then wc -l < "$TEST_SKILL_DIR/launches" | tr -d ' '; else echo 0; fi; }
+_wait_for_launches() {   # <at least>
+  local i=0
+  while [ "$i" -lt 100 ] && [ "$(_launches)" -lt "$1" ]; do sleep 0.1; i=$((i + 1)); done
+}
+
+@test "session start under agmsgd mode: an agmsgd that is down with an intent never written is started, and nothing is said" {
+  _session_start_fixture
+  run _session_start
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  _wait_for_launches 1
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: an agmsgd turned off is not started, and the line says it is not running" {
+  _session_start_fixture
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'off', op_gen = op_gen + 1, set_by = 'disable';"
+  run _session_start
+  [ "$status" -eq 0 ]
+  grep -Fq "agmsgd is not running" <<<"$output"
+  sleep 1
+  [ "$(_launches)" = 0 ]
+}
+
+@test "session start under agmsgd mode: ten sessions opening at once start exactly one agmsgd" {
+  _session_start_fixture
+  local i
+  local pids=""
+  for i in 1 2 3 4 5 6 7 8 9 10; do _session_start >/dev/null 2>&1 & pids="$pids $!"; done
+  # Only these: a bare wait also waits for the bats test-timeout watcher when BATS_TEST_TIMEOUT is set.
+  for i in $pids; do wait "$i" || true; done
+  _wait_for_launches 1
+  sleep 3
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: a starting or stopping record whose executor is gone, or that is old, is recovered by a guarded start" {
+  _session_start_fixture
+  local db="$TEST_SKILL_DIR/run/install.db" state
+  for state in starting stopping; do
+    rm -f "$TEST_SKILL_DIR/launches"
+    sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = 99999999, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+    run _session_start
+    _wait_for_launches 1
+    [ "$(_launches)" = 1 ]
+    # an old record whose pid is alive is not believed either
+    rm -f "$TEST_SKILL_DIR/launches"
+    sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, op_gen = op_gen + 1, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = $$, started_at = '2020-01-01T00:00:00Z';"
+    run _session_start
+    _wait_for_launches 1
+    [ "$(_launches)" = 1 ]
+  done
+}
+
+@test "session start under agmsgd mode: a young starting record with a live executor is left alone (no second start)" {
+  _session_start_fixture
+  local db="$TEST_SKILL_DIR/run/install.db"
+  sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = 'starting', executor_pid = $$, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run _session_start
+  [ "$status" -eq 0 ]
+  sleep 2
+  [ "$(_launches)" = 0 ]
+}
+
+@test "session start under agmsgd mode: while an update is restarting agmsgd (fresh marker) nothing is started; a stale marker is not believed" {
+  _session_start_fixture
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 3, set_by = 'x', set_at = '2020-01-01T00:00:00Z';"
+  date +%s > "$TEST_SKILL_DIR/run/agmsgd-updating"
+  run _session_start
+  [ "$status" -eq 0 ]
+  sleep 2
+  [ "$(_launches)" = 0 ]
+  echo $(( $(date +%s) - 600 )) > "$TEST_SKILL_DIR/run/agmsgd-updating"
+  run _session_start
+  _wait_for_launches 1
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: a start refused because an install or update holds the operation is not a failure and records nothing" {
+  _session_start_fixture
+  printf '#!/usr/bin/env bash\necho "agmsg daemon: another agmsg install or update is running; agmsgd will start when it finishes." >&2\nexit 1\n' > "$SCRIPTS/daemon.sh"
+  chmod +x "$SCRIPTS/daemon.sh"
+  run _session_start
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  sleep 2
+  [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+  # any other refusal is recorded
+  printf '#!/usr/bin/env bash\necho "agmsg daemon start: no usable Node found" >&2\nexit 1\n' > "$SCRIPTS/daemon.sh"
+  run _session_start
+  local i=0
+  while [ "$i" -lt 100 ] && [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]; do sleep 0.1; i=$((i + 1)); done
+  [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+}
+
+@test "session start under agmsgd mode: a start written just before a restart (its process gone) does not hold back the first session after it" {
+  _session_start_fixture
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 5, set_by = 'start:99999999.1', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run _session_start
+  _wait_for_launches 1
+  [ "$(_launches)" = 1 ]
+}
+
+@test "session start under agmsgd mode: a start whose daemon.sh is still alive holds back a second one" {
+  _session_start_fixture
+  bash -c 'exec -a "bash $0 start" sleep 30' "$TEST_SKILL_DIR/scripts/daemon.sh" </dev/null >/dev/null 2>&1 3>&- &
+  local pid=$!
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 5, set_by = 'start:$pid.1', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run _session_start
+  sleep 2
+  local n; n="$(_launches)"
+  kill "$pid" 2>/dev/null || true
+  [ "$n" = 0 ]
+}
+
+@test "session start under agmsgd mode: a pid that another process now holds does not count as the start under way" {
+  _session_start_fixture
+  sleep 30 </dev/null >/dev/null 2>&1 3>&- &
+  local pid=$!
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'on', op_gen = 5, set_by = 'start:$pid.1', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+  run _session_start
+  _wait_for_launches 1
+  local n; n="$(_launches)"
+  kill "$pid" 2>/dev/null || true
+  [ "$n" = 1 ]
+}
+
+# _agmsg_start_process_is_ours reads the process's command line as text: the install's own
+# daemon.sh as a whole argument counts (a spaced path, or the same directory through a symlink),
+# a similarly named script, another install with the same ending, or a process that only mentions
+# the path does not.
+_ours_fixture() {   # makes $OURS_ROOT (a path with a space) and the fake launchers
+  mkdir -p "$BATS_TEST_TMPDIR/ours"
+  OURS_BASE="$(cd "$BATS_TEST_TMPDIR/ours" && pwd -P)"
+  OURS_ROOT="$OURS_BASE/an install directory with a name long enough that the whole command line is well past eighty characters/in stall"
+  mkdir -p "$OURS_ROOT/scripts" "$OURS_BASE/other/in stall/scripts"
+  printf 'sleep 30\n:\n' > "$OURS_ROOT/scripts/daemon.sh"
+  cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_ROOT/scripts/daemon.sh-copy"
+  cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_BASE/other/in stall/scripts/daemon.sh"
+  cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_BASE/mention.sh"
+  ln -s "$OURS_ROOT" "$OURS_BASE/lnk"
+  cp "$OURS_ROOT/scripts/daemon.sh" "$OURS_BASE/lnk/scripts/daemon.sh" 2>/dev/null || true
+}
+_ours_run() {   # <script> [arg...]  -> prints pid of a live process running: bash <script> start ...
+  bash "$@" </dev/null >/dev/null 2>&1 3>&- &
+  OURS_PID=$!
+}
+_is_ours() {   # <root> -> status of _agmsg_start_process_is_ours for $OURS_PID
+  bash -c '. "$1/scripts/lib/sync-autostart.sh"; _agmsg_start_process_is_ours "start:$2.1" "$3"' _ "$TEST_SKILL_DIR" "$OURS_PID" "$1"
+}
+
+@test "start process identity: the install's own daemon.sh counts: a spaced path over eighty characters, and through a symlink either way round" {
+  _session_start_fixture
+  _ours_fixture
+  _ours_run "$OURS_ROOT/scripts/daemon.sh" start --only-if-op-gen 3
+  run _is_ours "$OURS_ROOT"
+  local a=$status
+  kill "$OURS_PID" 2>/dev/null || true
+  # started through the symlink, checked from the real directory (and the other way round)
+  _ours_run "$OURS_BASE/lnk/scripts/daemon.sh" start --only-if-op-gen 3
+  run _is_ours "$OURS_ROOT"
+  local b=$status
+  run _is_ours "$OURS_BASE/lnk"
+  local c=$status
+  kill "$OURS_PID" 2>/dev/null || true
+  [ "$a" -eq 0 ]
+  [ "$b" -eq 0 ]
+  [ "$c" -eq 0 ]
+}
+
+@test "start process identity: a similarly named script, another install with the same ending, and a process that only mentions the path do not count" {
+  _session_start_fixture
+  _ours_fixture
+  local st=""
+  _ours_run "$OURS_ROOT/scripts/daemon.sh-copy" start
+  run _is_ours "$OURS_ROOT"; st="$st $status"; kill "$OURS_PID" 2>/dev/null || true
+  _ours_run "$OURS_BASE/other/in stall/scripts/daemon.sh" start
+  run _is_ours "$OURS_ROOT"; st="$st $status"; kill "$OURS_PID" 2>/dev/null || true
+  _ours_run "$OURS_BASE/mention.sh" start "$OURS_ROOT/scripts/daemon.sh"
+  run _is_ours "$OURS_ROOT"; st="$st $status"; kill "$OURS_PID" 2>/dev/null || true
+  [ "$st" = " 1 1 1" ]
+}
+
+@test "session start under agmsgd mode: once agmsgd is up again the record of an earlier failed start is cleared" {
+  _session_start_fixture
+  ( . "$SCRIPTS/lib/down-notice.sh"; AGMSG_DOWN_NOTICE_ROOT="$TEST_SKILL_DIR" down_notice_set agmsgd down "earlier failure" "x" )
+  [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+  run bash -c '. "$1/scripts/lib/down-notice.sh"; agmsg_daemon_read_state() { AGMSGD_HEALTH=ready; AGMSGD_DESIRED=on; AGMSGD_REASON=""; }; . "$1/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "$1/scripts/remote.sh" alpha' _ "$TEST_SKILL_DIR"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+}
+
+@test "session start under agmsgd mode: a start that failed leaves the notice, and the next session start says it with the one command" {
+  _session_start_fixture
+  run _session_start
+  [ -z "$output" ]
+  local i=0
+  while [ "$i" -lt 200 ] && [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]; do sleep 0.1; i=$((i + 1)); done
+  [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
+  run _session_start
+  grep -Fq "agmsgd could not be started" <<<"$output"
+  [[ "$output" == *"scripts/agmsg"*"daemon start"* ]]
+}
+
 @test "daemon.sh Windows registration writes the declared UTF-16 task XML" {
   _seed_install_db
   _write_completion_record
@@ -958,7 +1199,7 @@ EOF
   [ ! -f "$marker" ]
 }
 
-@test "daemon.sh enable/disable: without a systemd user manager enable explains and changes nothing, disable still works" {
+@test "daemon.sh enable/disable: forcing a user unit without a systemd user manager explains and changes nothing, disable still works" {
   _seed_install_db
   _write_completion_record
   mkdir -p "$TEST_SKILL_DIR/fake-linux"
@@ -968,7 +1209,7 @@ EOF
   before="$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT coalesce(desired, '') || '|' || (SELECT node_path FROM meta) FROM daemon_intent;")"
 
   PATH="$TEST_SKILL_DIR/fake-linux:$PATH" AGMSGD_SYSTEMCTL="$TEST_SKILL_DIR/no-such-systemctl" \
-    run bash "$DAEMON" enable
+    run bash "$DAEMON" enable --user
   [ "$status" -eq 1 ]
   echo "$output" | grep -q "systemd user services are not available"
   ! echo "$output" | grep -q "command not found" || false
@@ -1445,4 +1686,396 @@ EOF
   printf '%s\n' "$output" | grep -q "could not replace"
   printf '%s\n' "$output" | grep -q "could not be removed"
   printf '%s\n' "$output" | grep -q "CONTINUED"
+}
+
+# ---- agmsg daemon enable --system (hosts without systemd --user) ----
+
+_system_unit_fixture() {   # writes a fake Linux + fake systemctl; sets FAKE, SYSDIR, UNIT, SYSLOG
+  FAKE="$TEST_SKILL_DIR/fake-linux"; SYSDIR="$TEST_SKILL_DIR/etc-systemd-system"; SYSLOG="$TEST_SKILL_DIR/systemctl.log"
+  mkdir -p "$FAKE" "$SYSDIR"
+  printf '#!/usr/bin/env bash\necho Linux\n' > "$FAKE/uname"
+  # No user bus (every --user call fails); the system manager answers.
+  cat > "$FAKE/systemctl" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$SYSLOG"
+case "\$1" in --user) exit 1 ;; esac
+exit 0
+EOS
+  chmod +x "$FAKE/uname" "$FAKE/systemctl"
+  local unit_id
+  unit_id="$(printf '%s:%s' "$TEST_SKILL_DIR" daemon-sh-test | shasum -a 256 | cut -c1-12)"
+  UNIT="$SYSDIR/agmsgd-$unit_id.service"
+}
+
+_sys_env() { PATH="$FAKE:$PATH" AGMSGD_SYSTEMCTL="$FAKE/systemctl" AGMSGD_SYSTEM_UNIT_DIR="$SYSDIR" "$@"; }
+
+@test "daemon enable --user on a host without systemd --user still refuses, and names --system" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  _sys_env run bash "$DAEMON" enable --user
+  [ "$status" -ne 0 ]
+  grep -Fq 'systemd user services are not available' <<<"$output"
+  grep -Fq 'agmsg daemon enable --system' <<<"$output"
+  [ ! -e "$UNIT" ]
+}
+
+@test "daemon enable with no flag picks a system unit by itself where systemd is reachable and the unit directory is writable" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  _sys_env _run_with_deadline 40 bash "$DAEMON" enable
+  [ -f "$UNIT" ]
+  grep -Fxq "User=$(id -un)" "$UNIT"
+  grep -Fq "enable $(basename "$UNIT")" "$SYSLOG"
+  bash "$DAEMON" disable >/dev/null 2>&1 || true
+}
+
+@test "daemon enable with no flag uses passwordless sudo to register the system unit when this user cannot write it" {
+  [ "$(id -u)" != 0 ] || skip "root can write the directory, so sudo is not used"
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  chmod 555 "$SYSDIR"
+  # A stand-in sudo: opens the directory for the one command, runs it, closes it again.
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/sudo.log"\n[ "$1" = -n ] || exit 1\nshift\nif [ "$1" = true ]; then exit 0; fi\nchmod 755 "%s"; "$@"; rc=$?; chmod 555 "%s"; exit $rc\n' \
+    "$TEST_SKILL_DIR" "$SYSDIR" "$SYSDIR" > "$FAKE/sudo"
+  chmod +x "$FAKE/sudo"
+  AGMSGD_SUDO="$FAKE/sudo" _sys_env _run_with_deadline 40 bash "$DAEMON" enable
+  chmod 755 "$SYSDIR"
+  [ -f "$UNIT" ]
+  grep -Fq 'cp ' "$TEST_SKILL_DIR/sudo.log"
+  bash "$DAEMON" disable >/dev/null 2>&1 || true
+}
+
+@test "daemon enable with no flag and no service manager prints the one scheduler line, and agmsgd runs now" {
+  _seed_install_db
+  _write_completion_record
+  mkdir -p "$TEST_SKILL_DIR/fake-linux" "$TEST_SKILL_DIR/fake-sched"
+  printf '#!/usr/bin/env bash\necho Linux\n' > "$TEST_SKILL_DIR/fake-linux/uname"
+  printf '#!/bin/sh\nexit 0\n' > "$TEST_SKILL_DIR/fake-sched/crontab"
+  chmod +x "$TEST_SKILL_DIR/fake-linux/uname" "$TEST_SKILL_DIR/fake-sched/crontab"
+  PATH="$TEST_SKILL_DIR/fake-linux:$TEST_SKILL_DIR/fake-sched:$PATH" AGMSGD_SYSTEMCTL="$TEST_SKILL_DIR/no-such-systemctl" \
+    AGMSGD_SYSTEM_UNIT_DIR="$TEST_SKILL_DIR/no-such-dir" AGMSGD_SUDO="$TEST_SKILL_DIR/no-such-sudo" \
+    _run_with_deadline 40 bash "$DAEMON" enable
+  [ "$status" -eq 0 ]
+  grep -Fq 'Add this one line to your crontab' <<<"$output"
+  grep -Eq "^  \*/5 \* \* \* \* PATH='.*' '.*/scripts/agmsg' daemon start\$" <<<"$output"
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  bash "$DAEMON" stop >/dev/null 2>&1 || true
+}
+
+@test "the scheduler line runs as printed when a tool or install directory has a space or a percent sign in it" {
+  local dir="$BATS_TEST_TMPDIR/inst 100%/scripts" tools="$BATS_TEST_TMPDIR/my tools"
+  mkdir -p "$dir" "$tools"
+  # the script the line starts: records its arguments and the PATH it was given
+  printf '#!/bin/sh\nprintf "%%s|%%s\\n" "$*" "$PATH" > "%s/ran"\n' "$BATS_TEST_TMPDIR" > "$dir/agmsg"
+  chmod +x "$dir/agmsg"
+  local line
+  line="$(bash -c '
+    SKILL_DIR="$1"; . "$2/lib/shquote.sh"
+    TOOLS="$3"
+    _systemd_unit_path_dirs() { printf "%s" "$TOOLS:/usr/bin:/bin"; }
+    eval "$(awk "/^_scheduler_cron_line\\(\\)/,/^}/" "$2/daemon.sh")"
+    _scheduler_cron_line /x/node' _ "$BATS_TEST_TMPDIR/inst 100%" "$SCRIPTS" "$tools")"
+  # cron turns \% into % and runs the rest with sh; take the five schedule fields off and do the same
+  local cmd="${line#*\* \* \* \* }"
+  cmd="${cmd//\\%/%}"
+  run sh -c "$cmd"
+  [ "$status" -eq 0 ]
+  [ "$(cut -d'|' -f1 "$BATS_TEST_TMPDIR/ran")" = "daemon start" ]
+  case "$(cut -d'|' -f2 "$BATS_TEST_TMPDIR/ran")" in "$tools":*) ;; *) return 1 ;; esac
+}
+
+@test "daemon enable with no flag on a host with neither a service manager nor a scheduler says the next session start restarts it" {
+  _seed_install_db
+  _write_completion_record
+  mkdir -p "$TEST_SKILL_DIR/fake-linux"
+  printf '#!/usr/bin/env bash\necho Linux\n' > "$TEST_SKILL_DIR/fake-linux/uname"
+  chmod +x "$TEST_SKILL_DIR/fake-linux/uname"
+  PATH="$TEST_SKILL_DIR/fake-linux:$PATH" AGMSGD_SYSTEMCTL="$TEST_SKILL_DIR/no-such-systemctl" AGMSGD_CRONTAB="no-such-crontab" \
+    AGMSGD_SYSTEM_UNIT_DIR="$TEST_SKILL_DIR/no-such-dir" AGMSGD_SUDO="$TEST_SKILL_DIR/no-such-sudo" \
+    _run_with_deadline 40 bash "$DAEMON" enable
+  [ "$status" -eq 0 ]
+  grep -Fq 'next session start' <<<"$output"
+  refute grep -Fq 'crontab' <<<"$output"
+  bash "$DAEMON" stop >/dev/null 2>&1 || true
+}
+
+@test "daemon enable --system writes a system unit running as this user, enables it, and status says so" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  _sys_env _run_with_deadline 40 bash "$DAEMON" enable --system
+  [ -f "$UNIT" ]
+  grep -Fxq "User=$(id -un)" "$UNIT"
+  grep -Fxq "Environment=\"HOME=$HOME\"" "$UNIT"
+  grep -Fq "ExecStart=" "$UNIT"
+  grep -Fxq 'WantedBy=multi-user.target' "$UNIT"
+  grep -Fxq 'Restart=on-failure' "$UNIT"
+  grep -Fxq 'daemon-reload' "$SYSLOG"
+  grep -Fq "enable $(basename "$UNIT")" "$SYSLOG"
+  refute grep -Fq -- '--user enable' "$SYSLOG"
+  # no user unit was written
+  [ ! -e "$HOME/.config/systemd/user/agmsgd-$(basename "$UNIT" | sed 's/^agmsgd-//')" ]
+  _sys_env run bash "$DAEMON" status
+  grep -Fq "system unit $(basename "$UNIT") (runs as $(id -un))" <<<"$output"
+}
+
+@test "daemon enable --system without permission to write system units registers nothing, records Node and the intent itself, and prints only the root step" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  chmod 555 "$SYSDIR"
+  _sys_env run bash "$DAEMON" enable --system
+  chmod 755 "$SYSDIR"
+  [ "$status" -ne 0 ]
+  [ ! -e "$UNIT" ]
+  grep -Fq 'this user cannot write system units' <<<"$output"
+  grep -Fq "sudo install -m 644 '$TEST_SKILL_DIR/run/$(basename "$UNIT")' '$UNIT'" <<<"$output"
+  grep -Fq "sudo systemctl enable --now '$(basename "$UNIT")'" <<<"$output"
+  grep -Fq 'NOT registered yet. Done for this install: Node recorded and agmsgd turned on' <<<"$output"
+  # no unit was registered or enabled; the part that needs no administrator is done: Node is
+  # recorded and agmsgd is on for this install, so the installed unit works at once
+  [ -f "$TEST_SKILL_DIR/run/$(basename "$UNIT")" ]
+  grep -Fxq "User=$(id -un)" "$TEST_SKILL_DIR/run/$(basename "$UNIT")"
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  [ -n "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT node_path FROM meta;")" ]
+  [ ! -s "$SYSLOG" ] || refute grep -Fq 'enable' "$SYSLOG"
+}
+
+@test "daemon enable --system refuses when a user unit is already registered, and --user refuses when a system unit is" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  local user_unit="$HOME/.config/systemd/user/agmsgd-$(basename "$UNIT" | sed 's/^agmsgd-//')"
+  mkdir -p "$(dirname "$user_unit")"
+  : > "$user_unit"
+  _sys_env run bash "$DAEMON" enable --system
+  [ "$status" -ne 0 ]
+  grep -Fq 'registered as a systemd user unit' <<<"$output"
+  [ ! -e "$UNIT" ]
+  rm -f "$user_unit"
+  : > "$UNIT"
+  _sys_env run bash "$DAEMON" enable --user
+  [ "$status" -ne 0 ]
+  grep -Fq 'registered as a system unit' <<<"$output"
+}
+
+@test "daemon enable --system refuses where there is no systemd system manager, and an unknown option is a usage error" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$FAKE/systemctl"
+  _sys_env run bash "$DAEMON" enable --system
+  [ "$status" -ne 0 ]
+  grep -Fq 'no systemd system manager' <<<"$output"
+  [ ! -e "$UNIT" ]
+  _sys_env run bash "$DAEMON" enable --bogus
+  [ "$status" -eq 2 ]
+}
+
+@test "daemon disable removes the system unit symmetrically, and when this user cannot it refuses first: agmsgd is not stopped and the intent stays" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  _sys_env _run_with_deadline 40 bash "$DAEMON" enable --system
+  [ -f "$UNIT" ]
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  # cannot remove: the directory is read-only. Nothing is stopped and the intent stays on.
+  : > "$TEST_SKILL_DIR/run/stop-called"; rm -f "$TEST_SKILL_DIR/run/stop-called"
+  chmod 555 "$SYSDIR"
+  _sys_env _run_with_deadline 40 bash "$DAEMON" disable
+  chmod 755 "$SYSDIR"
+  [ "$status" -ne 0 ]
+  [ -f "$UNIT" ]
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  grep -Fq 'nothing was changed (agmsgd was not stopped and stays on)' <<<"$output"
+  grep -Fq "sudo systemctl disable --now '$(basename "$UNIT")' && sudo rm '$UNIT'" <<<"$output"
+  grep -Fq "run 'agmsg daemon disable' again" <<<"$output"
+  # can remove
+  _sys_env _run_with_deadline 40 bash "$DAEMON" disable
+  [ "$status" -eq 0 ]
+  [ ! -e "$UNIT" ]
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = off ]
+  grep -Fq "disable --now $(basename "$UNIT")" "$SYSLOG"
+}
+
+@test "daemon enable --system: after the administrator installs the unit the printed way, the same command run as this user finishes the setup" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  chmod 555 "$SYSDIR"
+  _sys_env run bash "$DAEMON" enable --system
+  [ "$status" -ne 0 ]
+  grep -Fq 'sudo systemctl enable --now' <<<"$output"
+  grep -Fq 'agmsg daemon enable --system' <<<"$output"
+  # the administrator's step, done as the fake root: install the staged file; the fake manager now reports it enabled
+  chmod 755 "$SYSDIR"
+  cp "$TEST_SKILL_DIR/run/$(basename "$UNIT")" "$UNIT"
+  chmod 555 "$SYSDIR"
+  sed -i.bak 's/^case "\$1" in --user) exit 1 ;; esac$/case "$1" in --user) exit 1 ;; is-enabled) exit 0 ;; esac/' "$FAKE/systemctl"
+  rm -f "$FAKE/systemctl.bak"
+  _sys_env _run_with_deadline 40 bash "$DAEMON" enable --system
+  chmod 755 "$SYSDIR"
+  # The fake manager does not run the daemon, so the start itself cannot be ready here; what
+  # matters is that the unit is accepted as installed (no permission refusal, no rewrite) and
+  # the install is set up for it: the intent is on and Node is recorded.
+  refute grep -Fq 'cannot write system units' <<<"$output"
+  cmp -s "$TEST_SKILL_DIR/run/$(basename "$UNIT")" "$UNIT" || true
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;")" = on ]
+  [ -n "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" "SELECT node_path FROM meta;")" ]
+}
+
+@test "daemon enable --system: a failed daemon-reload or enable returns the reason, removes the unit it wrote, and registers nothing" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  local step
+  for step in daemon-reload enable; do
+    cat > "$FAKE/systemctl" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$SYSLOG"
+case "\$1" in --user) exit 1 ;; $step) exit 1 ;; esac
+exit 0
+EOS
+    chmod +x "$FAKE/systemctl"
+    _sys_env run bash "$DAEMON" enable --system
+    [ "$status" -ne 0 ]
+    grep -Fq "systemctl $step" <<<"$output" || grep -Fq "systemctl enable" <<<"$output"
+    [ ! -e "$UNIT" ]
+  done
+}
+
+@test "daemon enable --system: a failing daemon-reload puts an existing, different unit back as it was" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  printf '[Service]\nExecStart=/old/launcher\n' > "$UNIT"
+  cp "$UNIT" "$TEST_SKILL_DIR/old-unit"
+  cat > "$FAKE/systemctl" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$SYSLOG"
+case "\$1" in --user) exit 1 ;; is-enabled) exit 1 ;; daemon-reload) [ -e "$TEST_SKILL_DIR/reload-ok" ] || exit 1 ;; esac
+exit 0
+EOS
+  chmod +x "$FAKE/systemctl"
+  _sys_env run bash "$DAEMON" enable --system
+  [ "$status" -ne 0 ]
+  [ -f "$UNIT" ]
+  cmp -s "$UNIT" "$TEST_SKILL_DIR/old-unit"
+  grep -Fq 'put back as it was' <<<"$output"
+  # no leftovers next to the unit or in run/
+  [ -z "$(ls "$SYSDIR" | grep -v '^agmsgd-.*\.service$' || true)" ]
+}
+
+@test "daemon enable --system: when the old unit cannot be put back its copy is kept, named, and the failure does not claim a restore" {
+  _seed_install_db
+  _write_completion_record
+  _system_unit_fixture
+  printf '[Service]\nExecStart=/old/launcher\n' > "$UNIT"
+  cp "$UNIT" "$TEST_SKILL_DIR/old-unit"
+  # daemon-reload fails AND leaves the unit directory read-only, so the restore cannot be written.
+  cat > "$FAKE/systemctl" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$SYSLOG"
+case "\$1" in --user) exit 1 ;; is-enabled) exit 1 ;; daemon-reload) chmod 555 "$SYSDIR"; exit 1 ;; esac
+exit 0
+EOS
+  chmod +x "$FAKE/systemctl"
+  _sys_env run bash "$DAEMON" enable --system
+  chmod 755 "$SYSDIR"
+  [ "$status" -ne 0 ]
+  grep -Fq 'could NOT be put back' <<<"$output"
+  refute grep -Fq 'was put back as it was' <<<"$output"
+  local kept
+  kept="$(ls "$TEST_SKILL_DIR"/run/agmsgd-*.previous.* 2>/dev/null | head -n 1)"
+  [ -n "$kept" ]
+  grep -Fq "$kept" <<<"$output"
+  grep -Fq "sudo cp '$kept' '$UNIT'" <<<"$output"
+  cmp -s "$kept" "$TEST_SKILL_DIR/old-unit"
+}
+
+# --- a minimal PATH (cron, a resident manager, a bare `env -i`) --------------------------------
+#
+# A scheduler's PATH is /usr/bin:/bin, where the user's own sqlite3 and node (in ~/.local/bin or
+# a version manager's directory) are not. `agmsg daemon start` used to fail there with "could not
+# bring run/install.db up to date" (sqlite3 rc=127). It now finds them the way the last start did.
+
+# _minimal_path: a directory of links to everything in /usr/bin and /bin EXCEPT sqlite3 and node,
+# so a command can run with a PATH that has the system tools and not the user's.
+_minimal_path() {
+  local dir="$BATS_TEST_TMPDIR/minpath" f b
+  mkdir -p "$dir"
+  for f in /usr/bin/* /bin/*; do
+    b="${f##*/}"
+    case "$b" in sqlite3|node) continue ;; esac
+    [ -e "$dir/$b" ] || ln -s "$f" "$dir/$b" 2>/dev/null || true
+  done
+  printf '%s' "$dir"
+}
+
+# _user_tools <dir>: links to this machine's real sqlite3 and node inside <dir>.
+_user_tools() {
+  mkdir -p "$1"
+  ln -sf "$(command -v sqlite3)" "$1/sqlite3"
+  ln -sf "$(command -v node)" "$1/node"
+}
+
+@test "tools on a minimal PATH: the usual user directory is searched, after the system's own" {
+  local min home; min="$(_minimal_path)"; home="$BATS_TEST_TMPDIR/home"
+  _user_tools "$home/.local/bin"
+  run env -i PATH="$min" HOME="$home" bash -c '
+    . "$1/lib/daemon-tools.sh"
+    ! command -v sqlite3 >/dev/null || exit 90
+    agmsg_daemon_extend_path "$2"
+    printf "%s\n%s\n%s\n" "$(command -v sqlite3)" "$(command -v node)" "$PATH"' _ "$SCRIPTS" "$TEST_SKILL_DIR"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | sed -n 1p)" = "$home/.local/bin/sqlite3" ]
+  [ "$(printf '%s\n' "$output" | sed -n 2p)" = "$home/.local/bin/node" ]
+  case "$(printf '%s\n' "$output" | sed -n 3p)" in "$min":*) ;; *) return 1 ;; esac
+}
+
+@test "tools on a minimal PATH: the directories the last start recorded are used, and so is the recorded node" {
+  local min home other; min="$(_minimal_path)"; home="$BATS_TEST_TMPDIR/nohome"; other="$BATS_TEST_TMPDIR/elsewhere"
+  mkdir -p "$home" "$TEST_SKILL_DIR/run"
+  _user_tools "$other/sqlite-dir"
+  mkdir -p "$other/node-dir"; ln -sf "$(command -v node)" "$other/node-dir/node"
+  # sqlite3 comes from the record; node from the node_path install.db holds
+  printf '%s\n' "$other/sqlite-dir" > "$TEST_SKILL_DIR/run/agmsgd-tool-path"
+  rm "$other/sqlite-dir/node"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE meta SET install_id = 'tools-test', node_path = '$other/node-dir/node';"
+  run env -i PATH="$min" HOME="$home" bash -c '
+    . "$1/lib/daemon-tools.sh"
+    agmsg_daemon_extend_path "$2"
+    printf "%s\n%s\n" "$(command -v sqlite3)" "$(command -v node)"' _ "$SCRIPTS" "$TEST_SKILL_DIR"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | sed -n 1p)" = "$other/sqlite-dir/sqlite3" ]
+  [ "$(printf '%s\n' "$output" | sed -n 2p)" = "$other/node-dir/node" ]
+}
+
+@test "daemon.sh start with no sqlite3 anywhere: a stated line, exit 1, and nothing changed" {
+  local min home; min="$(_minimal_path)"; home="$BATS_TEST_TMPDIR/emptyhome"; mkdir -p "$home"
+  _seed_install_db
+  local before; before="$(sqlite3 "$TEST_SKILL_DIR/run/install.db" '.dump')"
+  run env -i PATH="$min" HOME="$home" bash "$DAEMON" start
+  [ "$status" -eq 1 ]
+  grep -Fq 'sqlite3 was not found' <<<"$output"
+  grep -Fq 'Nothing was changed' <<<"$output"
+  refute grep -Fq 'checking for meta column' <<<"$output"
+  [ "$(sqlite3 "$TEST_SKILL_DIR/run/install.db" '.dump')" = "$before" ]
+}
+
+@test "daemon.sh start under a minimal PATH finds the user's sqlite3 and node, starts, and records their directories" {
+  local min home; min="$(_minimal_path)"; home="$BATS_TEST_TMPDIR/home2"
+  _user_tools "$home/.local/bin"
+  _seed_install_db
+  _write_completion_record
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE meta SET node_path = NULL, node_version = NULL;"
+  _run_with_deadline 20 env -i PATH="$min" HOME="$home" bash "$DAEMON" start
+  refute grep -Fq 'could not bring run/install.db up to date' <<<"$output"
+  _assert_start_result 'running'
+  grep -Fq "$home/.local/bin" "$TEST_SKILL_DIR/run/agmsgd-tool-path"
+  env -i PATH="$min" HOME="$home" bash "$DAEMON" stop >/dev/null 2>&1 || true
 }

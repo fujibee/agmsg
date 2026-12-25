@@ -449,15 +449,19 @@ STUB
 @test "sync: a first attempt that fails to start does not poison a later, clean attempt (#1822)" {
   local bin; bin="$(stub_jq_fails_once_then_clean)"
 
+  # In the test's own directory, like the two cases above: a bare `2>err1`
+  # from the caller's cwd left a file named err1 in the checkout every run.
   run env PATH="$bin:$PATH" bash -c '
+    cd "$2"
     . "$1/drivers/storage/sqlite-sync.sh"
     { _sqlite_sync_require_jq_binary; } 2>err1
     echo "first_cached=$_AGMSG_JQ_BINARY_OK"
     _sqlite_sync_require_jq_binary
     echo "second_cached=$_AGMSG_JQ_BINARY_OK"
-  ' _ "$SCRIPTS"
+  ' _ "$SCRIPTS" "$BATS_TEST_TMPDIR"
 
   [ "$status" -eq 0 ]
+  [ -s "$BATS_TEST_TMPDIR/err1" ]
   echo "$output" | grep -qx 'first_cached='
   # The second, genuinely clean attempt must be accepted on its own merits --
   # never left as a cached NO because of what the first, unrelated attempt saw.
@@ -486,8 +490,11 @@ STUB
 
   [ "$status" -ne 0 ]
   refute grep -q 'requires a jq whose -b (binary output) produces LF-terminated lines' <<< "$output"
-  echo "$output" | grep -q 'could not check whether jq supports -b'
-  echo "$output" | grep -q 'not found on PATH'
+  # Said as a missing jq with how to install it, not as a failed check of a
+  # jq feature: the user has no jq at all.
+  refute grep -q 'could not check whether jq supports -b' <<< "$output"
+  echo "$output" | grep -q 'jq is not installed; remote sync needs it'
+  echo "$output" | grep -q 'sudo apt install jq'
 }
 
 @test "sync: a missing node still answers 10, even when the jq also lacks -b (#829)" {

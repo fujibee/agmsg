@@ -680,7 +680,7 @@ WRAPPER
   [ "$status" -eq 0 ]
   assert_contains 'digest verification failed'
   assert_contains 'install.sh --update'
-  assert_contains 'npx agmsg@latest install --update'
+  assert_contains 'npx -y agmsg@latest install --update'
   assert_contains 'Unread messages are preserved'
   assert_lacks 'daemon start (recommended)'
 }

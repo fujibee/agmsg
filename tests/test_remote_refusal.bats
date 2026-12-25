@@ -58,6 +58,57 @@ write_refusal() {
   refute grep -qi 'plan' <<<"$output"
 }
 
+# Re-point the binding at an address that carries a path, the form an earlier credential
+# scheme stored.
+bind_old_scheme() {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "SELECT json_set('$escaped', '\$.remote_binding.endpoint', 'https://sync.example.test/t/oldcapability');")"
+  printf '%s\n' "$updated" > "$cfg"
+}
+
+@test "status: a 404 on an old-scheme binding says this machine must be approved again, with the command" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  printf '%s' "$output" | grep -q 'approved again on that server: remote.sh reapprove testteam'
+  refute grep -q 'oldcapability' <<<"$output"
+}
+
+@test "status: a device approved at another server does not hide the need to approve again here" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  printf '{}\n' > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$TEST_SKILL_DIR/stub-device-token.mjs" <<'JS'
+process.stdout.write(JSON.stringify({ device_id: null, token_valid_until: null, state: 'ok', origin: process.argv[3] }));
+JS
+  AGMSG_DEVICE_TOKEN_MODULE="$TEST_SKILL_DIR/stub-device-token.mjs" run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'remote.sh reapprove testteam'
+}
+
+@test "status: an approved device at this server means the 404 line is left as the server said it" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  printf '{}\n' > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$TEST_SKILL_DIR/stub-device-token.mjs" <<'JS'
+process.stdout.write(JSON.stringify({ device_id: 'dev-1', token_valid_until: null, state: 'ok', origin: process.argv[3] }));
+JS
+  AGMSG_DEVICE_TOKEN_MODULE="$TEST_SKILL_DIR/stub-device-token.mjs" run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  refute grep -q 'must be approved again' <<<"$output"
+}
+
+@test "status: a 404 on a binding that holds only the server address keeps the plain refusal line" {
+  write_refusal 404 unknown-error
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  refute grep -q 'reapprove' <<<"$output"
+}
+
 @test "status repeats a status this protocol never enumerated" {
   # BY CLASS, NOT BY NUMBER. A self-hosted server may refuse for its own
   # reasons with a code nothing here has heard of, and the answer must survive
@@ -219,4 +270,35 @@ write_engine_start() {
   [ "$status" -eq 0 ]
   printf '%s' "$output" | grep -q 'engine stopped'
   refute grep -q 'last fatal' <<<"$output"
+}
+
+# A 429 is not a refusal: the server asked this machine to slow down, and the engine asks again by itself.
+write_rate_limit() {
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":429,\"code\":\"rate_limited\",\"at\":\"2026-12-05T00:00:00.000Z\",${1-\"retry_at\":\"2026-12-05T00:00:30.000Z\",}\"endpoint_host\":\"sync.example.test\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+}
+
+@test "status: a 429 says rate limited and when the engine asks again, not that the server refused" {
+  write_rate_limit
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'rate limited by the server, retrying at 2026-12-05T00:00:30.000Z; queued messages are kept'
+  refute grep -q 'refused: the server answered 429' <<<"$output"
+}
+
+@test "status: a 429 record with no time says retrying shortly, and shows no unsafe time" {
+  write_rate_limit ""
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'rate limited by the server, retrying shortly'
+  write_rate_limit '"retry_at":"$(touch /tmp/x)",'
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'rate limited by the server, retrying shortly'
+  refute grep -q 'touch' <<<"$output"
+}
+
+@test "status: a key that has not reached the server says so and when it is tried again" {
+  printf '%s\n' '{"type":"escrow_publish_pending","attempts":2,"at":"2026-12-05T00:00:00.000Z","retry_at":"2026-12-05T00:02:00.000Z"}' \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.escrow-pending.json"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q "newest team key has not reached the server; trying again at 2026-12-05T00:02:00.000Z"
 }

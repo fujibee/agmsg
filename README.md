@@ -64,7 +64,11 @@ That's it. The slash command prompts you for a team name and an agent name on fi
 
 Prefer to inspect the code first, track the latest `main`, or pick a custom command name? See [Install](#install) below for the `setup.sh` one-liner, `git clone`, and the Claude Code plugin marketplace paths.
 
-To sync a team between two installs through the self-hosted reference server, follow [Remote setup](docs/remote-setup.md).
+**Sync a team between machines.** Paste one line into your agent, approve once in the browser, done. With [agmsg.cloud](https://agmsg.cloud) the line is the prompt below. With your own reference server, tell the agent `Connect my agmsg team <team> to https://<server-url>` on one machine and `Bring in the agmsg team <team> from https://<server-url>` on another; each prints an approval link and a code, and you approve once. Sync mode, encryption, the machine name, approving a machine again and the other choices are overrides; see [Remote setup](docs/remote-setup.md#overrides).
+
+> Install and connect agmsg cloud by running `npx -y agmsg-cloud@latest` in your shell and following the step it prints. If it prints a sign-in URL and code, show them to me right away, wait for me to say I approved, and then run `npx -y agmsg-cloud@latest` again to finish setup.
+
+**Always-on agents.** A container or VM that cannot keep a sync engine running syncs on demand instead (the default on an always-on terminal; `--sync fetch` asks for it anywhere), with agmsgd running one round trip a minute where agmsgd runs and the sync mode is `agmsgd`; see [Syncing on demand](docs/remote-setup.md#syncing-on-demand) and [Who runs sync](docs/remote-setup.md#who-runs-sync).
 
 ## How it works
 
@@ -164,6 +168,8 @@ agmsg daemon status
 ```
 
 If `agmsg` is not found, use `<install>/scripts/agmsg daemon enable` (and the same path for `status`, `start`, `stop`, or `disable`); `<install>` is the installation directory printed by the installer. Follow its PATH instructions to make `agmsg` available in your shell.
+
+On a Linux host without `systemd --user` (no user bus, such as a server you reach over a plain login), `agmsg daemon enable --system` registers a system unit (`/etc/systemd/system/agmsgd-<id>.service`, `User=` the user who ran it, same `ExecStart` and restart policy as the user unit). `agmsg daemon enable` picks it by itself when systemd is reachable and the user is root or has passwordless sudo (`--system` and `--user` force a choice and are not needed); where even sudo cannot write the unit, nothing is registered and the exact `sudo` commands an administrator would run are printed. On a host with no service manager at all, it turns agmsgd on, starts it, and prints the one line to put in the host's scheduler. `agmsg daemon status` names the system unit, and `agmsg daemon disable` removes it the same way (or prints the `sudo` commands when this user cannot).
 
 While enabled, new Codex launches use plain Codex: no bridge app-server or dispatcher is started, and an agmsg `~/.agents/bin/codex` shim that this install owns is removed (a shell function you added, or a `codex` that is not agmsg's, is left alone; Windows keeps the shim). `daemon disable`, or choosing the monitor for a Codex project, puts the shim back. Sessions that already have a bridge keep using it until restarted; agmsgd skips those sessions. `enable` and `start` list the remaining bridge sessions and missing destination records. Restart Codex and run `$agmsg actas <name>` to record a missing destination. Existing remote sync processes remain separate, so this beta does not yet reduce all background work to one process. A Claude Code seat only skips Monitor once agmsgd confirms it can actually be delivered to; every other seat keeps using Monitor as before. `daemon status` reports each such seat's state under `claude_code_seats`.
 
@@ -397,7 +403,7 @@ See [docs/opencode.md](docs/opencode.md) for full setup instructions.
 ```bash
 ~/.agents/skills/<cmd>/scripts/send.sh <team> <from> <to> "<message>" [--force]
 ~/.agents/skills/<cmd>/scripts/inbox.sh <team> <agent_id>
-~/.agents/skills/<cmd>/scripts/history.sh <team> [agent_id] [limit]
+~/.agents/skills/<cmd>/scripts/history.sh <team> [agent_id] [limit] [--before]   # --before: first fetch one older page from the server
 ~/.agents/skills/<cmd>/scripts/team.sh <team> [--json] [--delete] [--force] [--purge-messages] [--yes]
 ~/.agents/skills/<cmd>/scripts/placement-collisions.sh
 ~/.agents/skills/<cmd>/scripts/whoami.sh <project_path> <type>

@@ -1224,3 +1224,9 @@ STUB
   run bash "$SCRIPTS/team.sh" forceteam-other
   printf '%s\n' "$output" | grep -qF "erin"
 }
+
+@test "join: accepts muse" {
+  run bash "$SCRIPTS/join.sh" myteam alice muse /tmp/proj
+  [ "$status" -eq 0 ]
+  [ -f "$TEST_SKILL_DIR/teams/myteam/config.json" ]
+}

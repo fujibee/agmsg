@@ -76,6 +76,9 @@ esac
 [ -n "$BODY" ] || [ -n "$BODY_NUL_FILE" ] || die "the message body is empty — nothing to send"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
+# shellcheck source=lib/duet-life.sh
+. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}"
 source "$SCRIPT_DIR/lib/storage.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/validate.sh"
@@ -168,7 +171,87 @@ if [ -n "${_agmsg_send_rc:-}" ]; then
   exit "$_agmsg_send_rc"
 fi
 
-echo "Sent to $TO in team $TEAM"
+# A team that syncs on demand has no engine to carry the message, so one bounded
+# round trip runs here. "On the server" is said only when the server acknowledged
+# it; anything else is said as queued, with the reason, and the message stays
+# stored and goes out with the next round trip.
+if [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
+  # shellcheck source=scripts/lib/fetch-team.sh
+  . "$SCRIPT_DIR/lib/fetch-team.sh"
+fi
+if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_demand "$TEAM"; then
+  _agmsg_round_ok=0 _agmsg_total="$(agmsg_fetch_bound AGMSG_SEND_FETCH_SECONDS 10)" _agmsg_t0="$SECONDS" _agmsg_by_agmsgd=0
+  # An always-on host asks agmsgd to bring this one id up (agent role, `deliver`). Its answer is
+  # the server's own acknowledgement of the id; an older agmsgd, or none running, or no answer
+  # in time sends the same id through today's round trip below, inside the same total time.
+  case "$FROM$MSG_ID" in *[!A-Za-z0-9._-]*) _agmsg_plain=0 ;; *) _agmsg_plain=1 ;; esac
+  if [ "$_agmsg_plain" = 1 ] && agmsg_unattended_host && [ -r "$SCRIPT_DIR/internal/agent-request.mjs" ] && command -v node >/dev/null 2>&1; then
+    _agmsg_ans="$(node "$SCRIPT_DIR/internal/agent-request.mjs" "$SCRIPT_DIR/.." "$((_agmsg_total * 1000))" \
+      "{\"type\":\"deliver\",\"team\":\"$TEAM\",\"member\":\"$FROM\",\"id\":\"$MSG_ID\",\"timeout_ms\":$(( (_agmsg_total > 3 ? _agmsg_total - 2 : 1) * 1000 ))}" 2>/dev/null </dev/null)" && _agmsg_ans_rc=0 || _agmsg_ans_rc=$?
+    if [ "$_agmsg_ans_rc" -eq 0 ] && [[ "$_agmsg_ans" == *"\"id\":\"$MSG_ID\""* ]]; then
+      case "$_agmsg_ans" in
+        '{"type":"delivered"'*) _agmsg_by_agmsgd=yes ;;
+        '{"type":"queued"'*) _agmsg_by_agmsgd=no ;;
+        '{"type":"unknown"'*) _agmsg_by_agmsgd=lookup ;;   # the store's own lookup below says the truth
+      esac
+      if [ "$_agmsg_by_agmsgd" = no ] || [ "$_agmsg_by_agmsgd" = lookup ]; then
+        AGMSG_FETCH_REASON=""
+        [[ "$_agmsg_ans" =~ \"reason\":\"([^\"]*)\" ]] && AGMSG_FETCH_REASON="${BASH_REMATCH[1]}"
+        _agmsg_round_ok=1
+      fi
+    fi
+  fi
+  if [ "$_agmsg_by_agmsgd" = 0 ]; then
+    # Same id, looked up before anything is said: agmsgd may have taken it before the answer was lost.
+    _agmsg_left=$((_agmsg_total - (SECONDS - _agmsg_t0)))
+    _agmsg_pre=none
+    if [ "${_agmsg_ans_rc:-0}" -ne 0 ] && declare -F storage_sync_message_on_server >/dev/null 2>&1; then
+      _agmsg_pre="$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" || _agmsg_pre=none
+    fi
+    if [ "$_agmsg_pre" = yes ]; then
+      :   # agmsgd took it before its answer was lost: no second round trip
+    elif [ "$_agmsg_left" -ge 1 ]; then
+      agmsg_fetch_round "$TEAM" "$_agmsg_left" || _agmsg_round_ok=$?
+    else
+      AGMSG_FETCH_REASON="agmsgd did not answer in time"; _agmsg_round_ok=1
+    fi
+  fi
+  # "On the server" comes from this message's own acknowledgement (a pushed row with a
+  # server sequence), not from the round trip's outcome: a round trip can fail after the
+  # server took the message, and a background round trip's "nothing queued" can predate
+  # this message.
+  # A store without the lookup keeps the round-trip rule; a lookup that failed is said
+  # as unknown, never turned into "on the server".
+  _agmsg_acked=none _agmsg_local_only=0
+  if [ "$_agmsg_by_agmsgd" = yes ]; then
+    _agmsg_acked=yes
+  elif [ "$_agmsg_by_agmsgd" = failed ]; then
+    _agmsg_acked=failed
+  elif declare -F storage_sync_message_on_server >/dev/null 2>&1; then
+    _agmsg_acked="$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" || _agmsg_acked=failed
+    case "$_agmsg_acked" in yes|no) ;; *) _agmsg_acked=failed ;; esac
+  fi
+  if [ "$_agmsg_acked" = yes ] || { [ "$_agmsg_acked" = none ] && [ "$_agmsg_round_ok" -eq 0 ]; }; then
+    echo "Sent to $TO in team $TEAM (on the server)"
+  elif [ "$_agmsg_acked" = failed ]; then
+    echo "Stored for $TO in team $TEAM: whether the server has it is unknown (this machine's record of it could not be read). Check history before sending it again."
+    _agmsg_local_only=1
+  else
+    [ "$_agmsg_round_ok" -ne 0 ] || AGMSG_FETCH_REASON="the round trip that ran did not carry this message"
+    [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"
+    echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON"
+    _agmsg_local_only=1
+  fi
+  # On a Dot a message that may be only here is lost with the container until the next
+  # backup is uploaded: ask for it now (queued, or unknown because the record was unreadable).
+  if [ "${_agmsg_local_only:-0}" = 1 ] && [ -r "$SCRIPT_DIR/lib/duet-backup.sh" ]; then
+    # shellcheck source=lib/duet-backup.sh
+    . "$SCRIPT_DIR/lib/duet-backup.sh"
+    agmsg_dots_terminal_active "$SCRIPT_DIR/.." && agmsg_duet_backup_after "$SCRIPT_DIR/.."
+  fi
+else
+  echo "Sent to $TO in team $TEAM"
+fi
 
 # agmsgd could not reach this recipient's live session for a while (a record in
 # run/down/, scripts/lib/down-notice.sh): the message is stored, and the sender is
@@ -178,6 +261,12 @@ if [ -r "$SCRIPT_DIR/lib/down-notice.sh" ]; then
   . "$SCRIPT_DIR/lib/down-notice.sh"
   _agmsg_seat_key="$(down_notice_key agmsgd.seat "$TEAM/$TO")"
   while IFS=$'\t' read -r _dn_component _dn_state _dn_since _dn_reason _dn_recovery; do
+    if [ "$_dn_component" = agmsgd ]; then
+      # agmsgd itself is down (a start that failed, or one that never came back): one line with the
+      # command that starts it. Same loop, no new process.
+      echo "Note: agmsgd has been down since $_dn_since ($_dn_reason), so notices and sync wait for it. Start it: $_dn_recovery"
+      continue
+    fi
     [ "$_dn_component" = "$_agmsg_seat_key" ] || continue
     # The record's reason already says "messages are stored but not delivered"
     # for doctor and session start; this line says it once, in its own words.

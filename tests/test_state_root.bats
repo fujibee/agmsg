@@ -570,6 +570,8 @@ scan_uninstall() {   # <config.toml> <directory of the install>
 
 @test "remote.sh sync stop: a team with no engine is already stopped" {
   inst
+  # A new install runs the sync engines under agmsgd; this is the standalone command.
+  printf 'standalone\n' > "$SK/run/sync-mode"
   mkdir -p "$SK/teams/t1"
   run env HOME="$FAKE_HOME" bash "$SK/scripts/remote.sh" sync stop t1
   [ "$status" -eq 0 ]
@@ -831,7 +833,8 @@ EOS
   [ -f "$SK/run/down/state.json" ]
   grep -qF "is still in $SK" "$SK/run/down/state.json"
   grep -qF "the next update tries the move again" "$SK/run/down/state.json"
-  grep -qF "npx agmsg@latest install --update" "$SK/run/down/state.json"
+  # the install's own channel: this checkout's VERSION (a prerelease names itself, no "v")
+  grep -qE '"recovery":"npx -y agmsg@(latest|[0-9][^v"]*) install --update' "$SK/run/down/state.json"
   run bash "$SK/scripts/doctor.sh"
   grep -qF "state is degraded since" <<<"$output"
   # no unit any more: the next update stops the engine, moves, and clears the record
@@ -1051,6 +1054,9 @@ EOS
 @test "an update that leaves the state in place does not start agmsgd or the engines early: they come back once, after the completion record is written" {
   inst
   demote
+  # A new install runs the sync engines under agmsgd; these tests are about the engines an
+  # install runs itself, so the install keeps sync mode standalone, chosen.
+  printf 'standalone\n' > "$SK/run/sync-mode"; : > "$SK/run/sync-mode-chosen"
   sqlite3 "$SK/run/install.db" "UPDATE daemon_intent SET desired = 'on';"
   local src="$BATS_TEST_TMPDIR/src"
   mkdir -p "$src"
@@ -1070,16 +1076,19 @@ EOS
   grep -qF -- "the sync engine for 't1' could not be stopped" <<<"$output"
   [ -d "$SK/db" ] && [ ! -L "$SK/db" ]
   [ "$(wc -l < "$BATS_TEST_TMPDIR/starts.txt" | tr -d ' ')" -eq 2 ]
-  [ "$(sed -n 1p "$BATS_TEST_TMPDIR/starts.txt")" = "restart t1" ]
-  case "$(sed -n 2p "$BATS_TEST_TMPDIR/starts.txt")" in
-    "daemon start --only-if-op-gen "*" manifest=yes") ;;
-    *) cat "$BATS_TEST_TMPDIR/starts.txt" >&2; false ;;
-  esac
+  # agmsgd is started again first, then the engine the install runs itself; both once, after the
+  # completion record, and nothing from the old scripts.
+  [ "$(grep -c '^restart t1$' "$BATS_TEST_TMPDIR/starts.txt")" -eq 1 ]
+  [ "$(grep -c '^daemon start --only-if-op-gen .* manifest=yes$' "$BATS_TEST_TMPDIR/starts.txt")" -eq 1 ]
+  refute grep -q '^early ' "$BATS_TEST_TMPDIR/starts.txt"
 }
 
 @test "the sync engine is started after the completion record is written and the lock is let go, once per team" {
   inst
   demote
+  # A new install runs the sync engines under agmsgd; these tests are about the engines an
+  # install runs itself, so the install keeps sync mode standalone, chosen.
+  printf 'standalone\n' > "$SK/run/sync-mode"; : > "$SK/run/sync-mode-chosen"
   local src="$BATS_TEST_TMPDIR/src"
   mkdir -p "$src"
   tar -C "$REPO_ROOT" --exclude=.git --exclude=node_modules --exclude=worktrees -cf - . | tar -C "$src" -xf -
@@ -1108,11 +1117,11 @@ EOS
   printf '{"install_id":"other","gen":1}\n' > "$SK/run/install-manifest.json"
   printf '1.7.1\n' > "$SK/VERSION"
   run env HOME="$FAKE_HOME" bash "$SK/scripts/daemon.sh" start
-  grep -qF "Repair it with: npx agmsg@latest install --update, then try again." <<<"$output"
+  grep -qF "Repair it with: npx -y agmsg@latest install --update, then try again." <<<"$output"
   refute grep -qF "agmsg@next" <<<"$output"
   printf '1.8.0-rc.1\n' > "$SK/VERSION"
   run env HOME="$FAKE_HOME" bash "$SK/scripts/daemon.sh" start
-  grep -qF "Repair it with: npx agmsg@next install --update, then try again." <<<"$output"
+  grep -qF "Repair it with: npx -y agmsg@1.8.0-rc.1 install --update, then try again." <<<"$output"
   # an operation that is alive: not a repair
   sleep 60 &
   local op=$!; track_bg "$op"
@@ -1322,4 +1331,18 @@ reap_unstub() {
   bg_reap_all
   refute bg_is_running_job "$job"
   refute bg_is_running_job "$short"
+}
+
+@test "a Codex config in a folder that cannot be written is left as it is, with one plain line" {
+  local dir="$BATS_TEST_TMPDIR/ro-codex" cfg
+  mkdir -p "$dir"
+  cfg="$dir/config.toml"
+  printf 'model = "x"\n' > "$cfg"
+  chmod 555 "$dir"
+  drop_stale_alone "$cfg" /old/path /fixture/skill/db
+  chmod 755 "$dir"
+  [ "$status" -eq 0 ]
+  grep -qF "Codex config is read-only here; writable_roots left as they are, so a sandboxed Codex here may not be able to write agmsg's folders ($cfg)" <<<"$output"
+  refute grep -qF "Read-only" <<<"$output"
+  [ "$(cat "$cfg")" = 'model = "x"' ]
 }
