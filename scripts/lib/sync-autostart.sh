@@ -45,6 +45,127 @@
 # and killing it could leave a half-made pidfile behind. What stops is the
 # WAITING. The session goes on and the line says a start is still in flight.
 
+# The recorded start (set_by "start:<pid>.<n>", written by a guarded `daemon.sh start`) is under
+# way only if that pid is alive AND its command line is `<shell> <this install's scripts/daemon.sh>
+# start ...`: after a reboot the same number can belong to anything. The path must be the whole
+# argument right after the shell (a similarly named script, another install whose path ends the same
+# way, or a process that only mentions the path does not count); the command line is read as text, so
+# a path with spaces works, and both sides are compared as physical directories. Where the command
+# line cannot be read (Git Bash has no `ps -o`) the answer is "not ours": the guarded start that
+# follows cannot double an owner.
+_agmsg_start_process_is_ours() {   # <set_by> <install root>
+  local pid="${1#start:}" cmd rest path want got
+  pid="${pid%%.*}"
+  case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  # -ww: a ps that is not on a terminal may cut the command to the terminal width.
+  cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null)" || return 1
+  cmd=" $cmd "
+  # <shell> <path>/scripts/daemon.sh start ...: the path is the whole argument after the shell.
+  rest="${cmd#*sh }"
+  case "$rest" in *"/scripts/daemon.sh start "*) ;; *) return 1 ;; esac
+  path="${rest%%/scripts/daemon.sh start *}"
+  # The same directory, whatever way each side spelled it (a symlinked skills directory).
+  want="$(cd -P -- "$2" 2>/dev/null && pwd -P)" || return 1
+  got="$(cd -P -- "$path" 2>/dev/null && pwd -P)" || return 1
+  [ "$got" = "$want" ]
+}
+
+# Under sync mode agmsgd starting the engines is agmsgd's job, and a down agmsgd is brought back
+# here. Returns 1 when this install is not in agmsgd mode (nothing done). Sets
+# AGMSG_AGMSGD_BRINGBACK_DONE=1 once it has looked, and AGMSG_AGMSGD_START_LAUNCHED=1 when it has
+# just launched a start, so the delivery section of the same session start does not say "not
+# running" about an agmsgd that is on its way up. Prints a line only for a failed earlier start
+# or when agmsgd is down and not started.
+agmsg_agmsgd_bring_back() {   # <remote.sh path>
+  local remote_sh="$1" _mode_file _mode=""
+  _mode_file="${remote_sh%/scripts/remote.sh}/run/sync-mode"
+  # Read with builtins: no head or tr process at session start.
+  if [ -f "$_mode_file" ]; then IFS= read -r _mode < "$_mode_file" || true; _mode="${_mode//[ $'\r']/}"; fi
+  [ "$_mode" = agmsgd ] || return 1
+  AGMSG_AGMSGD_BRINGBACK_DONE=1
+  AGMSG_AGMSGD_START_LAUNCHED=0
+  if ! declare -F agmsg_close_inherited_fds >/dev/null 2>&1; then
+    local _lib_dir="${BASH_SOURCE[0]%/*}"
+    [ -r "$_lib_dir/close-fds.sh" ] && . "$_lib_dir/close-fds.sh"
+  fi
+  if ! declare -F agmsg_daemon_read_state >/dev/null 2>&1; then
+    # shellcheck source=daemon-state.sh
+    . "${BASH_SOURCE[0]%/*}/daemon-state.sh"
+  fi
+  agmsg_daemon_read_state
+  # Test-only stand-in for the health this machine would read (a sandbox's "unchecked").
+  [ -z "${AGMSG_TEST_SESSION_DAEMON_HEALTH:-}" ] || AGMSGD_HEALTH="$AGMSG_TEST_SESSION_DAEMON_HEALTH"
+  # A state that cannot be read from here is not called down: no line, no start.
+  [ "${AGMSGD_HEALTH:-unknown}" != unchecked ] || return 0
+  local _root="${remote_sh%/scripts/remote.sh}"
+  if [ "${AGMSGD_HEALTH:-unknown}" = ready ]; then
+    # Up again: a record of an earlier failed start is stale now, so a later crash does not
+    # print "could not be started" before any new start has failed.
+    [ ! -f "$_root/run/down/agmsgd.json" ] || AGMSG_DOWN_NOTICE_ROOT="$_root" down_notice_clear agmsgd 2>/dev/null || true
+    return 0
+  fi
+  # agmsgd is confirmed down and not turned off (on, or never written on an agmsgd-mode
+  # install): bring it back, detached, without waiting, saying nothing when it works. The start
+  # is decided under the install operation lock: with ten sessions opening at once after a
+  # reboot the first one moves op_gen and the rest do nothing; an intent of off is never started.
+  # No login service is registered. A start that fails leaves the down notice that `daemon
+  # start` or this child records, and the next session start says so (below).
+  if [ "${AGMSGD_HEALTH:-}" = stopped ] && [ "${AGMSGD_DESIRED:-}" != off ] && [ -f "$_root/scripts/daemon.sh" ]; then
+    local _gen _flag _row _by _age _ostate _opid _oage _upd=0 _now _out
+    # An update is stopping and restarting agmsgd right now (the marker it writes, believed for
+    # two minutes like the "stopped while enabled" warning): the update's own restart starts it,
+    # and a start here would move op_gen under it. A killed update cannot hold this for good.
+    if [ -f "$_root/run/agmsgd-updating" ]; then
+      IFS= read -r _upd < "$_root/run/agmsgd-updating" || _upd=0
+      case "$_upd" in ''|*[!0-9]*) _upd=0 ;; esac
+      _now="$(date +%s)" || _now=0
+      if [ "$_upd" -gt 0 ] && [ "$_now" -gt 0 ] && [ "$((_now - _upd))" -ge 0 ] && [ "$((_now - _upd))" -lt 120 ]; then return 0; fi
+    fi
+    # One read: the generation, who wrote the intent last and how many seconds ago. A start by
+    # `daemon start` less than 30 s ago is under way even if the owner has not claimed yet, so a
+    # session opening in that gap does not start a second one -- but only while that start's
+    # process is alive and really is this install's daemon.sh (see _agmsg_start_process_is_ours).
+    _row="$(sqlite3 -readonly -cmd '.timeout 100' -separator ' ' "$_root/run/install.db" "SELECT i.op_gen, COALESCE(i.set_by,'-'), COALESCE(CAST(strftime('%s','now') - strftime('%s', i.set_at) AS INTEGER), 9999), o.state, COALESCE(o.executor_pid,0), COALESCE(CAST(strftime('%s','now') - strftime('%s', o.started_at) AS INTEGER), 9999) FROM daemon_intent i CROSS JOIN daemon_owner o;" 2>/dev/null)" || _row=""
+    read -r _gen _by _age _ostate _opid _oage <<< "$_row"
+    case "$_gen" in ''|*[!0-9]*) _gen="" ;; esac
+    case "$_age" in ''|*[!0-9]*) _age=9999 ;; esac
+    if [ "${_by%%:*}" = start ] && [ "$_age" -lt 30 ] && _agmsg_start_process_is_ours "$_by" "$_root"; then _gen=""; fi
+    # A start or stop under way is left alone only while it is young AND its executor is alive
+    # (a record a reboot or a kill left behind is neither, and goes to the guarded start).
+    case "$_ostate" in
+      starting|stopping)
+        case "$_opid:$_oage" in
+          *[!0-9:]*|0:*|1:*|:*) ;;
+          *) if [ "${_oage:-9999}" -lt 60 ] && kill -0 "$_opid" 2>/dev/null; then return 0; fi ;;
+        esac ;;
+    esac
+    if [ -n "$_gen" ]; then
+      if [ "${AGMSGD_DESIRED:-}" = on ]; then _flag=--only-if-op-gen; else _flag=--unless-off-at-op-gen; fi
+      (
+        agmsg_close_inherited_fds
+        _out="$(bash "$_root/scripts/daemon.sh" start "$_flag" "$_gen" </dev/null 2>&1)" || {
+          # An install or update holding the operation lock (or a lock another command holds for
+          # a moment) is not a failed start: nothing is recorded, the update starts agmsgd itself.
+          case "$_out" in
+            *"install or update is running"*|*"could not acquire the install operation lock"*) ;;
+            *) [ -f "$_root/run/down/agmsgd.json" ] ||
+                 AGMSG_DOWN_NOTICE_ROOT="$_root" down_notice_set agmsgd down "agmsgd could not be started at session start" \
+                   "$(agmsg_shq "$_root/scripts/agmsg") daemon start" 2>/dev/null || true ;;
+          esac
+        }
+      ) </dev/null >/dev/null 2>&1 3>&- 4>&- &
+      disown 2>/dev/null || true
+      AGMSG_AGMSGD_START_LAUNCHED=1
+    fi
+    # An earlier start that failed: say so once per session start, with the one command.
+    [ ! -f "$_root/run/down/agmsgd.json" ] || echo "agmsg: sync mode is agmsgd but agmsgd could not be started, so no team is syncing. Start it: bash $(printf '%q' "$_root/scripts/agmsg") daemon start"
+    return 0
+  fi
+  echo "agmsg: sync mode is agmsgd but agmsgd is not running, so no team is syncing. Start it: agmsg daemon start"
+  return 0
+}
+
 # Usage: agmsg_sync_autostart <remote.sh path> <team>...
 #
 # Prints, at most, one block: the teams whose engines this call started, and the
@@ -63,48 +184,13 @@ agmsg_sync_autostart() {
   fi
   [ -x "$remote_sh" ] || return 0
   [ $# -gt 0 ] || return 0
-  # Under agmsgd mode starting engines is agmsgd's job (and `sync stop` there is respected):
-  # this starts no engine. When agmsgd itself is known stopped while its intent is on (a
-  # restart on a machine where it is not a registered service), it starts agmsgd: one detached
-  # `agmsg daemon start`, not waited for. Otherwise it spawns nothing and only says so when
-  # agmsgd is not running, so a session never opens on silently dead sync. A state that
-  # cannot be read from here (unchecked) is not called down.
+  # Under agmsgd mode starting is agmsgd's job (and `sync stop` there is respected); a down
+  # agmsgd is brought back by agmsg_agmsgd_bring_back, which session-start.sh has already run
+  # before the delivery section (it is not run twice).
   local _mode_file="${remote_sh%/scripts/remote.sh}/run/sync-mode" _mode=""
-  # Read with builtins: no head or tr process at session start.
   if [ -f "$_mode_file" ]; then IFS= read -r _mode < "$_mode_file" || true; _mode="${_mode//[ $'\r']/}"; fi
   if [ "$_mode" = agmsgd ]; then
-    if ! declare -F agmsg_daemon_read_state >/dev/null 2>&1; then
-      # shellcheck source=daemon-state.sh
-      . "${BASH_SOURCE[0]%/*}/daemon-state.sh"
-    fi
-    agmsg_daemon_read_state
-    # Test-only stand-in for the health this machine would read (a sandbox's "unchecked").
-    [ -z "${AGMSG_TEST_SESSION_DAEMON_HEALTH:-}" ] || AGMSGD_HEALTH="$AGMSG_TEST_SESSION_DAEMON_HEALTH"
-    [ "${AGMSGD_HEALTH:-unknown}" != unchecked ] || return 0
-    if [ "${AGMSGD_HEALTH:-unknown}" != ready ]; then
-      # Turned on here but down (a restart on a machine where agmsgd is not a registered
-      # service): start it for this session, the way an earlier agmsg started each engine here,
-      # so sync resumes when an agent turns up. Only when it was turned on: never turned on, or
-      # turned off on purpose (agmsg daemon stop or disable), keeps the line below.
-      # Detached and not waited for: the start takes longer than a session may wait, and
-      # `agmsg daemon start` itself refuses a second start while one is running.
-      local _agmsg_cmd="${remote_sh%/remote.sh}/agmsg" _hint="${remote_sh%/scripts/remote.sh}/run/agmsgd-enable-hint-shown"
-      if [ "${AGMSGD_HEALTH:-unknown}" != stopped ] || [ "${AGMSGD_DESIRED:-unknown}" != on ] || [ ! -f "$_agmsg_cmd" ]; then
-        echo "agmsg: sync mode is agmsgd but agmsgd is not running, so no team is syncing. Start it: agmsg daemon start"
-        return 0
-      fi
-      if [ -n "${AGMSG_TEST_SESSION_DAEMON_START:-}" ]; then
-        ( agmsg_close_inherited_fds; bash "$AGMSG_TEST_SESSION_DAEMON_START" ) </dev/null >/dev/null 2>&1 3>&- 4>&- &
-      else
-        ( agmsg_close_inherited_fds; bash "$_agmsg_cmd" daemon start ) </dev/null >/dev/null 2>&1 3>&- 4>&- &
-      fi
-      echo "agmsg: agmsgd was not running; it is being started now, and sync resumes in a moment (if it does not, agmsg daemon status says why)."
-      # How to keep it across a restart, once per install: after that the start line alone.
-      if [ ! -e "$_hint" ]; then
-        echo "agmsg: to keep agmsgd running after a restart without an agent opening: agmsg daemon enable"
-        : > "$_hint" 2>/dev/null || true
-      fi
-    fi
+    [ "${AGMSG_AGMSGD_BRINGBACK_DONE:-0}" = 1 ] || agmsg_agmsgd_bring_back "$remote_sh"
     return 0
   fi
   if ! declare -F _agmsg_dir_take >/dev/null 2>&1; then

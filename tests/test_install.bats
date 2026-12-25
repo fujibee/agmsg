@@ -912,26 +912,45 @@ EOF
   [ "$(cat "$fake/seen-state")" = none ]
 }
 
-@test "agmsg_install_restart_daemon: a start that was not ready in time is tried once more, and a second success leaves no down record" {
-  local fns fake="$FAKE_HOME/fake-skill-slow"
-  mkdir -p "$fake/run" "$fake/scripts"
-  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',9); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
-  fns="$(_install_fns)"
+# A stand-in for daemon.sh start that moves the intent the way the real one does: a guarded start
+# writes op_gen + 1 and its own set_by only while the intent is still "on" at the generation it was
+# given, and says it was skipped otherwise. Arguments: the fake skill dir, what the first start does
+# and what a later one does ("timeout": applies, then does not become ready; "ok": applies, runs),
+# and optional SQL run after a first start that timed out (a stop or another start in between).
+_guarded_start_stub() {
+  local fake="$1" first="$2" later="$3" between="${4:-}"
   cat > "$fake/scripts/daemon.sh" <<EOF
 #!/usr/bin/env bash
 n=0; [ -f "$fake/tries" ] && n="\$(cat "$fake/tries")"
 n=\$((n + 1)); printf '%s\n' "\$n" > "$fake/tries"
-if [ "\$n" = 1 ]; then
+gen="\${3:-}"
+applied="\$(sqlite3 "$fake/run/install.db" "UPDATE daemon_intent SET op_gen = op_gen + 1, set_by = 'start:'||\$n||'.1' WHERE desired = 'on' AND op_gen = \$gen; SELECT changes();")"
+if [ "\$applied" != 1 ]; then
+  echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
+  exit 0
+fi
+if [ "\$n" = 1 ]; then outcome="$first"; else outcome="$later"; fi
+if [ "\$outcome" = timeout ]; then
   echo "agmsg daemon start: did not become ready in time -- check 'agmsg daemon status'" >&2
+  [ -z "$between" ] || sqlite3 "$fake/run/install.db" "$between"
   exit 1
 fi
 echo "agmsg daemon start: running"
 EOF
   chmod +x "$fake/scripts/daemon.sh"
+}
+
+@test "agmsg_install_restart_daemon: a start that was not ready in time is tried once more at the generation it wrote, and a second success leaves no down record" {
+  local fns fake="$FAKE_HOME/fake-skill-slow"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',9,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout ok
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
   [ "$status" -eq 0 ]
   [ "$(cat "$fake/tries")" = 2 ]
   [ "${output#*trying once more}" != "$output" ]
+  [ "${output#*agmsg daemon start: running}" != "$output" ]
   [ "${output#*did not start after the update}" = "$output" ]
   [ ! -f "$fake/run/down/agmsgd.json" ]
 }
@@ -939,19 +958,36 @@ EOF
 @test "agmsg_install_restart_daemon: a start that is never ready is tried twice and then recorded down with the recovery command" {
   local fns fake="$FAKE_HOME/fake-skill-never"
   mkdir -p "$fake/run" "$fake/scripts"
-  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',2); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',2,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
   fns="$(_install_fns)"
-  cat > "$fake/scripts/daemon.sh" <<EOF
-#!/usr/bin/env bash
-n=0; [ -f "$fake/tries" ] && n="\$(cat "$fake/tries")"
-printf '%s\n' "\$((n + 1))" > "$fake/tries"
-echo "agmsg daemon start: did not become ready in time -- check 'agmsg daemon status'" >&2
-exit 1
-EOF
-  chmod +x "$fake/scripts/daemon.sh"
+  _guarded_start_stub "$fake" timeout timeout
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
   [ "$(cat "$fake/tries")" = 2 ]
   [ "${output#*agmsgd did not start after the update; run:}" != "$output" ]
+}
+
+@test "agmsg_install_restart_daemon: a stop made while the first start waited is not undone, and the failure is still recorded" {
+  local fns fake="$FAKE_HOME/fake-skill-stopped-between"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',4,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout ok "UPDATE daemon_intent SET desired='off', op_gen=op_gen+1, set_by='stop';"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$(cat "$fake/tries")" = 1 ]
+  [ "$(sqlite3 "$fake/run/install.db" "SELECT desired FROM daemon_intent;")" = off ]
+  [ "${output#*not trying again}" != "$output" ]
+  [ "${output#*agmsgd did not start after the update; run:}" != "$output" ]
+}
+
+@test "agmsg_install_restart_daemon: another start made while the first waited is not repeated over" {
+  local fns fake="$FAKE_HOME/fake-skill-started-between"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT, set_by TEXT); INSERT INTO daemon_intent VALUES('on',6,'enable'); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  _guarded_start_stub "$fake" timeout ok "UPDATE daemon_intent SET op_gen=op_gen+1, set_by='start:other.9';"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$(cat "$fake/tries")" = 1 ]
+  [ "${output#*not trying again}" != "$output" ]
 }
 
 @test "agmsg_install_restart_daemon: a permanent failure (no usable Node) is NOT retried" {
@@ -993,6 +1029,109 @@ EOF
   chmod +x "$fake/scripts/daemon.sh"
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
   [ "$status" -eq 0 ]
+  [ -f "$fake/run/down/agmsgd.json" ]
+}
+
+# An agmsgd that ran while the intent was not on (no row, or an empty value) is stopped by the update
+# and has to come back with it (the row exists with desired NULL, as the schema makes it); only an explicit off keeps it down. The stub daemon.sh records its argv.
+_stopped_by_update_fixture() {   # <dir> <owner state> <intent insert sql, or empty>
+  local fake="$1"
+  mkdir -p "$fake/run" "$fake/scripts/lib"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); CREATE TABLE daemon_owner(state TEXT, socket TEXT, executor_pid INT); INSERT INTO daemon_owner VALUES('$2','',99999999); ${3:-INSERT INTO daemon_intent VALUES(NULL,0);}"
+  cp "$REPO_ROOT/scripts/lib/down-notice.sh" "$fake/scripts/lib/down-notice.sh"
+}
+_stopped_by_update_daemon_stub() {   # <dir> <exit code>
+  {
+    echo '#!/usr/bin/env bash'
+    echo "printf '%s\\n' \"\$*\" >>\"$1/argv-log\""
+    if [ "$2" = 0 ]; then echo 'echo "agmsg daemon start: running"'; else echo 'echo "agmsg daemon start: no usable Node found" >&2'; fi
+    echo "exit $2"
+  } > "$1/scripts/daemon.sh"
+  chmod +x "$1/scripts/daemon.sh"
+}
+
+@test "update restart: an agmsgd that was running with an empty intent is stopped by the update and started again, without the op_gen guard" {
+  local fns fake="$FAKE_HOME/sbu1"
+  _stopped_by_update_fixture "$fake" ready
+  _stopped_by_update_daemon_stub "$fake" 0
+  fns="$(_install_fns)"
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  grep -Fq "agmsgd stopped before the update" <<<"$output"
+  grep -Fq "agmsgd was running before the update; starting the updated version" <<<"$output"
+  [ "$(cat "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "update restart: a second stop call in the same update (the state move calls it first) does not forget that agmsgd was stopped" {
+  local fns fake="$FAKE_HOME/sbu1b"
+  _stopped_by_update_fixture "$fake" ready
+  _stopped_by_update_daemon_stub "$fake" 0
+  fns="$(_install_fns)"
+  run bash -c 'set -u; source "$1"; AGMSG_DAEMON_STOPPED_BY_UPDATE=0; agmsg_install_stop_daemon "$2"; sqlite3 "$2/run/install.db" "UPDATE daemon_owner SET state='"'"'none'"'"'"; agmsg_install_stop_daemon "$2"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
+}
+
+@test "update restart: an agmsgd turned off stays off, whether it was running when the update began or not" {
+  local fns fake="$FAKE_HOME/sbu2"
+  fns="$(_install_fns)"
+  # not running, intent off: never stopped, never started
+  _stopped_by_update_fixture "$fake" none "INSERT INTO daemon_intent VALUES('off',4);"
+  _stopped_by_update_daemon_stub "$fake" 0
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ ! -f "$fake/argv-log" ]
+  # running when the update began, intent already off: stopped by the update, still not started
+  fake="$FAKE_HOME/sbu2b"
+  _stopped_by_update_fixture "$fake" ready "INSERT INTO daemon_intent VALUES('off',4);"
+  _stopped_by_update_daemon_stub "$fake" 0
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  [ ! -f "$fake/argv-log" ]
+}
+
+@test "update restart: the lock-contention retry of that start carries the same condition (a stop between the two attempts is then not undone)" {
+  local fns fake="$FAKE_HOME/sbu3"
+  _stopped_by_update_fixture "$fake" ready
+  cat > "$fake/scripts/daemon.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$fake/argv-log"
+if [ "\$(wc -l < "$fake/argv-log" | tr -d ' ')" = 1 ]; then
+  echo "agmsg daemon: could not acquire the install operation lock (another agmsg install or daemon command holds it). Nothing was changed; try again in a moment." >&2
+  exit 1
+fi
+echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
+exit 0
+STUB
+  chmod +x "$fake/scripts/daemon.sh"
+  fns="$(_install_fns)"
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  [ "$(grep -c . "$fake/argv-log")" = 2 ]
+  [ "$(sort -u "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
+  # the second attempt was skipped by the daemon: nothing recorded as failed
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "update restart: a failed start of an agmsgd the update stopped prints the one command and records the down notice" {
+  local fns fake="$FAKE_HOME/sbu4 with space"
+  _stopped_by_update_fixture "$fake" ready
+  _stopped_by_update_daemon_stub "$fake" 1
+  fns="$(_install_fns)"
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  grep -Fq "agmsgd did not start after the update; run: bash " <<<"$output"
+  grep -Fq 'sbu4\ with\ space/scripts/agmsg' <<<"$output"
+  [ "$(grep -c . "$fake/argv-log")" = 1 ]
   [ -f "$fake/run/down/agmsgd.json" ]
 }
 
@@ -1543,6 +1682,29 @@ _connect_testteam_for_handover() {
   grep -Fq 'testteam: stays under your own systemd unit agmsg-remote-sync-testteam.service (not touched)' <<<"$output"
   refute grep -Eq 'disable|stop' "$SK/systemctl.log"
   [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+@test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ -f "$BATS_TEST_TMPDIR/started" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+  [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
+}
+
+@test "install --update: an agmsgd turned off on purpose is not started, and the install stays standalone with one line" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  sqlite3 "$SK/run/install.db" "UPDATE daemon_intent SET desired = 'off';"
+  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ ! -f "$BATS_TEST_TMPDIR/started" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
+  [ "$(printf '%s\n' "$output" | grep -c 'turned off on purpose')" -eq 1 ]
 }
 
 @test "install --update: a standalone chosen on purpose stays, and the line says how to change it" {
@@ -2163,30 +2325,6 @@ _markers_of() {   # <skill dir> -> "<bash reader>|<node reader>"
   [ ! -e "$SK/run/install-terminal" ]
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal tmux
   grep -q "could not record 'tmux'" <<<"$output"
-}
-
-@test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {
-  _connect_testteam_for_handover
-  printf 'standalone\n' > "$SK/run/sync-mode"
-  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
-  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
-  [ "$status" -eq 0 ]
-  [ -f "$BATS_TEST_TMPDIR/started" ]
-  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
-  [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
-}
-
-@test "install --update: an agmsgd turned off on purpose is not started, and the install stays standalone with one line" {
-  _connect_testteam_for_handover
-  printf 'standalone\n' > "$SK/run/sync-mode"
-  sqlite3 "$SK/run/install.db" "UPDATE daemon_intent SET desired = 'off';"
-  printf '#!/usr/bin/env bash\n: > "%s/started"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/start.sh"
-  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
-  [ "$status" -eq 0 ]
-  [ ! -f "$BATS_TEST_TMPDIR/started" ]
-  [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
-  grep -Fq 'turned off on purpose' <<<"$output"
-  [ "$(printf '%s\n' "$output" | grep -c 'turned off on purpose')" -eq 1 ]
 }
 
 # #1387: reproduces the exact shape that leaked a real fake-node engine for
