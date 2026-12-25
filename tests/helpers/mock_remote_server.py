@@ -76,7 +76,7 @@ DATA_PLANE_URL = os.environ.get("MOCK_DATA_PLANE_URL", "")
 # response for an unknown path) on everything else. Empty is the single-origin
 # fixture, answering every route, unchanged.
 ROLE = os.environ.get("MOCK_ROLE", "")
-API_ROLE_PREFIXES = ("/v1/health", "/v1/device/", "/approve", "/v1/token", "/v1/devices", "/_test/")
+API_ROLE_PREFIXES = ("/v1/health", "/v1/device/", "/approve", "/v1/token", "/v1/devices", "/v1/account/", "/_test/")
 SYNC_ROLE_PREFIXES = ("/v1/health", "/v1/connect", "/v1/teams", "/v1/messages", "/v1/members",
                       "/v1/read-state", "/v1/roster-snapshot", "/v1/token", "/v1/keys",
                       "/v1/capabilities", "/_test/")
@@ -575,7 +575,14 @@ class Handler(BaseHTTPRequestHandler):
         if not ROLE:
             return False
         prefixes = API_ROLE_PREFIXES if ROLE == "api" else SYNC_ROLE_PREFIXES
-        if self.path.startswith(prefixes):
+        # A team's device list (GET /v1/teams/<id>/devices) is the api host's, with the account key,
+        # although it sits under the data plane's /v1/teams prefix: the api role answers it and the
+        # sync role does not.
+        is_device_list = self.path.startswith("/v1/teams/") and self.path.endswith("/devices")
+        if is_device_list:
+            if ROLE == "api":
+                return False
+        elif self.path.startswith(prefixes):
             return False
         self._send_raw(404, json.dumps({"protocol_version": 1, "error": {"code": "not_found"}}), protocol=None)
         return True
