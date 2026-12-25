@@ -549,6 +549,18 @@ _remote_team_header_lines() {
   return 0
 }
 
+# _remote_team_mode_of <cfg-file> -> the team_mode already stored on THIS binding (own/default),
+# or empty when it has none (a connect made before this header existed, a server with no opinion
+# on it, or no binding at all). This is what every caller outside cmd_connect must use: the
+# connect-scoped _REMOTE_CONNECT_TEAM_MODE above is empty once connect has returned, so a shell
+# command that reuses an existing binding (reapprove, set-endpoint, escrow-sync, epoch publish)
+# has to read the value back from where connect wrote it, not from that now-empty global.
+_remote_team_mode_of() {
+  local mode
+  mode="$(_remote_read_config_field "$1" '$.remote_binding.team_mode' 2>/dev/null)" || mode=""
+  case "$mode" in own|default) printf '%s' "$mode" ;; esac
+}
+
 # _remote_curl_path <path> — render <path> for embedding INSIDE a curl -K config
 # file. On Windows/Git Bash, MSYS translates POSIX paths to Windows form only for
 # a native binary's argv, NOT for paths read from a config file's contents, so an
@@ -1380,9 +1392,10 @@ _remote_escrow_local_epoch() {
 # same key already held there is fine; another key is a stop.
 _remote_escrow_publish_epoch() {
   local team="$1" cfg="$2" origin="${3%/}" address="${4%/}" remote_team_id="$5" \
-    local_epoch server_epoch next
+    local_epoch server_epoch next team_mode
+  team_mode="$(_remote_team_mode_of "$cfg")"
   local_epoch="$(_remote_escrow_local_epoch "$team")" || return 1
-  server_epoch="$(_remote_escrow_server_epoch "$address" "$remote_team_id")" || {
+  server_epoch="$(_remote_escrow_server_epoch "$address" "$remote_team_id" "$team_mode")" || {
     echo "agmsg: could not ask the server which team key epochs it holds; nothing was sent." >&2; return 1; }
   next=$((server_epoch + 1))
   if [ "$next" -gt "$local_epoch" ]; then next="$local_epoch"; fi
@@ -1430,7 +1443,8 @@ _remote_escrow_refusal() {
 # Sends one epoch from this machine's chain; 0 when the server took it or already
 # held the same key.
 _remote_escrow_send_epoch() {
-  local team="$1" address="${2%/}" remote_team_id="$3" epoch="$4" body out code doc got_key got_recipient key_id recipient meta
+  local team="$1" address="${2%/}" remote_team_id="$3" epoch="$4" body out code doc got_key got_recipient key_id recipient meta team_mode
+  team_mode="$(_remote_team_mode_of "$(_remote_team_config "$team")")"
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
   chmod 600 "$body"
@@ -1443,7 +1457,7 @@ _remote_escrow_send_epoch() {
     rm -f "$body" "$out"; echo "agmsg: could not read the team key's public half; nothing was sent." >&2; return 1; }
   key_id="$(_remote_device_field "$meta" '$.key_id')"
   recipient="$(_remote_device_field "$meta" '$.recipient')"
-  code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id")" || code="000"
+  code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id" "$team_mode")" || code="000"
   # A v2 registration the server refuses for a reason that one more look can settle is sent once more
   # per reason, with nothing shown: the team's device list moved (seal to the list as it is now), or
   # the server holds more epochs than this machine's copy (fetch this machine's own bundle, import
@@ -1464,7 +1478,7 @@ _remote_escrow_send_epoch() {
     fi
     ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
       rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
-    code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id")" || code="000"
+    code="$(_remote_http_json_call_retrying POST "$address/v1/keys/epochs" "$body" "$out" "$remote_team_id" "$team_mode")" || code="000"
   done
   if [ "$code" = "409" ]; then
     case "$(_remote_escrow_refusal "$out")" in
@@ -1527,7 +1541,7 @@ _remote_escrow_note_wait() {
   _REMOTE_ESCROW_RETRY_AFTER="$wait"
 }
 
-# _remote_escrow_server_epoch <address> <remote-team-id>
+# _remote_escrow_server_epoch <address> <remote-team-id> [team-mode]
 # Prints how many epochs the server holds for the team (0 when none).
 # Returns 1 when the server could not be asked.
 _remote_escrow_server_epoch() {
@@ -1539,10 +1553,10 @@ _remote_escrow_server_epoch() {
 # must keep what the query learned (the server's wait after a 429) can run it in its own shell.
 _REMOTE_ESCROW_EPOCH=""
 _remote_escrow_query_epoch() {
-  local resp code last
+  local resp code last team_mode="${3:-}"
   _REMOTE_ESCROW_EPOCH=""
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
-  code="$(_remote_http_get_json_retrying "${1%/}/v1/keys/bundle" "$2" "$resp")" || code="000"
+  code="$(_remote_http_get_json_retrying "${1%/}/v1/keys/bundle" "$2" "$resp" "$team_mode")" || code="000"
   if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then rm -f "$resp"; _REMOTE_ESCROW_EPOCH=0; return 0; fi
   if [ "$code" != "200" ]; then _remote_escrow_note_wait "$code" "$resp"; rm -f "$resp"; return 1; fi
   last="$(_remote_device_field "$(cat "$resp")" '$.epochs[#-1]')"
@@ -1561,12 +1575,13 @@ _remote_escrow_query_epoch() {
 _REMOTE_ESCROW_NO_KEY=0
 _remote_escrow_open_bundle() {
   local team="$1" origin="${2%/}" address="${3%/}" remote_team_id="$4" out_file="$5" \
-    identity_file resp code rc=0
+    identity_file resp code rc=0 team_mode
   _REMOTE_ESCROW_NO_KEY=0
   _remote_escrow_ensure_device_key || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
+  team_mode="$(_remote_team_mode_of "$(_remote_team_config "$team")")"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
-  code="$(_remote_http_get_json_retrying "$address/v1/keys/bundle" "$remote_team_id" "$resp")" || code="000"
+  code="$(_remote_http_get_json_retrying "$address/v1/keys/bundle" "$remote_team_id" "$resp" "$team_mode")" || code="000"
   if [ "$code" != "200" ]; then
     if [ "$code" = "409" ] && grep -q 'no_team_key' "$resp" 2>/dev/null; then
       # pull says this in its own words, as the next step rather than an error
@@ -1909,7 +1924,7 @@ _remote_device_data_plane_adopt() {
   return 1
 }
 
-# _remote_device_reuse_probe <device-origin> <team-id> -> 0 when this install already holds a
+# _remote_device_reuse_probe <device-origin> <team-id> [<team-endpoint> [<team-mode>]] -> 0 when this install already holds a
 # live device at that origin and the team answers a read with its token (one machine, one
 # approval: an approved device reaches every team of its organization, on agmsg cloud and on the
 # reference server alike), with _REMOTE_REUSE_DATA_ORIGIN set to the origin that answered. 2 when
@@ -1917,7 +1932,7 @@ _remote_device_data_plane_adopt() {
 # other answer): the caller asks for an approval as before. One read, once per command.
 _REMOTE_REUSE_DATA_ORIGIN=""
 _remote_device_reuse_probe() {
-  local origin="${1%/}" team_id="$2" team_endpoint="${3:-}" data out code
+  local origin="${1%/}" team_id="$2" team_endpoint="${3:-}" team_mode="${4:-}" data out code
   _REMOTE_REUSE_DATA_ORIGIN=""
   [ -n "$team_id" ] || return 1
   _remote_has_device "$origin" || return 1
@@ -1926,7 +1941,7 @@ _remote_device_reuse_probe() {
   # device origin for data is the last resort: on a split server it answers 404 for every team.
   data="$(_remote_endpoint_origin "${REMOTE_DEVICE_DATA_PLANE_NOW:-${team_endpoint:-$origin}}")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-reuse-probe.XXXXXX")" || return 1
-  code="$(_remote_http_get_json_retrying "$data/v1/members" "$team_id" "$out" 2>/dev/null)" || code="000"
+  code="$(_remote_http_get_json_retrying "$data/v1/members" "$team_id" "$out" "$team_mode" 2>/dev/null)" || code="000"
   if [ "$code" = "200" ]; then
     rm -f "$out"
     _REMOTE_REUSE_DATA_ORIGIN="$data"
@@ -2323,12 +2338,18 @@ _remote_adopt_registration() {
     on_instance_change="${8:-refuse}" device_endpoint="${9:-}"
   local caps_file members_file http_code remote_team_name local_team_name \
     local_ids remote_ids cfg_escaped members_escaped \
-    fetched_server_instance declared_cipher
+    fetched_server_instance declared_cipher team_mode
   caps_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-caps.XXXXXX")"
   members_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-members.XXXXXX")"
   trap 'rm -f "$caps_file" "$members_file"' EXIT INT TERM
+  # Read from the cfg being adopted into, not derived here: when this is cmd_connect's own
+  # first-ever adopt, that cfg has no team_mode yet and this is empty, so the request falls
+  # back to _REMOTE_CONNECT_TEAM_MODE the same as every other request this connect sends (see
+  # _remote_team_header_lines). When this runs outside a connect (set-endpoint, on an already
+  # bound team), _REMOTE_CONNECT_TEAM_MODE is empty and this is the only source of the value.
+  team_mode="$(_remote_team_mode_of "$cfg")"
 
-  http_code="$(_remote_http_get_json_retrying "$endpoint/v1/capabilities" "$team_id" "$caps_file")"
+  http_code="$(_remote_http_get_json_retrying "$endpoint/v1/capabilities" "$team_id" "$caps_file" "$team_mode")"
   if [ "$http_code" != "200" ]; then
     echo "agmsg: '$(_remote_endpoint_display "$endpoint")' holds a registration for team '$team' but its capabilities could not be read (HTTP $http_code); cannot confirm the registration is this team's." >&2
     rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
@@ -2383,7 +2404,7 @@ _remote_adopt_registration() {
     echo "agmsg: '$(_remote_endpoint_display "$endpoint")' registered team_id $team_id under the name '$remote_team_name'; this team is '$local_team_name'. The team id matches, so continuing." >&2
   fi
 
-  http_code="$(_remote_http_get_json_retrying "$endpoint/v1/members" "$team_id" "$members_file")"
+  http_code="$(_remote_http_get_json_retrying "$endpoint/v1/members" "$team_id" "$members_file" "$team_mode")"
   if [ "$http_code" != "200" ]; then
     echo "agmsg: '$(_remote_endpoint_display "$endpoint")' holds a registration for team '$team' but its roster could not be read (HTTP $http_code); cannot confirm the registration is this team's." >&2
     rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
@@ -3287,7 +3308,7 @@ cmd_escrow_sync() {
     local_epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
     case "$local_epoch" in ''|*[!0-9]*) echo "agmsg: this machine's key state is not readable; the paused messages are kept." >&2; exit 1 ;; esac
     local_epoch=$((local_epoch + 1))
-    _remote_escrow_query_epoch "$endpoint" "$remote_team_id" || {
+    _remote_escrow_query_epoch "$endpoint" "$remote_team_id" "$(_remote_team_mode_of "$cfg")" || {
       _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; exit 1; }
     server_epoch="$_REMOTE_ESCROW_EPOCH"
     # The server was never given a key for this team: it keeps its own key
@@ -3305,7 +3326,7 @@ cmd_escrow_sync() {
   fi
   # A team that holds its own key (the server was never given epoch 1) has no
   # copy to keep in step, and nothing is sent for it.
-  _remote_escrow_query_epoch "$endpoint" "$remote_team_id" || {
+  _remote_escrow_query_epoch "$endpoint" "$remote_team_id" "$(_remote_team_mode_of "$cfg")" || {
     _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; nothing was sent and this will be tried again." >&2; exit 1; }
   server_epoch="$_REMOTE_ESCROW_EPOCH"
   [ "$server_epoch" -gt 0 ] || exit 0
@@ -8098,13 +8119,13 @@ _remote_reapprove_all() {
   echo "Every team that needed it is approved again ($n)."
 }
 
-# _remote_reapprove_team_present <data-origin> <team-id> -> 1 only when the server says the team is
+# _remote_reapprove_team_present <data-origin> <team-id> [<team-mode>] -> 1 only when the server says the team is
 # not there for this machine (404 not_found or 403 other_tenant on its member list); any other
 # answer, a failure to ask included, is 0, so a passing outage never reads as a deleted team.
 _remote_reapprove_team_present() {
-  local resp code rc=0
+  local resp code rc=0 team_mode="${3:-}"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-team.XXXXXX")"
-  code="$(_remote_http_get_json_retrying "${1%/}/v1/members" "$2" "$resp" 2>/dev/null)" || code="000"
+  code="$(_remote_http_get_json_retrying "${1%/}/v1/members" "$2" "$resp" "$team_mode" 2>/dev/null)" || code="000"
   if { [ "$code" = 404 ] && grep -q 'not_found' "$resp" 2>/dev/null; } ||
      { [ "$code" = 403 ] && grep -q 'other_tenant' "$resp" 2>/dev/null; }; then
     rc=1
@@ -8122,15 +8143,16 @@ _remote_reapprove_team_present() {
 # reach (404 not_found, 403 other_tenant) needs an approval too; reapprove says why first.
 _REMOTE_ALL_CHECK=""
 _remote_reapprove_all_check() {
-  local cfgf="$1" endpoint="$2" team_id data resp code err refusal state
+  local cfgf="$1" endpoint="$2" team_id data resp code err refusal state team_mode
   _REMOTE_ALL_CHECK="unknown:no team id on record"
   team_id="$(_remote_read_config_field "$cfgf" '$.remote_binding.remote_team_id')"
   case "$team_id" in ''|null) return 0 ;; esac
+  team_mode="$(_remote_team_mode_of "$cfgf")"
   data="$(_remote_endpoint_origin "$endpoint")"
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all.XXXXXX")"
   err="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all-err.XXXXXX")"
   refusal="$(mktemp "${TMPDIR:-/tmp}/agmsg-reapprove-all-refusal.XXXXXX")"
-  code="$(_REMOTE_AUTH_REFUSAL_FILE="$refusal" _remote_http_get_json_retrying "$data/v1/members" "$team_id" "$resp" 2>"$err")" || code="000"
+  code="$(_REMOTE_AUTH_REFUSAL_FILE="$refusal" _remote_http_get_json_retrying "$data/v1/members" "$team_id" "$resp" "$team_mode" 2>"$err")" || code="000"
   if [ "$code" = 200 ]; then rm -f "$resp" "$err" "$refusal"; _REMOTE_ALL_CHECK=ok; return 0; fi
   # Only a refusal of this read's credential, returned by the token module just now, marks the team:
   # a refusal recorded earlier, an unreachable or failing token exchange, an outage, a 5xx or a 429
@@ -8220,7 +8242,7 @@ cmd_reapprove() {
   reuse_rc=1
   if [ -z "${REMOTE_DEVICE_MACHINE_NAME:-}" ] && [ "$REMOTE_DEVICE_AGENT_NAME_SET" -eq 0 ]; then
     reuse_rc=0
-    _remote_device_reuse_probe "$origin" "$team_id" "$endpoint" || reuse_rc=$?
+    _remote_device_reuse_probe "$origin" "$team_id" "$endpoint" "$(_remote_team_mode_of "$cfg")" || reuse_rc=$?
   fi
   if [ "$reuse_rc" -eq 0 ]; then
     local reuse_device_endpoint=""
@@ -8286,7 +8308,7 @@ cmd_reapprove() {
   fi
   # The approval stands for the machine; whether the team is still there is asked now, with the new
   # credential, so a team the server no longer has is said plainly instead of "approved again".
-  if [ -n "$team_id" ] && ! _remote_reapprove_team_present "$new_endpoint" "$team_id"; then
+  if [ -n "$team_id" ] && ! _remote_reapprove_team_present "$new_endpoint" "$team_id" "$(_remote_team_mode_of "$cfg")"; then
     echo "agmsg: this machine is approved again on $origin, but team '$team' no longer exists on the server (it may have been removed by an organization reset), so it cannot sync. Its messages stay on this machine, and its binding was left as it was. Connect a new team (remote.sh connect --endpoint $(_remote_endpoint_display "$origin") <new-team>) or pull another (remote.sh pull --endpoint $(_remote_endpoint_display "$origin") <team>)." >&2
     exit 1
   fi

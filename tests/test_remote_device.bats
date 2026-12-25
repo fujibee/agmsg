@@ -216,6 +216,35 @@ recorded_device_endpoint() {   # [team]
   stop_engine
 }
 
+@test "device reapprove --all: two teams bound to different Agmsg-Team-Mode values each send their OWN mode on /v1/members, not the other's and not the connect-scoped one (which is empty by now)" {
+  start_mock MOCK_FEATURES=device-approval,team-mode-header MOCK_DEVICE_ID_PER_APPROVAL=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/join.sh" second alice claude-code /tmp/project-teammode-b
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee second
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_binding.team_mode' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "default" ]
+  [ "$(jq -r '.remote_binding.team_mode' "$TEST_SKILL_DIR/teams/second/config.json")" = "own" ]
+  stop_engine
+  stop_engine_of second
+  local testteam_id second_id
+  testteam_id="$(jq -r '.remote_binding.remote_team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  second_id="$(jq -r '.remote_binding.remote_team_id' "$TEST_SKILL_DIR/teams/second/config.json")"
+  reset_org
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --all
+  [ "$status" -eq 0 ]
+  # One shared device credential covers this server for every team, so reapproving whichever
+  # team the loop reaches first (alphabetically "second") repairs the credential and the other
+  # team's own check then reads "ok" and needs no full reapproval of its own -- that is the
+  # server's sharing, not a miss by this command. What this test is for is that EACH team's own
+  # /v1/members GET (made either way: a full reapprove's final presence check, or the "do I need
+  # this" check that comes back "ok") carried that team's OWN stored mode, not the other
+  # team's and not a leftover connect-scoped value.
+  has "$output" "approved again (1)."
+  [ "$(device_state | jq -r --arg t "$testteam_id" '.members_team_mode_seen[$t]')" = "default" ]
+  [ "$(device_state | jq -r --arg t "$second_id" '.members_team_mode_seen[$t]')" = "own" ]
+}
+
 @test "device connect: approves with the device keys, records the server's address only, and never prints a credential" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam

@@ -300,6 +300,11 @@ POLL_FAIL = {"status": 0, "count": 0}
 ISSUED_DEVICE_CODES = []
 DEVICE_STATE = {"codes": 0, "polls": 0, "activations": 0, "bad_activations": 0, "failed_activations": 0,
                 "last_code_body": None}
+# What Agmsg-Team-Mode (if any) rode with the LAST /v1/members GET for each team_id --
+# the shell callers outside cmd_connect (reapprove, escrow-sync) read this route, and
+# this is how a test tells whether one of them threaded the team's own stored mode
+# through rather than sending Agmsg-Team-ID alone.
+MEMBERS_TEAM_MODE_SEEN = {}
 
 
 # POST /v1/connect registers a client-owned team once. No credential is issued
@@ -753,7 +758,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, health)
             return
         if self.path == "/_test/device-state":
-            self._send_json(200, DEVICE_STATE)
+            self._send_json(200, DEVICE_STATE | {"members_team_mode_seen": MEMBERS_TEAM_MODE_SEEN})
             return
         if self.path == "/_test/authz-state":
             self._send_json(200, {k: v for k, v in AUTHZ.items() if k not in ("tokens", "nonces")})
@@ -1030,6 +1035,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/v1/members":
             team_id = self.headers.get("Agmsg-Team-ID", "")
+            MEMBERS_TEAM_MODE_SEEN[team_id] = self.headers.get("Agmsg-Team-Mode", "")
             if team_id in REGISTERED_TEAMS:
                 self._send_json(200, {
                     "protocol_version": 1,
