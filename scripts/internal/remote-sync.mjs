@@ -6,6 +6,7 @@ import { appendFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, wr
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { acquireEngineLock, EXIT_SYNC_HELD } from "./engine-lock.mjs";
 import { supervisorServesTeam } from "../daemon/sync-supervisor.mjs";
+import { downNoticeClear, downNoticeKey } from "../daemon/down-notice.mjs";
 import process from "node:process";
 import http from "node:http";
 import https from "node:https";
@@ -489,6 +490,21 @@ async function recordRefusal(team, fact, writeFileCall = writeFile) {
  * and they still could, because one of the two writes is allowed to fail
  * (raised in review).
  */
+// The down record the restart helper of an update writes when it could not start this
+// team's engine again ("stood down for an update and could not be started again by
+// itself"). Nothing else removes it, so one left by an earlier build stays in the
+// session-start warning after the engine is running again. A cycle that finished is the
+// proof the record is stale: this engine is up and syncing. Only that key (`sync <team>`,
+// not the skipped-rows record's `sync <team skipped>`), and only from the loop that has
+// just seen a cycle finish, never from a start. A file removal, no process; the key and
+// the record's place are the ones the helper (down-notice.sh) and this file's node reader
+// agree on (tests/down_notice_node.test.mjs).
+function clearStandDownDown(team) {
+  const root = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!root) return;
+  downNoticeClear(root, downNoticeKey("sync", team));
+}
+
 async function clearRefusal(team, rmCall = rm) {
   try {
     await rmCall(refusalPath(team), { force: true });
@@ -4128,6 +4144,7 @@ export async function runLoop(config, options, dependencies = {}) {
   const isRetryableCall = dependencies.isRetryableCall ?? isRetryable;
   const recordCycleCall = dependencies.recordCycleCall ?? recordCycleSuccess;
   const clearRefusalCall = dependencies.clearRefusalCall ?? clearRefusal;
+  const clearDownCall = dependencies.clearDownCall ?? clearStandDownDown;
   const recordRefusalCall = dependencies.recordRefusalCall ?? recordRefusal;
   const isRefusalCall = dependencies.isRefusalCall ?? isRefusal;
   const nowCall = dependencies.nowCall ?? (() => new Date().toISOString());
@@ -4213,6 +4230,8 @@ export async function runLoop(config, options, dependencies = {}) {
         // right thing most of the time — but the guarantee is the reader's
         // comparison, not this line, because this line may fail.
         await clearRefusalCall(config.local_team);
+        // And it outdates a stale "stood down for an update" record from an earlier build.
+        clearDownCall(config.local_team);
       } catch { /* bookkeeping is best-effort; the cycle already succeeded */ }
       catchUp = result?.pushSaturated === true;
       // catch-up removes the wait ONLY between successful, progress-making
