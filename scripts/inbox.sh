@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: inbox.sh <team> <agent_id> [--quiet | --wait [SECONDS]]
+# Usage: inbox.sh <team> <agent_id> [--quiet | --wait [SECONDS]] [--notice-nonce <nonce>]
 # Shows unread messages and marks them as read.
 # --quiet: only output if there are unread messages (for hooks)
 # --wait [SECONDS]: when nothing is unread, ask agmsgd to wait up to SECONDS for a message
 #   (bare --wait: delivery.agent.wait_seconds, default 600), then show it as usual. Without a
 #   running agmsgd that knows the request, this is the plain check.
+# --notice-nonce: acknowledge the Codex notice that prompted this check.
 
-TEAM="${1:?Usage: inbox.sh <team> <agent_id> [--quiet | --wait [SECONDS]]}"
+TEAM="${1:?Usage: inbox.sh <team> <agent_id> [--quiet | --wait [SECONDS]] [--notice-nonce <nonce>]}"
 AGENT="${2:?Missing agent_id}"
 QUIET=false
 WAIT_SECONDS=""
 WAIT_SESSION=""
+NOTICE_NONCE=""
 shift 2
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -21,6 +23,14 @@ while [ $# -gt 0 ]; do
       if [ -n "${2:-}" ] && [ "${2#-}" = "$2" ]; then WAIT_SECONDS="$2"; shift; else WAIT_SECONDS="default"; fi ;;
     --wait=*) WAIT_SECONDS="${1#--wait=}" ;;
     --session) WAIT_SESSION="${2:-}"; [ $# -gt 1 ] && shift ;;
+    --notice-nonce)
+      if [[ ! "${2:-}" =~ ^[A-Za-z0-9-]{1,80}$ ]]; then
+        echo "agmsg: --notice-nonce requires a notice nonce" >&2
+        exit 1
+      fi
+      NOTICE_NONCE="$2"
+      shift
+      ;;
     *) ;;
   esac
   shift
@@ -39,6 +49,19 @@ if [ ! -f "$SCRIPT_DIR/../teams/$TEAM/config.json" ]; then
 fi
 source "$SCRIPT_DIR/lib/storage.sh"
 agmsg_storage_load
+
+# Acknowledgement is best-effort: the inbox still works with an old daemon,
+# without Node, or from a shell that cannot connect to the control socket.
+acknowledge_notice() {
+  [ -n "$NOTICE_NONCE" ] || return 0
+  local install_root="${SCRIPT_DIR%/scripts}" node_path
+  [ -f "$install_root/run/install.db" ] || return 0
+  node_path="$(agmsg_sqlite -readonly -cmd '.timeout 100' "$install_root/run/install.db" 'SELECT node_path FROM meta;' 2>/dev/null)" || return 0
+  node_path="${node_path%$'\r'}"
+  [ -x "$node_path" ] || return 0
+  "$node_path" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/daemon/heartbeat.mjs" \
+    "$install_root" --codex-notice-ack "$TEAM" "$AGENT" "$NOTICE_NONCE" >/dev/null 2>&1 || :
+}
 
 # A seat that reads its inbox names its own pane if it is not named
 # (self-name.sh); see send.sh. Best-effort, never fails the read.
@@ -222,6 +245,7 @@ fi
 # really did mean something was wrong. Report it as what it is: no messages.
 # Driver-level, so it covers jsonl's events.jsonl as well as sqlite's file.
 if ! storage_store_exists "$TEAM"; then
+  acknowledge_notice
   if [ "$QUIET" = true ]; then exit 0; fi
   _agmsg_wait_rc=0; _agmsg_wait_for_message || _agmsg_wait_rc=$?
   if [ "$_agmsg_wait_rc" = 0 ]; then AGMSG_INBOX_AFTER_WAIT=1 exec "$0" "$TEAM" "$AGENT"; fi
@@ -237,6 +261,7 @@ fi
 UNREAD_JSONL=$(storage_list_unread "$TEAM" "$AGENT")
 
 if [ -z "$UNREAD_JSONL" ]; then
+  acknowledge_notice
   if [ "$QUIET" = true ]; then exit 0; fi
   _agmsg_wait_rc=0; _agmsg_wait_for_message || _agmsg_wait_rc=$?
   if [ "$_agmsg_wait_rc" = 0 ]; then AGMSG_INBOX_AFTER_WAIT=1 exec "$0" "$TEAM" "$AGENT"; fi
@@ -348,3 +373,5 @@ fi
 # One word for entry.sh: none (nothing displayed), local (marked here; no server round), failed,
 # not_confirmed, confirmed. A caller reads this, never the text above.
 if [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] && [ -f "$AGMSG_INBOX_STATUS_FILE" ] && [ ! -L "$AGMSG_INBOX_STATUS_FILE" ]; then printf '%s\n' "$_agmsg_mark_status" > "$AGMSG_INBOX_STATUS_FILE" 2>/dev/null || true; fi
+
+[ "$_agmsg_mark_status" = failed ] || acknowledge_notice

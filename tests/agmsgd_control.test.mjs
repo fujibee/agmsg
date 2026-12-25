@@ -206,6 +206,26 @@ test("control server: a seats request returns what the handler holds, and is ref
   }
 });
 
+test("control server forwards the Codex seat and nonce in a one-shot acknowledgement", async () => {
+  const dir = socketDir();
+  const socketPath = join(dir, "c.sock");
+  const notice = { type: "codex_notice_ack", team: "alpha", agent: "alice", nonce: "notice-1" };
+  let handle;
+  try {
+    handle = await createControlServer(socketPath, {
+      onCodexNoticeAck: (request) => {
+        assert.deepEqual(request, notice);
+        return true;
+      },
+    });
+    const { queryDaemon } = await import("../scripts/daemon/heartbeat.mjs");
+    assert.deepEqual(await queryDaemon(socketPath, notice), { type: notice.type, acknowledged: true });
+  } finally {
+    await handle?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("agent connection: dispatches through handlers.requests, stays open for a second request on the same connection", async () => {
   const dir = socketDir();
   const socketPath = join(dir, "c.sock");
