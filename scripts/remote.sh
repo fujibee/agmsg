@@ -8158,13 +8158,18 @@ cmd_account_new_lock() {
   # never wait out the real two minutes.
   local confirm_timeout_s="${AGMSG_ACCOUNT_NEW_LOCK_CONFIRM_TIMEOUT_S:-120}"
   local confirm_prompt="This makes a new passkey the lock of your agmsg account. The old passkey and 6 digits stop working. Continue? (y/N) "
-  if ! printf '%s' "$confirm_prompt" > /dev/tty 2>/dev/null; then
+  if ! printf '%s' "$confirm_prompt" 2>/dev/null > /dev/tty; then
     echo "agmsg: this needs a terminal to confirm; refusing to read from a pipe, a file, or an argument" >&2
     exit 1
   fi
+  # $? right after `if ! read ...; then` is the status of the negated CONDITION (0, since the
+  # condition was true), not read's own exit code -- a real-machine run on Windows measured this
+  # exactly: typing "y" with no Enter, then closing input (Ctrl-D), left confirm_rc at 0 and a
+  # partial "y" in confirm_answer, which then matched the yes pattern below and went on. `read`'s
+  # own status has to be captured with ||, in the same statement, before anything else runs.
   local confirm_answer="" confirm_rc=0
-  if ! read -r -t "$confirm_timeout_s" confirm_answer < /dev/tty; then
-    confirm_rc=$?
+  read -r -t "$confirm_timeout_s" confirm_answer < /dev/tty || confirm_rc=$?
+  if [ "$confirm_rc" -ne 0 ]; then
     # A timeout or a closed input leaves the cursor on the prompt's own line (it has no
     # trailing newline, and nobody typed one) -- print one before the refusal below so it does
     # not run on.

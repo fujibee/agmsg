@@ -26,7 +26,7 @@ TIMEOUT_SECONDS = 15
 
 def main() -> int:
     if len(sys.argv) < 3:
-        raise RuntimeError("usage: run_new_lock_confirm_tty.py SCRIPT TEAM [ANSWER]")
+        raise RuntimeError("usage: run_new_lock_confirm_tty.py SCRIPT TEAM [ANSWER|eof-partial-y]")
     script, team = sys.argv[1], sys.argv[2]
     answer = sys.argv[3] if len(sys.argv) > 3 else None
 
@@ -59,7 +59,15 @@ def main() -> int:
             else:
                 output.extend(chunk)
         if not answer_sent and b"Continue? (y/N) " in output:
-            os.write(master_fd, f"{answer}\n".encode())
+            if answer == "eof-partial-y":
+                # "y" with no Enter, then end of input (two Ctrl-D) -- the exact shape a
+                # real-machine run found breaking the read's own failure status: bash's read
+                # returns failure on EOF but still assigns the partial "y" it already saw, and
+                # that partial text alone must never be read as a yes.
+                os.write(master_fd, b"y")
+                os.write(master_fd, b"\x04\x04")
+            else:
+                os.write(master_fd, f"{answer}\n".encode())
             answer_sent = True
         if process.poll() is not None and not readable:
             break

@@ -115,3 +115,20 @@ new_lock_confirm_tty() {
   [ "$status" -ne 0 ]
   [[ "$output" == *"is not connected to a server"* ]]
 }
+
+# win-test found this on a real machine: `if ! read ...; then confirm_rc=$?` captures the exit
+# status of the negated CONDITION (always 0, since the condition was true), never read's own
+# status -- so typing "y" with no Enter and then closing input (read fails on EOF, but still
+# assigns the partial text it already saw) left confirm_rc at 0, and the partial "y" alone then
+# matched the yes pattern and went on. Fixed with `read ... || confirm_rc=$?` in the same
+# statement. This is the one case every test above cannot reach: they each send a complete line.
+@test "account new-lock: a 'y' typed with no Enter, then end of input, refuses -- a failed read must not be read by its partial text alone" {
+  command -v python3 >/dev/null || skip "python3 not available"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  mkdir -p "$(dirname "$AGMSG_KEY_FILE")"
+  node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  run new_lock_confirm_tty eof-partial-y
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Nothing changed on your account."* ]]
+  [[ "$output" != *"is not connected to a server"* ]]
+}
