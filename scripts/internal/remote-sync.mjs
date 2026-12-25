@@ -1165,7 +1165,21 @@ export async function loadConfig(team) {
     await validateRetainedAgeCheckpoint(value);
   }
   else if (value.cipher_profile !== "none") throw new Error("sync cipher profile is unsupported");
+  // Read live from the binding, not persisted into the stored sync config: this is the
+  // same own/default-or-absent value remote.sh's connect already decided and wrote, and a
+  // fresh read here means an old sync config file never needs a migration for it.
+  value.team_mode = binding.team_mode;
   return value;
+}
+
+// teamHeaders(config) -> the two headers every request naming a team sends together:
+// Agmsg-Team-ID always, Agmsg-Team-Mode only when this team's binding has one (an unbound
+// team, or one connected before this build, or to a server with no opinion on it, sends
+// Agmsg-Team-ID alone -- no record is exactly the right answer for all three).
+function teamHeaders(config) {
+  const headers = { "Agmsg-Team-ID": config.remote_team_id };
+  if (config.team_mode) headers["Agmsg-Team-Mode"] = config.team_mode;
+  return headers;
 }
 
 async function localAgentRoster(team) {
@@ -2264,7 +2278,7 @@ async function sendOnce(config, path, rawInit, authHeaders) {
     ...init.headers,
     "Agmsg-Protocol-Version": PROTOCOL,
     "Agmsg-Client-Version": clientVersion(),
-    "Agmsg-Team-ID": config.remote_team_id,
+    ...teamHeaders(config),
     ...authHeaders,
   };
   const url = endpoint(config.server_url, path);
