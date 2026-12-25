@@ -29,6 +29,8 @@ import {
   consistentReadStateContext,
   configure,
   cycle,
+  driverCapabilitiesOnce,
+  recordCycleSuccess,
   newSkipState,
   noteSkips,
   skipPlan,
@@ -2374,6 +2376,47 @@ test("request callers cannot override the binding headers, and it sends no Autho
   }
 });
 
+test("request sends Agmsg-Team-Mode when the config's own team_mode is set, read live from the binding, not from a per-request header", async () => {
+  const previousResponseStub = responseStub;
+  let captured;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async (_url, init) => {
+        captured = init.headers;
+        return new Response(JSON.stringify({ protocol_version: 1,
+          server_instance_id: config.server_instance_id, team_id: config.remote_team_id }), {
+          status: 200, headers: { "Agmsg-Protocol-Version": "1" },
+        });
+      };
+      await request({ ...config, server_url: "https://sync.example", team_mode: "own" },
+        "/v1/messages", { headers: { "Agmsg-Team-Mode": "default" } });
+      assert.equal(captured["Agmsg-Team-Mode"], "own");
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
+test("request sends no Agmsg-Team-Mode at all when the config has none -- an unbound team, one connected before this build, or a server with no opinion on it", async () => {
+  const previousResponseStub = responseStub;
+  let captured;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async (_url, init) => {
+        captured = init.headers;
+        return new Response(JSON.stringify({ protocol_version: 1,
+          server_instance_id: config.server_instance_id, team_id: config.remote_team_id }), {
+          status: 200, headers: { "Agmsg-Protocol-Version": "1" },
+        });
+      };
+      await request({ ...config, server_url: "https://sync.example" }, "/v1/messages", {});
+      assert.equal("Agmsg-Team-Mode" in captured, false);
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
 test("send collapses an out-of-shape server error code in the message, keeping code and body raw", async () => {
   // The message reaches raw sinks (the daemon logfile via main()'s stderr
   // write, the operator's terminal on foreground subcommands), so it may only
@@ -4315,6 +4358,98 @@ test("cycle: a write landing during or after an arming prepare moves the next fi
   assert.equal(next.checkpoint.fingerprint, "written-during-prepare");
 });
 
+test("cycle: an idle pull (an empty page that does not move the cursor) starts no storage driver apply, and still says pull.applied", async () => {
+  const calls = [];
+  const events = [];
+  const deps = idleCycleBaseDeps({
+    extra: {
+      ...idleDrivers(),
+      driverCall: async (operation, ...rest) => { calls.push(operation); return idleDrivers().driverCall(operation, ...rest); },
+      eventCall: async (name, fields) => { events.push([name, fields]); },
+    },
+  });
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, deps);
+  assert.ok(!calls.includes("apply"), `an idle pull started a driver apply: ${calls.join(",")}`);
+  const applied = events.find(([name]) => name === "pull.applied");
+  assert.ok(applied, "pull.applied is still written");
+  assert.equal(applied[1].skipped, "nothing pulled");
+});
+
+test("cycle: a pull that brings a message still applies it through the driver", async () => {
+  const calls = [];
+  const deps = idleCycleBaseDeps({
+    extra: {
+      ...idleDrivers(),
+      driverCall: async (operation, ...rest) => { calls.push(operation); return idleDrivers().driverCall(operation, ...rest); },
+    },
+  });
+  const baseRequest = deps.requestCall;
+  deps.requestCall = async (cfg, path, init) => {
+    if (path.startsWith("/v1/messages?after=")) {
+      return { messages: [{ id: "550e8400-e29b-41d4-a716-446655440001", server_seq: "10", envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false };
+    }
+    return baseRequest(cfg, path, init);
+  };
+  deps.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: { paths: rosterPaths, fingerprint: rosterPaths.join("|"), eligible: true, cursor: "9", armedAt: 1000 }, watchPaths: rosterPaths }, deps);
+  assert.ok(calls.includes("apply"));
+});
+
+test("driverCapabilitiesOnce: the driver is asked once per team, not on every cycle", async () => {
+  let asked = 0;
+  const call = async () => { asked += 1; return [{ type: "sync_capabilities", stage2: true }]; };
+  const a = await driverCapabilitiesOnce({ local_team: "memo-team-a" }, call);
+  const b = await driverCapabilitiesOnce({ local_team: "memo-team-a" }, call);
+  assert.deepEqual(a, b);
+  assert.equal(asked, 1);
+  await driverCapabilitiesOnce({ local_team: "memo-team-b" }, call);
+  assert.equal(asked, 2);
+});
+
+test("cycle: a wait engine (readStateIdle) skips the read-state round on an idle cycle, and runs it on the first, on a pulled message and on the safety net", async () => {
+  const fp = "fp";
+  const runs = [];
+  const mk = (extra = {}) => idleCycleBaseDeps({
+    localStoreFingerprintCall: async () => fp,
+    extra: { ...idleDrivers(), readStateCycleCall: async () => { runs.push("read-state"); }, ...extra },
+  });
+  // First cycle: nothing is armed yet, so it prepares and runs the round.
+  const armed = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, { ...mk(), readStateIdle: true });
+  assert.deepEqual(runs, ["read-state"]);
+  // Idle cycle: push prepare skipped, nothing pulled: no round.
+  runs.length = 0;
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, { ...mk(), readStateIdle: true });
+  assert.deepEqual(runs, []);
+  // The same cycle on an ordinary engine still runs it.
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, mk());
+  assert.deepEqual(runs, ["read-state"]);
+  // The safety net (checkpoint older than IDLE_SAFETY_NET_MS) runs a real prepare, and the round with it.
+  runs.length = 0;
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: { ...armed.checkpoint, armedAt: 0 }, watchPaths: armed.watchPaths }, { ...mk({}), clockCall: () => 1000 + 61_000, readStateIdle: true });
+  assert.deepEqual(runs, ["read-state"]);
+  // A cycle that pulls a message runs it.
+  runs.length = 0;
+  const withMessage = mk();
+  const base = withMessage.requestCall;
+  withMessage.requestCall = async (cfg, path, init) => path.startsWith("/v1/messages?after=")
+    ? { messages: [{ id: "550e8400-e29b-41d4-a716-446655440001", server_seq: "10", envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false }
+    : base(cfg, path, init);
+  withMessage.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, { ...withMessage, readStateIdle: true });
+  assert.deepEqual(runs, ["read-state"]);
+});
+
+test("the cycle stamp carries the engine name only when one is given", async () => {
+  const written = [];
+  const writeFileCall = async (path, text) => { written.push(JSON.parse(text)); };
+  process.env.AGMSG_SYNC_CONNECTION_DIR = "/nonexistent-agmsg-stamp-test";
+  await recordCycleSuccess("t1", "2026-12-24T10:00:00.000Z", writeFileCall, 120, "abc123");
+  await recordCycleSuccess("t1", "2026-12-24T10:00:01.000Z", writeFileCall, 120);
+  assert.equal(written[0].engine_id, "abc123");
+  assert.equal("engine_id" in written[1], false);
+  delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+});
+
 test("cycle: an unknown fingerprint (null) runs prepare and does not arm", async () => {
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
     idleCycleBaseDeps({ localStoreFingerprintCall: async () => null, extra: idleDrivers() }));
@@ -4687,6 +4822,25 @@ test("runLoop: a completed cycle is recorded, a failed one is not", async () => 
   // once and then stopped" is a different state from "it never worked", and
   // `status` needs to be able to tell them apart.
   assert.deepEqual(await cycleRecordRun(["ok", "fail"]), [[config.local_team, "T1"]]);
+});
+
+test("runLoop: the cycle record carries how long the cycle took, from a clock read before it began", async () => {
+  let ticks = 0;
+  let duration = null;
+  let cycles = 0;
+  await assert.rejects(() => runLoop(config, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => {
+      if (cycles++ > 0) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
+      return {};
+    },
+    sleepCall: async () => {},
+    isRetryableCall: () => false,
+    eventCall: async () => {},
+    clockMsCall: () => (ticks++ === 0 ? 1000 : 1750),
+    recordCycleCall: async (team, at, writer, durationMs) => { duration = durationMs; },
+  }), /stop/);
+  assert.equal(duration, 750);
 });
 
 test("runLoop: bookkeeping that throws does not take down a working cycle", async () => {
@@ -5137,7 +5291,7 @@ function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier, listed
           held_low: state.marker === null ? null : String(state.marker), held_low_at: null,
           marker: state.marker === null ? null : String(state.marker) }];
       }
-      if (operation === "read-prepare") { state.readPrepareCalls.push(input); return []; }
+      if (operation === "read-prepare") { state.readPrepareCalls.push(input); return state.prepareAnswers?.length ? state.prepareAnswers.shift() : []; }
       if (operation === "read-apply") { state.readApplyCalls.push(input); return []; }
       if (operation === "apply") {
         const last = input.at(-1);
@@ -5189,6 +5343,44 @@ test("pull bootstrap in fetch mode walks back to this member's own read position
   // what makes it one, and it must name this member before any read-apply.
   assert.equal(state.readPrepareCalls.length, 1);
   assert.deepEqual(state.readPrepareCalls[0][0].members, [{ member_id: memberId, name: "agentA" }]);
+});
+
+const skippedAnswer = [{ type: "sync_read_skipped", reason: "changed" }];
+async function bootstrapWithPrepareAnswers(answers) {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 15 });
+  state.prepareAnswers = answers;
+  const stderr = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (text) => { stderr.push(String(text)); return true; };
+  try {
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 3 }, {
+      ...deps,
+      publicSnapshotCall: async () => ({ server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "0", features: ["roster-snapshot"] }),
+      requestPublicCall: async (_cfg, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+        throw new Error(`unexpected public call ${path}`);
+      },
+    });
+  } finally { process.stderr.write = originalWrite; }
+  return { state, stderr: stderr.join("") };
+}
+
+test("the bootstrap read-position walk asks again when read-prepare answers skipped, and applies only after it settled", async () => {
+  const { state } = await bootstrapWithPrepareAnswers([skippedAnswer]);
+  assert.equal(state.readPrepareCalls.length, 2, "skipped once, then settled");
+  assert.ok(state.readApplyCalls.length > 0, "the snapshot is applied once the members are written");
+});
+
+test("the bootstrap read-position walk never applies when read-prepare keeps answering skipped, and says so", async () => {
+  const { state, stderr } = await bootstrapWithPrepareAnswers([skippedAnswer, skippedAnswer, skippedAnswer, skippedAnswer, skippedAnswer]);
+  assert.equal(state.readPrepareCalls.length, 4, "bounded at four tries");
+  assert.equal(state.readApplyCalls.length, 0, "nothing applied against members this call never wrote");
+  assert.match(stderr, /would not settle/);
 });
 
 test("pull bootstrap in fetch mode says when this member's read position is below retention, and does not try to fetch below the floor", async () => {

@@ -31,7 +31,7 @@
 //   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
 //       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
-//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--features "<f> ..."]
+//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--e2ee] [--features "<f> ..."]
 //       -> the /v1/device/code body for this install at that approval origin, one JSON object.
 //       env_markers and machine_anchor are included only when the server lists the feature
 //       (env-markers, machine-anchor); --features passes a list already read from the server's
@@ -303,6 +303,21 @@ export function signGrantAdd(installDir, audience, deviceId, nonce, teamIds) {
 export function signEpoch(installDir, teamId, epoch, keyId, snapshotBytes) {
   const digest = createHash("sha256").update(snapshotBytes).digest("hex");
   return signBytes(installDir, `agmsg-epoch-v1\n${teamId}\n${epoch}\n${keyId}\n${digest}`);
+}
+
+// The v2 registration signs the epoch together with the account seal and the key version it was
+// made for, so a stored body cannot be re-paired with another seal. Seven lines, LF only, no
+// trailing newline; both hashes are lowercase hex over DECODED bytes.
+export function epochV2SignedText(teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes) {
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  return ["agmsg-epoch-v2", teamId, String(epoch), keyId, sha(snapshotBytes), String(accountKeyVersion), sha(accountSealBytes)].join("\n");
+}
+
+// Signs an already-built v2 text (the builder makes the text; tests inject a fixed key instead).
+export function signEpochText(installDir, text) { return signBytes(installDir, text); }
+
+export function signEpochV2(installDir, teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes) {
+  return signBytes(installDir, epochV2SignedText(teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes));
 }
 
 function readCache(p, audience, deviceId) {
@@ -926,6 +941,14 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
     envMarkers: has("env-markers") ? envMarkers() : null,
   });
   if (agentName !== null && has("agent-name")) body.agent_name = agentName;
+  // A server that lists e2ee-team-flag is told which of the requested teams keep their key only on their
+  // owner's computers: the same ids as team_ids for such a team (--e2ee, or a team that already has its own
+  // key), an empty list otherwise. The empty list says this is a client that knows the flag; after an approval
+  // with the lock, the server clears a wrong flag on a named team, only while the team is empty on the server
+  // (no key, no message). The ids are a subset of team_ids, else the server answers 400. A server without the feature
+  // gets no field at all (it refuses a key it does not know). Not covered by the key proof, which signs
+  // origin, sign key, recipient and issued_at.
+  if (has("e2ee-team-flag") && body.team_ids?.length) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);
@@ -989,6 +1012,19 @@ export function infoFor(installDir, endpoint = null) {
 // Records that <apiEndpoint>'s device/approve answers point data-plane calls at
 // <dataPlaneEndpoint> (agmsg cloud's api/sync host split). Read back by `info` so a
 // reused approval (no new device/token poll) can still find the data origin.
+// The api (app) origin that fronts a data-plane endpoint, from the pairs recordDataPlane keeps, and
+// whether the server splits api from data at all: a recorded pair, or an agmsg cloud host (an install
+// from before the pair was recorded has none). A self-hosted server serves both from one origin.
+export function apiOriginOf(installDir, dataPlaneEndpoint) {
+  const p = paths(installDir);
+  const dataAudience = audienceOf(dataPlaneEndpoint);
+  const pairs = readMeta(p).data_plane ?? {};
+  const api = Object.keys(pairs).find((key) => pairs[key] === dataAudience);
+  const host = new URL(dataAudience).hostname;
+  const cloud = host === "agmsg.cloud" || host.endsWith(".agmsg.cloud");
+  return { origin: api ?? dataAudience, split: api !== undefined || cloud };
+}
+
 export function recordDataPlane(installDir, apiEndpoint, dataPlaneEndpoint) {
   const p = paths(installDir);
   const apiAudience = audienceOf(apiEndpoint);
@@ -1080,6 +1116,7 @@ async function main(argv) {
       agentName: agentArg(),
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
       issuedAtAfter: issuedAtAfterArg === undefined ? null : Number(issuedAtAfterArg),
+      e2ee: opts.includes("--e2ee"),
     });
     // Exit 3 for a refused --agent-name: the caller has nothing to add to the stated rule.
     if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(r.status === "bad_agent_name" ? 3 : 1); }

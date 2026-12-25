@@ -132,7 +132,7 @@ STUB
   local errf; errf="$(head -n 1 "$TEST_SKILL_DIR/rm-targets")"
   [ -n "$errf" ]
   # Beside the database, never a shared /tmp path.
-  [[ "$errf" == "$db".ro-err.* ]]
+  [ "${errf#"$db".ro-err.}" != "$errf" ]
   # mktemp's own default mode, not whatever the ambient umask would have
   # given a bare `2>path` redirect.
   [ "$(stat -f %Lp "$errf" 2>/dev/null || stat -c %a "$errf" 2>/dev/null)" = "600" ]

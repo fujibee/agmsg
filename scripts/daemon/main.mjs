@@ -11,6 +11,7 @@
 // channelHooks are polled from the daemon's single event loop and stopped
 // before the control socket closes.
 
+import { createDeliverHandler } from "./deliver.mjs";
 import { takeOwnership, markReady, markStopping, revertToNone, stopNormally } from "./owner.mjs";
 import { createControlServer } from "./control.mjs";
 import { captureWatchState, watchForDrift } from "./lifecycle.mjs";
@@ -29,10 +30,49 @@ import { extendPathFromRecord } from "./tool-path.mjs";
 import { createSyncSupervisor } from "./sync-supervisor.mjs";
 import { createDuetBackupChannel } from "./channels/duet-backup.mjs";
 import { ensureGrokQueueChannelSchema } from "./channels/grok-queue-store.mjs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { createCheckHandler, createCheckRequestHandler } from "./agent-check.mjs";
+import { createShownHandler, createShownRequestHandler } from "./agent-shown.mjs";
+import { createWaitRegistry } from "./agent-wait.mjs";
+import { createServerAwareWait } from "./agent-wait-cover.mjs";
+import { hasServerBinding } from "./agent-wait-client.mjs";
 
 import { withDeadline, PollDeadlineError, CHANNEL_DEADLINE_MS, CYCLE_DEADLINE_MS, STOP_DEADLINE_MS } from './poll-deadline.mjs';
 
 export const POLL_INTERVAL_MS = 5000;
+
+// Same resolution codex-queue.mjs's own storagePaths() uses for its
+// unrelated read of the same message store, and the same teams directory
+// status.mjs's listCodexRegistrations() reads a roster from -- so `check`/
+// `shown` can never disagree with either about where a team's files are.
+function agentStoragePaths(installRoot, env) {
+  return {
+    storageDir: env.AGMSG_STORAGE_PATH || join(installRoot, "db"),
+    configPath: env.AGMSG_CONFIG || join(homedir(), ".agents", "agmsg", "config.json"),
+    teamsDir: join(installRoot, "teams"),
+  };
+}
+
+function readTeamConfigJson(teamsDir, configPath) {
+  return function readTeamConfig(team) {
+    let teamConfig = {};
+    try {
+      teamConfig = JSON.parse(readFileSync(join(teamsDir, team, "config.json"), "utf8"));
+    } catch (error) {
+      // A team with no config.json yet (never joined, or a shared-partition
+      // install that keeps no per-team file) reads as the default shape --
+      // messageStorePath() only looks at teamConfig.drivers.partition, which
+      // defaults to "shared" on a missing/empty object. An actually corrupt
+      // file is a different thing (checked by readDriver against the global
+      // config, not this one) -- ENOENT here is expected, anything else is
+      // passed through as teamConfig={} rather than hidden.
+      if (error.code !== "ENOENT") throw error;
+    }
+    return { teamConfig, configPath };
+  };
+}
 
 export async function prepareClaimWithCodexSchema(prepareClaim) {
   const prepared = await prepareClaim();
@@ -163,7 +203,7 @@ export async function pollCycle(db, installRoot, context, channelHooks) {
 // normal stop. `reason` becomes daemon_owner.last_end_reason (status.mjs
 // pattern-matches "stepped_aside_for_update" specifically; anything else
 // falls through to its generic "stopped" text).
-export async function gracefulStop(db, installRoot, gen, controlHandle, channelHooks, reason, { timeoutMs = STOP_DEADLINE_MS } = {}) {
+export async function gracefulStop(db, installRoot, gen, controlHandle, channelHooks, reason, { timeoutMs = STOP_DEADLINE_MS, waits } = {}) {
   markStopping(db, gen);
   try { clearHeartbeat(db, installRoot, gen); }
   catch (error) { logLine(installRoot, `heartbeat: could not remove stopped owner's record: ${error.message}`); }
@@ -174,6 +214,10 @@ export async function gracefulStop(db, installRoot, gen, controlHandle, channelH
       logLine(installRoot, `shutdown: a channel's stop() threw: ${error.message}`);
     }
   }
+  // Open agent waits end first, so each waiting client is answered (could_not_check)
+  // before the socket goes away rather than seeing a dropped connection.
+  try { waits?.closeAll(); }
+  catch (error) { logLine(installRoot, `shutdown: closing open waits failed: ${error.message}`); }
   try {
     await withDeadline(() => controlHandle.close(), { timeoutMs, signal: null, reason: 'control_stop_deadline' });
   } catch (error) { logLine(installRoot, `shutdown: control close failed: ${error.message}`); }
@@ -210,6 +254,16 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
   };
   const lifetime = new AbortController();
 
+  const { storageDir, configPath, teamsDir } = agentStoragePaths(installRoot, process.env);
+  const readTeamConfig = readTeamConfigJson(teamsDir, configPath);
+  const check = createCheckHandler({ storageDir, readTeamConfig });
+  const shown = createShownHandler({ storageDir, readTeamConfig });
+  // A wait on a server-bound team needs sync rounds: the sync supervisor (one of the channels) keeps
+  // that team's engine running while a wait is open and says whether a round began after the question.
+  const syncHook = () => channelHooks.find((hook) => hook.name === "sync") ?? null;
+  const serverAware = createServerAwareWait({ check, isServerBound: (team) => hasServerBinding(installRoot, team), sync: syncHook });
+  const waits = createWaitRegistry({ check: serverAware.check, hold: serverAware.hold });
+
   async function doStop(reason) {
     if (stopping) return;
     stopping = true;
@@ -217,7 +271,7 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
     lifetime.abort(new PollDeadlineError('daemon_stopping'));
     let exitCode = stopExitCode(reason);
     try {
-      await gracefulStop(db, installRoot, gen, controlHandle, channelHooks, reason);
+      await gracefulStop(db, installRoot, gen, controlHandle, channelHooks, reason, { waits });
     } catch (error) {
       // The install may have disappeared, or its database may no longer be
       // writable. Never leave a stopped timer and live socket behind because
@@ -261,6 +315,14 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
       onNoticeAck: (notice) => channelHooks.some(hook => hook.acknowledgeNotice?.(notice)),
       onCodexNoticeAck: (notice) => channelHooks.find(hook => hook.seatKind === "codex")?.acknowledgeNotice?.(notice) ?? false,
       onStatus: async () => classify({ owner: { gen, state: "ready", version }, intent: {}, alive: true, reachable: true }),
+      // wait_server: a wait on a server-bound team is answered from sync rounds (agent-wait-cover.mjs).
+      agentFeatures: { wait_server: true },
+      requests: {
+        check: createCheckRequestHandler({ check, waits }),
+        shown: createShownRequestHandler({ shown }),
+        wait: waits.onWait,
+        deliver: createDeliverHandler({ installRoot }),
+      },
     },
   });
   db = started.db ?? db;

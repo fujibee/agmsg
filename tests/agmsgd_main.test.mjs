@@ -151,6 +151,31 @@ test("gracefulStop: marks stopping, stops every channel hook, closes the socket,
   }
 });
 
+test("gracefulStop: open agent waits are ended before the control socket closes", async () => {
+  const { root } = makeInstall();
+  try {
+    const db = openInstallDb(join(root, "run", "install.db"));
+    const started = await startup(db, {
+      installRoot: root,
+      expectedDesired: null,
+      expectedOpGen: 0,
+      version: "test",
+      handlers: { onStop: async () => ({}), onStatus: async () => ({}) },
+    });
+    assert.equal(started.ok, true);
+
+    const order = [];
+    const waits = { closeAll: () => { order.push("waits"); } };
+    const handle = { close: async () => { order.push("socket"); await started.controlHandle.close(); } };
+    await gracefulStop(db, root, started.gen, handle, [], "normal", { waits });
+
+    assert.deepEqual(order, ["waits", "socket"]);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("gracefulStop: a channel hook that throws is logged but does not stop the rest of shutdown", async () => {
   const { root } = makeInstall();
   try {

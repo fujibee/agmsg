@@ -360,6 +360,18 @@ _host_of() {
   [ ! -e "$A/run/dots-wake.lock" ]
 }
 
+@test "the lock: a holder this user may not signal is alive, so its lock is kept" {
+  _first_start
+  mkdir -p "$A/run/dots-wake.lock"
+  # pid 1 exists on every host; a signal to it from another user is refused (EPERM), which says it
+  # is there. A plain kill -0 read that as gone and took the lock from a live holder.
+  printf '%s 1 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
+  run wake
+  [ "$status" -eq 0 ]
+  grep -q 'another check is running' <<<"$output"
+  [ -f "$A/run/dots-wake.lock/owner" ]
+}
+
 @test "an install not recorded as dots is refused" {
   printf 'muse\n' > "$A/run/install-terminal"
   run --separate-stderr wake

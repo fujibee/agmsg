@@ -827,12 +827,18 @@ _rq_prepare() {
   grep -Fq 'INSERT INTO read_held' <<<"$stmt"
   grep -Fq 'FROM joined;' <<<"$stmt"
   plan=$(sqlite3 "$db" "CREATE TEMP TABLE roster_read_seqs(server_seq INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE mb(v INTEGER);
     CREATE TEMP TABLE read_held(seq INTEGER NOT NULL,viol INTEGER NOT NULL,
       to_agent TEXT,local_position INTEGER,msg_id TEXT);
     EXPLAIN QUERY PLAN $stmt")
   # The two per-row lookups: by sequence, through the unique index.
   [ "$(grep -c 'SEARCH q USING INDEX sqlite_autoindex_sync_quarantine_2 (.*server_seq=?)' <<<"$plan")" -eq 2 ]
   refute grep -Eq 'SCAN q( |$)' <<<"$plan"
+  # The held set above the lowest base is a range read of the two expression indexes, not a scan
+  # of the history: that is what keeps a cycle's cost with the span and not with the store.
+  grep -Fq 'USING INDEX sync_quarantine_seq_int' <<<"$plan"
+  grep -Fq 'USING INDEX sync_messages_seq_int' <<<"$plan"
+  refute grep -Eq 'SCAN m( |$)' <<<"$plan"
 }
 
 @test "read frontier at the largest sequence: a message that fails on its own still stops it" {
@@ -1634,6 +1640,9 @@ _longest_argv() {
   local db adapter holder
   db=$(agmsg_db_path demo)
   adapter="$SCRIPTS/internal/storage-sync-driver.sh"
+  # The call has to write: a binding that already exists is only read, which a held writer lock does
+  # not stop, so remove it and let the call have to create it again.
+  sqlite3 "$db" "DELETE FROM sync_bindings;"
   # Another process holds the write lock for longer than the busy timeout.
   ( printf 'BEGIN IMMEDIATE;\nSELECT 1;\n'; sleep 3; printf 'COMMIT;\n' ) | sqlite3 "$db" >/dev/null &
   holder=$!

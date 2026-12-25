@@ -1061,10 +1061,16 @@ _tool_path_restart_hint() {
 }
 
 cmd_start() {
-  local only_gen=""
+  local only_gen="" not_off=0
   case "${1:-}" in
     --only-if-op-gen)
       only_gen="${2:-}"
+      case "$only_gen" in ''|*[!0-9]*) _usage; return 2 ;; esac ;;
+    --unless-off-at-op-gen)
+      # For an agmsgd that was running while its intent was not on: the update starts it again
+      # unless the intent is off now, or any operation (a stop, a disable) bumped op_gen since the
+      # update looked. Decided under the operation lock, like --only-if-op-gen.
+      only_gen="${2:-}"; not_off=1
       case "$only_gen" in ''|*[!0-9]*) _usage; return 2 ;; esac ;;
     '') ;;
     *) _usage; return 2 ;;
@@ -1130,11 +1136,19 @@ cmd_start() {
   fi
   local new_op_gen
   local start_where=""
-  [ -z "$only_gen" ] || start_where=" WHERE desired = 'on' AND op_gen = $only_gen"
-  _with_op_lock "$record_node_sql $codex_fill UPDATE daemon_intent SET desired = 'on', op_gen = op_gen + 1, set_by = 'start', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')$start_where;"
+  if [ -n "$only_gen" ]; then
+    if [ "$not_off" -eq 1 ]; then start_where=" WHERE COALESCE(desired, '') <> 'off' AND op_gen = $only_gen"
+    else start_where=" WHERE desired = 'on' AND op_gen = $only_gen"; fi
+  fi
+  # A guarded start writes its own token as set_by: when several guarded starts of the same op_gen
+  # race, only the one whose UPDATE applied finds its token afterwards (the others find the same
+  # "on" at op_gen+1, written by somebody else's start).
+  local set_by="start"
+  [ -z "$only_gen" ] || set_by="start:$$.$RANDOM"
+  _with_op_lock "$record_node_sql $codex_fill UPDATE daemon_intent SET desired = 'on', op_gen = op_gen + 1, set_by = '$set_by', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')$start_where;"
   new_op_gen="$(agmsg_sqlite "$INSTALL_DB" "SELECT op_gen FROM daemon_intent;")"
   # The guarded UPDATE applied only if it left "on" at op_gen+1 written by start.
-  if [ -n "$only_gen" ] && [ "$(agmsg_sqlite "$INSTALL_DB" "SELECT desired || '|' || op_gen || '|' || set_by FROM daemon_intent;")" != "on|$((only_gen + 1))|start" ]; then
+  if [ -n "$only_gen" ] && [ "$(agmsg_sqlite "$INSTALL_DB" "SELECT desired || '|' || op_gen || '|' || set_by FROM daemon_intent;")" != "on|$((only_gen + 1))|$set_by" ]; then
     echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
     return 0
   fi
