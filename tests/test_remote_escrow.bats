@@ -1096,7 +1096,8 @@ plaintext_binding_endpoint() {
   '
   [ "$status" -eq 0 ]
   has "$output" "run ok"
-  has "$output" "events: refresh,send-2,send-3,"
+  # The whole last line, not a part of it: one refresh up front, then each epoch once, nothing after.
+  [ "${lines[${#lines[@]}-1]}" = "events: refresh,send-2,send-3," ]
 }
 
 LIMIT_TEXT='This org is at its terminal limit: 0 of 0 terminals on the free plan. No terminal was added. Open Billing in your agmsg cloud console (localhost:15180) to move to a plan that allows more.'
