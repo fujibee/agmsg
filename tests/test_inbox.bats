@@ -887,3 +887,27 @@ EOF
   grep -q "testteam bob 5" "$TEST_SKILL_DIR/stub-args"
   [[ "$output" != *"not available for a team that syncs from a server"* ]]
 }
+
+# The fetch lock's holder is judged like every other live-process check: a signal this user
+# may not send (pid 1 from another user) still says the process is there, a pid that is
+# really gone is not live, and this shell is.
+@test "fetch lock: a holder this user may not signal is live, a missing one is not" {
+  local lock="$BATS_TEST_TMPDIR/remote-fetch.lock"
+  run bash -c '
+    . "'"$SCRIPTS"'/lib/fetch-team.sh"
+    lock="'"$lock"'"
+    printf "{\"pid\":1}\n" > "$lock"
+    agmsg_fetch_lock_live "$lock" && echo "pid1:live" || echo "pid1:gone"
+    printf "{\"pid\":999999}\n" > "$lock"
+    agmsg_fetch_lock_live "$lock" && echo "missing:live" || echo "missing:gone"
+    printf "{\"pid\":%s}\n" "$$" > "$lock"
+    agmsg_fetch_lock_live "$lock" && echo "self:live" || echo "self:gone"
+    rm -f "$lock"
+    agmsg_fetch_lock_live "$lock" && echo "nolock:live" || echo "nolock:gone"
+  '
+  [ "$status" -eq 0 ]
+  grep -qx "pid1:live" <<<"$output"
+  grep -qx "missing:gone" <<<"$output"
+  grep -qx "self:live" <<<"$output"
+  [ "$(grep -x "nolock:gone" <<<"$output")" = "nolock:gone" ]
+}
