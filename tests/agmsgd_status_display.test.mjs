@@ -432,7 +432,8 @@ test('installer points at agmsgd only while it is off, and never turns it on', t
   const fn = source.match(/agmsg_install_daemon_hint\(\) \{[\s\S]*?\n\}/)[0];
   const skill = mkdtempSync(join(tmpdir(), 'agmsg-install-hint-'));
   t.after(() => rmSync(skill, { recursive: true, force: true }));
-  const hint = () => execFileSync('bash', ['-c', `${fn}\nagmsg_install_daemon_hint "$1"`, 'bash', skill], { encoding: 'utf8' });
+  const intentLib = join(repo, 'scripts', 'lib', 'daemon-intent.sh');
+  const hint = () => execFileSync('bash', ['-c', `. "$2"\n${fn}\nagmsg_install_daemon_hint "$1"`, 'bash', skill, intentLib], { encoding: 'utf8' });
   // No install record yet (a fresh install): off.
   assert.match(hint(), /agmsgd \(beta\) delivers notices.*Turn it on with: bash .*\/scripts\/agmsg daemon enable/);
   mkdirSync(join(skill, 'run'));
@@ -441,6 +442,9 @@ test('installer points at agmsgd only while it is off, and never turns it on', t
   setIntent('off');
   assert.match(hint(), /daemon enable/);
   setIntent('on');
+  assert.equal(hint(), '');
+  // A record that is there but cannot be read is not "off": no hint.
+  writeFileSync(join(skill, 'run', 'install.db'), 'not a database');
   assert.equal(hint(), '');
   assert.equal((source.match(/^  agmsg_install_daemon_hint "\$SKILL_DIR"$/gm) ?? []).length, 1);
   assert.equal((source.match(/^agmsg_install_daemon_hint "\$SKILL_DIR"$/gm) ?? []).length, 1);

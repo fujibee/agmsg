@@ -845,7 +845,8 @@ _install_fns() {
 # The update's first read of agmsgd's intent waits out a writer that holds the record for a moment,
 # and a record it still cannot read is not "off": the update says agmsgd was not checked, gives
 # the one command and leaves the record a failed start leaves. The record is held with an
-# exclusive transaction (rollback journal), which blocks a reader until it ends.
+# exclusive transaction (rollback journal), which blocks a reader until it ends; the hold ends on
+# a signal from the test, never after a fixed time, so a slow runner cannot outlast it.
 _intent_lock_fixture() {   # <fake skill dir>
   local fake="$1"
   mkdir -p "$fake/run" "$fake/scripts"
@@ -857,22 +858,41 @@ echo "agmsg daemon start: running"
 EOF
   chmod +x "$fake/scripts/daemon.sh"
 }
-_intent_lock_hold() {   # <fake skill dir> <seconds> -> LOCK_PID, returns once the lock is held
+_intent_lock_hold() {   # <fake skill dir> -> LOCK_PID; returns once the lock is held, until _intent_lock_release
   local fake="$1" i
-  printf 'BEGIN EXCLUSIVE;\n.shell touch "%s/locked"\n.shell sleep %s\nCOMMIT;\n' "$fake" "$2" \
+  rm -f "$fake/locked" "$fake/release"
+  printf 'BEGIN EXCLUSIVE;\n.shell touch "%s/locked"; while [ ! -f "%s/release" ]; do sleep 0.1; done\nCOMMIT;\n' "$fake" "$fake" \
     | sqlite3 "$fake/run/install.db" >/dev/null 2>&1 3>&- &
   LOCK_PID=$!
-  for i in $(seq 1 50); do [ -f "$fake/locked" ] && return 0; sleep 0.1; done
+  for i in $(seq 1 100); do [ -f "$fake/locked" ] && return 0; sleep 0.1; done
   return 1
+}
+_intent_lock_release() {   # <fake skill dir>
+  : > "$1/release"; wait "$LOCK_PID" || true
+}
+# Ends the hold one second after the update's own read of the record has started (so that read
+# really waits), however long the update took to get there.
+_intent_lock_release_after_read_starts() {   # <fake skill dir>
+  local fake="$1" i
+  (
+    for i in $(seq 1 600); do
+      ps -ax -ww -o command= 2>/dev/null | grep -F -- "$fake/run/install.db" | grep -F -q -- '.timeout' && break
+      sleep 0.1
+    done
+    sleep 1; : > "$fake/release"
+  ) 3>&- &
+  RELEASER_PID=$!
 }
 
 @test "agmsg_install_restart_daemon: a record held by another writer for a moment is waited for, and agmsgd is started" {
   local fns fake="$FAKE_HOME/fake-skill-held"
   _intent_lock_fixture "$fake"
   fns="$(_install_fns)"
-  _intent_lock_hold "$fake" 2
+  _intent_lock_hold "$fake"
+  _intent_lock_release_after_read_starts "$fake"
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
-  wait "$LOCK_PID" || true
+  wait "$RELEASER_PID" || true
+  _intent_lock_release "$fake"
   [ "$status" -eq 0 ]
   grep -qF 'agmsgd is turned on; starting the updated version' <<<"$output"
   grep -qx 'start --only-if-op-gen 5' "$fake/argv-log"
@@ -883,9 +903,9 @@ _intent_lock_hold() {   # <fake skill dir> <seconds> -> LOCK_PID, returns once t
   local fns fake="$FAKE_HOME/fake-skill-held-long"
   _intent_lock_fixture "$fake"
   fns="$(_install_fns)"
-  _intent_lock_hold "$fake" 8
+  _intent_lock_hold "$fake"
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
-  wait "$LOCK_PID" || true
+  _intent_lock_release "$fake"
   [ "$status" -eq 0 ]
   grep -qF 'agmsgd was not checked after the update: its record could not be read' <<<"$output"
   grep -qF "$fake/scripts/agmsg daemon start" <<<"$output"
