@@ -1053,6 +1053,9 @@ EOS
 @test "an update that leaves the state in place does not start agmsgd or the engines early: they come back once, after the completion record is written" {
   inst
   demote
+  # A new install runs the sync engines under agmsgd; these tests are about the engines an
+  # install runs itself, so the install keeps sync mode standalone, chosen.
+  printf 'standalone\n' > "$SK/run/sync-mode"; : > "$SK/run/sync-mode-chosen"
   sqlite3 "$SK/run/install.db" "UPDATE daemon_intent SET desired = 'on';"
   local src="$BATS_TEST_TMPDIR/src"
   mkdir -p "$src"
@@ -1072,16 +1075,19 @@ EOS
   grep -qF -- "the sync engine for 't1' could not be stopped" <<<"$output"
   [ -d "$SK/db" ] && [ ! -L "$SK/db" ]
   [ "$(wc -l < "$BATS_TEST_TMPDIR/starts.txt" | tr -d ' ')" -eq 2 ]
-  [ "$(sed -n 1p "$BATS_TEST_TMPDIR/starts.txt")" = "restart t1" ]
-  case "$(sed -n 2p "$BATS_TEST_TMPDIR/starts.txt")" in
-    "daemon start --only-if-op-gen "*" manifest=yes") ;;
-    *) cat "$BATS_TEST_TMPDIR/starts.txt" >&2; false ;;
-  esac
+  # agmsgd is started again first, then the engine the install runs itself; both once, after the
+  # completion record, and nothing from the old scripts.
+  [ "$(grep -c '^restart t1$' "$BATS_TEST_TMPDIR/starts.txt")" -eq 1 ]
+  [ "$(grep -c '^daemon start --only-if-op-gen .* manifest=yes$' "$BATS_TEST_TMPDIR/starts.txt")" -eq 1 ]
+  refute grep -q '^early ' "$BATS_TEST_TMPDIR/starts.txt"
 }
 
 @test "the sync engine is started after the completion record is written and the lock is let go, once per team" {
   inst
   demote
+  # A new install runs the sync engines under agmsgd; these tests are about the engines an
+  # install runs itself, so the install keeps sync mode standalone, chosen.
+  printf 'standalone\n' > "$SK/run/sync-mode"; : > "$SK/run/sync-mode-chosen"
   local src="$BATS_TEST_TMPDIR/src"
   mkdir -p "$src"
   tar -C "$REPO_ROOT" --exclude=.git --exclude=node_modules --exclude=worktrees -cf - . | tar -C "$src" -xf -

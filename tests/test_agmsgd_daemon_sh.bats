@@ -786,7 +786,7 @@ _wait_for_launches() {   # <at least>
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired = 'off', op_gen = op_gen + 1, set_by = 'disable';"
   run _session_start
   [ "$status" -eq 0 ]
-  [[ "$output" == *"agmsgd is not running"* ]]
+  printf '%s\n' "$output" | grep -qF "agmsgd is not running"
   sleep 1
   [ "$(_launches)" = 0 ]
 }
@@ -966,7 +966,7 @@ _is_ours() {   # <root> -> status of _agmsg_start_process_is_ours for $OURS_PID
   while [ "$i" -lt 200 ] && [ ! -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]; do sleep 0.1; i=$((i + 1)); done
   [ -f "$TEST_SKILL_DIR/run/down/agmsgd.json" ]
   run _session_start
-  [[ "$output" == *"agmsgd could not be started"* ]]
+  printf '%s\n' "$output" | grep -qF "agmsgd could not be started"
   [[ "$output" == *"scripts/agmsg"*"daemon start"* ]]
 }
 
