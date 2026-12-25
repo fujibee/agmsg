@@ -69,3 +69,49 @@ teardown() {
   [ "$status" -ne 0 ]
   [[ "$output" == *"needs a terminal"* ]]
 }
+
+# The y/N confirmation now happens in remote.sh itself, in bash, with `read -r -t` -- a real
+# console read that a node command could not be made to exit reliably against (measured
+# directly, on both macOS and Windows: destroying the stream, process.exit(), and even a
+# self-inflicted SIGKILL all left it stuck in the kernel's own exit teardown for 60+ seconds).
+# bash's read -t waits on a timer and select(), never a blocking read(), so these pty-based
+# tests exercise the real mechanism the fix depends on, not a stand-in for it.
+# AGMSG_ACCOUNT_NEW_LOCK_CONFIRM_TIMEOUT_S keeps the timeout case short; the real two minutes is
+# never waited out in this suite. "testteam" here has no remote_binding, so every case below
+# reaches the usage/connected-team refusal AFTER the confirmation step, which is exactly the
+# point: nothing about that later refusal should depend on how the y/N question was answered.
+new_lock_confirm_tty() {
+  python3 "$BATS_TEST_DIRNAME/helpers/run_new_lock_confirm_tty.py" "$SCRIPTS/remote.sh" testteam "$@"
+}
+
+@test "account new-lock: a hidden console nobody answers still exits, within the timeout, saying plainly that nothing changed" {
+  command -v python3 >/dev/null || skip "python3 not available"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  mkdir -p "$(dirname "$AGMSG_KEY_FILE")"
+  node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  export AGMSG_ACCOUNT_NEW_LOCK_CONFIRM_TIMEOUT_S=1
+  run new_lock_confirm_tty
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Nothing changed on your account."* ]]
+}
+
+@test "account new-lock: a plain n says plainly that nothing changed, and never reaches the connected-team check" {
+  command -v python3 >/dev/null || skip "python3 not available"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  mkdir -p "$(dirname "$AGMSG_KEY_FILE")"
+  node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  run new_lock_confirm_tty n
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Nothing changed on your account."* ]]
+  [[ "$output" != *"is not connected to a server"* ]]
+}
+
+@test "account new-lock: a y goes on to the next check -- the team is not connected to a server" {
+  command -v python3 >/dev/null || skip "python3 not available"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  mkdir -p "$(dirname "$AGMSG_KEY_FILE")"
+  node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  run new_lock_confirm_tty y
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"is not connected to a server"* ]]
+}
