@@ -2823,7 +2823,13 @@ export function runDriver({ args, label, operation, parse, input, rosterFile, te
         windowsHide: true,
         detached: process.platform !== "win32",
       });
-      if (process.platform !== "win32" && child.pid) liveDriverGroups.add(child.pid);
+      // A driver that holds the team's registry lock is NOT put on the list the engine ends at exit: that
+      // driver releases the lock from its own trap, and the group kill is a SIGKILL, which runs no trap. An
+      // engine stopped while such a driver was between moving its holder record aside and removing the lock
+      // left `.config.lock` behind with no holder, and the next command for the team waited 10 s on it. It
+      // still leads its own group and ends by itself; only the storage drivers (a sqlite3 under them holds
+      // the store's writer lock) are ended with the engine.
+      if (process.platform !== "win32" && child.pid && !holdsRegistryLock) liveDriverGroups.add(child.pid);
       if (inputSupplied && process.platform === "win32") {
         // The child opens the file by name; this handle was only for the
         // unlink attempt in stageInput.
