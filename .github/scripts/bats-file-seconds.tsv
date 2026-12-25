@@ -12,7 +12,9 @@
 #   17835922722 17834854469 17833608203 17833404492 17832834282 17832427740
 # Each row is that run's elapsed time for the file (file_end rows, status 0, macOS). Shard 6
 # reached the 30-minute cap before its last 17 files, all of them under 30 s; those keep their
-# earlier row.
+# earlier row. One estimate: test_sync_read_state_incremental.bats measured 904 s there with all
+# seven random-history tests; macOS now runs two of them (the other seeds run on Linux only), so
+# its row is 350 (the file's other tests about 117 s, plus the two kept tests at the measured rate).
 # Regenerate: download each artifact (gh api
 # repos/fujibee/agmsg/actions/artifacts/<id>/zip), then
 #   awk -F'\t' '$1==1 && $2=="file_end" && $6=="macOS" && $13==0 {
@@ -194,7 +196,7 @@ test_storage_contract.bats	45
 test_sweep_enumeration.bats	13
 test_sync_autostart.bats	44
 test_sync_cipher.bats	9
-test_sync_read_state_incremental.bats	904
+test_sync_read_state_incremental.bats	350
 test_team.bats	113
 test_team_guidance_usage.bats	1
 test_team_list.bats	30
