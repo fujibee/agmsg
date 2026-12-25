@@ -912,9 +912,10 @@ agmsg_install_update_reading_hint() {   # <skill_dir> <release version>
 # One line pointing at agmsgd, only while it is off. Never turns it on. Kept in
 # one place so the wording, and later a different default, change here only.
 agmsg_install_daemon_hint() {   # <skill_dir>
-  local skill="$1" desired
-  # Not read is not off: no hint then.
-  desired="$(agmsg_daemon_intent_read "$skill/run/install.db" 5000 desired)" || return 0
+  local skill="$1" desired="" rc=0
+  desired="$(agmsg_daemon_intent_read "$skill/run/install.db" 5000 desired)" || rc=$?
+  # No record yet (a fresh install) is off. A record that could not be read is not: no hint then.
+  [ "$rc" -ne 2 ] || return 0
   [ "$desired" != on ] || return 0
   printf '    agmsgd (beta) delivers notices to Claude Code and Codex sessions directly. Turn it on with: bash %q daemon enable\n' "$skill/scripts/agmsg"
 }
