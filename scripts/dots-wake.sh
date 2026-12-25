@@ -31,6 +31,8 @@ D="$SKILL_DIR/run/dots"
 WAKE="bash $SKILL_DIR/scripts/dots-wake.sh"
 # shellcheck source=lib/duet-backup.sh
 source "$SCRIPT_DIR/lib/duet-backup.sh"
+# shellcheck source=lib/instance-id.sh
+source "$SCRIPT_DIR/lib/instance-id.sh"
 
 STAGE=""
 LOCKED=""
@@ -95,7 +97,7 @@ _lock_take() {
       read -r host pid nonce epoch <<<"$tok"
       now="$(date +%s)"
       if [ "$host" = "$(_host_id)" ]; then
-        case "$pid" in ''|*[!0-9]*) ;; *) kill -0 "$pid" 2>/dev/null || judged=1 ;; esac
+        case "$pid" in ''|*[!0-9]*) ;; *) _agmsg_pid_alive_local "$pid" || judged=1 ;; esac
       else
         case "$epoch" in ''|*[!0-9]*) ;; *) [ $((now - epoch)) -gt "$stale" ] && judged=1 ;; esac
       fi

@@ -23,6 +23,8 @@ SKILL_DIR="${SKILL_DIR:-$(cd "$HERE/../../../.." && pwd)}"
 export SKILL_DIR
 # shellcheck source=../../../lib/duet-backup.sh
 source "$SKILL_DIR/scripts/lib/duet-backup.sh"
+# shellcheck source=../../../lib/instance-id.sh
+source "$SKILL_DIR/scripts/lib/instance-id.sh"
 
 STAGE=""
 LOCK_ROOT=""
@@ -96,7 +98,7 @@ _lock_take() {   # <root>
       read -r host pid nonce epoch <<<"$tok"
       now="$(date +%s)"
       if [ "$host" = "$(_host_id)" ]; then
-        case "$pid" in ''|*[!0-9]*) ;; *) kill -0 "$pid" 2>/dev/null || judged=1 ;; esac
+        case "$pid" in ''|*[!0-9]*) ;; *) _agmsg_pid_alive_local "$pid" || judged=1 ;; esac
       else
         case "$epoch" in ''|*[!0-9]*) ;; *) [ $((now - epoch)) -gt "$stale" ] && judged=1 ;; esac
       fi

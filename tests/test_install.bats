@@ -905,9 +905,9 @@ sqlite3 "$fake/run/install.db" "SELECT state FROM daemon_owner;" > "$fake/seen-s
 echo "agmsg daemon start: running"
 EOF
   chmod +x "$fake/scripts/daemon.sh"
-  ( sleep 2; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none';" ) 3>&- &
+  ( sleep 2; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none';" ) 3>&- & bgpid=$!
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
-  wait
+  wait "$bgpid"
   [ "$status" -eq 0 ]
   [ "$(cat "$fake/seen-state")" = none ]
 }
@@ -1055,9 +1055,9 @@ _stopped_by_update_daemon_stub() {   # <dir> <exit code>
   _stopped_by_update_fixture "$fake" ready
   _stopped_by_update_daemon_stub "$fake" 0
   fns="$(_install_fns)"
-  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) & bgpid=$!
   run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
-  wait
+  wait "$bgpid"
   [ "$status" -eq 0 ]
   grep -Fq "agmsgd stopped before the update" <<<"$output"
   grep -Fq "agmsgd was running before the update; starting the updated version" <<<"$output"
@@ -1088,9 +1088,9 @@ _stopped_by_update_daemon_stub() {   # <dir> <exit code>
   fake="$FAKE_HOME/sbu2b"
   _stopped_by_update_fixture "$fake" ready "INSERT INTO daemon_intent VALUES('off',4);"
   _stopped_by_update_daemon_stub "$fake" 0
-  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) & bgpid=$!
   run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
-  wait
+  wait "$bgpid"
   [ "$status" -eq 0 ]
   [ ! -f "$fake/argv-log" ]
 }
@@ -1110,9 +1110,9 @@ exit 0
 STUB
   chmod +x "$fake/scripts/daemon.sh"
   fns="$(_install_fns)"
-  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) & bgpid=$!
   run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
-  wait
+  wait "$bgpid"
   [ "$status" -eq 0 ]
   [ "$(grep -c . "$fake/argv-log")" = 2 ]
   [ "$(sort -u "$fake/argv-log")" = "start --unless-off-at-op-gen 0" ]
@@ -1125,9 +1125,9 @@ STUB
   _stopped_by_update_fixture "$fake" ready
   _stopped_by_update_daemon_stub "$fake" 1
   fns="$(_install_fns)"
-  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) &
+  ( sleep 0.5; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none'" ) & bgpid=$!
   run bash -c 'set -u; source "$1"; agmsg_install_stop_daemon "$2" && agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
-  wait
+  wait "$bgpid"
   [ "$status" -eq 0 ]
   grep -Fq "agmsgd did not start after the update; run: bash " <<<"$output"
   grep -Fq 'sbu4\ with\ space/scripts/agmsg' <<<"$output"
@@ -1559,6 +1559,7 @@ _hold_exclusive_sqlite() {
   local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
   printf '%s\n' '#!/usr/bin/env bash' \
     'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'case "${1:-}" in *remote-sync.mjs) ;; *) exit 1 ;; esac' \
     'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
     'trap "exit 0" TERM INT' \
     'while :; do sleep 1; done' > "$fake_node"
@@ -1740,6 +1741,7 @@ _connect_testteam_for_handover() {
   local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
   printf '%s\n' '#!/usr/bin/env bash' \
     'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'case "${1:-}" in *remote-sync.mjs) ;; *) exit 1 ;; esac' \
     'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
     'trap "exit 0" TERM INT' \
     'while :; do sleep 1; done' > "$fake_node"
@@ -1791,6 +1793,7 @@ _connect_testteam_for_handover() {
   local fake_node="$SK/fake-node" fake_bin="$SK/fake-node-bin"
   printf '%s\n' '#!/usr/bin/env bash' \
     'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'case "${1:-}" in *remote-sync.mjs) ;; *) exit 1 ;; esac' \
     'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
     'trap "exit 0" TERM INT' \
     'while :; do sleep 1; done' > "$fake_node"
@@ -1897,6 +1900,9 @@ _resume_fixture() {  # $1 = last fatal message
     ));")"
   printf '%s\n' "$updated" > "$cfg"
   mkdir -p "$SK/run"
+  # The engine this update resumes is one the install runs itself (standalone, chosen): under
+  # sync mode agmsgd the resume is agmsgd's, which these tests do not start.
+  printf 'standalone\n' > "$SK/run/sync-mode"; : > "$SK/run/sync-mode-chosen"
   printf '%s\n' '{"at":"2026-11-30T08:00:00.000Z","event":"engine.start"}' \
     "{\"at\":\"2026-11-30T08:00:01.000Z\",\"event\":\"fatal\",\"message\":\"$1\"}" \
     > "$SK/run/remote-sync.testteam.log"
@@ -1904,6 +1910,7 @@ _resume_fixture() {  # $1 = last fatal message
   RESUME_NODE="$SK/fake-node"; RESUME_BIN="$SK/fake-node-bin"
   printf '%s\n' '#!/usr/bin/env bash' \
     'if [ "${1:-}" = "--version" ]; then echo v23.0.0; exit 0; fi' \
+    'case "${1:-}" in *remote-sync.mjs) ;; *) exit 1 ;; esac' \
     'echo "{\"event\":\"capabilities\",\"startup_nonce\":\"${AGMSG_SYNC_START_NONCE:-}\"}"' \
     'trap "exit 0" TERM INT' \
     'while :; do sleep 1; done' > "$RESUME_NODE"

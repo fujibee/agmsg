@@ -17,15 +17,23 @@ agmsg_team_syncs_on_demand() {
 }
 
 # agmsg_fetch_lock_live <lock-file> -> 0 while the lock names a process that is
-# still running (builtins only: the pid read from the lock's JSON, then kill -0).
-# A lock whose holder is gone is stale; remote.sh fetch replaces it itself.
+# still running (the pid read from the lock's JSON, then the shared liveness check:
+# a signal the sandbox refuses counts as alive, and ps must agree before a pid is
+# called gone). A lock whose holder is gone is stale; remote.sh fetch replaces it
+# itself. The check is loaded here, the one place that needs it, so a send or an
+# inbox that never meets another fetch does not read it; a live holder costs no
+# process, only a holder that looks gone is asked of ps.
 agmsg_fetch_lock_live() {
   local doc="" pid=""
   [ -f "$1" ] || return 1
   IFS= read -r doc < "$1" 2>/dev/null || [ -n "$doc" ] || return 1
   [[ "$doc" =~ \"pid\":([0-9]+) ]] || return 1
   pid="${BASH_REMATCH[1]}"
-  kill -0 "$pid" 2>/dev/null
+  if ! declare -F _agmsg_pid_alive_local >/dev/null 2>&1; then
+    # shellcheck source=instance-id.sh
+    . "$_AGMSG_FETCH_TEAM_DIR/instance-id.sh" 2>/dev/null || { kill -0 "$pid" 2>/dev/null; return; }
+  fi
+  _agmsg_pid_alive_local "$pid"
 }
 
 # agmsg_fetch_round <team> <seconds>
