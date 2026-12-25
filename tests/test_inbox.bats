@@ -645,7 +645,7 @@ STUB
   wait_stub '{"type":"nothing"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
   [ "$status" -eq 0 ]
-  [[ "$output" == *"already here"* ]]
+  grep -q -F -- 'already here' <<<"$output"
   [ ! -e "$TEST_SKILL_DIR/stub-args" ]
 }
 
@@ -653,7 +653,7 @@ STUB
   wait_stub '{"type":"messages","messages":[]}' "bash '$SCRIPTS/send.sh' testteam alice bob 'late one' >/dev/null"
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
   [ "$status" -eq 0 ]
-  [[ "$output" == *"late one"* ]]
+  grep -q -F -- 'late one' <<<"$output"
   [ "$(pair_unread_count testteam bob)" -eq 0 ]
   grep -q " 5 testteam bob\| testteam bob 5" "$TEST_SKILL_DIR/stub-args" || grep -q "testteam bob 5" "$TEST_SKILL_DIR/stub-args"
 }
@@ -676,7 +676,7 @@ STUB
   wait_stub '{"type":"could_not_check","reason":"team storage is jsonl"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
   [ "$status" -eq 0 ]
-  [[ "$output" == *"I could not check for new messages: team storage is jsonl"* ]]
+  grep -q -F -- 'I could not check for new messages: team storage is jsonl' <<<"$output"
   [[ "$output" != *"No new messages."* ]]
 }
 
@@ -709,7 +709,7 @@ STUB
   wait_stub '{"type":"nothing"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 7200
   [ "$status" -eq 0 ]
-  [[ "$output" == *"1 to 3600"* ]]
+  grep -q -F -- '1 to 3600' <<<"$output"
   [ ! -e "$TEST_SKILL_DIR/stub-args" ]
 }
 
@@ -725,7 +725,7 @@ STUB
   wait_stub '{"type":"failed","reason":"agmsgd did not answer the wait"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
   [ "$status" -eq 0 ]
-  [[ "$output" == *"the wait did not finish: agmsgd did not answer the wait"* ]]
+  grep -q -F -- 'the wait did not finish: agmsgd did not answer the wait' <<<"$output"
   [[ "$output" != *"No new messages."* ]]
 }
 
@@ -733,7 +733,7 @@ STUB
   wait_stub '{"type":"could_not_check","reason":"testteam storage is jsonl, not yet supported by check"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3
   [ "$status" -eq 0 ]
-  [[ "$output" == *"No new messages."* ]]
+  grep -q -F -- 'No new messages.' <<<"$output"
   [[ "$output" != *"could not check"* ]]
 }
 
@@ -756,7 +756,7 @@ EOF
   wait_stub '{"type":"busy"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
   [ "$status" -eq 0 ]
-  [[ "$output" == *"hello pc"* ]]
+  grep -q -F -- 'hello pc' <<<"$output"
   [ ! -e "$TEST_SKILL_DIR/stub-args" ]
 }
 
@@ -777,7 +777,7 @@ EOF
   wait_stub '{"type":"nothing"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --session s2
   [ "$status" -eq 0 ]
-  [[ "$output" == *"ordinary"* ]]
+  grep -q -F -- 'ordinary' <<<"$output"
   grep -q -- "--check .* testteam bob s2" "$TEST_SKILL_DIR/stub-args"
 }
 
@@ -796,7 +796,7 @@ EOF
   [ "$status" -eq 0 ]
   local cmd; cmd="$(printf '%q' "$SCRIPTS/agmsg")"
   [[ "$output" == *"agmsg: agmsgd is still the version from before the update. Restart it: $cmd daemon stop && $cmd daemon start"* ]]
-  [[ "$output" != *"ordinary check"* ]]
+  refute grep -q -F -- 'ordinary check' <<<"$output"
   [[ "$output" == *"No new messages."* ]]
 }
 
@@ -824,8 +824,8 @@ EOF
   wait_stub '{"type":"failed","reason":"agmsgd did not answer"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
   [ "$status" -eq 0 ]
-  [[ "$output" == *"agmsgd did not answer the check; reading directly"* ]]
-  [[ "$output" == *"still delivered"* ]]
+  grep -q -F -- 'agmsgd did not answer the check; reading directly' <<<"$output"
+  grep -q -F -- 'still delivered' <<<"$output"
   [ "$(pair_unread_count testteam bob)" -eq 0 ]
 }
 
@@ -848,8 +848,8 @@ EOF
   wait_stub '{"type":"nothing"}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob
   [ "$status" -eq 0 ]
-  [[ "$output" == *"still delivered, intent off"* ]]
-  [[ "$output" != *"did not come up"* ]]
+  grep -q -F -- 'still delivered, intent off' <<<"$output"
+  refute grep -q -F -- 'did not come up' <<<"$output"
   [ ! -e "$TEST_SKILL_DIR/stub-args" ]
 }
 
@@ -857,7 +857,7 @@ EOF
   wait_stub '{"type":"messages","messages":[],"stale":true,"checked_at":"2026-12-24T10:00:00.000Z"}' "bash '$SCRIPTS/send.sh' testteam alice bob 'cached one' >/dev/null"
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
   [ "$status" -eq 0 ]
-  [[ "$output" == *"agmsg: not checked with the server since 10:00:00 UTC; these are the messages already on this machine."* ]]
+  grep -q -F -- 'agmsg: not checked with the server since 10:00:00 UTC; these are the messages already on this machine.' <<<"$output"
   [[ "$output" == *"cached one"* ]]
 }
 
@@ -865,7 +865,7 @@ EOF
   wait_stub '{"type":"nothing","checked_at":"2026-12-24T09:59:50.000Z","stale":true}' ''
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
   [ "$status" -eq 0 ]
-  [[ "$output" == *"agmsg: not checked with the server since 09:59:50 UTC."* ]]
+  grep -q -F -- 'agmsg: not checked with the server since 09:59:50 UTC.' <<<"$output"
   [[ "$output" == *"No new messages."* ]]
 }
 
@@ -873,7 +873,7 @@ EOF
   wait_stub '{"type":"messages","messages":[],"stale":true}' "bash '$SCRIPTS/send.sh' testteam alice bob 'cached two' >/dev/null"
   run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 5
   [ "$status" -eq 0 ]
-  [[ "$output" == *"agmsg: not checked with the server yet; these are the messages already on this machine."* ]]
+  grep -q -F -- 'agmsg: not checked with the server yet; these are the messages already on this machine.' <<<"$output"
   [[ "$output" != *" UTC"* ]]
 }
 
