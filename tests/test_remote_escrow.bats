@@ -1044,6 +1044,11 @@ plaintext_binding_endpoint() {
   run bash -c '
     . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
     SENT="'"$BATS_TEST_TMPDIR"'/sent"; : > "$SENT"
+    # From epoch 2 on the publish first asks which body form the server takes (the v2 probe of
+    # remote-sync.sh); this team is not connected, so a stand-in answers it v1 (an account with no key).
+    mkdir -p "'"$BATS_TEST_TMPDIR"'/probe"
+    printf "#!/bin/bash\necho v1\n" > "'"$BATS_TEST_TMPDIR"'/probe/remote-sync.sh"
+    SCRIPT_DIR="'"$BATS_TEST_TMPDIR"'/probe"
     _remote_escrow_local_epoch() { echo 3; }
     _remote_escrow_register_device() { return 0; }
     _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
@@ -1063,6 +1068,37 @@ plaintext_binding_endpoint() {
   has "$output" "first run stopped"
   has "$output" "second run ok"
   has "$output" "2 3 "
+}
+
+@test "escrow publish: when the server takes the v2 body, the own bundle is refreshed once before sending, then epochs go in order" {
+  run bash -c '
+    . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    SENT="'"$BATS_TEST_TMPDIR"'/sent"; : > "$SENT"
+    # From epoch 2 on the publish first asks which body form the server takes (the v2 probe of
+    # remote-sync.sh); this team is not connected, so a stand-in answers it v1 (an account with no key).
+    mkdir -p "'"$BATS_TEST_TMPDIR"'/probe"
+    printf "#!/bin/bash\necho v2\n" > "'"$BATS_TEST_TMPDIR"'/probe/remote-sync.sh"
+    SCRIPT_DIR="'"$BATS_TEST_TMPDIR"'/probe"
+    BUNDLE="'"$BATS_TEST_TMPDIR"'/bundle"; : > "$BUNDLE"
+    _remote_escrow_install_bundle() { echo "$2" >> "$BUNDLE"; return 0; }
+    _remote_escrow_local_epoch() { echo 3; }
+    _remote_escrow_register_device() { return 0; }
+    _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
+    _remote_escrow_send_epoch() {
+      # the server needs epoch N-1 before N, and the first send of epoch 3 fails
+      local have; have="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"
+      [ "$4" -eq $((have + 1)) ] || { echo "out of order: $4 after $have" >&2; return 1; }
+      echo "$4" >> "$SENT"; echo "$4" > "'"$BATS_TEST_TMPDIR"'/server_epoch"
+    }
+    echo 1 > "'"$BATS_TEST_TMPDIR"'/server_epoch"
+    _remote_escrow_publish_epoch team cfg http://o http://o/t/s team-id && echo "run ok"
+    tr "\n" " " < "$SENT"; echo
+    echo "bundle refreshed $(wc -l < "$BUNDLE" | tr -d " ") time(s)"
+  '
+  [ "$status" -eq 0 ]
+  has "$output" "run ok"
+  has "$output" "2 3 "
+  has "$output" "bundle refreshed 1 time(s)"
 }
 
 LIMIT_TEXT='This org is at its terminal limit: 0 of 0 terminals on the free plan. No terminal was added. Open Billing in your agmsg cloud console (localhost:15180) to move to a plan that allows more.'
