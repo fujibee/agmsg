@@ -1070,35 +1070,33 @@ plaintext_binding_endpoint() {
   has "$output" "2 3 "
 }
 
-@test "escrow publish: when the server takes the v2 body, the own bundle is refreshed once before sending, then epochs go in order" {
+@test "escrow publish: when the server takes the v2 body, the own bundle is refreshed once before the first epoch is sent, then epochs go in order" {
   run bash -c '
     . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
-    SENT="'"$BATS_TEST_TMPDIR"'/sent"; : > "$SENT"
+    # One log for every event, so the order itself is what is checked.
+    EVENTS="'"$BATS_TEST_TMPDIR"'/events"; : > "$EVENTS"
     # From epoch 2 on the publish first asks which body form the server takes (the v2 probe of
-    # remote-sync.sh); this team is not connected, so a stand-in answers it v1 (an account with no key).
+    # remote-sync.sh); this team is not connected, so a stand-in answers it v2 (an account with a key).
     mkdir -p "'"$BATS_TEST_TMPDIR"'/probe"
     printf "#!/bin/bash\necho v2\n" > "'"$BATS_TEST_TMPDIR"'/probe/remote-sync.sh"
     SCRIPT_DIR="'"$BATS_TEST_TMPDIR"'/probe"
-    BUNDLE="'"$BATS_TEST_TMPDIR"'/bundle"; : > "$BUNDLE"
-    _remote_escrow_install_bundle() { echo "$2" >> "$BUNDLE"; return 0; }
+    _remote_escrow_install_bundle() { echo refresh >> "$EVENTS"; return 0; }
     _remote_escrow_local_epoch() { echo 3; }
     _remote_escrow_register_device() { return 0; }
     _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
     _remote_escrow_send_epoch() {
-      # the server needs epoch N-1 before N, and the first send of epoch 3 fails
+      # the server needs epoch N-1 before N
       local have; have="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"
       [ "$4" -eq $((have + 1)) ] || { echo "out of order: $4 after $have" >&2; return 1; }
-      echo "$4" >> "$SENT"; echo "$4" > "'"$BATS_TEST_TMPDIR"'/server_epoch"
+      echo "send-$4" >> "$EVENTS"; echo "$4" > "'"$BATS_TEST_TMPDIR"'/server_epoch"
     }
     echo 1 > "'"$BATS_TEST_TMPDIR"'/server_epoch"
     _remote_escrow_publish_epoch team cfg http://o http://o/t/s team-id && echo "run ok"
-    tr "\n" " " < "$SENT"; echo
-    echo "bundle refreshed $(wc -l < "$BUNDLE" | tr -d " ") time(s)"
+    echo "events: $(tr "\n" "," < "$EVENTS")"
   '
   [ "$status" -eq 0 ]
   has "$output" "run ok"
-  has "$output" "2 3 "
-  has "$output" "bundle refreshed 1 time(s)"
+  has "$output" "events: refresh,send-2,send-3,"
 }
 
 LIMIT_TEXT='This org is at its terminal limit: 0 of 0 terminals on the free plan. No terminal was added. Open Billing in your agmsg cloud console (localhost:15180) to move to a plan that allows more.'
