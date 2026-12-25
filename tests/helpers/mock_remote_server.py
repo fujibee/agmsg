@@ -1715,8 +1715,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             team_id = data.get("team_id", "")
             # What a device scoped to a widened grant list must send: the header naming the team.
+            # Agmsg-Team-Mode rides with it here, not read elsewhere in this file: the claim is
+            # whichever request first names the team, and for a brand-new team that is this one.
             DEVICE_STATE.setdefault("connect_team_headers", []).append(
-                [team_id, self.headers.get("Agmsg-Team-ID", "")])
+                [team_id, self.headers.get("Agmsg-Team-ID", ""), self.headers.get("Agmsg-Team-Mode", "")])
             if PER_TEAM_GRANTS and team_id not in GRANTED_TEAM_IDS:
                 self._send_json(404, {"protocol_version": 1,
                                       "error": {"code": "team-not-found", "message": "team is not provisioned"}})

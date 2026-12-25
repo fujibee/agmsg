@@ -95,6 +95,15 @@ CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
 REMOTE_DEVICE_LINK_ONLY=0
 # 1 when `connect --e2ee` was given: the device code request then names its team in "e2ee_team_ids" (an ordinary connect sends an empty list).
 REMOTE_DEVICE_E2EE=0
+# Set only while cmd_connect runs, to own/default/empty: the Agmsg-Team-Mode value for every
+# request this connect sends that also carries Agmsg-Team-ID, INCLUDING the ones sent before
+# the binding exists -- those are the requests that can claim the team (the first request
+# naming a new team id is the claim), so they cannot wait for a stored field that is not
+# written yet. A request outside a connect that has no stored team_mode to read sends none,
+# which is correct: either the team was never bound against a server naming this feature, or
+# (a pull's bootstrap read) the team is already claimed and nothing here needs to claim it
+# again. Read by _remote_team_header_lines below; nothing else should read or set it.
+_REMOTE_CONNECT_TEAM_MODE=""
 
 _agmsg_sqlesc() { printf %s "$1" | LC_ALL=C sed "s/'/''/g"; }
 
@@ -525,6 +534,21 @@ _remote_curl_quote() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
+# _remote_team_header_lines <team_id> [team_mode] -> the Agmsg-Team-ID line, plus an
+# Agmsg-Team-Mode line right after it when a mode is known. One place for every request
+# builder that sends Agmsg-Team-ID, so they all resolve Agmsg-Team-Mode the same way:
+# the explicit <team_mode> argument when the caller already has one (read from a bound
+# team's own config), else this process's connect-scoped value when a connect is running
+# (_REMOTE_CONNECT_TEAM_MODE, set once in cmd_connect -- see its own comment), else none.
+_remote_team_header_lines() {
+  local team_id="$1" team_mode="${2:-}"
+  [ -n "$team_id" ] || return 0
+  printf 'header = "Agmsg-Team-ID: %s"\n' "$(_remote_curl_quote "$team_id")"
+  [ -n "$team_mode" ] || team_mode="$_REMOTE_CONNECT_TEAM_MODE"
+  [ -n "$team_mode" ] && printf 'header = "Agmsg-Team-Mode: %s"\n' "$(_remote_curl_quote "$team_mode")"
+  return 0
+}
+
 # _remote_curl_path <path> — render <path> for embedding INSIDE a curl -K config
 # file. On Windows/Git Bash, MSYS translates POSIX paths to Windows form only for
 # a native binary's argv, NOT for paths read from a config file's contents, so an
@@ -551,7 +575,7 @@ _remote_http_post_json_retrying() {
 }
 
 _remote_http_post_json() {
-  local url="$1" body_file="$2" out_file="$3" header_file="$4" team_header="${5:-}" cfg http_code \
+  local url="$1" body_file="$2" out_file="$3" header_file="$4" team_header="${5:-}" team_mode="${6:-}" cfg http_code \
     work_dir header_fifo copier_pid curl_output curl_status=0 curl_err
   # ONE ALLOCATION BEFORE THE TRAP, AND EVERYTHING ELSE INSIDE IT.
   #
@@ -628,7 +652,7 @@ _remote_http_post_json() {
     printf 'header = "Agmsg-Protocol-Version: 1"\n'
     printf 'header = "Agmsg-Client-Version: %s"\n' "$(_remote_curl_quote "$(_remote_client_version)")"
     # A device whose grants were widened is scoped by this header, as on every team route.
-    if [ -n "$team_header" ]; then printf 'header = "Agmsg-Team-ID: %s"\n' "$(_remote_curl_quote "$team_header")"; fi
+    _remote_team_header_lines "$team_header" "$team_mode"
     printf 'dump-header = "%s"\n' "$(_remote_curl_path "$header_fifo")"
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
@@ -827,7 +851,7 @@ _remote_http_get_json_retrying() {
 }
 
 _remote_http_get_json() {
-  local url="$1" team_id="$2" out_file="$3" cfg curl_output curl_status=0 \
+  local url="$1" team_id="$2" out_file="$3" team_mode="${4:-}" cfg curl_output curl_status=0 \
     curl_err work_dir
   # One allocation, then the trap, then everything else inside it -- the same
   # shape as the POST helper and for the same two reasons. A trap set inside a
@@ -845,7 +869,7 @@ _remote_http_get_json() {
     printf 'request = "GET"\n'
     printf 'header = "Agmsg-Protocol-Version: 1"\n'
     printf 'header = "Agmsg-Client-Version: %s"\n' "$(_remote_curl_quote "$(_remote_client_version)")"
-    printf 'header = "Agmsg-Team-ID: %s"\n' "$team_id"
+    _remote_team_header_lines "$team_id" "$team_mode"
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
@@ -913,7 +937,7 @@ _remote_http_json_call_retrying() {
 }
 
 _remote_http_json_call() {
-  local method="$1" url="$2" body_file="$3" out_file="$4" team_header="${5:-}" \
+  local method="$1" url="$2" body_file="$3" out_file="$4" team_header="${5:-}" team_mode="${6:-}" \
     cfg curl_output curl_status=0 curl_err work_dir
   work_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-curl.XXXXXX")"
   trap "rm -rf $(printf '%q' "$work_dir")" EXIT INT TERM
@@ -930,9 +954,7 @@ _remote_http_json_call() {
       printf 'header = "Content-Type: application/json"\n'
       printf 'data = "@%s"\n' "$(_remote_curl_path "$body_file")"
     fi
-    if [ -n "$team_header" ]; then
-      printf 'header = "Agmsg-Team-ID: %s"\n' "$(_remote_curl_quote "$team_header")"
-    fi
+    _remote_team_header_lines "$team_header" "$team_mode"
     printf 'connect-timeout = "10"\n'
     printf 'max-time = "15"\n'
     printf 'max-filesize = "2097152"\n'
@@ -1081,39 +1103,6 @@ _remote_binding_lists_feature() {
         WHERE value='$(_agmsg_sqlesc "$feature")')
       ELSE 0 END;" 2>/dev/null)" || return 1
   [ "$found" = "1" ]
-}
-
-# _remote_team_mode_sql_value <caps_escaped> <is_own> -> a SQL-embeddable value
-# (quoted 'default'/'own', or the bare word null) for $.remote_binding.team_mode,
-# decided once, at the moment the binding is written (connect or pull's
-# bootstrap-bind), and never re-derived at request time. <caps_escaped> is the
-# SQL-already-escaped capabilities/connect-response document (the same string
-# each writer already builds for the 'capabilities' field of the same json_object()).
-# <is_own> must be THIS connect's own REMOTE_DEVICE_E2EE (1 or 0) -- NOT the binding_cipher
-# being written: a default (escrow) team is age-v1 too, so age-v1 alone would mark every
-# escrowed default team "own", which is exactly the distinction this header exists to carry.
-# Nor is it safe to re-derive later from whether the team now holds a key locally -- after an
-# escrow connect it does, so a later re-check of the same kind would say "own" just as wrongly.
-#
-# null (no field at all) when the server's own feature list does not name
-# team-mode-header -- a team connected to a server with no opinion on this sends
-# no header, and a team connected before this build has no field either, which
-# reads the same way: no header, no record (pm's rule).
-_remote_team_mode_sql_value() {
-  local caps_escaped="$1" is_own="$2" lists_feature
-  lists_feature="$(_remote_sql "SELECT CASE
-      WHEN json_type('$caps_escaped','\$.features')='array'
-      THEN (SELECT count(*) FROM json_each('$caps_escaped','\$.features') WHERE value='team-mode-header')
-      ELSE 0 END;" 2>/dev/null)" || lists_feature=0
-  if [ "$lists_feature" != "1" ]; then
-    printf 'null'
-    return 0
-  fi
-  if [ "$is_own" -eq 1 ] 2>/dev/null; then
-    printf "'own'"
-  else
-    printf "'default'"
-  fi
 }
 
 # _remote_device_pending_file <origin> <team> -> path of the saved approval for that
@@ -2100,7 +2089,7 @@ _remote_device_endpoint_json() {
   fi
 }
 
-# _remote_write_binding <cfg> <endpoint> <binding_cipher> <resp_file> [expected_binding_revision] [device_endpoint] [is_own]
+# _remote_write_binding <cfg> <endpoint> <binding_cipher> <resp_file> [expected_binding_revision] [device_endpoint] [team_mode]
 # Records the binding on the team config from a capability snapshot. No
 # credential is stored: the snapshot holds nothing that cannot be fetched
 # again, and the team_id is a value we minted ourselves.
@@ -2110,15 +2099,22 @@ _remote_device_endpoint_json() {
 # which is why the archive step above is a shared primitive rather than a
 # private step of this function.
 #
-# <is_own> (1/0) is THIS call's own answer to "own or default", straight from
-# the caller's own REMOTE_DEVICE_E2EE -- only the first-ever connect has that
-# authority. Left empty (the adopt path's case: it is joining a registration
-# this device did not decide), the existing team_mode already on the config
-# being replaced carries forward unchanged, so adopting what somebody else
-# set up neither invents a team_mode nor loses the one already recorded.
+# <team_mode> is one of "own", "default", or "none" -- the exact value the
+# caller already decided, straight from _REMOTE_CONNECT_TEAM_MODE (own/default)
+# or its own absence (none, the server does not list team-mode-header). This
+# is NOT re-derived from <resp_file>'s own features list: that list is the
+# team-scoped capability snapshot, which on at least one real deployment shape
+# answers a DIFFERENT features list than the origin-level health check
+# _REMOTE_CONNECT_TEAM_MODE was decided from, so re-deriving here could
+# disagree with the value already sent on this same connect's own requests.
+# Only the first-ever connect has the authority to decide this at all. Left
+# empty (the adopt path's case: it is joining a registration this device did
+# not decide), the existing team_mode already on the config being replaced
+# carries forward unchanged, so adopting what somebody else set up neither
+# invents a team_mode nor loses the one already recorded.
 _remote_write_binding() {
   local cfg="$1" endpoint="$2" binding_cipher="$3" resp_file="$4" \
-    expected_binding_revision="${5:-}" device_endpoint="${6:-}" is_own="${7:-}"
+    expected_binding_revision="${5:-}" device_endpoint="${6:-}" team_mode="${7:-}"
   local resp_escaped cfg_escaped connected_at updated \
     server_instance_id remote_team_id remote_team_name protocol_version \
     current_binding_revision existing_team_mode team_mode_sql
@@ -2150,16 +2146,18 @@ _remote_write_binding() {
     fi
   fi
   cfg_escaped="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
-  if [ -n "$is_own" ]; then
-    team_mode_sql="$(_remote_team_mode_sql_value "$resp_escaped" "$is_own")"
-  else
-    existing_team_mode="$(_remote_read_config_field "$cfg" '$.remote_binding.team_mode')"
-    if [ -n "$existing_team_mode" ] && [ "$existing_team_mode" != "null" ]; then
-      team_mode_sql="'$(_agmsg_sqlesc "$existing_team_mode")'"
-    else
-      team_mode_sql="null"
-    fi
-  fi
+  case "$team_mode" in
+    own|default) team_mode_sql="'$team_mode'" ;;
+    none) team_mode_sql="null" ;;
+    *)
+      existing_team_mode="$(_remote_read_config_field "$cfg" '$.remote_binding.team_mode')"
+      if [ -n "$existing_team_mode" ] && [ "$existing_team_mode" != "null" ]; then
+        team_mode_sql="'$(_agmsg_sqlesc "$existing_team_mode")'"
+      else
+        team_mode_sql="null"
+      fi
+      ;;
+  esac
   # A write that points the team at a DIFFERENT server must not orphan the
   # binding it replaces (#849). The local sync rows and keys for the old server
   # survive this write untouched -- they are keyed on (server_instance_id,
@@ -4796,6 +4794,18 @@ cmd_connect() {
     binding_cipher="none"
   fi
 
+  # Decided once, here: the value every request THIS connect sends from now on uses for
+  # Agmsg-Team-Mode, including the /v1/connect POST below, which runs before any binding
+  # exists to read a stored value from -- see _REMOTE_CONNECT_TEAM_MODE's own comment.
+  _REMOTE_CONNECT_TEAM_MODE=""
+  if _remote_server_lists_feature "$endpoint" team-mode-header; then
+    if [ "$REMOTE_DEVICE_E2EE" -eq 1 ]; then
+      _REMOTE_CONNECT_TEAM_MODE="own"
+    else
+      _REMOTE_CONNECT_TEAM_MODE="default"
+    fi
+  fi
+
   # The body: the team's id and name, plus the roster from .agents — each
   # agent's key is its name and its minted member_id comes with it.
   local cfg_escaped body_file resp_file header_file http_code
@@ -4897,7 +4907,8 @@ cmd_connect() {
       esac
       exit 1
     else
-      _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$resp_file" "" "$device_origin" "$REMOTE_DEVICE_E2EE" || exit 1
+      _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$resp_file" "" "$device_origin" \
+        "${_REMOTE_CONNECT_TEAM_MODE:-none}" || exit 1
     fi
   fi
 

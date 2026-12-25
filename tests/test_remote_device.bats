@@ -189,6 +189,33 @@ recorded_device_endpoint() {   # [team]
   [ "$(count_pushed "before the connect")" = 1 ]
 }
 
+@test "device connect: a server listing team-mode-header gets Agmsg-Team-Mode default on a plain connect's /v1/connect, and the binding stores it" {
+  start_mock MOCK_FEATURES=team-mode-header
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.connect_team_headers[0][2]')" = "default" ]
+  [ "$(jq -r '.remote_binding.team_mode' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "default" ]
+  stop_engine
+}
+
+@test "device connect: --e2ee gets Agmsg-Team-Mode own on the same /v1/connect, from this connect's own choice, not a later read" {
+  start_mock MOCK_FEATURES=team-mode-header
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.connect_team_headers[0][2]')" = "own" ]
+  [ "$(jq -r '.remote_binding.team_mode' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "own" ]
+  stop_engine
+}
+
+@test "device connect: a server not listing team-mode-header sends no Agmsg-Team-Mode at all, and the binding carries no field" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.connect_team_headers[0][2]')" = "" ]
+  [ "$(jq -r '.remote_binding.team_mode' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "null" ]
+  stop_engine
+}
+
 @test "device connect: approves with the device keys, records the server's address only, and never prints a credential" {
   start_mock MOCK_FEATURES=device-approval
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
