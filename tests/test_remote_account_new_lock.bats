@@ -56,7 +56,7 @@ teardown() {
   ln -s "$SCRIPTS/internal/account-key-new-lock-cli-entry.mjs" "$link"
   run env AGMSG_SYNC_CONNECTION_DIR="$TEST_SKILL_DIR" node "$link" "$cfg" "$AGMSG_KEY_FILE"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"agmsg:"* ]]
+  grep -q -F -- 'agmsg:' <<<"$output"
   [[ "$output" != "" ]]
 }
 
@@ -102,7 +102,7 @@ new_lock_confirm_tty() {
   node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
   run new_lock_confirm_tty n
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Nothing changed on your account."* ]]
+  grep -q -F -- 'Nothing changed on your account.' <<<"$output"
   [[ "$output" != *"is not connected to a server"* ]]
 }
 
@@ -129,6 +129,6 @@ new_lock_confirm_tty() {
   node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
   run new_lock_confirm_tty eof-partial-y
   [ "$status" -ne 0 ]
-  [[ "$output" == *"Nothing changed on your account."* ]]
+  grep -q -F -- 'Nothing changed on your account.' <<<"$output"
   [[ "$output" != *"is not connected to a server"* ]]
 }
