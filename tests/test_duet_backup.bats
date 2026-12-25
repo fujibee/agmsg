@@ -137,6 +137,19 @@ _host_of() {
   [ "$(_gens)" -eq 1 ]
 }
 
+@test "backup: a lock held by a process this user may not signal is a live lock, not a dead one" {
+  _on_duet
+  mkdir -p "$ROOT/lock.d"
+  # pid 1 exists on every host; a signal to it from another user is refused (EPERM), which says it
+  # is there. A plain kill -0 read that as gone and took the lock from a live holder.
+  printf '%s 1 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$ROOT/lock.d/owner"
+  run env AGMSG_DUET_LOCK_WAIT=2 bash "$AB" backup
+  [ "$status" -ne 0 ]
+  grep -q 'held' <<<"$output"
+  [ -f "$ROOT/lock.d/owner" ]
+  [ "$(_gens)" -eq 0 ]
+}
+
 @test "backup: a lock whose holder died before writing its token is recovered once it is a minute old, and kept while it is new" {
   _on_duet
   mkdir -p "$ROOT/lock.d"

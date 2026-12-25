@@ -65,6 +65,10 @@ export const HELD_RETRY_MS = 30_000;
 export const LOCK_RETRY_MS = 5_000;
 export const UNLOCK_RETRY_MS = 5 * 60_000;
 export const SAY_AGAIN_MS = 30 * 60_000;
+// After the last open wait for a fetch-mode team ends, its engine runs this much longer, so a wait
+// that opens right after reuses the running child instead of starting a second one.
+export const DEMAND_GRACE_MS = 30_000;
+export const WAIT_ENGINE_INTERVAL_S = 15;
 // A team that syncs on demand gets one round trip per tick, and one when agmsgd
 // starts. Not the 5 s poll: a round trip is a whole `once` child (no idle skip,
 // about fifty processes when it prepares a push), where the resident engine
@@ -125,6 +129,22 @@ export function syncsOnDemand(installRoot, team) {
     return readFileSync(join(connectionRoot(installRoot), "run", `remote-sync.${team}.mode`), "utf8")
       .split("\n")[0].trim() === "fetch";
   } catch { return false; }
+}
+
+// agmsgd is "up and serving" a team when the state file it keeps for that team was written
+// lately by a live supervisor. A stopped, crashed or turned-off agmsgd leaves no such file
+// that stays fresh, so nothing here depends on how it was turned off.
+const SERVING_FRESH_MS = 150_000;   // the supervisor rewrites a state file at least every 60 s
+export function supervisorServesTeam(installRoot, team, now = Date.now()) {
+  let state;
+  try { state = JSON.parse(readFileSync(supervisorStatePath(installRoot, team), "utf8")); } catch { return false; }
+  if (!state || !Number.isInteger(state.supervisor_pid)) return false;
+  try { process.kill(state.supervisor_pid, 0); } catch (error) { if (error?.code !== "EPERM") return false; }
+  // A team agmsgd holds back (stopped on request) or leaves to an engine the user started is not
+  // being served: an engine started by hand for it is the user's, and runs.
+  if (state.state === "held" || state.state === "held_elsewhere") return false;
+  const at = Date.parse(state.updated_at);
+  return Number.isFinite(at) && now - at <= SERVING_FRESH_MS;
 }
 
 // The teams that are connected: a team config with a binding that has an endpoint
@@ -249,7 +269,7 @@ export function createSyncSupervisor({
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { FETCH_KILL_MS, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, ...limits };
+  const L = { DEMAND_GRACE_MS, FETCH_KILL_MS, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, ...limits };
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
@@ -316,13 +336,21 @@ export function createSyncSupervisor({
     return out;
   }
 
-  function childEnv(team) {
+  function childEnv(team, engineId = null) {
     const out = {};
     for (const [key, value] of Object.entries(env)) if (!SECRET_ENV.test(key) && value !== undefined) out[key] = value;
     const ca = recordedCa(team);
     if (out.CURL_CA_BUNDLE === undefined && ca.curl) out.CURL_CA_BUNDLE = ca.curl;
     if (out.NODE_EXTRA_CA_CERTS === undefined && ca.node) out.NODE_EXTRA_CA_CERTS = ca.node;
     out.AGMSG_SYNC_SUPERVISED = "agmsgd";
+    // Names this one engine process in the stamp it writes, so a round can be told from one written
+    // by anything else that shares the stamp file (a direct once or fetch run, an earlier engine).
+    delete out.AGMSG_SYNC_ENGINE_ID;
+    if (engineId !== null) out.AGMSG_SYNC_ENGINE_ID = engineId;
+    // An engine run only because a wait is open on an on-demand team keeps the read-state round to
+    // once a minute while idle: the freshness of the fetch tick it replaces, without a driver
+    // process every few seconds. An engine-mode team's engine is not asked to.
+    if (syncsOnDemand(installRoot, team)) out.AGMSG_SYNC_READ_STATE_IDLE_MS = "1"; // a flag; the one-minute bound is the idle safety net
     // Named in the engine's lifetime lock, so a later agmsgd can tell its own previous child.
     out.AGMSG_SYNC_SUPERVISED_BY = `${process.pid}:${startedAtMs}`;
     return out;
@@ -416,7 +444,7 @@ export function createSyncSupervisor({
     // The wait for the lock can be long: whatever was true when this start began
     // (running, agmsgd mode, the team connected) is asked again now, and once the
     // daemon is stopping nothing is ever started.
-    if (stopping || readMode() !== "agmsgd" || !listTeams().includes(team)) return;
+    if (stopping || readMode() !== "agmsgd" || !engineWanted(team)) return;
     // An engine the previous agmsgd started and left behind (it was killed, or crashed, with
     // its child running) is that agmsgd's to end, so it is ended here: only when the lifetime
     // lock names a supervisor that is gone, and never an engine that does not name one.
@@ -443,8 +471,14 @@ export function createSyncSupervisor({
     }
     let child;
     try {
-      child = spawnProcess("bash", [join(scriptsDir, "remote-sync.sh"), "run", "--team", team], {
-        env: childEnv(team), stdio: ["ignore", fd, fd], windowsHide: true,
+      // An engine run only for a wait on an on-demand team cycles every WAIT_ENGINE_INTERVAL_S: the
+      // wait itself looks every 15 s, and a faster idle cycle costs a driver process each time.
+      const engineId = randomBytes(8).toString("hex");
+      entry.engineId = engineId;
+      const args = ["run", "--team", team];
+      if (syncsOnDemand(installRoot, team)) args.push("--interval", String(WAIT_ENGINE_INTERVAL_S));
+      child = spawnProcess("bash", [join(scriptsDir, "remote-sync.sh"), ...args], {
+        env: childEnv(team, engineId), stdio: ["ignore", fd, fd], windowsHide: true,
       });
     } catch (error) {
       try { closeSync(fd); } catch { /* ignore */ }
@@ -537,6 +571,62 @@ export function createSyncSupervisor({
     }
   }
 
+  // ---- a wait on a server-bound fetch-mode team: the engine runs for as long as a wait is open ----
+  // While a wait is open for such a team the team's resident engine runs INSTEAD of the per-tick
+  // fetch child (never both: the engine starts only after a running fetch child has ended, and a
+  // fetch child starts only after the engine child has ended). When the last wait ends the engine
+  // keeps running for DEMAND_GRACE_MS, then it is stopped and the plain fetch ticks resume.
+  const demand = new Map(); // team -> { count, graceUntil }
+
+  function holdEngine(team) {
+    let d = demand.get(team);
+    if (!d) { d = { count: 0, graceUntil: null }; demand.set(team, d); }
+    d.count += 1; d.graceUntil = null;
+    let released = false;
+    return function release() {
+      if (released) return;
+      released = true;
+      d.count -= 1;
+      if (d.count <= 0) { d.count = 0; d.graceUntil = now() + L.DEMAND_GRACE_MS; }
+    };
+  }
+
+  function demanded() {
+    const out = new Set();
+    for (const [team, d] of demand) {
+      if (d.count > 0 || (d.graceUntil !== null && now() < d.graceUntil)) out.add(team);
+      else demand.delete(team);
+    }
+    return out;
+  }
+
+  // Engine teams to tick: the ones whose mode is engine, plus fetch-mode teams a wait is holding.
+  function engineWanted(team) {
+    return listTeams().includes(team) || (demanded().has(team) && listFetchTeams().includes(team));
+  }
+
+  // Did a pull round that BEGAN at or after sinceMs complete successfully on THIS engine process?
+  // The evidence is the stamp the engine already writes after each completed cycle (last_success_at,
+  // and last_duration_ms, so the cycle's start is the difference). A running engine, a heartbeat, an
+  // empty store, a stamp from an earlier engine process or a round that began before the question do
+  // not count. Nothing is started to answer this: one small file read.
+  function roundSince(team, sinceMs) {
+    const entry = teams.get(team);
+    if (!entry || !entry.child || entry.state !== "running") return { ok: false, reason: "the sync engine is not running" };
+    const stamp = readJson(join(runDir, `remote-sync.${team}.cycles.json`));
+    const completed = Date.parse(stamp?.last_success_at ?? "");
+    const duration = stamp?.last_duration_ms;
+    if (!Number.isFinite(completed) || !Number.isFinite(duration)) return { ok: false, reason: "no completed sync round on record yet" };
+    // The stamp file is shared with every other writer (a direct once or fetch run, an earlier
+    // engine): only a round this engine process wrote itself counts.
+    if (!entry.engineId || stamp?.engine_id !== entry.engineId) return { ok: false, reason: "the last completed round was not written by this engine process" };
+    if (completed < (entry.startedAt ?? 0)) return { ok: false, reason: "the last completed round is from an earlier engine process" };
+    // When this engine's last round began: what a cached answer can honestly say it was checked as of.
+    const began = iso(completed - duration);
+    if (completed - duration < sinceMs) return { ok: false, reason: "the last completed round began before the question", last_began_at: began };
+    return { ok: true, completed_at: iso(completed), began_at: began };
+  }
+
   async function tick(team) {
     const entry = record(team);
     const t = now();
@@ -622,19 +712,25 @@ export function createSyncSupervisor({
       }
       return;
     }
-    const wanted = new Set(listTeams());
+    const held = demanded();
+    const fetchTeams = listFetchTeams();
+    const wanted = new Set([...listTeams(), ...fetchTeams.filter(team => held.has(team))]);
     for (const [team, entry] of teams) {
       if (!wanted.has(team) && entry.child) terminate(entry);
     }
     for (const team of wanted) {
+      // A fetch round trip that is still running ends first: never the engine and a fetch child at once.
+      if (held.has(team) && fetches.get(team)?.child) { terminateFetch(fetches.get(team)); continue; }
       try { await tick(team); }
       catch (error) { log(`sync: ${team}: supervisor error: ${error.message}`); }
     }
-    const fetchWanted = new Set(listFetchTeams());
+    const fetchWanted = new Set(fetchTeams.filter(team => !wanted.has(team)));
     for (const [team, entry] of fetches) {
       if (!fetchWanted.has(team) && entry.child) terminateFetch(entry);
     }
     for (const team of fetchWanted) {
+      // The engine child of a team that just left demand ends first, then the fetch ticks resume.
+      if (teams.get(team)?.child) continue;
       try { await fetchTick(team); }
       catch (error) { log(`sync: ${team}: supervisor error: ${error.message}`); }
     }
@@ -797,6 +893,10 @@ export function createSyncSupervisor({
     pollOnce,
     stop,
     reportTimeout: () => false,
+    // For the agent wait (agmsgd main): hold the engine for a server-bound team while a wait is open,
+    // and ask whether a round that began after the question has completed.
+    holdEngine,
+    roundSince,
     // For tests and status: what is known per team right now.
     states: () => [...teams.values(), ...fetches.values()].map(entry => ({ team: entry.team, state: entry.state, reason: entry.reason, pid: entry.pid,
       restarts: entry.restarts, failures: entry.failures, nextRetryAt: entry.nextRetryAt })),

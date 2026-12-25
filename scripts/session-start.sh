@@ -148,6 +148,22 @@ rm -f "$RUN_DIR/seat-pending.$_pending_sid"
 AGMSG_SESSION_START_SKIP_DIRECTIVE=0
 agmsg_session_start_default() { :; }
 
+# Under sync mode agmsgd a down agmsgd is brought back HERE, before the type's delivery section,
+# so that section can see a start is already on its way and does not report "not running" about it
+# (scripts/lib/sync-autostart.sh). Nothing is printed when it works; a failed earlier start says so.
+# Only for an install with a connected team (the one `remote.sh status` read below, done once here
+# and reused by the sync-autostart block further down): an install with nothing to sync is left
+# as it was.
+AGMSG_AGMSGD_START_LAUNCHED=0
+_connected_teams=""
+if [ -x "$SKILL_DIR/scripts/remote.sh" ] && [ -r "$SKILL_DIR/scripts/lib/sync-autostart.sh" ]; then
+  # shellcheck source=scripts/lib/sync-autostart.sh
+  . "$SKILL_DIR/scripts/lib/sync-autostart.sh"
+  _connected_teams="$("$SKILL_DIR/scripts/remote.sh" status 2>/dev/null \
+    | awk -F'\t' '$2 ~ /^connected/ {print $1}' || true)"
+  [ -z "$_connected_teams" ] || agmsg_agmsgd_bring_back "$SKILL_DIR/scripts/remote.sh" || true
+fi
+
 _tdir="$(agmsg_type_dir "$TYPE" 2>/dev/null || true)"
 if [ -n "$_tdir" ] && [ -f "$_tdir/_session-start.sh" ]; then
   # shellcheck disable=SC1090
@@ -202,8 +218,6 @@ fi
 if [ -x "$SKILL_DIR/scripts/remote.sh" ] && [ -r "$SKILL_DIR/scripts/lib/sync-autostart.sh" ]; then
   # shellcheck source=scripts/lib/sync-autostart.sh
   . "$SKILL_DIR/scripts/lib/sync-autostart.sh"
-  _connected_teams="$("$SKILL_DIR/scripts/remote.sh" status 2>/dev/null \
-    | awk -F'\t' '$2 ~ /^connected/ {print $1}' || true)"
   if [ -n "$_connected_teams" ]; then
     # Word splitting on newlines only: a team name may contain a space, and
     # `$(...)` unquoted would split it into two names that start nothing.
