@@ -162,6 +162,19 @@ ESCROW_FEATURES="device-approval,key-escrow"
   stop_engine testteam
 }
 
+@test "escrow connect: a plain connect onto an escrowed (age-v1) team still sends Agmsg-Team-Mode default, not own -- the cipher alone does not decide it" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES,team-mode-header"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  # Same team this connect just made: age-v1 (escrow put a key on the server for it),
+  # but never asked for with --e2ee -- own would be wrong here.
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+  [ "$(jq -r '.remote_binding.team_mode' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "default" ]
+  [ "$(device_state | jq -r '.connect_team_headers[0][2]')" = "default" ]
+  stop_engine testteam
+}
+
 @test "escrow connect: a connect that stopped before the key reached the server is finished by the same line" {
   skip_if_no_age
   # The first configure's health check fails, the way a short outage (or a missing

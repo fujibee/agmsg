@@ -1165,7 +1165,21 @@ export async function loadConfig(team) {
     await validateRetainedAgeCheckpoint(value);
   }
   else if (value.cipher_profile !== "none") throw new Error("sync cipher profile is unsupported");
+  // Read live from the binding, not persisted into the stored sync config: this is the
+  // same own/default-or-absent value remote.sh's connect already decided and wrote, and a
+  // fresh read here means an old sync config file never needs a migration for it.
+  value.team_mode = binding.team_mode;
   return value;
+}
+
+// teamHeaders(config) -> the two headers every request naming a team sends together:
+// Agmsg-Team-ID always, Agmsg-Team-Mode only when this team's binding has one (an unbound
+// team, or one connected before this build, or to a server with no opinion on it, sends
+// Agmsg-Team-ID alone -- no record is exactly the right answer for all three).
+function teamHeaders(config) {
+  const headers = { "Agmsg-Team-ID": config.remote_team_id };
+  if (config.team_mode) headers["Agmsg-Team-Mode"] = config.team_mode;
+  return headers;
 }
 
 async function localAgentRoster(team) {
@@ -2264,7 +2278,7 @@ async function sendOnce(config, path, rawInit, authHeaders) {
     ...init.headers,
     "Agmsg-Protocol-Version": PROTOCOL,
     "Agmsg-Client-Version": clientVersion(),
-    "Agmsg-Team-ID": config.remote_team_id,
+    ...teamHeaders(config),
     ...authHeaders,
   };
   const url = endpoint(config.server_url, path);
@@ -2438,11 +2452,19 @@ export async function confirmTeamWithCredential(serverUrl, teamId, body) {
 // the cached token is dropped and exchanged once, and a refusal there is the stated stop (a
 // removed machine says it was removed). Without this, a removed machine whose cached token had
 // not yet expired read the 401 as "server health is unavailable or unbound".
-export async function health(serverUrl, teamId) {
+// <teamMode>: own/default/undefined, read by the caller from its own binding -- this
+// function has only a bare serverUrl and teamId, never a binding to read one from
+// itself. Carried whenever given, authenticated or not, the same as Agmsg-Team-ID
+// right next to it: this request authenticates exactly when this machine already
+// holds an approved device for the server (the `auth` built below), making it, like
+// any other authenticated request naming the team, one Agmsg-Team-Mode belongs on.
+export async function health(serverUrl, teamId, teamMode) {
   const ask = async (auth) => {
     try {
       return await requestIdentity(endpoint(serverUrl, "/v1/health"), {
-        headers: { ...auth, "Agmsg-Team-ID": teamId, "Agmsg-Client-Version": clientVersion() },
+        headers: { ...auth, "Agmsg-Team-ID": teamId,
+          ...(teamMode ? { "Agmsg-Team-Mode": teamMode } : {}),
+          "Agmsg-Client-Version": clientVersion() },
         signal: AbortSignal.timeout(15_000),
       });
     } catch (error) {
@@ -3719,7 +3741,7 @@ export async function configure(args) {
   if (serverUrl !== binding.endpoint || args["team-id"] !== binding.remote_team_id) {
     throw new Error("configure binding does not match remote.sh connect");
   }
-  const ready = await health(serverUrl, binding.remote_team_id);
+  const ready = await health(serverUrl, binding.remote_team_id, binding.team_mode);
   if (ready.server_instance_id !== binding.server_instance_id) {
     throw new Error("health server instance does not match remote.sh connect");
   }

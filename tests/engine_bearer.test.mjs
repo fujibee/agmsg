@@ -226,6 +226,27 @@ test("health: a 401 on a still-cached token is exchanged once, and a removed mac
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("health: Agmsg-Team-Mode rides with Agmsg-Team-ID when the caller has one, and is absent when it does not", async () => {
+  let dir;
+  let lastHeaders;
+  await withServer((req, body, res) => {
+    if (req.url === "/v1/token/nonce") return json(res, 200, { nonce: "n0" });
+    if (req.url === "/v1/token") return json(res, 200, tokenReply(1));
+    lastHeaders = req.headers;
+    return json(res, 200, { ...HEALTH, server_instance_id: "0190f0c8-7a2b-7c3d-8e4f-0123456789ab", team_id: TEAM_ID });
+  }, async (origin) => {
+    dir = approved(origin);
+    await adopt(origin, dir, "dev-1", "n0");
+    await health(origin, TEAM_ID, "own");
+    assert.equal(lastHeaders["agmsg-team-id"], TEAM_ID);
+    assert.equal(lastHeaders["agmsg-team-mode"], "own");
+    await health(origin, TEAM_ID);
+    assert.equal(lastHeaders["agmsg-team-id"], TEAM_ID);
+    assert.equal("agmsg-team-mode" in lastHeaders, false);
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("health: an expired token is replaced once with the nonce the refusal carries", async () => {
   let issued = 0;
   let dir;

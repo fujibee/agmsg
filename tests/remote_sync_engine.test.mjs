@@ -2376,6 +2376,47 @@ test("request callers cannot override the binding headers, and it sends no Autho
   }
 });
 
+test("request sends Agmsg-Team-Mode when the config's own team_mode is set, read live from the binding, not from a per-request header", async () => {
+  const previousResponseStub = responseStub;
+  let captured;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async (_url, init) => {
+        captured = init.headers;
+        return new Response(JSON.stringify({ protocol_version: 1,
+          server_instance_id: config.server_instance_id, team_id: config.remote_team_id }), {
+          status: 200, headers: { "Agmsg-Protocol-Version": "1" },
+        });
+      };
+      await request({ ...config, server_url: "https://sync.example", team_mode: "own" },
+        "/v1/messages", { headers: { "Agmsg-Team-Mode": "default" } });
+      assert.equal(captured["Agmsg-Team-Mode"], "own");
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
+test("request sends no Agmsg-Team-Mode at all when the config has none -- an unbound team, one connected before this build, or a server with no opinion on it", async () => {
+  const previousResponseStub = responseStub;
+  let captured;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async (_url, init) => {
+        captured = init.headers;
+        return new Response(JSON.stringify({ protocol_version: 1,
+          server_instance_id: config.server_instance_id, team_id: config.remote_team_id }), {
+          status: 200, headers: { "Agmsg-Protocol-Version": "1" },
+        });
+      };
+      await request({ ...config, server_url: "https://sync.example" }, "/v1/messages", {});
+      assert.equal("Agmsg-Team-Mode" in captured, false);
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
 test("send collapses an out-of-shape server error code in the message, keeping code and body raw", async () => {
   // The message reaches raw sinks (the daemon logfile via main()'s stderr
   // write, the operator's terminal on foreground subcommands), so it may only
