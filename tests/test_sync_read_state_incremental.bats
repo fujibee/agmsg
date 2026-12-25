@@ -555,6 +555,118 @@ SELECT count(*) FROM read_held;
   [ "$(sqlite3 "$db" "SELECT algo FROM sync_read_mark;")" = read-v3 ]
 }
 
+@test "read state: the schema step on an up-to-date store starts one sqlite3 and no tr" {
+  local db shim="$BATS_TEST_TMPDIR/shim" log="$BATS_TEST_TMPDIR/spawn.log"
+  _sqlite_sync_schema demo
+  db=$(agmsg_db_path demo)
+  mkdir -p "$shim"; : > "$log"
+  printf '#!/bin/sh\necho sqlite3 >> "%s"\nexec "%s" "$@"\n' "$log" "$(command -v sqlite3)" > "$shim/sqlite3"
+  printf '#!/bin/sh\necho tr >> "%s"\nexec "%s" "$@"\n' "$log" "$(command -v tr)" > "$shim/tr"
+  chmod +x "$shim/sqlite3" "$shim/tr"
+  PATH="$shim:$PATH" _sqlite_sync_read_dirty_schema "$db"
+  [ "$(grep -c '^sqlite3$' "$log")" = 1 ]
+  [ "$(grep -c '^tr$' "$log")" = 0 ]
+}
+
+# The members table of the build before it had remote_agent, name_mismatch and blocked_reason.
+_old_members_table() {
+  sqlite3 "$1" "DROP TABLE sync_read_members;
+    CREATE TABLE sync_read_members (
+      local_team TEXT NOT NULL, server_instance_id TEXT NOT NULL, remote_team_id TEXT NOT NULL,
+      protocol_version INTEGER NOT NULL, driver_generation TEXT NOT NULL, member_id TEXT NOT NULL,
+      agent TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+      remote_server_seq TEXT NOT NULL DEFAULT '0', min_available_seq TEXT NOT NULL DEFAULT '0',
+      PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,member_id),
+      UNIQUE(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,agent));"
+}
+
+# A sqlite3 stand-in on PATH for the ALTER races: a call whose SQL adds <column> does what another
+# process doing the same first run would have done (mode "winner-first": the real call runs once
+# before this one, so this one fails on a duplicate column; mode "fail": it fails and adds nothing).
+_alter_race_shim() {   # <column> <mode>
+  local shim="$BATS_TEST_TMPDIR/race-shim" real
+  real="$(command -v sqlite3)"
+  mkdir -p "$shim"
+  cat > "$shim/sqlite3" <<EOF
+#!/bin/sh
+case "\$*" in
+  *"ADD COLUMN $1"*)
+    if [ "$2" = winner-first ]; then "$real" "\$@" >/dev/null 2>&1; fi
+    if [ "$2" = fail ]; then exit 1; fi
+    exec "$real" "\$@" ;;
+esac
+exec "$real" "\$@"
+EOF
+  chmod +x "$shim/sqlite3"
+  printf '%s' "$shim"
+}
+
+# The mark table of the build that had no roster column, in the db of team demo.
+_old_mark_table() {
+  sqlite3 "$1" "DROP TABLE sync_read_mark;
+    CREATE TABLE sync_read_mark (
+      local_team TEXT NOT NULL, server_instance_id TEXT NOT NULL, remote_team_id TEXT NOT NULL,
+      protocol_version INTEGER NOT NULL, driver_generation TEXT NOT NULL, algo TEXT NOT NULL,
+      n INTEGER NOT NULL, n_low INTEGER NOT NULL, ctx TEXT NOT NULL, ctx_raw TEXT NOT NULL DEFAULT '',
+      runs INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation));"
+}
+
+@test "read state: two upgrades of the same store at once: the one whose ALTER finds the column already added still succeeds" {
+  local db
+  _sqlite_sync_schema demo
+  db=$(agmsg_db_path demo)
+  _old_mark_table "$db"
+  # the other process adds the column between this one's check and its ALTER
+  PATH="$(_alter_race_shim roster winner-first):$PATH"
+  run _sqlite_sync_read_dirty_schema "$db"
+  [ "$status" -eq 0 ]
+  [ "$(sqlite3 "$db" "SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';")" = 1 ]
+}
+
+@test "read state: an ALTER that fails with the column still missing is a failure of the schema step" {
+  local db
+  _sqlite_sync_schema demo
+  db=$(agmsg_db_path demo)
+  _old_mark_table "$db"
+  PATH="$(_alter_race_shim roster fail):$PATH"
+  run _sqlite_sync_read_dirty_schema "$db"
+  [ "$status" -ne 0 ]
+}
+
+@test "read state: a whole schema call on an up-to-date store starts no cut and no grep for the member columns" {
+  local shim="$BATS_TEST_TMPDIR/shim2" log="$BATS_TEST_TMPDIR/spawn2.log" c
+  _sqlite_sync_schema demo
+  mkdir -p "$shim"; : > "$log"
+  for c in cut grep; do
+    printf '#!/bin/sh\necho %s >> "%s"\nexec "%s" "$@"\n' "$c" "$log" "$(command -v "$c")" > "$shim/$c"
+    chmod +x "$shim/$c"
+  done
+  PATH="$shim:$PATH" _sqlite_sync_schema demo
+  [ ! -s "$log" ]
+}
+
+@test "read state: two first runs at once: the one whose member-column ALTER finds the columns already added still succeeds" {
+  local db
+  _sqlite_sync_schema demo
+  db=$(agmsg_db_path demo)
+  _old_members_table "$db"
+  PATH="$(_alter_race_shim remote_agent winner-first):$PATH"
+  run _sqlite_sync_schema demo
+  [ "$status" -eq 0 ]
+  [ "$(sqlite3 "$db" "SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent';")" = 1 ]
+}
+
+@test "read state: a member-column ALTER that fails with the columns still missing is a failure of the schema step" {
+  local db
+  _sqlite_sync_schema demo
+  db=$(agmsg_db_path demo)
+  _old_members_table "$db"
+  PATH="$(_alter_race_shim remote_agent fail):$PATH"
+  run _sqlite_sync_schema demo
+  [ "$status" -ne 0 ]
+}
+
 @test "read state: a pin that is not the member's own unread message is kept and reused after a message above the tip" {
   local seq page="" db held
   # nobody here is addressed, so no member has an unread message of their own; a failed row at 11 stops everyone
