@@ -876,7 +876,7 @@ _intent_lock_release_after_read_starts() {   # <fake skill dir>
   local fake="$1" i
   (
     for i in $(seq 1 600); do
-      ps -ax -o command= 2>/dev/null | grep -F -- "$fake/run/install.db" | grep -F -q -- '.timeout' && break
+      ps -ax -ww -o command= 2>/dev/null | grep -F -- "$fake/run/install.db" | grep -F -q -- '.timeout' && break
       sleep 0.1
     done
     sleep 1; : > "$fake/release"

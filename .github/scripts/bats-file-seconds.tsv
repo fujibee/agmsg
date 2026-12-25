@@ -26,8 +26,9 @@
 # 13 files added since; this run measured 8139 s. Planned from the old table,
 # the six shards cost 1175-1628 s by this run's own numbers, and the 1628 s
 # shard (4/6) hit the 30-minute cap on the 2026-12-01 daily run (46547400528)
-# while still passing tests. Re-planned from this run, each shard is about
-# 1357 s.
+# while still passing tests. Re-planned from this run, each shard was about
+# 1357 s. (Superseded by the 2026-12-25 rows: about 1560 s per shard, see the
+# MEASURED AGAINST note above.)
 #
 test_actas_integration.bats	76
 test_actas_lock.bats	34
