@@ -125,6 +125,15 @@ _fresh_stores() {
 
 # --- equivalence ----------------------------------------------------------------------------
 
+# macOS runs only the first seed pair of each random-history walk; Linux runs every seed. The logic
+# is the same on both; on macOS the kept pair shows that its own bash, sqlite3 and tools behave, and
+# the full set there would cost about 15 minutes of a capped macOS shard. The skip line says so.
+_random_seeds_on_linux_only() {
+  case "$(uname -s)" in
+    Darwin) skip "random-history seeds beyond the first pair run on Linux only (macOS keeps seeds 11, 23 and 5, 17)" ;;
+  esac
+}
+
 # Random histories, compared with the whole-history step. Each seed starts fresh stores and its own
 # RANDOM sequence, so the seeds are split over several tests: one test stays well inside the
 # per-test time limit on a slow runner, and every seed still runs.
@@ -170,14 +179,17 @@ _equivalence_over_random_histories() {   # <seed>...
 }
 
 @test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories (seeds 37, 41)" {
+  _random_seeds_on_linux_only
   _equivalence_over_random_histories 37 41
 }
 
 @test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories (seeds 59, 67)" {
+  _random_seeds_on_linux_only
   _equivalence_over_random_histories 59 67
 }
 
 @test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories (seeds 73, 89)" {
+  _random_seeds_on_linux_only
   _equivalence_over_random_histories 73 89
 }
 
@@ -509,10 +521,12 @@ _steps_with_members_that_never_read() {   # <seed>...
 }
 
 @test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 29, 43)" {
+  _random_seeds_on_linux_only
   _steps_with_members_that_never_read 29 43
 }
 
 @test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 61, 77)" {
+  _random_seeds_on_linux_only
   _steps_with_members_that_never_read 61 77
 }
 
