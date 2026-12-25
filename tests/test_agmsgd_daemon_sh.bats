@@ -794,8 +794,10 @@ _wait_for_launches() {   # <at least>
 @test "session start under agmsgd mode: ten sessions opening at once start exactly one agmsgd" {
   _session_start_fixture
   local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do _session_start >/dev/null 2>&1 & done
-  wait
+  local pids=""
+  for i in 1 2 3 4 5 6 7 8 9 10; do _session_start >/dev/null 2>&1 & pids="$pids $!"; done
+  # Only these: a bare wait also waits for the bats test-timeout watcher when BATS_TEST_TIMEOUT is set.
+  for i in $pids; do wait "$i" || true; done
   _wait_for_launches 1
   sleep 3
   [ "$(_launches)" = 1 ]
