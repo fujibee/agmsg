@@ -5,21 +5,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { hasControllingTty, openBrowser, openerArgvFor, pageUrlIsTrusted, resetUrlFor } from "../scripts/internal/account-key-new-lock-cli.mjs";
-
-test("hasControllingTty is false when opening /dev/tty fails (no controlling terminal)", () => {
-  const openTty = () => { const err = new Error("ENXIO"); err.code = "ENXIO"; throw err; };
-  assert.equal(hasControllingTty({ openTty }), false);
-});
-
-test("hasControllingTty is true when opening /dev/tty succeeds, and closes the fd it opened", async () => {
-  const { openSync } = await import("node:fs");
-  // A real fd (any one) stands in for /dev/tty here: hasControllingTty closes whatever openTty
-  // hands back, so a fake non-fd number would make the real closeSync throw instead of
-  // exercising the happy path this test is for.
-  const openTty = () => openSync("/dev/null", "r");
-  assert.equal(hasControllingTty({ openTty }), true);
-});
+import {
+  openBrowser, openerArgvFor, pageUrlIsTrusted, postBrowserOutcomeMessage, resetUrlFor,
+} from "../scripts/internal/account-key-new-lock-cli.mjs";
 
 test("resetUrlFor adds the fragment to the server's own page_url, request id percent-encoded", () => {
   const url = resetUrlFor("https://app.agmsg.cloud/reset", "req id/with?chars", "abc123_-");
@@ -127,4 +115,22 @@ test("openBrowser resolves false when the opener process emits an error", async 
   };
   const opened = await openBrowser("https://x/y", { platform: "linux", spawnFn });
   assert.equal(opened, false);
+});
+
+test("postBrowserOutcomeMessage: a pre-browser refusal (binding_mismatch, etc.) returns null, so the caller uses the error's own message", () => {
+  assert.equal(postBrowserOutcomeMessage({ code: "binding_mismatch" }, false, null), null);
+});
+
+test("postBrowserOutcomeMessage: commit_unknown names the account page and says to try it, never claims the lock is unchanged", () => {
+  const message = postBrowserOutcomeMessage({ code: "commit_unknown" }, true, "https://app.example");
+  assert.equal(message, "Could not confirm the change. Keep the new passkey and try it on the agmsg account page (https://app.example). If it opens your account, you are done. If not, run this command again.");
+});
+
+test("postBrowserOutcomeMessage: any other post-browser refusal (not_confirmed, binding_mismatch, a final poll refusal) says plainly that nothing changed", () => {
+  for (const code of ["not_confirmed", "binding_mismatch", "unexpected_version", "expired", "commit_refused"]) {
+    assert.equal(
+      postBrowserOutcomeMessage({ code }, true, "https://app.example"),
+      "Nothing changed on your account. The passkey you just made opens nothing and can be deleted.",
+    );
+  }
 });

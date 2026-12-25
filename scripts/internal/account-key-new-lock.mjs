@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   changeCommitText, checkRekeyBind, resetRequestText, signChangeCommit, signResetRequest,
 } from "./account-key-rekey.mjs";
+import { isRefusal } from "./remote-sync.mjs";
 
 export class NewLockRefused extends Error {
   constructor(code, message) {
@@ -32,16 +33,19 @@ const FINAL_POLL_REFUSALS = {
 //   orgId, deviceId, oldVersion (this device's own current account-key read, taken right before
 //   this call), signPem (this device's own sign key), postJson(path, body) -> parsed JSON,
 //   getJson(path) -> parsed JSON (both throw on a non-2xx the same way the server's refusal
-//   should read), waitMs(ms) (overridable in tests so polling does not really sleep),
-//   pollIntervalMs, pollTimeoutMs, confirmNewLock() -> boolean (the TTY y/N read, taken after
-//   the binding has already been checked against the nonce this device holds; never called
-//   before that), openLink(link) -> void (the local browser open; always called, whether or not
-//   --print-link also prints it -- that's the caller's business), nonce/requestId/expiresAt/now
-//   are overridable only for deterministic tests.
+//   should read; getJson is also used, with path "/v1/account/key", to settle a lost commit
+//   response -- see below), waitMs(ms) (overridable in tests so polling does not really sleep),
+//   pollIntervalMs, pollTimeoutMs, openLink(link) -> void (the local browser open; always
+//   called, whether or not --print-link also prints it -- that's the caller's business),
+//   nonce/requestId/expiresAt/now are overridable only for deterministic tests. The y/N
+//   confirmation is NOT this module's concern any more -- the caller takes it before this
+//   function is even invoked, before any request is sent and before a browser opens (so a
+//   hidden or unanswered console has sent nothing and opened nothing); by the time runNewLock
+//   runs, the person has already said yes.
 export async function runNewLock(deps) {
   const {
     orgId, deviceId, oldVersion, signPem, postJson, getJson, waitMs,
-    pollIntervalMs = 2000, pollTimeoutMs = 600_000, confirmNewLock, openLink,
+    pollIntervalMs = 2000, pollTimeoutMs = 600_000, openLink,
     nonce = randomBytes(32), requestId = randomBytes(16).toString("hex"),
     now = () => Math.floor(Date.now() / 1000),
   } = deps;
@@ -100,12 +104,42 @@ export async function runNewLock(deps) {
     throw new NewLockRefused("unexpected_version", `expected version ${oldVersion + 1}, the server offered ${newVersion}; nothing was signed`);
   }
 
-  const confirmed = await confirmNewLock();
-  if (!confirmed) throw new NewLockRefused("not_confirmed", "not confirmed; nothing was signed");
-
   const commitFields = { orgId, oldVersion, newVersion, newPub, deviceId };
   const commitSig = signChangeCommit(signPem, commitFields);
-  await postJson(`/v1/account-key/rekey/${requestId}/commit`, { version: newVersion, new_pub: newPub, sig: commitSig });
+  try {
+    await postJson(`/v1/account-key/rekey/${requestId}/commit`, { version: newVersion, new_pub: newPub, sig: commitSig });
+  } catch (commitError) {
+    // A definite 4xx answer (isRefusal: a non-retryable 4xx) means the server looked at this
+    // request and declined it -- it was not applied, and there is nothing to settle by reading
+    // anything back. Only the absence of an answer at all, or a 5xx, leaves the outcome genuinely
+    // unknown, because a failure of THAT kind can still mean the request reached the server and
+    // took effect before the failure arrived (a dropped connection, a timeout waiting for the
+    // response).
+    if (isRefusal(commitError)) {
+      throw new NewLockRefused("commit_refused", `the server refused the commit request (${commitError.message}); nothing changed, and the new passkey that was made can be deleted`);
+    }
+    // A LOST answer -- no answer at all, a network error, a timeout -- is a different thing from
+    // a 4xx: the request may still be sitting with the server and applied moments after this
+    // failure arrived. A re-read taken right now can show the old version for that reason alone,
+    // which proves nothing about what the server does next -- so the old version here must NOT
+    // be read as "unchanged". Only seeing the NEW key already on the account settles this read as
+    // a success; anything else, including the old key, stays unknown. (There is no server route
+    // this function can ask whether the request has become terminal -- expired, replaced, or
+    // refused -- so it does not guess at a wait; the caller is told to check again.) This is the
+    // only retry in this function that is not a poll round, because it is reading a fact, not
+    // waiting on one.
+    let current;
+    try {
+      current = await getJson("/v1/account/key");
+    } catch (rereadError) {
+      throw new NewLockRefused("commit_unknown", `the commit request's outcome is unknown, and reading the account key again also failed (${rereadError?.message ?? rereadError}); keep the new passkey, and see which passkey opens the account on the agmsg page`);
+    }
+    if (current?.account_key_version === newVersion && current?.account_pub === newPub) {
+      // The commit reached the server after all; the failure was only in hearing back from it.
+      return { version: newVersion, pub: newPub };
+    }
+    throw new NewLockRefused("commit_unknown", "the commit request's answer was lost, and reading the account key again does not yet show the new key; the request may still be applied later -- keep the new passkey, and see which passkey opens the account on the agmsg page");
+  }
 
   return { version: newVersion, pub: newPub };
 }
