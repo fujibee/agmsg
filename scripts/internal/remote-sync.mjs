@@ -6736,7 +6736,9 @@ const AGE_SECRET_KEY_LINE = /^AGE-SECRET-KEY-[0-9A-Z]+$/u;
 // decide who the seals are for; the server only stores them.
 
 const ACCOUNT_PUB_RE = /^age1[0-9a-z]{58}$/u;
-const DEVICE_ID_RE = /^dev_[A-Za-z0-9_-]{1,64}$/u;
+// The device id is opaque: whatever string the server issued at approval (device-token.mjs stores it
+// per server and sends it in the token routes). No prefix is assumed.
+const DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_DEVICES = 256;
 
 // null when the account has no key yet or the server has no such route (today's body stays).

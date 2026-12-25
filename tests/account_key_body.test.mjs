@@ -92,6 +92,19 @@ test("the device list: only state ok, no duplicates, an empty list is a stop", a
   await assert.rejects(readTeamDevices(binding, answer({ [path]: { devices: [{ device_id: "x y", recipient: "nope", state: "ok" }] } })), /not in the expected form/u);
 });
 
+test("the device list takes the id the server issued, whatever its prefix", async () => {
+  const path = "/v1/teams/team-x/devices";
+  const binding = { remote_team_id: "team-x" };
+  const issued = "agdv_01JFX3Q9Z2K7M4P8R6T0V5W1YB";
+  const live = await readTeamDevices(binding, answer({ [path]: { devices: [
+    { device_id: issued, recipient: vectors.V2.recipient, state: "ok" }] } }));
+  assert.deepEqual(live, [{ device_id: issued, recipient: vectors.V2.recipient }]);
+  for (const bad of ["", "a".repeat(129), "agdv_01/2", "agdv 1", "agdv_\u00e9"]) {
+    await assert.rejects(readTeamDevices(binding, answer({ [path]: { devices: [
+      { device_id: bad, recipient: vectors.V2.recipient, state: "ok" }] } })), /not in the expected form/u, bad);
+  }
+});
+
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
