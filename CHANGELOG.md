@@ -4,6 +4,27 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-25
+
+### Upgrade notes
+- If you sync a team with a server, agmsgd now runs its sync engine. The update moves the engines that agmsg started itself under agmsgd and says so in one line, with the command to go back (`remote.sh sync mode standalone`). An engine you run some other way, such as your own systemd unit, is left as it is.
+- `remote.sh sync start`, `stop`, `restart` and `status` work as before. With agmsgd they act on the engine agmsgd runs.
+- While agmsgd runs a team, a sync engine started for that team some other way stops, with a line that names agmsgd and the command to switch back.
+
+### Added
+- agmsgd supervises the sync engines, one per connected team, and restarts one that stops (#2356, #2362)
+- An update hands a running sync engine over to agmsgd (#2367)
+- New installs start with agmsgd running the sync engines (#2394)
+
+### Fixed
+- An update no longer leaves agmsgd stopped: whatever it stopped, it starts again, and if agmsgd is still stopping it waits for it first. If the start fails, the update, the next session and the next `send` say so, with the one command to run (#2376, #2394, #2400)
+- After the computer restarts, opening a session brings agmsgd and the sync back without a word, as starting a session did in 1.9. A second session opened at the same moment does not start another one, and agmsgd that you turned off stays off (#2394, #2398, #2400)
+- Sending while sync runs on a large message store is fast again: on a 600 MB store the slowest send went from 1.8 s to about 0.3 s. An idle team no longer holds the store each cycle, and members who never read no longer slow every cycle (#2395, #2397, #2403)
+- sync: a legacy message that cannot be sent no longer stops later pushes for its team from the second cycle on (#2399)
+- sync: when jq is missing, `remote.sh pull` refuses up front and names jq with the install line, and `connect` and `sync start` say the engine cannot sync without it (#2400)
+
+[1.10.0]: https://github.com/fujibee/agmsg/compare/v1.9.6...v1.10.0
+
 ## [1.9.6] - 2026-12-24
 
 ### Upgrade notes
