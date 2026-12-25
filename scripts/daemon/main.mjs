@@ -312,6 +312,8 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
         }
         return out;
       },
+      onNoticeAck: (notice) => channelHooks.some(hook => hook.acknowledgeNotice?.(notice)),
+      onCodexNoticeAck: (notice) => channelHooks.find(hook => hook.seatKind === "codex")?.acknowledgeNotice?.(notice) ?? false,
       onStatus: async () => classify({ owner: { gen, state: "ready", version }, intent: {}, alive: true, reachable: true }),
       // wait_server: a wait on a server-bound team is answered from sync rounds (agent-wait-cover.mjs).
       agentFeatures: { wait_server: true },

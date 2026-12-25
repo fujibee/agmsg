@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { logLine } from "../log.mjs";
 import { optedOutOfAgmsgd } from "./delivery-choice.mjs";
 import { withImmediateTransaction } from "../db.mjs";
+import { createNoticeHolds, validNoticeAck } from "./notice-hold.mjs";
 import {
   messageStorePath,
   openMessageStore,
@@ -40,6 +41,7 @@ import {
 } from "./claude-code-queue-io.mjs";
 
 const SEND_TIMEOUT_MS = 5_000;
+const NOTICE_HOLD_MS = 180_000;
 // A live seat that stays unaddressable this long gets a down record (#1910).
 const DOWN_AFTER_MS = 10 * 60 * 1000;
 // A seat whose socket is gone is looked up again at most this often.
@@ -66,14 +68,15 @@ function saveSeat(book, { seat, messagingSocket = null, state, reason = "" }) {
   book.set(seat, { messagingSocket, state, reason });
 }
 
-function setQueueState(db, id, state) {
+function setQueueState(db, id, state, finishNotice) {
   assertPollActive();
   withImmediateTransaction(db, () => {
-    db.prepare("UPDATE beta_claude_queue SET state = ? WHERE id = ? AND state = 'pending'").run(state, id);
+    const updated = db.prepare("UPDATE beta_claude_queue SET state = ? WHERE id = ? AND state = 'pending'").run(state, id);
+    if (updated.changes === 1) finishNotice();
   });
 }
 
-function createSendAttempt(db, { seat, messagingSocket, transcriptPath, transcriptPos, upTo, nonce, triedModes, expectedOpGen }, now) {
+function createSendAttempt(db, { seat, messagingSocket, transcriptPath, transcriptPos, upTo, nonce, triedModes, expectedOpGen }, now, reserveNotice) {
   assertPollActive();
   let rowId;
   withImmediateTransaction(db, () => {
@@ -81,15 +84,22 @@ function createSendAttempt(db, { seat, messagingSocket, transcriptPath, transcri
     if (intent?.desired !== "on" || intent.op_gen !== expectedOpGen) {
       throw new Error("daemon_intent_changed");
     }
+    const startedAt = now();
+    if (!reserveNotice(startedAt)) return;
     // Old confirmation-gated rows never block a new attempt after upgrade.
     db.prepare("UPDATE beta_claude_queue SET state = 'expired' WHERE seat = ? AND state = 'pending'").run(seat);
     const result = db.prepare(`
       INSERT INTO beta_claude_queue (seat, messaging_socket, transcript_path, transcript_pos, up_to, nonce, state, created_at, tried_modes)
       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-    `).run(seat, messagingSocket, transcriptPath, transcriptPos, upTo, nonce, new Date(now()).toISOString(), triedModes.join(","));
+    `).run(seat, messagingSocket, transcriptPath, transcriptPos, upTo, nonce, new Date(startedAt).toISOString(), triedModes.join(","));
     rowId = Number(result.lastInsertRowid);
   });
   return rowId;
+}
+
+function noticeDestination(record) {
+  // A discovered pipe can change while the recorded session stays the same.
+  return JSON.stringify([record.session, record.claude_config_dir, record.messaging_socket]);
 }
 
 function storagePaths(installRoot, env) {
@@ -203,6 +213,17 @@ export function createClaudeCodeQueueChannel({
     db, book, installRoot, channel: 'claude-code', log, timeoutMs: seatDeadlineMs,
     saveTimeout: (seat, reason) => saveSeat(book, { seat, state: 'blocked', reason }),
   });
+
+  const notices = createNoticeHolds(db, "claude-code");
+
+  function acknowledgeNotice({ team, agent, nonce }) {
+    if (stopped || !validNoticeAck({ team, agent, nonce })) return false;
+    const session = readSession(join(installRoot, "run"), team, agent);
+    if (session.state !== "present") return false;
+    const record = session.record;
+    if (record.type !== "claude-code" || record.team !== team || record.agent !== agent) return false;
+    return notices.acknowledge(seatKey(team, agent), noticeDestination(record), nonce);
+  }
 
   async function pollSeat(registration, paths) {
     const { team, agent, teamConfig } = registration;
@@ -390,9 +411,15 @@ export function createClaudeCodeQueueChannel({
     const nonce = newNonce();
     let id;
     try {
-      id = createSendAttempt(db, { seat, messagingSocket: socketPath, transcriptPath, transcriptPos: null, upTo: snapshot.upTo, nonce, triedModes: [mode], expectedOpGen }, now);
+      id = createSendAttempt(db, { seat, messagingSocket: socketPath, transcriptPath, transcriptPos: null, upTo: snapshot.upTo, nonce, triedModes: [mode], expectedOpGen }, now,
+        startedAt => notices.reserve(seat, noticeDestination(record), nonce, startedAt, timeoutMs));
     } catch (error) {
       if (error.message !== "daemon_intent_changed") throw error;
+      return;
+    }
+
+    if (id === undefined) {
+      saveSeat(book, { seat, messagingSocket: socketPath, state: "addressable", reason: source });
       return;
     }
 
@@ -403,7 +430,11 @@ export function createClaudeCodeQueueChannel({
       result = { state: "failed", reason: `send_error:${error?.code ?? error?.message ?? String(error)}` };
     }
     if (result.state !== "sent") {
-      setQueueState(db, id, "expired");
+      // Explicit pre-write failures can retry. A timeout or failed write may
+      // have reached the receiver, so keep a bounded hold in those cases.
+      const refused = result.reason === "connect_failed" || result.reason === "socket_error:ENOENT" ||
+        result.reason === "socket_error:ECONNREFUSED" || result.reason?.startsWith("messaging_socket_");
+      setQueueState(db, id, "expired", () => notices.finish(seat, nonce, refused ? null : now() + NOTICE_HOLD_MS));
       if (result.reason === "socket_error:ENOENT" || result.reason === "messaging_socket_missing") {
         markPipeGone(seat, record.messaging_socket, socketPath);
         if (socketPath !== record.messaging_socket) found.delete(seat);
@@ -413,10 +444,9 @@ export function createClaudeCodeQueueChannel({
       }
       return;
     }
-    // A completed socket write is delivery. Keep the snapshot cursor on the
-    // existing confirmed row; neither inbox reads nor transcript evidence gate
-    // later nudges for unread messages beyond that cursor.
-    setQueueState(db, id, "confirmed");
+    // Keep the successful socket write as the notified cursor. The separate
+    // hold ends on acknowledgement or expiry, without watching transcripts.
+    setQueueState(db, id, "confirmed", () => notices.finish(seat, nonce, now() + NOTICE_HOLD_MS));
     saveSeat(book, { seat, messagingSocket: socketPath, state: "addressable", reason: source });
   }
 
@@ -495,6 +525,7 @@ export function createClaudeCodeQueueChannel({
     name: 'claude-code',
     reportTimeout: seatPoller.reportTimeout,
     seatKind: 'claude_code',
+    acknowledgeNotice,
     seats: () => book.snapshot(),
     pollOnce,
     async stop() {

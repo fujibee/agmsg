@@ -47,7 +47,7 @@ function channelFixture(t, hostPlatform = 'linux') {
   const state = { session: 'sess-1', socket: '/tmp/cc-socks/1.sock', sent: 0, sequence: 1, hours: 0, alive: { state: 'ok' } };
   const options = {
     db, installRoot: root, expectedOpGen: 1, env: { AGMSG_STORAGE_PATH: root },
-    now: () => Date.UTC(2026, 9, 14) + state.hours * 3_600_000,
+    now: () => Date.UTC(2026, 9, 14) + state.hours * 3_600_000 + (state.elapsedMs ?? 0),
     log: () => {},
     listSeats: () => ({ state: 'ok', seats: [{ team: 'test', agent: 'alice', teamConfig: { agents: { alice: { registrations: [{ type: 'claude-code', project: root }] } } } }] }),
     readSession: () => ({ state: 'present', record: { team: 'test', agent: 'alice', type: 'claude-code', project: root, claude_config_dir: root, messaging_socket: state.socket, session: state.session, ...state.record } }),
@@ -68,6 +68,11 @@ function channelFixture(t, hostPlatform = 'linux') {
   return { db, channel, state };
 }
 
+function acknowledgeClaudeNotice(db, channel) {
+  const { nonce } = db.prepare('SELECT nonce FROM beta_claude_queue ORDER BY id DESC LIMIT 1').get();
+  assert.equal(channel.acknowledgeNotice({ team: 'test', agent: 'alice', nonce }), true);
+}
+
 test('socket send success immediately advances the notified cursor and suppresses the same unread', async (t) => {
   const { db, channel, state } = channelFixture(t);
   await channel.pollOnce();
@@ -82,6 +87,25 @@ test('socket send success immediately advances the notified cursor and suppresse
   assert.equal(state.sent, 2, 'new unread past the notified cursor gets another nudge');
   assert.equal(JSON.parse(db.prepare('SELECT up_to FROM beta_claude_queue ORDER BY id DESC LIMIT 1').get().up_to).eventSeq, 2);
   await channel.stop();
+});
+
+test('a Claude Code acknowledgement uses the nonce in the socket payload and does not resurrect the hold', async (t) => {
+  const { db, state } = channelFixture(t);
+  const channel = createClaudeCodeQueueChannel({ ...state.options, send: async ({ body }) => {
+    const nonce = body.match(/^\[agmsg:([A-Za-z0-9-]+)\]/)?.[1];
+    assert.ok(nonce);
+    const notice = { team: 'test', agent: 'alice', nonce };
+    state.session = 'other-session';
+    assert.equal(channel.acknowledgeNotice(notice), false);
+    state.session = 'sess-1';
+    assert.equal(channel.acknowledgeNotice(notice), true);
+    return { state: 'sent' };
+  } });
+  try {
+    await channel.pollOnce();
+    assert.equal(db.prepare('SELECT state FROM beta_claude_queue').get().state, 'confirmed');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM beta_native_notice').get().n, 0);
+  } finally { await channel.stop(); }
 });
 
 test('changing a session or socket does not resend old unread, and new unread still gets nudged', async (t) => {
@@ -217,6 +241,7 @@ test('transcript evidence is not read and cannot block subsequent nudges', async
   const { db, state } = channelFixture(t);
   const channel = createClaudeCodeQueueChannel({ ...state.options, observe: () => { throw new Error('must not observe'); } });
   await channel.pollOnce();
+  acknowledgeClaudeNotice(db, channel);
   state.sequence += 1;
   await channel.pollOnce();
   assert.equal(state.sent, 2);
@@ -293,7 +318,7 @@ test('Windows: a seat is no longer blocked as unsupported', async (t) => {
 });
 
 for (const reason of ['socket_error:ENOENT', 'messaging_socket_missing', 'connect_failed', 'socket_write_error:EPIPE', 'send_timeout', 'socket_error:ECONNREFUSED']) {
-  test(`send failure records its reason; a non-missing failure retries the same socket on the next poll: ${reason}`, async (t) => {
+  test(`send failure records its reason and retries when the notice hold allows it: ${reason}`, async (t) => {
     const { db, state } = channelFixture(t, 'win32');
     let calls = 0;
     const channel = createClaudeCodeQueueChannel({ ...state.options, send: async () => ++calls === 1 ? { state: 'failed', reason } : { state: 'sent' } });
@@ -310,6 +335,14 @@ for (const reason of ['socket_error:ENOENT', 'messaging_socket_missing', 'connec
       return;
     }
     await channel.pollOnce();
+    if (reason === 'socket_write_error:EPIPE' || reason === 'send_timeout') {
+      assert.equal(calls, 1, 'the write may have arrived, so a second attempt waits');
+      state.elapsedMs = 179_999;
+      await channel.pollOnce();
+      assert.equal(calls, 1, 'an uncertain write is still held immediately before expiry');
+      state.elapsedMs++;
+      await channel.pollOnce();
+    }
     assert.equal(calls, 2, 'the same path is retried without a new destination record');
     assert.deepEqual(db.prepare('SELECT state FROM beta_claude_queue ORDER BY id').all().map((row) => row.state), ['expired', 'confirmed']);
     await channel.pollOnce();
@@ -390,6 +423,7 @@ test('a project that opts out gets no new nudges, and choosing agmsgd again resu
   const root = state.options.installRoot;
   await channel.pollOnce();
   assert.equal(state.sent, 1, 'no choice recorded: agmsgd delivers as before');
+  acknowledgeClaudeNotice(db, channel);
   state.sequence += 1;
   writeFileSync(path.join(root, 'run', 'delivery-choice'), `claude-code\t${root}\tmonitor\n`);
   for (let i = 0; i < 3; i += 1) await channel.pollOnce();
@@ -421,7 +455,7 @@ for (const prepareSchema of [false, true]) {
   });
 }
 
-test('a daemon restart keeps the notified cursor, and a new snapshot gets a new nudge', async (t) => {
+test('a daemon restart keeps the notified cursor and holds a new snapshot until expiry', async (t) => {
   const { db, channel, state } = channelFixture(t);
   await channel.pollOnce();
   await channel.stop();
@@ -430,6 +464,12 @@ test('a daemon restart keeps the notified cursor, and a new snapshot gets a new 
   await restarted.pollOnce();
   assert.equal(state.sent, 1);
   state.sequence += 1;
+  await restarted.pollOnce();
+  assert.equal(state.sent, 1, 'the unacknowledged hold survives restart');
+  state.elapsedMs = 179_999;
+  await restarted.pollOnce();
+  assert.equal(state.sent, 1, 'the notice is still held immediately before expiry');
+  state.elapsedMs++;
   await restarted.pollOnce();
   assert.equal(state.sent, 2);
   await restarted.stop();
@@ -444,6 +484,9 @@ test('the notified cursor advances only to the snapshot sent, preserving arrival
   } });
   await channel.pollOnce();
   assert.equal(JSON.parse(db.prepare('SELECT up_to FROM beta_claude_queue').get().up_to).eventSeq, 1);
+  await channel.pollOnce();
+  assert.equal(state.sent, 1, 'a later arrival does not enqueue another outstanding notice');
+  acknowledgeClaudeNotice(db, channel);
   await channel.pollOnce();
   assert.equal(state.sent, 2);
   assert.equal(JSON.parse(db.prepare('SELECT up_to FROM beta_claude_queue ORDER BY id DESC LIMIT 1').get().up_to).eventSeq, 2);
@@ -468,6 +511,7 @@ test('real unread snapshots suppress already-notified messages without marking t
   await channel.pollOnce();
   assert.equal(state.sent, 1);
   store.exec("INSERT INTO events (id,type,team,to_agent) VALUES ('second','message_sent','test','alice');");
+  acknowledgeClaudeNotice(db, channel);
   await channel.pollOnce();
   assert.equal(state.sent, 2);
   assert.equal(store.prepare("SELECT count(*) AS n FROM events WHERE type='message_read'").get().n, 0);
@@ -507,6 +551,7 @@ test('a Unix socket recreated at the same recorded path is used again', { skip: 
     state.sequence += 1;
     await channel.pollOnce();
     assert.equal(state.sent, 1);
+    state.elapsedMs = 180_000;
     await listen();
     notice = new Promise((resolve) => received.once('message', resolve));
     await channel.pollOnce();
@@ -702,6 +747,10 @@ test('the sessions file is not read again while the found socket still answers',
   state.sequence += 1;
   await channel.pollOnce();
   assert.equal(calls.lookups, 1);
+  assert.equal(calls.sends.length, 1);
+  state.minutes = 3;
+  await channel.pollOnce();
+  assert.equal(calls.lookups, 1, 'expiry uses the same still-live socket');
   assert.equal(calls.sends.length, 2);
 });
 

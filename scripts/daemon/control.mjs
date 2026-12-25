@@ -176,6 +176,10 @@ export function createControlServer(socketPath, handlers) {
               finish({ type: "status", ...(await handlers.onStatus()) });
             } else if (msg?.type === "seats" && handlers.onSeats) {
               finish({ type: "seats", ...(await handlers.onSeats()) });
+            } else if (msg?.type === "codex_notice_ack" && handlers.onCodexNoticeAck) {
+              finish({ type: "codex_notice_ack", acknowledged: handlers.onCodexNoticeAck(msg) });
+            } else if (msg?.type === "notice_ack" && handlers.onNoticeAck) {
+              finish({ type: "notice_ack", acknowledged: handlers.onNoticeAck(msg) });
             } else {
               finish({ type: "error", reason: `unknown request type: ${msg?.type}` });
             }

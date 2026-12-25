@@ -620,6 +620,95 @@ _codex_proj() {
   LC_ALL=C grep -qF "last ok" <<<"$output"
 }
 
+setup_notice_probe() {
+  export AGMSG_DAEMON_NOTICE_SKIP=1
+  export TEST_NOTICE_ARGS="$TEST_SKILL_DIR/notice-args"
+  local fake_node="$TEST_SKILL_DIR/notice-node"
+  cat > "$fake_node" <<'SCRIPT'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$TEST_NOTICE_ARGS"
+SCRIPT
+  chmod +x "$fake_node"
+  mkdir -p "$TEST_SKILL_DIR/run"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" 'CREATE TABLE meta (node_path TEXT);' >/dev/null
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "INSERT INTO meta VALUES ('$fake_node');" >/dev/null
+}
+
+@test "inbox: acknowledges a Codex notice after reading and also when already empty" {
+  setup_notice_probe
+  bash "$SCRIPTS/send.sh" testteam bob alice "first"
+
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  grep -qF "first" <<<"$output"
+  [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  run bash "$SCRIPTS/inbox.sh" testteam alice --quiet --notice-nonce empty-notice
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --notice-ack testteam alice empty-notice)" ]
+
+  bash "$SCRIPTS/send.sh" testteam bob alice "second"
+  run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce unread-notice
+  [ "$status" -eq 0 ]
+  grep -qF "second" <<<"$output"
+  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --notice-ack testteam alice unread-notice)" ]
+
+  run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce
+  [ "$status" -eq 1 ]
+  [ "$(tail -1 "$TEST_NOTICE_ARGS")" = unread-notice ]
+}
+
+@test "inbox: a failed mark-read does not acknowledge a Codex notice" {
+  setup_notice_probe
+  bash "$SCRIPTS/send.sh" testteam bob alice "still unread"
+  printf '\n%s\n' 'storage_mark_read_batch() { return 1; }' >> "$SCRIPTS/drivers/storage/sqlite.sh"
+
+  run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce unread-notice
+  [ "$status" -eq 0 ]
+  grep -qF 'still unread' <<<"$output"
+  grep -qF 'failed to record read state' <<<"$output"
+  [ ! -e "$TEST_NOTICE_ARGS" ]
+  [ "$(unread_count alice)" -eq 1 ]
+}
+
+@test "inbox: rejects whitespace and punctuation in a Codex notice nonce" {
+  setup_notice_probe
+  bash "$SCRIPTS/send.sh" testteam bob alice "still unread"
+
+  local invalid_nonce
+  for invalid_nonce in 'two words' 'bad;nonce'; do
+    run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce "$invalid_nonce"
+    [ "$status" -eq 1 ]
+    [ "$output" = 'agmsg: --notice-nonce requires a notice nonce' ]
+    [ ! -e "$TEST_NOTICE_ARGS" ]
+    [ "$(unread_count alice)" -eq 1 ]
+  done
+}
+
+@test "inbox: --notice-nonce with --wait acknowledges and still waits, in either order" {
+  setup_notice_probe
+  wait_stub '{"type":"nothing"}' ''
+
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --wait 3 --notice-nonce first-nonce
+  [ "$status" -eq 0 ]
+  grep -qF 'No new messages.' <<<"$output"
+  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --notice-ack testteam bob first-nonce)" ]
+  grep -qF 'testteam bob 3' "$TEST_SKILL_DIR/stub-args"
+
+  rm -f "$TEST_SKILL_DIR/stub-args"
+  run env PATH="$TEST_SKILL_DIR/stubbin:$PATH" bash "$SCRIPTS/inbox.sh" testteam bob --notice-nonce second-nonce --wait 3
+  [ "$status" -eq 0 ]
+  [ "$(tail -4 "$TEST_NOTICE_ARGS")" = "$(printf '%s\n' --notice-ack testteam bob second-nonce)" ]
+  grep -qF 'testteam bob 3' "$TEST_SKILL_DIR/stub-args"
+}
+
+@test "inbox: an unknown option is ignored" {
+  run bash "$SCRIPTS/inbox.sh" testteam bob --no-such-option
+  [ "$status" -eq 0 ]
+  grep -qF 'No new messages.' <<<"$output"
+}
+
 # --- --wait [SECONDS]: ask agmsgd to wait; anything but a message is the plain check ---
 
 # A stand-in for node that answers the wait client with one chosen line.
