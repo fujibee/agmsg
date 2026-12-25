@@ -765,7 +765,7 @@ _sqlite_sync_schema() {
   members_cols="${members_cols##*$'\n'}"
   _sqlite_sync_read_dirty_schema "$db" || { _sqlite_sync_why; return 13; }
   if [ "$members_cols" = 0 ]; then
-    if ! agmsg_sqlite "$db" "BEGIN IMMEDIATE;
+    if ! agmsg_sqlite -bail "$db" "BEGIN IMMEDIATE;
       ALTER TABLE sync_read_members ADD COLUMN remote_agent TEXT NOT NULL DEFAULT '';
       ALTER TABLE sync_read_members ADD COLUMN name_mismatch INTEGER NOT NULL DEFAULT 0
         CHECK(name_mismatch IN (0,1));
@@ -773,7 +773,9 @@ _sqlite_sync_schema() {
       UPDATE sync_read_members SET remote_agent=agent;
       COMMIT;" >/dev/null 2>&1; then
       # Two processes doing their first run at once: the loser's ALTER fails because the winner
-      # added the columns (the whole block then rolls back). Look again before calling it a failure.
+      # added the columns. The block is one argument and -bail makes the first failed statement end
+      # it, so the UPDATE never runs and the open transaction ends with the process, rolled back; the
+      # winner's rows are not rewritten. Look again before calling it a failure.
       members_cols="$(agmsg_sqlite "$db" "SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent';" 2>/dev/null)" ||
         { _sqlite_sync_why; return 13; }
       members_cols="${members_cols//$'\r'/}"

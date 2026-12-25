@@ -657,6 +657,25 @@ _old_mark_table() {
   [ "$(sqlite3 "$db" "SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent';")" = 1 ]
 }
 
+@test "read state: the member-column ALTER block run against a store that already has the columns fails and rewrites no row (real sqlite3, no stand-in)" {
+  local db rc=0
+  _sqlite_sync_schema demo
+  db=$(agmsg_db_path demo)
+  sqlite3 "$db" "INSERT INTO sync_read_members(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,member_id,agent,remote_agent)
+    VALUES('demo','s','t',1,'g','m1','alice','renamed-by-the-winner');"
+  # The block as _sqlite_sync_schema runs it, passed as one argument the way agmsg_sqlite passes it: what the
+  # process that lost the race to add the columns runs.
+  agmsg_sqlite "$db" "BEGIN IMMEDIATE;
+      ALTER TABLE sync_read_members ADD COLUMN remote_agent TEXT NOT NULL DEFAULT '';
+      ALTER TABLE sync_read_members ADD COLUMN name_mismatch INTEGER NOT NULL DEFAULT 0
+        CHECK(name_mismatch IN (0,1));
+      ALTER TABLE sync_read_members ADD COLUMN blocked_reason TEXT;
+      UPDATE sync_read_members SET remote_agent=agent;
+      COMMIT;" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ]
+  [ "$(sqlite3 "$db" "SELECT remote_agent FROM sync_read_members WHERE member_id='m1';")" = renamed-by-the-winner ]
+}
+
 @test "read state: a member-column ALTER that fails with the columns still missing is a failure of the schema step" {
   local db
   _sqlite_sync_schema demo
@@ -664,7 +683,8 @@ _old_mark_table() {
   _old_members_table "$db"
   PATH="$(_alter_race_shim remote_agent fail):$PATH"
   run _sqlite_sync_schema demo
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 13 ]
+  [[ "$output" == *"_sqlite_sync_schema failed at"* ]]
 }
 
 @test "read state: a pin that is not the member's own unread message is kept and reused after a message above the tip" {
