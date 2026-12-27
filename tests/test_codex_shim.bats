@@ -6,10 +6,21 @@ setup() {
   setup_test_env
   export TEST_PROJECT="$(mktemp -d)"
   export CALL_LOG="$TEST_PROJECT/calls.log"
+  unset HERDR_ENV HERDR_PANE_ID AGMSG_WINDOWS_ELEVATED
+  export TEST_CODEX_HELP=supported
 
   export FAKE_CODEX="$TEST_PROJECT/real-codex"
   cat > "$FAKE_CODEX" <<'EOF'
 #!/usr/bin/env bash
+if [ "$#" = 1 ] && [ "$1" = --help ]; then
+  case "$TEST_CODEX_HELP" in
+    broken) printf '  --no-daemon\n'; exit 1 ;;
+    supported|old)
+      printf 'Commands:\n  resume  Resume a session\n  fork    Fork a session\n  queue   Queue a message\n  future  Another command\n\nOptions:\n'
+      [ "$TEST_CODEX_HELP" != supported ] || printf '  --no-daemon  Run without a shared app server\n'
+      exit 0 ;;
+  esac
+fi
 printf 'real-codex' >> "$CALL_LOG"
 for arg in "$@"; do
   printf ' <%s>' "$arg" >> "$CALL_LOG"
@@ -653,4 +664,79 @@ _candidate_lines() {
   local candidate_lines; candidate_lines="$(_candidate_lines | grep -c .)"
   [ "$candidate_lines" -eq 2 ]
   refute grep -qF "/not-agmsg" <(printf '%s' "$output")
+}
+
+# Run the shim with a simulated Git Bash platform and Herdr pane, while the
+# test helper keeps agmsg's installation and project state local to the test.
+windows_herdr_shim() {
+  local platform="${TEST_SHIM_PLATFORM:-MINGW64_NT-10.0}"
+  mkdir -p "$TEST_PROJECT/bin"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "%s"\n' "$platform" > "$TEST_PROJECT/bin/uname"
+  chmod +x "$TEST_PROJECT/bin/uname"
+  (
+    cd "$TEST_PROJECT"
+    export PATH="$TEST_PROJECT/bin:$PATH" AGMSG_WINDOWS_ELEVATED="${AGMSG_WINDOWS_ELEVATED:-0}"
+    export HERDR_ENV="${HERDR_ENV-1}" HERDR_PANE_ID="${HERDR_PANE_ID-w2:pN}"
+    export AGMSG_REAL_CODEX="$FAKE_CODEX" AGMSG_CODEX_MONITOR_CMD="$FAKE_MONITOR"
+    bash "$TYPES/codex/codex-shim.sh" "$@"
+  )
+}
+
+@test "codex shim: Windows Herdr starts a new local TUI without the shared daemon" {
+  bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
+  run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon>' ]
+}
+
+@test "codex shim: Windows Herdr resumes a local TUI without the shared daemon" {
+  bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
+  run windows_herdr_shim resume --last
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon> <resume> <--last>' ]
+}
+
+@test "codex shim: Windows Herdr local prompt and Codex subcommands remain distinct" {
+  bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
+  run windows_herdr_shim -C "$TEST_PROJECT" "hello there"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = "real-codex <--no-daemon> <-C> <$TEST_PROJECT> <hello there>" ]
+  : > "$CALL_LOG"
+  run windows_herdr_shim future
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex <future>' ]
+  : > "$CALL_LOG"
+  run windows_herdr_shim resume --remote ws://127.0.0.1:1
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex <resume> <--remote> <ws://127.0.0.1:1>' ]
+  : > "$CALL_LOG"
+  run windows_herdr_shim --no-daemon resume --last
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon> <resume> <--last>' ]
+}
+
+@test "codex shim: older or unreadable Codex help leaves the launch usable" {
+  bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
+  TEST_CODEX_HELP=old run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex' ]
+  : > "$CALL_LOG"
+  TEST_CODEX_HELP=broken AGMSG_WINDOWS_ELEVATED=1 run windows_herdr_shim resume --last
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex <resume> <--last>' ]
+}
+
+@test "codex shim: only a Windows Herdr pane gets the new plain launch behavior" {
+  bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
+  TEST_SHIM_PLATFORM=Linux run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex' ]
+  : > "$CALL_LOG"
+  HERDR_ENV= HERDR_PANE_ID= run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex' ]
+  : > "$CALL_LOG"
+  HERDR_PANE_ID=malformed run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex' ]
 }

@@ -165,16 +165,63 @@ command_name="$(first_non_option "$@" || true)"
 # pass straight through to the real Codex -- `--version` included -- do not
 # need its answer.
 
-# A top-level Codex launch that does not go through the monitor bridge runs the
-# real binary directly. On an elevated Windows shell that binary refuses to
-# start its shared background server unless told not to, so the flag Codex
-# names for the case is added there -- and only there. Subcommands that are not
-# a session launch never come through here (see the case below).
+# Find the first positional argument. Stop at an unknown option: its value
+# could look like a prompt and hide a subcommand that follows it.
+codex_local_tui_operand() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --) return 0 ;;
+      --help|-h|--version|-V) return 1 ;;
+      -C|--cd|--cwd|-c|--config|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|--enable|--disable|--add-dir|--local-provider)
+        [ "$#" -ge 2 ] || return 1
+        shift 2 ;;
+      --cd=*|--cwd=*|--config=*|--model=*|--profile=*|--sandbox=*|--ask-for-approval=*|--enable=*|--disable=*|--add-dir=*|--local-provider=*|--oss|--strict-config|--search|--no-alt-screen|--yolo|--full-auto|--dangerously-bypass-approvals-and-sandbox)
+        shift ;;
+      -*) return 1 ;;
+      *) printf '%s\n' "$1"; return 0 ;;
+    esac
+  done
+}
+
+# Check the selected binary's help for the option and its subcommands.
+# With pipefail, a failed help command leaves the original launch arguments intact.
+codex_supports_local_no_daemon() {
+  local operand="$1"
+  "$real_codex" --help 2>/dev/null | AGMSG_CODEX_OPERAND="$operand" LC_ALL=C awk '
+    BEGIN { operand = ENVIRON["AGMSG_CODEX_OPERAND"] }
+    /^Commands:[[:space:]]*$/ { commands = 1; next }
+    /^[^[:space:]]/ { commands = 0 }
+    commands && /^  [a-z][a-z0-9-]*[[:space:]]/ {
+      listed = 1
+      if ($1 == operand) command = 1
+      if (match($0, /\[aliases: [^]]+\]/)) {
+        n = split(substr($0, RSTART + 10, RLENGTH - 11), aliases, /[,[:space:]]+/)
+        for (i = 1; i <= n; i++) if (aliases[i] == operand) command = 1
+      }
+    }
+    /^[[:space:]]+--no-daemon([[:space:]]|$)/ { supported = 1 }
+    END { exit !(supported && (operand == "" || operand == "resume" || (listed && !command))) }
+  '
+}
+
+codex_in_windows_herdr_pane() (
+  [ "${HERDR_ENV:-}" = 1 ] && agmsg_windows_bash || return 1
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/../../terminals/herdr/ops.sh" || return 1
+  _herdr_bare_ok "${HERDR_PANE_ID:-}"
+)
+
+# Tools run by the shared app server inherit its starter pane's environment.
+# Run local TUIs in Windows Herdr panes with their own app server.
 exec_plain_launch() {
+  local operand
   if [ -r "$SCRIPT_DIR/../../../lib/windows-elevation.sh" ]; then
     # shellcheck disable=SC1091
     . "$SCRIPT_DIR/../../../lib/windows-elevation.sh"
     if agmsg_codex_plain_launch_wants_no_daemon "$@"; then
+      if codex_supports_local_no_daemon ""; then exec "$real_codex" --no-daemon "$@"; fi
+    elif codex_in_windows_herdr_pane && agmsg_codex_plain_launch_allows_no_daemon "$@" \
+        && operand="$(codex_local_tui_operand "$@")" && codex_supports_local_no_daemon "$operand"; then
       exec "$real_codex" --no-daemon "$@"
     fi
   fi

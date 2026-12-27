@@ -17,10 +17,7 @@ agmsg_windows_shell_elevated() {
     1) return 0 ;;
     0) return 1 ;;
   esac
-  case "$(uname -s 2>/dev/null)" in
-    MINGW*|MSYS*|CYGWIN*) ;;
-    *) return 1 ;;
-  esac
+  agmsg_windows_bash || return 1
   # The native whoami reports the mandatory integrity level; S-1-16-12288 is
   # "High", which is what an elevated token carries. The MSYS whoami does not
   # understand /groups, so the native one is addressed by path, and MSYS path
@@ -35,6 +32,13 @@ agmsg_windows_shell_elevated() {
   MSYS_NO_PATHCONV=1 "$whoami_exe" /groups 2>/dev/null | grep -q 'S-1-16-12288'
 }
 
+agmsg_windows_bash() {
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Returns 0 when a plain Codex launch with the arguments "$@" should get
 # --no-daemon added: the shell is elevated, and the arguments neither already
 # carry --no-daemon (Codex rejects it twice) nor --remote (Codex rejects the
@@ -42,6 +46,10 @@ agmsg_windows_shell_elevated() {
 # Arguments after a literal -- are prompt text and are not looked at.
 agmsg_codex_plain_launch_wants_no_daemon() {
   agmsg_windows_shell_elevated || return 1
+  agmsg_codex_plain_launch_allows_no_daemon "$@"
+}
+
+agmsg_codex_plain_launch_allows_no_daemon() {
   local arg
   for arg in "$@"; do
     case "$arg" in
