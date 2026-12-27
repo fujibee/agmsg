@@ -824,6 +824,9 @@ test('an engine whose check failed once is checked again on later polls, so a st
   image = 'node.exe';
   h.advance(1000);
   await h.supervisor.pollOnce();
+  assert.deepEqual(signals, [], 'a failed read is not retried on every poll');
+  h.advance(30_000);
+  await h.supervisor.pollOnce();
   assert.deepEqual(signals, [[9001, 'SIGKILL']]);
   await h.supervisor.pollOnce();
   assert.notEqual(h.state().state, 'stopping');
@@ -856,4 +859,44 @@ test('agmsgd stopping with an engine it could not end says so with the pid and h
   await h.supervisor.stop();
   assert.equal(h.file().state, 'stopping');
   assert.match(h.file().reason, /^agmsgd stopped, but the engine \(pid 9001\) it started may still run.*taskkill \/PID 9001 \/F$/u);
+});
+
+test('on Windows the image-name read does not hold agmsgd up, is spaced out when it fails, and is skipped for a pid that is gone', async (t) => {
+  const calls = [];
+  const pending = [];
+  const signals = [];
+  const h = harness(t, {
+    teams: ['alpha', 'beta'],
+    supervisor: {
+      platform: 'win32', limits: { KILL_GRACE_MS: 5000 },
+      signalProcess: (pid, signal) => { signals.push([pid, signal]); },
+      imageNameOf: (pid) => { calls.push(pid); return new Promise((resolve) => pending.push(resolve)); },
+    },
+  });
+  h.alive.add(9001);
+  await h.supervisor.pollOnce();
+  const alpha = h.spawned.find((s) => s.args.includes('alpha')).child;
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 9001, supervisor: { pid: process.pid, started_at: '2026-11-30T10:00:00.000Z' } }));
+  writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+  await h.supervisor.pollOnce();
+  // The read is under way: the poll returned without waiting, and nothing is signalled yet.
+  assert.deepEqual(calls, [9001]);
+  assert.deepEqual(signals, []);
+  assert.deepEqual(alpha.kills, ['SIGTERM']);
+  for (let n = 0; n < 5; n += 1) { h.advance(1000); await h.supervisor.pollOnce(); }
+  assert.deepEqual(calls, [9001], 'one read at a time');
+  pending.shift()('');
+  await new Promise((resolve) => setImmediate(resolve));
+  for (let n = 0; n < 10; n += 1) { h.advance(1000); await h.supervisor.pollOnce(); }
+  assert.deepEqual(calls, [9001], 'a failed read is tried again only after 30 s');
+  h.advance(30_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(calls, [9001, 9001]);
+  // Once the pid is gone, no read at all.
+  h.alive.delete(9001);
+  pending.shift()('node.exe');
+  await new Promise((resolve) => setImmediate(resolve));
+  for (let n = 0; n < 5; n += 1) { h.advance(30_000); await h.supervisor.pollOnce(); }
+  assert.deepEqual(calls, [9001, 9001]);
+  assert.deepEqual(signals, []);
 });

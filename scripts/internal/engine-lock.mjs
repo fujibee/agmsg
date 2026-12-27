@@ -10,7 +10,7 @@
 // run started, and never an engine that is not its own.
 
 import { linkSync, mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -43,16 +43,20 @@ export function defaultCmdline(pid, { platform = process.platform, run = execFil
   } catch { return ""; }
 }
 
-// The image name of a process on Windows ("node.exe"), or "" when it cannot be read. One tasklist
-// spawn, a fraction of a second, where the command line needs PowerShell and CIM (seconds). Other
-// platforms do not use it. `platform` and `run` are for tests.
-export function defaultImageName(pid, { platform = process.platform, run = execFileSync } = {}) {
-  if (platform !== "win32" || !Number.isInteger(pid) || pid <= 0) return "";
-  try {
-    const out = String(run("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", timeout: 3000, windowsHide: true }));
-    const match = /^"([^"]+)","(\d+)"/mu.exec(out.trim());
-    return match && Number(match[2]) === pid ? match[1] : "";
-  } catch { return ""; }
+// The image name of a process on Windows ("node.exe"), resolved to "" when it cannot be read. One
+// tasklist spawn, run asynchronously: it took 3.3 to 3.7 s on a test machine, so the caller never
+// waits for it. Other platforms do not use it. `platform` and `run` are for tests.
+export function defaultImageName(pid, { platform = process.platform, run = execFile } = {}) {
+  if (platform !== "win32" || !Number.isInteger(pid) || pid <= 0) return Promise.resolve("");
+  return new Promise((resolve) => {
+    try {
+      run("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", timeout: 20_000, windowsHide: true }, (error, out) => {
+        if (error) { resolve(""); return; }
+        const match = /^"([^"]+)","(\d+)"/mu.exec(String(out).trim());
+        resolve(match && Number(match[2]) === pid ? match[1] : "");
+      });
+    } catch { resolve(""); }
+  });
 }
 
 // Splits a command line into words, honouring double quotes ("C:\Program Files\node.exe" is one
