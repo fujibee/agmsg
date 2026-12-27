@@ -218,3 +218,32 @@ STUB
   [ "$status" -eq 8 ]
   grep -qF "attempt to write a readonly database" <<<"$output"
 }
+
+@test "agmsg_daemon_intent_read never passes -readonly to sqlite3, so a record the killed-writer stub refuses to open read-only is still read" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  local db="$TEST_SKILL_DIR/install.db"
+  sqlite3 "$db" "CREATE TABLE daemon_intent (desired TEXT, op_gen INTEGER); INSERT INTO daemon_intent VALUES ('on', 7);"
+  local stubbin="$TEST_SKILL_DIR/stubbin"
+  mkdir -p "$stubbin"
+  local real_sqlite3; real_sqlite3="$(command -v sqlite3)"
+  cat > "$stubbin/sqlite3" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "-readonly" ]; then
+    echo "Error: in prepare, attempt to write a readonly database (8)" >&2
+    exit 8
+  fi
+done
+exec "$real_sqlite3" "\$@"
+STUB
+  chmod +x "$stubbin/sqlite3"
+
+  run env PATH="$stubbin:$PATH" bash -c 'source "'"$SCRIPTS"'/lib/daemon-intent.sh"; agmsg_daemon_intent_read "'"$db"'" 100 "desired || \"|\" || op_gen"'
+  [ "$status" -eq 0 ]
+  [ "$output" = "on|7" ]
+
+  # The read still refuses to change anything, and a missing record is still not created.
+  run env PATH="$stubbin:$PATH" bash -c 'source "'"$SCRIPTS"'/lib/daemon-intent.sh"; agmsg_daemon_intent_read "'"$TEST_SKILL_DIR"'/none.db" 100 desired'
+  [ "$status" -eq 1 ]
+  [ ! -e "$TEST_SKILL_DIR/none.db" ]
+}
