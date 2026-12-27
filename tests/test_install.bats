@@ -1816,6 +1816,43 @@ _fake_active_unit() {
   grep -Fxq -- '--user restart agmsg-remote-sync-testteam.service' "$SK/systemctl.log"
 }
 
+@test "install --update: a systemctl that cannot reach a user bus (a container, an SSH session) does not stop the update" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  printf '%s\n' '#!/bin/sh' "echo \"\$@\" >> \"$SK/systemctl.log\"" \
+    'echo "Failed to connect to bus: No medium found" >&2' 'exit 1' > "$SK/fake-systemctl"
+  chmod +x "$SK/fake-systemctl"
+  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'Update complete' <<<"$output"
+  grep -Fq -- '--user list-units' "$SK/systemctl.log"
+  refute grep -Fq 'restart' "$SK/systemctl.log"
+  refute grep -Fq 'could not be reached' <<<"$output"
+  refute grep -Fq 'not touched' <<<"$output"
+}
+
+@test "install --update: with this install's unit file and no answer from systemctl --user, the update completes and says it could not reach the unit" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  printf '%s\n' '#!/bin/sh' "echo \"\$@\" >> \"$SK/systemctl.log\"" \
+    'echo "Failed to connect to bus: No medium found" >&2' 'exit 1' > "$SK/fake-systemctl"
+  chmod +x "$SK/fake-systemctl"
+  mkdir -p "$FAKE_HOME/.config/systemd/user"
+  printf '[Service]\nExecStart=/usr/bin/node %%h/%s/scripts/internal/remote-sync.mjs run --team testteam\n' "${SK#"$FAKE_HOME"/}" \
+    > "$FAKE_HOME/.config/systemd/user/agmsg-remote-sync-testteam.service"
+  # a unit of another team, or one that does not run this install's engine, is not named
+  printf '[Service]\nExecStart=/usr/bin/node /elsewhere/scripts/internal/remote-sync.mjs run --team other\n' \
+    > "$FAKE_HOME/.config/systemd/user/agmsg-remote-sync-other.service"
+  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'Update complete' <<<"$output"
+  [ "$(printf '%s\n' "$output" | grep -c 'could not be reached from this shell')" -eq 1 ]
+  grep -Fq 'testteam: your systemd unit agmsg-remote-sync-testteam.service could not be reached from this shell (systemctl --user did not answer), so it was not started again; agmsgd takes this team (after up to a minute if the unit is enabled).' <<<"$output"
+  grep -Fq 'sync mode standalone && systemctl --user restart agmsg-remote-sync-testteam.service' <<<"$output"
+  refute grep -Fq 'not touched' <<<"$output"
+  refute grep -Fq 'restart agmsg' "$SK/systemctl.log"
+}
+
 @test "install --update: a running user unit that cannot be started again is said, and the update completes" {
   _connect_testteam_for_handover
   printf 'standalone\n' > "$SK/run/sync-mode"

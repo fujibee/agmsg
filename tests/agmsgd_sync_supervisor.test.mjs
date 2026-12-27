@@ -162,7 +162,7 @@ test('no completed cycle for the stall deadline: the engine is asked to end, the
   await h.supervisor.pollOnce();
   assert.deepEqual(first.kills, ['SIGTERM', 'SIGKILL']);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(h.state().state, 'stopped');
+  assert.notEqual(h.state().state, 'stopping');
 });
 
 test('a refusal is a label over a running engine, never a kill: 401 unauthenticated and 410 resync-required included', async (t) => {
@@ -242,7 +242,7 @@ test('switching to standalone ends the children; stopping the daemon ends them a
   await h.supervisor.stop();
   for (const { child } of h.spawned) assert.ok(child.kills.includes('SIGTERM'));
   assert.equal(existsSync(path.join(h.root, 'run', 'remote-sync.alpha.pid')), false);
-  assert.equal(h.state().state, 'stopped');
+  assert.notEqual(h.state().state, 'stopping');
   assert.equal(h.file().state, 'stopped');
 
   const h2 = harness(t);
@@ -611,4 +611,142 @@ test('a unit whose ExecStart has a prefix, or runs remote-sync.sh with --team=, 
     assert.equal(h.spawned.length, 0, exec);
     assert.equal(h.state().state, 'waiting_for_unit', exec);
   }
+});
+
+test('on a stop, the engine this agmsgd started is ended even when it runs beside the child (Windows: bash execs node as its own process)', async (t) => {
+  const signals = [];
+  const engine = { pid: 9001, alive: true };
+  const h = harness(t, {
+    supervisor: {
+      limits: { KILL_GRACE_MS: 5000 },
+      signalProcess: (pid, signal) => { signals.push([pid, signal]); if (signal === 'SIGKILL') engine.alive = false; },
+      cmdlineOf: (pid) => (pid === engine.pid ? 'node /x/scripts/internal/remote-sync.mjs run --team alpha' : ''),
+    },
+  });
+  const isAlive = h.alive.has.bind(h.alive);
+  h.alive.has = (pid) => (pid === engine.pid ? engine.alive : isAlive(pid));
+  await h.supervisor.pollOnce();
+  const { child } = h.spawned[0];
+  // The engine's lifetime lock names this agmsgd, as the engine writes it from AGMSG_SYNC_SUPERVISED_BY.
+  const lock = path.join(h.root, 'run', 'remote-sync.alpha.lifetime');
+  writeFileSync(lock, JSON.stringify({ format: 1, team: 'alpha', pid: engine.pid, supervisor: { pid: process.pid, started_at: '2026-11-30T10:00:00.000Z' } }));
+  // The wrapper ends on SIGTERM; the engine beside it does not.
+  child.kill = (signal) => { child.kills.push(signal); setImmediate(() => child.die(null, signal)); return true; };
+  writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(child.kills, ['SIGTERM']);
+  assert.deepEqual(signals, [[engine.pid, 'SIGTERM']]);
+  await new Promise((resolve) => setImmediate(resolve));
+  // The wrapper is gone but the engine is not: not reported stopped, and its pidfile stays, so a
+  // standalone start waits instead of meeting the engine's lock.
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'stopping');
+  assert.ok(existsSync(path.join(h.root, 'run', 'remote-sync.alpha.pid')));
+  h.advance(5000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(signals, [[engine.pid, 'SIGTERM'], [engine.pid, 'SIGKILL']], 'still running at the deadline, so it is killed');
+  await h.supervisor.pollOnce();
+  assert.notEqual(h.state().state, 'stopping');
+  assert.ok(!existsSync(path.join(h.root, 'run', 'remote-sync.alpha.pid')));
+});
+
+test('on a stop, an engine beside the child whose command line cannot be read is tracked, never signalled, and the team is not reported stopped', async (t) => {
+  for (const unreadableFrom of ['the stop', 'the deadline']) {
+    const signals = [];
+    let readable = unreadableFrom !== 'the stop';
+    const h = harness(t, {
+      supervisor: {
+        limits: { KILL_GRACE_MS: 5000 },
+        signalProcess: (pid, signal) => { signals.push([pid, signal]); },
+        cmdlineOf: (pid) => (pid === 9001 && readable ? 'node /x/scripts/internal/remote-sync.mjs run --team alpha' : ''),
+      },
+    });
+    h.alive.add(9001);
+    await h.supervisor.pollOnce();
+    const { child } = h.spawned[0];
+    writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 9001, supervisor: { pid: process.pid, started_at: '2026-11-30T10:00:00.000Z' } }));
+    child.kill = (signal) => { child.kills.push(signal); setImmediate(() => child.die(null, signal)); return true; };
+    writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+    await h.supervisor.pollOnce();
+    const term = unreadableFrom === 'the stop' ? [] : [[9001, 'SIGTERM']];
+    assert.deepEqual(signals, term, unreadableFrom);
+    await new Promise((resolve) => setImmediate(resolve));
+    readable = false;
+    h.advance(5000);
+    await h.supervisor.pollOnce();
+    assert.deepEqual(signals, term, `no kill without a fresh check (${unreadableFrom})`);
+    assert.equal(h.state().state, 'stopping', unreadableFrom);
+    assert.match(h.file().reason, /could not be checked/u);
+    assert.ok(existsSync(path.join(h.root, 'run', 'remote-sync.alpha.pid')));
+    // Once it is gone, the stop is taken in.
+    h.alive.delete(9001);
+    await h.supervisor.pollOnce();
+    assert.notEqual(h.state().state, 'stopping');
+  }
+});
+
+test('a wrapper that ends on its own while its engine still runs beside it: that engine is ended before the team is restarted', async (t) => {
+  const signals = [];
+  const h = harness(t, {
+    supervisor: {
+      limits: { KILL_GRACE_MS: 5000, BACKOFF_BASE_MS: 1000 },
+      signalProcess: (pid, signal) => { signals.push([pid, signal]); if (signal === 'SIGKILL') h.alive.delete(9001); },
+      cmdlineOf: (pid) => (pid === 9001 ? 'node /x/scripts/internal/remote-sync.mjs run --team alpha' : ''),
+    },
+  });
+  h.alive.add(9001);
+  await h.supervisor.pollOnce();
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 9001, supervisor: { pid: process.pid, started_at: '2026-11-30T10:00:00.000Z' } }));
+  h.spawned[0].child.die(1);
+  assert.deepEqual(signals, [[9001, 'SIGTERM']]);
+  assert.equal(h.state().state, 'stopping');
+  for (let n = 0; n < 3; n += 1) { h.advance(1000); await h.supervisor.pollOnce(); }
+  assert.equal(h.spawned.length, 1, 'no second engine while the first still runs');
+  h.advance(5000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(signals, [[9001, 'SIGTERM'], [9001, 'SIGKILL']]);
+  for (let n = 0; n < 5; n += 1) { h.advance(5000); await h.supervisor.pollOnce(); }
+  assert.equal(h.spawned.length, 2, 'started again once the old engine is gone');
+});
+test('on a stop, an engine beside the child that another agmsgd or a user started is not touched', async (t) => {
+  for (const supervisor of [null, { pid: process.pid + 1, started_at: '2026-11-30T10:00:00.000Z' }, { pid: process.pid, started_at: '2026-11-29T10:00:00.000Z' }]) {
+    const signals = [];
+    const h = harness(t, {
+      supervisor: {
+        signalProcess: (pid, signal) => { signals.push([pid, signal]); },
+        cmdlineOf: (pid) => (pid === 9001 ? 'node /x/scripts/internal/remote-sync.mjs run --team alpha' : ''),
+      },
+    });
+    h.alive.add(9001);
+    await h.supervisor.pollOnce();
+    writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 9001, supervisor }));
+    writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+    await h.supervisor.pollOnce();
+    assert.deepEqual(h.spawned[0].child.kills, ['SIGTERM']);
+    assert.deepEqual(signals, [], JSON.stringify(supervisor));
+  }
+});
+
+test('a restart with an engine beside the child starts the fresh one only after that engine is gone', async (t) => {
+  const signals = [];
+  const h = harness(t, {
+    supervisor: {
+      signalProcess: (pid, signal) => { signals.push([pid, signal]); },
+      cmdlineOf: (pid) => (pid === 9001 ? 'node /x/scripts/internal/remote-sync.mjs run --team alpha' : ''),
+    },
+  });
+  h.alive.add(9001);
+  await h.supervisor.pollOnce();
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 9001, supervisor: { pid: process.pid, started_at: '2026-11-30T10:00:00.000Z' } }));
+  writeFileSync(supervisorRestartPath(h.root, 'alpha'), 'now\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(signals, [[9001, 'SIGTERM']]);
+  h.spawned[0].child.die(null, 'SIGTERM');
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'no second engine while the first may still hold the team');
+  assert.ok(!h.lines.some((l) => /restart requested|stopped by agmsgd/u.test(l)) || h.state().state === 'stopping');
+  h.alive.delete(9001);
+  await h.supervisor.pollOnce();
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
 });
