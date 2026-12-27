@@ -4975,6 +4975,28 @@ SH
   refute grep -q 'NOT delivered' <<<"$GATE_OUT"
 }
 
+@test "session-start.sh under sync mode agmsgd brings agmsgd back although a -readonly open of install.db is refused (the killed-writer WAL case)" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  local stubbin="$TEST_SKILL_DIR/stubbin" real_sqlite3
+  mkdir -p "$stubbin"
+  real_sqlite3="$(command -v sqlite3)"
+  cat > "$stubbin/sqlite3" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "-readonly" ]; then
+    echo "Error: in prepare, attempt to write a readonly database (8)" >&2
+    exit 8
+  fi
+done
+exec "$real_sqlite3" "\$@"
+STUB
+  chmod +x "$stubbin/sqlite3"
+  PATH="$stubbin:$PATH" GATE_CONNECT=1 GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
+  local i=0
+  while [ "$i" -lt 50 ] && [ ! -s "$TEST_SKILL_DIR/daemon-argv" ]; do sleep 0.1; i=$((i + 1)); done
+  grep -q 'start --only-if-op-gen' "$TEST_SKILL_DIR/daemon-argv"
+}
+
 @test "session-start.sh under sync mode agmsgd with no connected team: agmsgd is not started and the sync line is not printed" {
   GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
   sleep 1
