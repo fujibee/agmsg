@@ -1750,15 +1750,16 @@ _connect_testteam_for_handover() {
   [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
 }
 
-# A fake systemctl for a user unit of testteam. $1: the ExecStart path the unit names; $2: what
-# `restart` does (ok, or fail). Active before the update and after a restart; every call is logged.
+# A fake systemctl for a user unit of testteam. $1: the engine script the unit runs, or with $3 the
+# whole argv; $2: what `restart` does (ok, or fail). Active before the update and after a restart;
+# every call is logged.
 _fake_active_unit() {
-  local exec_path="$1" restart="${2:-ok}"
+  local exec_path="$1" restart="${2:-ok}" argv="${3:-/usr/bin/node $1 run --team testteam}"
   printf '%s\n' '#!/bin/sh' \
     "echo \"\$@\" >> \"$SK/systemctl.log\"" \
     'case "$*" in' \
     "  *list-units*) printf 'agmsg-remote-sync-testteam.service loaded active running agmsg sync\\n' ;;" \
-    "  *ExecStart*) printf 'ExecStart={ path=/usr/bin/node ; argv[]=/usr/bin/node $exec_path run --team testteam ; }\\n' ;;" \
+    "  *ExecStart*) printf 'ExecStart={ path=/usr/bin/node ; argv[]=$argv ; }\\n' ;;" \
     "  *ActiveState*) printf 'ActiveState=active\\n' ;;" \
     "  *show*) printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nMainPID=0\\n' ;;" \
     "  *restart*) [ '$restart' = ok ] || exit 1 ;;" \
@@ -1791,6 +1792,25 @@ _fake_active_unit() {
   [ "$status" -eq 0 ]
   refute grep -Fq 'restart' "$SK/systemctl.log"
   refute grep -Fq 'runs its sync engine again' <<<"$output"
+}
+
+@test "install --update: a unit that only mentions this install's path, or runs another team, is not restarted; remote-sync.sh with --team= is" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  for argv in "/usr/bin/logger $SK/scripts/internal/remote-sync.mjs run --team testteam-old" \
+              "/usr/bin/node $SK/scripts/internal/remote-sync.mjs run --team testteam2" \
+              "/usr/bin/env SKILL_DIR=$SK/scripts/ /usr/bin/true"; do
+    : > "$SK/systemctl.log"
+    _fake_active_unit "" ok "$argv"
+    run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+    [ "$status" -eq 0 ]
+    refute grep -Fq 'restart' "$SK/systemctl.log"
+  done
+  : > "$SK/systemctl.log"
+  _fake_active_unit "" ok "/bin/bash $SK/scripts/remote-sync.sh run --team=testteam --interval 5"
+  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fxq -- '--user restart agmsg-remote-sync-testteam.service' "$SK/systemctl.log"
 }
 
 @test "install --update: a running user unit that cannot be started again is said, and the update completes" {

@@ -344,17 +344,42 @@ agmsg_install_teams_up() {   # <skill>
 # those again once the files are in place, before agmsgd may take the team. One systemctl call to
 # list the units, one more per unit found. Prints the team names, one per line.
 agmsg_install_active_user_units() {   # <skill>
-  local skill="$1" systemctl_bin="${AGMSG_SYSTEMCTL:-systemctl}" unit team exec
+  local skill="$1" systemctl_bin="${AGMSG_SYSTEMCTL:-systemctl}" unit team exec argv physical=""
   command -v "$systemctl_bin" >/dev/null 2>&1 || return 0
+  physical="$(cd -P "$skill" 2>/dev/null && pwd)" || physical=""
   "$systemctl_bin" --user list-units --type=service --state=active,activating,reloading --no-legend --plain 'agmsg-remote-sync-*.service' 2>/dev/null |
     while read -r unit _; do
       case "$unit" in agmsg-remote-sync-*.service) ;; *) continue ;; esac
       team="${unit#agmsg-remote-sync-}"; team="${team%.service}"
       [ -n "$team" ] && [ -f "$skill/teams/$team/config.json" ] || continue
-      # Only a unit that runs this install's engine (another install may have a team of that name).
+      # Only a unit whose command runs this install's engine for exactly this team (another
+      # install may have a team of that name, and a path merely mentioned is not enough).
       exec="$("$systemctl_bin" --user show "$unit" -p ExecStart 2>/dev/null)" || continue
-      case "$exec" in *"$skill/scripts/"*) printf '%s\n' "$team" ;; esac
+      argv="${exec#*"argv[]="}"; [ "$argv" != "$exec" ] || continue
+      argv="${argv%% ;*}"
+      agmsg_install_argv_runs_engine "$argv" "$skill" "$team" ||
+        { [ -n "$physical" ] && [ "$physical" != "$skill" ] && agmsg_install_argv_runs_engine "$argv" "$physical" "$team"; } ||
+        continue
+      printf '%s\n' "$team"
     done
+}
+
+# Whether a command line (arguments joined by single spaces, as systemd prints argv[]) runs the
+# engine of the install at <skill> for exactly <team>: one of its two engine entry points as a
+# whole word, then `run` and `--team <team>` (or `--team=<team>`) as whole words after it. Text
+# only; nothing is split or expanded, so a path with a space still matches as a whole.
+agmsg_install_argv_runs_engine() {   # <argv> <skill> <team>
+  local padded=" $1 " skill="$2" team="$3" script rest
+  for script in "$skill/scripts/internal/remote-sync.mjs" "$skill/scripts/remote-sync.sh"; do
+    case "$padded" in
+      *" $script "*)
+        rest=" ${padded#*" $script "}"
+        case "$rest" in *" run "*) ;; *) continue ;; esac
+        case "$rest" in *" --team $team "*|*" --team=$team "*) return 0 ;; esac
+        ;;
+    esac
+  done
+  return 1
 }
 
 # Starts again the units agmsg_install_active_user_units noted. `restart`, not `start`: the engine
