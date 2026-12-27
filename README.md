@@ -68,7 +68,7 @@ To sync a team between two installs through the self-hosted reference server, fo
 
 ## How it works
 
-agmsg is a thin transport. Each agent has a hook (or a Monitor stream, depending on delivery mode) that reads from a shared SQLite file and surfaces incoming messages as text the agent can react to. Sending is a `send.sh` call that appends a row. agmsg itself runs with no daemon, no socket and no broker — the file is the shared floor and the agents take turns on it. The optional [agmsgd](#agmsgd-beta-160) is a resident service that is installed only if you choose it.
+agmsg is a thin transport. Each agent has a hook (or a Monitor stream, depending on delivery mode) that reads from a shared SQLite file and surfaces incoming messages as text the agent can react to. Sending is a `send.sh` call that appends a row. agmsg itself runs with no daemon, no socket and no broker — the file is the shared floor and the agents take turns on it. The optional [agmsgd](#agmsgd-beta-160) is a resident service. For notices it runs only if you choose it. For a team you sync with a server, it runs that team's sync engine (run the engine yourself instead with `remote.sh sync mode standalone`; see [Update](#update)).
 
 The store is WAL-mode SQLite, so multiple readers and a single writer coexist without conflicts. History is durable: messages stay in the DB after the session ends, and `history.sh` can replay an old room into a fresh agent.
 
@@ -420,7 +420,7 @@ Terminal identity has a different number of observable names on each backend. He
 
 **Is this MCP? Do I need an MCP server?**
 
-No. agmsg is standalone — `bash` + `sqlite3`, no server, no network, and no daemon unless you choose the optional agmsgd. The two stacks are orthogonal: you can run agmsg alongside any MCP setup you already have.
+No. agmsg is standalone — `bash` + `sqlite3`, no server, no network, and no daemon for local messaging unless you choose the optional agmsgd (a team you sync with a server has its sync engine run by agmsgd, unless you choose `remote.sh sync mode standalone`). The two stacks are orthogonal: you can run agmsg alongside any MCP setup you already have.
 
 **Concurrent writes to the same channel — do they conflict?**
 
@@ -478,9 +478,16 @@ git pull
 
 DB and team configs are preserved. Only scripts and assets are updated.
 
-### Upgrading from 1.5.x
+### What an update does with agmsgd
 
-`--update` does not enable agmsgd. If you have never run `agmsg daemon enable`, nothing changes: agmsgd stays off, and messaging keeps working exactly as it did on 1.5.x. If agmsgd is currently on, an update restarts it on the new version automatically; if `agmsg daemon status` still shows it stopped afterward, run `agmsg daemon start`. If you had turned it off yourself (`agmsg daemon disable`), it stays off through the update, as intended.
+`--update` never registers agmsgd to start at login. What it does depends on whether this install syncs a team with a server.
+
+- **No team is synced:** nothing changes for agmsgd. If you have never run `agmsg daemon enable`, agmsgd stays off and messaging keeps working as it did before.
+- **A team is synced (1.10 and later):** agmsgd runs the sync engines. The update moves the engines that agmsg started itself under agmsgd and says so in one line. If agmsgd was not running, the update starts it for this and says so. It is not registered at login; after a restart, opening a session starts it again. To run the engines yourself instead: `remote.sh sync mode standalone`.
+  - **Your own systemd user unit** (`agmsg-remote-sync-<team>.service`) keeps its team. The update starts that unit again if it was running, and never enables, disables or edits it. When agmsgd starts at login, it waits up to a minute for the unit's engine.
+  - **An engine you start from cron or a script** stops at the update, as in 1.9, and agmsgd then runs that team.
+
+If agmsgd is currently on, an update restarts it on the new version automatically; if `agmsg daemon status` still shows it stopped afterward, run `agmsg daemon start`. If you had turned it off yourself (`agmsg daemon disable`), it stays off through the update, as intended, and the sync engines stay as they were.
 
 No running Codex session needs to be restarted just because you ran `--update`. Restarting a Codex session is only needed to pick up agmsgd itself — either turning it on for the first time (see "agmsgd beta" above) or dropping back to the bridge after `agmsg daemon disable`.
 
@@ -635,7 +642,7 @@ bats tests/    # requires bats-core: brew install bats-core
 - **Concurrency**: Multiple readers + 1 writer, no conflicts
 - **Dependencies**: `bash`, `sqlite3` (no Python required)
 - **Auto detection**: Stop hook checks inbox after each response (60s cooldown, configurable via `delivery.turn.check_interval`)
-- **No daemon required**: direct filesystem access (the optional agmsgd is a resident service you choose)
+- **No daemon required**: direct filesystem access (the optional agmsgd is a resident service you choose; for a team synced with a server it runs the sync engine)
 - **No network**: Everything local
 
 ## Plugins
