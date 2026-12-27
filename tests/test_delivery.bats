@@ -4907,6 +4907,9 @@ EOF
 # The direct (hook-started) bridge steps aside while agmsgd delivers Codex
 # notices; every other state keeps it.
 _codex_direct_bridge_run() {   # <desired|none> [delivery-choice mode]
+  # The Codex session hook below must never reach a real profile, whatever the caller's shell exports.
+  mkdir -p "$BATS_TEST_TMPDIR/codex-home"
+  export CODEX_HOME="$BATS_TEST_TMPDIR/codex-home"
   bash "$SCRIPTS/join.sh" team alice codex "$TEST_PROJECT" >/dev/null
   _seed_role_record team alice thread-gate "$TEST_PROJECT" codex
   mkdir -p "$TEST_SKILL_DIR/run"
@@ -4991,9 +4994,7 @@ done
 exec "$real_sqlite3" "\$@"
 STUB
   chmod +x "$stubbin/sqlite3"
-  # The Codex session hook this runs must not touch a real profile.
-  mkdir -p "$BATS_TEST_TMPDIR/codex-home"
-  CODEX_HOME="$BATS_TEST_TMPDIR/codex-home" PATH="$stubbin:$PATH" GATE_CONNECT=1 GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
+  PATH="$stubbin:$PATH" GATE_CONNECT=1 GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
   local i=0
   while [ "$i" -lt 50 ] && [ ! -s "$TEST_SKILL_DIR/daemon-argv" ]; do sleep 0.1; i=$((i + 1)); done
   grep -q 'start --only-if-op-gen' "$TEST_SKILL_DIR/daemon-argv"
