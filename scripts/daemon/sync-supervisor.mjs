@@ -339,7 +339,7 @@ export function createSyncSupervisor({
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { DEMAND_GRACE_MS, FETCH_KILL_MS, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, UNIT_WAIT_MS, UNIT_POLL_MS, ...limits };
+  const L = { IMAGE_FRESH_MS: 5_000, IMAGE_RETRY_MS: 30_000, DEMAND_GRACE_MS, FETCH_KILL_MS, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, UNIT_WAIT_MS, UNIT_POLL_MS, ...limits };
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
@@ -683,6 +683,25 @@ export function createSyncSupervisor({
     return isAlive(pid) ? pid : null;
   }
 
+  // The image name of a live pid on Windows without waiting for it: null while a tasklist call runs
+  // (agmsgd and every other team go on meanwhile), then its answer, used for IMAGE_FRESH_MS. A call
+  // that could not answer is tried again only after IMAGE_RETRY_MS, so a pid that cannot be read
+  // costs one process start per IMAGE_RETRY_MS, not one per poll. Callers check liveness first, so a
+  // pid that is gone costs no process at all.
+  const images = new Map();
+  function imageNameNow(pid) {
+    const t = now();
+    const known = images.get(pid);
+    if (known?.pending) return null;
+    if (known && t - known.at < (known.image === "" ? L.IMAGE_RETRY_MS : L.IMAGE_FRESH_MS)) return known.image;
+    const answer = imageNameOf(pid);
+    if (typeof answer === "string") { images.set(pid, { image: answer, at: t }); return answer; }
+    images.set(pid, { pending: true });
+    Promise.resolve(answer).then((image) => images.set(pid, { image: String(image ?? ""), at: now() }),
+      () => images.set(pid, { image: "", at: now() }));
+    return null;
+  }
+
   // Whether the pid the lock names is that engine: "ours", "other" or "unknown". This only runs for
   // a pid the team's lock names as started by this agmsgd (pid and start time). On Windows, where
   // this happens, the process must be node.exe: one tasklist call, as the command line needs
@@ -690,8 +709,8 @@ export function createSyncSupervisor({
   // must be this team's engine.
   function besideIdentity(pid, team) {
     if (platform === "win32") {
-      const image = imageNameOf(pid);
-      if (image === "") return "unknown";
+      const image = imageNameNow(pid);
+      if (image === null || image === "") return "unknown";
       return /^node(\.exe)?$/iu.test(image) ? "ours" : "other";
     }
     const command = cmdlineOf(pid);
