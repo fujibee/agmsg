@@ -589,6 +589,19 @@ test('a unit that is not enabled, runs another install, a nested install or anot
   }
 });
 
+test('a unit that names the install through %h, as a hand-written user unit often does, is waited for', async (t) => {
+  const env = { PATH: '/usr/bin' };
+  const h = harness(t, { supervisor: { env } });
+  userUnit(h.root, env, { text: '[Service]\nExecStart=/usr/bin/node %h/scripts/internal/remote-sync.mjs run --team alpha\n' });
+  // The install sits right under the home here (as ~/.agents/skills/<name> does under a real one);
+  // the unit directory is found through XDG_CONFIG_HOME.
+  env.XDG_CONFIG_HOME = path.join(env.HOME, '.config');
+  env.HOME = h.root;
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0);
+  assert.equal(h.state().state, 'waiting_for_unit');
+});
+
 test('a unit whose ExecStart has a prefix, or runs remote-sync.sh with --team=, is waited for', async (t) => {
   for (const exec of ['-/usr/bin/node SCRIPTS/internal/remote-sync.mjs run --team alpha', '/bin/bash SCRIPTS/remote-sync.sh run --team=alpha --interval 5', '/usr/bin/env node SCRIPTS/internal/remote-sync.mjs run --team alpha', 'SCRIPTS/remote-sync.sh run --team alpha']) {
     const env = { PATH: '/usr/bin' };

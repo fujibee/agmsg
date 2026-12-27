@@ -152,7 +152,8 @@ function installRoots(installRoot) {
 
 // Whether the user enabled their own systemd user unit for this team's engine, and that unit runs
 // this install's engine for this team. Files only (the unit directory, its *.wants links, the
-// unit file): no process is started. Read from the unit file's own ExecStart= lines; a unit that
+// unit file): no process is started. Read from the unit file's own ExecStart= lines (with %h
+// expanded); a unit that
 // names the engine only through a drop-in, an EnvironmentFile or a wrapper script is not
 // recognised, and agmsgd then runs the team as it would without a unit. False wherever there is
 // no such directory (macOS, Windows).
@@ -167,9 +168,13 @@ export function enabledUserUnitOf(installRoot, team, env = process.env) {
   let text = "";
   try { text = readFileSync(join(dir, unit), "utf8"); } catch { return null; }
   const roots = installRoots(installRoot);
+  // %h (the user's home) is expanded as systemd does for a user unit, and %% is a %; other
+  // specifiers are not expanded, so a line that needs them is not recognised.
+  const home = env.HOME ?? "";
+  const expand = (value) => value.replace(/%[%h]/gu, (spec) => (spec === "%h" ? home : "%"));
   for (const line of text.split(/\r?\n/u)) {
     const match = /^\s*ExecStart\s*=\s*[-@:+!]*(.*)$/u.exec(line);
-    if (match && commandRunsEngineOf(match[1].trim(), roots, team)) return unit;
+    if (match && commandRunsEngineOf(expand(match[1].trim()), roots, team)) return unit;
   }
   return null;
 }
