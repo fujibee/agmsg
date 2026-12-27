@@ -7,7 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.10.0] - 2026-12-25
 
 ### Upgrade notes
-- If you sync a team with a server, agmsgd now runs its sync engine. The update moves the engines that agmsg started itself under agmsgd and says so in one line, with the command to go back (`remote.sh sync mode standalone`). An engine you run some other way, such as your own systemd unit, is left as it is.
+- If you sync a team with a server, agmsgd now runs its sync engine. The update moves the engines that agmsg started itself under agmsgd and says so in one line, with the command to go back (`remote.sh sync mode standalone`). If agmsgd was not running, the update starts it for this and says so; it is not registered to start at login.
+- A sync engine run by your own systemd user unit (`agmsg-remote-sync-<team>.service`) keeps its team: the update starts that unit again if it was running (it never enables, disables or edits it), and when agmsgd starts at login it waits up to a minute for the unit's engine before running the team itself. An engine you start some other way, such as from cron or a script, stops at the update as in 1.9; agmsgd then runs that team, and the update says so.
 - `remote.sh sync start`, `stop`, `restart` and `status` work as before. With agmsgd they act on the engine agmsgd runs.
 - While agmsgd runs a team, a sync engine started for that team some other way stops, with a line that names agmsgd and the command to switch back.
 
