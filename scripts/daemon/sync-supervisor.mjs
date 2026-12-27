@@ -117,17 +117,28 @@ export function listConnectedTeams(installRoot) {
 }
 
 // Whether a command line (arguments joined by single spaces) runs the engine of the install at
-// one of `roots` for exactly `team`: an engine entry point of that install as a whole word, then
-// `run` and `--team <team>` (or `--team=<team>`) as whole words after it. Text only, so a path
-// with a space still matches as a whole.
+// one of `roots` for exactly `team`. The engine entry point (scripts/internal/remote-sync.mjs or
+// scripts/remote-sync.sh, as a whole word) must be what runs: the first word, or the word after a
+// node/bash/sh launcher (optionally through env). Its next word must be `run`, and `--team <team>`
+// (or `--team=<team>`) must follow as whole words. A path that is only an argument of another
+// program does not count. Text only, so the entry point may contain a space.
 export function commandRunsEngineOf(command, roots, team) {
   const padded = ` ${command} `;
   for (const root of roots) {
     for (const script of [join(root, "scripts", "internal", "remote-sync.mjs"), join(root, "scripts", "remote-sync.sh")]) {
-      const at = padded.indexOf(` ${script} `);
+      const marker = ` ${script} run `;
+      const at = padded.indexOf(marker);
       if (at < 0) continue;
-      const rest = padded.slice(at + script.length + 1);
-      if (rest.includes(" run ") && (rest.includes(` --team ${team} `) || rest.includes(` --team=${team} `))) return true;
+      const words = padded.slice(0, at).split(" ").filter(Boolean).map((word) => word.split("/").pop());
+      let launcher = false, ok = true;
+      for (const word of words) {
+        if (word === "env" && !launcher) continue;
+        if (["node", "nodejs", "bash", "sh"].includes(word) && !launcher) { launcher = true; continue; }
+        ok = false;
+      }
+      if (!ok) continue;
+      const rest = padded.slice(at + marker.length - " run ".length);
+      if (rest.includes(` --team ${team} `) || rest.includes(` --team=${team} `)) return true;
     }
   }
   return false;

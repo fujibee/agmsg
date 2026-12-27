@@ -572,15 +572,17 @@ test('when the unit brings its engine up inside the wait, agmsgd leaves the team
   assert.equal(h.spawned.length, 1, 'another install\'s engine does not hold this team');
 });
 
-test('a unit that is not enabled, runs another install, a nested install or another team, or only mentions the path, is not waited for', async (t) => {
+test('a unit that is not enabled, runs another install, a nested install or another team, or only mentions the path or passes it as data, is not waited for', async (t) => {
   const mentions = (root) => `[Service]\n# ${root}/scripts/internal/remote-sync.mjs run --team alpha\nEnvironment=SKILL_DIR=${root}\nExecStart=/usr/bin/true\n`;
   for (const unit of [{ enabled: false }, { scripts: '/elsewhere/agmsg-other/scripts' }, { text: 'mentions' },
-    { text: 'otherteam' }, { text: 'nested' }]) {
+    { text: 'otherteam' }, { text: 'nested' }, { text: 'data' }, { text: 'subcommand' }]) {
     const env = { PATH: '/usr/bin' };
     const h = harness(t, { supervisor: { env } });
     const given = unit.text === 'mentions' ? { text: mentions(h.root) }
       : unit.text === 'otherteam' ? { text: `[Service]\nExecStart=/usr/bin/node ${h.root}/scripts/internal/remote-sync.mjs run --team alphabet\n` }
-      : unit.text === 'nested' ? { text: `[Service]\nExecStart=/usr/bin/node /x${h.root}/scripts/internal/remote-sync.mjs run --team alpha\n` } : unit;
+      : unit.text === 'nested' ? { text: `[Service]\nExecStart=/usr/bin/node /x${h.root}/scripts/internal/remote-sync.mjs run --team alpha\n` }
+      : unit.text === 'data' ? { text: `[Service]\nExecStart=/usr/bin/printf %s ${h.root}/scripts/remote-sync.sh run --team alpha\n` }
+      : unit.text === 'subcommand' ? { text: `[Service]\nExecStart=/bin/bash ${h.root}/scripts/remote-sync.sh status run --team alpha\n` } : unit;
     userUnit(h.root, env, given);
     await h.supervisor.pollOnce();
     assert.equal(h.spawned.length, 1, JSON.stringify(unit));
@@ -588,7 +590,7 @@ test('a unit that is not enabled, runs another install, a nested install or anot
 });
 
 test('a unit whose ExecStart has a prefix, or runs remote-sync.sh with --team=, is waited for', async (t) => {
-  for (const exec of ['-/usr/bin/node SCRIPTS/internal/remote-sync.mjs run --team alpha', '/bin/bash SCRIPTS/remote-sync.sh run --team=alpha --interval 5']) {
+  for (const exec of ['-/usr/bin/node SCRIPTS/internal/remote-sync.mjs run --team alpha', '/bin/bash SCRIPTS/remote-sync.sh run --team=alpha --interval 5', '/usr/bin/env node SCRIPTS/internal/remote-sync.mjs run --team alpha', 'SCRIPTS/remote-sync.sh run --team alpha']) {
     const env = { PATH: '/usr/bin' };
     const h = harness(t, { supervisor: { env } });
     userUnit(h.root, env, { text: `[Service]\nExecStart=${exec.replace('SCRIPTS', path.join(h.root, 'scripts'))}\n` });
