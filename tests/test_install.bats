@@ -1843,7 +1843,8 @@ _fake_active_unit() {
   # a unit of another team, or one that does not run this install's engine, is not named
   printf '[Service]\nExecStart=/usr/bin/node /elsewhere/scripts/internal/remote-sync.mjs run --team other\n' \
     > "$FAKE_HOME/.config/systemd/user/agmsg-remote-sync-other.service"
-  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  # CI runners export XDG_CONFIG_HOME, which systemd and the installer read first
+  run env HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
   [ "$status" -eq 0 ]
   grep -Fq 'Update complete' <<<"$output"
   [ "$(printf '%s\n' "$output" | grep -c 'could not be reached from this shell')" -eq 1 ]
