@@ -6044,11 +6044,18 @@ _remote_handover_team() {
   agmsg_lock_acquire "$TEAMS_DIR/$team" || { echo "agmsg: hand-over for '$team': could not take the team lock; run it again" >&2; return 1; }
   IFS=$'\t' read -r systemd_state systemd_pid < <(_remote_systemd_engine_status "$team")
   case "$systemd_state" in
-    running|starting|inactive|unknown)
+    running|starting|unknown)
       # A unit the user wrote is theirs: it is never disabled or stopped here. The team stays
       # as it is, and the line says how to hand it over later.
       agmsg_lock_release
       echo "  ~ $team: stays under your own systemd unit $unit (not touched). To hand it over to agmsgd later: disable that unit, then run: remote.sh sync mode agmsgd"
+      return 0
+      ;;
+    inactive)
+      # A unit that is not running is not started or changed here either; with nothing holding
+      # the team, agmsgd runs it, and the line says so and how to give it back to the unit.
+      agmsg_lock_release
+      echo "  ~ $team: your own systemd unit $unit is not running and is left as it is; agmsgd runs this team now. To have the unit run it again: remote.sh sync mode standalone, then systemctl --user start $unit"
       return 0
       ;;
   esac
@@ -6070,7 +6077,13 @@ _remote_handover_team() {
   while IFS=$'\t' read -r fpid funit; do
     [ -n "$fpid" ] || continue
     left=1
-    echo "  ~ $team: an engine you started yourself (pid $fpid) keeps running and is not touched. To hand the team over to agmsgd later: stop what starts it (a unit, cron entry or script), then run: remote.sh sync mode agmsgd"
+    if [ -n "${AGMSG_HANDOVER_FROM_UPDATE:-}" ]; then
+      # During an update that engine still runs the code from before it, so it stands down by
+      # itself at its next check; agmsg cannot start it again, and agmsgd takes the team after it.
+      echo "  ~ $team: an engine you started yourself (pid $fpid) still runs the code from before this update and stops by itself at its next check; agmsg cannot start it again, so agmsgd runs this team after it. Stop what starts it (a cron entry or script): a copy started later finds the team taken and exits."
+    else
+      echo "  ~ $team: an engine you started yourself (pid $fpid) keeps running and is not touched. To hand the team over to agmsgd later: stop what starts it (a unit, cron entry or script), then run: remote.sh sync mode agmsgd"
+    fi
   done < <(_remote_handover_foreign_engine "$team")
   if [ -n "$left" ]; then
     _remote_handover_record "$team" left "" "engine-outside-agmsgd" || true

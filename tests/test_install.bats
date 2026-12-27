@@ -1765,9 +1765,87 @@ _connect_testteam_for_handover() {
   chmod +x "$SK/fake-systemctl"
   run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
   [ "$status" -eq 0 ]
-  grep -Fq 'testteam: stays under your own systemd unit agmsg-remote-sync-testteam.service (not touched)' <<<"$output"
-  refute grep -Eq 'disable|stop' "$SK/systemctl.log"
+  # The unit was not running: it is not started or changed, and the line says agmsgd runs the team.
+  grep -Fq 'testteam: your own systemd unit agmsg-remote-sync-testteam.service is not running and is left as it is; agmsgd runs this team now' <<<"$output"
+  refute grep -Fq 'stays under your own systemd unit' <<<"$output"
+  refute grep -Eq 'disable|stop|restart|start|enable' "$SK/systemctl.log"
   [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+# A fake systemctl for a user unit of testteam. $1: the engine script the unit runs, or with $3 the
+# whole argv; $2: what `restart` does (ok, or fail). Active before the update and after a restart;
+# every call is logged.
+_fake_active_unit() {
+  local exec_path="$1" restart="${2:-ok}" argv="${3:-/usr/bin/node $1 run --team testteam}"
+  printf '%s\n' '#!/bin/sh' \
+    "echo \"\$@\" >> \"$SK/systemctl.log\"" \
+    'case "$*" in' \
+    "  *list-units*) printf 'agmsg-remote-sync-testteam.service loaded active running agmsg sync\\n' ;;" \
+    "  *ExecStart*) printf 'ExecStart={ path=/usr/bin/node ; argv[]=$argv ; }\\n' ;;" \
+    "  *ActiveState*) printf 'ActiveState=active\\n' ;;" \
+    "  *show*) printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nMainPID=0\\n' ;;" \
+    "  *restart*) [ '$restart' = ok ] || exit 1 ;;" \
+    'esac' > "$SK/fake-systemctl"
+  chmod +x "$SK/fake-systemctl"
+}
+
+@test "install --update: a user unit that was running before the update is started again, unchanged, before the hand-over" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  _fake_active_unit "$SK/scripts/internal/remote-sync.mjs"
+  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fxq -- '--user restart agmsg-remote-sync-testteam.service' "$SK/systemctl.log"
+  refute grep -Eq -- '(^| )(disable|enable|stop|start|edit)( |$)' "$SK/systemctl.log"
+  grep -Fq 'testteam: your systemd unit agmsg-remote-sync-testteam.service runs its sync engine again on the updated code (started again, not changed)' <<<"$output"
+  grep -Fq 'testteam: stays under your own systemd unit agmsg-remote-sync-testteam.service (not touched)' <<<"$output"
+  # The restart comes before the hand-over reads the unit's state.
+  restart_line="$(grep -n -- '--user restart' "$SK/systemctl.log" | head -n 1 | cut -d: -f1)"
+  last_show="$(grep -n -- 'show agmsg-remote-sync-testteam.service -p LoadState' "$SK/systemctl.log" | tail -n 1 | cut -d: -f1)"
+  [ "$restart_line" -lt "$last_show" ]
+  [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
+}
+
+@test "install --update: a unit of another install's team of the same name is not restarted" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  _fake_active_unit "/elsewhere/agmsg-other/scripts/internal/remote-sync.mjs"
+  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  refute grep -Fq 'restart' "$SK/systemctl.log"
+  refute grep -Fq 'runs its sync engine again' <<<"$output"
+}
+
+@test "install --update: a unit that only mentions this install's path or passes it as data, runs another team or a nested install, is not restarted; remote-sync.sh with --team= is" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  for argv in "/usr/bin/logger $SK/scripts/internal/remote-sync.mjs run --team testteam-old" \
+              "/usr/bin/node $SK/scripts/internal/remote-sync.mjs run --team testteam2" \
+              "/usr/bin/env SKILL_DIR=$SK/scripts/ /usr/bin/true" \
+              "/usr/bin/node /x$SK/scripts/internal/remote-sync.mjs run --team testteam" \
+              "/usr/bin/printf %s $SK/scripts/remote-sync.sh run --team testteam" \
+              "/bin/bash $SK/scripts/remote-sync.sh status run --team testteam"; do
+    : > "$SK/systemctl.log"
+    _fake_active_unit "" ok "$argv"
+    run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+    [ "$status" -eq 0 ]
+    refute grep -Fq 'restart' "$SK/systemctl.log"
+  done
+  : > "$SK/systemctl.log"
+  _fake_active_unit "" ok "/bin/bash $SK/scripts/remote-sync.sh run --team=testteam --interval 5"
+  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fxq -- '--user restart agmsg-remote-sync-testteam.service' "$SK/systemctl.log"
+}
+
+@test "install --update: a running user unit that cannot be started again is said, and the update completes" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  _fake_active_unit "$SK/scripts/internal/remote-sync.mjs" fail
+  run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'testteam: your systemd unit agmsg-remote-sync-testteam.service was running before the update and could not be started again' <<<"$output"
+  grep -Fq 'Update complete' <<<"$output"
 }
 
 @test "install --update: an agmsgd that was never turned on is started for the hand-over, which then finishes" {
@@ -1779,6 +1857,20 @@ _connect_testteam_for_handover() {
   [ -f "$BATS_TEST_TMPDIR/started" ]
   [ "$(head -n 1 "$SK/run/sync-mode")" = agmsgd ]
   [ "$(printf '%s\n' "$output" | grep -c 'sync mode: agmsgd\.')" -eq 1 ]
+  # The mode the update ends with is the only mode line: no "standalone" just before "agmsgd".
+  refute grep -Fq 'sync mode: standalone' <<<"$output"
+}
+
+@test "install --update: when the hand-over started an agmsgd that was never on, the line says so" {
+  _connect_testteam_for_handover
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  # The stand-in start turns the intent on, as a real start does.
+  printf '#!/usr/bin/env bash\nsqlite3 "%s/run/install.db" "UPDATE daemon_intent SET desired = '"'"'on'"'"';"\n' "$SK" > "$BATS_TEST_TMPDIR/start.sh"
+  run env HOME="$FAKE_HOME" AGMSG_TEST_DAEMON_HEALTH=ready AGMSG_TEST_DAEMON_START="$BATS_TEST_TMPDIR/start.sh" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsgd was not running, so the update started it (not registered to start at login; opening a session starts it again)' <<<"$output"
+  # The pointer to turn agmsgd on is for an agmsgd that is off: not printed once the update started it.
+  refute grep -Fq 'Turn it on with:' <<<"$output"
 }
 
 @test "install --update: an agmsgd turned off on purpose is not started, and the install stays standalone with one line" {

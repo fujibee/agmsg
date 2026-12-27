@@ -300,15 +300,16 @@ test('a fresh `sync mode standalone` process reads the mode from the file: it wa
 
 // ---- hand-over ----
 
-function fakeSystemctl(root, { unit = false } = {}) {
-  // By default no unit exists (LoadState=not-found); with { unit: true } there is an inactive one the
-  // user wrote. The hand-over must never disable or stop it.
+function fakeSystemctl(root, { unit = false, active = false } = {}) {
+  // By default no unit exists (LoadState=not-found); with { unit: true } there is one the user
+  // wrote, inactive, or running with { active: true }. The hand-over must never disable or stop it.
+  const state = active ? 'ActiveState=active\\nSubState=running\\nMainPID=0' : 'ActiveState=inactive\\nSubState=dead\\nMainPID=0';
   const file = path.join(root, 'fake-systemctl');
   if (!unit) writeFileSync(path.join(root, 'unit-gone'), '');
   writeFileSync(file, `#!/bin/sh
 echo "$@" >> "${root}/systemctl.log"
 case "$*" in
-  *show*) [ -f "${root}/unit-gone" ] && printf 'LoadState=not-found\\n' || printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;
+  *show*) [ -f "${root}/unit-gone" ] && printf 'LoadState=not-found\\n' || printf 'LoadState=loaded\\n${state}\\n' ;;
   *is-enabled*|*is-active*) [ -f "${root}/disabled" ] && exit 1; exit 0 ;;
   *disable*) : > "${root}/disabled"; exit 0 ;;
 esac
@@ -372,7 +373,7 @@ test('hand-over ends the running engine through the stop path and records done; 
 test('a systemd unit the user wrote is never disabled or stopped: the team stays as it is and the line says how to hand it over later', (t) => {
   const root = install(t, 'agmsgd');
   const child = fakeEngine(root, t);
-  const sysctl = fakeSystemctl(root, { unit: true });
+  const sysctl = fakeSystemctl(root, { unit: true, active: true });
   const result = handover(root, { AGMSG_SYSTEMCTL: sysctl });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /alpha: stays under your own systemd unit agmsg-remote-sync-alpha\.service \(not touched\)/);
@@ -394,6 +395,28 @@ test('an engine the pidfile does not name (cron, a script) is left running and n
   assert.match(result.stdout, /stop what starts it .* then run: remote\.sh sync mode agmsgd/);
   assert.doesNotThrow(() => process.kill(foreign.pid, 0), 'not killed');
   assert.equal(JSON.parse(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8')).state, 'left');
+});
+
+test('during an update, an engine the user started is named as ending by itself, with agmsgd taking the team after it', (t) => {
+  const root = install(t, 'agmsgd');
+  const script = path.join(root, 'scripts', 'internal', 'remote-sync.mjs');
+  writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+  const foreign = orphan(script, t);
+  const result = handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root), AGMSG_HANDOVER_FROM_UPDATE: '1' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`an engine you started yourself \\(pid ${foreign.pid}\\) still runs the code from before this update and stops by itself at its next check; agmsg cannot start it again, so agmsgd runs this team after it`));
+  assert.doesNotMatch(result.stdout, /keeps running/);
+  assert.doesNotThrow(() => process.kill(foreign.pid, 0), 'not killed');
+});
+
+test('a systemd unit that is not running is not started or changed, and the line says agmsgd runs the team', (t) => {
+  const root = install(t, 'agmsgd');
+  const sysctl = fakeSystemctl(root, { unit: true, active: false });
+  const result = handover(root, { AGMSG_SYSTEMCTL: sysctl });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /alpha: your own systemd unit agmsg-remote-sync-alpha\.service is not running and is left as it is; agmsgd runs this team now/);
+  assert.doesNotMatch(result.stdout, /stays under your own systemd unit/);
+  assert.doesNotMatch(readFileSync(path.join(root, 'systemctl.log'), 'utf8'), /disable|stop|start|enable/, 'no systemctl call changes the unit');
 });
 
 // A stand-in engine whose command line is `<node> <script> <args...>`, not a child of this test.
