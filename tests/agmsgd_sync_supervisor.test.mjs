@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   BACKOFF_BASE_MS, BACKOFF_CAP_MS, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
-  supervisorStatePath, supervisorHoldPath, supervisorRestartPath,
+  supervisorStatePath, supervisorHoldPath, supervisorRestartPath, supervisorServesTeam, UNIT_WAIT_MS,
 } from '../scripts/daemon/sync-supervisor.mjs';
 
 const SECRET_ENDPOINT = 'https://cloud.example/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
@@ -511,4 +511,67 @@ test('an engine that ends with a stated error: status shows that line; a line wi
   h.spawned[1].child.die(1);
   assert.doesNotMatch(h.state().reason, /could not reach|:\/\//);
   assert.match(h.state().reason, /exit 1\); again in/);
+});
+
+// A user unit for alpha under <root>/home/.config/systemd/user that runs `scripts` (this install's
+// when it is <root>/scripts), enabled by a default.target.wants link (a plain copy is enough here).
+// Sets env.HOME, which the supervisor reads on every check.
+function userUnit(root, env, { scripts = path.join(root, 'scripts'), enabled = true } = {}) {
+  env.HOME = path.join(root, 'home');
+  const dir = path.join(env.HOME, '.config', 'systemd', 'user');
+  mkdirSync(path.join(dir, 'default.target.wants'), { recursive: true });
+  const text = `[Service]\nExecStart=/usr/bin/node ${scripts}/internal/remote-sync.mjs run --team alpha\n`;
+  writeFileSync(path.join(dir, 'agmsg-remote-sync-alpha.service'), text);
+  if (enabled) writeFileSync(path.join(dir, 'default.target.wants', 'agmsg-remote-sync-alpha.service'), text);
+}
+
+test('an enabled user unit of this install is given time at agmsgd start: no engine, a waiting state that does not count as serving, then taken and said', async (t) => {
+  const env = { PATH: '/usr/bin' };
+  const h = harness(t, { supervisor: { env } });
+  userUnit(h.root, env);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'the unit is waited for');
+  assert.equal(h.state().state, 'waiting_for_unit');
+  assert.equal(supervisorServesTeam(h.root, 'alpha', h.clock.t), false, 'an engine the unit starts now is not refused');
+  h.advance(UNIT_WAIT_MS - 1_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'still inside the wait');
+  h.advance(6_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'taken after the wait, so sync is not left down');
+  assert.equal(h.state().state, 'running');
+  assert.ok(h.lines.some((l) => /alpha: your systemd unit agmsg-remote-sync-alpha\.service did not bring up its engine within 60 s; agmsgd runs the team so messages keep moving/.test(l)), h.lines.join('\n'));
+});
+
+test('when the unit brings its engine up inside the wait, agmsgd leaves the team to it, also after the wait', async (t) => {
+  const env = { PATH: '/usr/bin' };
+  const alive = new Set();
+  const h = harness(t, { supervisor: {
+    env,
+    isAlive: (pid) => alive.has(pid),
+    cmdlineOf: (pid) => (pid === 888 ? `node ${'/x'}/scripts/internal/remote-sync.mjs run --team alpha` : ''),
+  } });
+  userUnit(h.root, env);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'waiting_for_unit');
+  // The unit's engine takes the lifetime lock (no supervisor named, no pidfile).
+  alive.add(888);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 888, supervisor: null }));
+  h.advance(10_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'held_elsewhere');
+  h.advance(UNIT_WAIT_MS + 60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'no second engine beside the unit');
+  assert.equal(h.state().state, 'held_elsewhere');
+});
+
+test('a unit that is not enabled, or runs another install, is not waited for', async (t) => {
+  for (const unit of [{ enabled: false }, { scripts: '/elsewhere/agmsg-other/scripts' }]) {
+    const env = { PATH: '/usr/bin' };
+    const h = harness(t, { supervisor: { env } });
+    userUnit(h.root, env, unit);
+    await h.supervisor.pollOnce();
+    assert.equal(h.spawned.length, 1, JSON.stringify(unit));
+  }
 });

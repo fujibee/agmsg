@@ -50,6 +50,10 @@ export const KILL_GRACE_MS = 5_000;
 export const HELD_RETRY_MS = 30_000;
 export const LOCK_RETRY_MS = 5_000;
 export const SAY_AGAIN_MS = 30 * 60_000;
+// How long agmsgd, when it starts, leaves a team to the user's own enabled systemd unit before it
+// takes the team itself: long enough for a unit started at login to bring its engine up.
+export const UNIT_WAIT_MS = 60_000;
+export const UNIT_POLL_MS = 5_000;
 const STATE_REFRESH_MS = 60_000;
 
 const SAFE_TEAM = /^[^/\\\0]{1,128}$/u;
@@ -87,7 +91,7 @@ export function supervisorServesTeam(installRoot, team, now = Date.now()) {
   try { process.kill(state.supervisor_pid, 0); } catch (error) { if (error?.code !== "EPERM") return false; }
   // A team agmsgd holds back (stopped on request) or leaves to an engine the user started is not
   // being served: an engine started by hand for it is the user's, and runs.
-  if (state.state === "held" || state.state === "held_elsewhere") return false;
+  if (state.state === "held" || state.state === "held_elsewhere" || state.state === "waiting_for_unit") return false;
   const at = Date.parse(state.updated_at);
   return Number.isFinite(at) && now - at <= SERVING_FRESH_MS;
 }
@@ -110,6 +114,22 @@ export function listConnectedTeams(installRoot) {
     } catch { /* not a team, or not connected */ }
   }
   return teams.sort();
+}
+
+// Whether the user enabled their own systemd user unit for this team's engine, and that unit runs
+// this install's scripts. Files only (the unit directory, its *.wants links, the unit file): no
+// process is started. False wherever there is no such directory (macOS, Windows).
+export function enabledUserUnitOf(installRoot, team, env = process.env) {
+  const base = env.XDG_CONFIG_HOME || (env.HOME ? join(env.HOME, ".config") : "");
+  if (!base) return null;
+  const dir = join(base, "systemd", "user");
+  const unit = `agmsg-remote-sync-${team}.service`;
+  let names;
+  try { names = readdirSync(dir); } catch { return null; }
+  if (!names.some((name) => name.endsWith(".wants") && existsSync(join(dir, name, unit)))) return null;
+  let text = "";
+  try { text = readFileSync(join(dir, unit), "utf8"); } catch { return null; }
+  return text.includes(join(installRoot, "scripts") + "/") ? unit : null;
 }
 
 function readJson(path) {
@@ -185,7 +205,7 @@ export function createSyncSupervisor({
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, SAY_AGAIN_MS, ...limits };
+  const L = { LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, SAY_AGAIN_MS, UNIT_WAIT_MS, UNIT_POLL_MS, ...limits };
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
@@ -305,6 +325,17 @@ export function createSyncSupervisor({
     setState(entry, "starting", `ending the engine (pid ${pid}) that a previous agmsgd started`);
   }
 
+  // An engine that holds the team's lifetime lock without naming a supervisor (a user's unit,
+  // which writes no pidfile): alive and this team's engine. One file read and, only when a record
+  // names a live pid, one command-line read.
+  function unitEngine(team) {
+    const record = readEngineLock(runDir, team);
+    if (!record || record.supervisor || !Number.isInteger(record.pid) || record.pid <= 1 || record.pid === process.pid) return null;
+    if (!isAlive(record.pid)) return null;
+    const command = cmdlineOf(record.pid);
+    return command !== "" && isEngineCommand(command, team) ? record.pid : null;
+  }
+
   // A live engine for this team that is not ours.
   function heldElsewhere(team, entry) {
     const pid = ownedPidfileHolder(team);
@@ -367,11 +398,23 @@ export function createSyncSupervisor({
       reclaim(entry, previous);
       return;
     }
-    const holder = heldElsewhere(team, entry);
+    const holder = heldElsewhere(team, entry) ?? unitEngine(team);
     if (holder !== null) {
       entry.nextRetryAt = now() + L.HELD_RETRY_MS;
       setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd; it is left running and agmsgd starts no second one`);
       return;
+    }
+    // The user's own enabled unit runs this team: right after agmsgd starts (at login both start
+    // at once) the unit is given time to bring its engine up, and agmsgd takes the team only if
+    // it has not. Taking it is said, so sync is never left down without a word.
+    const unit = enabledUserUnitOf(installRoot, team, env);
+    if (unit !== null) {
+      if (now() - startedAtMs < L.UNIT_WAIT_MS) {
+        entry.nextRetryAt = now() + L.UNIT_POLL_MS;
+        setState(entry, "waiting_for_unit", `your systemd unit ${unit} is enabled; agmsgd leaves the team to it and takes it only if its engine is not up within ${Math.round(L.UNIT_WAIT_MS / 1000)} s`);
+        return;
+      }
+      if (entry.state === "waiting_for_unit") log(`sync: ${team}: your systemd unit ${unit} did not bring up its engine within ${Math.round(L.UNIT_WAIT_MS / 1000)} s; agmsgd runs the team so messages keep moving (see: systemctl --user status ${unit})`);
     }
     let fd;
     try {
