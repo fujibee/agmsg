@@ -516,11 +516,11 @@ test('an engine that ends with a stated error: status shows that line; a line wi
 // A user unit for alpha under <root>/home/.config/systemd/user that runs `scripts` (this install's
 // when it is <root>/scripts), enabled by a default.target.wants link (a plain copy is enough here).
 // Sets env.HOME, which the supervisor reads on every check.
-function userUnit(root, env, { scripts = path.join(root, 'scripts'), enabled = true } = {}) {
+function userUnit(root, env, { scripts = path.join(root, 'scripts'), enabled = true, text: given = null } = {}) {
   env.HOME = path.join(root, 'home');
   const dir = path.join(env.HOME, '.config', 'systemd', 'user');
   mkdirSync(path.join(dir, 'default.target.wants'), { recursive: true });
-  const text = `[Service]\nExecStart=/usr/bin/node ${scripts}/internal/remote-sync.mjs run --team alpha\n`;
+  const text = given ?? `[Service]\nExecStart=/usr/bin/node ${scripts}/internal/remote-sync.mjs run --team alpha\n`;
   writeFileSync(path.join(dir, 'agmsg-remote-sync-alpha.service'), text);
   if (enabled) writeFileSync(path.join(dir, 'default.target.wants', 'agmsg-remote-sync-alpha.service'), text);
 }
@@ -549,8 +549,9 @@ test('when the unit brings its engine up inside the wait, agmsgd leaves the team
   const h = harness(t, { supervisor: {
     env,
     isAlive: (pid) => alive.has(pid),
-    cmdlineOf: (pid) => (pid === 888 ? `node ${'/x'}/scripts/internal/remote-sync.mjs run --team alpha` : ''),
+    cmdlineOf: (pid) => (pid === 888 ? command : ''),
   } });
+  let command = `node ${path.join(h.root, 'scripts', 'internal', 'remote-sync.mjs')} run --team alpha`;
   userUnit(h.root, env);
   await h.supervisor.pollOnce();
   assert.equal(h.state().state, 'waiting_for_unit');
@@ -564,14 +565,34 @@ test('when the unit brings its engine up inside the wait, agmsgd leaves the team
   await h.supervisor.pollOnce();
   assert.equal(h.spawned.length, 0, 'no second engine beside the unit');
   assert.equal(h.state().state, 'held_elsewhere');
+  // A pid in the record that now runs another install's engine is not this team's holder.
+  command = 'node /elsewhere/agmsg-other/scripts/internal/remote-sync.mjs run --team alpha';
+  h.advance(31_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'another install\'s engine does not hold this team');
 });
 
-test('a unit that is not enabled, or runs another install, is not waited for', async (t) => {
-  for (const unit of [{ enabled: false }, { scripts: '/elsewhere/agmsg-other/scripts' }]) {
+test('a unit that is not enabled, runs another install or another team, or only mentions the path, is not waited for', async (t) => {
+  const mentions = (root) => `[Service]\n# ${root}/scripts/internal/remote-sync.mjs run --team alpha\nEnvironment=SKILL_DIR=${root}\nExecStart=/usr/bin/true\n`;
+  for (const unit of [{ enabled: false }, { scripts: '/elsewhere/agmsg-other/scripts' }, { text: 'mentions' },
+    { text: 'otherteam' }]) {
     const env = { PATH: '/usr/bin' };
     const h = harness(t, { supervisor: { env } });
-    userUnit(h.root, env, unit);
+    const given = unit.text === 'mentions' ? { text: mentions(h.root) }
+      : unit.text === 'otherteam' ? { text: `[Service]\nExecStart=/usr/bin/node ${h.root}/scripts/internal/remote-sync.mjs run --team alphabet\n` } : unit;
+    userUnit(h.root, env, given);
     await h.supervisor.pollOnce();
     assert.equal(h.spawned.length, 1, JSON.stringify(unit));
+  }
+});
+
+test('a unit whose ExecStart has a prefix, or runs remote-sync.sh with --team=, is waited for', async (t) => {
+  for (const exec of ['-/usr/bin/node SCRIPTS/internal/remote-sync.mjs run --team alpha', '/bin/bash SCRIPTS/remote-sync.sh run --team=alpha --interval 5']) {
+    const env = { PATH: '/usr/bin' };
+    const h = harness(t, { supervisor: { env } });
+    userUnit(h.root, env, { text: `[Service]\nExecStart=${exec.replace('SCRIPTS', path.join(h.root, 'scripts'))}\n` });
+    await h.supervisor.pollOnce();
+    assert.equal(h.spawned.length, 0, exec);
+    assert.equal(h.state().state, 'waiting_for_unit', exec);
   }
 });

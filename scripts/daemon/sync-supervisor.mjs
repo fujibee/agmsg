@@ -35,7 +35,7 @@
 // capability URL: only team names, states, pids and timestamps are written.
 
 import { spawn as nodeSpawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -116,9 +116,35 @@ export function listConnectedTeams(installRoot) {
   return teams.sort();
 }
 
+// Whether a command line (arguments joined by single spaces) runs the engine of the install at
+// one of `roots` for exactly `team`: an engine entry point of that install as a whole word, then
+// `run` and `--team <team>` (or `--team=<team>`) as whole words after it. Text only, so a path
+// with a space still matches as a whole.
+export function commandRunsEngineOf(command, roots, team) {
+  const padded = ` ${command} `;
+  for (const root of roots) {
+    for (const script of [join(root, "scripts", "internal", "remote-sync.mjs"), join(root, "scripts", "remote-sync.sh")]) {
+      const at = padded.indexOf(` ${script} `);
+      if (at < 0) continue;
+      const rest = padded.slice(at + script.length + 1);
+      if (rest.includes(" run ") && (rest.includes(` --team ${team} `) || rest.includes(` --team=${team} `))) return true;
+    }
+  }
+  return false;
+}
+
+function installRoots(installRoot) {
+  const roots = [installRoot];
+  try { const real = realpathSync(installRoot); if (real !== installRoot) roots.push(real); } catch { /* the given path only */ }
+  return roots;
+}
+
 // Whether the user enabled their own systemd user unit for this team's engine, and that unit runs
-// this install's scripts. Files only (the unit directory, its *.wants links, the unit file): no
-// process is started. False wherever there is no such directory (macOS, Windows).
+// this install's engine for this team. Files only (the unit directory, its *.wants links, the
+// unit file): no process is started. Read from the unit file's own ExecStart= lines; a unit that
+// names the engine only through a drop-in, an EnvironmentFile or a wrapper script is not
+// recognised, and agmsgd then runs the team as it would without a unit. False wherever there is
+// no such directory (macOS, Windows).
 export function enabledUserUnitOf(installRoot, team, env = process.env) {
   const base = env.XDG_CONFIG_HOME || (env.HOME ? join(env.HOME, ".config") : "");
   if (!base) return null;
@@ -129,7 +155,12 @@ export function enabledUserUnitOf(installRoot, team, env = process.env) {
   if (!names.some((name) => name.endsWith(".wants") && existsSync(join(dir, name, unit)))) return null;
   let text = "";
   try { text = readFileSync(join(dir, unit), "utf8"); } catch { return null; }
-  return text.includes(join(installRoot, "scripts") + "/") ? unit : null;
+  const roots = installRoots(installRoot);
+  for (const line of text.split(/\r?\n/u)) {
+    const match = /^\s*ExecStart\s*=\s*[-@:+!]*(.*)$/u.exec(line);
+    if (match && commandRunsEngineOf(match[1].trim(), roots, team)) return unit;
+  }
+  return null;
 }
 
 function readJson(path) {
@@ -332,8 +363,9 @@ export function createSyncSupervisor({
     const record = readEngineLock(runDir, team);
     if (!record || record.supervisor || !Number.isInteger(record.pid) || record.pid <= 1 || record.pid === process.pid) return null;
     if (!isAlive(record.pid)) return null;
+    // This install's engine for this team, not a reused pid or another install's engine.
     const command = cmdlineOf(record.pid);
-    return command !== "" && isEngineCommand(command, team) ? record.pid : null;
+    return command !== "" && commandRunsEngineOf(command, installRoots(installRoot), team) ? record.pid : null;
   }
 
   // A live engine for this team that is not ours.
