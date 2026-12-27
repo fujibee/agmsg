@@ -40,7 +40,7 @@ import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { logLine } from "./log.mjs";
-import { defaultCmdline, defaultImageName, EXIT_SYNC_HELD, isEngineCommand, readEngineLock } from "../internal/engine-lock.mjs";
+import { defaultCmdline, defaultProcessFacts, EXIT_SYNC_HELD, isEngineCommand, readEngineLock, releaseEngineLock, splitCommandLine } from "../internal/engine-lock.mjs";
 
 export const BACKOFF_BASE_MS = 5_000;
 export const BACKOFF_CAP_MS = 5 * 60_000;
@@ -150,6 +150,17 @@ function installRoots(installRoot) {
   return roots;
 }
 
+// On Windows: whether a command line is this install's engine for this team as agmsgd starts it
+// there (node.exe, this install's remote-sync.mjs, run, --team <team>). Paths compare without case
+// and with either separator, as Windows treats them.
+export function windowsRunsEngineOf(command, roots, team) {
+  if (command === "" || !isEngineCommand(command, team)) return false;
+  const words = splitCommandLine(command);
+  if (words.length < 2 || !/(^|[\\/])node(\.exe)?$/iu.test(words[0])) return false;
+  const norm = (value) => value.replace(/\//gu, "\\").toLowerCase();
+  return roots.some((root) => norm(join(root, "scripts", "internal", "remote-sync.mjs")) === norm(words[1]));
+}
+
 // Whether the user enabled their own systemd user unit for this team's engine, and that unit runs
 // this install's engine for this team. Files only (the unit directory, its *.wants links, the
 // unit file): no process is started. Read from the unit file's own ExecStart= lines (with %h
@@ -247,7 +258,7 @@ export function createSyncSupervisor({
   isAlive = defaultIsAlive,
   cmdlineOf = defaultCmdline,
   signalProcess = (pid, signal) => process.kill(pid, signal),
-  imageNameOf = defaultImageName,
+  processFactsOf = defaultProcessFacts,
   platform = process.platform,
   log = message => logLine(installRoot, message),
   listTeams = () => listConnectedTeams(installRoot),
@@ -255,7 +266,7 @@ export function createSyncSupervisor({
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { IMAGE_FRESH_MS: 5_000, IMAGE_RETRY_MS: 30_000, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, SAY_AGAIN_MS, UNIT_WAIT_MS, UNIT_POLL_MS, ...limits };
+  const L = { FACTS_RETRY_MS: 30_000, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, SAY_AGAIN_MS, UNIT_WAIT_MS, UNIT_POLL_MS, ...limits };
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
@@ -368,16 +379,20 @@ export function createSyncSupervisor({
 
   // The engine a previous agmsgd started: its lifetime lock names a supervisor other than
   // this one that is no longer running, and the engine itself is alive and is this team's.
-  function previousChild(team) {
+  function leftEngine(team) {
     const record = readEngineLock(runDir, team);
     const by = record?.supervisor;
     if (!record || !by || !Number.isInteger(by.pid) || by.pid === process.pid) return null;
     if (!Number.isInteger(record.pid) || record.pid <= 1 || record.pid === process.pid) return null;
     if (isAlive(by.pid)) return null;
     if (!isAlive(record.pid)) return null;
-    // Only one identified as this team's engine counts (on Windows: node.exe, as for the engine
-    // beside the child); one that cannot be identified is not ended.
-    return besideIdentity(record.pid, team) === "ours" ? record.pid : null;
+    return { pid: record.pid, record };
+  }
+  // Off Windows: only one whose command line is this team's engine counts; one that cannot be
+  // read is not ended.
+  function previousChild(team) {
+    const left = leftEngine(team);
+    return left !== null && besideIdentity(left.pid, team) === "ours" ? left.pid : null;
   }
 
   // Ends that engine: asked once, killed when the grace has passed, and the team is tried
@@ -386,12 +401,49 @@ export function createSyncSupervisor({
     const t = now();
     if (entry.reclaim?.pid !== pid) {
       entry.reclaim = { pid, killAt: t + L.KILL_GRACE_MS };
-      try { process.kill(pid, "SIGTERM"); } catch { /* gone */ }
+      try { signalProcess(pid, "SIGTERM"); } catch { /* gone */ }
     } else if (t >= entry.reclaim.killAt) {
-      try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      try { signalProcess(pid, "SIGKILL"); } catch { /* gone */ }
     }
     entry.nextRetryAt = t + 1_000;
     setState(entry, "starting", `ending the engine (pid ${pid}) that a previous agmsgd started`);
+  }
+
+  // On Windows the same, but each signal waits for proof (proveAndSignal below) and is sent when
+  // the proof arrives. True when the start stops here for now; false when it goes on: the lock's
+  // pid is gone or changed, or it is provably not an agmsg engine, and then its stale lock is
+  // removed so it does not hold the team for ever.
+  function reclaimOnWindows(entry, team) {
+    const left = leftEngine(team);
+    if (left === null) return false;
+    const { pid, record } = left;
+    const t = now();
+    const ending = `ending the engine (pid ${pid}) that a previous agmsgd started`;
+    const asked = entry.reclaim?.pid === pid ? entry.reclaim : null;
+    if (asked && t < asked.killAt) { entry.nextRetryAt = t + 1_000; setState(entry, "starting", ending); return true; }
+    const signal = asked ? "SIGKILL" : "SIGTERM";
+    const outcome = proveAndSignal(pid, team, record, signal);
+    if (outcome === "pending") {
+      entry.nextRetryAt = t + 1_000;
+      setState(entry, "starting", `checking whether pid ${pid}, which the team's lock names, is the engine a previous agmsgd started`);
+      return true;
+    }
+    if (outcome === "proven") {
+      entry.reclaim = { pid, killAt: t + L.KILL_GRACE_MS };
+      entry.nextRetryAt = t + 1_000;
+      setState(entry, "starting", ending);
+      return true;
+    }
+    if (outcome === "unknown") {
+      entry.nextRetryAt = t + L.FACTS_RETRY_MS;
+      setState(entry, "starting", `the team's lock names pid ${pid}, which a previous agmsgd started, and it could not be checked; it is not ended and no second engine is started; checked again in ${Math.round(L.FACTS_RETRY_MS / 1000)}s. If it is an agmsg engine, end it with: taskkill /PID ${pid} /F`);
+      return true;
+    }
+    if (outcome === "other") {
+      releaseEngineLock({ runDir, team, token: record.token });
+      log(`sync ${team}: the lifetime lock named pid ${pid}, which is no longer an agmsg engine; the stale lock was removed and nothing was signalled`);
+    }
+    return false;
   }
 
   // An engine that holds the team's lifetime lock without naming a supervisor (a user's unit,
@@ -463,10 +515,14 @@ export function createSyncSupervisor({
     // An engine the previous agmsgd started and left behind (it was killed, or crashed, with
     // its child running) is that agmsgd's to end, so it is ended here: only when the lifetime
     // lock names a supervisor that is gone, and never an engine that does not name one.
-    const previous = previousChild(team);
-    if (previous !== null) {
-      reclaim(entry, previous);
-      return;
+    if (platform === "win32") {
+      if (reclaimOnWindows(entry, team)) return;
+    } else {
+      const previous = previousChild(team);
+      if (previous !== null) {
+        reclaim(entry, previous);
+        return;
+      }
     }
     const holder = heldElsewhere(team, entry) ?? unitEngine(team);
     if (holder !== null) {
@@ -586,48 +642,64 @@ export function createSyncSupervisor({
     return isAlive(pid) ? pid : null;
   }
 
-  // The image name of a live pid on Windows without waiting for it: null while a tasklist call runs
-  // (agmsgd and every other team go on meanwhile), then its answer, used for IMAGE_FRESH_MS. A call
-  // that could not answer is tried again only after IMAGE_RETRY_MS, so a pid that cannot be read
-  // costs one process start per IMAGE_RETRY_MS, not one per poll. Callers check liveness first, so a
-  // pid that is gone costs no process at all.
-  const images = new Map();
-  function imageNameNow(pid) {
-    const t = now();
-    const known = images.get(pid);
-    if (known?.pending) return null;
-    if (known && t - known.at < (known.image === "" ? L.IMAGE_RETRY_MS : L.IMAGE_FRESH_MS)) return known.image;
-    const answer = imageNameOf(pid);
-    if (typeof answer === "string") { images.set(pid, { image: answer, at: t }); return answer; }
-    images.set(pid, { pending: true });
-    Promise.resolve(answer).then((image) => images.set(pid, { image: String(image ?? ""), at: now() }),
-      () => images.set(pid, { image: "", at: now() }));
-    return null;
+  // On Windows a process agmsgd does not hold as its child is signalled only once it is proven to be
+  // the engine the team's lock records: this install's engine command line for this team, and a
+  // creation time no later than the record's started_at (a pid reused after that engine ended was
+  // created after it). The query is made for each signal, SIGKILL included, and the signal is sent
+  // as soon as its answer arrives, after checking again that the pid is alive and the lock still
+  // holds the same record; no answer is reused for another signal. Not proven = not signalled.
+  // Outcomes: "pending" (query under way), "proven" (signal sent), "other" (not an agmsg engine: a
+  // reused pid), "gone" (the pid ended or the lock changed), "unknown" (it could not be read, or its
+  // creation time does not fit). One query at a time for all of agmsgd; one that could not answer is
+  // not repeated for that pid for FACTS_RETRY_MS. Callers check liveness first, so a pid that is gone
+  // costs no process.
+  let factsBusy = false;
+  const proofs = new Map();
+  function proveAndSignal(pid, team, record, signal) {
+    const known = proofs.get(pid);
+    if (known?.pending) return "pending";
+    if (known && known.token === record?.token) {
+      if (known.outcome === "unknown" && now() - known.at < L.FACTS_RETRY_MS) return "unknown";
+      if (known.outcome !== "unknown" && (known.outcome !== "proven" || known.signal === signal)) { proofs.delete(pid); return known.outcome; }
+    }
+    if (factsBusy) return "pending";
+    factsBusy = true;
+    proofs.set(pid, { pending: true });
+    const settle = (outcome) => { factsBusy = false; proofs.set(pid, { outcome, at: now(), token: record?.token, signal }); };
+    Promise.resolve().then(() => processFactsOf(pid)).then((facts) => {
+      const startedAt = Date.parse(record?.started_at ?? "");
+      if (!facts || !Number.isFinite(startedAt)) { settle("unknown"); return; }
+      if (!windowsRunsEngineOf(facts.command, installRoots(installRoot), team)) { settle("other"); return; }
+      if (facts.startMs > startedAt) { settle("unknown"); return; }
+      if (!isAlive(pid) || readEngineLock(runDir, team)?.token !== record.token) { settle("gone"); return; }
+      try { signalProcess(pid, signal); } catch { /* gone */ }
+      settle("proven");
+    }, () => settle("unknown"));
+    return "pending";
   }
 
-  // Whether the pid the lock names is that engine: "ours", "other" or "unknown". This only runs for
-  // a pid the team's lock names as started by this agmsgd (pid and start time). On Windows, where
-  // this happens, the process must be node.exe: one tasklist call, as the command line needs
-  // PowerShell and CIM, which takes seconds and often runs out of time. Elsewhere the command line
-  // must be this team's engine.
+  // Off Windows, whether the pid the lock names is that engine: "ours", "other" or "unknown", from
+  // its command line.
   function besideIdentity(pid, team) {
-    if (platform === "win32") {
-      const image = imageNameNow(pid);
-      if (image === null || image === "") return "unknown";
-      return /^node(\.exe)?$/iu.test(image) ? "ours" : "other";
-    }
     const command = cmdlineOf(pid);
     if (command === "") return "unknown";
     return isEngineCommand(command, team) ? "ours" : "other";
   }
 
   // Signalled only after a fresh check that the pid still is that engine (same lock, alive, and the
-  // identity above): a reused pid is never signalled. One that cannot be checked stays unconfirmed:
-  // not signalled, and the team not reported stopped. One that is provably not the engine is
-  // dropped: the engine is gone and its pid was reused.
+  // identity above, or on Windows the proof): a reused pid is never signalled. One that cannot be
+  // checked stays unconfirmed: not signalled, and the team not reported stopped. One that is
+  // provably not the engine is dropped: the engine is gone and its pid was reused.
   function signalBeside(entry, signal) {
     const pid = entry.beside.pid;
     if (!besideRunning(entry)) return;
+    if (platform === "win32") {
+      const outcome = proveAndSignal(pid, entry.team, readEngineLock(runDir, entry.team), signal);
+      if (outcome === "proven") entry.beside.unconfirmed = false;
+      else if (outcome === "other") entry.beside = null;
+      else if (outcome !== "gone") entry.beside.unconfirmed = true;
+      return;
+    }
     const identity = besideIdentity(pid, entry.team);
     if (identity === "ours") {
       entry.beside.unconfirmed = false;
