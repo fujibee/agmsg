@@ -426,7 +426,7 @@ test('installer restart guidance tells users to resume, refresh their destinatio
   assert.match(output, /close and reopen/);
   assert.match(output, /Resume the same conversation.*actas/);
   assert.match(output, /\/tmp\/isolated-install\/scripts\/agmsg daemon status/);
-  assert.match(output, /does not enable agmsgd/);
+  assert.match(output, /does not register agmsgd to start at login/);
   assert.equal((source.match(/^  agmsg_install_restart_guidance$/gm) ?? []).length, 1);
   assert.equal((source.match(/^agmsg_install_restart_guidance$/gm) ?? []).length, 1);
 });

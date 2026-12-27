@@ -326,6 +326,7 @@ export function createSyncSupervisor({
   spawnProcess = nodeSpawn,
   isAlive = defaultIsAlive,
   cmdlineOf = defaultCmdline,
+  signalProcess = (pid, signal) => process.kill(pid, signal),
   log = message => logLine(installRoot, message),
   listTeams = () => listConnectedTeams(installRoot),
   listFetchTeams = () => listConnectedTeams(installRoot, "fetch"),
@@ -614,6 +615,15 @@ export function createSyncSupervisor({
 
   function onExit(entry, child, code, signal) {
     if (entry.child !== child) return;
+    // A wrapper that ended on its own (not asked to) may leave its engine running too: it is found
+    // the same way and ended before the team is restarted or reported.
+    if (!entry.childGone) trackBeside(entry, now() + L.KILL_GRACE_MS);
+    if (!entry.childGone && besideRunning(entry)) {
+      entry.childGone = { child, code, signal };
+      setState(entry, "stopping", `waiting for the engine (pid ${entry.beside.pid}) this agmsgd started to end`);
+      return;
+    }
+    entry.childGone = null; entry.beside = null;
     entry.child = null;
     const pid = entry.pid; entry.pid = null;
     if (pid !== null && ownedPidfileHolder(entry.team) === pid) { try { unlinkSync(pidfileOf(entry.team)); } catch { /* gone */ } }
@@ -640,6 +650,43 @@ export function createSyncSupervisor({
     setState(entry, "backoff", `the engine ended (${signal ? `signal ${signal}` : `exit ${code}`}); again in ${Math.round(delay / 1000)}s`);
   }
 
+  // The engine this agmsgd started for the team when it is not the child itself: on Windows the
+  // child is the bash wrapper and its exec starts node as a separate process, so ending the child
+  // alone would leave the engine running. It is tracked when the team's lifetime lock names this
+  // agmsgd (its pid and start time) and that pid is alive: one file read and one liveness check.
+  function ownedBeside(entry) {
+    const record = readEngineLock(runDir, entry.team);
+    const by = record?.supervisor;
+    if (!by || by.pid !== process.pid || by.started_at !== new Date(startedAtMs).toISOString()) return null;
+    const pid = record.pid;
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === entry.pid) return null;
+    return isAlive(pid) ? pid : null;
+  }
+
+  // Signalled only after a fresh check that the pid still is that engine (same lock, alive, and its
+  // command line is this team's engine): a reused pid is never signalled. A command line that
+  // cannot be read leaves the engine unconfirmed: not signalled, and the team not reported stopped.
+  function signalBeside(entry, signal) {
+    const pid = entry.beside.pid;
+    if (!besideRunning(entry)) return;
+    const command = cmdlineOf(pid);
+    if (command !== "" && isEngineCommand(command, entry.team)) {
+      entry.beside.unconfirmed = false;
+      try { signalProcess(pid, signal); } catch { /* gone */ }
+    } else if (command === "") {
+      entry.beside.unconfirmed = true;
+    }
+  }
+
+  // Starts tracking (and asks to end) the engine beside the child, once per child.
+  function trackBeside(entry, killAt) {
+    if (entry.beside) return;
+    const pid = ownedBeside(entry);
+    if (pid === null) return;
+    entry.beside = { pid, killAt, killed: false, unconfirmed: false };
+    signalBeside(entry, "SIGTERM");
+  }
+
   // Asks the engine to end, once: the deadline for a kill is set by the first request
   // and never moved by a later one, so an engine that ignores SIGTERM is killed.
   function terminate(entry) {
@@ -648,6 +695,28 @@ export function createSyncSupervisor({
     entry.stopRequested = true;
     try { entry.child.kill("SIGTERM"); } catch { /* already gone */ }
     entry.killAt = now() + L.KILL_GRACE_MS;
+    trackBeside(entry, entry.killAt);
+  }
+
+  // Whether the engine beside the child may still be running: its lock still names it and the
+  // pid is alive. Cautious on purpose: while this is true the team is not reported stopped.
+  function besideRunning(entry) {
+    const pid = entry.beside?.pid;
+    if (pid === undefined) return false;
+    return readEngineLock(runDir, entry.team)?.pid === pid && isAlive(pid);
+  }
+
+  // The child ended while the engine beside it may still run: its exit is taken in only once that
+  // engine is gone, so the pidfile, the state and a restart all wait for it.
+  function settleBeside(entry) {
+    if (!entry.childGone) return;
+    if (besideRunning(entry)) {
+      if (entry.beside.unconfirmed) setState(entry, "stopping", `the engine (pid ${entry.beside.pid}) this agmsgd started may still run and could not be checked (its command line cannot be read); not signalled and not reported stopped. If that process is not an agmsg engine or should end, end it (on Windows: taskkill /PID ${entry.beside.pid} /F); agmsgd continues by itself once it is gone`);
+      return;
+    }
+    const { child, code, signal } = entry.childGone;
+    entry.childGone = null; entry.beside = null;
+    onExit(entry, child, code, signal);
   }
 
   // Runs whatever mode or team list says: an engine that was asked to end and has
@@ -659,6 +728,8 @@ export function createSyncSupervisor({
         try { entry.child.kill("SIGKILL"); } catch { /* gone */ }
         entry.killAt = null;
       }
+      if (entry.beside && !entry.beside.killed && t >= entry.beside.killAt) { signalBeside(entry, "SIGKILL"); entry.beside.killed = true; }
+      settleBeside(entry);
     }
   }
 
@@ -968,10 +1039,12 @@ export function createSyncSupervisor({
     stopping = true;
     for (const entry of teams.values()) terminate(entry);
     const deadline = now() + L.KILL_GRACE_MS;
-    while (([...teams.values(), ...fetches.values()].some(entry => entry.child)) && now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    while ([...teams.values(), ...fetches.values()].some(entry => { settleBeside(entry); return entry.child; }) && now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
     for (const entry of teams.values()) {
       if (entry.child) { try { entry.child.kill("SIGKILL"); } catch { /* gone */ } }
-      if (entry.state !== "stopped") setState(entry, "stopped", "agmsgd stopped");
+      if (entry.beside) signalBeside(entry, "SIGKILL");
+      if (entry.childGone) settleBeside(entry);
+      if (entry.state !== "stopped" && !entry.childGone) setState(entry, "stopped", "agmsgd stopped");
     }
     for (const entry of fetches.values()) {
       if (entry.child) signalFetch(entry, "SIGKILL");
