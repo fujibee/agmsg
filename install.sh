@@ -275,11 +275,17 @@ agmsg_install_stop_daemon() {   # <skill_dir>
 #     for a missing file stays standalone)
 # Says which it chose. Best effort: nothing here may fail an install.
 agmsg_install_pin_sync_mode() {
-  local skill_dir="$1" kind="${2:-update}" chosen="" why=""
+  local skill_dir="$1" kind="${2:-update}" chosen="" why="" quiet=0
+  # On an update, a standalone mode is what the hand-over that runs next starts from, and that
+  # step prints the mode as it ends (moved to agmsgd, kept, or left standalone and why): a line
+  # here would say standalone just before it says agmsgd.
+  [ "$kind" != update ] || [ ! -f "$skill_dir/scripts/remote.sh" ] || quiet=1
   if [ -f "$skill_dir/run/sync-mode" ]; then
     local _kept=""
     IFS= read -r _kept < "$skill_dir/run/sync-mode" 2>/dev/null || true
-    echo "  ~ sync mode: ${_kept//[ $'\r']/} (kept as it was)"
+    _kept="${_kept//[ $'\r']/}"
+    [ "$quiet" -eq 1 ] && [ "$_kept" = standalone ] && return 0
+    echo "  ~ sync mode: $_kept (kept as it was)"
     return 0
   fi
   # A team counts when it has a binding that was connected and not disconnected (builtins only).
@@ -299,6 +305,7 @@ agmsg_install_pin_sync_mode() {
     return 0
   fi
   if mkdir -p "$skill_dir/run" 2>/dev/null && printf '%s\n' "$chosen" > "$skill_dir/run/sync-mode" 2>/dev/null; then
+    [ "$quiet" -eq 1 ] && [ "$chosen" = standalone ] && return 0
     echo "  ✓ sync mode: $chosen ($why)"
   else
     echo "  ! could not record the sync mode; it stays standalone (set it with: remote.sh sync mode $chosen)"
@@ -330,6 +337,105 @@ agmsg_install_teams_up() {   # <skill>
     esac
   done
 }
+# A systemd user unit the user wrote for a team's engine (agmsg-remote-sync-<team>.service) is
+# theirs, and agmsg never enables, disables or edits it. Its engine still sees the new files after
+# an update and stands down with exit 0, which Restart=on-failure does not bring back. So the update
+# notes the units of this install that are active before any file is touched, and starts exactly
+# those again once the files are in place, before agmsgd may take the team. One systemctl call to
+# list the units, one more per unit found. Prints the team names, one per line.
+agmsg_install_active_user_units() {   # <skill>
+  local skill="$1" systemctl_bin="${AGMSG_SYSTEMCTL:-systemctl}" unit team exec argv physical=""
+  command -v "$systemctl_bin" >/dev/null 2>&1 || return 0
+  physical="$(cd -P "$skill" 2>/dev/null && pwd)" || physical=""
+  "$systemctl_bin" --user list-units --type=service --state=active,activating,reloading --no-legend --plain 'agmsg-remote-sync-*.service' 2>/dev/null |
+    while read -r unit _; do
+      case "$unit" in agmsg-remote-sync-*.service) ;; *) continue ;; esac
+      team="${unit#agmsg-remote-sync-}"; team="${team%.service}"
+      [ -n "$team" ] && [ -f "$skill/teams/$team/config.json" ] || continue
+      # Only a unit whose command runs this install's engine for exactly this team (another
+      # install may have a team of that name, and a path merely mentioned is not enough).
+      exec="$("$systemctl_bin" --user show "$unit" -p ExecStart 2>/dev/null)" || continue
+      argv="${exec#*"argv[]="}"; [ "$argv" != "$exec" ] || continue
+      argv="${argv%% ;*}"
+      agmsg_install_argv_runs_engine "$argv" "$skill" "$team" ||
+        { [ -n "$physical" ] && [ "$physical" != "$skill" ] && agmsg_install_argv_runs_engine "$argv" "$physical" "$team"; } ||
+        continue
+      printf '%s\n' "$team"
+    done
+}
+
+# Whether a command line (arguments joined by single spaces, as systemd prints argv[]) runs the
+# engine of the install at <skill> for exactly <team>. The engine entry point (scripts/internal/
+# remote-sync.mjs or scripts/remote-sync.sh, as a whole word) must be what runs: the first word, or
+# the word after a node/bash/sh launcher (optionally through env). Its next word must be `run`, and
+# `--team <team>` (or `--team=<team>`) must follow as whole words. A path that is only an argument
+# of another program does not count. Text only; the entry point may contain a space.
+agmsg_install_argv_runs_engine() {   # <argv> <skill> <team>
+  local padded=" $1 " skill="$2" team="$3" script before rest word launcher_seen=0 ok
+  local -a words
+  for script in "$skill/scripts/internal/remote-sync.mjs" "$skill/scripts/remote-sync.sh"; do
+    case "$padded" in *" $script run "*) ;; *) continue ;; esac
+    before="${padded%%" $script run "*}"
+    rest=" run ${padded#*" $script run "}"
+    ok=1; launcher_seen=0; words=()
+    read -r -a words <<< "$before" || true
+    for word in ${words[@]+"${words[@]}"}; do
+      case "${word##*/}" in
+        env) [ "$launcher_seen" -eq 0 ] || ok=0 ;;
+        node|nodejs|bash|sh) [ "$launcher_seen" -eq 0 ] || ok=0; launcher_seen=1 ;;
+        *) ok=0 ;;
+      esac
+    done
+    [ "$ok" -eq 1 ] || continue
+    case "$rest" in *" --team $team "*|*" --team=$team "*) return 0 ;; esac
+  done
+  return 1
+}
+
+# Starts again the units agmsg_install_active_user_units noted. `restart`, not `start`: the engine
+# under it may still be running the code from before the update (it stands down at its next
+# check), and a `start` of a unit that is still active does nothing. One bounded wait for all of
+# them (up to 10 s). A unit that does not come up is said; the hand-over then names that team and
+# agmsgd runs it, so messages keep moving.
+agmsg_install_restart_user_units() {   # <teams, one per line>
+  local teams="$1" systemctl_bin="${AGMSG_SYSTEMCTL:-systemctl}" team unit state pending="" waited=0 left
+  [ -n "$teams" ] || return 0
+  while IFS= read -r team; do
+    [ -n "$team" ] || continue
+    unit="agmsg-remote-sync-$team.service"
+    if "$systemctl_bin" --user restart "$unit" >/dev/null 2>&1; then
+      pending="$pending$team
+"
+    else
+      echo "  ! $team: your systemd unit $unit was running before the update and could not be started again (systemctl --user restart failed); see: systemctl --user status $unit" >&2
+    fi
+  done <<< "$teams"
+  while [ -n "$pending" ]; do
+    left=""
+    while IFS= read -r team; do
+      [ -n "$team" ] || continue
+      state="$("$systemctl_bin" --user show "agmsg-remote-sync-$team.service" -p ActiveState 2>/dev/null)" || state=""
+      case "$state" in
+        *=active) echo "  ~ $team: your systemd unit agmsg-remote-sync-$team.service runs its sync engine again on the updated code (started again, not changed)" ;;
+        *) left="$left$team
+" ;;
+      esac
+    done <<< "$pending"
+    pending="$left"
+    [ -n "$pending" ] || break
+    waited=$((waited + 1))
+    if [ "$waited" -gt 10 ]; then
+      while IFS= read -r team; do
+        [ -n "$team" ] || continue
+        echo "  ! $team: your systemd unit agmsg-remote-sync-$team.service was running before the update and did not come up again; see: systemctl --user status agmsg-remote-sync-$team.service" >&2
+      done <<< "$pending"
+      break
+    fi
+    sleep 1
+  done
+  return 0
+}
+
 agmsg_install_restart_running_engines() {   # <skill> <teams, one per line>
   local skill="$1" teams="$2" team mode="" waited=0 up pending=""
   [ -n "$teams" ] || { echo "  ~ no sync engine was running before this update; nothing to restart"; return 0; }
@@ -391,7 +497,7 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   fi
   # agmsgd was restarted just above; give it a moment to report ready, but only when it is turned
   # on (an install that never turned it on has nothing to wait for).
-  local tries=1 attempt=1 intent="" read_ok=0
+  local tries=1 attempt=1 intent="" read_ok=0 started=0 started_line=""
   # Only an install record that exists is read, and read-only: a plain open would create an empty
   # file where there was none, which later checks take for a real record. A read that FAILED is
   # not taken for "never turned on": nothing is started on it.
@@ -416,6 +522,7 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
     local gen=""
     gen="$(agmsg_daemon_intent_read "$skill/run/install.db" 5000 op_gen)" || gen=""
     case "$gen" in ''|*[!0-9]*) ;; *)
+      started=1
       if [ -n "${AGMSG_TEST_DAEMON_START:-}" ]; then
         bash "$AGMSG_TEST_DAEMON_START" start --unless-off-at-op-gen "$gen" >/dev/null 2>&1 || true
       elif [ -z "${AGMSG_TEST_DAEMON_HEALTH:-}" ]; then
@@ -427,7 +534,7 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   [ "$intent" != on ] || tries=8
   while :; do
     rc=0
-    out="$(bash "$skill/scripts/remote.sh" sync mode agmsgd 2>&1)" || rc=$?
+    out="$(AGMSG_HANDOVER_FROM_UPDATE=1 bash "$skill/scripts/remote.sh" sync mode agmsgd 2>&1)" || rc=$?
     [ "$rc" -ne 0 ] || break
     case "$out" in *"agmsgd is not running"*) ;; *) break ;; esac
     [ "$attempt" -lt "$tries" ] || break
@@ -437,7 +544,9 @@ agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
   if [ "$rc" -eq 0 ]; then
     # Teams the hand-over left as they were (the user's own unit or engine) are named.
     printf '%s\n' "$out" | sed -n 's/^  ~ /  ~ /p'
-    echo "  ✓ sync mode: agmsgd. This install used to run its sync engines itself; agmsgd runs them now (a unit or engine you wrote yourself is left as it is). Going back: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode standalone"
+    # agmsgd had never been turned on here and the update started it: said, with what that means.
+    [ "$started" -eq 0 ] || [ "$intent" != on ] || started_line=" agmsgd was not running, so the update started it (not registered to start at login; opening a session starts it again)."
+    echo "  ✓ sync mode: agmsgd.$started_line This install used to run its sync engines itself; agmsgd runs them now (a unit or engine you wrote yourself is left as it is). Going back: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode standalone"
     return 0
   fi
   first="$(printf '%s\n' "$out" | sed -n '1p')"
@@ -1738,6 +1847,7 @@ $_agmsg_running_team"
     done < <("$SKILL_DIR/scripts/remote.sh" status --json 2>/dev/null || true)
   fi
   unset _agmsg_status_line _agmsg_running_team
+  AGMSG_UNIT_TEAMS="$(agmsg_install_active_user_units "$SKILL_DIR")"
   # 1.9.3 refused every age-v1 team on an internet http:// address, so its sync
   # engine stopped on the first cycle and stayed down. This version accepts
   # those addresses again (#1019), and nobody who was syncing should have to
@@ -2057,7 +2167,6 @@ for line in sys.stdin:
   agmsg_install_op_run_phase configure_codex_sandbox || exit 1
   echo ""
   agmsg_install_restart_guidance
-  agmsg_install_daemon_hint "$SKILL_DIR"
   echo ""
   echo ""
   echo "    'engine stale' after this is not proof a restart above failed on its"
@@ -2087,10 +2196,13 @@ for line in sys.stdin:
     done <<< "$AGMSG_RESUME_TEAMS"
     unset _agmsg_team
   fi
+  agmsg_install_restart_user_units "$AGMSG_UNIT_TEAMS"
   agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
   agmsg_install_hand_over_to_agmsgd "$SKILL_DIR"
   agmsg_install_restart_running_engines "$SKILL_DIR" "$AGMSG_RUNNING_TEAMS"
+  # After the hand-over, which may have started agmsgd: the pointer is for an agmsgd that is off.
+  agmsg_install_daemon_hint "$SKILL_DIR"
   echo "  ✓ Update complete"
   echo ""
   agmsg_install_update_reading_hint "$SKILL_DIR" "$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || printf '%s' "$INSTALLED_VERSION")"
