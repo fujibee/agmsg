@@ -745,9 +745,11 @@ export function createSyncSupervisor({
   // created after it). The query is made for each signal, SIGKILL included, and the signal is sent
   // as soon as its answer arrives, after checking again that the pid is alive and the lock still
   // holds the same record; no answer is reused for another signal. Not proven = not signalled.
-  // Outcomes: "pending" (query under way), "proven" (signal sent), "other" (not an agmsg engine: a
-  // reused pid), "gone" (the pid ended or the lock changed), "unknown" (it could not be read, or its
-  // creation time does not fit). One query at a time for all of agmsgd; one that could not answer is
+  // Outcomes: "pending" (query under way), "proven" (signal sent), "other" (no engine of this team: a
+  // reused pid), "gone" (the pid ended or the lock changed), "unknown" (it could not be read, its
+  // launcher or path does not match this install, or its creation time does not fit). The proof is
+  // what the query saw: an engine that ends by itself and whose pid goes to another process within
+  // the seconds the query takes is not seen; the recheck before the signal covers the rest. One query at a time for all of agmsgd; one that could not answer is
   // not repeated for that pid for FACTS_RETRY_MS. Callers check liveness first, so a pid that is gone
   // costs no process.
   let factsBusy = false;
@@ -766,8 +768,11 @@ export function createSyncSupervisor({
     Promise.resolve().then(() => processFactsOf(pid)).then((facts) => {
       const startedAt = Date.parse(record?.started_at ?? "");
       if (!facts || !Number.isFinite(startedAt)) { settle("unknown"); return; }
-      if (!windowsRunsEngineOf(facts.command, installRoots(installRoot), team)) { settle("other"); return; }
-      if (facts.startMs > startedAt) { settle("unknown"); return; }
+      // Only a command line that is no engine of this team at all makes the lock stale. One shaped
+      // like it whose launcher or install path does not match (a node binary under another name, a
+      // path the install roots do not cover) may still be that engine: unknown, never stale.
+      if (!isEngineCommand(facts.command, team)) { settle("other"); return; }
+      if (!windowsRunsEngineOf(facts.command, installRoots(installRoot), team) || facts.startMs > startedAt) { settle("unknown"); return; }
       if (!isAlive(pid) || readEngineLock(runDir, team)?.token !== record.token) { settle("gone"); return; }
       try { signalProcess(pid, signal); } catch { /* gone */ }
       settle("proven");

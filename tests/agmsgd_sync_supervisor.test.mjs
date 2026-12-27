@@ -1448,12 +1448,20 @@ test('on Windows a stale lock whose pid now runs an unrelated node program (a re
 });
 
 test('on Windows a left engine that cannot be proven is not signalled, no second engine starts, and it is said', async (t) => {
-  for (const facts of [null, { startMs: Date.parse(ENGINE_STARTED) + 60_000, command: 'ENGINE' }]) {
+  const early = Date.parse(ENGINE_STARTED) - 500;
+  for (const facts of [
+    () => null,
+    (root) => ({ startMs: Date.parse(ENGINE_STARTED) + 60_000, command: engineLine(root) }),
+    // An engine started by a node binary under another name, or through a path the install roots do
+    // not cover, may still be the real engine: its lock is kept.
+    (root) => ({ startMs: early, command: engineLine(root).replace('node.exe', 'node22.exe') }),
+    () => ({ startMs: early, command: '"C:\\node\\node.exe" D:\\link\\agmsg\\scripts\\internal\\remote-sync.mjs run --team alpha' }),
+  ]) {
     let root = '';
     const h = harness(t, {
       supervisor: {
         platform: 'win32',
-        processFactsOf: () => Promise.resolve(facts && { ...facts, command: engineLine(root) }),
+        processFactsOf: () => Promise.resolve(facts(root)),
       },
     });
     root = h.root;
