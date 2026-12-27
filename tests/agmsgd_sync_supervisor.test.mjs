@@ -572,14 +572,15 @@ test('when the unit brings its engine up inside the wait, agmsgd leaves the team
   assert.equal(h.spawned.length, 1, 'another install\'s engine does not hold this team');
 });
 
-test('a unit that is not enabled, runs another install or another team, or only mentions the path, is not waited for', async (t) => {
+test('a unit that is not enabled, runs another install, a nested install or another team, or only mentions the path, is not waited for', async (t) => {
   const mentions = (root) => `[Service]\n# ${root}/scripts/internal/remote-sync.mjs run --team alpha\nEnvironment=SKILL_DIR=${root}\nExecStart=/usr/bin/true\n`;
   for (const unit of [{ enabled: false }, { scripts: '/elsewhere/agmsg-other/scripts' }, { text: 'mentions' },
-    { text: 'otherteam' }]) {
+    { text: 'otherteam' }, { text: 'nested' }]) {
     const env = { PATH: '/usr/bin' };
     const h = harness(t, { supervisor: { env } });
     const given = unit.text === 'mentions' ? { text: mentions(h.root) }
-      : unit.text === 'otherteam' ? { text: `[Service]\nExecStart=/usr/bin/node ${h.root}/scripts/internal/remote-sync.mjs run --team alphabet\n` } : unit;
+      : unit.text === 'otherteam' ? { text: `[Service]\nExecStart=/usr/bin/node ${h.root}/scripts/internal/remote-sync.mjs run --team alphabet\n` }
+      : unit.text === 'nested' ? { text: `[Service]\nExecStart=/usr/bin/node /x${h.root}/scripts/internal/remote-sync.mjs run --team alpha\n` } : unit;
     userUnit(h.root, env, given);
     await h.supervisor.pollOnce();
     assert.equal(h.spawned.length, 1, JSON.stringify(unit));
