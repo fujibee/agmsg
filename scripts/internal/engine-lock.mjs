@@ -43,20 +43,31 @@ export function defaultCmdline(pid, { platform = process.platform, run = execFil
   } catch { return ""; }
 }
 
-// The image name of a process on Windows ("node.exe"), resolved to "" when it cannot be read. One
-// tasklist spawn, run asynchronously: it took 3.3 to 3.7 s on a test machine, so the caller never
-// waits for it. Other platforms do not use it. `platform` and `run` are for tests.
-export function defaultImageName(pid, { platform = process.platform, run = execFile } = {}) {
-  if (platform !== "win32" || !Number.isInteger(pid) || pid <= 0) return Promise.resolve("");
+// What Windows says about a live process: its creation time (ms since the epoch) and its command
+// line, from one PowerShell CIM query, or null when it cannot be read (no such process, access
+// denied, a timeout). Asynchronous, so a caller never waits for it: the query took 3.7 to 5.8 s on a
+// test machine, so it gets a generous limit. Other platforms do not use it. `platform` and `run`
+// are for tests.
+export function defaultProcessFacts(pid, { platform = process.platform, run = execFile } = {}) {
+  if (platform !== "win32" || !Number.isInteger(pid) || pid <= 0) return Promise.resolve(null);
+  // The pid is an integer checked above. First line: the creation time; the rest: the command line.
+  const query = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds(); $p.CommandLine }`;
   return new Promise((resolve) => {
     try {
-      run("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", timeout: 20_000, windowsHide: true }, (error, out) => {
-        if (error) { resolve(""); return; }
-        const match = /^"([^"]+)","(\d+)"/mu.exec(String(out).trim());
-        resolve(match && Number(match[2]) === pid ? match[1] : "");
+      run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", query], { encoding: "utf8", timeout: 30_000, windowsHide: true }, (error, out) => {
+        if (error) { resolve(null); return; }
+        resolve(parseProcessFacts(String(out)));
       });
-    } catch { resolve(""); }
+    } catch { resolve(null); }
   });
+}
+
+export function parseProcessFacts(out) {
+  const lines = out.replace(/\r/gu, "").split("\n");
+  const first = (lines.shift() ?? "").trim();
+  if (!/^[0-9]{10,16}$/u.test(first)) return null;
+  const command = lines.join("\n").trim();
+  return command === "" ? null : { startMs: Number(first), command };
 }
 
 // Splits a command line into words, honouring double quotes ("C:\Program Files\node.exe" is one
