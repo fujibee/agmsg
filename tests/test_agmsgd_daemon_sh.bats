@@ -413,6 +413,26 @@ _assert_start_result() {
   done
 }
 
+@test "daemon.sh stop: a sync engine agmsgd started and could not end is named, never just 'stopped'" {
+  _seed_install_db
+  _write_completion_record
+  _run_with_deadline 15 bash "$DAEMON" start
+  _assert_start_result 'running'
+  mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
+  # As agmsgd records it at its stop; a team it does not run, so the running daemon leaves the file be.
+  printf '%s\n' '{"type":"sync_supervisor_state","team":"left","state":"stopping","reason":"agmsgd stopped, but the engine (pid 4242) it started may still run and could not be ended; nothing manages it until agmsgd starts again, which ends it. To end it now: taskkill /PID 4242 /F"}' \
+    > "$TEST_SKILL_DIR/run/sync-supervisor/left.json"
+  printf '%s\n' '{"type":"sync_supervisor_state","team":"fine","state":"stopped","reason":"agmsgd stopped"}' \
+    > "$TEST_SKILL_DIR/run/sync-supervisor/fine.json"
+  _run_with_deadline 15 bash "$DAEMON" stop
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsgd stopped, but a sync engine it started may still be running:' <<<"$output"
+  grep -Fq '! left: agmsgd stopped, but the engine (pid 4242)' <<<"$output"
+  grep -Fq 'To end it now: taskkill /PID 4242 /F' <<<"$output"
+  refute grep -Fq 'fine' <<<"$output"
+  refute grep -Fq 'daemon stop: stopped' <<<"$output"
+}
+
 # A fake launchctl, never the real one: if a bats run is killed externally
 # mid-test, it skips its own teardown, and the
 # real gui launchd domain is not this test's to leave litter in even when

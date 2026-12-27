@@ -43,6 +43,18 @@ export function defaultCmdline(pid, { platform = process.platform, run = execFil
   } catch { return ""; }
 }
 
+// The image name of a process on Windows ("node.exe"), or "" when it cannot be read. One tasklist
+// spawn, a fraction of a second, where the command line needs PowerShell and CIM (seconds). Other
+// platforms do not use it. `platform` and `run` are for tests.
+export function defaultImageName(pid, { platform = process.platform, run = execFileSync } = {}) {
+  if (platform !== "win32" || !Number.isInteger(pid) || pid <= 0) return "";
+  try {
+    const out = String(run("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", timeout: 3000, windowsHide: true }));
+    const match = /^"([^"]+)","(\d+)"/mu.exec(out.trim());
+    return match && Number(match[2]) === pid ? match[1] : "";
+  } catch { return ""; }
+}
+
 // Splits a command line into words, honouring double quotes ("C:\Program Files\node.exe" is one
 // word, as Windows writes it) and dropping the quotes.
 export function splitCommandLine(command) {

@@ -1258,3 +1258,110 @@ test('a restart with an engine beside the child starts the fresh one only after 
   await h.supervisor.pollOnce();
   assert.equal(h.spawned.length, 2);
 });
+
+test('on Windows the engine is started as node itself, with what remote-sync.sh gives it, so the child is the engine', async (t) => {
+  const env = { PATH: 'C:\\Windows', CURL_CA_BUNDLE: 'C:\\ca.pem', AGMSG_STORAGE_PATH: 'D:\\store\\' };
+  const h = harness(t, { supervisor: { platform: 'win32', env } });
+  await h.supervisor.pollOnce();
+  const { command, args, opts } = h.spawned[0];
+  assert.equal(command, process.execPath);
+  assert.deepEqual(args, [path.join(h.root, 'scripts', 'internal', 'remote-sync.mjs'), 'run', '--team', 'alpha']);
+  assert.equal(opts.env.SKILL_DIR, h.root);
+  assert.equal(opts.env.AGMSG_SYNC_STORAGE_DIR, 'D:\\store');
+  assert.equal(opts.env.AGMSG_SYNC_TRUST_DIR, path.join(h.root, 'run', 'remote-trust'));
+  assert.equal(opts.env.AGMSG_SYNC_DRIVER, path.join(h.root, 'scripts', 'internal', 'storage-sync-driver.sh'));
+  assert.equal(opts.env.AGMSG_SYNC_NODE_BIN, process.execPath);
+  assert.equal(opts.env.AGMSG_SYNC_CIPHER_HELPER, path.join(h.root, 'scripts', 'internal', 'sync-cipher.mjs'));
+  assert.equal(opts.env.NODE_EXTRA_CA_CERTS, 'C:\\ca.pem');
+  assert.equal(opts.env.AGMSG_SYNC_SUPERVISED, 'agmsgd');
+  // AGMSG_NODE chooses the node, as remote-sync.sh's agmsg_resolve_node does.
+  const h2 = harness(t, { supervisor: { platform: 'win32', env: { AGMSG_NODE: 'C:\\node\\node.exe' } } });
+  await h2.supervisor.pollOnce();
+  assert.equal(h2.spawned[0].command, 'C:\\node\\node.exe');
+  assert.equal(h2.spawned[0].opts.env.AGMSG_SYNC_STORAGE_DIR, path.join(h2.root, 'db'));
+  // Elsewhere it stays bash remote-sync.sh, whose exec replaces the bash.
+  const h3 = harness(t, { supervisor: { platform: 'darwin' } });
+  await h3.supervisor.pollOnce();
+  assert.equal(h3.spawned[0].command, 'bash');
+});
+
+test('on Windows the engine beside the child is identified by its image name, not the slow command-line read', async (t) => {
+  for (const [image, expected] of [['node.exe', [[9001, 'SIGTERM']]], ['notepad.exe', []], ['', []]]) {
+    const signals = [];
+    let cmdlineReads = 0;
+    const h = harness(t, {
+      supervisor: {
+        platform: 'win32',
+        signalProcess: (pid, signal) => { signals.push([pid, signal]); },
+        imageNameOf: (pid) => (pid === 9001 ? image : ''),
+        cmdlineOf: () => { cmdlineReads += 1; return ''; },
+      },
+    });
+    h.alive.add(9001);
+    await h.supervisor.pollOnce();
+    writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 9001, supervisor: { pid: process.pid, started_at: '2026-11-30T10:00:00.000Z' } }));
+    writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+    await h.supervisor.pollOnce();
+    assert.deepEqual(signals, expected, image || 'unreadable');
+    assert.equal(cmdlineReads, 0);
+  }
+});
+
+test('an engine whose check failed once is checked again on later polls, so a stop does not wait for ever', async (t) => {
+  const signals = [];
+  let image = '';
+  const h = harness(t, {
+    supervisor: {
+      platform: 'win32', limits: { KILL_GRACE_MS: 5000 },
+      signalProcess: (pid, signal) => { signals.push([pid, signal]); if (signal === 'SIGKILL') h.alive.delete(9001); },
+      imageNameOf: (pid) => (pid === 9001 ? image : ''),
+    },
+  });
+  h.alive.add(9001);
+  await h.supervisor.pollOnce();
+  const { child } = h.spawned[0];
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 9001, supervisor: { pid: process.pid, started_at: '2026-11-30T10:00:00.000Z' } }));
+  child.kill = (signal) => { child.kills.push(signal); setImmediate(() => child.die(null, signal)); return true; };
+  writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+  await h.supervisor.pollOnce();
+  await new Promise((resolve) => setImmediate(resolve));
+  h.advance(5000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(signals, []);
+  assert.equal(h.state().state, 'stopping');
+  image = 'node.exe';
+  h.advance(1000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(signals, [[9001, 'SIGKILL']]);
+  await h.supervisor.pollOnce();
+  assert.notEqual(h.state().state, 'stopping');
+});
+
+test('on Windows an engine left by an agmsgd that was killed is identified by its image name and ended', async (t) => {
+  const h = harness(t, {
+    supervisor: {
+      platform: 'win32',
+      imageNameOf: (pid) => (pid === 7001 ? 'node.exe' : ''),
+      cmdlineOf: () => '',
+    },
+  });
+  h.alive.add(7001);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 7001, supervisor: { pid: 999999, started_at: '2026-11-29T10:00:00.000Z' } }));
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'not started beside it');
+  assert.match(h.state().reason, /ending the engine \(pid 7001\) that a previous agmsgd started/u);
+});
+
+test('agmsgd stopping with an engine it could not end says so with the pid and how to end it, never stopped', async (t) => {
+  const h = harness(t, {
+    supervisor: { platform: 'win32', limits: { KILL_GRACE_MS: 0 }, imageNameOf: () => '' },
+  });
+  h.alive.add(9001);
+  await h.supervisor.pollOnce();
+  const { child } = h.spawned[0];
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 9001, supervisor: { pid: process.pid, started_at: '2026-11-30T10:00:00.000Z' } }));
+  child.kill = (signal) => { child.kills.push(signal); setImmediate(() => child.die(null, signal)); return true; };
+  await h.supervisor.stop();
+  assert.equal(h.file().state, 'stopping');
+  assert.match(h.file().reason, /^agmsgd stopped, but the engine \(pid 9001\) it started may still run.*taskkill \/PID 9001 \/F$/u);
+});
