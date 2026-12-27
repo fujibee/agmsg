@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.10.0] - 2026-12-25
+## [1.10.0] - 2026-12-27
 
 ### Upgrade notes
 - If you sync a team with a server, agmsgd now runs its sync engine. The update moves the engines that agmsg started itself under agmsgd and says so in one line, with the command to go back (`remote.sh sync mode standalone`). If agmsgd was not running, the update starts it for this and says so; it is not registered to start at login.
