@@ -1008,6 +1008,31 @@ _request_stop_over_socket() {
   ' "$socket" 2>/dev/null || true
 }
 
+# The sync engines agmsgd started that may still run after it stopped (it could not end them):
+# agmsgd records each as state "stopping" with a reason that names the pid and how to end it.
+# Prints one line per team; nothing when there is none. File reads only.
+_engines_left_running() {
+  local dir f body team reason
+  dir="${AGMSG_SYNC_CONNECTION_DIR:-$SKILL_DIR}/run/sync-supervisor"
+  for f in "$dir"/*.json; do
+    [ -f "$f" ] || continue
+    body="$(<"$f")" || continue
+    case "$body" in *'"state":"stopping"'*'"reason":"agmsgd stopped, but '*) ;; *) continue ;; esac
+    team="${f##*/}"; team="${team%.json}"
+    reason="${body#*\"reason\":\"}"; reason="${reason%%\"*}"
+    printf '  ! %s: %s\n' "$team" "$reason"
+  done
+}
+
+# "stopped", or, when a sync engine agmsgd started may still run, a line saying so and naming each.
+_say_stopped() {   # <command name>
+  local left
+  left="$(_engines_left_running)"
+  if [ -z "$left" ]; then echo "agmsg daemon $1: stopped"; return 0; fi
+  echo "agmsg daemon $1: agmsgd stopped, but a sync engine it started may still be running:"
+  printf '%s\n' "$left"
+}
+
 cmd_stop() {
   _ensure_install_db_schema
   # Stop takes no operation lock.
@@ -1027,7 +1052,7 @@ cmd_stop() {
   while [ "$waited" -lt 100 ]; do
     local state
     state="$(agmsg_sqlite "$INSTALL_DB" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
-    [ "$state" = "none" ] && { echo "agmsg daemon stop: stopped"; return 0; }
+    [ "$state" = "none" ] && { _say_stopped stop; return 0; }
     waited=$((waited + 1))
     sleep 0.1
   done
@@ -1244,6 +1269,7 @@ cmd_disable() {
   socket="$(agmsg_sqlite "$INSTALL_DB" "SELECT socket FROM daemon_owner WHERE state = 'ready';" 2>/dev/null || true)"
   _request_stop_over_socket "$socket"
   state="$(_wait_owner_none)"
+  [ "$state" != "none" ] || _engines_left_running
   if ! _with_op_lock "" _disable_unregister_if_current; then
     _with_op_lock "" _disable_restore_intent || true
     return 1
