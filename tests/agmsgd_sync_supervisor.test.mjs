@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   BACKOFF_BASE_MS, BACKOFF_CAP_MS, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
-  supervisorStatePath, supervisorHoldPath, supervisorRestartPath,
+  supervisorStatePath, supervisorHoldPath, supervisorRestartPath, supervisorServesTeam, UNIT_WAIT_MS,
 } from '../scripts/daemon/sync-supervisor.mjs';
 
 const SECRET_ENDPOINT = 'https://cloud.example/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
@@ -511,4 +511,104 @@ test('an engine that ends with a stated error: status shows that line; a line wi
   h.spawned[1].child.die(1);
   assert.doesNotMatch(h.state().reason, /could not reach|:\/\//);
   assert.match(h.state().reason, /exit 1\); again in/);
+});
+
+// A user unit for alpha under <root>/home/.config/systemd/user that runs `scripts` (this install's
+// when it is <root>/scripts), enabled by a default.target.wants link (a plain copy is enough here).
+// Sets env.HOME, which the supervisor reads on every check.
+function userUnit(root, env, { scripts = path.join(root, 'scripts'), enabled = true, text: given = null } = {}) {
+  env.HOME = path.join(root, 'home');
+  const dir = path.join(env.HOME, '.config', 'systemd', 'user');
+  mkdirSync(path.join(dir, 'default.target.wants'), { recursive: true });
+  const text = given ?? `[Service]\nExecStart=/usr/bin/node ${scripts}/internal/remote-sync.mjs run --team alpha\n`;
+  writeFileSync(path.join(dir, 'agmsg-remote-sync-alpha.service'), text);
+  if (enabled) writeFileSync(path.join(dir, 'default.target.wants', 'agmsg-remote-sync-alpha.service'), text);
+}
+
+test('an enabled user unit of this install is given time at agmsgd start: no engine, a waiting state that does not count as serving, then taken and said', async (t) => {
+  const env = { PATH: '/usr/bin' };
+  const h = harness(t, { supervisor: { env } });
+  userUnit(h.root, env);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'the unit is waited for');
+  assert.equal(h.state().state, 'waiting_for_unit');
+  assert.equal(supervisorServesTeam(h.root, 'alpha', h.clock.t), false, 'an engine the unit starts now is not refused');
+  h.advance(UNIT_WAIT_MS - 1_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'still inside the wait');
+  h.advance(6_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'taken after the wait, so sync is not left down');
+  assert.equal(h.state().state, 'running');
+  assert.ok(h.lines.some((l) => /alpha: your systemd unit agmsg-remote-sync-alpha\.service did not bring up its engine within 60 s; agmsgd runs the team so messages keep moving/.test(l)), h.lines.join('\n'));
+});
+
+test('when the unit brings its engine up inside the wait, agmsgd leaves the team to it, also after the wait', async (t) => {
+  const env = { PATH: '/usr/bin' };
+  const alive = new Set();
+  const h = harness(t, { supervisor: {
+    env,
+    isAlive: (pid) => alive.has(pid),
+    cmdlineOf: (pid) => (pid === 888 ? command : ''),
+  } });
+  let command = `node ${path.join(h.root, 'scripts', 'internal', 'remote-sync.mjs')} run --team alpha`;
+  userUnit(h.root, env);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'waiting_for_unit');
+  // The unit's engine takes the lifetime lock (no supervisor named, no pidfile).
+  alive.add(888);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.lifetime'), JSON.stringify({ format: 1, team: 'alpha', pid: 888, supervisor: null }));
+  h.advance(10_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'held_elsewhere');
+  h.advance(UNIT_WAIT_MS + 60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'no second engine beside the unit');
+  assert.equal(h.state().state, 'held_elsewhere');
+  // A pid in the record that now runs another install's engine is not this team's holder.
+  command = 'node /elsewhere/agmsg-other/scripts/internal/remote-sync.mjs run --team alpha';
+  h.advance(31_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'another install\'s engine does not hold this team');
+});
+
+test('a unit that is not enabled, runs another install, a nested install or another team, or only mentions the path or passes it as data, is not waited for', async (t) => {
+  const mentions = (root) => `[Service]\n# ${root}/scripts/internal/remote-sync.mjs run --team alpha\nEnvironment=SKILL_DIR=${root}\nExecStart=/usr/bin/true\n`;
+  for (const unit of [{ enabled: false }, { scripts: '/elsewhere/agmsg-other/scripts' }, { text: 'mentions' },
+    { text: 'otherteam' }, { text: 'nested' }, { text: 'data' }, { text: 'subcommand' }]) {
+    const env = { PATH: '/usr/bin' };
+    const h = harness(t, { supervisor: { env } });
+    const given = unit.text === 'mentions' ? { text: mentions(h.root) }
+      : unit.text === 'otherteam' ? { text: `[Service]\nExecStart=/usr/bin/node ${h.root}/scripts/internal/remote-sync.mjs run --team alphabet\n` }
+      : unit.text === 'nested' ? { text: `[Service]\nExecStart=/usr/bin/node /x${h.root}/scripts/internal/remote-sync.mjs run --team alpha\n` }
+      : unit.text === 'data' ? { text: `[Service]\nExecStart=/usr/bin/printf %s ${h.root}/scripts/remote-sync.sh run --team alpha\n` }
+      : unit.text === 'subcommand' ? { text: `[Service]\nExecStart=/bin/bash ${h.root}/scripts/remote-sync.sh status run --team alpha\n` } : unit;
+    userUnit(h.root, env, given);
+    await h.supervisor.pollOnce();
+    assert.equal(h.spawned.length, 1, JSON.stringify(unit));
+  }
+});
+
+test('a unit that names the install through %h, as a hand-written user unit often does, is waited for', async (t) => {
+  const env = { PATH: '/usr/bin' };
+  const h = harness(t, { supervisor: { env } });
+  userUnit(h.root, env, { text: '[Service]\nExecStart=/usr/bin/node %h/scripts/internal/remote-sync.mjs run --team alpha\n' });
+  // The install sits right under the home here (as ~/.agents/skills/<name> does under a real one);
+  // the unit directory is found through XDG_CONFIG_HOME.
+  env.XDG_CONFIG_HOME = path.join(env.HOME, '.config');
+  env.HOME = h.root;
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0);
+  assert.equal(h.state().state, 'waiting_for_unit');
+});
+
+test('a unit whose ExecStart has a prefix, or runs remote-sync.sh with --team=, is waited for', async (t) => {
+  for (const exec of ['-/usr/bin/node SCRIPTS/internal/remote-sync.mjs run --team alpha', '/bin/bash SCRIPTS/remote-sync.sh run --team=alpha --interval 5', '/usr/bin/env node SCRIPTS/internal/remote-sync.mjs run --team alpha', 'SCRIPTS/remote-sync.sh run --team alpha']) {
+    const env = { PATH: '/usr/bin' };
+    const h = harness(t, { supervisor: { env } });
+    userUnit(h.root, env, { text: `[Service]\nExecStart=${exec.replace('SCRIPTS', path.join(h.root, 'scripts'))}\n` });
+    await h.supervisor.pollOnce();
+    assert.equal(h.spawned.length, 0, exec);
+    assert.equal(h.state().state, 'waiting_for_unit', exec);
+  }
 });
