@@ -4991,7 +4991,9 @@ done
 exec "$real_sqlite3" "\$@"
 STUB
   chmod +x "$stubbin/sqlite3"
-  PATH="$stubbin:$PATH" GATE_CONNECT=1 GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
+  # The Codex session hook this runs must not touch a real profile.
+  mkdir -p "$BATS_TEST_TMPDIR/codex-home"
+  CODEX_HOME="$BATS_TEST_TMPDIR/codex-home" PATH="$stubbin:$PATH" GATE_CONNECT=1 GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
   local i=0
   while [ "$i" -lt 50 ] && [ ! -s "$TEST_SKILL_DIR/daemon-argv" ]; do sleep 0.1; i=$((i + 1)); done
   grep -q 'start --only-if-op-gen' "$TEST_SKILL_DIR/daemon-argv"
