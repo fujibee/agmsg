@@ -40,7 +40,7 @@ import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { logLine } from "./log.mjs";
-import { defaultCmdline, EXIT_SYNC_HELD, isEngineCommand, readEngineLock } from "../internal/engine-lock.mjs";
+import { defaultCmdline, defaultImageName, EXIT_SYNC_HELD, isEngineCommand, readEngineLock } from "../internal/engine-lock.mjs";
 
 export const BACKOFF_BASE_MS = 5_000;
 export const BACKOFF_CAP_MS = 5 * 60_000;
@@ -247,6 +247,8 @@ export function createSyncSupervisor({
   isAlive = defaultIsAlive,
   cmdlineOf = defaultCmdline,
   signalProcess = (pid, signal) => process.kill(pid, signal),
+  imageNameOf = defaultImageName,
+  platform = process.platform,
   log = message => logLine(installRoot, message),
   listTeams = () => listConnectedTeams(installRoot),
   readMode = () => readSyncMode(installRoot),
@@ -326,6 +328,26 @@ export function createSyncSupervisor({
     return out;
   }
 
+  // On Windows the engine is started as node itself, not through bash remote-sync.sh: there bash's
+  // exec starts node as a separate process, so agmsgd's child would not be the engine and a stop
+  // could not end it for certain. This gives the engine what remote-sync.sh gives it before its
+  // exec (the node it runs on, the storage, trust, driver and cipher paths, the CA bridge); macOS
+  // and Linux keep starting it through remote-sync.sh, whose exec replaces the bash.
+  function engineCommand(team, childEnvironment) {
+    const script = join(scriptsDir, "internal", "remote-sync.mjs");
+    if (platform !== "win32") return { command: "bash", args: [join(scriptsDir, "remote-sync.sh"), "run", "--team", team], env: childEnvironment };
+    const nodeBin = env.AGMSG_NODE || env.AGMSG_CODEX_NODE || process.execPath;
+    const out = { ...childEnvironment };
+    out.SKILL_DIR = installRoot;
+    out.AGMSG_SYNC_STORAGE_DIR = env.AGMSG_STORAGE_PATH ? env.AGMSG_STORAGE_PATH.replace(/[\\/]$/u, "") : join(installRoot, "db");
+    out.AGMSG_SYNC_TRUST_DIR = env.AGMSG_SYNC_TRUST_DIR || join(env.AGMSG_SYNC_CONNECTION_DIR || installRoot, "run", "remote-trust");
+    out.AGMSG_SYNC_DRIVER = join(scriptsDir, "internal", "storage-sync-driver.sh");
+    out.AGMSG_SYNC_NODE_BIN = nodeBin;
+    out.AGMSG_SYNC_CIPHER_HELPER = join(scriptsDir, "internal", "sync-cipher.mjs");
+    if (out.NODE_EXTRA_CA_CERTS === undefined && out.CURL_CA_BUNDLE) out.NODE_EXTRA_CA_CERTS = out.CURL_CA_BUNDLE;
+    return { command: nodeBin, args: [script, "run", "--team", team], env: out };
+  }
+
   function childEnv(team) {
     const out = {};
     for (const [key, value] of Object.entries(env)) if (!SECRET_ENV.test(key) && value !== undefined) out[key] = value;
@@ -353,10 +375,9 @@ export function createSyncSupervisor({
     if (!Number.isInteger(record.pid) || record.pid <= 1 || record.pid === process.pid) return null;
     if (isAlive(by.pid)) return null;
     if (!isAlive(record.pid)) return null;
-    // One command-line read, and only a readable one that is this team's engine counts: an
-    // engine that cannot be identified is not ended.
-    const command = cmdlineOf(record.pid);
-    return command !== "" && isEngineCommand(command, team) ? record.pid : null;
+    // Only one identified as this team's engine counts (on Windows: node.exe, as for the engine
+    // beside the child); one that cannot be identified is not ended.
+    return besideIdentity(record.pid, team) === "ours" ? record.pid : null;
   }
 
   // Ends that engine: asked once, killed when the grace has passed, and the team is tried
@@ -477,9 +498,8 @@ export function createSyncSupervisor({
     }
     let child;
     try {
-      child = spawnProcess("bash", [join(scriptsDir, "remote-sync.sh"), "run", "--team", team], {
-        env: childEnv(team), stdio: ["ignore", fd, fd], windowsHide: true,
-      });
+      const start = engineCommand(team, childEnv(team));
+      child = spawnProcess(start.command, start.args, { env: start.env, stdio: ["ignore", fd, fd], windowsHide: true });
     } catch (error) {
       try { closeSync(fd); } catch { /* ignore */ }
       failStart(entry, `could not start (${error.code ?? error.message})`);
@@ -528,7 +548,8 @@ export function createSyncSupervisor({
     if (!entry.childGone) trackBeside(entry, now() + L.KILL_GRACE_MS);
     if (!entry.childGone && besideRunning(entry)) {
       entry.childGone = { child, code, signal };
-      setState(entry, "stopping", `waiting for the engine (pid ${entry.beside.pid}) this agmsgd started to end`);
+      // At agmsgd's own stop the reason already says the engine is left and how to end it.
+      if (!stopping) setState(entry, "stopping", `waiting for the engine (pid ${entry.beside.pid}) this agmsgd started to end`);
       return;
     }
     entry.childGone = null; entry.beside = null;
@@ -565,18 +586,37 @@ export function createSyncSupervisor({
     return isAlive(pid) ? pid : null;
   }
 
-  // Signalled only after a fresh check that the pid still is that engine (same lock, alive, and its
-  // command line is this team's engine): a reused pid is never signalled. A command line that
-  // cannot be read leaves the engine unconfirmed: not signalled, and the team not reported stopped.
+  // Whether the pid the lock names is that engine: "ours", "other" or "unknown". This only runs for
+  // a pid the team's lock names as started by this agmsgd (pid and start time). On Windows, where
+  // this happens, the process must be node.exe: one tasklist call, as the command line needs
+  // PowerShell and CIM, which takes seconds and often runs out of time. Elsewhere the command line
+  // must be this team's engine.
+  function besideIdentity(pid, team) {
+    if (platform === "win32") {
+      const image = imageNameOf(pid);
+      if (image === "") return "unknown";
+      return /^node(\.exe)?$/iu.test(image) ? "ours" : "other";
+    }
+    const command = cmdlineOf(pid);
+    if (command === "") return "unknown";
+    return isEngineCommand(command, team) ? "ours" : "other";
+  }
+
+  // Signalled only after a fresh check that the pid still is that engine (same lock, alive, and the
+  // identity above): a reused pid is never signalled. One that cannot be checked stays unconfirmed:
+  // not signalled, and the team not reported stopped. One that is provably not the engine is
+  // dropped: the engine is gone and its pid was reused.
   function signalBeside(entry, signal) {
     const pid = entry.beside.pid;
     if (!besideRunning(entry)) return;
-    const command = cmdlineOf(pid);
-    if (command !== "" && isEngineCommand(command, entry.team)) {
+    const identity = besideIdentity(pid, entry.team);
+    if (identity === "ours") {
       entry.beside.unconfirmed = false;
       try { signalProcess(pid, signal); } catch { /* gone */ }
-    } else if (command === "") {
+    } else if (identity === "unknown") {
       entry.beside.unconfirmed = true;
+    } else {
+      entry.beside = null;
     }
   }
 
@@ -630,7 +670,10 @@ export function createSyncSupervisor({
         try { entry.child.kill("SIGKILL"); } catch { /* gone */ }
         entry.killAt = null;
       }
-      if (entry.beside && !entry.beside.killed && t >= entry.beside.killAt) { signalBeside(entry, "SIGKILL"); entry.beside.killed = true; }
+      if (entry.beside && !entry.beside.killed && t >= entry.beside.killAt) { entry.beside.killed = true; signalBeside(entry, "SIGKILL"); }
+      // One that could not be checked is checked again on each poll, so a stop never waits for ever
+      // on a read that failed once.
+      else if (entry.beside?.killed && entry.beside.unconfirmed) signalBeside(entry, "SIGKILL");
       settleBeside(entry);
     }
   }
@@ -715,7 +758,12 @@ export function createSyncSupervisor({
       if (entry.child) { try { entry.child.kill("SIGKILL"); } catch { /* gone */ } }
       if (entry.beside) signalBeside(entry, "SIGKILL");
       if (entry.childGone) settleBeside(entry);
-      if (entry.state !== "stopped" && !entry.childGone) setState(entry, "stopped", "agmsgd stopped");
+      if (entry.beside && besideRunning(entry)) {
+        // agmsgd ends here and nothing manages that engine until agmsgd starts again: said, never
+        // reported stopped. daemon stop and disable print this reason.
+        const pid = entry.beside.pid;
+        setState(entry, "stopping", `agmsgd stopped, but the engine (pid ${pid}) it started may still run and could not be ended; nothing manages it until agmsgd starts again, which ends it. To end it now: ${platform === "win32" ? `taskkill /PID ${pid} /F` : `kill ${pid}`}`);
+      } else if (entry.state !== "stopped") setState(entry, "stopped", "agmsgd stopped");
     }
   }
 
