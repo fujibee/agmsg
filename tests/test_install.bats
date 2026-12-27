@@ -1794,13 +1794,15 @@ _fake_active_unit() {
   refute grep -Fq 'runs its sync engine again' <<<"$output"
 }
 
-@test "install --update: a unit that only mentions this install's path, runs another team or a nested install, is not restarted; remote-sync.sh with --team= is" {
+@test "install --update: a unit that only mentions this install's path or passes it as data, runs another team or a nested install, is not restarted; remote-sync.sh with --team= is" {
   _connect_testteam_for_handover
   printf 'standalone\n' > "$SK/run/sync-mode"
   for argv in "/usr/bin/logger $SK/scripts/internal/remote-sync.mjs run --team testteam-old" \
               "/usr/bin/node $SK/scripts/internal/remote-sync.mjs run --team testteam2" \
               "/usr/bin/env SKILL_DIR=$SK/scripts/ /usr/bin/true" \
-              "/usr/bin/node /x$SK/scripts/internal/remote-sync.mjs run --team testteam"; do
+              "/usr/bin/node /x$SK/scripts/internal/remote-sync.mjs run --team testteam" \
+              "/usr/bin/printf %s $SK/scripts/remote-sync.sh run --team testteam" \
+              "/bin/bash $SK/scripts/remote-sync.sh status run --team testteam"; do
     : > "$SK/systemctl.log"
     _fake_active_unit "" ok "$argv"
     run env HOME="$FAKE_HOME" AGMSG_SYSTEMCTL="$SK/fake-systemctl" AGMSG_TEST_DAEMON_HEALTH=ready bash "$REPO_ROOT/install.sh" --cmd agmsg --update

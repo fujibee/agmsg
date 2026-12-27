@@ -365,19 +365,29 @@ agmsg_install_active_user_units() {   # <skill>
 }
 
 # Whether a command line (arguments joined by single spaces, as systemd prints argv[]) runs the
-# engine of the install at <skill> for exactly <team>: one of its two engine entry points as a
-# whole word, then `run` and `--team <team>` (or `--team=<team>`) as whole words after it. Text
-# only; nothing is split or expanded, so a path with a space still matches as a whole.
+# engine of the install at <skill> for exactly <team>. The engine entry point (scripts/internal/
+# remote-sync.mjs or scripts/remote-sync.sh, as a whole word) must be what runs: the first word, or
+# the word after a node/bash/sh launcher (optionally through env). Its next word must be `run`, and
+# `--team <team>` (or `--team=<team>`) must follow as whole words. A path that is only an argument
+# of another program does not count. Text only; the entry point may contain a space.
 agmsg_install_argv_runs_engine() {   # <argv> <skill> <team>
-  local padded=" $1 " skill="$2" team="$3" script rest
+  local padded=" $1 " skill="$2" team="$3" script before rest word launcher_seen=0 ok
+  local -a words
   for script in "$skill/scripts/internal/remote-sync.mjs" "$skill/scripts/remote-sync.sh"; do
-    case "$padded" in
-      *" $script "*)
-        rest=" ${padded#*" $script "}"
-        case "$rest" in *" run "*) ;; *) continue ;; esac
-        case "$rest" in *" --team $team "*|*" --team=$team "*) return 0 ;; esac
-        ;;
-    esac
+    case "$padded" in *" $script run "*) ;; *) continue ;; esac
+    before="${padded%%" $script run "*}"
+    rest=" run ${padded#*" $script run "}"
+    ok=1; launcher_seen=0; words=()
+    read -r -a words <<< "$before" || true
+    for word in ${words[@]+"${words[@]}"}; do
+      case "${word##*/}" in
+        env) [ "$launcher_seen" -eq 0 ] || ok=0 ;;
+        node|nodejs|bash|sh) [ "$launcher_seen" -eq 0 ] || ok=0; launcher_seen=1 ;;
+        *) ok=0 ;;
+      esac
+    done
+    [ "$ok" -eq 1 ] || continue
+    case "$rest" in *" --team $team "*|*" --team=$team "*) return 0 ;; esac
   done
   return 1
 }
