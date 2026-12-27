@@ -445,7 +445,7 @@ agmsg_install_say_unreachable_units() {   # <skill> <teams, one per line>
     [ -n "$team" ] || continue
     unit="agmsg-remote-sync-$team.service"
     if [ "$mode" = agmsgd ]; then
-      echo "  ! $team: your systemd unit $unit could not be reached from this shell (systemctl --user did not answer), so it was not started again; agmsgd runs this team now. To give it back to the unit, from a normal login run: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode standalone && systemctl --user restart $unit" >&2
+      echo "  ! $team: your systemd unit $unit could not be reached from this shell (systemctl --user did not answer), so it was not started again; agmsgd takes this team (after up to a minute if the unit is enabled). To give it back to the unit, from a normal login run: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode standalone && systemctl --user restart $unit" >&2
     else
       echo "  ! $team: your systemd unit $unit could not be reached from this shell (systemctl --user did not answer), so it was not started again; its engine ran the code from before the update and stops by itself. From a normal login run: systemctl --user restart $unit" >&2
     fi

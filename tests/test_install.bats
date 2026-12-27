@@ -1847,7 +1847,7 @@ _fake_active_unit() {
   [ "$status" -eq 0 ]
   grep -Fq 'Update complete' <<<"$output"
   [ "$(printf '%s\n' "$output" | grep -c 'could not be reached from this shell')" -eq 1 ]
-  grep -Fq 'testteam: your systemd unit agmsg-remote-sync-testteam.service could not be reached from this shell (systemctl --user did not answer), so it was not started again; agmsgd runs this team now.' <<<"$output"
+  grep -Fq 'testteam: your systemd unit agmsg-remote-sync-testteam.service could not be reached from this shell (systemctl --user did not answer), so it was not started again; agmsgd takes this team (after up to a minute if the unit is enabled).' <<<"$output"
   grep -Fq 'sync mode standalone && systemctl --user restart agmsg-remote-sync-testteam.service' <<<"$output"
   refute grep -Fq 'not touched' <<<"$output"
   refute grep -Fq 'restart agmsg' "$SK/systemctl.log"
