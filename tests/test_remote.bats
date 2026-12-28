@@ -3192,7 +3192,7 @@ PY_BIND
         body:"handed ciphertext", created_at:"2026-01-02T00:00:00.000000Z",
         from_agent:"member-1", to_agent:"member-1"
       }
-    }' | node "$SCRIPTS/internal/sync-cipher.mjs" seal > "$envelope"
+    }' | node "$SCRIPTS/internal/sync-cipher-cli.mjs" seal > "$envelope"
   bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
 
   MOCK_PULL_AGE=1
