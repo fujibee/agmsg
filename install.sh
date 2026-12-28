@@ -1125,13 +1125,91 @@ agmsg_scripts_rel_is_safe() {
 # untouched by this step -- that contract is only about the prune below.
 # Identical content is skipped so an ordinary upgrade doesn't fill .trash/
 # with copies of files nobody touched.
+#
+# One cksum in each tree, over the same shipped relative names, finds the
+# changed files, and one tar pipe copies them: a handful of process starts for
+# the whole tree. The loop below (a cmp for every shipped file, then a mkdir and
+# a cp for each changed one) is kept as the way when anything here does not
+# add up; on Windows its ~500 starts made an update pause agmsg for about ten
+# minutes. cksum's output is fixed by POSIX ("<crc> <size> <name>"), and the
+# names in it are relative names this release ships, so it reads the same with
+# any version, language or install path (diff's sentences do not: GNU diff 3.10
+# puts a path with a space or a backslash in quotes). A file counts as unchanged
+# only when both its CRC and its size match.
 agmsg_stage_overwrite_backups() {
   local src="$1" dest="$2" trash_root="$3"
-  local entry rel
+  local entry rel line n=0 i=0 dirs="" fast=1 src_sums="" dest_sums="" s_line d_line
+  local -a names=() rels=() linked=() s_lines=() d_lines=()
+  [ -d "$dest" ] || return 0
   while IFS= read -r -d '' entry; do
     rel="${entry#./}"
     agmsg_scripts_rel_is_safe "$rel" || continue
-    [ -f "$dest/$rel" ] || continue
+    [ -f "$src/$rel" ] && [ ! -L "$src/$rel" ] && [ -f "$dest/$rel" ] || continue
+    # cksum may escape a name with a backslash; none is shipped, so take the
+    # slow way if one ever is, rather than read an escaped name.
+    case "$rel" in *\\*) fast=0 ;; esac
+    names+=("$rel")
+  done < <(cd "$src" && find . -type f -print0)
+  [ "${#names[@]}" -gt 0 ] || return 0
+  if [ "$fast" -eq 1 ]; then
+    src_sums="$(cd "$src" && LC_ALL=C cksum -- "${names[@]}" 2>/dev/null)" || fast=0
+  fi
+  if [ "$fast" -eq 1 ]; then
+    dest_sums="$(cd "$dest" && LC_ALL=C cksum -- "${names[@]}" 2>/dev/null)" || fast=0
+  fi
+  if [ "$fast" -eq 1 ]; then
+    while IFS= read -r line; do s_lines+=("$line"); done <<< "$src_sums"
+    while IFS= read -r line; do d_lines+=("$line"); done <<< "$dest_sums"
+    [ "${#s_lines[@]}" -eq "${#names[@]}" ] && [ "${#d_lines[@]}" -eq "${#names[@]}" ] || fast=0
+  fi
+  if [ "$fast" -eq 1 ]; then
+    while [ "$i" -lt "${#names[@]}" ]; do
+      rel="${names[$i]}"; s_line="${s_lines[$i]}"; d_line="${d_lines[$i]}"
+      i=$((i + 1))
+      # Each line must name the file it stands for, in order, after a CRC and a
+      # size; anything else and the whole tree takes the slow way.
+      case "$s_line" in [0-9]*" "[0-9]*" $rel") ;; *) fast=0; break ;; esac
+      case "$d_line" in [0-9]*" "[0-9]*" $rel") ;; *) fast=0; break ;; esac
+      [ "$s_line" = "$d_line" ] && continue
+      # An installed file that is a link is copied by cp -p, which saves what it
+      # points at (tar would save the link, and the copy that follows writes
+      # through it, so the backup would point at the overwritten file).
+      if [ -L "$dest/$rel" ]; then linked+=("$rel"); else rels+=("$rel"); fi
+      case "$rel" in */*) dirs="$dirs
+$trash_root/${rel%/*}" ;; esac
+    done
+  fi
+  if [ "$fast" -eq 1 ]; then
+    [ "${#rels[@]}" -gt 0 ] || [ "${#linked[@]}" -gt 0 ] || return 0
+    agmsg_install_op_require || return 1
+    mkdir -p "$trash_root" || return 1
+    if [ -n "$dirs" ]; then
+      local -a dir_list=()
+      while IFS= read -r line; do [ -n "$line" ] && dir_list+=("$line"); done <<< "$dirs"
+      mkdir -p "${dir_list[@]}"
+    fi
+    agmsg_install_op_require || return 1
+    if [ "${#rels[@]}" -gt 0 ]; then
+      if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpf - ); then
+        AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + ${#rels[@]}))
+      else
+        # tar failed: copy them one by one, as the loop below does
+        linked+=("${rels[@]}")
+      fi
+    fi
+    if [ "${#linked[@]}" -gt 0 ]; then
+      for rel in "${linked[@]}"; do
+        agmsg_install_op_require || return 1
+        cp -p "$dest/$rel" "$trash_root/$rel"
+        agmsg_install_op_require || return 1
+        n=$((n + 1))
+      done
+    fi
+    agmsg_install_op_require || return 1
+    AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + n))
+    return 0
+  fi
+  for rel in "${names[@]}"; do
     cmp -s "$src/$rel" "$dest/$rel" && continue
     agmsg_install_op_require || return 1
     mkdir -p "$(dirname "$trash_root/$rel")"
@@ -1139,7 +1217,7 @@ agmsg_stage_overwrite_backups() {
     cp -p "$dest/$rel" "$trash_root/$rel"
     agmsg_install_op_require || return 1
     AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + 1))
-  done < <(cd "$src" && find . -type f -print0)
+  done
 }
 
 # After `cp -R`: move any file under $dest that $src does not ship into

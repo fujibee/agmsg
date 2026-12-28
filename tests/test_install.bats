@@ -3416,6 +3416,127 @@ EOF
   [ "$(cat "$trash/hook-on.sh")" = "gen-2 leftover" ]
 }
 
+# The backup of changed scripts/ files takes two cksum lists and one tar pipe, not a
+# cmp for every shipped file and a mkdir and cp for each changed one: on Windows
+# those ~500 process starts paused agmsg for about ten minutes per update.
+# <mode>: "" = cksum works; "no-cksum" = cksum fails; "bad-cksum" = cksum prints a
+# format this does not know. In the last two the file-by-file way runs.
+_backup_shims() {   # <bin> <log> <mode>
+  local bin="$1" log="$2" mode="$3" t real
+  mkdir -p "$bin"; : > "$log"
+  for t in cmp cksum tar; do
+    real="$(command -v "$t")"
+    if [ "$t" = cksum ] && [ "$mode" = no-cksum ]; then
+      printf '#!/bin/sh\necho %s >> "%s"\nexit 1\n' "$t" "$log" > "$bin/$t"
+    elif [ "$t" = cksum ] && [ "$mode" = bad-cksum ]; then
+      printf '#!/bin/sh\necho %s >> "%s"\nfor f in "$@"; do [ "$f" = -- ] || echo "SUM $f"; done\n' "$t" "$log" > "$bin/$t"
+    else
+      printf '#!/bin/sh\necho %s >> "%s"\nexec "%s" "$@"\n' "$t" "$log" "$real" > "$bin/$t"
+    fi
+    chmod +x "$bin/$t"
+  done
+}
+
+_backup_starts_case() {
+  local mode="$1" bin="$BATS_TEST_TMPDIR/count-bin" log="$BATS_TEST_TMPDIR/starts.log"
+  _restore_install
+  _backup_shims "$bin" "$log" "$mode"
+  printf '\n# local edit one\n' >> "$SK/scripts/send.sh"
+  printf '\n# local edit two\n' >> "$SK/scripts/lib/storage.sh"
+  cp "$SK/scripts/send.sh" "$BATS_TEST_TMPDIR/send.before"
+  cp "$SK/scripts/lib/storage.sh" "$BATS_TEST_TMPDIR/storage.before"
+  HOME="$FAKE_HOME" PATH="$bin:$PATH" run bash "$REPO_ROOT/install.sh" --update
+  [ "$status" -eq 0 ]
+  # both edits are backed up with what was really there, at their own paths, and nothing else is
+  cmp -s "$SK/.trash/send.sh" "$BATS_TEST_TMPDIR/send.before"
+  cmp -s "$SK/.trash/lib/storage.sh" "$BATS_TEST_TMPDIR/storage.before"
+  [ "$(cd "$SK/.trash" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" = "./lib/storage.sh ./send.sh " ]
+  printf '%s\n' "$output" | grep -q '2 file(s) backed up to .trash/'
+}
+
+# The backup function alone, taken out of install.sh, for runs against trees made here.
+_backup_fns() {
+  local fns="$BATS_TEST_TMPDIR/fns.sh"
+  awk '/^agmsg_scripts_rel_is_safe\(\)/,/^}/' "$REPO_ROOT/install.sh" > "$fns"
+  awk '/^agmsg_stage_overwrite_backups\(\)/,/^}/' "$REPO_ROOT/install.sh" >> "$fns"
+  printf '%s' "$fns"
+}
+
+@test "install --update: changed scripts/ files are found with two cksum lists, not a cmp per shipped file" {
+  _backup_starts_case ""
+  [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/starts.log")" -eq 0 ]
+  [ "$(grep -c '^cksum$' "$BATS_TEST_TMPDIR/starts.log")" -eq 2 ]
+}
+
+@test "install --update: when cksum fails, the changed files are still backed up one by one, as before" {
+  _backup_starts_case no-cksum
+  [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/starts.log")" -gt 50 ]
+}
+
+@test "install --update: when cksum prints a format this does not know, the changed files are still backed up one by one" {
+  _backup_starts_case bad-cksum
+  [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/starts.log")" -gt 50 ]
+}
+
+# Install paths with a space, a backslash and a non-ASCII user name: the fast way
+# backs up the same files with the same contents as the file-by-file way, over the
+# whole shipped scripts tree with 58 local edits. (GNU diff 3.10 quotes such a path,
+# which is what made an earlier diff-based version of this miss every file.)
+@test "agmsg_stage_overwrite_backups: a path with a space, a backslash and a non-ASCII name backs up what the file-by-file way does" {
+  local fns base n=0 f mode
+  fns="$(_backup_fns)"
+  base="$BATS_TEST_TMPDIR/Taro Yamada/ユーザー/back\\slash"
+  for mode in fast slow; do
+    mkdir -p "$base/$mode"
+    cp -R "$REPO_ROOT/scripts" "$base/$mode/installed"
+    n=0
+    while IFS= read -r f; do
+      printf '\n# local edit\n' >> "$f"; n=$((n + 1)); [ "$n" -ge 58 ] && break
+    done < <(find "$base/$mode/installed" -type f -name '*.sh' | LC_ALL=C sort)
+  done
+  _backup_shims "$BATS_TEST_TMPDIR/bin-fast" "$BATS_TEST_TMPDIR/log-fast" ""
+  _backup_shims "$BATS_TEST_TMPDIR/bin-slow" "$BATS_TEST_TMPDIR/log-slow" no-cksum
+  for mode in fast slow; do
+    run env PATH="$BATS_TEST_TMPDIR/bin-$mode:$PATH" bash -c 'set -euo pipefail; agmsg_install_op_require() { return 0; }; . "$1"
+      AGMSG_TRASH_COUNT=0; agmsg_stage_overwrite_backups "$2" "$3/installed" "$3/trash"; echo "count=$AGMSG_TRASH_COUNT"' \
+      _ "$fns" "$REPO_ROOT/scripts" "$base/$mode"
+    [ "$status" -eq 0 ]
+    [ "$output" = "count=58" ]
+  done
+  [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/log-fast")" -eq 0 ]
+  [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/log-slow")" -gt 50 ]
+  [ "$(cd "$base/fast/trash" && find . -type f | wc -l | tr -d ' ')" -eq 58 ]
+  diff -r "$base/fast/trash" "$base/slow/trash"
+}
+
+@test "install --update: an installed file that is a symlink is backed up as the content it pointed at, readable on its own" {
+  _restore_install
+  local own="$BATS_TEST_TMPDIR/my-send.sh"
+  printf '%s\n' 'my own copy of send.sh, kept outside the install' > "$own"
+  rm -f "$SK/scripts/send.sh"
+  ln -s "$own" "$SK/scripts/send.sh"
+  # The update's copy then writes through the link and stops there (as before this change, so
+  # its exit status is not what this test is about); the backup is made before that copy.
+  HOME="$FAKE_HOME" run bash "$REPO_ROOT/install.sh" --update
+  [ -f "$SK/.trash/send.sh" ]
+  [ ! -L "$SK/.trash/send.sh" ]
+  [ "$(cat "$SK/.trash/send.sh")" = "my own copy of send.sh, kept outside the install" ]
+}
+
+@test "agmsg_stage_overwrite_backups: called directly under set -e, it backs up a changed file and skips an identical one" {
+  local fns t="$BATS_TEST_TMPDIR/trees"
+  fns="$(_backup_fns)"
+  mkdir -p "$t/src/lib" "$t/dest/lib" "$t/trash"
+  printf 'new\n' > "$t/src/lib/a.sh"; printf 'old\n' > "$t/dest/lib/a.sh"
+  printf 'same\n' > "$t/src/b.sh"; printf 'same\n' > "$t/dest/b.sh"
+  run bash -c 'set -euo pipefail; agmsg_install_op_require() { return 0; }; . "$1"
+    AGMSG_TRASH_COUNT=0; agmsg_stage_overwrite_backups "$2/src" "$2/dest" "$2/trash"; echo "count=$AGMSG_TRASH_COUNT"' _ "$fns" "$t"
+  [ "$status" -eq 0 ]
+  [ "$output" = "count=1" ]
+  [ "$(cat "$t/trash/lib/a.sh")" = old ]
+  [ ! -e "$t/trash/b.sh" ]
+}
+
 @test "uninstall: removes the Antigravity skill" {
   _restore_install --marker .gemini/config
   [ -d "$FAKE_HOME/.gemini/config/skills/agmsg" ]
