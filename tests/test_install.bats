@@ -2338,6 +2338,10 @@ EOF
 }
 
 @test "install on a Duet container: a backup from a newer agmsg stops the install after it is whole, saying so; nothing is restored" {
+  # The installed version must be a release number to be compared with the backup's. In a checkout
+  # whose commit has no release tag reachable (a CI clone), git describe gives only a commit id, so
+  # install from the VERSION file as a packaged install does.
+  export GIT_DIR="$BATS_TEST_TMPDIR/no-git"
   local oldhome="$BATS_TEST_TMPDIR/old"
   mkdir -p "$oldhome"
   _duet_install_env "$oldhome"

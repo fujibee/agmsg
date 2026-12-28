@@ -1819,7 +1819,11 @@ cmd_offer() {
       esac
       ;;
   esac
-  if ! desired="$(agmsg_sqlite_capture_ro "$INSTALL_DB" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
+  # No install.db at all means agmsgd was never turned on here: that is off, the same as a
+  # successfully read desired != on, not a read that failed (agmsg_agent_role_ready reads it the
+  # same way). Only a record that exists and cannot be read is "could not tell".
+  desired=""
+  if { [ -e "$INSTALL_DB" ] || [ -L "$INSTALL_DB" ]; } && ! desired="$(agmsg_sqlite_capture_ro "$INSTALL_DB" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
     echo "agmsgd=unavailable reason=could not tell whether agmsgd is turned on: $desired"
     return 0
   fi

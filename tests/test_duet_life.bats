@@ -115,7 +115,9 @@ _calls() { [ -f "$CALLS" ] && grep -c . "$CALLS" || echo 0; }
   rm -f "$CALLS" "$SD/run/duet-life-support"
   run bash "$SCRIPTS/inbox.sh" t1 alice
   [ "$status" -eq 0 ]
-  [ "$(_calls)" -eq 1 ]
+  # The per-turn life support starts it once, marked as an inner run. The stand-in writes no
+  # heartbeat, so the inbox's own readiness check may try one more start; that one is not inner.
+  [ "$(grep -c 'daemon start inner=1' "$CALLS")" -eq 1 ]
 }
 
 @test "actas-claim on Duet: a member registered at the old container's path is registered here too and claimed" {
