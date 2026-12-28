@@ -326,6 +326,8 @@ EOF
       ready)
         echo "AGMSG delivery: agmsgd delivers notices for this session; no Codex bridge is started. $gate_back" ;;
       stopped)
+        # Silent when this session start has just launched agmsgd itself (a failed start is told later).
+        [ "${AGMSG_AGMSGD_START_LAUNCHED:-0}" != 1 ] || return 0
         echo "AGMSG delivery: agmsgd is on for this project but is not running (${AGMSGD_REASON:-no reason recorded}), so notices are NOT delivered to this session and no Codex bridge is started. Start it with: $gate_cmd daemon start. $gate_back" ;;
       *)
         echo "AGMSG delivery: agmsgd is on for this project and no Codex bridge is started, but agmsgd's state could not be checked (${AGMSGD_REASON:-no reason recorded}), so delivery to this session is not confirmed. Check it with: $gate_cmd daemon status. $gate_back" ;;

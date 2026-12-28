@@ -1,0 +1,50 @@
+# Re-run the daily full run once when GitHub never gave a job a runner.
+#
+# macOS arm64 runners are short on capacity. The daily runs of 2026-12-02 and
+# 12-03 went red because one macOS job sat in the queue for about 30 minutes
+# and was then dropped with "The job was not acquired by Runner of type hosted
+# even after multiple attempts": no runner, no steps, no test ever ran. That
+# red says nothing about main, and on 12-03 the `daily full run result` job
+# was itself skipped, so nobody was told.
+#
+# This workflow runs after each daily `tests` run that ended "failure" (a run
+# that ended "cancelled" was cancelled on purpose and is left alone). The
+# decision is in .github/scripts/daily-rerun.sh: on the first attempt, a job
+# that GitHub dropped for want of a runner (no runner, no steps, and GitHub's
+# own "not acquired by Runner" annotation) gets the failed and cancelled jobs
+# re-run once; on a later attempt it is reported on the daily-failure issue.
+#
+# Cost: one ubuntu job per failed daily run, a few API calls, nothing on pull
+# requests or pushes.
+name: daily rerun
+
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+jobs:
+  rerun-unacquired:
+    name: re-run jobs that never got a runner
+    if: ${{ github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Re-run once, or report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: bash .github/scripts/daily-rerun.sh

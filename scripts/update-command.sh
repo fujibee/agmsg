@@ -11,8 +11,15 @@
 #                              features than a prerelease line (a cloud prerelease against a
 #                              stable release without the cloud parts).
 #
+#   update-command.sh --newer-only
+#                              as --newest, but prints a command only when npm really has a
+#                              newer version for this install (a stable install too: latest
+#                              must be newer than it); otherwise prints nothing and exits 3,
+#                              so a caller never reinstalls the version it already has.
+#
 # Prints one command line on stdout; with --newest and nothing newer it prints the repair
-# command and says so on stderr. One npm process with --newest on a prerelease; none otherwise.
+# command and says so on stderr. One npm process with --newest on a prerelease and with
+# --newer-only; none otherwise.
 set -u
 SCRIPT_DIR="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
 SKILL_DIR="${SCRIPT_DIR%/*}"
@@ -23,13 +30,14 @@ SKILL_DIR="${SCRIPT_DIR%/*}"
 
 case "${1:-}" in
   "") agmsg_update_command "$SKILL_DIR"; echo; exit 0 ;;
-  --newest) ;;
-  *) echo "usage: update-command.sh [--newest]" >&2; exit 2 ;;
+  --newest) newer_only=0 ;;
+  --newer-only) newer_only=1 ;;
+  *) echo "usage: update-command.sh [--newest|--newer-only]" >&2; exit 2 ;;
 esac
 
 repair="$(agmsg_update_command "$SKILL_DIR")"
 case "$repair" in
-  *agmsg@latest*) printf '%s\n' "$repair"; exit 0 ;;
+  *agmsg@latest*) [ "$newer_only" -eq 1 ] || { printf '%s\n' "$repair"; exit 0; } ;;
 esac
 current=""
 [ -f "$SKILL_DIR/VERSION" ] && IFS= read -r current < "$SKILL_DIR/VERSION"
@@ -42,6 +50,14 @@ current="${current%-dirty}"
 tags="$(npm view agmsg dist-tags --json --fetch-timeout=5000 --fetch-retries=0 2>/dev/null)" || tags=""
 _tag() { printf '%s\n' "$tags" | tr -d '\r' | sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1; }
 next="$(_tag next)"; latest="$(_tag latest)"
+case "$repair" in
+  *agmsg@latest*)
+    # --newer-only on a stable install: @latest only when it is newer than this one.
+    if [ -n "$latest" ] && agmsg_version_newer "$latest" "$current"; then
+      printf '%s\n' "$repair"; exit 0
+    fi
+    exit 3 ;;
+esac
 if [ -n "$latest" ] && agmsg_version_newer "$latest" "$current" &&
    { [ -z "$next" ] || ! agmsg_version_newer "$next" "$latest"; }; then
   next="$latest"
@@ -49,6 +65,7 @@ fi
 if [ -n "$next" ] && agmsg_version_newer "$next" "$current"; then
   printf '%s\n' "${repair/agmsg@$current /agmsg@$next }"
 else
+  [ "$newer_only" -eq 0 ] || exit 3
   [ -n "$next" ] || echo "agmsg: could not read the newest prerelease from npm; this is the command for the version installed now." >&2
   [ -z "$next" ] || echo "agmsg: $current is the newest on its line." >&2
   printf '%s\n' "$repair"

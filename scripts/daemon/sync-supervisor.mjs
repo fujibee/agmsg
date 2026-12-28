@@ -46,12 +46,12 @@
 // capability URL: only team names, states, pids and timestamps are written.
 
 import { execFileSync, spawn as nodeSpawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { logLine } from "./log.mjs";
-import { defaultCmdline, EXIT_SYNC_HELD, isEngineCommand, readEngineLock } from "../internal/engine-lock.mjs";
+import { defaultCmdline, defaultProcessFacts, EXIT_SYNC_HELD, isEngineCommand, readEngineLock, releaseEngineLock, splitCommandLine } from "../internal/engine-lock.mjs";
 
 // Same value as EXIT_SYNC_CONFIG_MISSING in internal/remote-sync.mjs (the engine is
 // not imported here: it is a program, not a module of the daemon).
@@ -65,6 +65,10 @@ export const HELD_RETRY_MS = 30_000;
 export const LOCK_RETRY_MS = 5_000;
 export const UNLOCK_RETRY_MS = 5 * 60_000;
 export const SAY_AGAIN_MS = 30 * 60_000;
+// After the last open wait for a fetch-mode team ends, its engine runs this much longer, so a wait
+// that opens right after reuses the running child instead of starting a second one.
+export const DEMAND_GRACE_MS = 30_000;
+export const WAIT_ENGINE_INTERVAL_S = 15;
 // A team that syncs on demand gets one round trip per tick, and one when agmsgd
 // starts. Not the 5 s poll: a round trip is a whole `once` child (no idle skip,
 // about fifty processes when it prepares a push), where the resident engine
@@ -92,6 +96,10 @@ export function fetchIntervalMs(installRoot) {
 // The round trip ends itself at --bound; this is the supervisor's own backstop.
 export const FETCH_BOUND_S = 120;
 export const FETCH_KILL_MS = 150_000;
+// How long agmsgd, when it starts, leaves a team to the user's own enabled systemd unit before it
+// takes the team itself: long enough for a unit started at login to bring its engine up.
+export const UNIT_WAIT_MS = 60_000;
+export const UNIT_POLL_MS = 5_000;
 const STATE_REFRESH_MS = 60_000;
 
 const SAFE_TEAM = /^[^/\\\0]{1,128}$/u;
@@ -127,6 +135,22 @@ export function syncsOnDemand(installRoot, team) {
   } catch { return false; }
 }
 
+// agmsgd is "up and serving" a team when the state file it keeps for that team was written
+// lately by a live supervisor. A stopped, crashed or turned-off agmsgd leaves no such file
+// that stays fresh, so nothing here depends on how it was turned off.
+const SERVING_FRESH_MS = 150_000;   // the supervisor rewrites a state file at least every 60 s
+export function supervisorServesTeam(installRoot, team, now = Date.now()) {
+  let state;
+  try { state = JSON.parse(readFileSync(supervisorStatePath(installRoot, team), "utf8")); } catch { return false; }
+  if (!state || !Number.isInteger(state.supervisor_pid)) return false;
+  try { process.kill(state.supervisor_pid, 0); } catch (error) { if (error?.code !== "EPERM") return false; }
+  // A team agmsgd holds back (stopped on request) or leaves to an engine the user started is not
+  // being served: an engine started by hand for it is the user's, and runs.
+  if (state.state === "held" || state.state === "held_elsewhere" || state.state === "waiting_for_unit") return false;
+  const at = Date.parse(state.updated_at);
+  return Number.isFinite(at) && now - at <= SERVING_FRESH_MS;
+}
+
 // The teams that are connected: a team config with a binding that has an endpoint
 // and was not disconnected. The engine validates the binding itself; this only
 // decides which teams to start one for.
@@ -146,6 +170,80 @@ export function listConnectedTeams(installRoot, mode = "engine") {
     } catch { /* not a team, or not connected */ }
   }
   return teams.sort();
+}
+
+// Whether a command line (arguments joined by single spaces) runs the engine of the install at
+// one of `roots` for exactly `team`. The engine entry point (scripts/internal/remote-sync.mjs or
+// scripts/remote-sync.sh, as a whole word) must be what runs: the first word, or the word after a
+// node/bash/sh launcher (optionally through env). Its next word must be `run`, and `--team <team>`
+// (or `--team=<team>`) must follow as whole words. A path that is only an argument of another
+// program does not count. Text only, so the entry point may contain a space.
+export function commandRunsEngineOf(command, roots, team) {
+  const padded = ` ${command} `;
+  for (const root of roots) {
+    for (const script of [join(root, "scripts", "internal", "remote-sync.mjs"), join(root, "scripts", "remote-sync.sh")]) {
+      const marker = ` ${script} run `;
+      const at = padded.indexOf(marker);
+      if (at < 0) continue;
+      const words = padded.slice(0, at).split(" ").filter(Boolean).map((word) => word.split("/").pop());
+      let launcher = false, ok = true;
+      for (const word of words) {
+        if (word === "env" && !launcher) continue;
+        if (["node", "nodejs", "bash", "sh"].includes(word) && !launcher) { launcher = true; continue; }
+        ok = false;
+      }
+      if (!ok) continue;
+      const rest = padded.slice(at + marker.length - " run ".length);
+      if (rest.includes(` --team ${team} `) || rest.includes(` --team=${team} `)) return true;
+    }
+  }
+  return false;
+}
+
+function installRoots(installRoot) {
+  const roots = [installRoot];
+  try { const real = realpathSync(installRoot); if (real !== installRoot) roots.push(real); } catch { /* the given path only */ }
+  return roots;
+}
+
+// On Windows: whether a command line is this install's engine for this team as agmsgd starts it
+// there (node.exe, this install's remote-sync.mjs, run, --team <team>). Paths compare without case
+// and with either separator, as Windows treats them.
+export function windowsRunsEngineOf(command, roots, team) {
+  if (command === "" || !isEngineCommand(command, team)) return false;
+  const words = splitCommandLine(command);
+  if (words.length < 2 || !/(^|[\\/])node(\.exe)?$/iu.test(words[0])) return false;
+  const norm = (value) => value.replace(/\//gu, "\\").toLowerCase();
+  return roots.some((root) => norm(join(root, "scripts", "internal", "remote-sync.mjs")) === norm(words[1]));
+}
+
+// Whether the user enabled their own systemd user unit for this team's engine, and that unit runs
+// this install's engine for this team. Files only (the unit directory, its *.wants links, the
+// unit file): no process is started. Read from the unit file's own ExecStart= lines (with %h
+// expanded); a unit that
+// names the engine only through a drop-in, an EnvironmentFile or a wrapper script is not
+// recognised, and agmsgd then runs the team as it would without a unit. False wherever there is
+// no such directory (macOS, Windows).
+export function enabledUserUnitOf(installRoot, team, env = process.env) {
+  const base = env.XDG_CONFIG_HOME || (env.HOME ? join(env.HOME, ".config") : "");
+  if (!base) return null;
+  const dir = join(base, "systemd", "user");
+  const unit = `agmsg-remote-sync-${team}.service`;
+  let names;
+  try { names = readdirSync(dir); } catch { return null; }
+  if (!names.some((name) => name.endsWith(".wants") && existsSync(join(dir, name, unit)))) return null;
+  let text = "";
+  try { text = readFileSync(join(dir, unit), "utf8"); } catch { return null; }
+  const roots = installRoots(installRoot);
+  // %h (the user's home) is expanded as systemd does for a user unit, and %% is a %; other
+  // specifiers are not expanded, so a line that needs them is not recognised.
+  const home = env.HOME ?? "";
+  const expand = (value) => value.replace(/%[%h]/gu, (spec) => (spec === "%h" ? home : "%"));
+  for (const line of text.split(/\r?\n/u)) {
+    const match = /^\s*ExecStart\s*=\s*[-@:+!]*(.*)$/u.exec(line);
+    if (match && commandRunsEngineOf(expand(match[1].trim()), roots, team)) return unit;
+  }
+  return null;
 }
 
 function readJson(path) {
@@ -239,6 +337,9 @@ export function createSyncSupervisor({
   spawnProcess = nodeSpawn,
   isAlive = defaultIsAlive,
   cmdlineOf = defaultCmdline,
+  signalProcess = (pid, signal) => process.kill(pid, signal),
+  processFactsOf = defaultProcessFacts,
+  platform = process.platform,
   log = message => logLine(installRoot, message),
   listTeams = () => listConnectedTeams(installRoot),
   listFetchTeams = () => listConnectedTeams(installRoot, "fetch"),
@@ -249,7 +350,7 @@ export function createSyncSupervisor({
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { FETCH_KILL_MS, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, ...limits };
+  const L = { FACTS_RETRY_MS: 30_000, DEMAND_GRACE_MS, FETCH_KILL_MS, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, UNIT_WAIT_MS, UNIT_POLL_MS, ...limits };
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
@@ -316,13 +417,41 @@ export function createSyncSupervisor({
     return out;
   }
 
-  function childEnv(team) {
+  // On Windows the engine is started as node itself, not through bash remote-sync.sh: there bash's
+  // exec starts node as a separate process, so agmsgd's child would not be the engine and a stop
+  // could not end it for certain. This gives the engine what remote-sync.sh gives it before its
+  // exec (the node it runs on, the storage, trust, driver and cipher paths, the CA bridge); macOS
+  // and Linux keep starting it through remote-sync.sh, whose exec replaces the bash.
+  function engineCommand(team, childEnvironment, extraArgs = []) {
+    const script = join(scriptsDir, "internal", "remote-sync.mjs");
+    if (platform !== "win32") return { command: "bash", args: [join(scriptsDir, "remote-sync.sh"), "run", "--team", team, ...extraArgs], env: childEnvironment };
+    const nodeBin = env.AGMSG_NODE || env.AGMSG_CODEX_NODE || process.execPath;
+    const out = { ...childEnvironment };
+    out.SKILL_DIR = installRoot;
+    out.AGMSG_SYNC_STORAGE_DIR = env.AGMSG_STORAGE_PATH ? env.AGMSG_STORAGE_PATH.replace(/[\\/]$/u, "") : join(installRoot, "db");
+    out.AGMSG_SYNC_TRUST_DIR = env.AGMSG_SYNC_TRUST_DIR || join(env.AGMSG_SYNC_CONNECTION_DIR || installRoot, "run", "remote-trust");
+    out.AGMSG_SYNC_DRIVER = join(scriptsDir, "internal", "storage-sync-driver.sh");
+    out.AGMSG_SYNC_NODE_BIN = nodeBin;
+    out.AGMSG_SYNC_CIPHER_HELPER = join(scriptsDir, "internal", "sync-cipher.mjs");
+    if (out.NODE_EXTRA_CA_CERTS === undefined && out.CURL_CA_BUNDLE) out.NODE_EXTRA_CA_CERTS = out.CURL_CA_BUNDLE;
+    return { command: nodeBin, args: [script, "run", "--team", team, ...extraArgs], env: out };
+  }
+
+  function childEnv(team, engineId = null) {
     const out = {};
     for (const [key, value] of Object.entries(env)) if (!SECRET_ENV.test(key) && value !== undefined) out[key] = value;
     const ca = recordedCa(team);
     if (out.CURL_CA_BUNDLE === undefined && ca.curl) out.CURL_CA_BUNDLE = ca.curl;
     if (out.NODE_EXTRA_CA_CERTS === undefined && ca.node) out.NODE_EXTRA_CA_CERTS = ca.node;
     out.AGMSG_SYNC_SUPERVISED = "agmsgd";
+    // Names this one engine process in the stamp it writes, so a round can be told from one written
+    // by anything else that shares the stamp file (a direct once or fetch run, an earlier engine).
+    delete out.AGMSG_SYNC_ENGINE_ID;
+    if (engineId !== null) out.AGMSG_SYNC_ENGINE_ID = engineId;
+    // An engine run only because a wait is open on an on-demand team keeps the read-state round to
+    // once a minute while idle: the freshness of the fetch tick it replaces, without a driver
+    // process every few seconds. An engine-mode team's engine is not asked to.
+    if (syncsOnDemand(installRoot, team)) out.AGMSG_SYNC_READ_STATE_IDLE_MS = "1"; // a flag; the one-minute bound is the idle safety net
     // Named in the engine's lifetime lock, so a later agmsgd can tell its own previous child.
     out.AGMSG_SYNC_SUPERVISED_BY = `${process.pid}:${startedAtMs}`;
     return out;
@@ -336,17 +465,20 @@ export function createSyncSupervisor({
 
   // The engine a previous agmsgd started: its lifetime lock names a supervisor other than
   // this one that is no longer running, and the engine itself is alive and is this team's.
-  function previousChild(team) {
+  function leftEngine(team) {
     const record = readEngineLock(runDir, team);
     const by = record?.supervisor;
     if (!record || !by || !Number.isInteger(by.pid) || by.pid === process.pid) return null;
     if (!Number.isInteger(record.pid) || record.pid <= 1 || record.pid === process.pid) return null;
     if (isAlive(by.pid)) return null;
     if (!isAlive(record.pid)) return null;
-    // One command-line read, and only a readable one that is this team's engine counts: an
-    // engine that cannot be identified is not ended.
-    const command = cmdlineOf(record.pid);
-    return command !== "" && isEngineCommand(command, team) ? record.pid : null;
+    return { pid: record.pid, record };
+  }
+  // Off Windows: only one whose command line is this team's engine counts; one that cannot be
+  // read is not ended.
+  function previousChild(team) {
+    const left = leftEngine(team);
+    return left !== null && besideIdentity(left.pid, team) === "ours" ? left.pid : null;
   }
 
   // Ends that engine: asked once, killed when the grace has passed, and the team is tried
@@ -355,12 +487,61 @@ export function createSyncSupervisor({
     const t = now();
     if (entry.reclaim?.pid !== pid) {
       entry.reclaim = { pid, killAt: t + L.KILL_GRACE_MS };
-      try { process.kill(pid, "SIGTERM"); } catch { /* gone */ }
+      try { signalProcess(pid, "SIGTERM"); } catch { /* gone */ }
     } else if (t >= entry.reclaim.killAt) {
-      try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      try { signalProcess(pid, "SIGKILL"); } catch { /* gone */ }
     }
     entry.nextRetryAt = t + 1_000;
     setState(entry, "starting", `ending the engine (pid ${pid}) that a previous agmsgd started`);
+  }
+
+  // On Windows the same, but each signal waits for proof (proveAndSignal below) and is sent when
+  // the proof arrives. True when the start stops here for now; false when it goes on: the lock's
+  // pid is gone or changed, or it is provably not an agmsg engine, and then its stale lock is
+  // removed so it does not hold the team for ever.
+  function reclaimOnWindows(entry, team) {
+    const left = leftEngine(team);
+    if (left === null) return false;
+    const { pid, record } = left;
+    const t = now();
+    const ending = `ending the engine (pid ${pid}) that a previous agmsgd started`;
+    const asked = entry.reclaim?.pid === pid ? entry.reclaim : null;
+    if (asked && t < asked.killAt) { entry.nextRetryAt = t + 1_000; setState(entry, "starting", ending); return true; }
+    const signal = asked ? "SIGKILL" : "SIGTERM";
+    const outcome = proveAndSignal(pid, team, record, signal);
+    if (outcome === "pending") {
+      entry.nextRetryAt = t + 1_000;
+      setState(entry, "starting", `checking whether pid ${pid}, which the team's lock names, is the engine a previous agmsgd started`);
+      return true;
+    }
+    if (outcome === "proven") {
+      entry.reclaim = { pid, killAt: t + L.KILL_GRACE_MS };
+      entry.nextRetryAt = t + 1_000;
+      setState(entry, "starting", ending);
+      return true;
+    }
+    if (outcome === "unknown") {
+      entry.nextRetryAt = t + L.FACTS_RETRY_MS;
+      setState(entry, "starting", `the team's lock names pid ${pid}, which a previous agmsgd started, and it could not be checked; it is not ended and no second engine is started; checked again in ${Math.round(L.FACTS_RETRY_MS / 1000)}s. If it is an agmsg engine, end it with: taskkill /PID ${pid} /F`);
+      return true;
+    }
+    if (outcome === "other") {
+      releaseEngineLock({ runDir, team, token: record.token });
+      log(`sync ${team}: the lifetime lock named pid ${pid}, which is no longer an agmsg engine; the stale lock was removed and nothing was signalled`);
+    }
+    return false;
+  }
+
+  // An engine that holds the team's lifetime lock without naming a supervisor (a user's unit,
+  // which writes no pidfile): alive and this team's engine. One file read and, only when a record
+  // names a live pid, one command-line read.
+  function unitEngine(team) {
+    const record = readEngineLock(runDir, team);
+    if (!record || record.supervisor || !Number.isInteger(record.pid) || record.pid <= 1 || record.pid === process.pid) return null;
+    if (!isAlive(record.pid)) return null;
+    // This install's engine for this team, not a reused pid or another install's engine.
+    const command = cmdlineOf(record.pid);
+    return command !== "" && commandRunsEngineOf(command, installRoots(installRoot), team) ? record.pid : null;
   }
 
   // A live engine for this team that is not ours.
@@ -416,20 +597,36 @@ export function createSyncSupervisor({
     // The wait for the lock can be long: whatever was true when this start began
     // (running, agmsgd mode, the team connected) is asked again now, and once the
     // daemon is stopping nothing is ever started.
-    if (stopping || readMode() !== "agmsgd" || !listTeams().includes(team)) return;
+    if (stopping || readMode() !== "agmsgd" || !engineWanted(team)) return;
     // An engine the previous agmsgd started and left behind (it was killed, or crashed, with
     // its child running) is that agmsgd's to end, so it is ended here: only when the lifetime
     // lock names a supervisor that is gone, and never an engine that does not name one.
-    const previous = previousChild(team);
-    if (previous !== null) {
-      reclaim(entry, previous);
-      return;
+    if (platform === "win32") {
+      if (reclaimOnWindows(entry, team)) return;
+    } else {
+      const previous = previousChild(team);
+      if (previous !== null) {
+        reclaim(entry, previous);
+        return;
+      }
     }
-    const holder = heldElsewhere(team, entry);
+    const holder = heldElsewhere(team, entry) ?? unitEngine(team);
     if (holder !== null) {
       entry.nextRetryAt = now() + L.HELD_RETRY_MS;
       setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd`);
       return;
+    }
+    // The user's own enabled unit runs this team: right after agmsgd starts (at login both start
+    // at once) the unit is given time to bring its engine up, and agmsgd takes the team only if
+    // it has not. Taking it is said, so sync is never left down without a word.
+    const unit = enabledUserUnitOf(installRoot, team, env);
+    if (unit !== null) {
+      if (now() - startedAtMs < L.UNIT_WAIT_MS) {
+        entry.nextRetryAt = now() + L.UNIT_POLL_MS;
+        setState(entry, "waiting_for_unit", `your systemd unit ${unit} is enabled; agmsgd leaves the team to it and takes it only if its engine is not up within ${Math.round(L.UNIT_WAIT_MS / 1000)} s`);
+        return;
+      }
+      if (entry.state === "waiting_for_unit") log(`sync: ${team}: your systemd unit ${unit} did not bring up its engine within ${Math.round(L.UNIT_WAIT_MS / 1000)} s; agmsgd runs the team so messages keep moving (see: systemctl --user status ${unit})`);
     }
     let fd;
     try {
@@ -443,9 +640,13 @@ export function createSyncSupervisor({
     }
     let child;
     try {
-      child = spawnProcess("bash", [join(scriptsDir, "remote-sync.sh"), "run", "--team", team], {
-        env: childEnv(team), stdio: ["ignore", fd, fd], windowsHide: true,
-      });
+      // An engine run only for a wait on an on-demand team cycles every WAIT_ENGINE_INTERVAL_S: the
+      // wait itself looks every 15 s, and a faster idle cycle costs a driver process each time.
+      const engineId = randomBytes(8).toString("hex");
+      entry.engineId = engineId;
+      const extraArgs = syncsOnDemand(installRoot, team) ? ["--interval", String(WAIT_ENGINE_INTERVAL_S)] : [];
+      const start = engineCommand(team, childEnv(team, engineId), extraArgs);
+      child = spawnProcess(start.command, start.args, { env: start.env, stdio: ["ignore", fd, fd], windowsHide: true });
     } catch (error) {
       try { closeSync(fd); } catch { /* ignore */ }
       failStart(entry, `could not start (${error.code ?? error.message})`);
@@ -489,6 +690,16 @@ export function createSyncSupervisor({
 
   function onExit(entry, child, code, signal) {
     if (entry.child !== child) return;
+    // A wrapper that ended on its own (not asked to) may leave its engine running too: it is found
+    // the same way and ended before the team is restarted or reported.
+    if (!entry.childGone) trackBeside(entry, now() + L.KILL_GRACE_MS);
+    if (!entry.childGone && besideRunning(entry)) {
+      entry.childGone = { child, code, signal };
+      // At agmsgd's own stop the reason already says the engine is left and how to end it.
+      if (!stopping) setState(entry, "stopping", `waiting for the engine (pid ${entry.beside.pid}) this agmsgd started to end`);
+      return;
+    }
+    entry.childGone = null; entry.beside = null;
     entry.child = null;
     const pid = entry.pid; entry.pid = null;
     if (pid !== null && ownedPidfileHolder(entry.team) === pid) { try { unlinkSync(pidfileOf(entry.team)); } catch { /* gone */ } }
@@ -515,6 +726,102 @@ export function createSyncSupervisor({
     setState(entry, "backoff", `the engine ended (${signal ? `signal ${signal}` : `exit ${code}`}); again in ${Math.round(delay / 1000)}s`);
   }
 
+  // The engine this agmsgd started for the team when it is not the child itself: on Windows the
+  // child is the bash wrapper and its exec starts node as a separate process, so ending the child
+  // alone would leave the engine running. It is tracked when the team's lifetime lock names this
+  // agmsgd (its pid and start time) and that pid is alive: one file read and one liveness check.
+  function ownedBeside(entry) {
+    const record = readEngineLock(runDir, entry.team);
+    const by = record?.supervisor;
+    if (!by || by.pid !== process.pid || by.started_at !== new Date(startedAtMs).toISOString()) return null;
+    const pid = record.pid;
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === entry.pid) return null;
+    return isAlive(pid) ? pid : null;
+  }
+
+  // On Windows a process agmsgd does not hold as its child is signalled only once it is proven to be
+  // the engine the team's lock records: this install's engine command line for this team, and a
+  // creation time no later than the record's started_at (a pid reused after that engine ended was
+  // created after it). The query is made for each signal, SIGKILL included, and the signal is sent
+  // as soon as its answer arrives, after checking again that the pid is alive and the lock still
+  // holds the same record; no answer is reused for another signal. Not proven = not signalled.
+  // Outcomes: "pending" (query under way), "proven" (signal sent), "other" (no engine of this team: a
+  // reused pid), "gone" (the pid ended or the lock changed), "unknown" (it could not be read, its
+  // launcher or path does not match this install, or its creation time does not fit). The proof is
+  // what the query saw: an engine that ends by itself and whose pid goes to another process within
+  // the seconds the query takes is not seen; the recheck before the signal covers the rest. One query at a time for all of agmsgd; one that could not answer is
+  // not repeated for that pid for FACTS_RETRY_MS. Callers check liveness first, so a pid that is gone
+  // costs no process.
+  let factsBusy = false;
+  const proofs = new Map();
+  function proveAndSignal(pid, team, record, signal) {
+    const known = proofs.get(pid);
+    if (known?.pending) return "pending";
+    if (known && known.token === record?.token) {
+      if (known.outcome === "unknown" && now() - known.at < L.FACTS_RETRY_MS) return "unknown";
+      if (known.outcome !== "unknown" && (known.outcome !== "proven" || known.signal === signal)) { proofs.delete(pid); return known.outcome; }
+    }
+    if (factsBusy) return "pending";
+    factsBusy = true;
+    proofs.set(pid, { pending: true });
+    const settle = (outcome) => { factsBusy = false; proofs.set(pid, { outcome, at: now(), token: record?.token, signal }); };
+    Promise.resolve().then(() => processFactsOf(pid)).then((facts) => {
+      const startedAt = Date.parse(record?.started_at ?? "");
+      if (!facts || !Number.isFinite(startedAt)) { settle("unknown"); return; }
+      // Only a command line that is no engine of this team at all makes the lock stale. One shaped
+      // like it whose launcher or install path does not match (a node binary under another name, a
+      // path the install roots do not cover) may still be that engine: unknown, never stale.
+      if (!isEngineCommand(facts.command, team)) { settle("other"); return; }
+      if (!windowsRunsEngineOf(facts.command, installRoots(installRoot), team) || facts.startMs > startedAt) { settle("unknown"); return; }
+      if (!isAlive(pid) || readEngineLock(runDir, team)?.token !== record.token) { settle("gone"); return; }
+      try { signalProcess(pid, signal); } catch { /* gone */ }
+      settle("proven");
+    }, () => settle("unknown"));
+    return "pending";
+  }
+
+  // Off Windows, whether the pid the lock names is that engine: "ours", "other" or "unknown", from
+  // its command line.
+  function besideIdentity(pid, team) {
+    const command = cmdlineOf(pid);
+    if (command === "") return "unknown";
+    return isEngineCommand(command, team) ? "ours" : "other";
+  }
+
+  // Signalled only after a fresh check that the pid still is that engine (same lock, alive, and the
+  // identity above, or on Windows the proof): a reused pid is never signalled. One that cannot be
+  // checked stays unconfirmed: not signalled, and the team not reported stopped. One that is
+  // provably not the engine is dropped: the engine is gone and its pid was reused.
+  function signalBeside(entry, signal) {
+    const pid = entry.beside.pid;
+    if (!besideRunning(entry)) return;
+    if (platform === "win32") {
+      const outcome = proveAndSignal(pid, entry.team, readEngineLock(runDir, entry.team), signal);
+      if (outcome === "proven") entry.beside.unconfirmed = false;
+      else if (outcome === "other") entry.beside = null;
+      else if (outcome !== "gone") entry.beside.unconfirmed = true;
+      return;
+    }
+    const identity = besideIdentity(pid, entry.team);
+    if (identity === "ours") {
+      entry.beside.unconfirmed = false;
+      try { signalProcess(pid, signal); } catch { /* gone */ }
+    } else if (identity === "unknown") {
+      entry.beside.unconfirmed = true;
+    } else {
+      entry.beside = null;
+    }
+  }
+
+  // Starts tracking (and asks to end) the engine beside the child, once per child.
+  function trackBeside(entry, killAt) {
+    if (entry.beside) return;
+    const pid = ownedBeside(entry);
+    if (pid === null) return;
+    entry.beside = { pid, killAt, killed: false, unconfirmed: false };
+    signalBeside(entry, "SIGTERM");
+  }
+
   // Asks the engine to end, once: the deadline for a kill is set by the first request
   // and never moved by a later one, so an engine that ignores SIGTERM is killed.
   function terminate(entry) {
@@ -523,6 +830,28 @@ export function createSyncSupervisor({
     entry.stopRequested = true;
     try { entry.child.kill("SIGTERM"); } catch { /* already gone */ }
     entry.killAt = now() + L.KILL_GRACE_MS;
+    trackBeside(entry, entry.killAt);
+  }
+
+  // Whether the engine beside the child may still be running: its lock still names it and the
+  // pid is alive. Cautious on purpose: while this is true the team is not reported stopped.
+  function besideRunning(entry) {
+    const pid = entry.beside?.pid;
+    if (pid === undefined) return false;
+    return readEngineLock(runDir, entry.team)?.pid === pid && isAlive(pid);
+  }
+
+  // The child ended while the engine beside it may still run: its exit is taken in only once that
+  // engine is gone, so the pidfile, the state and a restart all wait for it.
+  function settleBeside(entry) {
+    if (!entry.childGone) return;
+    if (besideRunning(entry)) {
+      if (entry.beside.unconfirmed) setState(entry, "stopping", `the engine (pid ${entry.beside.pid}) this agmsgd started may still run and could not be checked (its command line cannot be read); not signalled and not reported stopped. If that process is not an agmsg engine or should end, end it (on Windows: taskkill /PID ${entry.beside.pid} /F); agmsgd continues by itself once it is gone`);
+      return;
+    }
+    const { child, code, signal } = entry.childGone;
+    entry.childGone = null; entry.beside = null;
+    onExit(entry, child, code, signal);
   }
 
   // Runs whatever mode or team list says: an engine that was asked to end and has
@@ -534,7 +863,68 @@ export function createSyncSupervisor({
         try { entry.child.kill("SIGKILL"); } catch { /* gone */ }
         entry.killAt = null;
       }
+      if (entry.beside && !entry.beside.killed && t >= entry.beside.killAt) { entry.beside.killed = true; signalBeside(entry, "SIGKILL"); }
+      // One that could not be checked is checked again on each poll, so a stop never waits for ever
+      // on a read that failed once.
+      else if (entry.beside?.killed && entry.beside.unconfirmed) signalBeside(entry, "SIGKILL");
+      settleBeside(entry);
     }
+  }
+
+  // ---- a wait on a server-bound fetch-mode team: the engine runs for as long as a wait is open ----
+  // While a wait is open for such a team the team's resident engine runs INSTEAD of the per-tick
+  // fetch child (never both: the engine starts only after a running fetch child has ended, and a
+  // fetch child starts only after the engine child has ended). When the last wait ends the engine
+  // keeps running for DEMAND_GRACE_MS, then it is stopped and the plain fetch ticks resume.
+  const demand = new Map(); // team -> { count, graceUntil }
+
+  function holdEngine(team) {
+    let d = demand.get(team);
+    if (!d) { d = { count: 0, graceUntil: null }; demand.set(team, d); }
+    d.count += 1; d.graceUntil = null;
+    let released = false;
+    return function release() {
+      if (released) return;
+      released = true;
+      d.count -= 1;
+      if (d.count <= 0) { d.count = 0; d.graceUntil = now() + L.DEMAND_GRACE_MS; }
+    };
+  }
+
+  function demanded() {
+    const out = new Set();
+    for (const [team, d] of demand) {
+      if (d.count > 0 || (d.graceUntil !== null && now() < d.graceUntil)) out.add(team);
+      else demand.delete(team);
+    }
+    return out;
+  }
+
+  // Engine teams to tick: the ones whose mode is engine, plus fetch-mode teams a wait is holding.
+  function engineWanted(team) {
+    return listTeams().includes(team) || (demanded().has(team) && listFetchTeams().includes(team));
+  }
+
+  // Did a pull round that BEGAN at or after sinceMs complete successfully on THIS engine process?
+  // The evidence is the stamp the engine already writes after each completed cycle (last_success_at,
+  // and last_duration_ms, so the cycle's start is the difference). A running engine, a heartbeat, an
+  // empty store, a stamp from an earlier engine process or a round that began before the question do
+  // not count. Nothing is started to answer this: one small file read.
+  function roundSince(team, sinceMs) {
+    const entry = teams.get(team);
+    if (!entry || !entry.child || entry.state !== "running") return { ok: false, reason: "the sync engine is not running" };
+    const stamp = readJson(join(runDir, `remote-sync.${team}.cycles.json`));
+    const completed = Date.parse(stamp?.last_success_at ?? "");
+    const duration = stamp?.last_duration_ms;
+    if (!Number.isFinite(completed) || !Number.isFinite(duration)) return { ok: false, reason: "no completed sync round on record yet" };
+    // The stamp file is shared with every other writer (a direct once or fetch run, an earlier
+    // engine): only a round this engine process wrote itself counts.
+    if (!entry.engineId || stamp?.engine_id !== entry.engineId) return { ok: false, reason: "the last completed round was not written by this engine process" };
+    if (completed < (entry.startedAt ?? 0)) return { ok: false, reason: "the last completed round is from an earlier engine process" };
+    // When this engine's last round began: what a cached answer can honestly say it was checked as of.
+    const began = iso(completed - duration);
+    if (completed - duration < sinceMs) return { ok: false, reason: "the last completed round began before the question", last_began_at: began };
+    return { ok: true, completed_at: iso(completed), began_at: began };
   }
 
   async function tick(team) {
@@ -622,19 +1012,25 @@ export function createSyncSupervisor({
       }
       return;
     }
-    const wanted = new Set(listTeams());
+    const held = demanded();
+    const fetchTeams = listFetchTeams();
+    const wanted = new Set([...listTeams(), ...fetchTeams.filter(team => held.has(team))]);
     for (const [team, entry] of teams) {
       if (!wanted.has(team) && entry.child) terminate(entry);
     }
     for (const team of wanted) {
+      // A fetch round trip that is still running ends first: never the engine and a fetch child at once.
+      if (held.has(team) && fetches.get(team)?.child) { terminateFetch(fetches.get(team)); continue; }
       try { await tick(team); }
       catch (error) { log(`sync: ${team}: supervisor error: ${error.message}`); }
     }
-    const fetchWanted = new Set(listFetchTeams());
+    const fetchWanted = new Set(fetchTeams.filter(team => !wanted.has(team)));
     for (const [team, entry] of fetches) {
       if (!fetchWanted.has(team) && entry.child) terminateFetch(entry);
     }
     for (const team of fetchWanted) {
+      // The engine child of a team that just left demand ends first, then the fetch ticks resume.
+      if (teams.get(team)?.child) continue;
       try { await fetchTick(team); }
       catch (error) { log(`sync: ${team}: supervisor error: ${error.message}`); }
     }
@@ -662,12 +1058,20 @@ export function createSyncSupervisor({
       if (!stopping) setState(entry, "stopped", "stopped by agmsgd");
       return;
     }
-    // 0: done. 3: done, something is still queued for the next round trip. 75: a
-    // send or inbox is fetching right now. None of these is a failure.
-    if (code === 0 || code === 3 || code === 75) {
+    // 0: done. 3: done, something is still queued for the next round trip. 13:
+    // done, but a roster/read-position gap owed since unlock on an own-key team
+    // is still not confirmed closed (scripts/remote.sh cmd_fetch) -- the round
+    // trip itself delivered whatever is new, so this advances progress exactly
+    // like 0/3, not a failure; only the "nothing queued" claim it would make at
+    // 0 is replaced by naming what is still owed. 75: a send or inbox is
+    // fetching right now. None of these is a failure.
+    if (code === 0 || code === 3 || code === 13 || code === 75) {
       entry.failures = 0;
       if (code !== 75) entry.lastProgressAt = iso(now());
-      entry.state = "waiting"; entry.reason = code === 3 ? "something is still queued for the next round trip" : "";
+      entry.state = "waiting";
+      entry.reason = code === 3 ? "something is still queued for the next round trip"
+        : code === 13 ? "the roster and read position from before unlock are still owed"
+        : "";
       persist(entry, true);
       return;
     }
@@ -773,10 +1177,17 @@ export function createSyncSupervisor({
     stopping = true;
     for (const entry of teams.values()) terminate(entry);
     const deadline = now() + L.KILL_GRACE_MS;
-    while (([...teams.values(), ...fetches.values()].some(entry => entry.child)) && now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    while ([...teams.values(), ...fetches.values()].some(entry => { settleBeside(entry); return entry.child; }) && now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
     for (const entry of teams.values()) {
       if (entry.child) { try { entry.child.kill("SIGKILL"); } catch { /* gone */ } }
-      if (entry.state !== "stopped") setState(entry, "stopped", "agmsgd stopped");
+      if (entry.beside) signalBeside(entry, "SIGKILL");
+      if (entry.childGone) settleBeside(entry);
+      if (entry.beside && besideRunning(entry)) {
+        // agmsgd ends here and nothing manages that engine until agmsgd starts again: said, never
+        // reported stopped. daemon stop and disable print this reason.
+        const pid = entry.beside.pid;
+        setState(entry, "stopping", `agmsgd stopped, but the engine (pid ${pid}) it started may still run and could not be ended; nothing manages it until agmsgd starts again, which ends it. To end it now: ${platform === "win32" ? `taskkill /PID ${pid} /F` : `kill ${pid}`}`);
+      } else if (entry.state !== "stopped") setState(entry, "stopped", "agmsgd stopped");
     }
     for (const entry of fetches.values()) {
       if (entry.child) signalFetch(entry, "SIGKILL");
@@ -789,6 +1200,10 @@ export function createSyncSupervisor({
     pollOnce,
     stop,
     reportTimeout: () => false,
+    // For the agent wait (agmsgd main): hold the engine for a server-bound team while a wait is open,
+    // and ask whether a round that began after the question has completed.
+    holdEngine,
+    roundSince,
     // For tests and status: what is known per team right now.
     states: () => [...teams.values(), ...fetches.values()].map(entry => ({ team: entry.team, state: entry.state, reason: entry.reason, pid: entry.pid,
       restarts: entry.restarts, failures: entry.failures, nextRetryAt: entry.nextRetryAt })),

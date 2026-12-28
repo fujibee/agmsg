@@ -112,6 +112,20 @@ $MARK owner=$SKILL_DIR
 # mail. Reads the local store only (no network, nothing marked read).
 SKILL_DIR="$SKILL_DIR"
 TEAMS_DIR="\$SKILL_DIR/teams"
+# Keeps run/muse-hook-fetch.log to its last 100 lines. Called after every
+# append to it, from whichever of the two appenders below ran -- line-count
+# gated, not byte-size gated: a byte-size gate only re-triggers once the file
+# has grown past the threshold AGAIN, so a second appender's line in the same
+# tick as the first (fetch-fallback and life-support can both fire on one
+# tick) landed as line 101 after the first call had already trimmed the file
+# back under the size threshold.
+_fb_trim_log() {
+  local fb_log="\$SKILL_DIR/run/muse-hook-fetch.log" fb_lines=0
+  [ -f "\$fb_log" ] && fb_lines=\$(wc -l < "\$fb_log" 2>/dev/null || echo 0)
+  if [ "\${fb_lines// /}" -gt 100 ] 2>/dev/null; then
+    { tail -n 100 "\$fb_log" > "\$fb_log.tmp" && mv -f "\$fb_log.tmp" "\$fb_log"; } 2>/dev/null || rm -f "\$fb_log.tmp" 2>/dev/null
+  fi
+}
 # Fetch fallback. On Muse agmsgd can stop while the VM is idle (measured: it came back only
 # when a person started a turn), and this hook keeps running. When agmsgd's heartbeat is more
 # than 90 s old, the hook fetches each connected team itself, at most once a minute, bounded,
@@ -132,16 +146,9 @@ if [ \$((fb_now - hb_at)) -gt 90 ] && [ \$((fb_now - fb_last)) -ge 60 ]; then
     # The proxy and CA environment agmsgd records (run/agmsgd-env) applies to this fetch too.
     if ! fb_out=\$( . "\$SKILL_DIR/scripts/lib/daemon-env.sh" && agmsg_daemon_env_load "\$SKILL_DIR" && bash "\$SKILL_DIR/scripts/remote.sh" fetch --bound 30 "\$fb_team" 2>&1); then
       { printf '%s %s: %s\\n' "\$fb_now" "\$fb_team" "\$(printf '%s' "\$fb_out" | tail -n 1)" >> "\$SKILL_DIR/run/muse-hook-fetch.log"; } 2>/dev/null
+      _fb_trim_log
     fi
   done
-  # The log is kept short: past 64 KB only its last 100 lines stay (a long outage adds one
-  # line per team per minute).
-  fb_log="\$SKILL_DIR/run/muse-hook-fetch.log"
-  fb_size=0
-  [ -f "\$fb_log" ] && fb_size=\$(wc -c < "\$fb_log" 2>/dev/null || echo 0)
-  if [ "\${fb_size// /}" -gt 65536 ] 2>/dev/null; then
-    { tail -n 100 "\$fb_log" > "\$fb_log.tmp" && mv -f "\$fb_log.tmp" "\$fb_log"; } 2>/dev/null || rm -f "\$fb_log.tmp" 2>/dev/null
-  fi
 fi
 
 total=0
@@ -180,9 +187,22 @@ case "\$life_last" in ''|*[!0-9]*) life_last=0 ;; esac
 if [ \$((life_now - life_last)) -ge 300 ]; then
   { printf '%s\\n' "\$life_now" > "\$life_stamp"; } 2>/dev/null
   # Only while agmsgd is turned on: a deliberate stop or disable is left alone.
-  life_intent=\$(sqlite3 -readonly "\$SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null)
-  [ "\$life_intent" = on ] && bash "\$SKILL_DIR/scripts/agmsg" daemon start >/dev/null 2>&1 \\
-    || [ "\$life_intent" != on ] || echo "agmsg muse hook: agmsgd could not be started; run: bash \$SKILL_DIR/scripts/agmsg daemon start" >&2
+  # A failed read is never taken as "off" -- it goes to the fetch-fallback log,
+  # the one this hook already keeps, since life support has nowhere to speak.
+  life_intent="" life_err=""
+  if life_intent=\$( . "\$SKILL_DIR/scripts/lib/sqlite-output.sh" && agmsg_sqlite_capture_ro "\$SKILL_DIR/run/install.db" -cmd '.timeout 100' "SELECT desired FROM daemon_intent;" ); then
+    :
+  else
+    life_err="\$life_intent"
+    life_intent=""
+  fi
+  if [ "\$life_intent" = on ]; then
+    bash "\$SKILL_DIR/scripts/agmsg" daemon start >/dev/null 2>&1 \\
+      || echo "agmsg muse hook: agmsgd could not be started; run: bash \$SKILL_DIR/scripts/agmsg daemon start" >&2
+  elif [ -n "\$life_err" ]; then
+    { printf '%s life-support: could not read whether agmsgd is turned on: %s\\n' "\$life_now" "\$life_err" >> "\$SKILL_DIR/run/muse-hook-fetch.log"; } 2>/dev/null
+    _fb_trim_log
+  fi
 fi
 
 # Prefer the host's own runtime helpers (silent/wake) when it sources one in for

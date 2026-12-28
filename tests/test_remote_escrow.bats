@@ -162,6 +162,19 @@ ESCROW_FEATURES="device-approval,key-escrow"
   stop_engine testteam
 }
 
+@test "escrow connect: a plain connect onto an escrowed (age-v1) team still sends Agmsg-Team-Mode default, not own -- the cipher alone does not decide it" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES,team-mode-header"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  # Same team this connect just made: age-v1 (escrow put a key on the server for it),
+  # but never asked for with --e2ee -- own would be wrong here.
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+  [ "$(jq -r '.remote_binding.team_mode' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "default" ]
+  [ "$(device_state | jq -r '.connect_team_headers[0][2]')" = "default" ]
+  stop_engine testteam
+}
+
 @test "escrow connect: a connect that stopped before the key reached the server is finished by the same line" {
   skip_if_no_age
   # The first configure's health check fails, the way a short outage (or a missing
@@ -1044,6 +1057,11 @@ plaintext_binding_endpoint() {
   run bash -c '
     . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
     SENT="'"$BATS_TEST_TMPDIR"'/sent"; : > "$SENT"
+    # From epoch 2 on the publish first asks which body form the server takes (the v2 probe of
+    # remote-sync.sh); this team is not connected, so a stand-in answers it v1 (an account with no key).
+    mkdir -p "'"$BATS_TEST_TMPDIR"'/probe"
+    printf "#!/bin/bash\necho v1\n" > "'"$BATS_TEST_TMPDIR"'/probe/remote-sync.sh"
+    SCRIPT_DIR="'"$BATS_TEST_TMPDIR"'/probe"
     _remote_escrow_local_epoch() { echo 3; }
     _remote_escrow_register_device() { return 0; }
     _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
@@ -1063,6 +1081,36 @@ plaintext_binding_endpoint() {
   has "$output" "first run stopped"
   has "$output" "second run ok"
   has "$output" "2 3 "
+}
+
+@test "escrow publish: when the server takes the v2 body, the own bundle is refreshed once before the first epoch is sent, then epochs go in order" {
+  run bash -c '
+    . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    # One log for every event, so the order itself is what is checked.
+    EVENTS="'"$BATS_TEST_TMPDIR"'/events"; : > "$EVENTS"
+    # From epoch 2 on the publish first asks which body form the server takes (the v2 probe of
+    # remote-sync.sh); this team is not connected, so a stand-in answers it v2 (an account with a key).
+    mkdir -p "'"$BATS_TEST_TMPDIR"'/probe"
+    printf "#!/bin/bash\necho v2\n" > "'"$BATS_TEST_TMPDIR"'/probe/remote-sync.sh"
+    SCRIPT_DIR="'"$BATS_TEST_TMPDIR"'/probe"
+    _remote_escrow_install_bundle() { echo refresh >> "$EVENTS"; return 0; }
+    _remote_escrow_local_epoch() { echo 3; }
+    _remote_escrow_register_device() { return 0; }
+    _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
+    _remote_escrow_send_epoch() {
+      # the server needs epoch N-1 before N
+      local have; have="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"
+      [ "$4" -eq $((have + 1)) ] || { echo "out of order: $4 after $have" >&2; return 1; }
+      echo "send-$4" >> "$EVENTS"; echo "$4" > "'"$BATS_TEST_TMPDIR"'/server_epoch"
+    }
+    echo 1 > "'"$BATS_TEST_TMPDIR"'/server_epoch"
+    _remote_escrow_publish_epoch team cfg http://o http://o/t/s team-id && echo "run ok"
+    echo "events: $(tr "\n" "," < "$EVENTS")"
+  '
+  [ "$status" -eq 0 ]
+  has "$output" "run ok"
+  # The whole last line, not a part of it: one refresh up front, then each epoch once, nothing after.
+  [ "${lines[${#lines[@]}-1]}" = "events: refresh,send-2,send-3," ]
 }
 
 LIMIT_TEXT='This org is at its terminal limit: 0 of 0 terminals on the free plan. No terminal was added. Open Billing in your agmsg cloud console (localhost:15180) to move to a plan that allows more.'
@@ -1261,4 +1309,650 @@ count_subcommand() { grep -cx "$1" "$BATS_TEST_TMPDIR/subcommands.log" || true; 
   run bash -c 'bash "$1/remote.sh" escrow-sync testteam --fetch 2>/dev/null' _ "$SCRIPTS"
   [ "$status" -eq 1 ]
   [ "$output" = "retry-after 600" ]
+}
+
+# --encrypted-only: the team is never registered with cipher none.
+
+
+team_stays_unregistered() {
+  [ "$(jq -r '.remote_binding.endpoint // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "" ]
+  [ "$(jq -r '.remote_binding.cipher_profile // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "" ]
+}
+
+@test "encrypted-only: escrow listed -> the team is registered as age-v1" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 1 ]
+  stop_engine testteam
+}
+
+@test "encrypted-only: a team that connects with its own key sends e2ee_team_ids in the code request" {
+  start_mock MOCK_FEATURES=device-approval,e2ee-team-flag
+  jq '.remote_key = {current: {key_id: "k-own-key"}}' "$TEST_SKILL_DIR/teams/testteam/config.json" > "$TEST_SKILL_DIR/cfg.tmp" && mv "$TEST_SKILL_DIR/cfg.tmp" "$TEST_SKILL_DIR/teams/testteam/config.json"
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam >/dev/null 2>&1 || true
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.last_code_body.e2ee_team_ids | length')" = 1 ]
+}
+
+@test "plain connect of a team that already keeps its own key sends that team in e2ee_team_ids, not an empty list" {
+  start_mock MOCK_FEATURES=device-approval,key-escrow,e2ee-team-flag
+  jq '.remote_key = {current: {key_id: "k-own-key"}}' "$TEST_SKILL_DIR/teams/testteam/config.json" > "$TEST_SKILL_DIR/cfg.tmp" && mv "$TEST_SKILL_DIR/cfg.tmp" "$TEST_SKILL_DIR/teams/testteam/config.json"
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >/dev/null 2>&1 || true
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.last_code_body.e2ee_team_ids | length')" = 1 ]
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.last_code_body.e2ee_team_ids[0] == .last_code_body.team_ids[0]')" = true ]
+}
+
+@test "encrypted-only: escrow not listed -> stops before any registration, nothing stored as plain" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
+  [ "$status" -ne 0 ]
+  has "$output" "--encrypted-only"
+  has "$output" "key escrow"
+  has "$output" "connect --endpoint"
+  has "$output" "--e2ee"
+  team_stays_unregistered
+  [ "$(curl -sS "$ENDPOINT/_test/device-state" | jq -r '.last_code_body // empty')" = "" ]
+  [ "$(curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length')" = 0 ]
+}
+
+@test "encrypted-only: a server with no device approval and no escrow stops the same way" {
+  start_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
+  [ "$status" -ne 0 ]
+  has "$output" "--e2ee"
+  team_stays_unregistered
+}
+
+@test "encrypted-only: escrow dropped between the capability read and the registration stops, nothing stored" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_ESCROW_LISTED_HEALTH_CALLS=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
+  [ "$status" -ne 0 ]
+  has "$output" "stopped offering"
+  has "$output" "--e2ee"
+  # the approval had completed before the server dropped escrow: it is kept, and the text says so
+  has "$output" "approval on the server was already completed and is kept"
+  [ "$(curl -sS "$ENDPOINT/_test/authz-state" | jq -r '.approved')" = true ]
+  [ -n "$(saved_approvals)" ]
+  team_stays_unregistered
+  [ ! -e "$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam" ]
+  [ "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
+}
+
+@test "encrypted-only: a record of an unfinished connect for another address stops with the command" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  start_second_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT2" --encrypted-only testteam
+  [ "$status" -ne 0 ]
+  has "$output" "recorded for another address"
+  has "$output" "connect --endpoint"
+  has "$output" "--encrypted-only"
+  [ "$(curl -sS "$ENDPOINT2/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
+}
+
+@test "encrypted-only: an unreadable record stops with its recovery" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  printf 'garbage\n' > "$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
+  [ "$status" -ne 0 ]
+  has "$output" "cannot be read; nothing was sent"
+  has "$output" "--e2ee"
+}
+
+@test "encrypted-only: a team with its own key and no escrow is registered with that key (age-v1)" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+  stop_engine testteam
+}
+
+@test "encrypted-only and --plain together are refused before any request" {
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only --plain testteam
+  [ "$status" -ne 0 ]
+  has "$output" "opposites"
+  team_stays_unregistered
+}
+
+@test "without the option a plain connect to a server without escrow is unchanged (none)" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "none" ]
+  stop_engine testteam
+}
+
+@test "without the option a connect to a server with no device approval stays plain (none)" {
+  start_mock
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "none" ]
+  stop_engine testteam
+}
+
+@test "encrypted-only: remote.sh with no arguments lists the option in its connect usage line" {
+  run bash "$SCRIPTS/remote.sh"
+  [ "$status" -ne 0 ]
+  has "$output" "  connect: remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--encrypted-only] [--with-history] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>"
+}
+
+@test "encrypted-only: connect --help prints the usage line with the option, exits 0, writes nothing" {
+  before="$(find "$TEST_SKILL_DIR/run" 2>/dev/null | sort | md5sum)"
+  run bash "$SCRIPTS/remote.sh" connect --help
+  [ "$status" -eq 0 ]
+  has "$output" "Usage: remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--encrypted-only] [--with-history]"
+  [ "$(find "$TEST_SKILL_DIR/run" 2>/dev/null | sort | md5sum)" = "$before" ]
+}
+
+@test "encrypted-only: --help is answered only as the first argument, never as a value of another option" {
+  run bash "$SCRIPTS/remote.sh" connect --agent-name --help --endpoint http://127.0.0.1:1 testteam
+  lacks "$output" "Usage: remote.sh connect --endpoint <url> [--device-endpoint"
+}
+
+@test "encrypted-only: a record of an unfinished connect with no approved device here stops with a command that does not stop again" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  # same address, but the approval is gone
+  command rm -f "$TEST_SKILL_DIR/run/device/device.json"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --encrypted-only testteam
+  [ "$status" -ne 0 ]
+  lacks "$output" "recorded for another address"
+  has "$output" "--e2ee"
+  has "$output" "no approved device"
+}
+
+@test "encrypted-only: the missing-team line lists the option too" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint http://127.0.0.1:1
+  [ "$status" -ne 0 ]
+  has "$output" "[--e2ee|--plain] [--encrypted-only] [--with-history]"
+}
+
+@test "key file: a rotation saves the new team key in the file, read back, with no loose device key" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  [ ! -e "$TEST_SKILL_DIR/run/device/age.key" ]
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "AGE-SECRET-KEY"
+  run node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const t=Object.values(d.teams)[0];process.stdout.write(String(t?Object.keys(t.keys).length:0))' "$AGMSG_KEY_FILE"
+  [ "$output" -ge 1 ]
+  [ ! -e "$TEST_SKILL_DIR/run/device/age.key" ]
+}
+
+@test "key file: a rotation stops, announcing nothing, when the file cannot take the new key" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  chmod 500 "$BATS_TEST_TMPDIR/keys"
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  chmod 700 "$BATS_TEST_TMPDIR/keys"
+  [ "$status" -ne 0 ]
+  has "$output" "was not saved in the key file"
+  lacks "$output" "Generated replacement key"
+}
+
+@test "key file: escrow-install opens the bundle with the key file's device key and saves the team key as a service key" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "AGE-SECRET-KEY"
+  [ ! -e "$TEST_SKILL_DIR/run/device/age.key" ]
+  run node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const t=Object.values(d.teams)[0];process.stdout.write(t?t.kind:"none")' "$AGMSG_KEY_FILE"
+  [ "$output" = "service-key" ]
+  [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -eq 0 ]
+}
+
+@test "deliver: a team whose key is a service key in the key file brings its own id up" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -eq 0 ]
+  run node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(Object.values(d.teams)[0].kind)' "$AGMSG_KEY_FILE"
+  [ "$output" = "service-key" ]
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  local id; id="$(storage_send testteam alice alice "service key message")"
+  run bash "$SCRIPTS/internal/deliver-one.sh" testteam "$id" 10
+  [ "${output#'{"type":"delivered","id":"'"$id"'","server_seq":'}" != "$output" ]
+}
+
+@test "key file: the private copy of the device key is gone after a failed open and after an interrupt, and no key is printed" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local scratch="$BATS_TEST_TMPDIR/scratch"
+  mkdir -p "$scratch"
+
+  # A device key the opener cannot use: the open fails and nothing is left behind.
+  local good_file="$BATS_TEST_TMPDIR/good.json"
+  cp "$AGMSG_KEY_FILE" "$good_file"
+  run env TMPDIR="$scratch" bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -eq 0 ]
+  [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -eq 0 ]
+
+  # An interrupt while the opener runs: the opener of this test's own install copy waits.
+  printf '#!/bin/bash\nif [ "$1" = escrow-open-bundle ]; then ls "$TEST_SKILL_DIR/run" > "$TEST_SKILL_DIR/seen"; sleep 30; fi\nexit 0\n' > "$SCRIPTS/remote-sync.sh"
+  set -m
+  bash "$SCRIPTS/remote.sh" escrow-install testteam > "$BATS_TEST_TMPDIR/out.txt" 2>&1 &
+  local pid=$!
+  local n=0
+  while [ ! -e "$TEST_SKILL_DIR/seen" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  [ -e "$TEST_SKILL_DIR/seen" ]
+  [ "$(grep -c 'escrow-key' "$TEST_SKILL_DIR/seen")" -eq 1 ]
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  set +m
+  n=0
+  while [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -ne 0 ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+  [ "$(ls "$TEST_SKILL_DIR/run" | grep -c 'escrow-key')" -eq 0 ]
+  [ "$(grep -c 'AGE-SECRET-KEY' "$BATS_TEST_TMPDIR/out.txt")" -eq 0 ]
+}
+
+
+# --- what a connect leaves behind, and what a pull counts ----------------------
+
+# A first computer with two messages written BEFORE it connects, and a second one that pulls the team.
+# The server is the fixture, extended to hand back what was pushed to the pull fixture's team.
+two_computers() {  # [connect args...]; sets tid, leaves the server up
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  : > "$BATS_TEST_TMPDIR/empty.jsonl"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_PULL_FILE="$BATS_TEST_TMPDIR/empty.jsonl" \
+    MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_DEVICE_REPLACE=1
+}
+
+@test "connect by approval says how many earlier messages stay here, before it asks for approval" {
+  skip_if_no_age
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-2" >/dev/null
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "2 earlier message(s) of this team stay on this computer and are not sent"
+  has "$output" "run the same connect again with --with-history"
+  # before the approval: the line comes ahead of the prompt that waits for it
+  [ "$(printf '%s\n' "$output" | grep -n "earlier message" | head -1 | cut -d: -f1)" -lt "$(printf '%s\n' "$output" | grep -n "Waiting for approval" | head -1 | cut -d: -f1)" ]
+  stop_engine testteam
+}
+
+@test "connect by approval under a caller that gives its own guidance says they stay, and names no command" {
+  skip_if_no_age
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  two_computers
+  AGMSG_OPERATOR_GUIDANCE=caller run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "1 earlier message(s) of this team stay on this computer and are not sent"
+  lacks "$output" "--with-history"
+  stop_engine testteam
+}
+
+@test "connect by approval says nothing about earlier messages when there are none, or with --with-history" {
+  skip_if_no_age
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "earlier message(s)"
+  stop_engine testteam
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --with-history testteam
+  lacks "$output" "earlier message(s)"
+  stop_engine testteam
+}
+
+@test "second computer: messages sent after connecting arrive, and the counts tell messages from roster records" {
+  skip_if_no_age
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  bash "$SCRIPTS/send.sh" testteam alice alice "after-connect-1" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice alice "after-connect-2" >/dev/null
+  push_once; push_once
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
+  # the roster record is not a message: 2 messages, 1 roster record, in both lines
+  has "$output" "imported 3 envelope(s) (2 message(s), 1 roster record(s))"
+  has "$output" "(3 record(s) fetched and opened with the team key)."
+  run bash "$SCRIPTS/history.sh" cloned alice
+  has "$output" "after-connect-1"
+  has "$output" "after-connect-2"
+}
+
+@test "second computer: a team connected from now has only roster records to bring, and the counts say 0 messages" {
+  skip_if_no_age
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  push_once; push_once
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
+  has "$output" "imported 1 envelope(s) (0 message(s), 1 roster record(s))"
+  lacks "$output" "1 message(s)"
+  run bash "$SCRIPTS/history.sh" cloned alice
+  lacks "$output" "before-1"
+}
+
+@test "second computer: messages sent before connecting arrive when the connect asked for history" {
+  skip_if_no_age
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-1" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice alice "before-2" >/dev/null
+  two_computers
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --with-history testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  push_once; push_once
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
+  has "$output" "(2 message(s), 1 roster record(s))"
+  run bash "$SCRIPTS/history.sh" cloned alice
+  has "$output" "before-1"
+  has "$output" "before-2"
+}
+
+@test "key file: an old private key copy left by a killed run is removed at the next open, a recent one is kept" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  mkdir -p "$TEST_SKILL_DIR/run/escrow-key.OLD000" "$TEST_SKILL_DIR/run/escrow-key.NEW000"
+  : > "$TEST_SKILL_DIR/run/escrow-key.OLD000/identity"
+  : > "$TEST_SKILL_DIR/run/escrow-key.NEW000/identity"
+  touch -t 202001010000 "$TEST_SKILL_DIR/run/escrow-key.OLD000"
+  run bash "$SCRIPTS/remote.sh" escrow-install testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/escrow-key.OLD000" ]
+  [ -e "$TEST_SKILL_DIR/run/escrow-key.NEW000/identity" ]
+}
+
+@test "key file: the sweep of old key copies works under an install path with a space and leaves unrelated files alone" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local spaced="$BATS_TEST_TMPDIR/John Doe"
+  cp -R "$TEST_SKILL_DIR" "$spaced"
+  mkdir -p "$BATS_TEST_TMPDIR/John" "$spaced/run/escrow-key.OLD000"
+  : > "$BATS_TEST_TMPDIR/John/identity"
+  : > "$spaced/run/escrow-key.OLD000/identity"
+  touch -t 202001010000 "$spaced/run/escrow-key.OLD000"
+  run bash "$spaced/scripts/remote.sh" escrow-install testteam
+  [ ! -e "$spaced/run/escrow-key.OLD000" ]
+  [ -e "$BATS_TEST_TMPDIR/John/identity" ]
+}
+
+@test "key file: the sweep of old key copies works under an install path with a newline and leaves unrelated files alone" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  export AGMSG_KEY_FILE="$BATS_TEST_TMPDIR/keys/agmsg-keys.json"
+  run node "$SCRIPTS/internal/key-file-cli.mjs" create "$AGMSG_KEY_FILE"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local split="$BATS_TEST_TMPDIR/John
+Doe"
+  cp -R "$TEST_SKILL_DIR" "$split"
+  mkdir -p "$BATS_TEST_TMPDIR/John" "$split/run/escrow-key.OLD000"
+  : > "$BATS_TEST_TMPDIR/John/identity"
+  : > "$split/run/escrow-key.OLD000/identity"
+  touch -t 202001010000 "$split/run/escrow-key.OLD000"
+  run bash "$split/scripts/remote.sh" escrow-install testteam
+  [ ! -e "$split/run/escrow-key.OLD000" ]
+  [ -e "$BATS_TEST_TMPDIR/John/identity" ]
+}
+
+# --- account key: the epoch is registered with a v2 body (no readable key) -----------------------
+
+# account_server <devices_next_count> <change_after>: a server whose account has a key; prints nothing.
+# Sets ACCT_IDENTITY (the account's identity) and DEV_IDENTITY (one live device's identity).
+account_server() {
+  local change_after="${1:-0}" ids
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from process.argv[1];
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), n = await jsGenerateIdentity();
+    console.log([a.identity, a.recipient, d.identity, d.recipient, n.recipient].join(" "));' "$SCRIPTS/internal/age-lib.mjs" 2>/dev/null || true)"
+  [ -n "$ids" ] || ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), n = await jsGenerateIdentity();
+    console.log([a.identity, a.recipient, d.identity, d.recipient, n.recipient].join(" "));')"
+  set -- $ids
+  ACCT_IDENTITY="$1"; DEV_IDENTITY="$3"
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$2\",\"version\":3,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$4\",\"state\":\"ok\"}],\"change_after\":$change_after,\"devices_next\":[{\"device_id\":\"dev_one\",\"recipient\":\"$4\",\"state\":\"ok\"},{\"device_id\":\"dev_two\",\"recipient\":\"$5\",\"state\":\"ok\"}]}" >/dev/null
+}
+
+@test "account key: the first epoch is registered with a v2 body that holds no readable key, sealed to the account and the device" {
+  skip_if_no_age
+  account_server 0
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  local posts
+  posts="$(curl -sS "$ENDPOINT/_test/account-posts")"
+  [ "$(printf '%s' "$posts" | jq '.posts | length')" -eq 1 ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].v')" = 2 ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0] | has("identity")')" = false ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].account.account_key_version')" = 3 ]
+  [ "$(printf '%s' "$posts" | jq -c '.posts[0].account.epochs')" = "[1]" ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].device_copies | length')" -eq 1 ]
+  lacks "$posts" "AGE-SECRET-KEY"
+  # The device's copy opens with the device's own identity to the handoff document the bundle route serves.
+  printf '%s' "$posts" | jq -r '.posts[0].device_copies[0].sealed_b64' | base64 -d > "$BATS_TEST_TMPDIR/copy.age"
+  printf '%s\n' "$DEV_IDENTITY" > "$BATS_TEST_TMPDIR/dev.key"
+  run age --decrypt --identity "$BATS_TEST_TMPDIR/dev.key" "$BATS_TEST_TMPDIR/copy.age"
+  [ "$status" -eq 0 ]
+  has "$output" '"type":"agmsg_age_v1_handoff"'
+}
+
+@test "account key: a device list that moved is sealed again and sent once more, nothing shown" {
+  skip_if_no_age
+  account_server 1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "devices_changed"
+  local posts
+  posts="$(curl -sS "$ENDPOINT/_test/account-posts")"
+  [ "$(printf '%s' "$posts" | jq '.posts | length')" -eq 2 ]
+  [ "$(printf '%s' "$posts" | jq '.posts[0].device_copies | length')" -eq 1 ]
+  [ "$(printf '%s' "$posts" | jq '.posts[1].device_copies | length')" -eq 2 ]
+}
+
+@test "account key: a second devices_changed is stated and the epoch is not registered" {
+  skip_if_no_age
+  account_server 2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  has "$output" "list of computers changed twice"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
+}
+
+@test "account key: an account with no key yet (404 no_account_key) keeps the v1 body" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.last_epoch_body_keys | index("identity") != null')" = true ]
+}
+
+@test "account key: an older server with no account route (404 not_found) keeps the v1 body" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d '{"account_pub":"x","devices":[],"read":"absent"}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.last_epoch_body_keys | index("identity") != null')" = true ]
+}
+
+@test "account key: a new server whose account-key read fails is a stated stop and nothing is sent" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d '{"account_pub":"x","devices":[],"read":"fail"}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "nothing was sent"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 0 ]
+}
+
+@test "account key: a malformed 200 answer is a stated stop, not a v1 fallback" {
+  skip_if_no_age
+  account_server 0
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d '{"account_pub":"bad","devices":[]}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "nothing was sent"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 0 ]
+}
+
+# connect with no account key (v1 registers epoch 1), then the account gets a key: a repeat send is v2.
+account_after_connect() {
+  local covers_less="$1" fail_reads="${2:-0}" ids
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
+    console.log([a.recipient, d.recipient].join(" "));')"
+  set -- $ids
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":$covers_less,\"fail_reads\":$fail_reads}" >/dev/null
+}
+
+@test "account key: copy_covers_less fetches this computer's own bundle once and sends again, nothing shown" {
+  skip_if_no_age
+  account_after_connect 1
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "copy_covers_less"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
+}
+
+@test "account key: a second copy_covers_less is stated and the epoch stays on this computer" {
+  skip_if_no_age
+  account_after_connect 2
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -ne 0 ]
+  has "$output" "still holds more of this team's key history"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
+}
+
+@test "account key: a rotation whose first account-key read fails sends nothing, and the next run fetches its bundle, then registers v2" {
+  skip_if_no_age
+  account_after_connect 0 1
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -ne 0 ]
+  has "$output" "could not tell which form of the team key the server takes"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq -c '.posts[-1].account.epochs')" = "[1,2]" ]
+}
+
+@test "account key: a rotation whose own-bundle refresh fails says so and still registers when this computer's history is complete" {
+  skip_if_no_age
+  account_after_connect 0
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  curl -sS -X POST "$ENDPOINT/_test/account-bundle-fail" -d '{}' >/dev/null
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  has "$output" "could not be refreshed before rotating"
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq -c '.posts[-1].account.epochs')" = "[1,2]" ]
+}
+
+@test "account key: the normal truncation refusal of the own-bundle import is not said" {
+  skip_if_no_age
+  account_after_connect 0
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "could not be refreshed"
+}
+
+# C5: an unfinished connect is finished by running its line again, and the registration seals to
+# the account key and the devices served at that time, not the ones served when it started.
+@test "account key: finishing an unfinished connect seals to the account key served now" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_SYNC_HEALTH_FAIL_FIRST=1
+  local first posts
+  first="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), b = await jsGenerateIdentity(), e = await jsGenerateIdentity();
+    console.log([a.recipient, d.recipient, b.recipient, e.recipient].join(" "));')"
+  set -- $first
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":1,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}]}" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam" ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  # the key is replaced and a second computer is approved while the connect is unfinished
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$3\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"},{\"device_id\":\"dev_two\",\"recipient\":\"$4\",\"state\":\"ok\"}]}" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "finishing the connect"
+  posts="$(curl -sS "$ENDPOINT/_test/account-posts")"
+  [ "$(printf '%s' "$posts" | jq '.posts | length')" -eq 1 ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].account.account_pub')" = "$3" ]
+  [ "$(printf '%s' "$posts" | jq -r '.posts[0].account.account_key_version')" = 2 ]
+  [ "$(printf '%s' "$posts" | jq '.posts[0].device_copies | length')" -eq 2 ]
+  stop_engine testteam
 }

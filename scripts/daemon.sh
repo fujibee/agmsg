@@ -1061,10 +1061,16 @@ _tool_path_restart_hint() {
 }
 
 cmd_start() {
-  local only_gen=""
+  local only_gen="" not_off=0
   case "${1:-}" in
     --only-if-op-gen)
       only_gen="${2:-}"
+      case "$only_gen" in ''|*[!0-9]*) _usage; return 2 ;; esac ;;
+    --unless-off-at-op-gen)
+      # For an agmsgd that was running while its intent was not on: the update starts it again
+      # unless the intent is off now, or any operation (a stop, a disable) bumped op_gen since the
+      # update looked. Decided under the operation lock, like --only-if-op-gen.
+      only_gen="${2:-}"; not_off=1
       case "$only_gen" in ''|*[!0-9]*) _usage; return 2 ;; esac ;;
     '') ;;
     *) _usage; return 2 ;;
@@ -1130,11 +1136,19 @@ cmd_start() {
   fi
   local new_op_gen
   local start_where=""
-  [ -z "$only_gen" ] || start_where=" WHERE desired = 'on' AND op_gen = $only_gen"
-  _with_op_lock "$record_node_sql $codex_fill UPDATE daemon_intent SET desired = 'on', op_gen = op_gen + 1, set_by = 'start', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')$start_where;"
+  if [ -n "$only_gen" ]; then
+    if [ "$not_off" -eq 1 ]; then start_where=" WHERE COALESCE(desired, '') <> 'off' AND op_gen = $only_gen"
+    else start_where=" WHERE desired = 'on' AND op_gen = $only_gen"; fi
+  fi
+  # A guarded start writes its own token as set_by: when several guarded starts of the same op_gen
+  # race, only the one whose UPDATE applied finds its token afterwards (the others find the same
+  # "on" at op_gen+1, written by somebody else's start).
+  local set_by="start"
+  [ -z "$only_gen" ] || set_by="start:$$.$RANDOM"
+  _with_op_lock "$record_node_sql $codex_fill UPDATE daemon_intent SET desired = 'on', op_gen = op_gen + 1, set_by = '$set_by', set_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')$start_where;"
   new_op_gen="$(agmsg_sqlite "$INSTALL_DB" "SELECT op_gen FROM daemon_intent;")"
   # The guarded UPDATE applied only if it left "on" at op_gen+1 written by start.
-  if [ -n "$only_gen" ] && [ "$(agmsg_sqlite "$INSTALL_DB" "SELECT desired || '|' || op_gen || '|' || set_by FROM daemon_intent;")" != "on|$((only_gen + 1))|start" ]; then
+  if [ -n "$only_gen" ] && [ "$(agmsg_sqlite "$INSTALL_DB" "SELECT desired || '|' || op_gen || '|' || set_by FROM daemon_intent;")" != "on|$((only_gen + 1))|$set_by" ]; then
     echo "agmsg daemon start: agmsgd was turned off or changed while waiting; left as it is now"
     return 0
   fi
@@ -1218,6 +1232,31 @@ _request_stop_over_socket() {
   ' "$socket" 2>/dev/null || true
 }
 
+# The sync engines agmsgd started that may still run after it stopped (it could not end them):
+# agmsgd records each as state "stopping" with a reason that names the pid and how to end it.
+# Prints one line per team; nothing when there is none. File reads only.
+_engines_left_running() {
+  local dir f body team reason
+  dir="${AGMSG_SYNC_CONNECTION_DIR:-$SKILL_DIR}/run/sync-supervisor"
+  for f in "$dir"/*.json; do
+    [ -f "$f" ] || continue
+    body="$(<"$f")" || continue
+    case "$body" in *'"state":"stopping"'*'"reason":"agmsgd stopped, but '*) ;; *) continue ;; esac
+    team="${f##*/}"; team="${team%.json}"
+    reason="${body#*\"reason\":\"}"; reason="${reason%%\"*}"
+    printf '  ! %s: %s\n' "$team" "$reason"
+  done
+}
+
+# "stopped", or, when a sync engine agmsgd started may still run, a line saying so and naming each.
+_say_stopped() {   # <command name>
+  local left
+  left="$(_engines_left_running)"
+  if [ -z "$left" ]; then echo "agmsg daemon $1: stopped"; return 0; fi
+  echo "agmsg daemon $1: agmsgd stopped, but a sync engine it started may still be running:"
+  printf '%s\n' "$left"
+}
+
 cmd_stop() {
   _ensure_install_db_schema
   # Stop takes no operation lock.
@@ -1237,7 +1276,7 @@ cmd_stop() {
   while [ "$waited" -lt 100 ]; do
     local state
     state="$(agmsg_sqlite "$INSTALL_DB" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
-    [ "$state" = "none" ] && { echo "agmsg daemon stop: stopped"; return 0; }
+    [ "$state" = "none" ] && { _say_stopped stop; return 0; }
     waited=$((waited + 1))
     sleep 0.1
   done
@@ -1640,6 +1679,7 @@ cmd_disable() {
   socket="$(agmsg_sqlite "$INSTALL_DB" "SELECT socket FROM daemon_owner WHERE state = 'ready';" 2>/dev/null || true)"
   _request_stop_over_socket "$socket"
   state="$(_wait_owner_none)"
+  [ "$state" != "none" ] || _engines_left_running
   if ! _with_op_lock "" _disable_unregister_if_current; then
     _with_op_lock "" _disable_restore_intent || true
     return 1
@@ -1779,7 +1819,10 @@ cmd_offer() {
       esac
       ;;
   esac
-  desired="$(sqlite3 -readonly -cmd '.timeout 100' "$INSTALL_DB" 'SELECT desired FROM daemon_intent;' 2>/dev/null | LC_ALL=C tr -d '\r' || true)"
+  if ! desired="$(agmsg_sqlite_capture_ro "$INSTALL_DB" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
+    echo "agmsgd=unavailable reason=could not tell whether agmsgd is turned on: $desired"
+    return 0
+  fi
   if [ "$desired" = on ]; then
     # Turned on is an intent, not proof that notices are being delivered:
     # a failed start or a stopped executor leaves it on with nothing running.

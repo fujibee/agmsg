@@ -119,10 +119,11 @@ Asked about a *teammate's* placement or status, or what can be done to one, that
 **If no arguments provided (DEFAULT action — always do this when the command is invoked without arguments):**
 1. **IMMEDIATELY** run the entry for each TEAM: `~/.agents/skills/__SKILL_NAME__/scripts/entry.sh $TEAM $AGENT` (add `--many` before the team when you are in more than one team). It looks once, prints one sentence about the team, then the mail text when there is any, and puts back what it found stopped (agmsgd, the Muse hook) after the answer. Do not run `inbox.sh` yourself for this.
 2. Do NOT ask the user what to do — just run the entry. Say its first sentence to the user in your own words, keeping what it names: a command to run, a link to open, "I could not check". Never turn "I could not check" into "nothing waiting". When the sentence says to open an approval link, show that link (printed right after the sentence) to the user as the one thing to do, then run the command the sentence names and wait for it; do not rerun it.
+   **Updating an old agmsg.** When the user typed this command and the sentence says `agmsg here is too old for this server. Update with: <command>`, give the answer first, then say "Updating agmsg…", run exactly that command once, and say the version `bash ~/.agents/skills/__SKILL_NAME__/scripts/version.sh` prints afterwards. Never type a different update command (never a bare `@latest` on a version with a `-` in it). Never update on an agmsgd notice, a hook or a scheduled routine: there, only say the sentence.
 3. If there are messages, read and respond appropriately. To reply:
    `~/.agents/skills/__SKILL_NAME__/scripts/send.sh $TEAM $AGENT <to_agent> "<message>"`
 
-**An agmsgd notice is the same request.** When a message arrives that reads `[agmsg:<nonce>] New messages are waiting. Check your agmsg inbox.`, it came from agmsgd and means the same as invoking this command with no arguments: run `~/.agents/skills/__SKILL_NAME__/scripts/entry.sh $TEAM $AGENT` for each of your TEAMS and read what it prints. `check-inbox.sh` is the per-turn hook's script; do not run it by hand for this. (A type that says otherwise below, such as a TUI monitor that owns the inbox, keeps its own rule.)
+**An agmsgd notice is the same request.** When a message arrives that reads `[agmsg:<nonce>] New messages are waiting. Check your agmsg inbox.`, it came from agmsgd and means the same as invoking this command with no arguments (except that it never updates agmsg: say the too-old sentence only): run `~/.agents/skills/__SKILL_NAME__/scripts/entry.sh $TEAM $AGENT` for each of your TEAMS and read what it prints. `check-inbox.sh` is the per-turn hook's script; do not run it by hand for this. (A type that says otherwise below, such as a TUI monitor that owns the inbox, keeps its own rule.)
 
 <!-- agmsg:slot execute-extra -->
 <!-- /agmsg:slot execute-extra -->
@@ -277,13 +278,13 @@ If argument starts with "remote connect":
 1. Parse the required `--endpoint <url>` and `<team>`, plus optional `--e2ee`/`--plain` (at most one).
 2. Run: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh connect --endpoint <url> [--e2ee|--plain] <team>`
 3. Show the output to the user. A server that keeps a wrapped copy of the team key (key escrow) encrypts a new team by default: messages are sealed on the user's computers, and the server keeps a wrapped copy of the team key so a newly approved computer gets it automatically. The server's operator can open that copy, so never call such a team end-to-end encrypted. A server without escrow offers plain sync by default. `--e2ee` always takes the end-to-end path (the team keeps its own key, the server never gets it, and another computer gets it by hand) regardless of what the server offers; `--plain` stays unencrypted even when escrow is on offer. Pass neither to take whatever the server defaults to. The choice is fixed by the first connect.
-4. End by showing this copy-paste command for the other machine, with the actual endpoint and team substituted: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh pull --endpoint <actual-url> <actual-team>`
+4. End by showing this copy-paste command for the other machine, with the actual endpoint and team substituted: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh pull --endpoint <actual-url> <actual-team>` (add `--e2ee` before the team when the team was connected with `--e2ee`)
 
 If argument starts with "remote pull":
 1. When the user asks to join or bring in a team that already exists on a server, NEVER use `join.sh`, create a team, or create a same-named local team. Always use remote pull.
 2. Before pulling, check for a same-named local team. If one already exists without an active remote connection, stop and ask the user how to proceed; do not overwrite, merge, connect, or rename it on your own.
-3. Parse the required `--endpoint <url>` and `<team>`, plus optional `--team-id <uuid>`.
-4. Run: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh pull --endpoint <url> [--team-id <uuid>] <team>`
+3. Parse the required `--endpoint <url>` and `<team>`, plus optional `--e2ee` (the team is encrypted; needed to pull from an internet `http://` address) and `--team-id <uuid>`.
+4. Run: `bash ~/.agents/skills/__SKILL_NAME__/scripts/remote.sh pull --endpoint <url> [--e2ee] [--team-id <uuid>] <team>`
 5. Show the output to the user.
 
 Machine B needs its own install, not just its own environment variables.

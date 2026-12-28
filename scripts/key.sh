@@ -786,6 +786,18 @@ EOF
   fi
   rm -f "$keygen_err"
   chmod 600 "$identity_file"
+  # Under a key file the new key is saved there and read back BEFORE it is staged or announced.
+  if [ -n "${AGMSG_KEY_FILE:-}" ]; then
+    local kf_err
+    kf_err="$(grep '^AGE-SECRET-KEY-' "$identity_file" | "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/key-file-cli.mjs" \
+      put-team-key "$AGMSG_KEY_FILE" --team "$(_key_read_config_field "$cfg" '$.remote_binding.remote_team_id')" \
+      --key-id "$key_id" 2>&1 >/dev/null)" || {
+      rm -f "$identity_file"
+      agmsg_lock_release
+      echo "agmsg: the new team key was not saved in the key file (${kf_err#agmsg: }); no replacement was announced. Fix the file and rotate again." >&2
+      exit 1
+    }
+  fi
   recipient="$(grep '^# public key:' "$identity_file" | sed 's/^# public key: //')"
   fingerprint="$(_key_fingerprint_sha256 "$recipient")"
   previous_snapshot="$(mktemp "${TMPDIR:-/tmp}/agmsg-age-snapshot.XXXXXX")"

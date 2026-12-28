@@ -31,7 +31,7 @@
 //   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
 //       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
-//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--features "<f> ..."]
+//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--e2ee] [--features "<f> ..."]
 //       -> the /v1/device/code body for this install at that approval origin, one JSON object.
 //       env_markers and machine_anchor are included only when the server lists the feature
 //       (env-markers, machine-anchor); --features passes a list already read from the server's
@@ -116,6 +116,9 @@ function paths(installDir) {
     sign: join(dir, "sign.key"),
     age: join(dir, "age.key"),
     meta: join(dir, "device.json"),
+    // Set when the keys live in a key file (AGMSG_KEY_FILE): sign and age are then not read from
+    // run/device; the rest of run/device stays what it was, a cache that may vanish.
+    keyFile: process.env.AGMSG_KEY_FILE || null,
     tokenFor: (audience) => join(dir, `token.${createHash("sha256").update(audience).digest("hex").slice(0, 16)}.json`),
   };
 }
@@ -180,13 +183,36 @@ function readMeta(p) {
   return meta;
 }
 
+// The key file is read here with a small reader of its own, so this module still runs alone
+// (the agmsg cloud CLI carries it by itself). key-file.mjs makes, checks and replaces the file.
+function keyFileKeys(path) {
+  let doc;
+  try { doc = JSON.parse(readFileSync(path, "utf8")); } catch (cause) {
+    const error = new Error("the key file cannot be read");
+    error.code = cause?.code === "ENOENT" ? "EKEYFILE_MISSING" : "EKEYFILE";
+    throw error;
+  }
+  if (!doc || doc.format !== "agmsg-key-file-v1" || typeof doc.device?.sign_pem !== "string"
+      || typeof doc.device?.age_secret !== "string") {
+    const error = new Error("the key file is not a key file this agmsg reads");
+    error.code = "EKEYFILE";
+    throw error;
+  }
+  return doc.device;
+}
+function signPem(p) { return p.keyFile ? keyFileKeys(p.keyFile).sign_pem : readFileSync(p.sign, "utf8"); }
+function haveSignKey(p) {
+  if (!p.keyFile) return existsSync(p.sign);
+  try { keyFileKeys(p.keyFile); return true; } catch (cause) { if (cause.code === "EKEYFILE_MISSING") return false; throw cause; }
+}
+
 function signPublicB64url(p) {
-  const pub = createPublicKey(createPrivateKey(readFileSync(p.sign, "utf8")));
+  const pub = createPublicKey(createPrivateKey(signPem(p)));
   return b64url(pub.export({ format: "der", type: "spki" }).subarray(-32));
 }
 
 function ageRecipient(p) {
-  const text = readFileSync(p.age, "utf8");
+  const text = p.keyFile ? keyFileKeys(p.keyFile).age_secret : readFileSync(p.age, "utf8");
   const line = text.split("\n").find((l) => l.startsWith("AGE-SECRET-KEY-1"));
   if (!line) throw new Error("device age identity is unreadable");
   const jwk = createPrivateKey({ key: Buffer.concat([
@@ -215,6 +241,20 @@ function ageSecretBytes(line) {
 export function ensureDevice(installDir, audience = null) {
   const p = paths(installDir);
   ensurePrivateDir(p.dir);
+  if (p.keyFile) {
+    // The key file is made before anything is asked of a server (key-file-cli.mjs create); a
+    // missing file is an error here, never a quiet second set of keys.
+    try {
+      return {
+        device_id: audience ? (readMeta(p).devices?.[audience] ?? null) : null,
+        recipient: ageRecipient(p), sign_pub: signPublicB64url(p), age_identity_file: null,
+      };
+    } catch (cause) {
+      const error = new Error("the device key files are unreadable");
+      error.code = typeof cause?.code === "string" ? cause.code : "EKEY";
+      throw error;
+    }
+  }
   if (!existsSync(p.sign)) {
     const { privateKey } = generateKeyPairSync("ed25519");
     writeOnce(p.sign, privateKey.export({ format: "pem", type: "pkcs8" }));
@@ -248,7 +288,7 @@ function updateMeta(p, change) {
 
 function signBytes(installDir, text) {
   const p = paths(installDir);
-  return b64url(sign(null, Buffer.from(text, "utf8"), createPrivateKey(readFileSync(p.sign, "utf8"))));
+  return b64url(sign(null, Buffer.from(text, "utf8"), createPrivateKey(signPem(p))));
 }
 
 export function signNonce(installDir, audience, deviceId, nonce) {
@@ -263,6 +303,21 @@ export function signGrantAdd(installDir, audience, deviceId, nonce, teamIds) {
 export function signEpoch(installDir, teamId, epoch, keyId, snapshotBytes) {
   const digest = createHash("sha256").update(snapshotBytes).digest("hex");
   return signBytes(installDir, `agmsg-epoch-v1\n${teamId}\n${epoch}\n${keyId}\n${digest}`);
+}
+
+// The v2 registration signs the epoch together with the account seal and the key version it was
+// made for, so a stored body cannot be re-paired with another seal. Seven lines, LF only, no
+// trailing newline; both hashes are lowercase hex over DECODED bytes.
+export function epochV2SignedText(teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes) {
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  return ["agmsg-epoch-v2", teamId, String(epoch), keyId, sha(snapshotBytes), String(accountKeyVersion), sha(accountSealBytes)].join("\n");
+}
+
+// Signs an already-built v2 text (the builder makes the text; tests inject a fixed key instead).
+export function signEpochText(installDir, text) { return signBytes(installDir, text); }
+
+export function signEpochV2(installDir, teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes) {
+  return signBytes(installDir, epochV2SignedText(teamId, epoch, keyId, snapshotBytes, accountKeyVersion, accountSealBytes));
 }
 
 function readCache(p, audience, deviceId) {
@@ -466,7 +521,7 @@ const RESUME_DOMAIN = "agmsg-device-resume-v1\n";
 async function resumeDevices(endpoint, installDir, opts = {}) {
   const fetchImpl = opts.fetch ?? globalThis.fetch;
   const p = paths(installDir);
-  if (!existsSync(p.sign)) return { status: "not_found" };
+  if (!haveSignKey(p)) return { status: "not_found" };
   const audience = audienceOf(endpoint);
   const device = ensureDevice(installDir);
   const signPub = device.sign_pub;
@@ -886,6 +941,14 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
     envMarkers: has("env-markers") ? envMarkers() : null,
   });
   if (agentName !== null && has("agent-name")) body.agent_name = agentName;
+  // A server that lists e2ee-team-flag is told which of the requested teams keep their key only on their
+  // owner's computers: the same ids as team_ids for such a team (--e2ee, or a team that already has its own
+  // key), an empty list otherwise. The empty list says this is a client that knows the flag; after an approval
+  // with the lock, the server clears a wrong flag on a named team, only while the team is empty on the server
+  // (no key, no message). The ids are a subset of team_ids, else the server answers 400. A server without the feature
+  // gets no field at all (it refuses a key it does not know). Not covered by the key proof, which signs
+  // origin, sign key, recipient and issued_at.
+  if (has("e2ee-team-flag") && body.team_ids?.length) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);
@@ -931,7 +994,7 @@ export async function grantAddBody(endpoint, installDir, teamIds, opts = {}) {
 export function infoFor(installDir, endpoint = null) {
   const audience = endpoint ? audienceOf(endpoint) : null;
   const p = paths(installDir);
-  if (!existsSync(p.sign)) return { device_id: null, token_valid_until: null, state: "ok", origin: null, data_plane_url: null };
+  if (!haveSignKey(p)) return { device_id: null, token_valid_until: null, state: "ok", origin: null, data_plane_url: null };
   const d = ensureDevice(installDir, audience);
   const cached = audience && d.device_id ? readCache(p, audience, d.device_id) : null;
   const refusal = audience ? readMeta(p).last_refusal?.[audience] : null;
@@ -949,6 +1012,19 @@ export function infoFor(installDir, endpoint = null) {
 // Records that <apiEndpoint>'s device/approve answers point data-plane calls at
 // <dataPlaneEndpoint> (agmsg cloud's api/sync host split). Read back by `info` so a
 // reused approval (no new device/token poll) can still find the data origin.
+// The api (app) origin that fronts a data-plane endpoint, from the pairs recordDataPlane keeps, and
+// whether the server splits api from data at all: a recorded pair, or an agmsg cloud host (an install
+// from before the pair was recorded has none). A self-hosted server serves both from one origin.
+export function apiOriginOf(installDir, dataPlaneEndpoint) {
+  const p = paths(installDir);
+  const dataAudience = audienceOf(dataPlaneEndpoint);
+  const pairs = readMeta(p).data_plane ?? {};
+  const api = Object.keys(pairs).find((key) => pairs[key] === dataAudience);
+  const host = new URL(dataAudience).hostname;
+  const cloud = host === "agmsg.cloud" || host.endsWith(".agmsg.cloud");
+  return { origin: api ?? dataAudience, split: api !== undefined || cloud };
+}
+
 export function recordDataPlane(installDir, apiEndpoint, dataPlaneEndpoint) {
   const p = paths(installDir);
   const apiAudience = audienceOf(apiEndpoint);
@@ -1040,6 +1116,7 @@ async function main(argv) {
       agentName: agentArg(),
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
       issuedAtAfter: issuedAtAfterArg === undefined ? null : Number(issuedAtAfterArg),
+      e2ee: opts.includes("--e2ee"),
     });
     // Exit 3 for a refused --agent-name: the caller has nothing to add to the stated rule.
     if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(r.status === "bad_agent_name" ? 3 : 1); }

@@ -119,7 +119,11 @@ address can move this way; pointing a team at a *different* server is
 deliberately not possible without disconnecting first.
 
 Only when the second machine reaches the server over a network you do not
-control does it need a public HTTPS URL. Then check it from there too:
+control does it need a public HTTPS URL. An encrypted team (see
+[Extra: end-to-end encryption](#extra-end-to-end-encryption)) is the exception:
+its message bodies are sealed before they leave the machine, so it may use an
+`http://` address on the internet too, with `--e2ee` on both `connect` and
+`pull`. Otherwise, check the HTTPS URL from there too:
 
 ```sh
 curl -fsS https://<server-url>/v1/health
@@ -227,6 +231,17 @@ On machine A, ask your local agent:
 
 Connect and pull already started the sync engines. Wait a few seconds, then
 use the [history command](#client-commands-send-and-verify) on machine B.
+
+On 1.10 and later, agmsgd runs the sync engine of every connected team (a new
+install starts that way, and an update moves the engines agmsg started itself
+under agmsgd). It restarts an engine that stops, and after a restart of the
+machine, opening a session brings it back. `remote.sh status <team>` says who
+runs the engine. To run the engines yourself instead, run
+`remote.sh sync mode standalone` (and `remote.sh sync mode agmsgd` to go back).
+A sync engine you run with your own systemd user unit
+(`agmsg-remote-sync-<team>.service`) stays with that unit: an update starts the
+unit again if it was running, and agmsgd waits up to a minute at login for its
+engine before running the team itself.
 
 The history should contain:
 
@@ -412,8 +427,21 @@ bash ~/.agents/skills/agmsg/scripts/key.sh handoff <team> --out <bundle-file>
 
 Transfer that bundle to machine B through a separate trusted channel. The
 message server never distributes key material. Compare the displayed snapshot
-digest over a separate live channel. After `pull` reports that the team is
-locked, machine B runs:
+digest over a separate live channel.
+
+On machine B, pull with `--e2ee` as well when the server's address is an
+internet `http://` one: a team being pulled has no binding yet, so the flag is
+what says it is encrypted. The pull stops before fetching any message if the
+server declares the team unencrypted.
+
+```sh
+bash ~/.agents/skills/agmsg/scripts/remote.sh pull \
+  --endpoint http://<server-url> \
+  --e2ee \
+  <team>
+```
+
+After `pull` reports that the team is locked, machine B runs:
 
 ```sh
 bash ~/.agents/skills/agmsg/scripts/remote.sh unlock <team> \
@@ -488,6 +516,9 @@ This is per-invocation, not remembered by the team's remote binding:
 `CURL_CA_BUNDLE` needs to be set in whatever shell runs `remote.sh`,
 including a later `remote.sh sync start <team>` after the engine crashes or
 the machine reboots — not only the shell that ran the original `connect`.
+When agmsgd runs the engine (1.10 and later), it uses the CA file paths that
+`connect` or `sync start` recorded for the team, so an engine it restarts, or
+starts again after a reboot, trusts the same CA without the variable being set.
 
 ### Using your own database instead
 

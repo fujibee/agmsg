@@ -85,6 +85,8 @@ function supervisorHarness(t, { live, cmd }) {
   const spawned = [];
   const supervisor = createSyncSupervisor({
     installRoot: root, now: () => clock.t, log: () => {}, isAlive: (pid) => live.has(pid), cmdlineOf: (pid) => cmd[pid] ?? '',
+    // Only the fake engine pid, which each test intercepts, may be signalled: never a real process.
+    signalProcess: (pid, sig) => { if (pid !== 4001) throw new Error(`a test tried to signal pid ${pid}`); return process.kill(pid, sig); },
     spawnProcess: () => { const c = new EventEmitter(); c.pid = 9000 + spawned.length; c.kill = () => true; spawned.push(c); return c; },
   });
   return { root, clock, spawned, supervisor, state: () => supervisor.states().find((s) => s.team === 'alpha') };

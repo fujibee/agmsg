@@ -90,10 +90,30 @@ flushes() { grep -c . "$FLUSHES" || true; }
   like "${lines[0]}" "This machine is not allowed to use this team*grant-add 'testteam'"
 }
 
+# A stand-in update-command.sh: answers what the test set for --newer-only.
+stub_update_command() {
+  cat > "$SCRIPTS/update-command.sh" <<STUB
+#!/usr/bin/env bash
+[ "\${1:-}" = --newer-only ] || exit 2
+[ -z "\${STUB_UPD:-}" ] || printf '%s\n' "\$STUB_UPD"
+exit "\${STUB_UPD_RC:-0}"
+STUB
+}
+
 @test "stage 2 only (nothing prints this refusal today): a too-old refusal says to update" {
   fetch_mode
-  STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
-  like "${lines[0]}" "agmsg here is too old for this server. Update with: npx -y agmsg@* install --update*"
+  stub_update_command
+  STUB_UPD="npx -y agmsg@1.11.0-rc.2 install --update" STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
+  [ "${lines[0]}" = "agmsg here is too old for this server. Update with: npx -y agmsg@1.11.0-rc.2 install --update" ]
+}
+
+@test "too old with no newer agmsg published names no command, so nothing reinstalls the same version" {
+  fetch_mode
+  stub_update_command
+  STUB_UPD_RC=3 STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
+  like "${lines[0]}" "agmsg here is too old for this server, and no newer release is published yet*"
+  unlike "$output" "*Update with*"
+  unlike "$output" "*install --update*"
 }
 
 @test "a round trip that hit its bound says it could not check, never nothing waiting" {
@@ -165,6 +185,25 @@ flushes() { grep -c . "$FLUSHES" || true; }
   : > "$TEST_SKILL_DIR/run/agmsgd-heartbeat.json"
   entry testteam alice
   [ ! -e "$TEST_SKILL_DIR/agmsg-calls" ]
+}
+
+@test "agmsgd intent unreadable (install.db unreadable): never read as off, said plainly" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  # A corrupted install.db (a real file, so -f sees it, but not a database
+  # sqlite3 can open): every read of it fails the same way -- standing in
+  # for a killed-writer file without depending on the exact WAL-recovery
+  # race (not forced on demand in CI; see the PR body). What this pins is
+  # caller behavior on ANY read failure, which is the same regardless of
+  # the mechanism.
+  printf 'not a database' > "$TEST_SKILL_DIR/run/install.db"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/agmsg-calls"\n' "$TEST_SKILL_DIR" > "$SCRIPTS/agmsg"
+  entry testteam alice
+  [ "${lines[0]}" = "agmsg is working: nothing waiting." ]
+  like "${lines[1]}" "I could not tell whether agmsgd is turned on:*"
+  # Never silently taken as off: no daemon start was skipped on a guess, and
+  # none was wrongly attempted either -- the read failed, full stop, and
+  # that is what gets said.
+  [ ! -s "$TEST_SKILL_DIR/agmsg-calls" ]
 }
 
 @test "a call without a team and an agent is refused" {
@@ -309,3 +348,4 @@ flushes() { grep -c . "$FLUSHES" || true; }
   [ "$(grep -c '^reapprove --link-only' "$CALLS")" -eq 3 ]
   [ ! -e "$TEST_SKILL_DIR/run/entry-approval-link" ]
 }
+

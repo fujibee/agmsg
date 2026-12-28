@@ -748,4 +748,4 @@ storage_compact() {
 # implementation separate from the local storage ABI so local-only callers do
 # not pay its jq/base64 dependency cost.
 # shellcheck disable=SC1090
-. "$(_d="${BASH_SOURCE[0]}"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)/sqlite-sync.sh"
+. "$(_d="${BASH_SOURCE[0]}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)/sqlite-sync.sh"

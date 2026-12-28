@@ -75,14 +75,16 @@ agmsg_session_start() {
   local stopped=0
   if [ "${AGMSGD_HEALTH:-}" != ready ]; then
     stopped=1
-    if [ "${AGMSGD_HEALTH:-}" = unchecked ]; then
+    if [ "${AGMSG_AGMSGD_START_LAUNCHED:-0}" = 1 ] && [ "${AGMSGD_HEALTH:-}" = stopped ]; then
+      : # this session start has just launched agmsgd (bring_back); nothing to report unless that fails
+    elif [ "${AGMSGD_HEALTH:-}" = unchecked ]; then
       echo "AGMSG delivery: this project's delivery is agmsgd, but agmsgd could not be checked from this session (${AGMSGD_REASON:-no reason given}). No Monitor is armed; if notices do not arrive, run: agmsg daemon status"
     else
       echo "AGMSG delivery: this project's delivery is agmsgd, but agmsgd is not running (${AGMSGD_REASON:-no reason given}). No Monitor is armed, and unread messages are kept. Start it with: agmsg daemon start"
     fi
   fi
   if ! agmsg_claude_code_native_storage_ready; then
-    echo "AGMSG delivery: its Claude channel only reads the sqlite storage and this install's storage config is not usable for it, so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
+    echo "AGMSG delivery: its Claude channel only reads the sqlite storage and this install's storage config is not usable for it, so the native channel is not used and no Monitor is armed. Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
     AGMSG_SESSION_START_SKIP_DIRECTIVE=1
     return 0
   fi
@@ -160,9 +162,9 @@ EOF
     # under the write lock): a seat held by another live session keeps its own
     # destination.
     if agmsg_role_session_mark_messaging_blocked "$pair_team" "$pair_agent" seat_pid_unresolved "$bare_sid"; then
-      echo "AGMSG delivery: this session's own process could not be identified, so the native channel is not used, no Monitor is armed, and the old delivery record for $pair_agent@$pair_team was cleared (agmsg daemon status shows seat_pid_unresolved). Next: run agmsg doctor."
+      echo "AGMSG delivery: this session's own process could not be identified, so the native channel is not used, no Monitor is armed, and the old delivery record for $pair_agent@$pair_team was cleared (agmsg daemon status shows seat_pid_unresolved). Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
     else
-      echo "AGMSG delivery: this session's own process could not be identified, so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
+      echo "AGMSG delivery: this session's own process could not be identified, so the native channel is not used and no Monitor is armed. Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
     fi
     AGMSG_SESSION_START_SKIP_DIRECTIVE=1
     return 0
@@ -182,7 +184,7 @@ EOF
   claim_result="$(actas_lock_claim "$pair_team" "$pair_agent" "$my_instance" 2>/dev/null || true)"
   [ -n "$claim_result" ] || claim_result="unknown:claim_failed"
   if [ "$claim_result" != ok ]; then
-    echo "AGMSG delivery: seat $pair_agent@$pair_team could not be claimed ($claim_result), so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
+    echo "AGMSG delivery: seat $pair_agent@$pair_team could not be claimed ($claim_result), so the native channel is not used and no Monitor is armed. Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
     AGMSG_SESSION_START_SKIP_DIRECTIVE=1
     return 0
   fi
@@ -233,7 +235,9 @@ EOF
   # top of this function, decides what this session is told.
   if [ "${SEAT_DEST_NATIVE:-0}" = 1 ] || [ "${SEAT_DEST_AGMSGD_STATE:-}" = stopped ]; then
     if [ "${SEAT_DEST_AGMSGD_STATE:-}" = stopped ]; then
-      echo "AGMSG delivery: this session's destination is recorded for $pair_agent@$pair_team; agmsgd will deliver to it directly once it is running."
+      # Silent when this session start has just launched agmsgd itself.
+      [ "${AGMSG_AGMSGD_START_LAUNCHED:-0}" = 1 ] ||
+        echo "AGMSG delivery: this session's destination is recorded for $pair_agent@$pair_team; agmsgd will deliver to it directly once it is running."
     else
       cat <<EOF
 AGMSG delivery: agmsgd is running and will deliver to this session directly (native channel). No Monitor needed.
@@ -242,7 +246,7 @@ EOF
     AGMSG_SESSION_START_SKIP_DIRECTIVE=1
     return 0
   fi
-  echo "AGMSG delivery: the delivery record for $pair_agent@$pair_team did not take (${SEAT_DEST_AGMSGD_REASON:-${SEAT_DEST_MONITOR_REASON:-delivery_record_did_not_take}}), so the native channel is not used and no Monitor is armed. Next: run agmsg doctor."
+  echo "AGMSG delivery: the delivery record for $pair_agent@$pair_team did not take (${SEAT_DEST_AGMSGD_REASON:-${SEAT_DEST_MONITOR_REASON:-delivery_record_did_not_take}}), so the native channel is not used and no Monitor is armed. Next: run bash \"$SKILL_DIR/scripts/doctor.sh\"."
   AGMSG_SESSION_START_SKIP_DIRECTIVE=1
   return 0
 }

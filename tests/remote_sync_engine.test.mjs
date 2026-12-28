@@ -29,6 +29,8 @@ import {
   consistentReadStateContext,
   configure,
   cycle,
+  driverCapabilitiesOnce,
+  recordCycleSuccess,
   newSkipState,
   noteSkips,
   skipPlan,
@@ -53,6 +55,7 @@ import {
   nextLocalAgeSnapshot,
   plaintextWriteEligible,
   pullBootstrap,
+  unlockCatchUp,
   parseStrictJsonl,
   readStateCycle,
   unlistedReadMembers,
@@ -1925,6 +1928,7 @@ const readStateHarness = (members, localAgents, events) => {
     },
     eventCall: async (name, value) => { events.push([name, value]); },
     localAgentsCall: async () => localAgents,
+    rosterNoticeMemo: new Map(),
   };
 };
 
@@ -2128,6 +2132,47 @@ test("read-state compares members by id: a renamed or departed seat is not missi
   assert.deepEqual(quiet.filter(([name]) => name === "roster.incomplete"), []);
 });
 
+test("roster.incomplete is logged once per change of the missing set, not every cycle", async () => {
+  const events = [];
+  const memo = new Map();
+  const run = async (localAgents) => {
+    const harness = readStateHarness(threeMembers, localAgents, events);
+    harness.rosterNoticeMemo = memo;
+    await readStateCycle(config, 100, harness);
+  };
+  const notices = () => events.filter(([name]) =>
+    name === "roster.incomplete" || name === "roster.caught-up");
+  // The same gap for three cycles: one line.
+  await run(["masa-claude"]);
+  await run(["masa-claude"]);
+  await run(["masa-claude"]);
+  assert.equal(notices().length, 1);
+  assert.deepEqual(notices()[0], ["roster.incomplete",
+    { server_members: 3, local_members: 1, missing: ["masa-codex", "masa-grok"] }]);
+  // The set changes: one more line, with the new set.
+  await run(["masa-claude", "masa-codex"]);
+  await run(["masa-claude", "masa-codex"]);
+  assert.equal(notices().length, 2);
+  assert.deepEqual(notices()[1][1].missing, ["masa-grok"]);
+  // Caught up: one line saying so, then quiet.
+  await run(threeMembers.map((member) => member.name));
+  await run(threeMembers.map((member) => member.name));
+  assert.equal(notices().length, 3);
+  assert.deepEqual(notices()[2], ["roster.caught-up", { server_members: 3, local_members: 3 }]);
+  // A gap that comes back is reported again.
+  await run(["masa-claude"]);
+  assert.equal(notices().length, 4);
+  assert.equal(notices()[3][0], "roster.incomplete");
+});
+
+test("a machine that never had a gap never logs roster.caught-up", async () => {
+  const events = [];
+  const harness = readStateHarness(threeMembers, threeMembers.map((member) => member.name), events);
+  await readStateCycle(config, 100, harness);
+  await readStateCycle(config, 100, harness);
+  assert.deepEqual(events.filter(([name]) => name.startsWith("roster.")), []);
+});
+
 test("localMemberIds reads the roster's ids and the journal's departures, and gives up on anything unreadable", async () => {
   const files = {
     "/t/config.json": JSON.stringify({ agents: { alpha: { member_id: "id-1" }, beta: { member_id: "id-2" } } }),
@@ -2325,6 +2370,47 @@ test("request callers cannot override the binding headers, and it sends no Autho
       assert.equal(captured["Agmsg-Protocol-Version"], "1");
       // No per-request credential on the remote-sync data plane anymore.
       assert.equal(captured.Authorization, undefined);
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
+test("request sends Agmsg-Team-Mode when the config's own team_mode is set, read live from the binding, not from a per-request header", async () => {
+  const previousResponseStub = responseStub;
+  let captured;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async (_url, init) => {
+        captured = init.headers;
+        return new Response(JSON.stringify({ protocol_version: 1,
+          server_instance_id: config.server_instance_id, team_id: config.remote_team_id }), {
+          status: 200, headers: { "Agmsg-Protocol-Version": "1" },
+        });
+      };
+      await request({ ...config, server_url: "https://sync.example", team_mode: "own" },
+        "/v1/messages", { headers: { "Agmsg-Team-Mode": "default" } });
+      assert.equal(captured["Agmsg-Team-Mode"], "own");
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
+test("request sends no Agmsg-Team-Mode at all when the config has none -- an unbound team, one connected before this build, or a server with no opinion on it", async () => {
+  const previousResponseStub = responseStub;
+  let captured;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async (_url, init) => {
+        captured = init.headers;
+        return new Response(JSON.stringify({ protocol_version: 1,
+          server_instance_id: config.server_instance_id, team_id: config.remote_team_id }), {
+          status: 200, headers: { "Agmsg-Protocol-Version": "1" },
+        });
+      };
+      await request({ ...config, server_url: "https://sync.example" }, "/v1/messages", {});
+      assert.equal("Agmsg-Team-Mode" in captured, false);
     });
   } finally {
     responseStub = previousResponseStub;
@@ -4272,6 +4358,98 @@ test("cycle: a write landing during or after an arming prepare moves the next fi
   assert.equal(next.checkpoint.fingerprint, "written-during-prepare");
 });
 
+test("cycle: an idle pull (an empty page that does not move the cursor) starts no storage driver apply, and still says pull.applied", async () => {
+  const calls = [];
+  const events = [];
+  const deps = idleCycleBaseDeps({
+    extra: {
+      ...idleDrivers(),
+      driverCall: async (operation, ...rest) => { calls.push(operation); return idleDrivers().driverCall(operation, ...rest); },
+      eventCall: async (name, fields) => { events.push([name, fields]); },
+    },
+  });
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, deps);
+  assert.ok(!calls.includes("apply"), `an idle pull started a driver apply: ${calls.join(",")}`);
+  const applied = events.find(([name]) => name === "pull.applied");
+  assert.ok(applied, "pull.applied is still written");
+  assert.equal(applied[1].skipped, "nothing pulled");
+});
+
+test("cycle: a pull that brings a message still applies it through the driver", async () => {
+  const calls = [];
+  const deps = idleCycleBaseDeps({
+    extra: {
+      ...idleDrivers(),
+      driverCall: async (operation, ...rest) => { calls.push(operation); return idleDrivers().driverCall(operation, ...rest); },
+    },
+  });
+  const baseRequest = deps.requestCall;
+  deps.requestCall = async (cfg, path, init) => {
+    if (path.startsWith("/v1/messages?after=")) {
+      return { messages: [{ id: "550e8400-e29b-41d4-a716-446655440001", server_seq: "10", envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false };
+    }
+    return baseRequest(cfg, path, init);
+  };
+  deps.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: { paths: rosterPaths, fingerprint: rosterPaths.join("|"), eligible: true, cursor: "9", armedAt: 1000 }, watchPaths: rosterPaths }, deps);
+  assert.ok(calls.includes("apply"));
+});
+
+test("driverCapabilitiesOnce: the driver is asked once per team, not on every cycle", async () => {
+  let asked = 0;
+  const call = async () => { asked += 1; return [{ type: "sync_capabilities", stage2: true }]; };
+  const a = await driverCapabilitiesOnce({ local_team: "memo-team-a" }, call);
+  const b = await driverCapabilitiesOnce({ local_team: "memo-team-a" }, call);
+  assert.deepEqual(a, b);
+  assert.equal(asked, 1);
+  await driverCapabilitiesOnce({ local_team: "memo-team-b" }, call);
+  assert.equal(asked, 2);
+});
+
+test("cycle: a wait engine (readStateIdle) skips the read-state round on an idle cycle, and runs it on the first, on a pulled message and on the safety net", async () => {
+  const fp = "fp";
+  const runs = [];
+  const mk = (extra = {}) => idleCycleBaseDeps({
+    localStoreFingerprintCall: async () => fp,
+    extra: { ...idleDrivers(), readStateCycleCall: async () => { runs.push("read-state"); }, ...extra },
+  });
+  // First cycle: nothing is armed yet, so it prepares and runs the round.
+  const armed = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, { ...mk(), readStateIdle: true });
+  assert.deepEqual(runs, ["read-state"]);
+  // Idle cycle: push prepare skipped, nothing pulled: no round.
+  runs.length = 0;
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, { ...mk(), readStateIdle: true });
+  assert.deepEqual(runs, []);
+  // The same cycle on an ordinary engine still runs it.
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, mk());
+  assert.deepEqual(runs, ["read-state"]);
+  // The safety net (checkpoint older than IDLE_SAFETY_NET_MS) runs a real prepare, and the round with it.
+  runs.length = 0;
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: { ...armed.checkpoint, armedAt: 0 }, watchPaths: armed.watchPaths }, { ...mk({}), clockCall: () => 1000 + 61_000, readStateIdle: true });
+  assert.deepEqual(runs, ["read-state"]);
+  // A cycle that pulls a message runs it.
+  runs.length = 0;
+  const withMessage = mk();
+  const base = withMessage.requestCall;
+  withMessage.requestCall = async (cfg, path, init) => path.startsWith("/v1/messages?after=")
+    ? { messages: [{ id: "550e8400-e29b-41d4-a716-446655440001", server_seq: "10", envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false }
+    : base(cfg, path, init);
+  withMessage.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: armed.checkpoint, watchPaths: armed.watchPaths }, { ...withMessage, readStateIdle: true });
+  assert.deepEqual(runs, ["read-state"]);
+});
+
+test("the cycle stamp carries the engine name only when one is given", async () => {
+  const written = [];
+  const writeFileCall = async (path, text) => { written.push(JSON.parse(text)); };
+  process.env.AGMSG_SYNC_CONNECTION_DIR = "/nonexistent-agmsg-stamp-test";
+  await recordCycleSuccess("t1", "2026-12-24T10:00:00.000Z", writeFileCall, 120, "abc123");
+  await recordCycleSuccess("t1", "2026-12-24T10:00:01.000Z", writeFileCall, 120);
+  assert.equal(written[0].engine_id, "abc123");
+  assert.equal("engine_id" in written[1], false);
+  delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+});
+
 test("cycle: an unknown fingerprint (null) runs prepare and does not arm", async () => {
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
     idleCycleBaseDeps({ localStoreFingerprintCall: async () => null, extra: idleDrivers() }));
@@ -4644,6 +4822,80 @@ test("runLoop: a completed cycle is recorded, a failed one is not", async () => 
   // once and then stopped" is a different state from "it never worked", and
   // `status` needs to be able to tell them apart.
   assert.deepEqual(await cycleRecordRun(["ok", "fail"]), [[config.local_team, "T1"]]);
+});
+
+test("runLoop: the cycle record carries how long the cycle took, from a clock read before it began", async () => {
+  let ticks = 0;
+  let duration = null;
+  let cycles = 0;
+  await assert.rejects(() => runLoop(config, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => {
+      if (cycles++ > 0) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
+      return {};
+    },
+    sleepCall: async () => {},
+    isRetryableCall: () => false,
+    eventCall: async () => {},
+    clockMsCall: () => (ticks++ === 0 ? 1000 : 1750),
+    recordCycleCall: async (team, at, writer, durationMs) => { duration = durationMs; },
+  }), /stop/);
+  assert.equal(duration, 750);
+});
+
+// A down record the restart helper of an update left behind (the helper of an earlier
+// build wrote it before this engine could run) is stale once this engine finishes a cycle.
+const standDownRecordRun = async (script) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-down-clear-"));
+  const saved = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = root;
+  try {
+    const { downNoticeKey, downNoticeSet, downNoticePath } = await import("../scripts/daemon/down-notice.mjs");
+    const stale = downNoticeKey("sync", config.local_team);
+    const skipped = downNoticeKey("sync", `${config.local_team} skipped`);
+    assert.ok(downNoticeSet(root, stale, "down", "the sync engine stood down for an update and could not be started again by itself", "bash remote.sh sync start"));
+    assert.ok(downNoticeSet(root, skipped, "degraded", "1 message could not be sent", "bash remote.sh status"));
+    let i = 0;
+    await assert.rejects(() => runLoop(config, {}, {
+      collectInstallBaselineCall: async () => null,
+      cycleCall: async () => {
+        const step = script[i++];
+        if (step === undefined) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
+        if (step === "fail") { const net = new Error("net"); net.retryable = true; throw net; }
+        return {};
+      },
+      sleepCall: async () => {},
+      isRetryableCall: (error) => error.retryable === true,
+      eventCall: async () => {},
+      recordCycleCall: async () => {},
+    }), /stop/);
+    return { stale: existsSync(downNoticePath(root, stale)), skipped: existsSync(downNoticePath(root, skipped)) };
+  } finally {
+    if (saved === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR; else process.env.AGMSG_SYNC_CONNECTION_DIR = saved;
+    await rm(root, { recursive: true, force: true });
+  }
+};
+
+test("runLoop: a stale stood-down record goes away after one good cycle, and only that record", async () => {
+  assert.deepEqual(await standDownRecordRun(["ok"]), { stale: false, skipped: true });
+});
+
+test("runLoop: a stood-down record stays while the engine's cycles keep failing", async () => {
+  assert.deepEqual(await standDownRecordRun(["fail", "fail", "fail"]), { stale: true, skipped: true });
+});
+
+test("runLoop: a failing record clear does not take down a working cycle", async () => {
+  let cycles = 0;
+  await assert.rejects(() => runLoop(config, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => { cycles += 1; if (cycles > 2) { const stop = new Error("stop"); stop.retryable = false; throw stop; } return {}; },
+    sleepCall: async () => {},
+    isRetryableCall: (error) => error.retryable === true,
+    eventCall: async () => {},
+    recordCycleCall: async () => {},
+    clearDownCall: () => { throw new Error("run directory is unwritable"); },
+  }), /stop/);
+  assert.equal(cycles, 3);
 });
 
 test("runLoop: bookkeeping that throws does not take down a working cycle", async () => {
@@ -5094,7 +5346,7 @@ function fetchGapWorld({ teamId, serverId, memberId, floor = 0, frontier, listed
           held_low: state.marker === null ? null : String(state.marker), held_low_at: null,
           marker: state.marker === null ? null : String(state.marker) }];
       }
-      if (operation === "read-prepare") { state.readPrepareCalls.push(input); return []; }
+      if (operation === "read-prepare") { state.readPrepareCalls.push(input); return state.prepareAnswers?.length ? state.prepareAnswers.shift() : []; }
       if (operation === "read-apply") { state.readApplyCalls.push(input); return []; }
       if (operation === "apply") {
         const last = input.at(-1);
@@ -5146,6 +5398,44 @@ test("pull bootstrap in fetch mode walks back to this member's own read position
   // what makes it one, and it must name this member before any read-apply.
   assert.equal(state.readPrepareCalls.length, 1);
   assert.deepEqual(state.readPrepareCalls[0][0].members, [{ member_id: memberId, name: "agentA" }]);
+});
+
+const skippedAnswer = [{ type: "sync_read_skipped", reason: "changed" }];
+async function bootstrapWithPrepareAnswers(answers) {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const memberId = "018f3f7e-0000-7000-8000-000000000010";
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "20", [{ member_id: memberId, name: "agentA" }]);
+  const { state, deps } = fetchGapWorld({ teamId, serverId, memberId, floor: 0, frontier: 15 });
+  state.prepareAnswers = answers;
+  const stderr = [];
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (text) => { stderr.push(String(text)); return true; };
+  try {
+    await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch", limit: 3 }, {
+      ...deps,
+      publicSnapshotCall: async () => ({ server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "0", features: ["roster-snapshot"] }),
+      requestPublicCall: async (_cfg, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+        throw new Error(`unexpected public call ${path}`);
+      },
+    });
+  } finally { process.stderr.write = originalWrite; }
+  return { state, stderr: stderr.join("") };
+}
+
+test("the bootstrap read-position walk asks again when read-prepare answers skipped, and applies only after it settled", async () => {
+  const { state } = await bootstrapWithPrepareAnswers([skippedAnswer]);
+  assert.equal(state.readPrepareCalls.length, 2, "skipped once, then settled");
+  assert.ok(state.readApplyCalls.length > 0, "the snapshot is applied once the members are written");
+});
+
+test("the bootstrap read-position walk never applies when read-prepare keeps answering skipped, and says so", async () => {
+  const { state, stderr } = await bootstrapWithPrepareAnswers([skippedAnswer, skippedAnswer, skippedAnswer, skippedAnswer, skippedAnswer]);
+  assert.equal(state.readPrepareCalls.length, 4, "bounded at four tries");
+  assert.equal(state.readApplyCalls.length, 0, "nothing applied against members this call never wrote");
+  assert.match(stderr, /would not settle/);
 });
 
 test("pull bootstrap in fetch mode says when this member's read position is below retention, and does not try to fetch below the floor", async () => {
@@ -5414,6 +5704,269 @@ test("pull bootstrap in fetch mode recovers a walkable member's gap on an older 
   });
   assert.ok(state.messagePaths.length > 0,
     "the walkable member's own gap (frontier 5, from-now 20) must still be recovered");
+});
+
+test("pull bootstrap in fetch mode starts from now on the snapshot's own sequence when the team's key is not installed yet, without replaying anything", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  // A sealed (age-v1) roster snapshot this install has no identity for yet --
+  // the team keeps its own key (connected with --e2ee), handed over later by
+  // hand through `unlock`, not available at pull time. `openAge` reports that
+  // distinctly as the `pending_key` cipher state, before ever touching the
+  // blob's real (here, unused) ciphertext -- this is what the fix keys off of.
+  // `sequence` and `epoch` travel outside the sealed envelope, so they are
+  // read in the clear regardless.
+  const envelope = { v: 1, cipher: "age-v1", key_id: "team-key-1", blob: "unused" };
+  const blob = Buffer.from(JSON.stringify(envelope), "utf8").toString("base64");
+  const messagePaths = [];
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787", sync: "fetch" }, {
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_cfg, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+      messagePaths.push(path);
+      throw new Error(`unexpected message fetch ${path}`);
+    },
+    driverCall: async (operation) => {
+      if (operation === "capabilities") return [{ type: "sync_driver_capabilities", capabilities: [] }];
+      if (operation === "apply") return [{ type: "sync_apply_result" }];
+      throw new Error(`unexpected driver call ${operation}`);
+    },
+    rosterDriverCall: async () => { throw new Error("the roster must not be written without the key"); },
+    localMemberIdsCall: async () => null,
+    evaluateCall: async () => { throw new Error("no message may be evaluated: nothing should be fetched"); },
+    eventCall: async () => {},
+  });
+  assert.equal(messagePaths.length, 0, "no message page was fetched before the key is available");
+});
+
+// `unlockCatchUp` is the other half of the fix above: once `unlock` has
+// imported the key, it brings in the roster `pullBootstrap` could not read
+// and closes this member's own read gap -- without replaying any page
+// beyond it. Unlike the `pending_key` test above, the key really is
+// installed here, so opening the snapshot goes all the way through real
+// age decryption (not stubbed), the same way "a fresh age-v1 connect"
+// above seals one.
+test("unlock catch-up seeds the roster from a real sealed snapshot and closes this member's read gap, without replaying past it", async (t) => {
+  if (!realAgeAvailable()) {
+    t.skip("age is not on PATH and AGMSG_AGE_BIN is not set");
+    return;
+  }
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const keyId = "epoch-initial";
+  const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+  const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+  const alice = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealRosterSnapshot({
+    teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+    maxBlobBytes: 1_048_576, protocolVersion: 1,
+    projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+  });
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-"));
+  const identityPath = join(root, "identity");
+  await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+  try {
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    const rosterInputs = [];
+    const committedReadPositionArgs = [];
+    const fetchDownCalls = [];
+    const result = await unlockCatchUp(unlockedConfig, {
+      publicCall: async (_cfg, path) => {
+        assert.equal(path, "/v1/roster-snapshot");
+        return { sequence: "20", epoch: 0, blob };
+      },
+      rosterDriverCall: async (operation, _cfg, input) => {
+        rosterInputs.push({ operation, input });
+        return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+      },
+      localMemberIdsCall: async () => ({
+        ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+      }),
+      committedReadPositionCall: async (_cfg, memberIds, _known, seededMemberIds) => {
+        committedReadPositionArgs.push({ memberIds: new Set(memberIds), seededMemberIds: new Set(seededMemberIds) });
+        return 15n;
+      },
+      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); return { complete: true }; },
+      driverCall: async (operation) => {
+        if (operation === "history-bound") {
+          return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
+        }
+        throw new Error(`unexpected driver call ${operation}`);
+      },
+      requestCall: async (_cfg, path) => {
+        assert.equal(path, "/v1/capabilities");
+        return { min_available_seq: "0" };
+      },
+      eventCall: async () => {},
+    });
+    assert.equal(rosterInputs.length, 1);
+    const seedCall = rosterInputs[0].input.filter((record) => record.type === "sync_pull_message");
+    assert.equal(seedCall.length, 1, "the real decrypted member was seeded");
+    assert.equal(seedCall[0].projection.member_id, alice.member_id);
+    assert.equal(committedReadPositionArgs.length, 1);
+    assert.ok(committedReadPositionArgs[0].memberIds.has(alice.member_id),
+      "the newly seeded member is among the members this member's read position is checked against");
+    assert.ok(committedReadPositionArgs[0].seededMemberIds.has(alice.member_id),
+      "the newly seeded member is walkable");
+    assert.deepEqual(fetchDownCalls, [15n], "the gap down to the read position is closed, once");
+    assert.equal(result.roster_seeded, true);
+    assert.equal(result.read_position, "15");
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("unlock catch-up does not replay anything when this member is already caught up to its own cursor", async (t) => {
+  if (!realAgeAvailable()) {
+    t.skip("age is not on PATH and AGMSG_AGE_BIN is not set");
+    return;
+  }
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const keyId = "epoch-initial";
+  const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+  const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+  const alice = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealRosterSnapshot({
+    teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+    maxBlobBytes: 1_048_576, protocolVersion: 1,
+    projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+  });
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-caught-up-"));
+  const identityPath = join(root, "identity");
+  await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+  try {
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    const fetchDownCalls = [];
+    const result = await unlockCatchUp(unlockedConfig, {
+      publicCall: async () => ({ sequence: "20", epoch: 0, blob }),
+      rosterDriverCall: async () => [{ type: "roster_sync_apply_outcome", status: "imported" }],
+      localMemberIdsCall: async () => ({
+        ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+      }),
+      // Already at the cursor the next line reports as this install's own --
+      // nothing to walk back for.
+      committedReadPositionCall: async () => 20n,
+      fetchDownToReadPositionCall: async (_cfg, readPosition) => { fetchDownCalls.push(readPosition); return { complete: true }; },
+      driverCall: async (operation) => {
+        if (operation === "history-bound") {
+          return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
+        }
+        throw new Error(`unexpected driver call ${operation}`);
+      },
+      requestCall: async () => ({ min_available_seq: "0" }),
+      eventCall: async () => {},
+    });
+    assert.deepEqual(fetchDownCalls, [], "already caught up: no page is fetched");
+    assert.equal(result.read_position, "20");
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("unlock catch-up seeds the roster but throws, keeping the catch-up owed, when the read-position check itself fails", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-incomplete-"));
+  try {
+    if (!realAgeAvailable()) { t.skip("age is not on PATH and AGMSG_AGE_BIN is not set"); return; }
+    const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+    const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+    const identityPath = join(root, "identity.key");
+    await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+    const teamId = "018f3f7e-5555-7000-8000-000000000001";
+    const keyId = "018f3f7e-5555-7000-8000-000000000002";
+    const alice = { member_id: "018f3f7e-5555-7000-8000-000000000010", name: "alice" };
+    const blob = sealRosterSnapshot({
+      teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+    });
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    let rosterApplied = false;
+    await assert.rejects(
+      () => unlockCatchUp(unlockedConfig, {
+        publicCall: async () => ({ sequence: "20", epoch: 0, blob }),
+        rosterDriverCall: async () => {
+          rosterApplied = true;
+          return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+        },
+        localMemberIdsCall: async () => ({
+          ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+        }),
+        committedReadPositionCall: async () => { throw new Error("read-state outage"); },
+        fetchDownToReadPositionCall: async () => { throw new Error("must not be called"); },
+        driverCall: async () => { throw new Error("must not be called"); },
+        requestCall: async () => { throw new Error("must not be called"); },
+        eventCall: async () => {},
+      }),
+      /could not be fully brought in/,
+      "a caught read-position failure must not be reported as a completed catch-up",
+    );
+    assert.equal(rosterApplied, true, "the roster half still seeds even though the read-position half failed");
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("unlock catch-up seeds the roster but throws, keeping the catch-up owed, when the gap walk is incomplete", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-unlock-catch-up-gap-incomplete-"));
+  try {
+    if (!realAgeAvailable()) { t.skip("age is not on PATH and AGMSG_AGE_BIN is not set"); return; }
+    const identity = "AGE-SECRET-KEY-14Z7XMNPZTPEMMM6DG2FSKEH042L7UMU79T645GAQJKU2LLJGPM2S7GWNLQ";
+    const recipient = "age1ykvctct4aklx4f4mnjd8rmzqs7p2le9ufg4faydljsk5mvcy0pls27mu64";
+    const identityPath = join(root, "identity.key");
+    await writeFile(identityPath, `${identity}\n`, { mode: 0o600 });
+    const teamId = "018f3f7e-6666-7000-8000-000000000001";
+    const keyId = "018f3f7e-6666-7000-8000-000000000002";
+    const alice = { member_id: "018f3f7e-6666-7000-8000-000000000010", name: "alice" };
+    const blob = sealRosterSnapshot({
+      teamId, epoch: "0", sequence: "20", cipher: "age-v1", keyId, recipients: [recipient],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "20", members: [alice] },
+    });
+    const unlockedConfig = { ...config, remote_team_id: teamId, age_v1: {
+      identity_files: { [keyId]: identityPath },
+      epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        cipher: "age-v1", key_id: keyId, recipients: [recipient] }] }],
+    } };
+    await assert.rejects(
+      () => unlockCatchUp(unlockedConfig, {
+        publicCall: async () => ({ sequence: "20", epoch: 0, blob }),
+        rosterDriverCall: async () => [{ type: "roster_sync_apply_outcome", status: "imported" }],
+        localMemberIdsCall: async () => ({
+          ids: new Set([alice.member_id]), left: new Set(), names: new Map([[alice.member_id, "alice"]]),
+        }),
+        committedReadPositionCall: async () => 15n,
+        // Looks like it ran, but says the walk did not reach the read position --
+        // the shape a bounded-pages or a caught page-fetch error returns.
+        fetchDownToReadPositionCall: async () => ({ complete: false }),
+        driverCall: async (operation) => {
+          if (operation === "history-bound") {
+            return [{ type: "sync_history_bound", transport_cursor: "20", held_low: null, marker: null }];
+          }
+          throw new Error(`unexpected driver call ${operation}`);
+        },
+        requestCall: async () => ({ min_available_seq: "0" }),
+        eventCall: async () => {},
+      }),
+      /could not be fully brought in/,
+      "an incomplete gap walk must not be reported as a completed catch-up",
+    );
+  } finally {
+    await rm(root, { recursive: true });
+  }
 });
 
 test("pull bootstrap seeds from a roster snapshot even when retention has cut the mutation that is already in it", async () => {

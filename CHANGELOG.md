@@ -4,6 +4,46 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.6] - 2026-12-24
+
+### Upgrade notes
+- Codex: the first Codex start in each project after the update rewrites the agmsg entries of that project's `.codex/hooks.json`. Other entries in the file are kept. This happens on every platform. On Windows it is what puts the byte-copy fix below into effect.
+- agmsgd: a seat that agmsgd refuses now shows up where you look. After the update, doctor, the seat's own session start, `agmsg delivery status` and the `send` notice may name a seat that has been refused for a while without anyone seeing it. Each line says how to recover (usually `/agmsg actas <agent>` in that seat's session).
+
+### Fixed
+- agmsgd: a seat that agmsgd refuses is never silent. Every refusal reason in the Claude Code and Codex queues now writes the same down record a missing destination already wrote, after the same 10 minutes. Doctor, the seat's own session start, `agmsg delivery status` and senders read that record, and each record names its fix. A session whose recorded project is a subdirectory of the registered project is accepted instead of refused, and the Claude Code session start corrects a record that names another project (#2319)
+- agmsgd: a seat removed from the roster takes its down record with it, so doctor and senders stop naming a seat that no longer exists. A seat of a team whose roster cannot be read keeps its record (#2326)
+- Codex (Windows): the hook copies its output as bytes, so non-ASCII text, such as an agent name or a message in Japanese, reaches Codex intact on a console that uses code page 932 (#2322)
+- grok: on Linux with grok 1.0.100, a session whose recorded start time is in clock ticks is recognized as the same process, so its pane is recorded again instead of `unknown` (#2225, contributed by @joelmitz)
+- session start and the skill: the hints name the doctor script by its path (`bash <install>/scripts/doctor.sh`) instead of `agmsg doctor`, which the CLI does not accept (#2323)
+- sync: an idle sync engine skips the push preparation again. The check now uses a fingerprint of what the push reads, and that fingerprint does not change between cycles when nothing new is waiting (#2183)
+- remote: `status --json` shows a team's endpoint as scheme, host and port, like the text `status` (#2171)
+
+### CI
+- a push to `main` runs no tests; the pull request and the daily full run cover it (#2172)
+- the daily full run is re-run once when a job never got a runner (#2222)
+
+[1.9.6]: https://github.com/fujibee/agmsg/compare/v1.9.5...v1.9.6
+
+## [1.9.5] - 2026-12-02
+
+### Fixed
+- sync: a store first synced with 1.7.2 or earlier and upgraded to 1.7.3 through 1.9.4 could hold the store's write lock for minutes on every sync cycle, so sends failed with `database is locked`. Preparing read state now looks up the store's held messages through their sequence index, and takes well under a second on such a store (#2148)
+- actas: an `actas` typed in a seat's own pane takes that pane over again. An older placement record for the pane, including the same seat's record from another team, is replaced and reported as `placement=replaced` instead of leaving the pane unrecorded (#2139)
+- sync: the sync engine logs `roster.incomplete` once when the set of missing members appears or changes, and one `roster.caught-up` line when it clears, instead of repeating it every cycle (#2157)
+
+[1.9.5]: https://github.com/fujibee/agmsg/compare/v1.9.4...v1.9.5
+
+## [1.9.4] - 2026-12-01
+
+### Fixed
+- remote: an encrypted (age-v1) team on an `http://` endpoint syncs again, whatever the address. Its message bodies are sealed before they leave the machine, so `connect --e2ee`, the sync engine and `set-endpoint` accept any `http://` address for it; plaintext teams keep the address rule, including the Tailscale addresses. `install --update` starts again the sync engine of an encrypted team that stopped for its `http://` address, so nothing has to be typed (#2133)
+
+### Added
+- remote: `pull --e2ee` pulls an encrypted team from an internet `http://` address. The pull stops after the team snapshot, before any message is fetched, if the server declares the team unencrypted (#2133)
+
+[1.9.4]: https://github.com/fujibee/agmsg/compare/v1.9.3...v1.9.4
+
 ## [1.9.3] - 2026-11-30
 
 ### Changed

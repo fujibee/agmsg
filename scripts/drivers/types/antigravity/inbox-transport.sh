@@ -32,7 +32,9 @@ bash "$SKILL_DIR/scripts/identities.sh" "$project" antigravity | awk -F '\t' -v 
 case "$command" in
  claim) actas_lock_claim "$team" "$role" "$owner"; exit ;;
  verify)
-   if [ -n "${AGMSG_TEST_VERIFY_SIGNAL:-}" ]; then
+   # Test seam: counts verify calls once the test has armed it (after the bridge is idle), so a slow
+   # start that makes extra ticks before "ready" cannot reach the signal early.
+   if [ -n "${AGMSG_TEST_VERIFY_SIGNAL:-}" ] && [ -f "${AGMSG_TEST_VERIFY_SIGNAL}.arm" ]; then
      _n=0; [ -f "${AGMSG_TEST_VERIFY_SIGNAL}.count" ] && _n=$(cat "${AGMSG_TEST_VERIFY_SIGNAL}.count")
      _n=$((_n + 1)); printf '%s\n' "$_n" > "${AGMSG_TEST_VERIFY_SIGNAL}.count"
      if [ "$_n" -ge 3 ]; then kill -TERM $$; fi

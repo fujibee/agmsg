@@ -15,7 +15,9 @@
 #   14  the loaded storage driver has no such operation
 set -euo pipefail
 
-SCRIPT_DIR="$(_d="$0"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)"
+# Node passes native paths on Windows (`\` separators). Only paths that start
+# with a drive letter or are UNC get normalized; no extra process is started.
+SCRIPT_DIR="$(_d="$0"; case "$_d" in ([A-Za-z]:[\\/]*|\\\\*) _d="${_d//\\//}" ;; esac; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 export SKILL_DIR
 # shellcheck disable=SC1091
@@ -58,6 +60,8 @@ case "$op" in
              storage_sync_reprocess "$@" ;;
   history-position) command -v storage_sync_history_position >/dev/null 2>&1 || exit 14
                     storage_sync_history_position "$@" ;;
+  history-count) command -v storage_sync_history_count >/dev/null 2>&1 || exit 14
+                 storage_sync_history_count "$@" ;;
   history-bound) command -v storage_sync_history_bound >/dev/null 2>&1 || exit 14
                  storage_sync_history_bound "$@" ;;
   history-range) command -v storage_sync_history_range >/dev/null 2>&1 || exit 14

@@ -305,12 +305,14 @@ _placement() {   # <team> <agent> -> "<terminal>:<id>" or empty
   # would otherwise refuse bob forever, so the claim retires it -- but only the
   # records that point at THIS pane and belong to no other live session.
   #   - alice in another team has a record for another pane: untouched
-  #   - a seat that another session holds, in another pane: its record stays and
-  #     it still refuses whoever acts from that pane
-  #   - a seat held by ANOTHER PROCESS OF THE SAME SESSION ID (the lock owner is
-  #     "<sid>.<pid>", and only the whole thing says whose it is): kept
-  #   - a record of ANOTHER TEAM that points at the same pane and has no lock:
-  #     kept, so the name acting from there is still refused
+  # An actas typed in a pane takes that pane over, whoever's record points at
+  # it: the seat acting now is the one sitting there. So these are replaced
+  # (placement=replaced), not obeyed:
+  #   - a seat that another session holds
+  #   - a seat held by ANOTHER PROCESS OF THE SAME SESSION ID
+  #   - a record of ANOTHER TEAM that points at the same pane and has no lock
+  # Only a caller that is not an actas (no takeover flag) still refuses; see the
+  # last case.
   _join_unnamed team bob
   _join_unnamed team2 alice
   _join_unnamed team eve
@@ -330,21 +332,21 @@ _placement() {   # <team> <agent> -> "<terminal>:<id>" or empty
 
   _under_tmux /tmp/s 4242 %5
   run bash "$SKILL_DIR/scripts/actas-claim.sh" /tmp/p claude-code frank sid-frank
-  grep -q 'already recorded as' <<<"$output"            # held by another session: still a rival
-  [ -z "$(_placement team frank)" ]
-  [ "$(_placement team eve)" = 'tmux:/tmp/s:%5' ]
+  grep -q '^placement=replaced team=team previous=' <<<"$output"   # held by another session: taken over
+  refute grep -q 'already recorded as' <<<"$output"
+  [ "$(_placement team frank)" = 'tmux:/tmp/s:%5' ]
+  [ -z "$(_placement team eve)" ]
 
-  # Same bare session id, another live process: the lock owner differs only in
-  # its pid, and that is enough for the seat to stay.
+  # Same bare session id, another live process: taken over all the same.
   _join_unnamed team gina
   _join_unnamed team hank
   agmsg_write_atomic "$(agmsg_spawn_path team gina)" "$(printf 'tmux:/tmp/s:%%6\t/tmp/p\tclaude-code')"
   printf 'sid-hank.%s\n' "$$" > "$(actas_lock_path team gina)"
   _under_tmux /tmp/s 4242 %6
   run bash "$SKILL_DIR/scripts/actas-claim.sh" /tmp/p claude-code hank sid-hank
-  grep -q 'already recorded as' <<<"$output"
-  [ -z "$(_placement team hank)" ]
-  [ "$(_placement team gina)" = 'tmux:/tmp/s:%6' ]
+  grep -q '^placement=replaced team=team previous=' <<<"$output"
+  [ "$(_placement team hank)" = 'tmux:/tmp/s:%6' ]
+  [ -z "$(_placement team gina)" ]
 
   # An owner whose process is gone (#1910): the session ended and left its pane
   # record behind, so it does not block the live seat that took the pane.
@@ -360,18 +362,18 @@ _placement() {   # <team> <agent> -> "<terminal>:<id>" or empty
   [ -z "$(_placement team olga)" ]
   [ "$(_placement team pia)" = 'tmux:/tmp/s:%10' ]
 
-  # A record of another team for the same pane, no lock: not this team's, so not
-  # retired, and it still refuses.
+  # A record of another team for the same pane, no lock: taken over as well.
   _join_unnamed team jack
   _join_unnamed team2 iris
   agmsg_write_atomic "$(agmsg_spawn_path team2 iris)" "$(printf 'tmux:/tmp/s:%%7\t/tmp/p\tclaude-code')"
   _under_tmux /tmp/s 4242 %7
   run bash "$SKILL_DIR/scripts/actas-claim.sh" /tmp/p claude-code jack sid-jack
-  grep -q 'already recorded as' <<<"$output"
-  [ -z "$(_placement team jack)" ]
-  [ "$(_placement team2 iris)" = 'tmux:/tmp/s:%7' ]
+  grep -q '^placement=replaced team=team previous=' <<<"$output"
+  [ "$(_placement team jack)" = 'tmux:/tmp/s:%7' ]
+  [ -z "$(_placement team2 iris)" ]
 
   # Owner and instance both BARE: equal, and so no proof of whose the lock is.
+  # Called without the takeover flag (not an actas), so the refusal stands.
   _join_unnamed team lena
   _join_unnamed team mark
   agmsg_write_atomic "$(agmsg_spawn_path team lena)" "$(printf 'tmux:/tmp/s:%%8\t/tmp/p\tclaude-code')"

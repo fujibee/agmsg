@@ -34,12 +34,17 @@ fi
 # leaves an install agmsgd refuses to start ("could not read this install's record"). Only the
 # owner's choice is carried over: whether agmsgd was turned on.
 if [ -f "$SRC/run/install.db" ] && [ -f "$SKILL_DIR/run/install.db" ]; then
-  desired="$(sqlite3 -readonly "$SRC/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r')" || desired=""
-  case "$desired" in
-    on|off)
-      sqlite3 "$SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='$desired';" 2>/dev/null \
-        || echo "claude-code-remote restore: could not carry over whether agmsgd was on (it was $desired); run: agmsg daemon start" >&2 ;;
-  esac
+  # shellcheck disable=SC1091
+  . "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../lib" && pwd)/sqlite-output.sh"
+  if desired="$(agmsg_sqlite_capture_ro "$SRC/run/install.db" "SELECT desired FROM daemon_intent;")"; then
+    case "$desired" in
+      on|off)
+        sqlite3 "$SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='$desired';" 2>/dev/null \
+          || echo "claude-code-remote restore: could not carry over whether agmsgd was on (it was $desired); run: agmsg daemon start" >&2 ;;
+    esac
+  else
+    echo "claude-code-remote restore: could not read whether agmsgd was turned on in the backup ($desired); run: agmsg daemon start if it should be on" >&2
+  fi
 fi
 echo "claude-code-remote restore: restored $restored sqlite store(s)"
 

@@ -2297,7 +2297,10 @@ JSON
 
   # The login shell's stdout is thrown away, and PowerShell prints the file.
   grep -Fq 'Out-Null' "$cwf"
-  grep -Fq 'Get-Content' "$cwf"
+  # ... as bytes, never decoded and re-encoded in the console's code page (#2282).
+  grep -Fq '[IO.File]::ReadAllBytes($o)' "$cwf"
+  grep -Fq '[Console]::OpenStandardOutput()' "$cwf"
+  refute grep -Fq 'Get-Content' "$cwf"
 
   # The status the hook reports is the command's, not the cleanup's.
   grep -Fq 'exit $rc' "$cwf"
@@ -2370,6 +2373,23 @@ JSON
   [ "$(tr -d ' \t\r\n' < "$TEST_PROJECT/ps-quiet" | wc -c | tr -d ' ')" = "0" ]
 }
 
+
+# #2282: a non-ASCII payload reaches stdout byte for byte. Under a Japanese console
+# (code page 932) Get-Content re-encoded it as CP932, which Codex then read as UTF-8.
+@test "windows-wrapper: a UTF-8 payload comes out byte for byte (#2282)" {
+  skip_unless_windows "the wrapper is PowerShell; only Windows can run it"
+  . "$SCRIPTS/lib/hooks-json.sh"
+
+  local emit="$TEST_PROJECT/emit-utf8.sh"
+  printf '#!/bin/sh\nprintf %%s "{\\"reason\\":\\"\xe8\xa8\x8e\xe8\xab\x96 1\\"}"\n' > "$emit"
+  chmod +x "$emit"
+  local ps1="$TEST_PROJECT/wrap-utf8.ps1"
+  windows_wrap "sh '$emit'" > "$ps1"
+  # MSYS rewrites a bare /c argument into a path, which leaves cmd.exe interactive.
+  MSYS2_ARG_CONV_EXCL="*" cmd.exe /c "chcp 932 >nul & powershell -NoProfile -ExecutionPolicy Bypass -File $(cygpath -w "$ps1") > $(cygpath -w "$TEST_PROJECT/out.bin")"
+  printf '{"reason":"\xe8\xa8\x8e\xe8\xab\x96 1"}' > "$TEST_PROJECT/expected.bin"
+  cmp "$TEST_PROJECT/expected.bin" "$TEST_PROJECT/out.bin"
+}
 
 # --- #1003: codex mid-turn PostToolUse hook install/strip/status wiring ---
 #
@@ -4887,12 +4907,28 @@ EOF
 # The direct (hook-started) bridge steps aside while agmsgd delivers Codex
 # notices; every other state keeps it.
 _codex_direct_bridge_run() {   # <desired|none> [delivery-choice mode]
+  # The Codex session hook below must never reach a real profile, whatever the caller's shell exports.
+  mkdir -p "$BATS_TEST_TMPDIR/codex-home"
+  export CODEX_HOME="$BATS_TEST_TMPDIR/codex-home"
   bash "$SCRIPTS/join.sh" team alice codex "$TEST_PROJECT" >/dev/null
   _seed_role_record team alice thread-gate "$TEST_PROJECT" codex
   mkdir -p "$TEST_SKILL_DIR/run"
   if [ "$1" != none ]; then
     sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
     sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='$1';"
+  fi
+  # A connected team (the binding is what session start asks for before it brings agmsgd back).
+  if [ -n "${GATE_CONNECT:-}" ]; then
+    local _cfg="$TEST_SKILL_DIR/teams/team/config.json" _esc _upd
+    _esc="$(sed "s/'/''/g" "$_cfg")"
+    _upd="$(sqlite3 :memory: "SELECT json_set('$_esc', '\$.remote_binding', json_object('endpoint', 'https://remote.example', 'connected_at', '2026-07-30T00:00:00Z', 'disconnected_at', null));")"
+    printf '%s\n' "$_upd" > "$_cfg"
+  fi
+  # Sync mode agmsgd: session start brings a down agmsgd back (daemon.sh stands in, recording its argv).
+  if [ -n "${GATE_SYNC_MODE:-}" ]; then
+    printf '%s\n' "$GATE_SYNC_MODE" > "$TEST_SKILL_DIR/run/sync-mode"
+    printf '#!/usr/bin/env bash\necho "$*" >> "%s/daemon-argv"\nexit "${GATE_DAEMON_RC:-0}"\n' "$TEST_SKILL_DIR" > "$SCRIPTS/daemon.sh"
+    chmod +x "$SCRIPTS/daemon.sh" "$SCRIPTS/remote.sh"
   fi
   if [ -n "${GATE_UNVERIFIABLE:-}" ]; then
     sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE meta SET node_path='$(command -v node)';
@@ -4931,6 +4967,44 @@ SH
   [ ! -f "$GATE_LOG" ]
   [ ! -e "$TEST_SKILL_DIR"/run/codex-bridge.*.thread ]
   [ "$(printf '%s\n' "$GATE_OUT" | grep -c 'agmsgd delivers notices for this session')" -eq 1 ]
+}
+
+@test "session-start.sh for codex under sync mode agmsgd: the session that launches agmsgd prints no 'not running' line" {
+  GATE_CONNECT=1 GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
+  local i=0
+  while [ "$i" -lt 50 ] && [ ! -s "$TEST_SKILL_DIR/daemon-argv" ]; do sleep 0.1; i=$((i + 1)); done
+  grep -q 'start --only-if-op-gen' "$TEST_SKILL_DIR/daemon-argv"
+  refute grep -q 'is not running' <<<"$GATE_OUT"
+  refute grep -q 'NOT delivered' <<<"$GATE_OUT"
+}
+
+@test "session-start.sh under sync mode agmsgd brings agmsgd back although a -readonly open of install.db is refused (the killed-writer WAL case)" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  local stubbin="$TEST_SKILL_DIR/stubbin" real_sqlite3
+  mkdir -p "$stubbin"
+  real_sqlite3="$(command -v sqlite3)"
+  cat > "$stubbin/sqlite3" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "-readonly" ]; then
+    echo "Error: in prepare, attempt to write a readonly database (8)" >&2
+    exit 8
+  fi
+done
+exec "$real_sqlite3" "\$@"
+STUB
+  chmod +x "$stubbin/sqlite3"
+  PATH="$stubbin:$PATH" GATE_CONNECT=1 GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
+  local i=0
+  while [ "$i" -lt 50 ] && [ ! -s "$TEST_SKILL_DIR/daemon-argv" ]; do sleep 0.1; i=$((i + 1)); done
+  grep -q 'start --only-if-op-gen' "$TEST_SKILL_DIR/daemon-argv"
+}
+
+@test "session-start.sh under sync mode agmsgd with no connected team: agmsgd is not started and the sync line is not printed" {
+  GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
+  sleep 1
+  [ ! -f "$TEST_SKILL_DIR/daemon-argv" ]
+  refute grep -q 'sync mode is agmsgd' <<<"$GATE_OUT"
 }
 
 @test "session-start.sh for codex: agmsgd on but stopped -> no bridge, and the line says notices are not delivered and how to start it" {

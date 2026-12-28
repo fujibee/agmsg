@@ -17,6 +17,7 @@ import { limitReached, limitsCapability, NO_LIMITS, type Limits } from "./limits
 const TEAMS_LIMIT_LOCK = 4120300147;
 import { assertNotFenced } from "./fence.js";
 import { assertRowGeneration, claimMismatch, currentClaimGeneration, isReleased, lockTeamClaim } from "./claim-fence.js";
+import { staleMarkMembers } from "./read-mark-guard.js";
 
 type TeamRow = {
   team_id: string;
@@ -415,7 +416,8 @@ export async function postMessages(
 export async function syncReadState(
   pool: Pool,
   teamId: string,
-  input: ReadStateSyncInput,
+  rawInput: ReadStateSyncInput,
+  guardFunction: string | null = null,
 ): Promise<Record<string, unknown>> {
   return inTransaction(pool, async (client) => {
     const serverId = await serverInstanceId(client);
@@ -424,6 +426,14 @@ export async function syncReadState(
     const binding = { serverInstanceId: serverId, teamId };
     const floor = BigInt(team.min_available_seq);
     const current = BigInt(team.current_seq);
+
+    // The read-mark guard (read-mark-guard.ts): asked once, here, before any
+    // validation, so a stale mark neither fails it nor counts toward a limit.
+    // Without a device header or a configured function this changes nothing.
+    const stale = await staleMarkMembers(client, guardFunction, teamId, rawInput.updates);
+    const input = stale.size === 0
+      ? rawInput
+      : { ...rawInput, updates: rawInput.updates.filter((update) => !stale.has(update.member_id)) };
 
     // member_id is opaque read-state identity here, the same as wire_id
     // below: a late joiner may sync read state before its own member row

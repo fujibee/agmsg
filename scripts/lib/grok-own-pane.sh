@@ -13,8 +13,8 @@
 #
 #   1. GROK_SESSION_ID names this session.
 #   2. GROK_HOME/active_sessions.json maps it to the session's own process, the TUI,
-#      accepted only when that process's age matches the start time grok recorded
-#      (a stale entry whose pid was reused by another process is not trusted).
+#      accepted only when that process is the one grok recorded (a stale entry
+#      whose pid was reused by another process is not trusted).
 #   3. TUI -> pane: that process's own HERDR_* / TMUX* environment.
 #
 # Only a process with a `grok agent leader` among its ancestors takes this path; any
@@ -67,14 +67,30 @@ _agmsg_gop_under_leader() {
 }
 
 # Is <pid> the process active_sessions.json recorded, not a later one that reused the
-# number? grok writes the process's start time (pid_start, microseconds since the
-# epoch) beside the pid; the process's age (ps etime) must put its start within a few
-# seconds of it. Checked against a live grok: pid 69890, etime 3-06:38:36 at epoch
-# 1795156925 -> start 1794873809, pid_start 1794873809001420.
+# number? grok writes pid_start in one of two units:
+#   - Linux clock ticks since boot (/proc/<pid>/stat field 22). grok 1.0.100
+#     writes this; a live TUI's field 22 equalled the recorded value exactly
+#     (2026-12-04, pid 126055, pid_start 49707309).
+#   - epoch microseconds, the older shape. A live grok: pid 69890, etime
+#     3-06:38:36 at epoch 1795156925 -> start 1794873809, pid_start
+#     1794873809001420. The process's age (ps etime) must put its start within
+#     a few seconds of that.
+# Ticks and microseconds do not overlap (years of uptime stay far below 1e15),
+# so an exact field-22 match is the tick form and the etime window is the other.
 #   0 same process   1 a different one (or none)   2 cannot tell
 _agmsg_gop_same_process() {   # <pid> <pid_start>
-  local et days="" h m s secs start now
+  local et days="" h m s secs start now stat rest tok
+  local -a a
   case "$2" in ''|*[!0-9]*) return 2 ;; esac
+  if [ -r "/proc/$1/stat" ]; then
+    stat="$(cat "/proc/$1/stat" 2>/dev/null)" || stat=""
+    if [ -n "$stat" ]; then
+      rest="${stat##*)}"
+      read -ra a <<< "$rest"
+      tok="${a[19]:-}"
+      [ "$tok" = "$2" ] && return 0
+    fi
+  fi
   et="$(ps -o etime= -p "$1" 2>/dev/null)" || return 1
   et="${et//[[:space:]]/}"
   [ -n "$et" ] || return 1

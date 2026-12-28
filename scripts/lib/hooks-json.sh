@@ -137,6 +137,12 @@ strip_agmsg_event_file() {
 # composed, not just its last element. The exit status is carried across
 # explicitly; without it the hook would report on `Remove-Item`.
 #
+# The file is copied to stdout as bytes, never read as text. Get-Content decodes
+# it into a string and PowerShell writes that string in the console's output
+# encoding, which is CP932 on a Japanese Windows while Codex reads the hook's
+# stdout as UTF-8 (#2282): the text arrives as mojibake, and a trailing newline
+# is appended. A byte copy touches neither, in PowerShell 7 and 5.1 alike.
+#
 # No `\"` anywhere in what is emitted: PowerShell reads a backslash-escaped
 # quote as a literal backslash and ends the string there (see the codex
 # template's warning).
@@ -150,7 +156,7 @@ windows_wrap() {
   # at `Replace('\','/')` through a format emitted `\\`, `\` and then nothing,
   # and only the last one was visible as wrong. One layer, and the layer is
   # bash's own double-quote rules.
-  printf '%s' "\$b=\$env:GIT_BASH; if (-not \$b) { \$b=\$env:AGMSG_BASH }; if (-not \$b) { \$b='C:\\Program Files\\Git\\bin\\bash.exe' }; \$o=[IO.Path]::GetTempFileName(); \$s=[IO.Path]::GetTempFileName(); [IO.File]::WriteAllText(\$s,'$bash_cmd_ps',(New-Object System.Text.UTF8Encoding \$false)); \$env:AGMSG_HOOK_OUT=\$o; & \$b -l (\$s.Replace('\\','/')) | Out-Null; \$rc=\$LASTEXITCODE; Get-Content -Raw -LiteralPath \$o; Remove-Item -Force -LiteralPath \$o,\$s -ErrorAction SilentlyContinue; exit \$rc"
+  printf '%s' "\$b=\$env:GIT_BASH; if (-not \$b) { \$b=\$env:AGMSG_BASH }; if (-not \$b) { \$b='C:\\Program Files\\Git\\bin\\bash.exe' }; \$o=[IO.Path]::GetTempFileName(); \$s=[IO.Path]::GetTempFileName(); [IO.File]::WriteAllText(\$s,'$bash_cmd_ps',(New-Object System.Text.UTF8Encoding \$false)); \$env:AGMSG_HOOK_OUT=\$o; & \$b -l (\$s.Replace('\\','/')) | Out-Null; \$rc=\$LASTEXITCODE; \$x=[IO.File]::ReadAllBytes(\$o); \$w=[Console]::OpenStandardOutput(); \$w.Write(\$x,0,\$x.Length); \$w.Flush(); Remove-Item -Force -LiteralPath \$o,\$s -ErrorAction SilentlyContinue; exit \$rc"
 }
 
 # Append a single entry of the form {"matcher":"","hooks":[{"type":"command","command":"<cmd>"}]}

@@ -151,14 +151,11 @@ async function main() {
   // A restart is done only when the supervisor says it started an engine for THIS request
   // (restart_served is the request file's mtime it acted on), not when an old one still runs.
   const result = await waitFor(team, s => s.state === "running" && s.pid && (generation === null || s.restart_served === generation));
-  // "already running" for a plain start: an engine of an older agmsg that stood down for an update
-  // asks for its own restart with `sync start` and ends only on "started" or "already running" under
-  // another pid. Under agmsgd that answer is this line, so the older helper ends here instead of
-  // retrying for half an hour and leaving a false "engine down" record behind.
+  // "start" says "already running": the restart helper of an update that ran before this wording
+  // (a 1.9.x engine's detached script, which cannot be changed) stops on `*already*running*` in the answer
+  // and otherwise ends by writing a false down record. A restart really restarts, so it keeps its own words.
   if (result.ok) {
-    process.stdout.write(action === "restart"
-      ? `Sync for '${team}' is running under agmsgd (pid ${result.state.pid}).\n`
-      : `Sync for '${team}' is already running under agmsgd (pid ${result.state.pid}).\n`);
+    process.stdout.write(`Sync for '${team}' is ${action === "restart" ? "" : "already "}running under agmsgd (pid ${result.state.pid}).\n`);
     return 0;
   }
   process.stderr.write(`agmsg: agmsgd has not started sync for '${team}': ${result.state ? say(result.state) : "no state yet"}\n`);

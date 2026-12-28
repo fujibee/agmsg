@@ -18,15 +18,15 @@ _AGMSG_ROSTER_JOURNAL_SH=1
 
 if ! declare -F compat_uuid7 >/dev/null 2>&1; then
   # shellcheck disable=SC1091
-  source "$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)/compat.sh"
+  source "$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)/compat.sh"
 fi
 if ! declare -F agmsg_write_atomic >/dev/null 2>&1; then
   # shellcheck disable=SC1091
-  source "$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)/registry-lock.sh"
+  source "$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)/registry-lock.sh"
 fi
 if ! declare -F agmsg_sql_readfile_path >/dev/null 2>&1; then
   # shellcheck disable=SC1091
-  source "$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in */*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; *) _d=. ;; esac; cd "$_d" && pwd)/sqlpath.sh"
+  source "$(_d="${BASH_SOURCE[0]:-$0}"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)/sqlpath.sh"
 fi
 
 agmsg_roster_journal_path() {
