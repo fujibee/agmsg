@@ -749,9 +749,9 @@ EOF
     TEST_CODEX_DAEMON=running HERDR_BIN_PATH="$value" run windows_herdr_shim
     [ "$status" -eq 0 ]
     [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon>' ]
-    if grep -Fq -- "$value" <<< "$output"; then
-      return 1
-    fi
+    case "$output" in
+      *"$value"*) return 1 ;;
+    esac
   done
 }
 
