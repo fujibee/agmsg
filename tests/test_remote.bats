@@ -4649,12 +4649,12 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
 @test "remote sync start under agmsgd mode says why agmsgd cannot run here" {
   mkdir -p "$TEST_SKILL_DIR/run"
   printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
-  AGMSG_TEST_DAEMON_OFFER='agmsgd=unavailable reason=agmsgd needs Node 22.13 or newer with node:sqlite, and none was found' \
-    run bash "$SCRIPTS/remote.sh" sync start testteam
+  run bash "$SCRIPTS/remote.sh" sync start testteam
   [ "$status" -ne 0 ]
-  grep -qF "agmsgd is not running, so agmsgd is not syncing team 'testteam'." <<<"$output"
+  # agmsgd is turned on but cannot start: the start is tried, and its own reason is shown.
+  grep -qF "agmsgd is turned on but is not running, and starting it failed:" <<<"$output"
   grep -qF "remote.sh sync mode standalone" <<<"$output"
-  grep -qF "  why: agmsgd needs Node 22.13 or newer with node:sqlite, and none was found" <<<"$output"
+  grep -qF "run/install.db does not exist" <<<"$output"
 }
 
 @test "remote sync start under agmsgd mode adds no reason when agmsgd could run" {

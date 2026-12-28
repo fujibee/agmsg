@@ -3676,7 +3676,7 @@ EOF
   # to wait for. The key is installed; the request to restart the team's engine is
   # recorded for agmsgd (not waited on) so it reads with it. Reporting a failure to start an engine that was never ours
   # to start made a good key install look like a failed one.
-  if [ "$(_remote_sync_mode)" = agmsgd ]; then
+  if _remote_mode_is_agmsgd; then
     _remote_sync_view request-restart "$team" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
     echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; agmsgd runs the sync engine for this team."
     echo "This team is now local and ready for normal use."
@@ -4040,8 +4040,10 @@ _remote_sync_engine_start() {
   local team="$1"
   # A fetch team has no resident engine. Callers say so in their own summary.
   [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
-  _remote_record_ca_paths "$team"
-  if [ "$(_remote_sync_mode)" = agmsgd ]; then
+  # The CA paths are recorded for the engine agmsgd starts; standalone (and the 1.9 path agmsgd
+  # being turned off takes) starts the engine from this shell, which needs no record.
+  if _remote_mode_is_agmsgd && [ -z "${_REMOTE_START_HERE:-}" ]; then
+    _remote_record_ca_paths "$team"
     _remote_agmsgd_ensure_running "$team"
     return 0
   fi
@@ -4414,6 +4416,48 @@ _remote_sync_engine_status() {
   else
     printf 'stale\t%s\n' "$pid"
   fi
+}
+
+# The live engine named in the team's lifetime lock when it has no pidfile of ours (started by a
+# cron line or a unit that writes none). Prints its pid only when the process is this install's
+# engine for this team ("engine <pid> <token>"); a live pid it cannot identify as that is "unknown <pid>";
+# nothing when the lock is absent or its process is gone.
+_remote_lock_engine_pid() {
+  local team="$1" file pid token command
+  file="$CONNECTION_ROOT/run/remote-sync.$team.lifetime"
+  [ -f "$file" ] || return 0
+  pid="$(_remote_read_config_field "$file" '$.pid' 2>/dev/null)"
+  token="$(_remote_read_config_field "$file" '$.token' 2>/dev/null)"
+  [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || return 0
+  _agmsg_pid_alive_local "$pid" || return 0
+  command="$(compat_get_cmdline "$pid" 2>/dev/null || true)"
+  if agmsg_cmdline_names_path "$command" "$SCRIPT_DIR/internal/remote-sync.mjs" &&
+     case "$command" in *" run --team $team") true ;; *) false ;; esac; then
+    printf 'engine %s %s' "$pid" "$token"
+  else
+    printf 'unknown %s' "$pid"
+  fi
+}
+
+# Ends the engine the lifetime lock names, like _remote_sync_engine_reap_owned does for the pidfile's:
+# before each signal the lock is read again, and the signal goes out only while it still names the
+# same pid and token and that pid is still this install's engine for the team. A pid that is gone
+# is done; one that is alive but no longer confirmed gets nothing more (returns 1).
+_remote_lock_engine_reap() {
+  local team="$1" owned="$2" token="$3" signal attempts now
+  for signal in TERM KILL; do
+    _agmsg_pid_alive_local "$owned" || return 0
+    now="$(_remote_lock_engine_pid "$team")"
+    [ "$now" = "engine $owned $token" ] || return 1
+    kill "-$signal" "$owned" 2>/dev/null || true
+    attempts=0
+    while [ "$attempts" -lt 100 ]; do
+      _agmsg_pid_alive_local "$owned" || return 0
+      attempts=$((attempts + 1))
+      sleep 0.05
+    done
+  done
+  ! _agmsg_pid_alive_local "$owned"
 }
 
 _remote_sync_engine_reap_owned() {
@@ -5068,6 +5112,9 @@ cmd_connect() {
   [ -z "${_REMOTE_AGMSGD_NOT_STARTED:-}" ] || engine_note=" It is not syncing yet: agmsgd could not be started (the reason is on stderr)."
   [ -z "$fetch_note" ] || engine_note="$fetch_note"
   echo "Connected: team '$team'$server_side ($connection_security).$engine_note"
+  if _remote_mode_is_agmsgd && [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" ]; then
+    echo "agmsgd is holding sync for '$team' (it was stopped on request); run: remote.sh sync start $team"
+  fi
   agmsg_note_jq "$team"
   # Carrying the snapshot and key by hand is the plain install's answer to
   # getting a second machine in. A larger tool may have a ceremony for exactly
@@ -5186,9 +5233,9 @@ _remote_status_one() {
   # engine). The same words `sync status` uses are shown instead; the unit advice stays for
   # standalone mode.
   local agmsgd_rows="" agmsgd_row
-  if [ "$engine_state" != fetch ] && [ "$(_remote_sync_mode)" = agmsgd ]; then
+  if [ "$engine_state" != fetch ] && _remote_mode_is_agmsgd; then
     engine_state=agmsgd
-    agmsgd_rows="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" status "$team" 2>&1)" || true
+    agmsgd_rows="$(_remote_agmsgd_view "$team" text)"
   fi
   case "$engine_state" in
     agmsgd)
@@ -5499,10 +5546,11 @@ _remote_status_json_one() {
   # state file (the source `sync status` reads), and engine_runner names who runs it.
   local runner="" view_json=""
   if [ -z "$fetch_mode" ]; then
-    if [ "$(_remote_sync_mode)" = agmsgd ]; then
+    if _remote_mode_is_agmsgd; then
       runner=agmsgd
-      # Read by the one python below, which also builds the object: no extra process.
-      view_json="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" json "$team" 2>/dev/null)" || view_json=""
+      # Read by the one python below, which also builds the object. The view is asked once per run
+      # for every team, so this adds no process per team.
+      view_json="$(_remote_agmsgd_view "$team" json)"
     else
       runner=standalone
     fi
@@ -5603,6 +5651,9 @@ print(json.dumps(status, sort_keys=True))
 }
 
 cmd_status() {
+  # Asked once, here, in the main shell (a $( ) would lose the cache): one node process for
+  # every team in agmsgd mode, none otherwise.
+  if _remote_mode_is_agmsgd; then _remote_agmsgd_view_load; fi
   local team="" json=0
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -5877,7 +5928,7 @@ _remote_team_switch_mode() {
   local team="$1" want="$2" how="${3:-}" engine_state engine_pid systemd_state systemd_pid rc=0
   agmsg_lock_acquire "$TEAMS_DIR/$team" || return 1
   if [ "$want" = fetch ]; then
-    if [ "$(_remote_sync_mode)" != agmsgd ]; then
+    if ! _remote_mode_is_agmsgd; then
       IFS=$'\t' read -r systemd_state systemd_pid < <(_remote_systemd_engine_status "$team")
       case "$systemd_state" in
         running|starting|inactive|unknown)
@@ -5906,22 +5957,53 @@ _remote_fetch_team_note() { echo "Team '$1' syncs on demand; nothing runs in the
 # The mode file the sync supervisor in agmsgd reads: `agmsgd` (agmsgd runs the engine)
 # or `standalone` (the default: engines are started as before). Anything else, or no
 # file, is standalone.
-_remote_sync_mode() {
+# Read once per run, in the main shell at dispatch (no subshell, no head/tr per call); a command
+# that writes the file sets the cache itself.
+_remote_prime_sync_mode() {
   local mode=""
-  [ -f "$SKILL_DIR/run/sync-mode" ] && mode="$(head -n 1 "$SKILL_DIR/run/sync-mode" 2>/dev/null | tr -d ' \r')"
-  [ "$mode" = "agmsgd" ] && echo agmsgd || echo standalone
+  if [ -f "$SKILL_DIR/run/sync-mode" ]; then
+    IFS= read -r mode < "$SKILL_DIR/run/sync-mode" || true
+    mode="${mode//[ $'\r']/}"
+  fi
+  if [ "$mode" = "agmsgd" ]; then _REMOTE_SYNC_MODE_CACHE=agmsgd; else _REMOTE_SYNC_MODE_CACHE=standalone; fi
+}
+# True when the sync mode is agmsgd. No subshell: it reads (and primes) the per-run cache.
+_remote_mode_is_agmsgd() {
+  [ -n "${_REMOTE_SYNC_MODE_CACHE:-}" ] || _remote_prime_sync_mode
+  [ "$_REMOTE_SYNC_MODE_CACHE" = agmsgd ]
+}
+_remote_sync_mode() {
+  [ -n "${_REMOTE_SYNC_MODE_CACHE:-}" ] || _remote_prime_sync_mode
+  echo "$_REMOTE_SYNC_MODE_CACHE"
+}
+
+# The agmsgd view of every connected team, asked once per run (one node process, however many
+# teams): lines `<team><TAB>json|text<TAB>...`. `_remote_agmsgd_view <team> <json|text>` prints a team's.
+_remote_agmsgd_view_load() {
+  [ -n "${_REMOTE_AGMSGD_VIEW_LOADED:-}" ] && return 0
+  _REMOTE_AGMSGD_VIEW_LOADED=1
+  _REMOTE_AGMSGD_VIEW="$("$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/sync-view.mjs" all 2>/dev/null)" || _REMOTE_AGMSGD_VIEW=""
+}
+_remote_agmsgd_view() {
+  local want_team="$1" want_kind="$2" row_team row_kind row_value
+  _remote_agmsgd_view_load
+  while IFS=$'\t' read -r row_team row_kind row_value; do
+    [ "$row_team" = "$want_team" ] && [ "$row_kind" = "$want_kind" ] && printf '%s\n' "$row_value"
+  done <<< "$_REMOTE_AGMSGD_VIEW"
+  return 0
 }
 
 # Under agmsgd mode `sync start|stop|restart|status` are views onto agmsgd: they read
 # its state files and leave it a request file. They never start an engine themselves.
+# A third argument (--after-daemon-start) is passed on to the view.
 _remote_sync_view() {
-  local action="$1" team="${2:-}" node_bin
+  local action="$1" team="${2:-}" flag="${3:-}" node_bin
   [ -n "$team" ] || { echo "Usage: remote.sh sync $action <team>" >&2; exit 1; }
   agmsg_validate_team_name "$team" || exit 1
   case "$action" in start|restart|request-restart) _remote_record_ca_paths "$team" ;; esac
   node_bin="$(agmsg_resolve_node)"
   local rc=0
-  "$node_bin" "$SCRIPT_DIR/internal/sync-view.mjs" "$action" "$team" || rc=$?
+  "$node_bin" "$SCRIPT_DIR/internal/sync-view.mjs" "$action" "$team" $flag || rc=$?
   # The view says agmsgd is not running; when agmsgd cannot run here at all (an
   # old Node, no user services), say why, so `agmsg daemon start` is not the
   # first place the reason shows up. Read-only, and only on this failure.
@@ -5935,6 +6017,24 @@ _remote_sync_view() {
     esac
   fi
   return "$rc"
+}
+
+# Where agmsgd stands, read the way `agmsg daemon offer` reads it: off = it was not turned on
+# (daemon_intent is not "on", or there is no install record), down = turned on but not
+# confirmed running (crashed, never started this boot), up = running. One sqlite read, plus
+# the daemon's own heartbeat check when it is turned on.
+_remote_agmsgd_health() {
+  local AGMSGD_DESIRED AGMSGD_HEALTH AGMSGD_REASON
+  # shellcheck source=lib/daemon-state.sh
+  source "$SCRIPT_DIR/lib/daemon-state.sh" 2>/dev/null || { echo off; return 0; }
+  agmsg_daemon_read_state
+  if [ "${AGMSGD_DESIRED:-unknown}" = unknown ]; then
+    # The install record could not be read: not "turned off". agmsgd is tried first.
+    echo "agmsg: could not read whether agmsgd is turned on; trying agmsgd first" >&2
+    echo down
+  elif [ "${AGMSGD_DESIRED:-unknown}" != on ]; then echo off
+  elif [ "${AGMSGD_HEALTH:-}" = ready ]; then echo up
+  else echo down; fi
 }
 
 # ---- hand-over of a running engine to agmsgd ---------------------------------------
@@ -6241,6 +6341,7 @@ cmd_sync_mode() {
         _remote_handover_recover
         return 1
       }
+      _REMOTE_SYNC_MODE_CACHE=agmsgd
       # Going to agmsgd ends an earlier explicit choice of standalone. A marker that cannot be
       # removed is said, not hidden: it would make a later `sync mode standalone` look chosen
       # twice and tells the next reader something that is no longer true.
@@ -6253,6 +6354,7 @@ cmd_sync_mode() {
     standalone)
       mkdir -p "$SKILL_DIR/run"
       printf 'standalone\n' > "$file.$$" && mv -f "$file.$$" "$file" || { echo "agmsg: could not write the sync mode" >&2; return 1; }
+      _REMOTE_SYNC_MODE_CACHE=standalone
       # Written only by this command: an update keeps a standalone that was chosen on purpose
       # and moves one that was only the default for an install that already synced a team.
       if ! printf 'standalone\n' > "$SKILL_DIR/run/sync-mode-chosen" 2>/dev/null; then
@@ -6279,12 +6381,43 @@ cmd_sync_mode() {
   esac
 }
 
+# Routes `sync start|restart` under agmsgd mode by where agmsgd stands. Returns 0 when it was
+# handled (the result is in _REMOTE_ROUTE_RC), 1 when agmsgd is turned off and the caller runs the
+# 1.9 path itself (agmsgd is not turned on for the user).
+_remote_agmsgd_route() {
+  local action="$1" team="$2" health started
+  health="$(_remote_agmsgd_health)"
+  _REMOTE_ROUTE_RC=0
+  case "$health" in
+    up) _remote_sync_view "$action" "$team" || _REMOTE_ROUTE_RC=$?; return 0 ;;
+    down)
+      # Turned on but not running: start it, wait for it to take the team, then report.
+      if ! started="$(bash "$SCRIPT_DIR/daemon.sh" start 2>&1)"; then
+        echo "agmsg: agmsgd is turned on but is not running, and starting it failed:" >&2
+        printf '%s\n' "$started" | sed 's/^/  /' >&2
+        echo "  Start it with: agmsg daemon start   (or run the engine without it: remote.sh sync mode standalone)" >&2
+        _REMOTE_ROUTE_RC=1; return 0
+      fi
+      _remote_sync_view "$action" "$team" --after-daemon-start || _REMOTE_ROUTE_RC=$?
+      return 0 ;;
+  esac
+  echo "agmsg: agmsgd is turned off here, so the engine for '$team' is handled directly, as before." >&2
+  rm -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" 2>/dev/null || true
+  _REMOTE_START_HERE=1
+  return 1
+}
+
 cmd_sync_start() {
   [ -z "${1:-}" ] || agmsg_note_jq "$1"
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
   fi
-  if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view start "${1:-}"; return; fi
+  if _remote_mode_is_agmsgd && [ -z "${_REMOTE_START_HERE:-}" ]; then
+    local team_arg="${1:-}"
+    [ -n "$team_arg" ] || { echo "Usage: remote.sh sync start <team>" >&2; exit 1; }
+    agmsg_validate_team_name "$team_arg" || exit 1
+    if _remote_agmsgd_route start "$team_arg"; then return "$_REMOTE_ROUTE_RC"; fi
+  fi
   local team="${1:?Usage: remote.sh sync start <team>}" cfg connected_at disconnected_at \
     engine_state engine_pid started_pid ready_pid startup_nonce ready=0 i=0 \
     logfile log_offset=1 readiness_started readiness_elapsed
@@ -6540,7 +6673,12 @@ cmd_sync_restart() {
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
   fi
-  if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view restart "${1:-}"; return; fi
+  if _remote_mode_is_agmsgd && [ -z "${_REMOTE_START_HERE:-}" ]; then
+    local team_arg="${1:-}"
+    [ -n "$team_arg" ] || { echo "Usage: remote.sh sync restart <team>" >&2; exit 1; }
+    agmsg_validate_team_name "$team_arg" || exit 1
+    if _remote_agmsgd_route restart "$team_arg"; then return "$_REMOTE_ROUTE_RC"; fi
+  fi
   local team="${1:?Usage: remote.sh sync restart <team>}" systemd_state systemd_pid \
     engine_state engine_pid
   [ $# -eq 1 ] || { echo "Usage: remote.sh sync restart <team>" >&2; exit 1; }
@@ -6582,7 +6720,13 @@ cmd_sync_stop() {
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
   fi
-  if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view stop "${1:-}"; return; fi
+  local view_rc=0
+  if _remote_mode_is_agmsgd; then
+    # The hold is written first, so agmsgd never brings the team back by itself. An engine
+    # agmsgd does not own (started by hand, a unit, cron) is stopped here, as 1.9 stopped it.
+    _remote_sync_view stop "${1:-}" || view_rc=$?
+    [ "$view_rc" -eq 3 ] || return "$view_rc"
+  fi
   local team="${1:?Usage: remote.sh sync stop <team>}" systemd_state systemd_pid \
     engine_state engine_pid
   [ $# -eq 1 ] || { echo "Usage: remote.sh sync stop <team>" >&2; exit 1; }
@@ -6602,6 +6746,22 @@ cmd_sync_stop() {
     agmsg_lock_release
     return 1
   fi
+  if [ "$engine_state" != "running" ] && [ "$view_rc" -eq 3 ]; then
+    # An engine that holds the lifetime lock but wrote no pidfile (a cron line, a unit).
+    local locked locked_pid locked_token
+    locked="$(_remote_lock_engine_pid "$team")"
+    read -r _ locked_pid locked_token <<<"$locked"
+    if [ "${locked%% *}" = unknown ]; then
+      echo "agmsg: the lock of '$team' names pid $locked_pid, which is alive but could not be identified as this install's engine, so nothing was stopped. If it is the engine, end it by hand: kill $locked_pid" >&2
+      agmsg_lock_release
+      return 1
+    fi
+    if [ "${locked%% *}" = engine ] && ! _remote_lock_engine_reap "$team" "$locked_pid" "$locked_token"; then
+      echo "agmsg: sync engine pid $locked_pid for '$team' (it holds the team's lock and wrote no pidfile) did not stop, or could no longer be confirmed as the engine before the next signal, so nothing more was sent. If it is still the engine, end it by hand: kill $locked_pid" >&2
+      agmsg_lock_release
+      return 1
+    fi
+  fi
   agmsg_lock_release
   echo "Sync engine for '$team' is stopped."
 }
@@ -6617,7 +6777,7 @@ cmd_sync() {
       shift
       # A hand-over ends the standalone engine; only agmsgd mode starts one in its place.
       # Under standalone this step belongs to `sync mode agmsgd`, which does all of it.
-      if [ "$(_remote_sync_mode)" != agmsgd ]; then
+      if ! _remote_mode_is_agmsgd; then
         echo "agmsg: sync handover is a step of 'remote.sh sync mode agmsgd' and is refused in standalone mode; nothing was stopped." >&2
         echo "  Run: remote.sh sync mode agmsgd" >&2
         return 1
@@ -6631,7 +6791,7 @@ cmd_sync() {
       if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
         _remote_sync_view status "$1"; return
       fi
-      if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view status "${1:-}"; return; fi
+      if _remote_mode_is_agmsgd; then _remote_sync_view status "${1:-}"; return; fi
       echo "Sync mode is standalone; the engine state is in: remote.sh status ${1:-<team>}"
       ;;
     *) echo "Usage: remote.sh sync start|restart|stop|status <team> | sync mode [agmsgd|standalone] | sync handover [--team <team>]" >&2; exit 1 ;;
@@ -6666,7 +6826,7 @@ cmd_team_sync_mode() {
     # written only once it is gone. The cursor and the binding stay as they are.
     _remote_team_switch_mode "$team" fetch "switched" || exit 1
     echo "Team '$team' now syncs on demand: no engine runs in the background. The cursor and the binding are kept."
-    [ "$(_remote_sync_mode)" != agmsgd ] || echo "agmsgd ends its engine for '$team' at its next pass."
+    ! _remote_mode_is_agmsgd || echo "agmsgd ends its engine for '$team' at its next pass."
   else
     _remote_team_switch_mode "$team" engine || exit 1
     echo "Team '$team' now syncs with the resident engine, from the cursor it has. Start it with: remote.sh sync start $team (agmsgd starts it itself in agmsgd sync mode)."
@@ -7076,6 +7236,8 @@ cmd_disconnect() {
   # just error every cycle.
   _remote_sync_engine_stop "$team"
   agmsg_lock_release
+  # A disconnected team is not held or restarted: those requests do not outlive the binding.
+  rm -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" "$CONNECTION_ROOT/run/sync-supervisor/$team.restart"
 
   # `|| status=$?`, not a bare call followed by `$?`: under `set -e` a function
   # returning non-zero as a statement aborts the script before the next line
@@ -7257,8 +7419,13 @@ cmd_forget() {
   trust_file="$trust_root/age-v1-$server_instance_id-$remote_team_id-v$protocol_version.json"
 
   _remote_sync_engine_stop "$team"
+  # The files this machine's sync supervision keeps for the team go with it, so a team made
+  # later under the same name does not start out held or with the old CA record.
   rm -f "$sync_config" \
-    "$CONNECTION_ROOT/run/remote-sync.$team.log"
+    "$CONNECTION_ROOT/run/remote-sync.$team.log" \
+    "$CONNECTION_ROOT/run/remote-sync.$team.ca.json" \
+    "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" \
+    "$CONNECTION_ROOT/run/sync-supervisor/$team.restart"
   _remote_set_catch_up_owed "$team" 0 || true
   local other_cfg trust_referenced=0
   for other_cfg in "$TEAMS_DIR"/*/config.json; do
@@ -8414,7 +8581,7 @@ cmd_account() {
 _remote_reapprove_resume_sync() {
   local team="$1"
   [ "$(_remote_team_sync_mode "$team")" = fetch ] && return 0
-  if [ "$(_remote_sync_mode)" = agmsgd ]; then
+  if _remote_mode_is_agmsgd && [ -z "${_REMOTE_START_HERE:-}" ]; then
     _remote_agmsgd_ensure_running "$team" quiet
     return 0
   fi
@@ -8521,6 +8688,7 @@ open(sys.argv[2], "w").write(json.dumps(answer["body"]))
 # no trace an outside process can read, and a test that re-implements it is
 # testing its own copy (#762).
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+_remote_prime_sync_mode
 # On a Claude Duet container a command that changed what identifies this machine
 # or its teams is followed by one backup (scripts/lib/duet-backup.sh); on any
 # other terminal this runs the command as it is.
