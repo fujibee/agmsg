@@ -17,14 +17,15 @@ interface Props {
   switchTo?: { lang: string; path: string }[]; // footer language list: only languages that have this page
   type?: "website" | "article";
   jsonLd?: object | null;
+  shareImage?: { path: string; width: number; height: number } | null; // this page's own card; else the site's
 }
-const { lang, title, description, path, alternates = [], switchTo = [], type = "website", jsonLd = null } = Astro.props;
+const { lang, title, description, path, alternates = [], switchTo = [], type = "website", jsonLd = null, shareImage = null } = Astro.props;
 const t = useTranslations(lang);
 const g = guideStrings[lang];
 const guidesLink = await guidesLinkFor(lang);
 const siteUrl = Astro.site.origin;
 const canonicalUrl = `${siteUrl}${path}`;
-const ogImage = `${siteUrl}/og.png`;
+const ogImage = shareImage ? `${siteUrl}${shareImage.path}` : `${siteUrl}/og.png`;
 const home = localizedPath(lang, "/");
 const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12";
 ---
@@ -52,11 +53,15 @@ const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.3
   <meta property="og:description" content={description} />
   <meta property="og:url" content={canonicalUrl} />
   <meta property="og:image" content={ogImage} />
+  {shareImage && <meta property="og:image:width" content={String(shareImage.width)} />}
+  {shareImage && <meta property="og:image:height" content={String(shareImage.height)} />}
+  {shareImage && <meta property="og:image:alt" content={title} />}
   <meta property="og:locale" content={lang.replace("-", "_")} />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content={title} />
   <meta name="twitter:description" content={description} />
   <meta name="twitter:image" content={ogImage} />
+  {shareImage && <meta name="twitter:image:alt" content={title} />}
   {jsonLd && <script type="application/ld+json" set:html={JSON.stringify(jsonLd).replace(/</g, "\\u003c")} />}
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />

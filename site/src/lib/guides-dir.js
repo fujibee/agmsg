@@ -21,3 +21,11 @@ export function hasGuideFiles(dir) {
     }
   });
 }
+
+// Where the public files live: public/ under the site root, or GUIDES_PUBLIC_DIR
+// when set (the guides-frame check builds against its own sample files that way).
+export function publicDir(root) {
+  return process.env.GUIDES_PUBLIC_DIR
+    ? path.resolve(process.env.GUIDES_PUBLIC_DIR)
+    : path.join(root, "public");
+}

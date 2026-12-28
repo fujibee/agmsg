@@ -20,12 +20,12 @@ const astroBin = path.join(siteDir, "node_modules", "astro", "bin", "astro.mjs")
 // starts without it.
 const contentCache = path.join(siteDir, "node_modules", ".astro", "data-store.json");
 
-function build(contentDir, label) {
+function build(contentDir, label, extraEnv = {}) {
   fs.rmSync(contentCache, { force: true });
   const out = fs.mkdtempSync(path.join(os.tmpdir(), `guides-frame-${label}-`));
   execFileSync(process.execPath, [astroBin, "build", "--outDir", out], {
     cwd: siteDir,
-    env: { ...process.env, GUIDES_CONTENT_DIR: contentDir },
+    env: { ...process.env, GUIDES_CONTENT_DIR: contentDir, ...extraEnv },
     stdio: "pipe",
   });
   return out;
@@ -237,6 +237,53 @@ test("a guide file in the wrong place fails the build and is named", () => {
 test("the landing entries of the sitemap do not change when articles exist", () => {
   const strip = (file) => fs.readFileSync(path.join(file, "sitemap.xml"), "utf8").replace(/<\/urlset>\n$/, "");
   assert.ok(strip(sample).startsWith(strip(empty)), "sample sitemap starts with the no-article sitemap");
+});
+
+test("a share image of the article's own is used when it exists, and a wrong size fails the build", () => {
+  // Only the PNG header is read, so a header-only file stands in for an image.
+  const png = (w, h) => {
+    const b = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
+    b.writeUInt32BE(13, 8);
+    b.write("IHDR", 12, "latin1");
+    b.writeUInt32BE(w, 16);
+    b.writeUInt32BE(h, 20);
+    return b;
+  };
+  const pub = fs.mkdtempSync(path.join(os.tmpdir(), "guides-frame-public-"));
+  const fixtures = path.join(siteDir, "tests", "guides-fixtures");
+  const out = [];
+  try {
+    fs.mkdirSync(path.join(pub, "guides", "sample-guide"), { recursive: true });
+    const file = path.join(pub, "guides", "sample-guide", "og-en.png");
+    fs.writeFileSync(file, png(1200, 630));
+    const dir = build(fixtures, "share", { GUIDES_PUBLIC_DIR: pub });
+    out.push(dir);
+    const read = (p) => fs.readFileSync(path.join(dir, p, "index.html"), "utf8");
+    const en = read("guides/sample-guide");
+    assert.match(en, /<meta property="og:image" content="https:\/\/agmsg\.cc\/guides\/sample-guide\/og-en\.png">/);
+    assert.match(en, /<meta name="twitter:image" content="https:\/\/agmsg\.cc\/guides\/sample-guide\/og-en\.png">/);
+    assert.match(en, /og:image:width" content="1200"/);
+    assert.match(en, /og:image:height" content="630"/);
+    assert.match(en, /og:image:alt" content="[^"]+"/);
+    assert.ok(en.includes('"image":"https://agmsg.cc/guides/sample-guide/og-en.png"'), "JSON-LD uses it too");
+    // the Japanese article has no image of its own: the site's card, no alt/size tags
+    const ja = read("ja/guides/sample-guide");
+    assert.match(ja, /<meta property="og:image" content="https:\/\/agmsg\.cc\/og\.png">/);
+    assert.ok(!ja.includes("og:image:alt") && !ja.includes("og:image:width"));
+    // wrong size: the build stops and names the file
+    fs.writeFileSync(file, png(1200, 600));
+    let message = "";
+    try {
+      build(fixtures, "share-bad", { GUIDES_PUBLIC_DIR: pub });
+    } catch (e) {
+      message = String(e.stderr ?? "") + String(e.stdout ?? "");
+    }
+    assert.match(message, /og-en\.png: a share image must be a PNG of 1200 x 630, this one is 1200 x 600/);
+  } finally {
+    fs.rmSync(pub, { recursive: true, force: true });
+    for (const d of out) fs.rmSync(d, { recursive: true, force: true });
+  }
 });
 
 test.after(() => {
