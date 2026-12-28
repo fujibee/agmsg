@@ -352,9 +352,11 @@ _host_of() {
   printf 'm\n' > "$A/run/device-machine-name"
   mkdir -p "$A/run/dots-wake.lock"
   printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
-  local i
-  for i in 1 2 3 4 5 6; do ( env SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh" > "$BATS_TEST_TMPDIR/out.$i" 2>&1 ) & done
-  wait
+  # Wait for these six by pid: under a per-test timeout bats keeps its own background watcher, and a
+  # bare wait would wait for that too, until the timeout fires.
+  local i pids=()
+  for i in 1 2 3 4 5 6; do ( env SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh" > "$BATS_TEST_TMPDIR/out.$i" 2>&1 ) & pids+=($!); done
+  for i in "${pids[@]}"; do wait "$i" || true; done
   local ids; ids="$(cat "$BATS_TEST_TMPDIR"/out.* | sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' | sort -u | wc -l | tr -d ' ')"
   [ "$ids" -eq 1 ]
   [ ! -e "$A/run/dots-wake.lock" ]

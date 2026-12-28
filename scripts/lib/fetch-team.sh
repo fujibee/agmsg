@@ -31,7 +31,7 @@ agmsg_fetch_lock_live() {
   pid="${BASH_REMATCH[1]}"
   if ! declare -F _agmsg_pid_alive_local >/dev/null 2>&1; then
     # shellcheck source=instance-id.sh
-    . "$_AGMSG_FETCH_TEAM_DIR/instance-id.sh" 2>/dev/null || { kill -0 "$pid" 2>/dev/null; return; }
+    . "$_AGMSG_FETCH_TEAM_DIR/instance-id.sh" 2>/dev/null || { ps -p "$pid" >/dev/null 2>&1; return; }
   fi
   _agmsg_pid_alive_local "$pid"
 }

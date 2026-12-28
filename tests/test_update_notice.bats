@@ -33,7 +33,7 @@ setup() {
 @test "update: final output prints the reading instruction after Update complete" {
   local tail="$BATS_TEST_TMPDIR/update-tail.sh"
   sed -n '/^  echo "  ✓ Update complete"/,/^  exit 0/p' "$REPO/install.sh" > "$tail"
-  run /bin/bash -euo pipefail -c 'source "$1"; SKILL_DIR="$2"; SCRIPT_DIR="$3"; INSTALLED_VERSION=provenance-test; source "$4"' _ "$BATS_TEST_TMPDIR/hint.sh" "$SKILL" "$REPO" "$tail"
+  run /bin/bash -euo pipefail -c 'source "$1"; agmsg_install_reapprove_hint() { :; }; agmsg_install_star_ask() { :; }; SKILL_DIR="$2"; SCRIPT_DIR="$3"; INSTALLED_VERSION=provenance-test; source "$4"' _ "$BATS_TEST_TMPDIR/hint.sh" "$SKILL" "$REPO" "$tail"
   [ "$status" -eq 0 ]
   grep -Fq 'Update complete' <<< "$output"
   grep -Fq "agmsg was updated to $(cat "$REPO/VERSION")" <<< "$output"
