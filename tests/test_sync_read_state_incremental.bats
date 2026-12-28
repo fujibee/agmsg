@@ -615,6 +615,54 @@ SELECT count(*) FROM read_held;
   [ "$(grep -c '^tr$' "$log")" = 0 ]
 }
 
+# A counting stand-in for each named command, first on PATH; one line per start in <log>.
+_count_shims() {   # <dir> <log> <command>...
+  local dir="$1" log="$2" c; shift 2
+  mkdir -p "$dir"; : > "$log"
+  for c in "$@"; do
+    printf '#!/bin/sh\necho %s >> "%s"\nexec "%s" "$@"\n' "$c" "$log" "$(command -v "$c")" > "$dir/$c"
+    chmod +x "$dir/$c"
+  done
+}
+
+@test "read state: a changed cycle checks and reads its context in one jq start (four jq in all, nine before)" {
+  { _rec 1 bob importable; _rec 2 carol importable
+    printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local ctx shim="$BATS_TEST_TMPDIR/count-shim" log="$BATS_TEST_TMPDIR/count.log" runs
+  ctx=$(_context 2 "1" rename-bob)
+  runs=$(_prepared_runs)
+  _count_shims "$shim" "$log" jq sqlite3
+  printf '%s\n' "$ctx" | PATH="$shim:$PATH" storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # it worked the answer out again (a changed cycle), not the stored-answer shortcut
+  [ "$(_prepared_runs)" != "$runs" ]
+  # the context check with its fields, the members list, the local agents and the output step:
+  # four jq starts (nine when each field had its own call)
+  [ "$(grep -c '^jq$' "$log")" -le 4 ]
+}
+
+@test "read state: a context that is two JSON values, or whose sequence is not plain digits, is refused as before" {
+  local one two
+  one=$(_context 2 "")
+  two=$(printf '%s\n%s\n' "$one" "$one")
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$two"
+  [ "$status" -eq 13 ]
+  # a trailing newline after the digits was dropped when each field had its own call; still so
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.current_seq="2\n"')"
+  [ "$status" -eq 0 ]
+  # a newline inside is refused, as before
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.current_seq="2\n3"')"
+  [ "$status" -eq 13 ]
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.min_available_seq="\"0"')"
+  [ "$status" -eq 13 ]
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.roster_seqs=["end"]')"
+  [ "$status" -eq 13 ]
+  printf '%s\n' "$output" | grep -q "roster_seqs is not a list"
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.roster_seqs=["01"]')"
+  [ "$status" -eq 13 ]
+  printf '%s\n' "$output" | grep -q "roster_seqs is not a list"
+}
+
 # The members table of the build before it had remote_agent, name_mismatch and blocked_reason.
 _old_members_table() {
   sqlite3 "$1" "DROP TABLE sync_read_members;
