@@ -1830,6 +1830,40 @@ account_server() {
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.last_epoch_body_keys | index("identity") != null')" = true ]
 }
 
+@test "account key: on agmsg cloud an account with no key yet is a plain stop of a new team's connect, one line, nothing sent" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  # The server counts as agmsg cloud's split host: this computer has the api/data pair recorded for it.
+  node --input-type=module -e '
+    import { ensureDevice, recordDataPlane } from "'"$SCRIPTS"'/internal/device-token.mjs";
+    ensureDevice("'"$TEST_SKILL_DIR"'");
+    recordDataPlane("'"$TEST_SKILL_DIR"'", "'"$ENDPOINT"'", "'"$ENDPOINT"'");'
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "This account has no key yet. Make it once: run agmsg-cloud login here and approve in the browser, then run this again: bash "
+  has "$output" "connect --endpoint '$ENDPOINT' 'testteam'. Your team and messages stay on this computer."
+  lacks "$output" "binding mismatch"
+  # One line about it: no second line about retrying with a command that cannot work until the key exists.
+  lacks "$output" "was not sent"
+  lacks "$output" "could not be updated"
+  [ "$(printf '%s\n' "$output" | grep -c 'This account has no key yet')" -eq 1 ]
+  [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 0 ]
+}
+
+@test "account key: on agmsg cloud a team the server already holds a key for keeps its v1 repeat check without an account key" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  node --input-type=module -e '
+    import { recordDataPlane } from "'"$SCRIPTS"'/internal/device-token.mjs";
+    recordDataPlane("'"$TEST_SKILL_DIR"'", "'"$ENDPOINT"'", "'"$ENDPOINT"'");'
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "This account has no key yet"
+}
+
 @test "account key: an older server with no account route (404 not_found) keeps the v1 body" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"

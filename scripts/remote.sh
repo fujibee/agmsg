@@ -1398,6 +1398,8 @@ _remote_escrow_publish_epoch() {
   server_epoch="$(_remote_escrow_server_epoch "$address" "$remote_team_id" "$team_mode")" || {
     echo "agmsg: could not ask the server which team key epochs it holds; nothing was sent." >&2; return 1; }
   next=$((server_epoch + 1))
+  _REMOTE_ESCROW_NEW_TEAM=0
+  [ "$server_epoch" -ne 0 ] || _REMOTE_ESCROW_NEW_TEAM=1
   if [ "$next" -gt "$local_epoch" ]; then next="$local_epoch"; fi
   # A rotation seals every epoch 1..N. Once per run, before any sealing, an account-key team fetches
   # this machine's own bundle and imports it (it may hold epochs this machine lacks); the body is then
@@ -1448,7 +1450,21 @@ _remote_escrow_send_epoch() {
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-body.XXXXXX")"
   out="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-out.XXXXXX")"
   chmod 600 "$body"
-  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" > "$body" ) || {
+  local body_rc=0
+  # A team the server holds no key for yet (its first registration) must not go in without an account
+  # key on agmsg cloud; a team that is already registered keeps its repeat check and its rotations.
+  local need_key=()
+  [ "$_REMOTE_ESCROW_NEW_TEAM" != 1 ] || need_key=(--require-account-key 1)
+  ( umask 077; bash "$SCRIPT_DIR/remote-sync.sh" escrow-epoch-body --team "$team" --epoch "$epoch" --team-id "$remote_team_id" ${need_key[@]+"${need_key[@]}"} > "$body" ) || body_rc=$?
+  if [ "$body_rc" -eq 16 ]; then
+    # agmsg cloud, and the account has no key yet: nothing was built or sent. This is the whole
+    # message: the callers say nothing more (a retry of the same call cannot succeed until the key exists).
+    _REMOTE_NO_ACCOUNT_KEY=1
+    rm -f "$body" "$out"
+    echo "This account has no key yet. Make it once: run agmsg-cloud login here and approve in the browser, then run this again: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$address") $(agmsg_shq "$team"). Your team and messages stay on this computer." >&2
+    return 1
+  fi
+  [ "$body_rc" -eq 0 ] || {
     rm -f "$body" "$out"; echo "agmsg: could not prepare the team key for the server; nothing was sent." >&2; return 1; }
   # The body holds the private key, so it is only ever read by the file the
   # request sends; what is compared with the server's answer comes from a
@@ -1529,6 +1545,10 @@ _remote_escrow_send_epoch() {
 # The server's wait after a 429, carried to the caller that schedules the next try (escrow-sync prints
 # it for the engine). Set to nothing at the start of every escrow-sync.
 _REMOTE_ESCROW_RETRY_AFTER=""
+# Set when the server is agmsg cloud and the account has no key yet (the one line is already said).
+_REMOTE_NO_ACCOUNT_KEY=""
+# Set by _remote_escrow_publish_epoch: the server holds no key for this team yet.
+_REMOTE_ESCROW_NEW_TEAM=0
 # One line on stdout, read by the engine that runs escrow-sync: the wait the server asked for.
 _remote_escrow_say_wait() {
   [ -z "$_REMOTE_ESCROW_RETRY_AFTER" ] || printf 'retry-after %s\n' "$_REMOTE_ESCROW_RETRY_AFTER"
@@ -3331,6 +3351,7 @@ cmd_escrow_sync() {
   server_epoch="$_REMOTE_ESCROW_EPOCH"
   [ "$server_epoch" -gt 0 ] || exit 0
   _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
+    [ -z "$_REMOTE_NO_ACCOUNT_KEY" ] || exit 1
     _remote_escrow_say_wait
     echo "agmsg: the server's copy of the team key could not be updated; queued messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-sync $(agmsg_shq "$team")" >&2; exit 1; }
 }
@@ -5070,6 +5091,7 @@ cmd_connect() {
   # The team's key goes to the server before anything is sent under it.
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then
     if ! _remote_escrow_publish_epoch "$team" "$cfg" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"; then
+      [ -z "$_REMOTE_NO_ACCOUNT_KEY" ] || exit 1
       echo "agmsg: the remote binding was recorded, but the team key was not sent and no sync engine was started." >&2
       echo "agmsg: run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-publish $(agmsg_shq "$team")" >&2
       exit 1

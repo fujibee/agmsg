@@ -2336,7 +2336,19 @@ async function sendOnce(config, path, rawInit, authHeaders) {
     throw mismatch;
   }
   if (!response.ok) {
-    validateErrorBinding(config, response.status, body);
+    try {
+      validateErrorBinding(config, response.status, body, { unbound });
+    } catch (mismatch) {
+      // The server's own status and code are kept and named: "binding mismatch" alone said nothing
+      // about what the server had answered. Not `status` (that decides a retry) and not
+      // `httpStatus` (a caller reads that as a refused address): the reply is not trusted as
+      // being about this team's server.
+      const named = errorCode(body);
+      const safe = /^[a-z][a-z0-9_-]{0,63}$/.test(named) ? named : "unknown-error";
+      const error = new Error(`HTTP ${response.status} ${safe}, and the reply does not name this team's server`);
+      error.replyStatus = response.status; error.code = named; error.body = body; error.cause = mismatch;
+      throw error;
+    }
     const code = errorCode(body);
     // The same boundary publicGet() draws (#726/#728), for the message ONLY.
     // This message reaches raw, unescaping sinks: main()'s stderr write lands
@@ -2415,7 +2427,7 @@ export function errorCode(body) {
   return "unknown-error";
 }
 
-export function validateErrorBinding(config, status, body) {
+export function validateErrorBinding(config, status, body, { unbound = false } = {}) {
   // An identity claim is server_instance_id or team_id. Those name WHICH server
   // and WHICH team, so a reply carrying either is asserting the binding and gets
   // checked at any status.
@@ -2429,6 +2441,11 @@ export function validateErrorBinding(config, status, body) {
   // path (review).
   const preResolution = status === 400 || status === 401 || status === 426;
   const claimsProtocol = body?.protocol_version !== undefined;
+  // An unbound request (the account key, a team's device list) is not about one team's stream, so an
+  // error answer that does not claim an identity is not checked against the team binding either:
+  // it is the same rule the OK answer of such a request already follows. One that DOES claim a
+  // server_instance_id or team_id is still checked.
+  if (unbound && !claimsIdentity) return;
   if (claimsIdentity || (!preResolution && claimsProtocol)) validateBinding(config, body);
 }
 
@@ -4876,6 +4893,8 @@ export function keyImportRoute(team, scriptsRoot, ownKey) {
 export const EXIT_SYNC_CONFIG_MISSING = 12;
 export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
 export const EXIT_ONCE_TIMEOUT = 14;
+// escrow-epoch-body on agmsg cloud for an account that has no key yet: nothing was built or sent.
+export const EXIT_NO_ACCOUNT_KEY = 16;
 // write-roster-snapshot: the server stores end-to-end encrypted teams only (403 e2ee_required) and
 // refused a plain team's snapshot. Retrying cannot help; the caller names the way out instead.
 export const EXIT_SNAPSHOT_E2EE_REQUIRED = 15;
@@ -6891,7 +6910,7 @@ export async function buildEscrowBodyV2({ chain, epoch, identities, account, dev
 }
 
 // The v2 body for a team whose account has a key; null when it has none (today's body then).
-async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
+export async function escrowEpochBodyV2(args, team, epoch, { probe = false, requireKey = false } = {}) {
   const stored = await readConnectedBinding(team);
   // The account key and the device list are served by the api (app) host, not the data plane.
   const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
@@ -6900,7 +6919,15 @@ async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
   const binding = { server_url: origin.origin, remote_team_id: stored.remote_team_id,
     server_instance_id: stored.server_instance_id };
   const account = await readAccountKey(binding, undefined, { splitHost: origin.split });
-  if (account === null) return null;
+  if (account === null) {
+    // On agmsg cloud an account with no key yet is a stop for a new registration (the readable-key body
+    // is not the way in there); the caller says what to do. A self-hosted server that has no such
+    // route, or whose account has no key, keeps today's body. A probe only asks which body applies.
+    // Only for a team the server holds no key for yet (requireKey): a team already registered keeps its
+    // repeat check and its rotations as they are.
+    if (origin.split && !probe && requireKey) throw Object.assign(new Error("this account has no key yet"), { code: "no_account_key_cloud" });
+    return null;
+  }
   if (probe) return "v2";
   const devices = await readTeamDevices(binding);
   const chain = await localSnapshotChain(team);
@@ -6956,7 +6983,8 @@ export async function escrowEpochBody(args) {
     // --probe-v2 1: only say which body this team's account takes, so a rotation can fetch its own
     // bundle before sealing (C6).
     const probing = args["probe-v2"] !== undefined;
-    const v2 = await escrowEpochBodyV2(args, requireName(args.team, "team"), epoch, { probe: probing });
+    const v2 = await escrowEpochBodyV2(args, requireName(args.team, "team"), epoch,
+      { probe: probing, requireKey: args["require-account-key"] !== undefined });
     if (probing) { process.stdout.write(`${v2 === null ? "v1" : "v2"}\n`); return; }
     if (v2 !== null) { process.stdout.write(`${v2}\n`); return; }
   }
@@ -7236,7 +7264,13 @@ async function main() {
   if (command === "configure") { await configure(args); return; }
   if (command === "export-age-snapshot") { await exportAgeSnapshot(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
-  if (command === "escrow-epoch-body") { await escrowEpochBody(args); return; }
+  if (command === "escrow-epoch-body") {
+    try { await escrowEpochBody(args); } catch (error) {
+      if (error?.code !== "no_account_key_cloud") throw error;
+      process.exitCode = EXIT_NO_ACCOUNT_KEY;
+    }
+    return;
+  }
   if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }
   if (command === "export-age-handoff") { await exportAgeHandoff(args); return; }
   if (command === "write-roster-snapshot") {
