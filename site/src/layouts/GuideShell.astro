@@ -1,0 +1,188 @@
+---
+import "../styles/global.css";
+import "../styles/guides.css";
+import { languages, localizedPath, useTranslations } from "../i18n/utils.js";
+import { guideStrings } from "../i18n/guides.js";
+import { guidesLinkFor } from "../lib/guides.js";
+
+// Shared frame of the guide pages: head, the landing page's header and footer,
+// and the styles of rendered Markdown. Kept apart from Home.astro on purpose,
+// so the landing page's own markup and styles do not move.
+interface Props {
+  lang: string;
+  title: string;
+  description: string;
+  path: string; // this page's own path, e.g. /ja/guides/<slug>/
+  alternates?: { hreflang: string; path: string }[];
+  switchTo?: { lang: string; path: string }[]; // footer language list: only languages that have this page
+  type?: "website" | "article";
+  jsonLd?: object | null;
+}
+const { lang, title, description, path, alternates = [], switchTo = [], type = "website", jsonLd = null } = Astro.props;
+const t = useTranslations(lang);
+const g = guideStrings[lang];
+const guidesLink = await guidesLinkFor(lang);
+const siteUrl = Astro.site.origin;
+const canonicalUrl = `${siteUrl}${path}`;
+const ogImage = `${siteUrl}/og.png`;
+const home = localizedPath(lang, "/");
+const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12";
+---
+
+<!DOCTYPE html>
+<html lang={lang}>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{title}</title>
+  <meta name="description" content={description} />
+  <link rel="canonical" href={canonicalUrl} />
+  <meta name="theme-color" content="#0d1117" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/brand/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="16x16" href="/brand/favicon-16.png" />
+  <link rel="apple-touch-icon" href="/brand/apple-touch-icon-180.png" />
+  <link rel="manifest" href="/site.webmanifest" />
+  {alternates.map((a) => (
+    <link rel="alternate" hreflang={a.hreflang} href={`${siteUrl}${a.path}`} />
+  ))}
+
+  <meta property="og:type" content={type} />
+  <meta property="og:site_name" content="agmsg" />
+  <meta property="og:title" content={title} />
+  <meta property="og:description" content={description} />
+  <meta property="og:url" content={canonicalUrl} />
+  <meta property="og:image" content={ogImage} />
+  <meta property="og:locale" content={lang.replace("-", "_")} />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content={title} />
+  <meta name="twitter:description" content={description} />
+  <meta name="twitter:image" content={ogImage} />
+  {jsonLd && <script type="application/ld+json" set:html={JSON.stringify(jsonLd).replace(/</g, "\\u003c")} />}
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+</head>
+<body class="min-h-screen antialiased">
+  <header class="sticky top-0 z-30 border-b border-border/70 bg-bg/80 backdrop-blur">
+    <nav class="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
+      <a href={home} class="flex items-center">
+        <img src="/brand/logo-full-dark.png" alt="agmsg" class="h-8 w-auto" />
+      </a>
+      <div class="hidden items-center gap-7 text-sm text-muted md:flex">
+        <a class="hover:text-fg" href={`${home}#how`}>{t.nav.howItWorks}</a>
+        <a class="hover:text-fg" href={`${home}#agents`}>{t.nav.agentTypes}</a>
+        <a class="hover:text-fg" href={`${home}#desktop`}>{t.nav.desktopApp}</a>
+        <a class="hover:text-fg" href={`${home}#showcase`}>{t.nav.showcase}</a>
+        {guidesLink && <a class="hover:text-fg" href={guidesLink.href}>{guidesLink.label}</a>}
+        <a class="hover:text-fg" href="https://github.com/fujibee/agmsg">{t.nav.docs}</a>
+      </div>
+      <a href="https://github.com/fujibee/agmsg" class="flex items-center gap-2 rounded-lg border border-border bg-surface px-3.5 py-1.5 text-sm font-medium hover:border-accent/50">
+        <svg viewBox="0 0 24 24" class="h-4 w-4 fill-current" aria-hidden="true"><path d={githubPath}></path></svg>
+        <span>{t.nav.github}</span>
+      </a>
+    </nav>
+  </header>
+
+  <slot />
+
+  <footer class="border-t border-border/60">
+    <div class="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-6 py-10 text-sm text-muted md:flex-row">
+      <span>{t.footer.tagline}</span>
+      <div class="flex items-center gap-4">
+        {guidesLink && <a class="hover:text-fg" href={guidesLink.href}>{guidesLink.label}</a>}
+        <span class="font-mono">agmsg.cc</span>
+        {switchTo.length > 1 && (
+          <details class="lang-switcher relative">
+            <summary class="flex cursor-pointer list-none items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-muted hover:border-accent/50 hover:text-fg">
+              <span aria-hidden="true">🌐</span>
+              <span>{languages[lang]}</span>
+            </summary>
+            <ul class="absolute bottom-full right-0 mb-2 w-40 rounded-lg border border-border bg-surface p-1 text-left shadow-xl">
+              {switchTo.map((s) => (
+                <li>
+                  <a
+                    href={s.path}
+                    data-lang={s.lang}
+                    class:list={["lang-option block rounded-md px-2.5 py-1.5 text-xs hover:bg-white/10", s.lang === lang ? "text-accent" : "text-muted"]}
+                  >
+                    {languages[s.lang]}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </div>
+    </div>
+  </footer>
+
+  <script is:inline define:vars={{ copyLabel: g.copy, copiedLabel: g.copied, copyAria: g.copyAria, anchorAria: g.anchorAria, scrollHint: g.scrollHint, tableLabel: g.tableLabel }}>
+    // Remember an explicit language choice, as the landing page does.
+    document.querySelectorAll(".lang-option, .guide-lang-link").forEach((el) => {
+      el.addEventListener("click", () => {
+        try { localStorage.setItem("agmsg_lang", el.dataset.lang); } catch (_) {}
+      });
+    });
+    // A "#" link on each heading that has an id.
+    document.querySelectorAll(".guide-prose :is(h2, h3, h4)[id]").forEach((h) => {
+      const a = document.createElement("a");
+      a.className = "heading-anchor";
+      a.href = "#" + h.id;
+      a.textContent = "#";
+      a.setAttribute("aria-label", anchorAria);
+      h.appendChild(a);
+    });
+    // Every code block gets a bar of its own above the code, with the Copy
+    // button in it, so the button never covers the command.
+    document.querySelectorAll(".guide-prose pre").forEach((pre) => {
+      const wrap = document.createElement("div");
+      wrap.className = "code-block";
+      const bar = document.createElement("div");
+      bar.className = "code-bar";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "code-copy";
+      btn.textContent = copyLabel;
+      btn.setAttribute("aria-label", copyAria);
+      btn.addEventListener("click", async () => {
+        try {
+          // The code element only, so nothing but the code is copied.
+          const code = pre.querySelector("code");
+          await navigator.clipboard.writeText((code ? code.textContent : pre.textContent).replace(/\n$/, ""));
+          btn.textContent = copiedLabel;
+          setTimeout(() => { btn.textContent = copyLabel; }, 1500);
+        } catch (_) {}
+      });
+      pre.parentNode.insertBefore(wrap, pre);
+      bar.appendChild(btn);
+      wrap.appendChild(bar);
+      wrap.appendChild(pre);
+    });
+    // A table that is wider than the page scrolls on its own, can be reached
+    // with the keyboard, and says so (a fade at the edge and a line below).
+    document.querySelectorAll(".guide-prose table").forEach((table) => {
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      const hint = document.createElement("p");
+      hint.className = "table-hint";
+      hint.textContent = scrollHint;
+      hint.hidden = true;
+      table.parentNode.insertBefore(wrap, table);
+      wrap.appendChild(table);
+      wrap.appendChild(hint);
+      table.tabIndex = 0;
+      table.setAttribute("aria-label", tableLabel);
+      const update = () => {
+        const wide = table.scrollWidth > table.clientWidth + 1;
+        wrap.classList.toggle("is-scrollable", wide);
+        wrap.classList.toggle("at-end", table.scrollLeft + table.clientWidth >= table.scrollWidth - 1);
+        hint.hidden = !wide;
+      };
+      table.addEventListener("scroll", update, { passive: true });
+      window.addEventListener("resize", update);
+      update();
+    });
+  </script>
+</body>
+</html>

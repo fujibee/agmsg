@@ -3,12 +3,14 @@ import "../styles/global.css";
 import fs from "node:fs";
 import path from "node:path";
 import { defaultLang, languages, localizedPath, useTranslations } from "../i18n/utils.js";
+import { guidesLinkFor } from "../lib/guides.js";
 
 interface Props {
   lang: string;
 }
 const { lang } = Astro.props;
 const t = useTranslations(lang);
+const guidesLink = await guidesLinkFor(lang);
 
 // --- Agent Types gallery: data-driven from scripts/drivers/types/*/type.conf ---
 // __PROJECT_ROOT__ (defined in astro.config.mjs) rather than import.meta.url:
@@ -102,6 +104,10 @@ try {
 const siteUrl = "https://agmsg.cc";
 const pageTitle = t.meta.title;
 const pageDesc = t.meta.description;
+// description/og:description/twitter:description: en-only override
+// (ogDescription); every other locale falls back to its own `description`
+// for all three.
+const metaOgDesc = t.meta.ogDescription ?? pageDesc;
 const ogImage = `${siteUrl}/og.png`;
 const canonicalUrl = `${siteUrl}${localizedPath(lang, "/")}`;
 const localeCodes = Object.keys(languages);
@@ -113,7 +119,7 @@ const localeCodes = Object.keys(languages);
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{pageTitle}</title>
-  <meta name="description" content={pageDesc} />
+  <meta name="description" content={metaOgDesc} />
   <link rel="canonical" href={canonicalUrl} />
   <meta name="theme-color" content="#0d1117" />
   <link rel="icon" type="image/png" sizes="32x32" href="/brand/favicon-32.png" />
@@ -131,7 +137,7 @@ const localeCodes = Object.keys(languages);
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="agmsg" />
   <meta property="og:title" content={pageTitle} />
-  <meta property="og:description" content={pageDesc} />
+  <meta property="og:description" content={metaOgDesc} />
   <meta property="og:url" content={canonicalUrl} />
   <meta property="og:image" content={ogImage} />
   <meta property="og:image:alt" content={t.meta.ogImageAlt} />
@@ -140,7 +146,7 @@ const localeCodes = Object.keys(languages);
   <!-- Twitter -->
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content={pageTitle} />
-  <meta name="twitter:description" content={pageDesc} />
+  <meta name="twitter:description" content={metaOgDesc} />
   <meta name="twitter:image" content={ogImage} />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -159,6 +165,7 @@ const localeCodes = Object.keys(languages);
         <a class="hover:text-fg" href="#agents">{t.nav.agentTypes}</a>
         <a class="hover:text-fg" href="#desktop">{t.nav.desktopApp}</a>
         <a class="hover:text-fg" href="#showcase">{t.nav.showcase}</a>
+        {guidesLink && <a class="hover:text-fg" href={guidesLink.href}>{guidesLink.label}</a>}
         <a class="hover:text-fg" href="https://github.com/fujibee/agmsg">{t.nav.docs}</a>
       </div>
       <a href="https://github.com/fujibee/agmsg" class="flex items-center gap-2 rounded-lg border border-border bg-surface px-3.5 py-1.5 text-sm font-medium hover:border-accent/50">
@@ -399,6 +406,7 @@ const localeCodes = Object.keys(languages);
     <div class="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-6 py-10 text-sm text-muted md:flex-row">
       <span>{t.footer.tagline}</span>
       <div class="flex items-center gap-4">
+        {guidesLink && <a class="hover:text-fg" href={guidesLink.href}>{guidesLink.label}</a>}
         <span class="font-mono">agmsg.cc</span>
         <!-- Language switcher: an unobtrusive fallback for browser auto-detect,
              not a primary nav element — kept small and out of the header. -->

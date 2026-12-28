@@ -1,0 +1,87 @@
+---
+import { render } from "astro:content";
+import GuideShell from "../layouts/GuideShell.astro";
+import { guideStrings } from "../i18n/guides.js";
+import { languages } from "../i18n/utils.js";
+import { getGuides, langsWith, alternatesFor, indexPath, articlePath } from "../lib/guides.js";
+
+const { lang, slug } = Astro.props;
+const g = guideStrings[lang];
+const guides = await getGuides();
+const me = guides.find((x) => x.lang === lang && x.slug === slug);
+const { Content, headings } = await render(me.entry);
+// "On this page": the h2s, only when there are four or more.
+const sections = headings.filter((h) => h.depth === 2);
+const { title, description, published, updated, author } = me.data;
+const langs = langsWith(guides, slug);
+const day = (d) => d.toISOString().slice(0, 10);
+const fmt = new Intl.DateTimeFormat(lang, { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
+const origin = Astro.site.origin;
+const url = `${origin}${articlePath(lang, slug)}`;
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@type": "Article",
+  headline: title,
+  description,
+  datePublished: day(published),
+  dateModified: day(updated),
+  author: { "@type": "Person", name: author },
+  inLanguage: lang,
+  mainEntityOfPage: url,
+  image: `${origin}/og.png`,
+};
+---
+
+<GuideShell
+  lang={lang}
+  title={`${title} — agmsg`}
+  description={description}
+  path={articlePath(lang, slug)}
+  alternates={alternatesFor(langs, (l) => articlePath(l, slug))}
+  switchTo={langs.map((l) => ({ lang: l, path: articlePath(l, slug) }))}
+  type="article"
+  jsonLd={jsonLd}
+>
+  <main class="guide-wrap">
+    <article>
+      <div class="guide-top">
+        <nav class="guide-crumbs" aria-label={g.breadcrumb}>
+          <a href={indexPath(lang)}>{g.listTitle}</a><span aria-hidden="true"> /</span>
+        </nav>
+        {langs.length > 1 && (
+          <p class="guide-langs" aria-label={g.languageLabel}>
+            {langs.map((l, i) => (
+              <>
+                {i > 0 && <span aria-hidden="true"> / </span>}
+                {l === lang
+                  ? <span aria-current="true">{languages[l]}</span>
+                  : <a class="guide-lang-link" href={articlePath(l, slug)} hreflang={l} lang={l} data-lang={l}>{languages[l]}</a>}
+              </>
+            ))}
+          </p>
+        )}
+      </div>
+      <h1 class="guide-h1">{title}</h1>
+      <p class="guide-meta guide-article-meta">
+        <span>{g.by} {author}</span>
+        <span>{g.published} <time datetime={day(published)}>{fmt.format(published)}</time></span>
+        <span>{g.updated} <time datetime={day(updated)}>{fmt.format(updated)}</time></span>
+      </p>
+      {sections.length >= 4 && (
+        <nav class="guide-toc" aria-label={g.onThisPage}>
+          <p class="guide-toc-title">{g.onThisPage}</p>
+          <ol>
+            {sections.map((h) => <li><a href={`#${h.slug}`}>{h.text}</a></li>)}
+          </ol>
+        </nav>
+      )}
+      <div class="guide-prose guide-article-body">
+        <Content />
+      </div>
+    </article>
+    <p class="guide-links">
+      <a href={indexPath(lang)}>← {g.backToList}</a>
+      <a href="https://github.com/fujibee/agmsg">{g.repoLink}</a>
+    </p>
+  </main>
+</GuideShell>

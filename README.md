@@ -6,7 +6,7 @@
 [![release](https://img.shields.io/github/v/release/fujibee/agmsg?label=release)](https://github.com/fujibee/agmsg/releases/latest)
 [![license](https://img.shields.io/github/license/fujibee/agmsg)](LICENSE)
 
-Cross-agent messaging for CLI AI agents. No daemon required, no network, no complexity.
+agmsg lets Claude Code, Codex, Gemini and other coding agents work as one team. They message each other through a local SQLite file. The basics need no daemon and no network.
 
 > **For AI agents:** see [`/llms.txt`](llms.txt) for a quick, machine-friendly orientation.
 
