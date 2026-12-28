@@ -162,9 +162,14 @@
   # that the old, unguarded form is gone everywhere -- a partial fix (some
   # jobs updated, one missed) would otherwise still pass a "present somewhere"
   # check.
+  # Eight heavy jobs carry the guard: six also skip on a guides-only diff
+  # (.github/scripts/guides-only.sh), two never do (the required reporters).
   run bash -c "grep -c 'if: \${{ !cancelled() && github.event.action != .closed. }}' '$workflow'"
   [ "$status" -eq 0 ]
-  [ "$output" -eq 8 ]
+  [ "$output" -eq 2 ]
+  run bash -c "grep -c 'if: \${{ !cancelled() && github.event.action != .closed. && (needs.changes.result != .success. || needs.changes.outputs.guides_only != .true.) }}' '$workflow'"
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 6 ]
   # grep -c exits 1 on a zero count, which is the expected/wanted outcome
   # here, so only $output (not $status) is asserted on this one.
   run bash -c "grep -c 'if: \${{ !cancelled() }}\$' '$workflow'"

@@ -34,7 +34,7 @@ detect() {
   { echo 'set -euo pipefail'
     sed -n "${start},$((end - 1))p" "$WORKFLOW" \
       | sed 's/^          //' \
-      | sed 's|changed=\$(git diff --name-only "\$BASE_SHA\.\.\.\$HEAD_SHA")|changed="$CHANGED"|'
+      | sed 's|changed=\$(git diff --name-only --no-renames "\$BASE_SHA\.\.\.\$HEAD_SHA")|changed="$CHANGED"|'
   } > "$script"
   CHANGED="$1" GITHUB_OUTPUT=/dev/null bash "$script" 2>&1 | sed -n 's/^Result: //p'
 }
