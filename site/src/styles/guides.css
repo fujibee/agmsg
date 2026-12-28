@@ -65,7 +65,7 @@
 /* "On this page": only on articles with four or more sections. */
 .guide-toc { margin-top: 2rem; padding: 1rem 1.25rem; border: 1px solid var(--color-border); border-radius: 0.5rem; background: var(--color-surface); font-size: 0.9375rem; }
 .guide-toc-title { margin: 0 0 0.5rem; font-weight: 600; }
-.guide-toc ol { margin: 0; padding-left: 1.4em; list-style: decimal; }
+.guide-toc ol { margin: 0; padding-left: 1.2em; list-style: disc; }
 .guide-toc li + li { margin-top: 0.3em; }
 .guide-toc a { color: var(--color-accent); text-decoration: none; }
 .guide-toc a:hover { text-decoration: underline; }
@@ -79,5 +79,5 @@
    at phrase boundaries instead of inside words, and Japanese fonts named for
    macOS and iOS, Windows and Android. */
 html:lang(ja) body { font-family: "Geist", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", "Meiryo", "Noto Sans JP", "Noto Sans CJK JP", "Segoe UI", Roboto, sans-serif; }
-html:lang(ja) .guide-prose em { font-style: normal; font-weight: 600; }
+html:lang(ja) .guide-prose em { font-style: normal; font-weight: 400; color: var(--color-muted); }
 html:lang(ja) :is(.guide-h1, .guide-card, .guide-prose, .guide-toc) { word-break: auto-phrase; line-break: strict; }
