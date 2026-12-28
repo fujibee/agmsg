@@ -91,7 +91,7 @@ test('the supervised engine gets the CA file paths recorded for its team, and no
   assert.equal(env.CURL_CA_BUNDLE, undefined);
   assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
   assert.equal(logs.filter((m) => /recorded CA file paths are not usable/.test(m)).length, 1, 'said once');
-  for (const [curl, node] of [['C:\\certs\\root.pem', 'C:/certs/root.pem'], ['\\\\host\\share\\ca.pem', '/etc/ca/b.pem']]) {
+  for (const [curl, node] of [['C:\\certs\\root.pem', 'C:/certs/root.pem'], ['\\\\host\\share\\ca.pem', '/etc/ca/b.pem'], ['C:\\Users\\太郎\\root.pem', '/Users/太郎/ca.pem']]) {
     writeFileSync(path.join(root, 'run', 'remote-sync.alpha.ca.json'), JSON.stringify({ curl_ca_bundle: curl, node_extra_ca_certs: node }));
     env = await run();
     assert.equal(env.CURL_CA_BUNDLE, curl, 'a Windows drive or UNC path reaches the supervised engine');
@@ -200,7 +200,7 @@ test('a Windows drive path (either slash) or a UNC path is recorded as the same 
   const start = source.indexOf('_remote_ca_path_ok() {');
   const body = source.slice(start, source.indexOf('\n}\n', source.indexOf('_remote_record_ca_paths() {')) + 3);
   const file = path.join(root, 'run', 'remote-sync.alpha.ca.json');
-  for (const value of ['C:\\certs\\root.pem', 'C:/certs/root.pem', '\\\\host\\share\\root.pem', 'D:\\a b\\c.pem']) {
+  for (const value of ['C:\\certs\\root.pem', 'C:/certs/root.pem', '\\\\host\\share\\root.pem', 'D:\\a b\\c.pem', 'C:\\Users\\太郎\\root.pem', '\\\\ホスト\\共有\\root.pem', '/Users/太郎/root.pem']) {
     rmSync(file, { force: true });
     spawnSync('bash', ['-c', `CONNECTION_ROOT="$1"; ${body}\n_remote_record_ca_paths alpha`, 'bash', root], { env: cleanEnv({ CURL_CA_BUNDLE: value, NODE_EXTRA_CA_CERTS: value }), encoding: 'utf8' });
     assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { curl_ca_bundle: value, node_extra_ca_certs: value }, value);

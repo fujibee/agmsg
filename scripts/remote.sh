@@ -3983,7 +3983,11 @@ _remote_ca_path_ok() {
     /*|[A-Za-z]:[\\/]*|'\\'*) ;;
     *) return 1 ;;
   esac
-  [ -z "$(printf '%s' "$1" | LC_ALL=C tr -d '[:print:]')" ]
+  # Control characters only (bytes below 0x20 and 0x7f); a non-ASCII byte is part of a native path.
+  # A shell pattern, so no process is started for it.
+  local LC_ALL=C
+  case "$1" in *[[:cntrl:]]*) return 1 ;; esac
+  return 0
 }
 
 _remote_record_ca_paths() {
