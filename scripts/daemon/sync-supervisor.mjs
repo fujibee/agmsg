@@ -411,6 +411,11 @@ export function createSyncSupervisor({
     if (!entry) {
       entry = { team, state: "starting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
         nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, configMtime: null, stopRequested: false, removed: null };
+      // A restart request an earlier agmsgd already served is not new to this one: without
+      // this, every daemon start would see the request file's time as unseen and reset the
+      // team's failure count (skipping the backoff once).
+      const earlier = readJson(supervisorStatePath(installRoot, team));
+      if (typeof earlier?.restart_served === "number") entry.restartSeen = earlier.restart_served;
       teams.set(team, entry);
     }
     return entry;

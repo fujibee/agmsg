@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -593,6 +593,61 @@ test('restart_served names the request an engine was started for', async (t) => 
   h.spawned[0].child.die(0);
   await h.supervisor.pollOnce();
   assert.equal(h.file().restart_served, statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs);
+});
+
+// A second agmsgd over the same install, as after a daemon restart.
+function secondSupervisor(h, spawned) {
+  const spawnProcess = (command, args, opts) => {
+    const child = new EventEmitter();
+    child.pid = 6000 + spawned.length;
+    child.kills = [];
+    child.kill = (signal) => { child.kills.push(signal); return true; };
+    spawned.push({ command, args, opts, child });
+    return child;
+  };
+  return createSyncSupervisor({
+    installRoot: h.root, now: () => h.clock.t, spawnProcess, log: () => {},
+    isAlive: () => false, cmdlineOf: () => '', signalGroup: () => {}, signalProcess: () => {}, processFactsOf: () => null,
+  });
+}
+
+test('a restart request an earlier agmsgd already served is not new to the next agmsgd: no respawn', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  writeFileSync(supervisorRestartPath(h.root, 'alpha'), 'now\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(0);
+  await h.supervisor.pollOnce();
+  const served = statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs;
+  assert.equal(h.file().restart_served, served);
+  const spawned = [];
+  const next = secondSupervisor(h, spawned);
+  await next.pollOnce();
+  h.advance(10_000);
+  await next.pollOnce();
+  assert.equal(spawned.length, 1, 'one engine for the new agmsgd');
+  assert.deepEqual(spawned[0].child.kills, [], 'the served request does not end the engine again');
+  assert.equal(h.file().restart_served, served, 'the engine is started for the request already served');
+  assert.equal(next.states()[0].failures, 0);
+});
+
+test('a restart request newer than the one an earlier agmsgd served is still served', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  writeFileSync(supervisorRestartPath(h.root, 'alpha'), 'now\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(0);
+  await h.supervisor.pollOnce();
+  const served = statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs;
+  const spawned = [];
+  const next = secondSupervisor(h, spawned);
+  await next.pollOnce();
+  assert.equal(spawned.length, 1);
+  const later = new Date(served + 60_000);
+  utimesSync(supervisorRestartPath(h.root, 'alpha'), later, later);
+  h.advance(10_000);
+  await next.pollOnce();
+  assert.deepEqual(spawned[0].child.kills, ['SIGTERM'], 'the newer request ends the engine so it can be started again');
 });
 
 test('a team whose mode record says fetch gets no engine, and one that switches to fetch has its engine ended', async (t) => {
