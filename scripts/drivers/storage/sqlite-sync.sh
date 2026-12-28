@@ -2643,7 +2643,8 @@ ${AGMSG_TEST_READ_PREPARE_DURING:-}
     -- A member the server refused for too many exact reads (#2467) is tried again by itself once
     -- the cause can have gone: its frontier moved past the one that was refused (the message that
     -- held it back was read), or the refusal came from a build that did not keep that frontier,
-    -- AND the exact reads it would send now are under the limit the server named. Refused again,
+    -- AND the exact reads it would send now are within the limit the server named (the server
+    -- accepts up to and including it). Refused again,
     -- it is blocked again with the new frontier, so the same refusal cannot repeat every cycle.
     UPDATE sync_read_members AS rm SET blocked_reason=NULL,blocked_frontier=NULL,blocked_limit=NULL
      WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
@@ -2662,7 +2663,7 @@ ${AGMSG_TEST_READ_PREPARE_DURING:-}
                    AND x.driver_generation=rm.driver_generation AND x.agent=rm.agent
                    AND x.server_seq IS NOT NULL
                    AND CAST(x.server_seq AS INTEGER)>CAST(f.server_seq AS INTEGER))
-               <COALESCE(rm.blocked_limit,4096));
+               <=COALESCE(rm.blocked_limit,4096));
     DELETE FROM sync_read_pin WHERE local_team='$tl' AND server_instance_id='$server'
       AND remote_team_id='$remote' AND protocol_version=$protocol AND driver_generation='$generation';
     INSERT INTO sync_read_pin

@@ -1003,6 +1003,21 @@ _xl_frontier() { printf '%s\n' "$1" | jq -r --arg m "$2" 'select(.type=="sync_re
   [ -z "$(_xl_frontier "$prepared" "$_xl_bob")" ]
 }
 
+@test "exact limit: exactly as many exact reads as the limit is accepted, so the member is sent again (#2467)" {
+  local prepared
+  _xl_pull 7
+  _xl_read bob m2 m3 m5 m6 m7
+  _xl_prepare 7 >/dev/null
+  _xl_block "$_xl_bob" 3
+  # m1 read: the frontier moves to 3 (held at m4), leaving m5, m6, m7: three exact reads, which
+  # the server accepts for a limit of 3.
+  _xl_read bob m1
+  prepared=$(_xl_prepare 7)
+  [ -z "$(_xl_blocked "$prepared")" ]
+  [ "$(_xl_frontier "$prepared" "$_xl_bob")" = 3 ]
+  [ "$(printf '%s\n' "$prepared" | jq -s '[.[]|select(.type=="sync_read_exact")]|length')" -eq 3 ]
+}
+
 @test "exact limit: two refused members recover each on its own read (#2467)" {
   local prepared
   # bob gets the even messages, carol the odd ones; each leaves its first one unread.
