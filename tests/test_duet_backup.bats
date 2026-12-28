@@ -72,9 +72,9 @@ _gens() { ls "$ROOT" | grep -c '^g[0-9]*\.manifest$' || true; }
 
 @test "backup: two writers at once publish two whole generations, in order, and leave no lock" {
   _on_duet
-  bash "$AB" backup >"$BATS_TEST_TMPDIR/taker1.out" 2>&1 &
+  PS4='+${EPOCHREALTIME} ' bash -x "$AB" backup >"$BATS_TEST_TMPDIR/taker1.out" 2>&1 &
   local p1=$!
-  bash "$AB" backup >"$BATS_TEST_TMPDIR/taker2.out" 2>&1 &
+  PS4='+${EPOCHREALTIME} ' bash -x "$AB" backup >"$BATS_TEST_TMPDIR/taker2.out" 2>&1 &
   local p2=$!
   local r1=0 r2=0
   wait "$p1" || r1=$?
@@ -118,9 +118,9 @@ _host_of() {
   _on_duet
   mkdir -p "$ROOT/lock.d"
   printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$ROOT/lock.d/owner"
-  bash "$AB" backup >"$BATS_TEST_TMPDIR/taker1.out" 2>&1 &
+  PS4='+${EPOCHREALTIME} ' bash -x "$AB" backup >"$BATS_TEST_TMPDIR/taker1.out" 2>&1 &
   local p1=$!
-  bash "$AB" backup >"$BATS_TEST_TMPDIR/taker2.out" 2>&1 &
+  PS4='+${EPOCHREALTIME} ' bash -x "$AB" backup >"$BATS_TEST_TMPDIR/taker2.out" 2>&1 &
   local p2=$!
   local r1=0 r2=0
   wait "$p1" || r1=$?
