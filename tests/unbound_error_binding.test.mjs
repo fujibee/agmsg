@@ -48,7 +48,9 @@ test("a bound request with the same 404 body still refuses, and the error names 
   await assert.rejects(request(bindingFor(url), "/v1/account/key"), (error) => {
     assert.match(error.message, /^HTTP 404 no_account_key, and the reply does not name this team's server$/u);
     assert.equal(error.replyStatus, 404);
-    assert.equal(error.code, "no_account_key");
+    assert.equal(error.replyCode, "no_account_key");
+    assert.equal(error.code, "binding-mismatch", "callers act on `code`; the server's own code must not steer them");
+    assert.equal(error.body, undefined);
     assert.equal(error.status, undefined, "not `status`: that decides a retry");
     assert.equal(error.httpStatus, undefined, "not `httpStatus`: a caller reads that as a refused address");
     return true;
@@ -168,4 +170,14 @@ test("a self-hosted server with no /v1/account/key route at all keeps today's pa
   const result = await body(dir, { probe: true });
   assert.equal(result.error, undefined);
   assert.equal(result.out, "v1");
+});
+
+test("a bound read-state 413 read-state-limit-exceeded that claims another server is refused without a `code` a caller could act on", async (t) => {
+  const { url } = await stub(t, { "/v1/read-state": [413, { protocol_version: 1, server_instance_id: OTHER_SERVER_ID, team_id: TEAM_ID, error: { code: "read-state-limit-exceeded" } }] });
+  await assert.rejects(request(bindingFor(url), "/v1/read-state", { method: "POST", body: "{}" }), (error) => {
+    assert.equal(error.code, "binding-mismatch");
+    assert.equal(error.status, undefined);
+    assert.equal(error.replyCode, "read-state-limit-exceeded");
+    return true;
+  });
 });

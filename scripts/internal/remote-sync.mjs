@@ -2346,7 +2346,8 @@ async function sendOnce(config, path, rawInit, authHeaders) {
       const named = errorCode(body);
       const safe = /^[a-z][a-z0-9_-]{0,63}$/.test(named) ? named : "unknown-error";
       const error = new Error(`HTTP ${response.status} ${safe}, and the reply does not name this team's server`);
-      error.replyStatus = response.status; error.code = named; error.body = body; error.cause = mismatch;
+      // Not `code` or `body`: callers act on those, and this reply was not shown to be from this team's server.
+      error.replyStatus = response.status; error.replyCode = named; error.code = "binding-mismatch"; error.cause = mismatch;
       throw error;
     }
     const code = errorCode(body);
