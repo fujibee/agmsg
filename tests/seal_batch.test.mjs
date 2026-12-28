@@ -16,7 +16,7 @@ import { driver } from "../scripts/internal/remote-sync.mjs";
 import { runSealBatch, sealBatchParallelism, sealBatchWindows,
   sealEnvelope } from "../scripts/internal/sync-cipher.mjs";
 
-const HELPER = fileURLToPath(new URL("../scripts/internal/sync-cipher.mjs", import.meta.url));
+const HELPER = fileURLToPath(new URL("../scripts/internal/sync-cipher-cli.mjs", import.meta.url));
 
 // Run the helper CLI end to end. The point of several of these tests is what
 // the process does with a stream it has not finished reading, so the input has
