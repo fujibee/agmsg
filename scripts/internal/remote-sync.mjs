@@ -2336,7 +2336,20 @@ async function sendOnce(config, path, rawInit, authHeaders) {
     throw mismatch;
   }
   if (!response.ok) {
-    validateErrorBinding(config, response.status, body);
+    try {
+      validateErrorBinding(config, response.status, body, { unbound });
+    } catch (mismatch) {
+      // The server's own status and code are kept and named: "binding mismatch" alone said nothing
+      // about what the server had answered. Not `status` (that decides a retry) and not
+      // `httpStatus` (a caller reads that as a refused address): the reply is not trusted as
+      // being about this team's server.
+      const named = errorCode(body);
+      const safe = /^[a-z][a-z0-9_-]{0,63}$/.test(named) ? named : "unknown-error";
+      const error = new Error(`HTTP ${response.status} ${safe}, and the reply does not name this team's server`);
+      // Not `code` or `body`: callers act on those, and this reply was not shown to be from this team's server.
+      error.replyStatus = response.status; error.replyCode = named; error.code = "binding-mismatch"; error.cause = mismatch;
+      throw error;
+    }
     const code = errorCode(body);
     // The same boundary publicGet() draws (#726/#728), for the message ONLY.
     // This message reaches raw, unescaping sinks: main()'s stderr write lands
@@ -2415,7 +2428,7 @@ export function errorCode(body) {
   return "unknown-error";
 }
 
-export function validateErrorBinding(config, status, body) {
+export function validateErrorBinding(config, status, body, { unbound = false } = {}) {
   // An identity claim is server_instance_id or team_id. Those name WHICH server
   // and WHICH team, so a reply carrying either is asserting the binding and gets
   // checked at any status.
@@ -2429,6 +2442,17 @@ export function validateErrorBinding(config, status, body) {
   // path (review).
   const preResolution = status === 400 || status === 401 || status === 426;
   const claimsProtocol = body?.protocol_version !== undefined;
+  // An unbound request (the account key, a team's device list) is not about one team's stream, so an
+  // error answer is checked only for what it names: a server_instance_id or team_id it carries must
+  // be this team's, and one it leaves out is not a mismatch (the real no-key answer names the team
+  // and not the server). The OK answer of such a request follows the same rule.
+  if (unbound) {
+    if ((body?.server_instance_id !== undefined && body.server_instance_id !== config.server_instance_id) ||
+        (body?.team_id !== undefined && body.team_id !== config.remote_team_id)) {
+      throw new Error("server/team binding mismatch");
+    }
+    return;
+  }
   if (claimsIdentity || (!preResolution && claimsProtocol)) validateBinding(config, body);
 }
 
