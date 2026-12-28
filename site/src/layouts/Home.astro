@@ -102,8 +102,9 @@ try {
 const siteUrl = "https://agmsg.cc";
 const pageTitle = t.meta.title;
 const pageDesc = t.meta.description;
-// meta/og description: en-only override (ogDescription); every other locale
-// falls back to the same `description` used by twitter:description.
+// description/og:description/twitter:description: en-only override
+// (ogDescription); every other locale falls back to its own `description`
+// for all three.
 const metaOgDesc = t.meta.ogDescription ?? pageDesc;
 const ogImage = `${siteUrl}/og.png`;
 const canonicalUrl = `${siteUrl}${localizedPath(lang, "/")}`;

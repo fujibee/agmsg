@@ -5,8 +5,9 @@ export default {
     title: "agmsg — Cross-agent messaging for CLI AI agents",
     description:
       "You stop being the copy-paste courier between your agents. Claude Code, Codex, Gemini, Copilot and more message each other over a shared local SQLite file. No daemon, no network.",
-    // English-only override for <meta name="description"> and og:description.
-    // twitter:description keeps reading `description` above unchanged.
+    // English-only override: drives <meta name="description">, og:description
+    // and twitter:description. Every other locale uses its own `description`
+    // above for all three.
     ogDescription:
       "agmsg lets Claude Code, Codex, Gemini and other coding agents work as one team. They message each other through a local SQLite file. The basics need no daemon and no network.",
     ogImageAlt:
