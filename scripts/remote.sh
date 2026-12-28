@@ -3974,23 +3974,36 @@ _remote_sync_engine_start_refused() {
 # The paths of the CA files this shell trusts, recorded per team (the PATH only, never
 # the file) so an engine agmsgd starts later gets them: agmsgd's own environment is
 # not the shell that ran `connect`. curl and Node name the file through two variables;
-# NODE_EXTRA_CA_CERTS wins for Node, CURL_CA_BUNDLE is the fallback (#744). A relative
-# path, or one with a quote, backslash or control character, is not recorded.
+# NODE_EXTRA_CA_CERTS wins for Node, CURL_CA_BUNDLE is the fallback (#744). A native
+# absolute path is recorded as it is (/x/y, C:\x\y, C:/x/y, \\host\share\y); the value goes
+# through a JSON encoder, so a backslash or quote cannot corrupt the record. A relative
+# path or one with a control character is not recorded, and that is said.
+_remote_ca_path_ok() {
+  case "$1" in
+    /*|[A-Za-z]:[\\/]*|'\\'*) ;;
+    *) return 1 ;;
+  esac
+  [ -z "$(printf '%s' "$1" | LC_ALL=C tr -d '[:print:]')" ]
+}
+
 _remote_record_ca_paths() {
   local team="$1" curl_ca="${CURL_CA_BUNDLE:-}" node_ca="${NODE_EXTRA_CA_CERTS:-}" file
   [ -n "$node_ca" ] || node_ca="$curl_ca"
   [ -n "$curl_ca$node_ca" ] || return 0
   file="$CONNECTION_ROOT/run/remote-sync.$team.ca.json"
-  case "$curl_ca$node_ca" in
-    *'"'*|*'\'*) return 0 ;;
-  esac
-  case "$curl_ca" in ''|/*) ;; *) curl_ca="" ;; esac
-  case "$node_ca" in ''|/*) ;; *) node_ca="" ;; esac
-  if [ -n "$(printf '%s%s' "$curl_ca" "$node_ca" | LC_ALL=C tr -d '[:print:]')" ]; then return 0; fi
+  if [ -n "$curl_ca" ] && ! _remote_ca_path_ok "$curl_ca"; then
+    echo "agmsg: CURL_CA_BUNDLE is not an absolute path (or has a control character), so it is not recorded for the engine agmsgd starts" >&2
+    curl_ca=""
+  fi
+  if [ -n "$node_ca" ] && ! _remote_ca_path_ok "$node_ca"; then
+    echo "agmsg: NODE_EXTRA_CA_CERTS is not an absolute path (or has a control character), so it is not recorded for the engine agmsgd starts" >&2
+    node_ca=""
+  fi
   [ -n "$curl_ca$node_ca" ] || return 0
   mkdir -p "$CONNECTION_ROOT/run" 2>/dev/null || return 0
-  ( umask 077; printf '{"curl_ca_bundle":"%s","node_extra_ca_certs":"%s"}\n' "$curl_ca" "$node_ca" > "$file.$$" ) 2>/dev/null &&
-    mv -f "$file.$$" "$file" 2>/dev/null || rm -f "$file.$$" 2>/dev/null || true
+  ( umask 077; CA_CURL="$curl_ca" CA_NODE="$node_ca" python3 -c 'import json,os; print(json.dumps({"curl_ca_bundle": os.environ["CA_CURL"], "node_extra_ca_certs": os.environ["CA_NODE"]}))' > "$file.$$" ) 2>/dev/null &&
+    mv -f "$file.$$" "$file" 2>/dev/null || { rm -f "$file.$$" 2>/dev/null; echo "agmsg: could not record the CA file paths for the engine agmsgd starts" >&2; }
+  return 0
 }
 
 # Under agmsgd mode the engine is agmsgd's, so a connect, pull or unlock that brings a team here
