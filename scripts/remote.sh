@@ -1454,6 +1454,14 @@ _remote_say_no_account_key() {
   echo "This account has no key yet. Make it once: run agmsg-cloud login here and approve in the browser, then run this again: $again. Your team and messages stay on this computer." >&2
 }
 
+# The stop when agmsg cloud could not be asked whether this account has a key: nothing was recorded.
+_remote_say_account_key_unreadable() {
+  local reason="$1" again arg
+  again="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect"
+  for arg in ${_REMOTE_CONNECT_ARGV[@]+"${_REMOTE_CONNECT_ARGV[@]}"}; do again="$again $(agmsg_shq "$arg")"; done
+  echo "agmsg: could not ask the server whether this account has a key ($reason). Nothing was recorded on this computer or the server; run this again: $again" >&2
+}
+
 # _remote_escrow_send_epoch <team> <address> <remote-team-id> <epoch>
 # Sends one epoch from this machine's chain; 0 when the server took it or already
 # held the same key.
@@ -1474,7 +1482,9 @@ _remote_escrow_send_epoch() {
     # message: the callers say nothing more (a retry of the same call cannot succeed until the key exists).
     _REMOTE_NO_ACCOUNT_KEY=1
     rm -f "$body" "$out"
-    _remote_say_no_account_key "$team" "$address"
+    # Here the binding is already recorded (the early check stops before that), so the text is the
+    # truthful one for a recorded team: it does not say nothing happened.
+    echo "This account has no key yet, so the team key was not sent to the server. The team is connected on this computer. Make the account key once: run agmsg-cloud login here and approve in the browser, then run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-publish $(agmsg_shq "$team")" >&2
     return 1
   fi
   [ "$body_rc" -eq 0 ] || {
@@ -4885,12 +4895,25 @@ cmd_connect() {
   # answer but "no key" goes on as before.
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ] && [ "$resume_escrow" -eq 0 ] \
     && { [ -z "$existing_server_instance_early" ] || [ "$existing_server_instance_early" = "null" ]; }; then
-    local key_rc=0
-    bash "$SCRIPT_DIR/remote-sync.sh" account-key-check --endpoint "$endpoint" --team-id "$team_id" >/dev/null 2>&1 || key_rc=$?
+    local key_rc=0 key_err
+    key_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-keycheck.XXXXXX")"
+    bash "$SCRIPT_DIR/remote-sync.sh" account-key-check --endpoint "$endpoint" --team-id "$team_id" >/dev/null 2>"$key_err" || key_rc=$?
     if [ "$key_rc" -eq 16 ]; then
+      rm -f "$key_err"
       _remote_say_no_account_key "$team" "$endpoint"
       exit 1
     fi
+    if [ "$key_rc" -ne 0 ]; then
+      # On agmsg cloud the server could not be asked about the account key (or the check itself failed):
+      # stop now, before anything is recorded, rather than at the publish with the binding already written.
+      local key_reason
+      key_reason="$(head -c 300 "$key_err" 2>/dev/null | tr '\n' ' ')"
+      rm -f "$key_err"
+      [ -n "$key_reason" ] || key_reason="the check did not finish"
+      _remote_say_account_key_unreadable "$key_reason"
+      exit 1
+    fi
+    rm -f "$key_err"
   fi
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then
     e2ee=1

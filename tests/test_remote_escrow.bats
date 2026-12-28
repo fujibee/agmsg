@@ -1881,7 +1881,7 @@ account_server() {
   bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
 }
 
-@test "account key: on agmsg cloud the stop at the epoch publish names every option the person gave to connect" {
+@test "account key: on agmsg cloud the stop at the epoch publish, reached with the binding recorded, does not say nothing happened" {
   skip_if_no_age
   start_mock MOCK_FEATURES="$ESCROW_FEATURES"
   node --input-type=module -e '
@@ -1897,8 +1897,37 @@ account_server() {
   curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":3,\"vanish_after\":1,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}]}" >/dev/null
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name "my laptop" --sync engine testteam
   [ "$status" -ne 0 ]
-  has "$output" "connect '--endpoint' '$ENDPOINT' '--machine-name' 'my laptop' '--sync' 'engine' 'testteam'. Your team and messages stay on this computer."
+  has "$output" "This account has no key yet, so the team key was not sent to the server. The team is connected on this computer."
+  has "$output" "agmsg-cloud login"
+  has "$output" "escrow-publish 'testteam'"
+  lacks "$output" "stay on this computer"
   [ "$(printf '%s\n' "$output" | grep -c 'This account has no key yet')" -eq 1 ]
+}
+
+@test "account key: on agmsg cloud a failed early key read stops before anything is recorded, then the same connect goes through" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  node --input-type=module -e '
+    import { ensureDevice, recordDataPlane } from "'"$SCRIPTS"'/internal/device-token.mjs";
+    ensureDevice("'"$TEST_SKILL_DIR"'");
+    recordDataPlane("'"$TEST_SKILL_DIR"'", "'"$ENDPOINT"'", "'"$ENDPOINT"'");'
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
+    console.log([a.recipient, d.recipient].join(" "));')"
+  set -- $ids
+  # The first read answers 503; the key exists afterwards.
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":3,\"fail_reads\":1,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}]}" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name "my laptop" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "could not ask the server whether this account has a key"
+  has "$output" "Nothing was recorded on this computer or the server; run this again: bash "
+  has "$output" "connect '--endpoint' '$ENDPOINT' '--machine-name' 'my laptop' 'testteam'"
+  [ -z "$(jq -r '.remote_binding.server_instance_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name "my laptop" testteam
+  [ "$status" -eq 0 ]
 }
 
 @test "account key: on agmsg cloud a team the server already holds a key for keeps its v1 repeat check without an account key" {

@@ -4902,6 +4902,7 @@ export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
 export const EXIT_ONCE_TIMEOUT = 14;
 // escrow-epoch-body on agmsg cloud for an account that has no key yet: nothing was built or sent.
 export const EXIT_NO_ACCOUNT_KEY = 16;
+export const EXIT_ACCOUNT_KEY_UNKNOWN = 17;
 // write-roster-snapshot: the server stores end-to-end encrypted teams only (403 e2ee_required) and
 // refused a plain team's snapshot. Retrying cannot help; the caller names the way out instead.
 export const EXIT_SNAPSHOT_E2EE_REQUIRED = 15;
@@ -6954,17 +6955,20 @@ export async function escrowEpochBodyV2(args, team, epoch, { probe = false, requ
   return text;
 }
 
-// For a team not registered yet: true only when the server is agmsg cloud's split host and answers that
-// this account has no key. Reads only; nothing is recorded or sent.
-export async function accountHasNoKeyOnCloud(args) {
+// For a team not registered yet, on agmsg cloud's split host: does this account have a key? Reads only;
+// nothing is recorded or sent. "skip" is any other server (nothing is asked there).
+export async function accountKeyCheck(args) {
   const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
-  if (!installRoot) return false;
+  if (!installRoot) return { state: "skip" };
   const origin = apiOriginOf(installRoot, String(args.endpoint ?? ""));
-  if (!origin.split) return false;
+  if (!origin.split) return { state: "skip" };
   try {
-    return (await readAccountKey({ server_url: origin.origin, remote_team_id: args["team-id"] }, undefined,
-      { splitHost: true })) === null;
-  } catch { return false; }
+    const key = await readAccountKey({ server_url: origin.origin, remote_team_id: args["team-id"] }, undefined,
+      { splitHost: true });
+    return { state: key === null ? "none" : "key" };
+  } catch (error) {
+    return { state: "unknown", reason: String(error?.message ?? error).slice(0, 300) };
+  }
 }
 
 // The body of POST <address>/v1/keys/epochs. It carries the epoch's private
@@ -7292,9 +7296,14 @@ async function main() {
     return;
   }
   if (command === "account-key-check") {
-    // Exit 16: agmsg cloud says this account has no key. Anything else (a key, a self-hosted server, an
-    // answer that is not "no key", a failure) exits 0 and the caller goes on as before.
-    if (await accountHasNoKeyOnCloud(args)) process.exitCode = EXIT_NO_ACCOUNT_KEY;
+    // Exit 16: agmsg cloud says this account has no key. Exit 17: on agmsg cloud the server could not be
+    // asked (the reason is on stderr). A key, or any other server, exits 0.
+    const result = await accountKeyCheck(args);
+    if (result.state === "none") process.exitCode = EXIT_NO_ACCOUNT_KEY;
+    if (result.state === "unknown") {
+      process.stderr.write(`${result.reason}\n`);
+      process.exitCode = EXIT_ACCOUNT_KEY_UNKNOWN;
+    }
     return;
   }
   if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }
