@@ -179,6 +179,16 @@ pullが成功すると、チームはマシンBに存在する。ただしそれ
 connectとpullが同期エンジンをすでに起動している。数秒待ってから、マシンBで
 [historyコマンド](#クライアントコマンド-送信と確認)を使う。
 
+1.10以降は、接続しているすべてのチームの同期エンジンをagmsgdが動かす（新しい
+インストールは最初からそうなり、アップデートはagmsgが自分で起動したエンジンを
+agmsgdに移す）。止まったエンジンはagmsgdが起動し直し、マシンの再起動後はセッション
+を開くと戻る。エンジンを誰が動かしているかは`remote.sh status <team>`で分かる。
+エンジンを自分で動かしたい場合は`remote.sh sync mode standalone`を実行する
+（戻すときは`remote.sh sync mode agmsgd`）。自分のsystemdユーザーユニット
+（`agmsg-remote-sync-<team>.service`）で動かしている同期エンジンはそのユニットの
+ままになる: アップデートは、そのユニットが動いていれば起動し直し、agmsgdはログイン時
+にそのエンジンを最大1分待ってから、自分でチームを動かす。
+
 履歴にこれが含まれているはずだ:
 
 ```text
@@ -278,6 +288,9 @@ configuration](../server/README.md#compose-configuration) を参照。
 ない。エンジンがクラッシュしたり再起動した後の`remote.sh sync start <team>`
 も含め、`remote.sh`を実行するシェルには毎回`CURL_CA_BUNDLE`が設定されて
 いる必要がある（最初の`connect`を実行したシェルだけでは足りない）。
+agmsgdがエンジンを動かす場合（1.10以降）は、`connect`や`sync start`がチームごとに
+記録したCAファイルのパスを使うので、agmsgdが起動し直したエンジンも、再起動後に
+起動したエンジンも、変数を設定しなくても同じCAを信頼する。
 
 ### 自前のデータベースを使う場合
 

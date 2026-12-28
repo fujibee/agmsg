@@ -4,6 +4,8 @@ import { constants } from "node:fs";
 import { spawn } from "node:child_process";
 import { appendFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { acquireEngineLock, EXIT_SYNC_HELD } from "./engine-lock.mjs";
+import { supervisorServesTeam } from "../daemon/sync-supervisor.mjs";
 import process from "node:process";
 import http from "node:http";
 import https from "node:https";
@@ -2217,7 +2219,7 @@ export function storageDriverExitGraceMs(busyTimeoutEnv = process.env.AGMSG_BUSY
   return usable + 5000;
 }
 
-function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
+export function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
   holdsRegistryLock = false, onNotice = null }) {
   return new Promise((resolve, reject) => {
     const childEnvironment = { ...process.env };
@@ -2280,11 +2282,22 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
         stdin = "ignore";
       }
       // windowsHide: the same disconnect fails every child created without it.
+      // On POSIX the driver leads its own process group, so a timeout or a stopped engine can end the
+      // whole group: a sqlite3 started by the driver is a grandchild, and killing only the driver's pid
+      // left it running (and holding the store's writer lock) after the engine had given up on it.
       child = spawn("bash", childArgs, {
         stdio: [stdin, "pipe", "pipe"],
         env: childEnvironment,
         windowsHide: true,
+        detached: process.platform !== "win32",
       });
+      // A driver that holds the team's registry lock is NOT put on the list the engine ends at exit: that
+      // driver releases the lock from its own trap, and the group kill is a SIGKILL, which runs no trap. An
+      // engine stopped while such a driver was between moving its holder record aside and removing the lock
+      // left `.config.lock` behind with no holder, and the next command for the team waited 10 s on it. It
+      // still leads its own group and ends by itself; only the storage drivers (a sqlite3 under them holds
+      // the store's writer lock) are ended with the engine.
+      if (process.platform !== "win32" && child.pid && !holdsRegistryLock) liveDriverGroups.add(child.pid);
       if (inputSupplied && process.platform === "win32") {
         // The child opens the file by name; this handle was only for the
         // unlink attempt in stageInput.
@@ -2328,6 +2341,7 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
       for (const stream of [child.stdin, child.stdout, child.stderr]) {
         stream?.destroy();
       }
+      endDriverGroup(child);
       if (running) {
         try {
           // Unchanged, and it still matters: on the pipe path a write that
@@ -2336,7 +2350,7 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
           // exit". What changed is only who can be on that path -- a driver
           // holding the registry lock is handed a file instead, so it is never
           // the one being killed. See the note on stageInput.
-          child.kill("SIGKILL");
+          killDriverGroup(child);
           return;
         } catch { /* already gone; fall through and settle now */ }
       }
@@ -2403,6 +2417,9 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
     // would then wait forever for output nobody is going to end. Only success
     // goes on to 'close', because only success has to parse all of stdout.
     child.on("exit", (code, signal) => {
+      // The driver itself is gone, whatever its status: anything it started (a sqlite3 holding the
+      // store's writer lock) goes with it, and the group is no longer ours to signal afterwards.
+      endDriverGroup(child);
       if (failure) { fail(failure); return; }
       // A clean exit after a broken write is not a clean sync: the child cannot
       // have read input the parent never finished sending, so a "success" here
@@ -2431,6 +2448,7 @@ function runDriver({ args, label, operation, parse, input, rosterFile, team, bin
       fail(error);
     });
     child.on("close", () => {
+      if (child.pid) liveDriverGroups.delete(child.pid);
       if (failure) { settle(failure, null); return; }
       // Order-independent with the exit above: whichever of them ran, a stdin
       // write that lost its reader means the child cannot have received the
@@ -3255,6 +3273,19 @@ export async function rosterSequencesFor(config, dependencies = {}) {
   const rosterFile = dependencies.rosterFile ?? rosterFileFor(config.local_team);
   if (!rosterFile) return [];
   const journalPath = join(dirname(rosterFile), "roster.jsonl");
+  // The journal only grows, and every cycle used to read and parse all of it. Its size, modification
+  // time and inode name the content closely enough to reuse the answer; any change reads it again,
+  // and only an answer from a journal that parsed whole is kept. Injected readers (tests) skip it.
+  const cacheKey = dependencies.readFileCall ? null : `${journalPath}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`;
+  let signature = null;
+  if (cacheKey) {
+    try {
+      const info = await (dependencies.statCall ?? stat)(journalPath);
+      signature = `${info.size}:${info.mtimeMs}:${info.ino}`;
+      const kept = rosterSequenceCache.get(cacheKey);
+      if (kept && kept.signature === signature) return [...kept.sequences];
+    } catch { signature = null; }
+  }
   let text;
   try { text = await readFileCall(journalPath, "utf8"); }
   catch (error) {
@@ -3299,8 +3330,37 @@ export async function rosterSequencesFor(config, dependencies = {}) {
     }
     sequences.add(record.server_seq);
   }
-  return [...sequences].sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1);
+  const sorted = [...sequences].sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1);
+  if (cacheKey && signature) rosterSequenceCache.set(cacheKey, { signature, sequences: sorted });
+  return sorted;
 }
+const rosterSequenceCache = new Map();
+
+// Driver processes this engine started that lead their own process group (POSIX). Killing the group
+// ends the driver and anything it started, which killing the driver's pid alone does not.
+export const liveDriverGroups = new Set();
+export function killDriverGroup(child) {
+  if (process.platform !== "win32" && child.pid) {
+    try { process.kill(-child.pid, "SIGKILL"); liveDriverGroups.delete(child.pid); return; }
+    catch { /* the group is gone, or never existed; fall back to the pid */ }
+  }
+  child.kill("SIGKILL");
+}
+// Ends the group of a driver this engine started and forgets it. Safe to call again: a group that is
+// already gone, or already forgotten, is left alone (its leader's pid cannot be reused while a
+// member of the group is alive, and nothing is signalled once it is forgotten).
+export function endDriverGroup(child) {
+  if (process.platform === "win32" || !child.pid || !liveDriverGroups.has(child.pid)) return;
+  liveDriverGroups.delete(child.pid);
+  try { process.kill(-child.pid, "SIGKILL"); } catch { /* nothing left in the group */ }
+}
+export function killAllDriverGroups() {
+  for (const pid of liveDriverGroups) {
+    try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ }
+  }
+  liveDriverGroups.clear();
+}
+process.on("exit", killAllDriverGroups);
 
 // The member ids in this team's local roster, and the ids its roster journal
 // records as having left. Null when either cannot be read, so the caller
@@ -3415,6 +3475,14 @@ export async function readStateCycle(config, limit, dependencies = {}) {
   const prepared = await driverCall("read-prepare", config, [{ type: "sync_read_context",
     min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
     members, local_agents: localAgents, roster_seqs: rosterSeqs }]);
+  // The driver could not settle a consistent answer this cycle (what it read changed under it, twice,
+  // and a change that could lower an answer came in): nothing was written, no mark moved, and the
+  // next cycle works it out again. An ordinary outcome, said in the log -- never a long lock.
+  const skipped = prepared.find((record) => record?.type === "sync_read_skipped");
+  if (skipped) {
+    await eventCall("read-state.skipped", { reason: String(skipped.reason ?? "unknown") });
+    return;
+  }
   const batches = readStateUpdateBatches(members, prepared);
   const pageLimit = Math.min(limit, 1000);
   let page;
@@ -3990,7 +4058,8 @@ export { collectInstallBaseline, installChangedAgainst };
 // restart from a detached helper that outlives it. The helper notes the pid in
 // the team's pidfile (the predecessor's), then waits and runs
 // `remote.sh sync start`, again on a growing wait, until a start reports
-// "started" or reports an engine already running under a DIFFERENT pid (someone
+// "started", or says agmsgd runs the engine (`remote.sh sync start` answers "... running under
+// agmsgd (pid N)" for a team under sync mode agmsgd), or reports an engine already running under a DIFFERENT pid (someone
 // else restarted it). An "already running" under the predecessor's own pid only
 // means it has not exited yet, so that attempt is retried. A start that fails --
 // the update is still copying files, say -- is just another attempt; `sync
@@ -4029,6 +4098,7 @@ const standDownRestartScript = (polls, interval) => [
   '  [ "$rc" = 0 ] || continue',
   '  case "$out" in',
   '    *started*) note_up; exit 0 ;;',
+  '    *"running under agmsgd"*) note_up; exit 0 ;;',
   '    *already*running*) case "$out" in *"pid $old)"*) ;; *) note_up; exit 0 ;; esac ;;',
   '  esac',
   'done',
@@ -4054,6 +4124,8 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
   child.unref?.();
   return child;
 }
+
+export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
 
 export async function runLoop(config, options, dependencies = {}) {
   const cycleCall = dependencies.cycleCall ?? cycle;
@@ -4954,6 +5026,52 @@ export async function setEndpoint(args) {
   await event("endpoint.aligned", { team, stored_config: true, changed: true });
 }
 
+// The engine holds this team's lifetime lock for as long as it runs. An engine that cannot
+// take it (another engine for the team is alive) ends here with a stated line instead of
+// becoming a second writer. The lock is released on every ordinary exit; after a hard kill
+// the next engine finds the record stale and replaces it.
+export function takeEngineLifetimeLock(team) {
+  const root = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!root) throw new Error("sync connection root is unavailable");
+  const by = (process.env.AGMSG_SYNC_SUPERVISED_BY ?? "").split(":");
+  const supervisor = process.env.AGMSG_SYNC_SUPERVISED === "agmsgd" && /^[0-9]+$/u.test(by[0] ?? "") && /^[0-9]+$/u.test(by[1] ?? "")
+    ? { pid: Number(by[0]), started_at: new Date(Number(by[1])).toISOString() } : null;
+  const lock = acquireEngineLock({ runDir: join(root, "run"), team, supervisor });
+  if (lock.held) {
+    process.on("exit", () => lock.release());
+    // A stopped engine must release a held team config lock and end its drivers' process groups. The
+    // config-lock handler does the first and exits, and the exit event does the second, so that one
+    // handler is installed here, before anything can take the lock, instead of a second one that
+    // would exit first and skip the release.
+    installTeamConfigLockSignalHandlers();
+    return;
+  }
+  const who = lock.holder ? `pid ${lock.holder.pid}${lock.holder.supervisor ? " (started by agmsgd)" : ""}` : "another process";
+  process.stderr.write(`agmsg: an engine for team '${team}' is already running (${who}); this one is ending so two engines never write at once.\n  See: remote.sh sync status ${team}\n`);
+  process.exit(EXIT_SYNC_HELD);
+}
+
+// Under agmsgd mode agmsgd runs the engine (it sets AGMSG_SYNC_SUPERVISED when it
+// does). An engine started any other way (a session start, a user unit, an old script)
+// would be a second writer, so it ends here and says who runs sync now.
+function refuseWhenAgmsgdRunsSync(team) {
+  if (process.env.AGMSG_SYNC_SUPERVISED === "agmsgd") return;
+  const installRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  let mode = "";
+  try { mode = readFileSync(join(installRoot, "run", "sync-mode"), "utf8").split("\n")[0].trim(); } catch { /* no file: standalone */ }
+  if (mode !== "agmsgd") return;
+  // Only while agmsgd is really up and serving this team. With agmsgd down or turned off nothing
+  // else would sync it, so a user's own unit or cron line runs as it did in 1.9; the lifetime
+  // lock below still keeps two engines from writing, and when agmsgd comes back it leaves this
+  // engine alone (held_elsewhere) until it ends.
+  if (!supervisorServesTeam(installRoot, team)) return;
+  const lines = [`agmsg: sync for team '${team}' is run by agmsgd (sync mode agmsgd); this engine was started another way and is ending.`,
+    `  See: remote.sh sync status ${team}    Run it yourself again: remote.sh sync mode standalone`];
+  if (process.env.INVOCATION_ID) lines.push(`  This was started by a systemd unit; stop it respawning: systemctl --user disable --now agmsg-remote-sync-${team}.service`);
+  process.stderr.write(`${lines.join("\n")}\n`);
+  process.exit(EXIT_SYNC_RUNS_UNDER_AGMSGD);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
@@ -4974,6 +5092,7 @@ async function main() {
   // the old address, and loadConfig refuses exactly that mismatch.
   if (command === "set-endpoint") { await setEndpoint(args); return; }
   const team = requireName(args.team, "team");
+  if (command === "run") { refuseWhenAgmsgdRunsSync(team); takeEngineLifetimeLock(team); }
   const limit = Number(args.limit ?? 100);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("limit must be 1..1000");
   const config = await loadConfig(team);

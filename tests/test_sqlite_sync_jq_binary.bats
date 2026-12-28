@@ -486,8 +486,11 @@ STUB
 
   [ "$status" -ne 0 ]
   refute grep -q 'requires a jq whose -b (binary output) produces LF-terminated lines' <<< "$output"
-  echo "$output" | grep -q 'could not check whether jq supports -b'
-  echo "$output" | grep -q 'not found on PATH'
+  # Said as a missing jq with how to install it, not as a failed check of a
+  # jq feature: the user has no jq at all.
+  refute grep -q 'could not check whether jq supports -b' <<< "$output"
+  echo "$output" | grep -q 'jq is not installed; remote sync needs it'
+  echo "$output" | grep -q 'sudo apt install jq'
 }
 
 @test "sync: a missing node still answers 10, even when the jq also lacks -b (#829)" {

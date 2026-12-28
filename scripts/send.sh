@@ -178,6 +178,12 @@ if [ -r "$SCRIPT_DIR/lib/down-notice.sh" ]; then
   . "$SCRIPT_DIR/lib/down-notice.sh"
   _agmsg_seat_key="$(down_notice_key agmsgd.seat "$TEAM/$TO")"
   while IFS=$'\t' read -r _dn_component _dn_state _dn_since _dn_reason _dn_recovery; do
+    if [ "$_dn_component" = agmsgd ]; then
+      # agmsgd itself is down (a start that failed, or one that never came back): one line with the
+      # command that starts it. Same loop, no new process.
+      echo "Note: agmsgd has been down since $_dn_since ($_dn_reason), so notices and sync wait for it. Start it: $_dn_recovery"
+      continue
+    fi
     [ "$_dn_component" = "$_agmsg_seat_key" ] || continue
     # The record's reason already says "messages are stored but not delivered"
     # for doctor and session start; this line says it once, in its own words.
