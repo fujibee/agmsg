@@ -138,11 +138,17 @@ test('the supervised engine gets the CA file paths recorded for its team, and no
   assert.equal(env.NODE_EXTRA_CA_CERTS, '/etc/ca/b.pem');
   env = await run({ NODE_EXTRA_CA_CERTS: '/own/ca.pem' });
   assert.equal(env.NODE_EXTRA_CA_CERTS, '/own/ca.pem', 'an explicit value is kept');
-  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.ca.json'), JSON.stringify({ curl_ca_bundle: 'relative.pem', node_extra_ca_certs: '/x"y' }));
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.ca.json'), JSON.stringify({ curl_ca_bundle: 'relative.pem', node_extra_ca_certs: '/x\u0001y' }));
   env = await run();
   assert.equal(env.CURL_CA_BUNDLE, undefined);
   assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
   assert.equal(logs.filter((m) => /recorded CA file paths are not usable/.test(m)).length, 1, 'said once');
+  for (const [curl, node] of [['C:\\certs\\root.pem', 'C:/certs/root.pem'], ['\\\\host\\share\\ca.pem', '/etc/ca/b.pem'], ['C:\\Users\\太郎\\root.pem', '/Users/太郎/ca.pem']]) {
+    writeFileSync(path.join(root, 'run', 'remote-sync.alpha.ca.json'), JSON.stringify({ curl_ca_bundle: curl, node_extra_ca_certs: node }));
+    env = await run();
+    assert.equal(env.CURL_CA_BUNDLE, curl, 'a Windows drive or UNC path reaches the supervised engine');
+    assert.equal(env.NODE_EXTRA_CA_CERTS, node);
+  }
 });
 
 test('sync status and start under agmsgd read its state; stop and start leave and clear the hold file; a stale supervisor is reported as not running', (t) => {
@@ -209,8 +215,8 @@ test('remote.sh sync start|stop|status under agmsgd mode are the views, and neve
 test('recording the CA paths writes paths only, skips a relative or odd path, and writes nothing when none is set', (t) => {
   const root = install(t, null);
   const source = readFileSync(path.join(REPO, 'scripts', 'remote.sh'), 'utf8');
-  const start = source.indexOf('_remote_record_ca_paths() {');
-  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  const start = source.indexOf('_remote_ca_path_ok() {');
+  const body = source.slice(start, source.indexOf('\n}\n', source.indexOf('_remote_record_ca_paths() {')) + 3);
   const record = (env) => spawnSync('bash', ['-c', `CONNECTION_ROOT="$1"; ${body}\n_remote_record_ca_paths alpha`, 'bash', root], { env: cleanEnv(env), encoding: 'utf8' });
   const file = path.join(root, 'run', 'remote-sync.alpha.ca.json');
   assert.equal(record({}).status, 0);
@@ -223,17 +229,26 @@ test('recording the CA paths writes paths only, skips a relative or odd path, an
   rmSync(file);
   record({ CURL_CA_BUNDLE: 'relative.pem' });
   assert.equal(existsSync(file), false, 'a relative path is not recorded');
+  const said = record({ CURL_CA_BUNDLE: 'relative.pem' });
+  assert.match(said.stderr, /CURL_CA_BUNDLE is not an absolute path/, 'a refused value is said, not dropped quietly');
   record({ CURL_CA_BUNDLE: '/etc/ca/"x.pem' });
-  assert.equal(existsSync(file), false, 'a quote is not recorded');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).curl_ca_bundle, '/etc/ca/"x.pem', 'a quote is data, not a reason to refuse');
+  rmSync(file);
+  record({ CURL_CA_BUNDLE: '/etc/ca/a\u0001z.pem' });
+  assert.equal(existsSync(file), false, 'a control character is not recorded');
 });
 
-test('a single backslash in a CA path is not recorded, so the record is never invalid JSON', (t) => {
+test('a Windows drive path (either slash) or a UNC path is recorded as the same string, in valid JSON', (t) => {
   const root = install(t, null);
   const source = readFileSync(path.join(REPO, 'scripts', 'remote.sh'), 'utf8');
-  const start = source.indexOf('_remote_record_ca_paths() {');
-  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
-  spawnSync('bash', ['-c', `CONNECTION_ROOT="$1"; ${body}\n_remote_record_ca_paths alpha`, 'bash', root], { env: cleanEnv({ CURL_CA_BUNDLE: '/etc/ca/a\\z.pem' }), encoding: 'utf8' });
-  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.ca.json')), false);
+  const start = source.indexOf('_remote_ca_path_ok() {');
+  const body = source.slice(start, source.indexOf('\n}\n', source.indexOf('_remote_record_ca_paths() {')) + 3);
+  const file = path.join(root, 'run', 'remote-sync.alpha.ca.json');
+  for (const value of ['C:\\certs\\root.pem', 'C:/certs/root.pem', '\\\\host\\share\\root.pem', 'D:\\a b\\c.pem', 'C:\\Users\\太郎\\root.pem', '\\\\ホスト\\共有\\root.pem', '/Users/太郎/root.pem']) {
+    rmSync(file, { force: true });
+    spawnSync('bash', ['-c', `CONNECTION_ROOT="$1"; ${body}\n_remote_record_ca_paths alpha`, 'bash', root], { env: cleanEnv({ CURL_CA_BUNDLE: value, NODE_EXTRA_CA_CERTS: value }), encoding: 'utf8' });
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { curl_ca_bundle: value, node_extra_ca_certs: value }, value);
+  }
 });
 
 test('a restart is reported done only for an engine started for that request, never for the old one still running', (t) => {

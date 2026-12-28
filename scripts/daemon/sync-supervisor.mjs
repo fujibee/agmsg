@@ -450,7 +450,8 @@ export function createSyncSupervisor({
   // value the daemon's own environment already has is left alone.
   function recordedCa(team) {
     const value = readJson(join(runDir, `remote-sync.${team}.ca.json`));
-    const plain = text => typeof text === "string" && text.startsWith("/") && !/[\u0000-\u001f"\\]/u.test(text) ? text : null;
+    // A native absolute path: /x, C:\x, C:/x or \\host\share. Quotes and backslashes are fine (the record is JSON).
+    const plain = text => typeof text === "string" && /^(\/|[A-Za-z]:[\\/]|\\\\)/u.test(text) && !/[\u0000-\u001f]/u.test(text) ? text : null;
     const out = { curl: plain(value?.curl_ca_bundle), node: plain(value?.node_extra_ca_certs) };
     // A record that exists but cannot be used is said, once per change, never ignored.
     const bad = existsSync(join(runDir, `remote-sync.${team}.ca.json`)) &&
