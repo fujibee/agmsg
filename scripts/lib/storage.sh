@@ -568,62 +568,40 @@ agmsg_sqlite() {
 # would tangle two independent concerns). The exit status is still passed
 # through, unaffected either way.
 #
-# The original fd-3 passthrough trick (sqlite3's own fd 1 repointed at
-# whatever fd 1 was outside this function, with no process in between) cannot
-# survive inserting `sed`: stdout now goes through an actual pipe, so a temp
-# file replaces the `err=$(...)` capture for stderr, and the exit status comes
-# from `${PIPESTATUS[0]}` (sqlite3's, not sed's) rather than the substitution's
-# own `$?`. Stderr is still read back whole and re-emitted verbatim afterward,
-# so a caller that reads or silences it sees the same bytes as before.
+# Stderr is captured with the same fd-3 move as agmsg_sqlite()'s non-recording
+# path above, not through a temp file: the sync engine sets
+# AGMSG_SQLITE_OUTCOME_FILE for every call of a cycle, so a mktemp, a cat and an
+# rm beside each sqlite3 were three more process starts per SQL call, idle
+# cycles included (#2426). `3>&1` on the outer group keeps this function's real
+# stdout on fd 3; inside the substitution `2>&1` sends stderr to the capture and
+# `1>&3` sends the data back to the real stdout, so rows still stream through
+# unbuffered.
 #
-# The pipeline is wrapped in an `if`, same as the original, and for the same
-# reason: this is a plain function call, not a subshell, so it runs in the
-# CALLING script's own shell -- and several callers set both `-e` and
-# `-o pipefail`. A command tested by `if` is exempt from `set -e` on a
-# non-zero exit (POSIX), so the pipeline cannot abort the caller here
-# regardless of its pipefail setting.
-#
-# `${PIPESTATUS[0]}` (sqlite3's exit status, not sed's) is read in BOTH
-# branches, not once after the `if` -- and specifically not guarded with
-# `|| true` the way the CRLF fix above is, because `|| true` is not safe
-# here. `PIPESTATUS` is overwritten by the NEXT command this shell
-# executes, of any kind, including a trivial one: `pipeline || true` runs
-# `true` whenever the pipeline's own exit status is non-zero, and reading
-# `${PIPESTATUS[0]}` after that reads back `true`'s status (0), not
-# sqlite3's. The CRLF fix's own `|| true` above is fine BECAUSE that call
-# site never reads PIPESTATUS at all. This one silently turned every
-# failure here into rc=0 whenever pipefail was already active in the
-# caller -- and only there: storage-sync-driver.sh sets `-o pipefail`
-# itself, so a plain `bash -c` probe without it stayed green while the
-# real busy-timeout contract test (test_remote_sync.bats, "a store
-# another writer holds is busy") got 0 where it expected 11. Reading
-# PIPESTATUS inside the `if`'s own branches, before anything else runs,
-# is what keeps it correct either way.
+# The exit status: with no sed stage it is the substitution's own, which is
+# sqlite3's. With the sed stage (Windows' \r\n rows), `set -o pipefail` inside
+# the substitution makes it sqlite3's status whenever sqlite3 failed, as the
+# non-recording path already does; sed exiting non-zero on its own would show
+# through, which with LC_ALL=C on bytes does not happen. The `|| rc=$?` is what
+# keeps a failure from tripping a caller's `set -e`: storage-sync-driver.sh sets
+# both -e and pipefail, and the busy-timeout contract test (test_remote_sync.bats,
+# "a store another writer holds is busy") checks that a busy store still gives 11.
 _agmsg_sqlite_recording() {
-  local err rc errfile
-  # A mktemp failure degrades stderr capture to /dev/null rather than failing
-  # the operation outright: worse diagnostics (an unclassifiable error reads
-  # as "failed", never as "busy"), not worse correctness, and the same
-  # "environment problem, not a bad input" class of failure the busy/failed
-  # distinction exists to tell apart from an ordinary refusal.
-  errfile=$(mktemp "${TMPDIR:-/tmp}/agmsg-sqlite-recording-err.XXXXXX" 2>/dev/null) || errfile=/dev/null
-  # shellcheck disable=SC2086  # same intentional split as above
+  local err rc=0
   if [ "$_AGMSG_SQLITE_CRLF" = 1 ]; then
-    if sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@" 2>"$errfile" | LC_ALL=C sed $'s/\r$//'; then
-      rc=${PIPESTATUS[0]}
-    else
-      rc=${PIPESTATUS[0]}
-    fi
-  elif sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@" 2>"$errfile"; then
-    rc=0
+    {
+      err=$(
+        set -o pipefail
+        # shellcheck disable=SC2086  # same intentional split as above
+        { sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@" | LC_ALL=C sed $'s/\r$//'; } 2>&1 1>&3 3>&-
+      )
+    } 3>&1 || rc=$?
   else
-    rc=$?
-  fi
-  if [ "$errfile" = /dev/null ]; then
-    err=""
-  else
-    err="$(cat "$errfile" 2>/dev/null)"
-    rm -f "$errfile"
+    {
+      err=$(
+        # shellcheck disable=SC2086  # same intentional split as above
+        { sqlite3 $_AGMSG_ESCAPE_FLAG -cmd ".timeout ${AGMSG_BUSY_TIMEOUT:-5000}" "$@"; } 2>&1 1>&3 3>&-
+      )
+    } 3>&1 || rc=$?
   fi
   [ -z "$err" ] || printf '%s\n' "$err" >&2
   if [ "$rc" -eq 0 ]; then
