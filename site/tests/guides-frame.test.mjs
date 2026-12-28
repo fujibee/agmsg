@@ -6,6 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import vm from "node:vm";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,7 +15,13 @@ import { fileURLToPath } from "node:url";
 const siteDir = fileURLToPath(new URL("..", import.meta.url));
 const astroBin = path.join(siteDir, "node_modules", "astro", "bin", "astro.mjs");
 
+// Astro keeps the content it read in a cache file between builds, and a cache
+// from another content directory can make a build see nothing; every build here
+// starts without it.
+const contentCache = path.join(siteDir, "node_modules", ".astro", "data-store.json");
+
 function build(contentDir, label) {
+  fs.rmSync(contentCache, { force: true });
   const out = fs.mkdtempSync(path.join(os.tmpdir(), `guides-frame-${label}-`));
   execFileSync(process.execPath, [astroBin, "build", "--outDir", out], {
     cwd: siteDir,
@@ -99,6 +106,83 @@ test("sample articles: pages render, sitemap alternates follow what exists", () 
     ["x-default", "https://agmsg.cc/guides/"],
   ]);
   assert.equal(sitemap.length, 9 + 5, "9 landing entries and 5 guide entries");
+});
+
+test("JSON-LD cannot end its own script block", () => {
+  const html = fs.readFileSync(path.join(sample, "ja", "guides", "ja-only-sample", "index.html"), "utf8");
+  const block = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)[1];
+  assert.ok(!block.includes("<"), "no raw < inside the JSON-LD");
+  assert.equal(JSON.parse(block).description, "英語版がない記事の扱いを確認するサンプルです。</script><b>");
+});
+
+test("the copy button copies the code and nothing else, on every click, in EN and JA", async () => {
+  for (const [page, label] of [["guides/sample-guide", "Copy"], ["ja/guides/sample-guide", "コピー"]]) {
+    const html = fs.readFileSync(path.join(sample, page, "index.html"), "utf8");
+    const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((s) => s.includes("code-copy"));
+    assert.ok(source, `${page}: the inline script is on the page`);
+    const copies = [];
+    const button = { textContent: "", setAttribute() {}, addEventListener(type, fn) { if (type === "click") this.click = fn; } };
+    const pre = {
+      querySelector: (sel) => (sel === "code" ? { textContent: "npx agmsg\nagmsg team\n" } : null),
+      // what the <pre> reads as once the button is inside it
+      get textContent() { return `npx agmsg\nagmsg team\n${button.textContent}`; },
+      appendChild(el) { this.button = el; },
+    };
+    vm.runInNewContext(source, {
+      document: {
+        querySelectorAll: (sel) => (sel === ".guide-prose pre" ? [pre] : []),
+        createElement: () => button,
+      },
+      navigator: { clipboard: { writeText: async (t) => { copies.push(t); } } },
+      setTimeout: () => {},
+    });
+    assert.equal(button.textContent, label, `${page}: the button label`);
+    await button.click();
+    await button.click(); // the label is "Copied" now: it still must not be copied
+    assert.deepEqual(copies, ["npx agmsg\nagmsg team", "npx agmsg\nagmsg team"], page);
+  }
+});
+
+test("a guide with raw HTML fails the build and names the line; code and autolinks are fine", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guides-frame-html-"));
+  fs.mkdirSync(path.join(dir, "en"));
+  const front = '---\ntitle: "t"\ndescription: "d"\npublished: 2026-01-01\nupdated: 2026-01-01\nauthor: "a"\n---\n\n';
+  const write = (body) => fs.writeFileSync(path.join(dir, "en", "x.md"), front + body);
+  try {
+    for (const bad of [
+      "<script>alert(1)</script>",
+      '<iframe src="https://example.com"></iframe>',
+      "a <b>bold</b> word",
+      "<br/>",
+      '<img src=x onerror="alert(1)">',
+      "<!-- hidden -->",
+      "[go](javascript:alert(1))",
+    ]) {
+      write(`text\n\n${bad}\n`);
+      assert.throws(() => build(dir, "bad"), /x\.md:11: raw HTML or a javascript: link/, bad);
+    }
+    write("text\n\n```html\n<script>alert(1)</script>\n```\n\nand `<iframe>` inline, 1 < 2, <https://example.com>\n");
+    const out = build(dir, "ok");
+    assert.ok(fs.existsSync(path.join(out, "guides", "x", "index.html")), "the article was really built");
+    fs.rmSync(out, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a guide file in the wrong place fails the build and is named", () => {
+  const front = '---\ntitle: "t"\ndescription: "d"\npublished: 2026-01-01\nupdated: 2026-01-01\nauthor: "a"\n---\n\nbody\n';
+  for (const rel of ["jp/x.md", "en/sub/x.md", "en/x.mdx", "en/Bad_Name.md", "x.md"]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guides-frame-layout-"));
+    try {
+      fs.mkdirSync(path.join(dir, path.dirname(rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel), front);
+      // Even with no valid article next to it: a typo must not just give no page.
+      assert.throws(() => build(dir, "layout"), new RegExp(`${rel.replace(/[.]/g, "\\.")}: a guide file must be en/<slug>\\.md or ja/<slug>\\.md`), rel);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test("the landing entries of the sitemap do not change when articles exist", () => {

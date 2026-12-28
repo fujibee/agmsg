@@ -20,7 +20,7 @@ interface Props {
 const { lang, title, description, path, alternates = [], switchTo = [], type = "website", jsonLd = null } = Astro.props;
 const t = useTranslations(lang);
 const g = guideStrings[lang];
-const siteUrl = "https://agmsg.cc";
+const siteUrl = Astro.site.origin;
 const canonicalUrl = `${siteUrl}${path}`;
 const ogImage = `${siteUrl}/og.png`;
 const home = localizedPath(lang, "/");
@@ -55,7 +55,7 @@ const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.3
   <meta name="twitter:title" content={title} />
   <meta name="twitter:description" content={description} />
   <meta name="twitter:image" content={ogImage} />
-  {jsonLd && <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />}
+  {jsonLd && <script type="application/ld+json" set:html={JSON.stringify(jsonLd).replace(/</g, "\\u003c")} />}
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -138,7 +138,10 @@ const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.3
       btn.setAttribute("aria-label", copyAria);
       btn.addEventListener("click", async () => {
         try {
-          await navigator.clipboard.writeText(pre.innerText.replace(/\n$/, ""));
+          // The code element only: the button sits inside the <pre> too, and
+          // its label must not end up in what the reader pastes.
+          const code = pre.querySelector("code");
+          await navigator.clipboard.writeText((code ? code.textContent : pre.textContent).replace(/\n$/, ""));
           btn.textContent = copiedLabel;
           setTimeout(() => { btn.textContent = copyLabel; }, 1500);
         } catch (_) {}
