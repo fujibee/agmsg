@@ -92,7 +92,7 @@ ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 
 #   {"account_pub","version","devices":[{device_id,recipient,state}],"change_after":n,"devices_next":[...]}
 # The first `change_after` v2 registrations are answered 409 devices_changed and the device list
 # then becomes devices_next. Recorded v2 bodies are read at GET /_test/account-posts.
-ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": "", "read": "", "covers_less": 0, "fail_reads": 0, "bundle_fail": False, "vanish_after": -1}
+ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": "", "read": "", "covers_less": 0, "fail_reads": 0, "bundle_fail": False}
 # MOCK_HEALTH_FAIL_AFTER=<n>: every curl health probe after the n-th is a 503.
 HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
 # MOCK_SYNC_HEALTH_FAIL_FIRST=<n>: the first n health checks made by the sync code
@@ -712,16 +712,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": {"code": "internal_error"}})
             return
         if self.path == "/v1/account/key":
-            # vanish_after N: the key is read N times and then the account answers as if it had none.
-            if ACCOUNT["set"] and ACCOUNT["vanish_after"] == 0:
-                ACCOUNT["set"] = False
-            elif ACCOUNT["set"] and ACCOUNT["vanish_after"] > 0:
-                ACCOUNT["vanish_after"] -= 1
             if not ACCOUNT["set"]:
                 # What the real server sends: the team it was asked about, no server_instance_id.
                 self._send_json(404, {"protocol_version": 1, "team_id": self.headers.get("Agmsg-Team-ID", ""),
                                       "e2ee_team": False,
-                                      "error": {"code": "no_account_key", "message": "this account has no key"}})
+                                      "error": {"code": "no_account_key", "message": "this account has no key yet"}})
                 return
             self._send_json(200, {"org_id": "org-1", "account_key_version": ACCOUNT["version"],
                                   "account_pub": ACCOUNT["account_pub"], "fingerprint": "0" * 16, "signed_by_previous": None})
@@ -1258,7 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
             ACCOUNT.update({"set": True, "account_pub": cfg["account_pub"], "version": cfg.get("version", 1),
                             "devices": cfg["devices"], "change_after": cfg.get("change_after", 0),
                             "devices_next": cfg.get("devices_next", []), "posts": [], "refuse": cfg.get("refuse", ""),
-                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0), "bundle_fail": bool(cfg.get("bundle_fail")), "vanish_after": cfg.get("vanish_after", -1)})
+                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0), "bundle_fail": bool(cfg.get("bundle_fail"))})
             self._send_json(200, {"ok": True})
             return
         if self.path == "/v1/device/code":
