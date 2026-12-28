@@ -490,6 +490,12 @@ async function recordRefusal(team, fact, writeFileCall = writeFile) {
  * and they still could, because one of the two writes is allowed to fail
  * (raised in review).
  */
+async function clearRefusal(team, rmCall = rm) {
+  try {
+    await rmCall(refusalPath(team), { force: true });
+  } catch { /* best-effort */ }
+}
+
 // The down record the restart helper of an update writes when it could not start this
 // team's engine again ("stood down for an update and could not be started again by
 // itself"). Nothing else removes it, so one left by an earlier build stays in the
@@ -503,12 +509,6 @@ function clearStandDownDown(team) {
   const root = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (!root) return;
   downNoticeClear(root, downNoticeKey("sync", team));
-}
-
-async function clearRefusal(team, rmCall = rm) {
-  try {
-    await rmCall(refusalPath(team), { force: true });
-  } catch { /* best-effort */ }
 }
 
 // What actually went wrong, when the thing that threw is a wrapper.
