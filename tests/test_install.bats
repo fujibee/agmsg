@@ -3788,6 +3788,76 @@ EOF
   [ "$(cat "$trash/hook-on.sh")" = "gen-2 leftover" ]
 }
 
+# The backup of changed scripts/ files takes one diff and one tar pipe, not a cmp
+# for every shipped file and a mkdir and cp for each changed one: on Windows
+# those ~500 process starts paused agmsg for about ten minutes per update.
+# <mode>: "" = diff works; "no-diff" = diff fails, so the file-by-file way runs.
+_backup_starts_case() {
+  local mode="$1" bin="$BATS_TEST_TMPDIR/count-bin" log="$BATS_TEST_TMPDIR/starts.log" t real
+  _restore_install
+  mkdir -p "$bin"; : > "$log"
+  for t in cmp diff tar; do
+    real="$(command -v "$t")"
+    if [ "$t" = diff ] && [ "$mode" = no-diff ]; then
+      printf '#!/bin/sh\necho %s >> "%s"\nexit 2\n' "$t" "$log" > "$bin/$t"
+    else
+      printf '#!/bin/sh\necho %s >> "%s"\nexec "%s" "$@"\n' "$t" "$log" "$real" > "$bin/$t"
+    fi
+    chmod +x "$bin/$t"
+  done
+  printf '\n# local edit one\n' >> "$SK/scripts/send.sh"
+  printf '\n# local edit two\n' >> "$SK/scripts/lib/storage.sh"
+  cp "$SK/scripts/send.sh" "$BATS_TEST_TMPDIR/send.before"
+  cp "$SK/scripts/lib/storage.sh" "$BATS_TEST_TMPDIR/storage.before"
+  HOME="$FAKE_HOME" PATH="$bin:$PATH" run bash "$REPO_ROOT/install.sh" --update
+  [ "$status" -eq 0 ]
+  # both edits are backed up with what was really there, at their own paths, and nothing else is
+  cmp -s "$SK/.trash/send.sh" "$BATS_TEST_TMPDIR/send.before"
+  cmp -s "$SK/.trash/lib/storage.sh" "$BATS_TEST_TMPDIR/storage.before"
+  [ "$(cd "$SK/.trash" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" = "./lib/storage.sh ./send.sh " ]
+  printf '%s\n' "$output" | grep -q '2 file(s) backed up to .trash/'
+}
+
+@test "install --update: changed scripts/ files are found with one diff, not a cmp per shipped file" {
+  _backup_starts_case ""
+  [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/starts.log")" -eq 0 ]
+  [ "$(grep -c '^diff$' "$BATS_TEST_TMPDIR/starts.log")" -eq 1 ]
+}
+
+@test "install --update: an installed file that is a symlink is backed up as the content it pointed at, readable on its own" {
+  _restore_install
+  local own="$BATS_TEST_TMPDIR/my-send.sh"
+  printf '%s\n' 'my own copy of send.sh, kept outside the install' > "$own"
+  rm -f "$SK/scripts/send.sh"
+  ln -s "$own" "$SK/scripts/send.sh"
+  # The update's copy then writes through the link and stops there (as before this change, so
+  # its exit status is not what this test is about); the backup is made before that copy.
+  HOME="$FAKE_HOME" run bash "$REPO_ROOT/install.sh" --update
+  [ -f "$SK/.trash/send.sh" ]
+  [ ! -L "$SK/.trash/send.sh" ]
+  [ "$(cat "$SK/.trash/send.sh")" = "my own copy of send.sh, kept outside the install" ]
+}
+
+@test "agmsg_stage_overwrite_backups: called directly under set -e, trees that differ (diff exit 1) do not stop it" {
+  local fns="$BATS_TEST_TMPDIR/fns.sh" t="$BATS_TEST_TMPDIR/trees"
+  awk '/^agmsg_scripts_rel_is_safe\(\)/,/^}/' "$REPO_ROOT/install.sh" > "$fns"
+  awk '/^agmsg_stage_overwrite_backups\(\)/,/^}/' "$REPO_ROOT/install.sh" >> "$fns"
+  mkdir -p "$t/src/lib" "$t/dest/lib" "$t/trash"
+  printf 'new\n' > "$t/src/lib/a.sh"; printf 'old\n' > "$t/dest/lib/a.sh"
+  printf 'same\n' > "$t/src/b.sh"; printf 'same\n' > "$t/dest/b.sh"
+  run bash -c 'set -euo pipefail; agmsg_install_op_require() { return 0; }; . "$1"
+    AGMSG_TRASH_COUNT=0; agmsg_stage_overwrite_backups "$2/src" "$2/dest" "$2/trash"; echo "count=$AGMSG_TRASH_COUNT"' _ "$fns" "$t"
+  [ "$status" -eq 0 ]
+  [ "$output" = "count=1" ]
+  [ "$(cat "$t/trash/lib/a.sh")" = old ]
+  [ ! -e "$t/trash/b.sh" ]
+}
+
+@test "install --update: when diff fails, the changed files are still backed up one by one, as before" {
+  _backup_starts_case no-diff
+  [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/starts.log")" -gt 50 ]
+}
+
 @test "uninstall: removes the Antigravity skill" {
   _restore_install --marker .gemini/config
   [ -d "$FAKE_HOME/.gemini/config/skills/agmsg" ]

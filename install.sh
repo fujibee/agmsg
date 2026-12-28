@@ -1304,9 +1304,70 @@ agmsg_scripts_rel_is_safe() {
 # untouched by this step -- that contract is only about the prune below.
 # Identical content is skipped so an ordinary upgrade doesn't fill .trash/
 # with copies of files nobody touched.
+#
+# One `diff -rq` over both trees names the changed files, and one tar pipe
+# copies them: a handful of process starts for the whole tree. The loop below
+# (a cmp for every shipped file, then a mkdir and a cp for each changed one)
+# is kept as the way when diff or tar fails; on Windows its ~500 starts made
+# an update pause agmsg for about ten minutes.
 agmsg_stage_overwrite_backups() {
   local src="$1" dest="$2" trash_root="$3"
-  local entry rel
+  local out line rem rel tail_len n=0 dirs="" diff_rc=0
+  local -a rels=() linked=()
+  [ -d "$dest" ] || return 0
+  # diff exits 1 when the trees differ, the usual case: read its status without
+  # tripping set -e in a caller that has it on.
+  out="$(LC_ALL=C diff -rq "$src" "$dest" 2>/dev/null)" || diff_rc=$?
+  if [ "$diff_rc" -le 1 ]; then
+    tail_len=$(( ${#dest} + 6 ))   # " and $dest/"
+    while IFS= read -r line; do
+      case "$line" in "Files $src/"*" differ") ;; *) continue ;; esac
+      # "Files <src>/<rel> and <dest>/<rel> differ": <rel> is the first half of
+      # what is left once the known parts are taken off; the line must then
+      # read back exactly, or it is not one of these.
+      rem="${line#"Files $src/"}"; rem="${rem%" differ"}"
+      [ $(( (${#rem} - tail_len) % 2 )) -eq 0 ] && [ "${#rem}" -gt "$tail_len" ] || continue
+      rel="${rem:0:$(( (${#rem} - tail_len) / 2 ))}"
+      [ "$rem" = "$rel and $dest/$rel" ] || continue
+      agmsg_scripts_rel_is_safe "$rel" || continue
+      [ -f "$src/$rel" ] && [ ! -L "$src/$rel" ] && [ -f "$dest/$rel" ] || continue
+      # An installed file that is a link is copied by cp -p, which saves what it
+      # points at (tar would save the link, and the copy that follows writes
+      # through it, so the backup would point at the overwritten file).
+      if [ -L "$dest/$rel" ]; then linked+=("$rel"); else rels+=("$rel"); fi
+      case "$rel" in */*) dirs="$dirs
+$trash_root/${rel%/*}" ;; esac
+    done <<< "$out"
+    [ "${#rels[@]}" -gt 0 ] || [ "${#linked[@]}" -gt 0 ] || return 0
+    agmsg_install_op_require || return 1
+    mkdir -p "$trash_root" || return 1
+    if [ -n "$dirs" ]; then
+      local -a dir_list=()
+      while IFS= read -r line; do [ -n "$line" ] && dir_list+=("$line"); done <<< "$dirs"
+      mkdir -p "${dir_list[@]}"
+    fi
+    agmsg_install_op_require || return 1
+    if [ "${#rels[@]}" -gt 0 ]; then
+      if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpf - ); then
+        AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + ${#rels[@]}))
+      else
+        # tar failed: copy them one by one, as the loop below does
+        linked+=("${rels[@]}")
+      fi
+    fi
+    if [ "${#linked[@]}" -gt 0 ]; then
+      for rel in "${linked[@]}"; do
+        agmsg_install_op_require || return 1
+        cp -p "$dest/$rel" "$trash_root/$rel"
+        agmsg_install_op_require || return 1
+        n=$((n + 1))
+      done
+    fi
+    agmsg_install_op_require || return 1
+    AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + n))
+    return 0
+  fi
+  local entry
   while IFS= read -r -d '' entry; do
     rel="${entry#./}"
     agmsg_scripts_rel_is_safe "$rel" || continue
