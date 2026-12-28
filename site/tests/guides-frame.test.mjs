@@ -115,32 +115,71 @@ test("JSON-LD cannot end its own script block", () => {
   assert.equal(JSON.parse(block).description, "英語版がない記事の扱いを確認するサンプルです。</script><b>");
 });
 
-test("the copy button copies the code and nothing else, on every click, in EN and JA", async () => {
+test("the copy button sits in a bar of its own and copies the code and nothing else, in EN and JA", async () => {
   for (const [page, label] of [["guides/sample-guide", "Copy"], ["ja/guides/sample-guide", "コピー"]]) {
     const html = fs.readFileSync(path.join(sample, page, "index.html"), "utf8");
     const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((s) => s.includes("code-copy"));
     assert.ok(source, `${page}: the inline script is on the page`);
     const copies = [];
-    const button = { textContent: "", setAttribute() {}, addEventListener(type, fn) { if (type === "click") this.click = fn; } };
-    const pre = {
-      querySelector: (sel) => (sel === "code" ? { textContent: "npx agmsg\nagmsg team\n" } : null),
-      // what the <pre> reads as once the button is inside it
-      get textContent() { return `npx agmsg\nagmsg team\n${button.textContent}`; },
-      appendChild(el) { this.button = el; },
+    const made = [];
+    const el = (tag) => {
+      const e = {
+        tag, children: [], className: "", textContent: "", handlers: {},
+        setAttribute() {}, classList: { toggle() {} },
+        addEventListener(type, fn) { this.handlers[type] = fn; },
+        appendChild(child) { this.children.push(child); return child; },
+        insertBefore(child) { this.children.push(child); return child; },
+      };
+      made.push(e);
+      return e;
     };
+    const pre = el("pre");
+    pre.parentNode = el("div");
+    pre.querySelector = (sel) => (sel === "code" ? { textContent: "npx agmsg\nagmsg team\n" } : null);
     vm.runInNewContext(source, {
       document: {
         querySelectorAll: (sel) => (sel === ".guide-prose pre" ? [pre] : []),
-        createElement: () => button,
+        createElement: el,
       },
       navigator: { clipboard: { writeText: async (t) => { copies.push(t); } } },
+      window: { addEventListener() {} },
       setTimeout: () => {},
     });
+    const button = made.find((e) => e.className === "code-copy");
+    const bar = made.find((e) => e.className === "code-bar");
+    const block = made.find((e) => e.className === "code-block");
+    assert.ok(button && bar && block, `${page}: a block, a bar and a button are made`);
+    assert.ok(bar.children.includes(button) && block.children.includes(bar) && block.children.includes(pre), `${page}: the button is in the bar above the code, not in the pre`);
+    assert.ok(!pre.children.includes(button) && !pre.children.includes(bar), `${page}: nothing is put inside the pre`);
     assert.equal(button.textContent, label, `${page}: the button label`);
-    await button.click();
-    await button.click(); // the label is "Copied" now: it still must not be copied
+    await button.handlers.click();
+    await button.handlers.click(); // the label is "Copied" now: it still must not be copied
     assert.deepEqual(copies, ["npx agmsg\nagmsg team", "npx agmsg\nagmsg team"], page);
   }
+});
+
+test("the page frame: Guides link, breadcrumb, language switch, On this page, list lead", () => {
+  const read = (p) => fs.readFileSync(path.join(sample, p, "index.html"), "utf8");
+  const links = (html) => (html.match(/<a [^>]*href="\/(?:ja\/)?guides\/"[^>]*>(?:Guides|ガイド)<\/a>/g) ?? []).length;
+  // header and footer of the landing page, only in a language that has an article
+  assert.equal(links(read("")), 2, "EN home: one link in the header, one in the footer");
+  assert.match(read(""), /href="\/guides\/">Guides<\/a>/);
+  assert.equal(links(read("ja")), 2, "JA home: header and footer");
+  assert.match(read("ja"), /href="\/ja\/guides\/">ガイド<\/a>/);
+  assert.equal(links(read("de")), 0, "a language with no article gets no link");
+  assert.equal(links(read("guides")), 2, "the guide pages carry it too");
+  // article: breadcrumb to the list, and the other language when it exists
+  const pair = read("guides/sample-guide");
+  assert.match(pair, /<nav class="guide-crumbs" aria-label="Breadcrumb"><a href="\/guides\/">Guides<\/a>/);
+  assert.match(pair, /<a class="guide-lang-link" href="\/ja\/guides\/sample-guide\/"[^>]*>日本語<\/a>/);
+  assert.match(read("ja/guides/sample-guide"), /<a class="guide-lang-link" href="\/guides\/sample-guide\/"[^>]*>English<\/a>/);
+  assert.ok(!read("ja/guides/ja-only-sample").includes('class="guide-lang-link"'), "no language switch for a one-language article");
+  // On this page: four or more h2s only (the EN sample has four, the JA one two)
+  assert.match(pair, /<nav class="guide-toc" aria-label="On this page">/);
+  assert.equal((pair.match(/<li><a href="#[^"]+">/g) ?? []).length, 4);
+  assert.ok(!read("ja/guides/sample-guide").includes('class="guide-toc"'), "two sections: no list");
+  // the list says what is here
+  assert.match(read("guides"), /<p class="guide-lead">Guides for using agmsg/);
 });
 
 test("a guide with raw HTML fails the build and names the line; code and autolinks are fine", () => {

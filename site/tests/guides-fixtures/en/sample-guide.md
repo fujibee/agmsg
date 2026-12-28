@@ -34,3 +34,11 @@ send beta "hello"
 - Second item
 
 > A short quote.
+
+## Reading the answer
+
+The reply arrives as a new message in the first tab.
+
+## Next steps
+
+Pick the smallest approach that solves the problem.

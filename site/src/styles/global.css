@@ -6,6 +6,7 @@
    rule here). */
 @source not "../content";
 @source not "../lib";
+@source not "../i18n/guides.js";
 @source not "../../tests";
 @source not "../../GUIDES.md";
 

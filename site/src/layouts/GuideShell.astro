@@ -3,6 +3,7 @@ import "../styles/global.css";
 import "../styles/guides.css";
 import { languages, localizedPath, useTranslations } from "../i18n/utils.js";
 import { guideStrings } from "../i18n/guides.js";
+import { guidesLinkFor } from "../lib/guides.js";
 
 // Shared frame of the guide pages: head, the landing page's header and footer,
 // and the styles of rendered Markdown. Kept apart from Home.astro on purpose,
@@ -20,6 +21,7 @@ interface Props {
 const { lang, title, description, path, alternates = [], switchTo = [], type = "website", jsonLd = null } = Astro.props;
 const t = useTranslations(lang);
 const g = guideStrings[lang];
+const guidesLink = await guidesLinkFor(lang);
 const siteUrl = Astro.site.origin;
 const canonicalUrl = `${siteUrl}${path}`;
 const ogImage = `${siteUrl}/og.png`;
@@ -72,6 +74,7 @@ const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.3
         <a class="hover:text-fg" href={`${home}#agents`}>{t.nav.agentTypes}</a>
         <a class="hover:text-fg" href={`${home}#desktop`}>{t.nav.desktopApp}</a>
         <a class="hover:text-fg" href={`${home}#showcase`}>{t.nav.showcase}</a>
+        {guidesLink && <a class="hover:text-fg" href={guidesLink.href}>{guidesLink.label}</a>}
         <a class="hover:text-fg" href="https://github.com/fujibee/agmsg">{t.nav.docs}</a>
       </div>
       <a href="https://github.com/fujibee/agmsg" class="flex items-center gap-2 rounded-lg border border-border bg-surface px-3.5 py-1.5 text-sm font-medium hover:border-accent/50">
@@ -87,6 +90,7 @@ const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.3
     <div class="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-6 py-10 text-sm text-muted md:flex-row">
       <span>{t.footer.tagline}</span>
       <div class="flex items-center gap-4">
+        {guidesLink && <a class="hover:text-fg" href={guidesLink.href}>{guidesLink.label}</a>}
         <span class="font-mono">agmsg.cc</span>
         {switchTo.length > 1 && (
           <details class="lang-switcher relative">
@@ -113,9 +117,9 @@ const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.3
     </div>
   </footer>
 
-  <script is:inline define:vars={{ copyLabel: g.copy, copiedLabel: g.copied, copyAria: g.copyAria, anchorAria: g.anchorAria }}>
+  <script is:inline define:vars={{ copyLabel: g.copy, copiedLabel: g.copied, copyAria: g.copyAria, anchorAria: g.anchorAria, scrollHint: g.scrollHint, tableLabel: g.tableLabel }}>
     // Remember an explicit language choice, as the landing page does.
-    document.querySelectorAll(".lang-option").forEach((el) => {
+    document.querySelectorAll(".lang-option, .guide-lang-link").forEach((el) => {
       el.addEventListener("click", () => {
         try { localStorage.setItem("agmsg_lang", el.dataset.lang); } catch (_) {}
       });
@@ -129,8 +133,13 @@ const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.3
       a.setAttribute("aria-label", anchorAria);
       h.appendChild(a);
     });
-    // A copy button on every code block of an article.
+    // Every code block gets a bar of its own above the code, with the Copy
+    // button in it, so the button never covers the command.
     document.querySelectorAll(".guide-prose pre").forEach((pre) => {
+      const wrap = document.createElement("div");
+      wrap.className = "code-block";
+      const bar = document.createElement("div");
+      bar.className = "code-bar";
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "code-copy";
@@ -138,15 +147,41 @@ const githubPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.3
       btn.setAttribute("aria-label", copyAria);
       btn.addEventListener("click", async () => {
         try {
-          // The code element only: the button sits inside the <pre> too, and
-          // its label must not end up in what the reader pastes.
+          // The code element only, so nothing but the code is copied.
           const code = pre.querySelector("code");
           await navigator.clipboard.writeText((code ? code.textContent : pre.textContent).replace(/\n$/, ""));
           btn.textContent = copiedLabel;
           setTimeout(() => { btn.textContent = copyLabel; }, 1500);
         } catch (_) {}
       });
-      pre.appendChild(btn);
+      pre.parentNode.insertBefore(wrap, pre);
+      bar.appendChild(btn);
+      wrap.appendChild(bar);
+      wrap.appendChild(pre);
+    });
+    // A table that is wider than the page scrolls on its own, can be reached
+    // with the keyboard, and says so (a fade at the edge and a line below).
+    document.querySelectorAll(".guide-prose table").forEach((table) => {
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      const hint = document.createElement("p");
+      hint.className = "table-hint";
+      hint.textContent = scrollHint;
+      hint.hidden = true;
+      table.parentNode.insertBefore(wrap, table);
+      wrap.appendChild(table);
+      wrap.appendChild(hint);
+      table.tabIndex = 0;
+      table.setAttribute("aria-label", tableLabel);
+      const update = () => {
+        const wide = table.scrollWidth > table.clientWidth + 1;
+        wrap.classList.toggle("is-scrollable", wide);
+        wrap.classList.toggle("at-end", table.scrollLeft + table.clientWidth >= table.scrollWidth - 1);
+        hint.hidden = !wide;
+      };
+      table.addEventListener("scroll", update, { passive: true });
+      window.addEventListener("resize", update);
+      update();
     });
   </script>
 </body>

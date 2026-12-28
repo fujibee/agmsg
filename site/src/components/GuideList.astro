@@ -21,6 +21,7 @@ const fmt = new Intl.DateTimeFormat(lang, { year: "numeric", month: "long", day:
 >
   <main class="guide-wrap">
     <h1 class="guide-h1">{g.listTitle}</h1>
+    <p class="guide-lead">{g.listDescription}</p>
     <ul class="guide-list">
       {items.map((item) => (
         <li>

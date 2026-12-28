@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { getCollection } from "astro:content";
 import { markdownToMdast } from "satteri";
-import { guidesDir } from "./guides-dir.js";
+import { guidesDir, hasGuideFiles } from "./guides-dir.js";
+import { guideStrings } from "../i18n/guides.js";
 import { localizedPath } from "../i18n/utils.js";
 
 // Languages a guide can be written in. The collection loader accepts only
@@ -65,6 +66,8 @@ function safeUrl(url) {
 // then by slug so the order never depends on file system order.
 export async function getGuides() {
   checkLayout();
+  // Nothing to read (and no empty-collection warning) when there are no files.
+  if (!hasGuideFiles(guidesDir(__PROJECT_ROOT__))) return [];
   // Astro keeps collection entries in a cache between builds and does not drop
   // them when the last article is deleted or the content directory changes, so
   // only entries whose file is still in the guides directory count.
@@ -112,4 +115,13 @@ export function alternatesFor(langs, pathFor) {
   const links = langs.map((lang) => ({ hreflang: lang, path: pathFor(lang) }));
   if (langs.includes("en")) links.push({ hreflang: "x-default", path: pathFor("en") });
   return links;
+}
+
+// The "Guides" link of the header and footer: only for a language that has at
+// least one article, so with no article nothing is linked.
+export async function guidesLinkFor(lang) {
+  const guides = await getGuides();
+  return guidesIn(guides, lang).length > 0
+    ? { href: indexPath(lang), label: guideStrings[lang].listTitle }
+    : null;
 }

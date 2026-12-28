@@ -13,6 +13,11 @@ export const guideStrings = {
     copied: "Copied",
     copyAria: "Copy the code block",
     anchorAria: "Link to this section",
+    onThisPage: "On this page",
+    breadcrumb: "Breadcrumb",
+    languageLabel: "Language",
+    scrollHint: "Scroll sideways to see the whole table",
+    tableLabel: "Table, scrolls sideways",
   },
   ja: {
     listTitle: "ガイド",
@@ -26,5 +31,10 @@ export const guideStrings = {
     copied: "コピーしました",
     copyAria: "コードをコピー",
     anchorAria: "このセクションへのリンク",
+    onThisPage: "このページの内容",
+    breadcrumb: "パンくずリスト",
+    languageLabel: "言語",
+    scrollHint: "横にスクロールすると表の全体が見られます",
+    tableLabel: "表（横にスクロールできます）",
   },
 };

@@ -13,7 +13,7 @@
 .guide-links { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; margin-top: 3.5rem; font-size: 0.875rem; }
 .guide-links a { color: var(--color-accent); text-decoration: underline; text-underline-offset: 4px; }
 .guide-meta { color: var(--color-muted); font-size: 0.875rem; }
-.guide-prose { line-height: 1.75; font-size: 1.0625rem; overflow-wrap: anywhere; }
+.guide-prose { line-height: 1.75; font-size: 1.0625rem; overflow-wrap: break-word; }
 .guide-prose > * + * { margin-top: 1.1em; }
 .guide-prose h2 { font-size: 1.6rem; font-weight: 700; line-height: 1.25; margin-top: 2.2em; letter-spacing: -0.01em; }
 .guide-prose h3 { font-size: 1.25rem; font-weight: 650; line-height: 1.3; margin-top: 1.8em; }
@@ -30,12 +30,54 @@
 .guide-prose img { max-width: 100%; height: auto; border-radius: 0.5rem; }
 .guide-prose hr { border: 0; border-top: 1px solid var(--color-border); margin: 2em 0; }
 .guide-prose :not(pre) > code { font-family: var(--font-mono); font-size: 0.9em; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 0.375rem; padding: 0.1em 0.35em; }
-.guide-prose pre { position: relative; overflow-x: auto; font-family: var(--font-mono); font-size: 0.875rem; line-height: 1.6; border: 1px solid var(--color-border); border-radius: 0.5rem; padding: 1rem 1.1rem; }
+/* Code: a block with a bar of its own above the code, so the Copy button never
+   sits on the command. Without script there is no bar and the pre stands alone. */
+.guide-prose pre { overflow-x: auto; font-family: var(--font-mono); font-size: 0.875rem; line-height: 1.6; border: 1px solid var(--color-border); border-radius: 0.5rem; padding: 1rem 1.1rem; }
 .guide-prose pre code { background: none; border: 0; padding: 0; font-size: inherit; }
-.guide-prose .code-copy { position: sticky; float: right; top: 0; margin: -0.4rem -0.5rem 0 0.5rem; padding: 0.15rem 0.5rem; font-family: var(--font-sans); font-size: 0.75rem; color: var(--color-muted); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 0.375rem; cursor: pointer; }
-.guide-prose .code-copy:hover { color: var(--color-fg); }
-/* The table itself scrolls sideways when it is wider than the page. */
-.guide-prose table { display: block; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-collapse: collapse; font-size: 0.95rem; }
-.guide-prose table { overflow-wrap: normal; }
+.guide-prose pre:focus-visible, .guide-prose table:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.guide-prose .code-block { border: 1px solid var(--color-border); border-radius: 0.5rem; overflow: hidden; background: #24292e; }
+.guide-prose .code-block pre { border: 0; border-radius: 0; margin: 0; }
+.guide-prose .code-bar { display: flex; justify-content: flex-end; padding: 0.3rem 0.5rem; background: var(--color-surface); border-bottom: 1px solid var(--color-border); }
+.guide-prose .code-copy { min-width: 4.5rem; min-height: 2.25rem; padding: 0 0.9rem; font-family: var(--font-sans); font-size: 0.8125rem; color: var(--color-muted); background: transparent; border: 1px solid var(--color-border); border-radius: 0.375rem; cursor: pointer; }
+.guide-prose .code-copy:hover { color: var(--color-fg); border-color: var(--color-muted); }
+.guide-prose .code-copy:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+@media (pointer: coarse) { .guide-prose .code-copy { min-height: 2.75rem; min-width: 5.5rem; font-size: 0.9375rem; } }
+
+/* Tables: the table itself scrolls sideways when it is wider than the page.
+   With script it also gets a fade at the edge that has more to see and a line
+   below saying so, and it can take keyboard focus. */
+.guide-prose table { display: block; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-collapse: collapse; font-size: 0.95rem; overflow-wrap: normal; }
 .guide-prose th, .guide-prose td { border: 1px solid var(--color-border); padding: 0.5rem 0.75rem; text-align: left; vertical-align: top; }
+.guide-prose th:first-child, .guide-prose td:first-child { min-width: 8em; }
 .guide-prose th { background: var(--color-surface); font-weight: 600; white-space: nowrap; }
+.guide-prose .table-wrap { position: relative; }
+.guide-prose .table-wrap.is-scrollable:not(.at-end)::after { content: ""; position: absolute; top: 0; right: 0; bottom: 1.6em; width: 2.5rem; pointer-events: none; background: linear-gradient(to right, transparent, var(--color-bg)); }
+.guide-prose .table-hint { margin-top: 0.4rem; font-size: 0.8125rem; color: var(--color-muted); }
+.guide-prose .table-hint[hidden] { display: none; }
+
+/* Top of an article: the way back to the list and the other language. */
+.guide-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem 1.5rem; margin-bottom: 1.25rem; font-size: 0.875rem; color: var(--color-muted); }
+.guide-crumbs a, .guide-langs a { color: var(--color-accent); text-decoration: underline; text-underline-offset: 3px; }
+.guide-langs { margin: 0; }
+.guide-langs [aria-current] { color: var(--color-fg); }
+.guide-lead { margin-top: 0.75rem; color: var(--color-muted); }
+
+/* "On this page": only on articles with four or more sections. */
+.guide-toc { margin-top: 2rem; padding: 1rem 1.25rem; border: 1px solid var(--color-border); border-radius: 0.5rem; background: var(--color-surface); font-size: 0.9375rem; }
+.guide-toc-title { margin: 0 0 0.5rem; font-weight: 600; }
+.guide-toc ol { margin: 0; padding-left: 1.4em; list-style: decimal; }
+.guide-toc li + li { margin-top: 0.3em; }
+.guide-toc a { color: var(--color-accent); text-decoration: none; }
+.guide-toc a:hover { text-decoration: underline; }
+
+/* Line breaking. Titles do not leave one word (or one Japanese character) alone
+   on the last line; paragraphs avoid a short last line too. */
+.guide-h1, .guide-card-title, .guide-prose h2, .guide-prose h3, .guide-prose h4 { text-wrap: balance; }
+.guide-prose p, .guide-prose li { text-wrap: pretty; }
+
+/* Japanese pages: no slanted text (it reads as a rendering fault), line breaks
+   at phrase boundaries instead of inside words, and Japanese fonts named for
+   macOS and iOS, Windows and Android. */
+html:lang(ja) body { font-family: "Geist", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", "Meiryo", "Noto Sans JP", "Noto Sans CJK JP", "Segoe UI", Roboto, sans-serif; }
+html:lang(ja) .guide-prose em { font-style: normal; font-weight: 600; }
+html:lang(ja) :is(.guide-h1, .guide-card, .guide-prose, .guide-toc) { word-break: auto-phrase; line-break: strict; }

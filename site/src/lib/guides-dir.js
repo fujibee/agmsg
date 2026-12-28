@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 
 // Where the guide articles live: src/content/guides under the site root, or
@@ -8,4 +9,15 @@ export function guidesDir(root) {
   return process.env.GUIDES_CONTENT_DIR
     ? path.resolve(process.env.GUIDES_CONTENT_DIR)
     : path.join(root, "src", "content", "guides");
+}
+
+// Is there at least one article file under dir/<en|ja>/?
+export function hasGuideFiles(dir) {
+  return ["en", "ja"].some((lang) => {
+    try {
+      return fs.readdirSync(path.join(dir, lang)).some((f) => f.endsWith(".md"));
+    } catch {
+      return false;
+    }
+  });
 }

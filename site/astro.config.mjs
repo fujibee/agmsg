@@ -1,9 +1,7 @@
 import { defineConfig } from 'astro/config';
 import tailwindcss from '@tailwindcss/vite';
 import { fileURLToPath } from 'node:url';
-import fs from 'node:fs';
-import path from 'node:path';
-import { guidesDir } from './src/lib/guides-dir.js';
+import { guidesDir, hasGuideFiles } from './src/lib/guides-dir.js';
 
 // Prototype site for agmsg.cc (#213). Source lives in site/; future CI builds
 // this to the Pages artifact. Does not touch the live docs/.
@@ -22,13 +20,7 @@ const projectRoot = fileURLToPath(new URL('.', import.meta.url));
 // guides-frame check builds against.
 function guides() {
   const dir = guidesDir(projectRoot);
-  const hasArticles = ['en', 'ja'].some((lang) => {
-    try {
-      return fs.readdirSync(path.join(dir, lang)).some((f) => f.endsWith('.md'));
-    } catch {
-      return false;
-    }
-  });
+  const hasArticles = hasGuideFiles(dir);
   return {
     name: 'guides',
     hooks: {
