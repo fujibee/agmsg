@@ -4418,6 +4418,26 @@ _remote_sync_engine_status() {
   fi
 }
 
+# The live engine named in the team's lifetime lock when it has no pidfile of ours (started by a
+# cron line or a unit that writes none). Prints its pid only when the process is this install's
+# engine for this team ("engine <pid>"); a live pid it cannot identify as that is "unknown <pid>";
+# nothing when the lock is absent or its process is gone.
+_remote_lock_engine_pid() {
+  local team="$1" file pid command
+  file="$CONNECTION_ROOT/run/remote-sync.$team.lifetime"
+  [ -f "$file" ] || return 0
+  pid="$(_remote_read_config_field "$file" '$.pid' 2>/dev/null)"
+  [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || return 0
+  _agmsg_pid_alive_local "$pid" || return 0
+  command="$(compat_get_cmdline "$pid" 2>/dev/null || true)"
+  if agmsg_cmdline_names_path "$command" "$SCRIPT_DIR/internal/remote-sync.mjs" &&
+     case "$command" in *" run --team $team") true ;; *) false ;; esac; then
+    printf 'engine %s' "$pid"
+  else
+    printf 'unknown %s' "$pid"
+  fi
+}
+
 _remote_sync_engine_reap_owned() {
   local team="$1" owned_pid="$2" state pid signal attempts
   for signal in TERM KILL; do
@@ -6678,10 +6698,10 @@ cmd_sync_stop() {
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
   fi
+  local view_rc=0
   if _remote_mode_is_agmsgd; then
     # The hold is written first, so agmsgd never brings the team back by itself. An engine
     # agmsgd does not own (started by hand, a unit, cron) is stopped here, as 1.9 stopped it.
-    local view_rc=0
     _remote_sync_view stop "${1:-}" || view_rc=$?
     [ "$view_rc" -eq 3 ] || return "$view_rc"
   fi
@@ -6703,6 +6723,27 @@ cmd_sync_stop() {
     echo "agmsg: sync engine pid $engine_pid for '$team' did not stop" >&2
     agmsg_lock_release
     return 1
+  fi
+  if [ "$engine_state" != "running" ] && [ "$view_rc" -eq 3 ]; then
+    # An engine that holds the lifetime lock but wrote no pidfile (a cron line, a unit).
+    local locked locked_pid attempts=0
+    locked="$(_remote_lock_engine_pid "$team")"
+    locked_pid="${locked#* }"
+    if [ "${locked%% *}" = unknown ]; then
+      echo "agmsg: the lock of '$team' names pid $locked_pid, which is alive but could not be identified as this install's engine, so nothing was stopped. If it is the engine, end it by hand: kill $locked_pid" >&2
+      agmsg_lock_release
+      return 1
+    fi
+    if [ "${locked%% *}" = engine ]; then
+      kill -TERM "$locked_pid" 2>/dev/null || true
+      while [ "$attempts" -lt 100 ] && _agmsg_pid_alive_local "$locked_pid"; do attempts=$((attempts + 1)); sleep 0.05; done
+      _agmsg_pid_alive_local "$locked_pid" && { kill -KILL "$locked_pid" 2>/dev/null || true; sleep 0.2; }
+      if _agmsg_pid_alive_local "$locked_pid"; then
+        echo "agmsg: sync engine pid $locked_pid for '$team' (it holds the team's lock and wrote no pidfile) did not stop. End it by hand: kill $locked_pid" >&2
+        agmsg_lock_release
+        return 1
+      fi
+    fi
   fi
   agmsg_lock_release
   echo "Sync engine for '$team' is stopped."

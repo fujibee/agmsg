@@ -448,6 +448,35 @@ for (const [name, opts, state] of [
   });
 }
 
+test('sync stop ends an engine that holds the lifetime lock but wrote no pidfile (a cron line or a unit), and never reports stopped while it runs', async (t) => {
+  const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
+  writeState(root, { state: 'held_elsewhere', pid: null, reason: 'an engine for this team was started outside agmsgd' });
+  const child = foreignEngine(t, root);
+  rmSync(path.join(root, 'run', 'remote-sync.alpha.pid'));
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.lifetime'), `${JSON.stringify({ pid: child.pid, token: 'unit', supervisor: null })}\n`);
+  const out = remote(root, 'stop', 'alpha');
+  assert.equal(out.status, 0, out.stdout + out.stderr);
+  assert.ok(await gone(child.pid), 'the engine really ended');
+  assert.match(out.stdout, /is stopped/);
+});
+
+test('sync stop names the pid and stops nothing when the lifetime lock names a live process it cannot identify as the engine', async (t) => {
+  const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
+  writeState(root, { state: 'held_elsewhere', pid: null, reason: 'an engine for this team was started outside agmsgd' });
+  const child = foreignEngine(t, root);
+  rmSync(path.join(root, 'run', 'remote-sync.alpha.pid'));
+  const other = spawnSync('bash', ['-c', 'sleep 30 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' });
+  const pid = Number(other.stdout.trim());
+  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } });
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.lifetime'), `${JSON.stringify({ pid, token: 'unit', supervisor: null })}\n`);
+  const out = remote(root, 'stop', 'alpha');
+  assert.notEqual(out.status, 0);
+  assert.match(out.stderr, new RegExp(`pid ${pid}`));
+  assert.doesNotMatch(out.stdout, /is stopped/);
+  assert.ok(alive(pid), 'the unidentified process was not touched');
+  void child;
+});
+
 test('sync stop with agmsgd up and its own engine running leaves the stopping to agmsgd', (t) => {
   const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
   writeState(root, { state: 'held', pid: null });
