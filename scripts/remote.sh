@@ -4897,7 +4897,8 @@ cmd_connect() {
     && { [ -z "$existing_server_instance_early" ] || [ "$existing_server_instance_early" = "null" ]; }; then
     local key_rc=0 key_err
     key_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-keycheck.XXXXXX")"
-    bash "$SCRIPT_DIR/remote-sync.sh" account-key-check --endpoint "$endpoint" --team-id "$team_id" >/dev/null 2>"$key_err" || key_rc=$?
+    # The address may be an approved one, which is a credential: it goes in the environment, never on argv.
+    AGMSG_REMOTE_ENDPOINT="$endpoint" bash "$SCRIPT_DIR/remote-sync.sh" account-key-check --team-id "$team_id" >/dev/null 2>"$key_err" || key_rc=$?
     if [ "$key_rc" -eq 16 ]; then
       rm -f "$key_err"
       _remote_say_no_account_key "$team" "$endpoint"

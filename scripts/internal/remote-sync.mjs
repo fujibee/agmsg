@@ -6960,7 +6960,7 @@ export async function escrowEpochBodyV2(args, team, epoch, { probe = false, requ
 export async function accountKeyCheck(args) {
   const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (!installRoot) return { state: "skip" };
-  const origin = apiOriginOf(installRoot, String(args.endpoint ?? ""));
+  const origin = apiOriginOf(installRoot, String(process.env.AGMSG_REMOTE_ENDPOINT ?? ""));
   if (!origin.split) return { state: "skip" };
   try {
     const key = await readAccountKey({ server_url: origin.origin, remote_team_id: args["team-id"] }, undefined,
