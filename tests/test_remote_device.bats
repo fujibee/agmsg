@@ -1162,14 +1162,36 @@ STUB
   stop_engine
 }
 
+# An account key and one live device on the api host, so a new team's registration is the v2 body.
+give_account_key() {
+  local ids
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
+    console.log([a.recipient, d.recipient].join(" "));')"
+  set -- $ids
+  curl -sS -X POST "$API_ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":3,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}]}" >/dev/null
+}
+
 @test "device connect: through the api/sync split, an escrowed team's epoch publish goes to the sync host" {
   start_two_origin_mock_with_escrow MOCK_TEAM_CIPHER_PROFILE=age-v1
+  give_account_key
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
   [ "$status" -eq 0 ]
   has "$output" "wrapped copy of the team key"
   [ "$(curl -sS "$SYNC_ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 1 ]
   [ "$(curl -sS "$API_ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
   stop_engine
+}
+
+@test "device connect: through the api/sync split, a new team whose account has no key yet is a plain stop and nothing is registered" {
+  start_two_origin_mock_with_escrow MOCK_TEAM_CIPHER_PROFILE=age-v1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$API_ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "This account has no key yet. Make it once: run agmsg-cloud login here and approve in the browser, then run this again: bash "
+  lacks "$output" "binding mismatch"
+  [ "$(curl -sS "$SYNC_ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
+  [ "$(curl -sS "$API_ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 0 ]
 }
 
 @test "device pull: through the api/sync split, an escrowed team's key bundle is read from the sync host" {
