@@ -157,9 +157,17 @@ test("a guide with raw HTML fails the build and names the line; code and autolin
       '<img src=x onerror="alert(1)">',
       "<!-- hidden -->",
       "[go](javascript:alert(1))",
+      // passes a text check, renders as live markup:
+      "\\`<script>alert(1)</script>\\`",
+      '\\`<img src=x onerror="alert(1)">\\`',
+      "[x](javascript&#58;alert(1))",
+      "[x](jav&#x61;script:alert(1))",
+      "[x](data:text/html;base64,PHNjcmlwdD4=)",
+      "![x](javascript:alert(1))",
+      "[x][a]\n\n[a]: javascript&#58;alert(1)",
     ]) {
       write(`text\n\n${bad}\n`);
-      assert.throws(() => build(dir, "bad"), /x\.md:11: raw HTML or a javascript: link/, bad);
+      assert.throws(() => build(dir, "bad"), /x\.md:(11|13): /, bad);
     }
     write("text\n\n```html\n<script>alert(1)</script>\n```\n\nand `<iframe>` inline, 1 < 2, <https://example.com>\n");
     const out = build(dir, "ok");
