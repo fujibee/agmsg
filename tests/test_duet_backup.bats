@@ -491,3 +491,18 @@ _host_of() {
   done
   [ "$bad" -eq 0 ]
 }
+
+@test "backup: probe, is mkdir exclusive here (temporary)" {
+  type -a mkdir
+  echo "fs: $(df -T "$BATS_TEST_TMPDIR" | tail -1)"
+  local i dbl=0 a b
+  for i in $(seq 1 300); do
+    rm -rf "$BATS_TEST_TMPDIR/x$i"
+    ( mkdir "$BATS_TEST_TMPDIR/x$i" 2>/dev/null && echo ok > "$BATS_TEST_TMPDIR/a$i" ) &
+    ( mkdir "$BATS_TEST_TMPDIR/x$i" 2>/dev/null && echo ok > "$BATS_TEST_TMPDIR/b$i" ) &
+    wait
+    if [ -f "$BATS_TEST_TMPDIR/a$i" ] && [ -f "$BATS_TEST_TMPDIR/b$i" ]; then dbl=$((dbl + 1)); fi
+  done
+  echo "double successes: $dbl of 300"
+  [ "$dbl" -eq 0 ]
+}
