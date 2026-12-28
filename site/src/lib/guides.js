@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getCollection } from "astro:content";
 import { markdownToMdast } from "satteri";
-import { guidesDir, hasGuideFiles } from "./guides-dir.js";
+import { guidesDir, hasGuideFiles, publicDir } from "./guides-dir.js";
 import { guideStrings } from "../i18n/guides.js";
 import { localizedPath } from "../i18n/utils.js";
 
@@ -124,4 +124,36 @@ export async function guidesLinkFor(lang) {
   return guidesIn(guides, lang).length > 0
     ? { href: indexPath(lang), label: guideStrings[lang].listTitle }
     : null;
+}
+
+// The share image of one article: public/guides/<slug>/og-<lang>.png when it
+// exists (1200 x 630, checked here because a card of another size is cropped
+// without a word on the networks); otherwise null and the site's own card stays.
+export const SHARE_IMAGE_SIZE = { width: 1200, height: 630 };
+export function shareImageFor(lang, slug) {
+  const file = path.join(publicDir(__PROJECT_ROOT__), "guides", slug, `og-${lang}.png`);
+  if (!fs.existsSync(file)) return null;
+  const head = Buffer.alloc(24);
+  const fd = fs.openSync(file, "r");
+  let got = 0;
+  try {
+    got = fs.readSync(fd, head, 0, 24, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  // A PNG starts with an 8-byte signature, then the IHDR chunk (length 13,
+  // type "IHDR") whose first two fields are the width and the height.
+  const isPng =
+    got === 24 &&
+    head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) &&
+    head.readUInt32BE(8) === 13 &&
+    head.subarray(12, 16).toString("latin1") === "IHDR";
+  const width = isPng ? head.readUInt32BE(16) : 0;
+  const height = isPng ? head.readUInt32BE(20) : 0;
+  if (width !== SHARE_IMAGE_SIZE.width || height !== SHARE_IMAGE_SIZE.height) {
+    throw new Error(
+      `${file}: a share image must be a PNG of ${SHARE_IMAGE_SIZE.width} x ${SHARE_IMAGE_SIZE.height}, this one is ${isPng ? `${width} x ${height}` : "not a PNG"}`,
+    );
+  }
+  return { path: `/guides/${slug}/og-${lang}.png`, ...SHARE_IMAGE_SIZE };
 }

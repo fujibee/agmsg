@@ -3,7 +3,7 @@ import { render } from "astro:content";
 import GuideShell from "../layouts/GuideShell.astro";
 import { guideStrings } from "../i18n/guides.js";
 import { languages } from "../i18n/utils.js";
-import { getGuides, langsWith, alternatesFor, indexPath, articlePath } from "../lib/guides.js";
+import { getGuides, langsWith, alternatesFor, indexPath, articlePath, shareImageFor } from "../lib/guides.js";
 
 const { lang, slug } = Astro.props;
 const g = guideStrings[lang];
@@ -17,6 +17,7 @@ const langs = langsWith(guides, slug);
 const day = (d) => d.toISOString().slice(0, 10);
 const fmt = new Intl.DateTimeFormat(lang, { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
 const origin = Astro.site.origin;
+const shareImage = shareImageFor(lang, slug);
 const url = `${origin}${articlePath(lang, slug)}`;
 const jsonLd = {
   "@context": "https://schema.org",
@@ -28,7 +29,7 @@ const jsonLd = {
   author: { "@type": "Person", name: author },
   inLanguage: lang,
   mainEntityOfPage: url,
-  image: `${origin}/og.png`,
+  image: shareImage ? `${origin}${shareImage.path}` : `${origin}/og.png`,
 };
 ---
 
@@ -41,6 +42,7 @@ const jsonLd = {
   switchTo={langs.map((l) => ({ lang: l, path: articlePath(l, slug) }))}
   type="article"
   jsonLd={jsonLd}
+  shareImage={shareImage}
 >
   <main class="guide-wrap">
     <article>
