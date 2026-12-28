@@ -3416,6 +3416,47 @@ EOF
   [ "$(cat "$trash/hook-on.sh")" = "gen-2 leftover" ]
 }
 
+# The backup of changed scripts/ files takes one diff and one tar pipe, not a cmp
+# for every shipped file and a mkdir and cp for each changed one: on Windows
+# those ~500 process starts paused agmsg for about ten minutes per update.
+# <mode>: "" = diff works; "no-diff" = diff fails, so the file-by-file way runs.
+_backup_starts_case() {
+  local mode="$1" bin="$BATS_TEST_TMPDIR/count-bin" log="$BATS_TEST_TMPDIR/starts.log" t real
+  _restore_install
+  mkdir -p "$bin"; : > "$log"
+  for t in cmp diff tar; do
+    real="$(command -v "$t")"
+    if [ "$t" = diff ] && [ "$mode" = no-diff ]; then
+      printf '#!/bin/sh\necho %s >> "%s"\nexit 2\n' "$t" "$log" > "$bin/$t"
+    else
+      printf '#!/bin/sh\necho %s >> "%s"\nexec "%s" "$@"\n' "$t" "$log" "$real" > "$bin/$t"
+    fi
+    chmod +x "$bin/$t"
+  done
+  printf '\n# local edit one\n' >> "$SK/scripts/send.sh"
+  printf '\n# local edit two\n' >> "$SK/scripts/lib/storage.sh"
+  cp "$SK/scripts/send.sh" "$BATS_TEST_TMPDIR/send.before"
+  cp "$SK/scripts/lib/storage.sh" "$BATS_TEST_TMPDIR/storage.before"
+  HOME="$FAKE_HOME" PATH="$bin:$PATH" run bash "$REPO_ROOT/install.sh" --update
+  [ "$status" -eq 0 ]
+  # both edits are backed up with what was really there, at their own paths, and nothing else is
+  cmp -s "$SK/.trash/send.sh" "$BATS_TEST_TMPDIR/send.before"
+  cmp -s "$SK/.trash/lib/storage.sh" "$BATS_TEST_TMPDIR/storage.before"
+  [ "$(cd "$SK/.trash" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" = "./lib/storage.sh ./send.sh " ]
+  printf '%s\n' "$output" | grep -q '2 file(s) backed up to .trash/'
+}
+
+@test "install --update: changed scripts/ files are found with one diff, not a cmp per shipped file" {
+  _backup_starts_case ""
+  [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/starts.log")" -eq 0 ]
+  [ "$(grep -c '^diff$' "$BATS_TEST_TMPDIR/starts.log")" -eq 1 ]
+}
+
+@test "install --update: when diff fails, the changed files are still backed up one by one, as before" {
+  _backup_starts_case no-diff
+  [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/starts.log")" -gt 50 ]
+}
+
 @test "uninstall: removes the Antigravity skill" {
   _restore_install --marker .gemini/config
   [ -d "$FAKE_HOME/.gemini/config/skills/agmsg" ]
