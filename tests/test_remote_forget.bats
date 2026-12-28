@@ -174,6 +174,12 @@ PY
   printf '%s\n' 'identity' > "$TEST_SKILL_DIR/run/remote-credentials/testteam/0.key"
   printf '%s\n' '{}' > "$trust_file"
   printf '%s\n' 'old engine output' > "$TEST_SKILL_DIR/run/remote-sync.testteam.log"
+  # What agmsgd's sync supervision keeps for the team goes with it (a team made later under the
+  # same name must not start out held, restarted or with the old CA record).
+  mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
+  printf '%s\n' '{}' > "$TEST_SKILL_DIR/run/remote-sync.testteam.ca.json"
+  printf '%s\n' 'x' > "$TEST_SKILL_DIR/run/sync-supervisor/testteam.hold"
+  printf '%s\n' 'x' > "$TEST_SKILL_DIR/run/sync-supervisor/testteam.restart"
 
   run bash "$SCRIPTS/remote.sh" forget --yes testteam
   [ "$status" -eq 0 ]
@@ -184,6 +190,9 @@ PY
   [ ! -d "$TEST_SKILL_DIR/run/remote-credentials/testteam" ]
   [ ! -e "$trust_file" ]
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.log" ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.ca.json" ]
+  [ ! -e "$TEST_SKILL_DIR/run/sync-supervisor/testteam.hold" ]
+  [ ! -e "$TEST_SKILL_DIR/run/sync-supervisor/testteam.restart" ]
 }
 
 @test "forget: preserves trust referenced by another local team" {
