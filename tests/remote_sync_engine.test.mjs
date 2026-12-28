@@ -33,6 +33,7 @@ import {
   noteSkips,
   skipPlan,
   recordSkips,
+  recordReadPaused,
   discardInputDirectory,
   driver,
   STORAGE_BUSY_EXIT,
@@ -1671,6 +1672,124 @@ test("Stage-2 isolates a limit offender and continues read-only synchronization"
   assert.equal(postCount, 7);
   assert.ok(operations.includes("read-block"));
   assert.ok(operations.includes("read-apply"));
+});
+
+// #2467: the limit the server named goes with the block, and the members left
+// out of read updates are handed to the paused record every cycle.
+test("read-state: a limit refusal passes the server's limit to the block and names the paused member", async () => {
+  const members = [
+    { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "bob" },
+    { member_id: "018f3f7e-0000-7000-8000-000000000020", name: "carol" },
+  ];
+  const capabilities = {
+    protocol_version: 1, server_instance_id: config.server_instance_id,
+    team_id: config.remote_team_id, min_available_seq: "0", current_seq: "0",
+    next_sequence_boundary: "1", accepted_envelope_versions: [1],
+    write_allowed_ciphers: ["none"], policy_revision: "0", effective_from_seq: "1",
+    max_blob_bytes: "1048576", policy_history: [{ policy_revision: "0",
+      effective_from_seq: "1", accepted_envelope_versions: [1], write_allowed_ciphers: ["none"] }],
+  };
+  const roster = { protocol_version: 1, server_instance_id: config.server_instance_id,
+    team_id: config.remote_team_id, min_available_seq: "0", members_revision: "0",
+    members: members.map((member) => ({ ...member, registrations: [] })) };
+  const run = async (prepared, refuse, limitNamed) => {
+    const blocks = [];
+    const paused = [];
+    await readStateCycle(config, 100, {
+      driverCall: async (operation, _config, input) => {
+        if (operation === "capabilities") return [{
+          type: "sync_driver_capabilities", capabilities: ["stage1-sync", "stage2-read-state"] }];
+        if (operation === "read-prepare") return prepared;
+        if (operation === "read-block") {
+          blocks.push(input[0]);
+          return [{ type: "sync_read_blocked", member_id: input[0].member_id,
+            reason: "read-state-limit-exceeded" }];
+        }
+        if (operation === "read-apply") return [{ type: "sync_read_applied", member_count: 2 }];
+        throw new Error(`unexpected driver operation ${operation}`);
+      },
+      requestCall: async (_config, path, init) => {
+        if (path === "/v1/capabilities") return capabilities;
+        if (path === "/v1/members") return roster;
+        const updates = JSON.parse(init.body).updates;
+        if (refuse && updates.some((update) => update.member_id === members[0].member_id)) {
+          const error = new Error("limit");
+          error.code = "read-state-limit-exceeded";
+          error.body = { error: { details: { member_id: members[0].member_id,
+            ...(limitNamed === undefined ? {} : { max_exact_per_member: limitNamed }) } } };
+          throw error;
+        }
+        return { protocol_version: 1, server_instance_id: config.server_instance_id,
+          team_id: config.remote_team_id, min_available_seq: "0", current_seq: "0",
+          items: members.map((member) => ({ kind: "frontier",
+            member_id: member.member_id, server_seq: "0" })),
+          next_page_after: null, has_more: false };
+      },
+      eventCall: async () => {},
+      localAgentsCall: async () => members.map((member) => member.name),
+      recordReadPausedCall: async (_team, list) => { paused.push(list); },
+    });
+    return { blocks, paused };
+  };
+  const frontiers = members.map((member) => ({ type: "sync_read_frontier",
+    member_id: member.member_id, server_seq: "0" }));
+  const exact = { type: "sync_read_exact", member_id: members[0].member_id,
+    wire_id: "550e8400-e29b-4000-8000-000000000001" };
+  let result = await run([...frontiers, exact], true, 4096);
+  assert.deepEqual(result.blocks, [{ type: "sync_read_block", member_id: members[0].member_id,
+    reason: "read-state-limit-exceeded", limit: 4096 }]);
+  assert.deepEqual(result.paused, [[{ member_id: members[0].member_id, agent: "bob" }]]);
+  // A limit the server did not name, or one that is not a plain positive integer, is left out.
+  for (const odd of [undefined, "4096", 0, 4096.5, 2 ** 60]) {
+    result = await run([...frontiers, exact], true, odd);
+    assert.equal("limit" in result.blocks[0], false, `limit ${odd}`);
+  }
+  // A later cycle where the driver still reports the member blocked names it again.
+  result = await run([frontiers[1], { type: "sync_read_blocked", member_id: members[0].member_id,
+    reason: "read-state-limit-exceeded" }], false);
+  assert.deepEqual(result.paused, [[{ member_id: members[0].member_id, agent: "bob" }]]);
+  // A name mismatch is a different block, not a paused read: it is not listed.
+  result = await run([frontiers[1], { type: "sync_read_blocked", member_id: members[0].member_id,
+    reason: "member-name-mismatch" }], false);
+  assert.deepEqual(result.paused, [[]]);
+  // Once the driver lets the member through again, the list is empty.
+  result = await run(frontiers, false);
+  assert.deepEqual(result.paused, [[]]);
+});
+
+test("recordReadPaused writes on change only, says read-state.resumed for a member that left, and removes the file when empty", async () => {
+  const memo = new Map();
+  const writes = [];
+  const removes = [];
+  const events = [];
+  const record = (list) => recordReadPaused("demo", list, memo,
+    async (name, fields) => { events.push([name, fields]); },
+    async (path, text) => { writes.push([path, JSON.parse(text)]); },
+    async (path) => { removes.push(path); });
+  const bob = { member_id: "018f3f7e-0000-7000-8000-000000000010", agent: "bob" };
+  const carol = { member_id: "018f3f7e-0000-7000-8000-000000000020", agent: "carol" };
+  const previous = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = "/nonexistent-connection-root";
+  try {
+    await record([bob, carol]);
+    await record([bob, carol]);
+    assert.equal(writes.length, 1);
+    assert.match(writes[0][0], /run\/remote-sync\.demo\.read-paused\.json$/);
+    assert.deepEqual(writes[0][1].members, [bob, carol]);
+    assert.equal(writes[0][1].reason, "read-state-limit-exceeded");
+    await record([carol]);
+    assert.deepEqual(events, [["read-state.resumed", bob]]);
+    assert.equal(writes.length, 2);
+    await record([]);
+    assert.deepEqual(events.at(-1), ["read-state.resumed", carol]);
+    assert.equal(removes.length, 1);
+    await record([]);
+    assert.equal(removes.length, 1);
+    assert.equal(events.length, 2);
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;
+  }
 });
 
 // A freshly pulled machine says `0 member(s)` and cannot say it is waiting.
