@@ -157,6 +157,8 @@ test("a guide with raw HTML fails the build and names the line; code and autolin
       '<img src=x onerror="alert(1)">',
       "<!-- hidden -->",
       "[go](javascript:alert(1))",
+      // one backtick, a styled span, two backticks: not a code span (the runs differ), so the span is live
+      '`<span style="position:fixed;inset:0;z-index:99999">overlay</span>``',
       // passes a text check, renders as live markup:
       "\\`<script>alert(1)</script>\\`",
       '\\`<img src=x onerror="alert(1)">\\`',
@@ -169,7 +171,7 @@ test("a guide with raw HTML fails the build and names the line; code and autolin
       write(`text\n\n${bad}\n`);
       assert.throws(() => build(dir, "bad"), /x\.md:(11|13): /, bad);
     }
-    write("text\n\n```html\n<script>alert(1)</script>\n```\n\nand `<iframe>` inline, 1 < 2, <https://example.com>\n");
+    write("text\n\n```html\n<script>alert(1)</script>\n```\n\nand `<iframe>` inline, a placeholder like `<team>`, 1 < 2, <https://example.com>, [rel](../other/), [mail](mailto:a@b.co)\n");
     const out = build(dir, "ok");
     assert.ok(fs.existsSync(path.join(out, "guides", "x", "index.html")), "the article was really built");
     fs.rmSync(out, { recursive: true, force: true });

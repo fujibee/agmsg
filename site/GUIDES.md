@@ -13,14 +13,14 @@ site/public/guides/<slug>/<image>    ->  /guides/<slug>/<image>   (png, jpg, web
   sub directory, another extension) fails the build and is named, so a mistake
   never just gives "no page". Files that start with a dot are ignored.
 - **No raw HTML.** Articles are merged on a read of the text, so what a reader of
-  the text cannot see must not get in. The build fails, naming the file and line,
-  on any HTML tag or comment and on a `javascript:` link in the body. HTML shown
-  inside a code block or inline code is fine, and so are Markdown autolinks like
-  `<https://example.com>`. If an article needs something Markdown cannot do, it
-  becomes part of the layout instead.
-- An article can exist in one language only; each language has its own list page
-  (`/guides/`, `/ja/guides/`), and a list page exists only for a language that has
-  at least one article.
+  the text cannot see must not get in. The build parses each article with the
+  parser Astro renders it with and fails, naming the file and line, on any raw
+  HTML node (a tag, a comment) and on any link, image or reference definition
+  whose address does not start with `http:`, `https:` or `mailto:` (a relative
+  address is fine). Code blocks, inline code (so `<team>` in backticks is fine) and
+  autolinks like `<https://example.com>` are allowed, because the parser says
+  what is code. If an article needs something Markdown cannot do, it becomes part
+  of the layout instead.
 - Front matter, all required:
 
   ```yaml
