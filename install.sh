@@ -1133,11 +1133,13 @@ agmsg_scripts_rel_is_safe() {
 # an update pause agmsg for about ten minutes.
 agmsg_stage_overwrite_backups() {
   local src="$1" dest="$2" trash_root="$3"
-  local out line rem rel tail_len n=0 dirs=""
+  local out line rem rel tail_len n=0 dirs="" diff_rc=0
   local -a rels=() linked=()
   [ -d "$dest" ] || return 0
-  out="$(LC_ALL=C diff -rq "$src" "$dest" 2>/dev/null)"
-  if [ "$?" -le 1 ]; then
+  # diff exits 1 when the trees differ, the usual case: read its status without
+  # tripping set -e in a caller that has it on.
+  out="$(LC_ALL=C diff -rq "$src" "$dest" 2>/dev/null)" || diff_rc=$?
+  if [ "$diff_rc" -le 1 ]; then
     tail_len=$(( ${#dest} + 6 ))   # " and $dest/"
     while IFS= read -r line; do
       case "$line" in "Files $src/"*" differ") ;; *) continue ;; esac

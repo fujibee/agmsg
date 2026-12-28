@@ -3466,6 +3466,21 @@ _backup_starts_case() {
   [ "$(cat "$SK/.trash/send.sh")" = "my own copy of send.sh, kept outside the install" ]
 }
 
+@test "agmsg_stage_overwrite_backups: called directly under set -e, trees that differ (diff exit 1) do not stop it" {
+  local fns="$BATS_TEST_TMPDIR/fns.sh" t="$BATS_TEST_TMPDIR/trees"
+  awk '/^agmsg_scripts_rel_is_safe\(\)/,/^}/' "$REPO_ROOT/install.sh" > "$fns"
+  awk '/^agmsg_stage_overwrite_backups\(\)/,/^}/' "$REPO_ROOT/install.sh" >> "$fns"
+  mkdir -p "$t/src/lib" "$t/dest/lib" "$t/trash"
+  printf 'new\n' > "$t/src/lib/a.sh"; printf 'old\n' > "$t/dest/lib/a.sh"
+  printf 'same\n' > "$t/src/b.sh"; printf 'same\n' > "$t/dest/b.sh"
+  run bash -c 'set -euo pipefail; agmsg_install_op_require() { return 0; }; . "$1"
+    AGMSG_TRASH_COUNT=0; agmsg_stage_overwrite_backups "$2/src" "$2/dest" "$2/trash"; echo "count=$AGMSG_TRASH_COUNT"' _ "$fns" "$t"
+  [ "$status" -eq 0 ]
+  [ "$output" = "count=1" ]
+  [ "$(cat "$t/trash/lib/a.sh")" = old ]
+  [ ! -e "$t/trash/b.sh" ]
+}
+
 @test "install --update: when diff fails, the changed files are still backed up one by one, as before" {
   _backup_starts_case no-diff
   [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/starts.log")" -gt 50 ]
