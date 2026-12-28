@@ -432,7 +432,7 @@ export function createSyncSupervisor({
     out.AGMSG_SYNC_TRUST_DIR = env.AGMSG_SYNC_TRUST_DIR || join(env.AGMSG_SYNC_CONNECTION_DIR || installRoot, "run", "remote-trust");
     out.AGMSG_SYNC_DRIVER = join(scriptsDir, "internal", "storage-sync-driver.sh");
     out.AGMSG_SYNC_NODE_BIN = nodeBin;
-    out.AGMSG_SYNC_CIPHER_HELPER = join(scriptsDir, "internal", "sync-cipher.mjs");
+    out.AGMSG_SYNC_CIPHER_HELPER = join(scriptsDir, "internal", "sync-cipher-cli.mjs");
     if (out.NODE_EXTRA_CA_CERTS === undefined && out.CURL_CA_BUNDLE) out.NODE_EXTRA_CA_CERTS = out.CURL_CA_BUNDLE;
     return { command: nodeBin, args: [script, "run", "--team", team, ...extraArgs], env: out };
   }

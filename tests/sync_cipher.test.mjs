@@ -8,7 +8,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { evaluatePull } from "../scripts/internal/remote-sync.mjs";
 import { nativeAgeIdentity, openEnvelope, openRosterSnapshot, sealEnvelope,
@@ -816,3 +816,25 @@ for (const signal of [null, "SIGTERM", "SIGINT"]) {
     }
   });
 }
+
+// A sync engine that was running before an update keeps the helper path it was
+// started with, which is sync-cipher.mjs itself. Run as a program with seal or
+// seal-batch it must still answer like the command line in sync-cipher-cli.mjs:
+// a request that cannot be parsed fails loudly instead of ending silently with
+// exit 0 and no result.
+test("the library file still answers seal and seal-batch for an engine started before the update", () => {
+  for (const file of ["sync-cipher.mjs", "sync-cipher-cli.mjs"]) {
+    const run = spawnSync(process.execPath,
+      [fileURLToPath(new URL(`../scripts/internal/${file}`, import.meta.url)), "seal"],
+      { input: "not json", encoding: "utf8", timeout: 20000 });
+    assert.equal(run.error, undefined, file);
+    assert.equal(run.status, 1, `${file}: ${run.stderr}`);
+    assert.notEqual(run.stderr, "", file);
+    assert.equal(run.stdout, "", file);
+  }
+  const usage = spawnSync(process.execPath,
+    [fileURLToPath(new URL("../scripts/internal/sync-cipher.mjs", import.meta.url)), "--check"],
+    { input: "", encoding: "utf8", timeout: 20000 });
+  assert.equal(usage.status, 0, usage.stderr);
+  assert.equal(usage.stdout, "");
+});

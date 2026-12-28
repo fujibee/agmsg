@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 // only exists from Node 18.14, and a missing NAMED export is a link error that
 // would break every seal, not just the batch path. Looked up defensively below.
 import * as nodeOs from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, threadId, workerData } from "node:worker_threads";
@@ -1130,4 +1130,18 @@ export async function* sealBatchWindows(lines, limits = {}) {
 
 if (!isMainThread && workerData?.role === SEAL_WORKER_ROLE) {
   sealWorkerMain();
+}
+
+// A sync engine that was already running when an update replaced these files
+// keeps the helper path it was started with in its environment, and that path
+// is this file. Run as a program with seal or seal-batch, forward to the
+// command line that now lives in sync-cipher-cli.mjs. The file name is part of
+// the test, so a bundle that carries this module (its own name differs) never
+// forwards, and the specifier is not a string literal, so the bundler does not
+// follow it either.
+if (isMainThread && ["seal", "seal-batch"].includes(process.argv[2]) &&
+    basename(process.argv[1] ?? "") === "sync-cipher.mjs" &&
+    basename(fileURLToPath(import.meta.url)) === "sync-cipher.mjs") {
+  const cliFile = "./sync-cipher-cli.mjs";
+  import(new URL(cliFile, import.meta.url).href);
 }

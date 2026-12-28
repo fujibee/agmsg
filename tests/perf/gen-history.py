@@ -113,7 +113,7 @@ def main():
     parser.add_argument("--out", required=True, help="JSONL path to write")
     parser.add_argument("--cipher", choices=("none", "age-v1"), default="none",
                         help="seal the messages (not the roster) as age-v1; needs the four below")
-    parser.add_argument("--cipher-helper", help="path to scripts/internal/sync-cipher.mjs")
+    parser.add_argument("--cipher-helper", help="path to scripts/internal/sync-cipher-cli.mjs")
     parser.add_argument("--node", default="node", help="node binary for the helper")
     parser.add_argument("--key-id", help="the team's current key id (age-v1)")
     parser.add_argument("--recipient", help="the age recipient to seal to (age-v1)")

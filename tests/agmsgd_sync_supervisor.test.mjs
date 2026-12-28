@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1273,7 +1274,13 @@ test('on Windows the engine is started as node itself, with what remote-sync.sh 
   assert.equal(opts.env.AGMSG_SYNC_TRUST_DIR, path.join(h.root, 'run', 'remote-trust'));
   assert.equal(opts.env.AGMSG_SYNC_DRIVER, path.join(h.root, 'scripts', 'internal', 'storage-sync-driver.sh'));
   assert.equal(opts.env.AGMSG_SYNC_NODE_BIN, process.execPath);
-  assert.equal(opts.env.AGMSG_SYNC_CIPHER_HELPER, path.join(h.root, 'scripts', 'internal', 'sync-cipher.mjs'));
+  assert.equal(opts.env.AGMSG_SYNC_CIPHER_HELPER, path.join(h.root, 'scripts', 'internal', 'sync-cipher-cli.mjs'));
+  // The helper path names a file with an entry point: given a request it
+  // cannot parse it fails loudly, where a library file ends with exit 0 and no
+  // output and every push cycle would then seal nothing.
+  const helper = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'scripts', 'internal', 'sync-cipher-cli.mjs'), 'seal'], { input: 'not json', encoding: 'utf8', timeout: 20000 });
+  assert.equal(path.basename(opts.env.AGMSG_SYNC_CIPHER_HELPER), 'sync-cipher-cli.mjs');
+  assert.equal(helper.status, 1, helper.stderr);
   assert.equal(opts.env.NODE_EXTRA_CA_CERTS, 'C:\\ca.pem');
   assert.equal(opts.env.AGMSG_SYNC_SUPERVISED, 'agmsgd');
   // AGMSG_NODE chooses the node, as remote-sync.sh's agmsg_resolve_node does.
