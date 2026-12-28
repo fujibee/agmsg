@@ -135,12 +135,19 @@ export function shareImageFor(lang, slug) {
   if (!fs.existsSync(file)) return null;
   const head = Buffer.alloc(24);
   const fd = fs.openSync(file, "r");
+  let got = 0;
   try {
-    fs.readSync(fd, head, 0, 24, 0);
+    got = fs.readSync(fd, head, 0, 24, 0);
   } finally {
     fs.closeSync(fd);
   }
-  const isPng = head.subarray(1, 4).toString("latin1") === "PNG";
+  // A PNG starts with an 8-byte signature, then the IHDR chunk (length 13,
+  // type "IHDR") whose first two fields are the width and the height.
+  const isPng =
+    got === 24 &&
+    head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) &&
+    head.readUInt32BE(8) === 13 &&
+    head.subarray(12, 16).toString("latin1") === "IHDR";
   const width = isPng ? head.readUInt32BE(16) : 0;
   const height = isPng ? head.readUInt32BE(20) : 0;
   if (width !== SHARE_IMAGE_SIZE.width || height !== SHARE_IMAGE_SIZE.height) {

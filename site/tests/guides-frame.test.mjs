@@ -280,6 +280,23 @@ test("a share image of the article's own is used when it exists, and a wrong siz
       message = String(e.stderr ?? "") + String(e.stdout ?? "");
     }
     assert.match(message, /og-en\.png: a share image must be a PNG of 1200 x 630, this one is 1200 x 600/);
+    // not a PNG at all, though the size fields and bytes 1..3 look right
+    for (const [name, bytes] of [
+      ["zeros with PNG letters and 1200 x 630 in place", (() => { const b = Buffer.alloc(24); b.write("PNG", 1, "latin1"); b.writeUInt32BE(1200, 16); b.writeUInt32BE(630, 20); return b; })()],
+      ["a bad signature", (() => { const b = png(1200, 630); b[0] = 0; return b; })()],
+      ["a wrong chunk type", (() => { const b = png(1200, 630); b.write("IDAT", 12, "latin1"); return b; })()],
+      ["a wrong chunk length", (() => { const b = png(1200, 630); b.writeUInt32BE(12, 8); return b; })()],
+      ["a file shorter than the header", png(1200, 630).subarray(0, 20)],
+    ]) {
+      fs.writeFileSync(file, bytes);
+      let m = "";
+      try {
+        build(fixtures, "share-bad", { GUIDES_PUBLIC_DIR: pub });
+      } catch (e) {
+        m = String(e.stderr ?? "") + String(e.stdout ?? "");
+      }
+      assert.match(m, /og-en\.png: a share image must be a PNG of 1200 x 630, this one is not a PNG/, name);
+    }
   } finally {
     fs.rmSync(pub, { recursive: true, force: true });
     for (const d of out) fs.rmSync(d, { recursive: true, force: true });
