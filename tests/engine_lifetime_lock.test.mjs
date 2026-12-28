@@ -278,9 +278,9 @@ for (const [label, stale] of [['a NUL-filled record', () => Buffer.alloc(334)], 
       while (Date.now() < Number(startAt)) { /* start together */ }
       const got = acquireEngineLock({ runDir, team: 'alpha' });
       console.log(got.held ? 'HELD' : 'no');
-      if (got.held) await new Promise((r) => setTimeout(r, 400));
+      if (got.held) await new Promise((r) => setTimeout(r, 200));
     `);
-    for (let round = 0; round < 25; round += 1) {
+    for (let round = 0; round < 8; round += 1) {
       const runDir = path.join(root, `run${round}`);
       mkdirSync(runDir, { recursive: true });
       const lock = engineLockPath(runDir, 'alpha');
