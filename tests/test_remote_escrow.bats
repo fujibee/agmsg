@@ -1838,10 +1838,14 @@ account_server() {
     import { ensureDevice, recordDataPlane } from "'"$SCRIPTS"'/internal/device-token.mjs";
     ensureDevice("'"$TEST_SKILL_DIR"'");
     recordDataPlane("'"$TEST_SKILL_DIR"'", "'"$ENDPOINT"'", "'"$ENDPOINT"'");'
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name "my laptop" --sync engine testteam
   [ "$status" -ne 0 ]
   has "$output" "This account has no key yet. Make it once: run agmsg-cloud login here and approve in the browser, then run this again: bash "
-  has "$output" "connect --endpoint '$ENDPOINT' 'testteam'. Your team and messages stay on this computer."
+  # Every option the person gave, as they gave it and in their order, shell-quoted.
+  has "$output" "connect '--endpoint' '$ENDPOINT' '--machine-name' 'my laptop' '--sync' 'engine' 'testteam'. Your team and messages stay on this computer."
+  # The stop comes before anything is recorded: no binding, no key minted, no store move.
+  [ -z "$(jq -r '.remote_binding.server_instance_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  [ -z "$(jq -r '.remote_key.current.key_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
   lacks "$output" "binding mismatch"
   # One line about it: no second line about retrying with a command that cannot work until the key exists.
   lacks "$output" "was not sent"
@@ -1849,6 +1853,32 @@ account_server() {
   [ "$(printf '%s\n' "$output" | grep -c 'This account has no key yet')" -eq 1 ]
   [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 0 ]
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 0 ]
+}
+
+@test "account key: on agmsg cloud after the stop and the key made, the same connect goes through, and no engine ran in between" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  node --input-type=module -e '
+    import { ensureDevice, recordDataPlane } from "'"$SCRIPTS"'/internal/device-token.mjs";
+    ensureDevice("'"$TEST_SKILL_DIR"'");
+    recordDataPlane("'"$TEST_SKILL_DIR"'", "'"$ENDPOINT"'", "'"$ENDPOINT"'");'
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "This account has no key yet"
+  # No binding, so nothing for an engine or the daemon to start for this team.
+  [ -z "$(jq -r '.remote_binding.endpoint // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.lifetime" ]
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
+    console.log([a.recipient, d.recipient].join(" "));')"
+  set -- $ids
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":3,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}]}" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  lacks "$output" "This account has no key yet"
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" -eq 1 ]
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
 }
 
 @test "account key: on agmsg cloud a team the server already holds a key for keeps its v1 repeat check without an account key" {

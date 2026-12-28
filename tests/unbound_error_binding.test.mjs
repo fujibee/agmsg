@@ -35,7 +35,10 @@ const bindingFor = (url) => ({
   local_team: "fixture", server_url: url, remote_team_id: TEAM_ID, server_instance_id: SERVER_ID, protocol_version: 1,
 });
 
-const NO_KEY = [404, { protocol_version: 1, error: { code: "no_account_key", message: "this account has no key" } }];
+// The real no-key answer: this team's id, no server_instance_id.
+const NO_KEY = [404, { protocol_version: 1, team_id: TEAM_ID, e2ee_team: false, error: { code: "no_account_key", message: "this account has no key" } }];
+// The older shape (no team named at all) is still not a mismatch.
+const NO_KEY_BARE = [404, { protocol_version: 1, error: { code: "no_account_key" } }];
 
 test("an unbound 404 no_account_key with a protocol_version and no identity reaches readAccountKey and is null", async (t) => {
   const { url } = await stub(t, { "/v1/account/key": NO_KEY });
@@ -180,4 +183,14 @@ test("a bound read-state 413 read-state-limit-exceeded that claims another serve
     assert.equal(error.replyCode, "read-state-limit-exceeded");
     return true;
   });
+});
+
+test("an unbound 404 no_account_key with no identity at all is also null", async (t) => {
+  const { url } = await stub(t, { "/v1/account/key": NO_KEY_BARE });
+  assert.equal(await readAccountKey(bindingFor(url), undefined, { splitHost: true }), null);
+});
+
+test("an unbound 404 no_account_key naming another team is refused", async (t) => {
+  const { url } = await stub(t, { "/v1/account/key": [404, { ...NO_KEY[1], team_id: "018f3f7e-0000-7000-8000-0000000000aa" }] });
+  await assert.rejects(readAccountKey(bindingFor(url), undefined, { splitHost: true }), /binding mismatch|does not name this team/);
 });

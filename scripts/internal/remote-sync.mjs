@@ -2443,10 +2443,16 @@ export function validateErrorBinding(config, status, body, { unbound = false } =
   const preResolution = status === 400 || status === 401 || status === 426;
   const claimsProtocol = body?.protocol_version !== undefined;
   // An unbound request (the account key, a team's device list) is not about one team's stream, so an
-  // error answer that does not claim an identity is not checked against the team binding either:
-  // it is the same rule the OK answer of such a request already follows. One that DOES claim a
-  // server_instance_id or team_id is still checked.
-  if (unbound && !claimsIdentity) return;
+  // error answer is checked only for what it names: a server_instance_id or team_id it carries must
+  // be this team's, and one it leaves out is not a mismatch (the real no-key answer names the team
+  // and not the server). The OK answer of such a request follows the same rule.
+  if (unbound) {
+    if ((body?.server_instance_id !== undefined && body.server_instance_id !== config.server_instance_id) ||
+        (body?.team_id !== undefined && body.team_id !== config.remote_team_id)) {
+      throw new Error("server/team binding mismatch");
+    }
+    return;
+  }
   if (claimsIdentity || (!preResolution && claimsProtocol)) validateBinding(config, body);
 }
 
@@ -6948,6 +6954,19 @@ export async function escrowEpochBodyV2(args, team, epoch, { probe = false, requ
   return text;
 }
 
+// For a team not registered yet: true only when the server is agmsg cloud's split host and answers that
+// this account has no key. Reads only; nothing is recorded or sent.
+export async function accountHasNoKeyOnCloud(args) {
+  const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installRoot) return false;
+  const origin = apiOriginOf(installRoot, String(args.endpoint ?? ""));
+  if (!origin.split) return false;
+  try {
+    return (await readAccountKey({ server_url: origin.origin, remote_team_id: args["team-id"] }, undefined,
+      { splitHost: true })) === null;
+  } catch { return false; }
+}
+
 // The body of POST <address>/v1/keys/epochs. It carries the epoch's private
 // identity, so it goes to stdout for a 0600 file and nowhere else.
 export async function escrowEpochBody(args) {
@@ -7259,7 +7278,7 @@ async function main() {
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
-        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
+        "write-roster-snapshot", "escrow-epoch-body", "account-key-check", "escrow-open-bundle"].includes(command)) {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
@@ -7270,6 +7289,12 @@ async function main() {
       if (error?.code !== "no_account_key_cloud") throw error;
       process.exitCode = EXIT_NO_ACCOUNT_KEY;
     }
+    return;
+  }
+  if (command === "account-key-check") {
+    // Exit 16: agmsg cloud says this account has no key. Anything else (a key, a self-hosted server, an
+    // answer that is not "no key", a failure) exits 0 and the caller goes on as before.
+    if (await accountHasNoKeyOnCloud(args)) process.exitCode = EXIT_NO_ACCOUNT_KEY;
     return;
   }
   if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }

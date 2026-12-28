@@ -713,7 +713,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/v1/account/key":
             if not ACCOUNT["set"]:
-                self._send_json(404, {"error": "no_account_key"})
+                # What the real server sends: the team it was asked about, no server_instance_id.
+                self._send_json(404, {"protocol_version": 1, "team_id": self.headers.get("Agmsg-Team-ID", ""),
+                                      "e2ee_team": False,
+                                      "error": {"code": "no_account_key", "message": "this account has no key"}})
                 return
             self._send_json(200, {"org_id": "org-1", "account_key_version": ACCOUNT["version"],
                                   "account_pub": ACCOUNT["account_pub"], "fingerprint": "0" * 16, "signed_by_previous": None})
