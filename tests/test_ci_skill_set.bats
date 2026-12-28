@@ -22,7 +22,7 @@ _detect_script() {
   { echo 'set -euo pipefail'
     sed -n "${start},$((end - 1))p" "$WORKFLOW" \
       | sed 's/^          //' \
-      | sed 's|changed=\$(git diff --name-only "\$BASE_SHA\.\.\.\$HEAD_SHA")|changed="$CHANGED"|'
+      | sed 's|changed=\$(git diff --name-only --no-renames "\$BASE_SHA\.\.\.\$HEAD_SHA")|changed="$CHANGED"|'
   } > "$script"
   printf '%s' "$script"
 }
