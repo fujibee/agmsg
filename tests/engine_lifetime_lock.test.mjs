@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -223,3 +223,78 @@ test('with a readable Windows command line a new agmsgd ends the engine its dead
   await h.supervisor.pollOnce();
   assert.deepEqual(kills, ['SIGTERM']);
 });
+
+// A lock path that is gone when a contender decides to replace it has nothing to replace. Before,
+// "record and again both null" unlinked the path anyway, and that deleted the fresh lock another
+// contender had published in between, so two engines held one team.
+test('replacing an unreadable lock: a contender that finds the path gone does not unlink the fresh lock published meanwhile', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  const lock = engineLockPath(runDir, 'alpha');
+  writeFileSync(lock, Buffer.alloc(334));
+  utimesSync(lock, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+  const live = () => true;
+  let a = null;
+  let nowCalls = 0;
+  const b = acquireEngineLock({
+    runDir, team: 'alpha', pid: 200, isAlive: live, cmdlineOf: engineCmd('alpha'),
+    // The first look at the age is where contender A, already ahead, removes the file ...
+    now: () => { nowCalls += 1; if (nowCalls === 2) unlinkSync(lock); return Date.now(); },
+    // ... and just before B would unlink, A publishes its own lock.
+    beforeUnlink: () => { a = acquireEngineLock({ runDir, team: 'alpha', pid: 100, isAlive: live, cmdlineOf: engineCmd('alpha') }); },
+  });
+  assert.equal(a.held, true);
+  assert.equal(b.held, false, 'the second contender must not also hold the lock');
+  assert.equal(readEngineLock(runDir, 'alpha').pid, 100);
+});
+
+test('replacing a stale record: a contender that read it before another replaced it leaves the new lock alone', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(engineLockPath(runDir, 'alpha'), `${JSON.stringify({ pid: 99, token: 'old', team: 'alpha' })}\n`);
+  const live = new Set([100, 200]);
+  let a = null;
+  const b = acquireEngineLock({
+    runDir, team: 'alpha', pid: 200, isAlive: (p) => { if (!a && p === 99) a = acquireEngineLock({ runDir, team: 'alpha', pid: 100, isAlive: alive(live), cmdlineOf: engineCmd('alpha') }); return live.has(p); },
+    cmdlineOf: engineCmd('alpha'),
+  });
+  assert.equal(a.held, true);
+  assert.equal(b.held, false);
+  assert.equal(readEngineLock(runDir, 'alpha').pid, 100);
+});
+
+// Several engines starting at once, as after a reboot, over a record that cannot be read (a power
+// loss can leave a file of zero bytes) or one whose engine is gone: exactly one holds the team.
+// The contenders are real processes, started at one moment; each stays up briefly so that a second
+// holder is seen. Against the old take-over this fails in a few percent of rounds.
+for (const [label, stale] of [['a NUL-filled record', () => Buffer.alloc(334)], ['a record whose engine is gone', () => `${JSON.stringify({ pid: 99999999, token: 'old', team: 'alpha' })}\n`]]) {
+  test(`${label}, ${12} engines starting together: exactly one holds the team`, async (t) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'agmsg-lock-race-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const script = path.join(root, 'remote-sync.mjs');   // the command line must look like an engine
+    writeFileSync(script, `
+      import { acquireEngineLock } from ${JSON.stringify(path.join(REPO, 'scripts/internal/engine-lock.mjs'))};
+      const [, , , , runDir, startAt] = process.argv;
+      while (Date.now() < Number(startAt)) { /* start together */ }
+      const got = acquireEngineLock({ runDir, team: 'alpha' });
+      console.log(got.held ? 'HELD' : 'no');
+      if (got.held) await new Promise((r) => setTimeout(r, 400));
+    `);
+    for (let round = 0; round < 25; round += 1) {
+      const runDir = path.join(root, `run${round}`);
+      mkdirSync(runDir, { recursive: true });
+      const lock = engineLockPath(runDir, 'alpha');
+      writeFileSync(lock, stale());
+      utimesSync(lock, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+      const startAt = Date.now() + 400;
+      const outs = await Promise.all(Array.from({ length: 12 }, () => new Promise((resolve) => {
+        const child = spawn(process.execPath, [script, 'run', '--team', 'alpha', runDir, String(startAt)], { stdio: ['ignore', 'pipe', 'ignore'] });
+        let out = '';
+        child.stdout.on('data', (d) => { out += d; });
+        child.on('close', () => resolve(out));
+      })));
+      const holders = outs.filter((o) => o.includes('HELD')).length;
+      assert.equal(holders, 1, `round ${round}: ${holders} engines held the lock`);
+    }
+  });
+}
