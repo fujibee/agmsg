@@ -727,7 +727,7 @@ EOF
 )"
   run windows_herdr_shim
   [ "$status" -eq 0 ]
-  [[ "$output" == *'agmsgd handles Codex notices'* ]]
+  grep -Fq 'agmsgd handles Codex notices' <<< "$output"
   [ "$(cat "$CALL_LOG")" = "$expected" ]
   : > "$CALL_LOG"
   run windows_herdr_shim resume --last -- 'a prompt with spaces'
@@ -749,7 +749,9 @@ EOF
     TEST_CODEX_DAEMON=running HERDR_BIN_PATH="$value" run windows_herdr_shim
     [ "$status" -eq 0 ]
     [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon>' ]
-    [[ "$output" != *"$value"* ]]
+    if grep -Fq -- "$value" <<< "$output"; then
+      return 1
+    fi
   done
 }
 
