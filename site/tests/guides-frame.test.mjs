@@ -51,10 +51,28 @@ let empty;
 let sample;
 const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "guides-frame-content-"));
 
+// Share images live under public/guides/<slug>/ and Astro copies public/ as it is,
+// so a /guides folder can exist in the output with no article at all. What must
+// not exist without an article is a page: no HTML under /guides or /ja/guides.
+const guidePages = (dir) =>
+  htmlFiles(dir).filter((f) => {
+    const rel = path.relative(dir, f).split(path.sep);
+    return rel[0] === "guides" || (rel[0] === "ja" && rel[1] === "guides");
+  });
+
 test("no articles: nothing about guides is built, linked or listed", () => {
-  empty = build(emptyDir, "empty");
-  assert.ok(!fs.existsSync(path.join(empty, "guides")), "no /guides");
-  assert.ok(!fs.existsSync(path.join(empty, "ja", "guides")), "no /ja/guides");
+  // A share image already in public/ must not make the no-article build differ,
+  // so this build runs with one placed there (removed again afterwards).
+  const probeDir = path.join(siteDir, "public", "guides", "zz-test-probe");
+  fs.mkdirSync(probeDir, { recursive: true });
+  fs.writeFileSync(path.join(probeDir, "og-en.png"), Buffer.alloc(24));
+  try {
+    empty = build(emptyDir, "empty");
+  } finally {
+    fs.rmSync(path.join(siteDir, "public", "guides", "zz-test-probe"), { recursive: true, force: true });
+    try { fs.rmdirSync(path.join(siteDir, "public", "guides")); } catch { /* other images are there */ }
+  }
+  assert.deepEqual(guidePages(empty), [], "no guide page");
   for (const file of htmlFiles(empty)) {
     assert.ok(!fs.readFileSync(file, "utf8").includes("/guides"), `${file} links to guides`);
   }
