@@ -469,3 +469,25 @@ _host_of() {
   echo "$output" | grep -q -- "--encrypted-only"
   [ "$(_gens)" -eq 0 ]
 }
+
+@test "backup: probe, two takers of one stale lock, repeated (temporary)" {
+  _on_duet
+  local i r1 r2 p1 p2 bad=0
+  for i in $(seq 1 40); do
+    command rm -rf "$ROOT"; mkdir -p "$ROOT/lock.d"
+    printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$ROOT/lock.d/owner"
+    PS4='+${EPOCHREALTIME} ' bash -x "$AB" backup >"$BATS_TEST_TMPDIR/t1.out" 2>&1 &
+    p1=$!
+    PS4='+${EPOCHREALTIME} ' bash -x "$AB" backup >"$BATS_TEST_TMPDIR/t2.out" 2>&1 &
+    p2=$!
+    r1=0; r2=0; wait "$p1" || r1=$?; wait "$p2" || r2=$?
+    if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ]; then
+      bad=$((bad + 1))
+      echo "iteration $i: taker1 exit $r1, taker2 exit $r2"
+      grep -E 'lock|takeover|owner|n=|again|tok=|judged|mkdir|rmdir|rm -f|cannot' "$BATS_TEST_TMPDIR/t1.out" | head -60 | sed 's/^/t1 /'
+      grep -E 'lock|takeover|owner|n=|again|tok=|judged|mkdir|rmdir|rm -f|cannot' "$BATS_TEST_TMPDIR/t2.out" | head -60 | sed 's/^/t2 /'
+      break
+    fi
+  done
+  [ "$bad" -eq 0 ]
+}
