@@ -1,0 +1,41 @@
+/* Styles of the guide pages (plain CSS on purpose: Tailwind scans source files for
+   class names and would add rules to the landing page's stylesheet for words it
+   finds here, so these stay out of the .astro files). */
+.guide-wrap { max-width: 700px; margin: 0 auto; padding: 3rem 1.5rem 5rem; }
+.guide-h1 { font-size: 2rem; font-weight: 800; line-height: 1.2; letter-spacing: -0.02em; }
+.guide-list { list-style: none; margin: 2rem 0 0; padding: 0; display: grid; gap: 1rem; }
+.guide-card { display: block; border: 1px solid var(--color-border); background: var(--color-surface); border-radius: 0.75rem; padding: 1.25rem; }
+.guide-card-title { font-size: 1.125rem; font-weight: 600; }
+.guide-card-desc { margin-top: 0.25rem; color: var(--color-muted); }
+.guide-card-meta { margin-top: 0.75rem; }
+.guide-article-meta { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; margin-top: 1rem; }
+.guide-article-body { margin-top: 2.5rem; }
+.guide-links { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; margin-top: 3.5rem; font-size: 0.875rem; }
+.guide-links a { color: var(--color-accent); text-decoration: underline; text-underline-offset: 4px; }
+.guide-meta { color: var(--color-muted); font-size: 0.875rem; }
+.guide-prose { line-height: 1.75; font-size: 1.0625rem; overflow-wrap: anywhere; }
+.guide-prose > * + * { margin-top: 1.1em; }
+.guide-prose h2 { font-size: 1.6rem; font-weight: 700; line-height: 1.25; margin-top: 2.2em; letter-spacing: -0.01em; }
+.guide-prose h3 { font-size: 1.25rem; font-weight: 650; line-height: 1.3; margin-top: 1.8em; }
+.guide-prose h4 { font-size: 1.05rem; font-weight: 650; margin-top: 1.5em; }
+.guide-prose h2, .guide-prose h3, .guide-prose h4 { position: relative; scroll-margin-top: 5rem; }
+.guide-prose .heading-anchor { margin-left: 0.4em; color: var(--color-muted); text-decoration: none; opacity: 0; }
+.guide-prose :is(h2, h3, h4):hover .heading-anchor, .guide-prose .heading-anchor:focus { opacity: 1; }
+.guide-prose a { color: var(--color-accent); text-decoration: underline; text-underline-offset: 3px; }
+.guide-prose ul, .guide-prose ol { padding-left: 1.5em; }
+.guide-prose ul { list-style: disc; }
+.guide-prose ol { list-style: decimal; }
+.guide-prose li + li { margin-top: 0.35em; }
+.guide-prose blockquote { border-left: 3px solid var(--color-border); padding-left: 1em; color: var(--color-muted); }
+.guide-prose img { max-width: 100%; height: auto; border-radius: 0.5rem; }
+.guide-prose hr { border: 0; border-top: 1px solid var(--color-border); margin: 2em 0; }
+.guide-prose :not(pre) > code { font-family: var(--font-mono); font-size: 0.9em; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 0.375rem; padding: 0.1em 0.35em; }
+.guide-prose pre { position: relative; overflow-x: auto; font-family: var(--font-mono); font-size: 0.875rem; line-height: 1.6; border: 1px solid var(--color-border); border-radius: 0.5rem; padding: 1rem 1.1rem; }
+.guide-prose pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+.guide-prose .code-copy { position: sticky; float: right; top: 0; margin: -0.4rem -0.5rem 0 0.5rem; padding: 0.15rem 0.5rem; font-family: var(--font-sans); font-size: 0.75rem; color: var(--color-muted); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 0.375rem; cursor: pointer; }
+.guide-prose .code-copy:hover { color: var(--color-fg); }
+/* The table itself scrolls sideways when it is wider than the page. */
+.guide-prose table { display: block; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-collapse: collapse; font-size: 0.95rem; }
+.guide-prose table { overflow-wrap: normal; }
+.guide-prose th, .guide-prose td { border: 1px solid var(--color-border); padding: 0.5rem 0.75rem; text-align: left; vertical-align: top; }
+.guide-prose th { background: var(--color-surface); font-weight: 600; white-space: nowrap; }

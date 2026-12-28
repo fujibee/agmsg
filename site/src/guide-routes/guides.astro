@@ -1,0 +1,29 @@
+---
+import GuideList from "../components/GuideList.astro";
+import GuideArticle from "../components/GuideArticle.astro";
+import { getGuides, guidesIn, guideLangs, indexPath, articlePath } from "../lib/guides.js";
+
+// Every guide page comes from the content, nothing else: with no articles this
+// returns no paths, so /guides/ and /ja/guides/ are not built at all. A list
+// page exists only for a language that has at least one article.
+export async function getStaticPaths() {
+  const guides = await getGuides();
+  const paths = [];
+  for (const lang of guideLangs) {
+    const own = guidesIn(guides, lang);
+    if (own.length === 0) continue;
+    paths.push({ params: { guide: indexPath(lang).replace(/^\/|\/$/g, "") }, props: { kind: "list", lang } });
+    for (const g of own) {
+      paths.push({
+        params: { guide: articlePath(lang, g.slug).replace(/^\/|\/$/g, "") },
+        props: { kind: "article", lang, slug: g.slug },
+      });
+    }
+  }
+  return paths;
+}
+
+const { kind, lang, slug } = Astro.props;
+---
+
+{kind === "list" ? <GuideList lang={lang} /> : <GuideArticle lang={lang} slug={slug} />}

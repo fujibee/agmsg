@@ -1,5 +1,11 @@
 @import "tailwindcss";
 
+/* Tailwind reads class names out of every source file. Guide articles and the
+   build checks are prose and test code, not markup, so they stay out of the scan
+   (a word like "table" in an article would otherwise add a rule here). */
+@source not "../content";
+@source not "../../tests";
+
 /* agmsg palette (existing tokens) as Tailwind theme colors + fonts. */
 @theme {
   --color-bg: #0d1117;

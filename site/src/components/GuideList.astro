@@ -1,0 +1,38 @@
+---
+import GuideShell from "../layouts/GuideShell.astro";
+import { guideStrings } from "../i18n/guides.js";
+import { getGuides, guidesIn, langsWith, alternatesFor, indexPath, articlePath } from "../lib/guides.js";
+
+const { lang } = Astro.props;
+const g = guideStrings[lang];
+const guides = await getGuides();
+const items = guidesIn(guides, lang);
+const langs = langsWith(guides);
+const fmt = new Intl.DateTimeFormat(lang, { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
+---
+
+<GuideShell
+  lang={lang}
+  title={`${g.listTitle} — agmsg`}
+  description={g.listDescription}
+  path={indexPath(lang)}
+  alternates={alternatesFor(langs, indexPath)}
+  switchTo={langs.map((l) => ({ lang: l, path: indexPath(l) }))}
+>
+  <main class="guide-wrap">
+    <h1 class="guide-h1">{g.listTitle}</h1>
+    <ul class="guide-list">
+      {items.map((item) => (
+        <li>
+          <a href={articlePath(lang, item.slug)} class="card guide-card">
+            <h2 class="guide-card-title">{item.data.title}</h2>
+            <p class="guide-card-desc">{item.data.description}</p>
+            <p class="guide-meta guide-card-meta">
+              {g.updated} <time datetime={item.data.updated.toISOString().slice(0, 10)}>{fmt.format(item.data.updated)}</time>
+            </p>
+          </a>
+        </li>
+      ))}
+    </ul>
+  </main>
+</GuideShell>

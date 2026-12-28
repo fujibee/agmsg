@@ -1,0 +1,58 @@
+---
+import { render } from "astro:content";
+import GuideShell from "../layouts/GuideShell.astro";
+import { guideStrings } from "../i18n/guides.js";
+import { getGuides, langsWith, alternatesFor, indexPath, articlePath } from "../lib/guides.js";
+
+const { lang, slug } = Astro.props;
+const g = guideStrings[lang];
+const guides = await getGuides();
+const me = guides.find((x) => x.lang === lang && x.slug === slug);
+const { Content } = await render(me.entry);
+const { title, description, published, updated, author } = me.data;
+const langs = langsWith(guides, slug);
+const day = (d) => d.toISOString().slice(0, 10);
+const fmt = new Intl.DateTimeFormat(lang, { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
+const url = `https://agmsg.cc${articlePath(lang, slug)}`;
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@type": "Article",
+  headline: title,
+  description,
+  datePublished: day(published),
+  dateModified: day(updated),
+  author: { "@type": "Person", name: author },
+  inLanguage: lang,
+  mainEntityOfPage: url,
+  image: "https://agmsg.cc/og.png",
+};
+---
+
+<GuideShell
+  lang={lang}
+  title={`${title} — agmsg`}
+  description={description}
+  path={articlePath(lang, slug)}
+  alternates={alternatesFor(langs, (l) => articlePath(l, slug))}
+  switchTo={langs.map((l) => ({ lang: l, path: articlePath(l, slug) }))}
+  type="article"
+  jsonLd={jsonLd}
+>
+  <main class="guide-wrap">
+    <article>
+      <h1 class="guide-h1">{title}</h1>
+      <p class="guide-meta guide-article-meta">
+        <span>{g.by} {author}</span>
+        <span>{g.published} <time datetime={day(published)}>{fmt.format(published)}</time></span>
+        <span>{g.updated} <time datetime={day(updated)}>{fmt.format(updated)}</time></span>
+      </p>
+      <div class="guide-prose guide-article-body">
+        <Content />
+      </div>
+    </article>
+    <p class="guide-links">
+      <a href={indexPath(lang)}>← {g.backToList}</a>
+      <a href="https://github.com/fujibee/agmsg">{g.repoLink}</a>
+    </p>
+  </main>
+</GuideShell>
