@@ -4174,6 +4174,61 @@ test("runLoop: a completed cycle is recorded, a failed one is not", async () => 
   assert.deepEqual(await cycleRecordRun(["ok", "fail"]), [[config.local_team, "T1"]]);
 });
 
+// A down record the restart helper of an update left behind (the helper of an earlier
+// build wrote it before this engine could run) is stale once this engine finishes a cycle.
+const standDownRecordRun = async (script) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-down-clear-"));
+  const saved = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = root;
+  try {
+    const { downNoticeKey, downNoticeSet, downNoticePath } = await import("../scripts/daemon/down-notice.mjs");
+    const stale = downNoticeKey("sync", config.local_team);
+    const skipped = downNoticeKey("sync", `${config.local_team} skipped`);
+    assert.ok(downNoticeSet(root, stale, "down", "the sync engine stood down for an update and could not be started again by itself", "bash remote.sh sync start"));
+    assert.ok(downNoticeSet(root, skipped, "degraded", "1 message could not be sent", "bash remote.sh status"));
+    let i = 0;
+    await assert.rejects(() => runLoop(config, {}, {
+      collectInstallBaselineCall: async () => null,
+      cycleCall: async () => {
+        const step = script[i++];
+        if (step === undefined) { const stop = new Error("stop"); stop.retryable = false; throw stop; }
+        if (step === "fail") { const net = new Error("net"); net.retryable = true; throw net; }
+        return {};
+      },
+      sleepCall: async () => {},
+      isRetryableCall: (error) => error.retryable === true,
+      eventCall: async () => {},
+      recordCycleCall: async () => {},
+    }), /stop/);
+    return { stale: existsSync(downNoticePath(root, stale)), skipped: existsSync(downNoticePath(root, skipped)) };
+  } finally {
+    if (saved === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR; else process.env.AGMSG_SYNC_CONNECTION_DIR = saved;
+    await rm(root, { recursive: true, force: true });
+  }
+};
+
+test("runLoop: a stale stood-down record goes away after one good cycle, and only that record", async () => {
+  assert.deepEqual(await standDownRecordRun(["ok"]), { stale: false, skipped: true });
+});
+
+test("runLoop: a stood-down record stays while the engine's cycles keep failing", async () => {
+  assert.deepEqual(await standDownRecordRun(["fail", "fail", "fail"]), { stale: true, skipped: true });
+});
+
+test("runLoop: a failing record clear does not take down a working cycle", async () => {
+  let cycles = 0;
+  await assert.rejects(() => runLoop(config, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => { cycles += 1; if (cycles > 2) { const stop = new Error("stop"); stop.retryable = false; throw stop; } return {}; },
+    sleepCall: async () => {},
+    isRetryableCall: (error) => error.retryable === true,
+    eventCall: async () => {},
+    recordCycleCall: async () => {},
+    clearDownCall: () => { throw new Error("run directory is unwritable"); },
+  }), /stop/);
+  assert.equal(cycles, 3);
+});
+
 test("runLoop: bookkeeping that throws does not take down a working cycle", async () => {
   // Best-effort by design: an unwritable run directory must not stop syncing,
   // which is the part that is working. Under-reporting is the safe direction --
