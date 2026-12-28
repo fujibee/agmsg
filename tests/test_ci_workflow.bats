@@ -167,7 +167,7 @@
   run bash -c "grep -c 'if: \${{ !cancelled() && github.event.action != .closed. }}' '$workflow'"
   [ "$status" -eq 0 ]
   [ "$output" -eq 2 ]
-  run bash -c "grep -c 'if: \${{ !cancelled() && github.event.action != .closed. && needs.changes.outputs.guides_only != .true. }}' '$workflow'"
+  run bash -c "grep -c 'if: \${{ !cancelled() && github.event.action != .closed. && (needs.changes.result != .success. || needs.changes.outputs.guides_only != .true.) }}' '$workflow'"
   [ "$status" -eq 0 ]
   [ "$output" -eq 6 ]
   # grep -c exits 1 on a zero count, which is the expected/wanted outcome

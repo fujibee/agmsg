@@ -639,7 +639,7 @@ jobs:
     # .github/scripts/guides-only.sh) skips the matrix at the job level too:
     # no shard takes a runner. The required `bats` aggregate below reports
     # instead. Anything but an exact 'true' keeps the shards running.
-    if: ${{ !cancelled() && github.event.action != 'closed' && needs.changes.outputs.guides_only != 'true' }}
+    if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
     # A macOS shard with nothing to run (an ordinary pull request, or a
     # docs-only diff) reports from an ubuntu runner instead of waiting for a
     # macOS one. Shard 5 stays on macOS when the jsonl contract runs there.
@@ -979,6 +979,7 @@ jobs:
         env:
           RESULT: ${{ needs.bats-shard.result }}
           GUIDES_ONLY: ${{ needs.changes.outputs.guides_only }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
         run: |
           set -euo pipefail
           case "$RESULT" in
@@ -986,7 +987,9 @@ jobs:
             # The shards are skipped on purpose for a guides-only diff and for
             # nothing else: this is the one place a skip is read as a pass.
             skipped)
-              if [ "$GUIDES_ONLY" = true ]; then
+              # Only when the detect job itself succeeded: a later step of
+              # that job failing leaves its earlier output in place.
+              if [ "$GUIDES_ONLY" = true ] && [ "$CHANGES_RESULT" = success ]; then
                 echo "Guides-only diff: the shards were skipped on purpose."
               else
                 echo "::error::the bats shards did not run"; exit 1
@@ -996,7 +999,7 @@ jobs:
           esac
 
       - name: Guides-only change — no suite to report on
-        if: needs.changes.outputs.guides_only == 'true'
+        if: needs.changes.outputs.guides_only == 'true' && needs.changes.result == 'success'
         run: |
           echo "::notice title=bats::guides-only diff — no shard, contract or app job ran; this green satisfies the required check and measures nothing"
           printf '%s\n' "## bats: guides-only, nothing ran" "" "Every changed file is a guide article or one of its images, so no shard ran. This green satisfies the required check; it is not evidence that the suite passes." >> "$GITHUB_STEP_SUMMARY"
@@ -1072,7 +1075,7 @@ jobs:
   age-v1-contract:
     name: age-v1 contract
     needs: changes
-    if: ${{ !cancelled() && github.event.action != 'closed' && needs.changes.outputs.guides_only != 'true' }}
+    if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
     runs-on: ubuntu-latest
     # Was 10, sized for the vectors and one filtered test. This job now runs
     # every age-gated test -- about a hundred, across two files -- on top of a
@@ -1146,7 +1149,7 @@ jobs:
   storage-jsonl:
     name: storage contract (jsonl, ${{ matrix.os }})
     needs: changes
-    if: ${{ !cancelled() && github.event.action != 'closed' && needs.changes.outputs.guides_only != 'true' }}
+    if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
     runs-on: ${{ (matrix.os == 'macos-latest' && needs.changes.outputs.contracts_needed == 'false') && 'ubuntu-latest' || matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -1441,7 +1444,7 @@ jobs:
   app-check:
     name: app typecheck
     needs: changes
-    if: ${{ !cancelled() && github.event.action != 'closed' && needs.changes.outputs.guides_only != 'true' }}
+    if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
     # macOS: Tauri's crates (wry etc.) compile against system frameworks that
     # are already on the runner — ubuntu would need the webkit2gtk/gtk dev
     # stack installed first. Also matches the release build environment.
@@ -1509,7 +1512,7 @@ jobs:
   server-check:
     name: remote server
     needs: changes
-    if: ${{ !cancelled() && github.event.action != 'closed' && needs.changes.outputs.guides_only != 'true' }}
+    if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -1650,7 +1653,7 @@ jobs:
   app-test-windows:
     name: app test (windows-latest)
     needs: changes
-    if: ${{ !cancelled() && github.event.action != 'closed' && needs.changes.outputs.guides_only != 'true' }}
+    if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
     # Skipped (app_changed=false): report from ubuntu, not a Windows runner.
     runs-on: ${{ needs.changes.outputs.app_changed == 'false' && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 25

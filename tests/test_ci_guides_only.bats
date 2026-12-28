@@ -135,7 +135,9 @@ _job_if() {
   local j
   for j in bats-shard age-v1-contract storage-jsonl app-check server-check app-test-windows; do
     run _job_if "$j"
-    [[ "$output" == *"needs.changes.outputs.guides_only != 'true'"* ]] || { echo "$j: $output"; false; }
+    # The skip needs the detect job itself to have succeeded, not only its
+    # output: a failed later step of that job leaves the output in place.
+    [[ "$output" == *"(needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true')"* ]] || { echo "$j: $output"; false; }
   done
 }
 
@@ -147,10 +149,31 @@ _job_if() {
   done
 }
 
-@test "guides-only: the aggregate reads a skipped shard result as a pass only for the flag" {
-  local block
-  block="$(awk '/^  bats:$/{f=1} f && /name: Guides-only change/{exit} f' "$WORKFLOW")"
-  grep -qF 'GUIDES_ONLY: ${{ needs.changes.outputs.guides_only }}' <<<"$block"
-  grep -qF 'if [ "$GUIDES_ONLY" = true ]; then' <<<"$block"
-  grep -qF 'the bats shards did not run' <<<"$block"
+# The aggregate's shard-result step, run with the inputs each case names.
+_aggregate() {
+  local script="$BATS_TEST_TMPDIR/agg.sh" start end
+  start=$(grep -n 'name: Check shard results' "$WORKFLOW" | head -1 | cut -d: -f1)
+  [ -n "$start" ]
+  start=$(awk -v s="$start" 'NR > s && /^        run: \|/ { print NR; exit }' "$WORKFLOW")
+  end=$(awk -v s="$start" 'NR > s && !/^          / && !/^$/ { print NR; exit }' "$WORKFLOW")
+  [ -n "$start" ] && [ -n "$end" ]
+  sed -n "$((start + 1)),$((end - 1))p" "$WORKFLOW" | sed 's/^          //' > "$script"
+  RESULT="$1" GUIDES_ONLY="$2" CHANGES_RESULT="$3" bash "$script" >/dev/null 2>&1
+}
+
+@test "guides-only: the aggregate passes skipped shards only for the flag with a successful detect job" {
+  _aggregate skipped true success
+  run _aggregate skipped true failure
+  [ "$status" -ne 0 ]
+  run _aggregate skipped true cancelled
+  [ "$status" -ne 0 ]
+  run _aggregate skipped true ''
+  [ "$status" -ne 0 ]
+  run _aggregate skipped '' failure
+  [ "$status" -ne 0 ]
+  run _aggregate skipped false success
+  [ "$status" -ne 0 ]
+  run _aggregate failure true success
+  [ "$status" -ne 0 ]
+  _aggregate success false success
 }
