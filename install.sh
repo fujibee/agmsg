@@ -1134,7 +1134,7 @@ agmsg_scripts_rel_is_safe() {
 agmsg_stage_overwrite_backups() {
   local src="$1" dest="$2" trash_root="$3"
   local out line rem rel tail_len n=0 dirs=""
-  local -a rels=()
+  local -a rels=() linked=()
   [ -d "$dest" ] || return 0
   out="$(LC_ALL=C diff -rq "$src" "$dest" 2>/dev/null)"
   if [ "$?" -le 1 ]; then
@@ -1150,11 +1150,14 @@ agmsg_stage_overwrite_backups() {
       [ "$rem" = "$rel and $dest/$rel" ] || continue
       agmsg_scripts_rel_is_safe "$rel" || continue
       [ -f "$src/$rel" ] && [ ! -L "$src/$rel" ] && [ -f "$dest/$rel" ] || continue
-      rels+=("$rel")
+      # An installed file that is a link is copied by cp -p, which saves what it
+      # points at (tar would save the link, and the copy that follows writes
+      # through it, so the backup would point at the overwritten file).
+      if [ -L "$dest/$rel" ]; then linked+=("$rel"); else rels+=("$rel"); fi
       case "$rel" in */*) dirs="$dirs
 $trash_root/${rel%/*}" ;; esac
     done <<< "$out"
-    [ "${#rels[@]}" -gt 0 ] || return 0
+    [ "${#rels[@]}" -gt 0 ] || [ "${#linked[@]}" -gt 0 ] || return 0
     agmsg_install_op_require || return 1
     mkdir -p "$trash_root" || return 1
     if [ -n "$dirs" ]; then
@@ -1163,18 +1166,23 @@ $trash_root/${rel%/*}" ;; esac
       mkdir -p "${dir_list[@]}"
     fi
     agmsg_install_op_require || return 1
-    if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpf - ); then
-      agmsg_install_op_require || return 1
-      AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + ${#rels[@]}))
-      return 0
+    if [ "${#rels[@]}" -gt 0 ]; then
+      if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpf - ); then
+        AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + ${#rels[@]}))
+      else
+        # tar failed: copy them one by one, as the loop below does
+        linked+=("${rels[@]}")
+      fi
     fi
-    # tar failed: copy them one by one, as the loop below does
-    for rel in "${rels[@]}"; do
-      agmsg_install_op_require || return 1
-      cp -p "$dest/$rel" "$trash_root/$rel"
-      agmsg_install_op_require || return 1
-      n=$((n + 1))
-    done
+    if [ "${#linked[@]}" -gt 0 ]; then
+      for rel in "${linked[@]}"; do
+        agmsg_install_op_require || return 1
+        cp -p "$dest/$rel" "$trash_root/$rel"
+        agmsg_install_op_require || return 1
+        n=$((n + 1))
+      done
+    fi
+    agmsg_install_op_require || return 1
     AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + n))
     return 0
   fi

@@ -3452,6 +3452,20 @@ _backup_starts_case() {
   [ "$(grep -c '^diff$' "$BATS_TEST_TMPDIR/starts.log")" -eq 1 ]
 }
 
+@test "install --update: an installed file that is a symlink is backed up as the content it pointed at, readable on its own" {
+  _restore_install
+  local own="$BATS_TEST_TMPDIR/my-send.sh"
+  printf '%s\n' 'my own copy of send.sh, kept outside the install' > "$own"
+  rm -f "$SK/scripts/send.sh"
+  ln -s "$own" "$SK/scripts/send.sh"
+  # The update's copy then writes through the link and stops there (as before this change, so
+  # its exit status is not what this test is about); the backup is made before that copy.
+  HOME="$FAKE_HOME" run bash "$REPO_ROOT/install.sh" --update
+  [ -f "$SK/.trash/send.sh" ]
+  [ ! -L "$SK/.trash/send.sh" ]
+  [ "$(cat "$SK/.trash/send.sh")" = "my own copy of send.sh, kept outside the install" ]
+}
+
 @test "install --update: when diff fails, the changed files are still backed up one by one, as before" {
   _backup_starts_case no-diff
   [ "$(grep -c '^cmp$' "$BATS_TEST_TMPDIR/starts.log")" -gt 50 ]
