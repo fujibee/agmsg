@@ -3109,14 +3109,19 @@ _remote_status_one() {
   fi
   # Whose read marks the server refused for now (#2467), one line each. The engine tries them
   # again by itself, so the line says there is nothing to run.
-  local paused_file paused_i paused_agent
+  # One sed and one sqlite3 for the whole list, however many members it names; an unreadable
+  # record prints nothing, like the skipped one above.
+  local paused_file paused_escaped paused_agent
   paused_file="$(_remote_sync_engine_read_paused "$team")"
   if [ -f "$paused_file" ]; then
-    for paused_i in 0 1 2 3 4 5 6 7; do
-      paused_agent="$(_remote_read_config_field "$paused_file" "\$.members[$paused_i].agent" 2>/dev/null)"
-      { [ -n "$paused_agent" ] && [ "$paused_agent" != "null" ]; } || break
+    paused_escaped=$(LC_ALL=C sed "s/'/''/g" "$paused_file")
+    while IFS= read -r paused_agent; do
+      [ -n "$paused_agent" ] || continue
       echo "		read marks for $paused_agent are paused: too many reads after an unread message. They resume by themselves once that message is read."
-    done
+    done <<EOF
+$(agmsg_sqlite_mem "SELECT json_extract(value,'\$.agent') FROM json_each(json_extract('$paused_escaped','\$.members'))
+  WHERE json_valid('$paused_escaped') AND json_type(value,'\$.agent')='text';" 2>/dev/null)
+EOF
   fi
   if [ "$binding_cipher" = "age-v1" ]; then
     if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
