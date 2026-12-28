@@ -2539,13 +2539,16 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
     -- A pinned member is left out of the lowest base, but its own reads above ITS base are still told
     -- to the server: they come from that agent's read events (an index lookup per read), not from
     -- a walk of the messages above its base. A member that never reads has none.
+    -- CROSS JOIN fixes that order (pin, its reads, the read message, its mapping). Left to the
+    -- planner, it can walk every mapped message of the team and, for each, every read of the
+    -- team: about eleven minutes for 48,500 messages and their reads.
     INSERT INTO calc_aliases
       SELECT m.local_team,m.server_instance_id,m.remote_team_id,m.protocol_version,
              m.driver_generation,po.agent,m.local_id,m.wire_id,m.server_seq
         FROM pin_ok po
-        JOIN events r ON r.type='message_read' AND r.team='$tl' AND r.agent=po.agent
-        JOIN events e ON e.id=r.msg_id AND e.team=r.team AND e.to_agent=po.agent
-        JOIN sync_messages m ON m.local_team='$tl' AND m.server_instance_id='$server'
+        CROSS JOIN events r ON r.type='message_read' AND r.team='$tl' AND r.agent=po.agent
+        CROSS JOIN events e ON e.id=r.msg_id AND e.team=r.team AND e.to_agent=po.agent
+        CROSS JOIN sync_messages m ON m.local_team='$tl' AND m.server_instance_id='$server'
          AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
          AND m.driver_generation='$generation' AND m.local_position=e.seq
        WHERE m.server_seq IS NOT NULL AND CAST(m.server_seq AS INTEGER)>po.base

@@ -577,6 +577,38 @@ SELECT count(*) FROM read_held;
   [ "$(cat "$held")" -le 3 ]
 }
 
+# A pinned member's reads are found from that member's read events. When the planner was free to
+# choose, it walked every mapped message of the team and, for each, every read of the team: on a
+# store of 48,500 messages a changed cycle took about eleven minutes, and nothing was pushed while it
+# ran. The plan is asserted, not the time, so the test fails on that query at any store size.
+@test "read state: a pinned member's reads are looked up by that member, not by every read of the team against every message" {
+  local seq page="" db sql="$BATS_TEST_TMPDIR/prepare.sql" plan="$BATS_TEST_TMPDIR/plan.out"
+  for seq in $(seq 1 40); do
+    # carol never reads, so her first message pins her; alice reads everything she is sent
+    case $((seq % 2)) in 0) page="$page$(_rec "$seq" carol importable)"$'\n' ;; *) page="$page$(_rec "$seq" alice importable)"$'\n' ;; esac
+  done
+  page="$page"$(printf '{"type":"sync_pull_cursor","next_after":"40"}')
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db=$(agmsg_db_path demo)
+  _read_first alice 100 2>/dev/null || true
+  _context 40 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ -n "$(_pins)" ]
+  { _rec 41 alice importable; printf '{"type":"sync_pull_cursor","next_after":"41"}\n'; } | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # the changed cycle's transaction, kept as it was sent, then planned again on the same store and rolled back
+  _sqlite_exec_stdin() { printf '%s\n' "$2" > "$sql"; agmsg_sqlite_warm; printf '%s\n' "$2" | agmsg_sqlite -bail -batch "$1"; }
+  _context 41 "" | AGMSG_TEST_READ_PREPARE_DURING="-- plan ends here" \
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  grep -q 'FROM pin_ok po' "$sql"
+  # everything up to the pinned members' reads (the statement just before the test hook), then rolled back
+  { printf '.eqp on\n'; sed '/^-- plan ends here$/q' "$sql"; printf 'ROLLBACK;\n'; } | sqlite3 "$db" > "$plan" 2>&1 || { cat "$plan" >&2; return 1; }
+  grep -q 'events_read (type=? AND team=? AND agent=?' "$plan"
+  # no lookup of the team's reads by type and team alone (the walk of every read)
+  if grep -q 'events_read (type=? AND team=?)' "$plan"; then
+    grep -n 'events_read' "$plan" >&2
+    return 1
+  fi
+}
+
 # --- a store left by the build that only had the idle skip, and pins with nothing of the member's own ---
 
 @test "read state: a store whose mark table was made without the roster column is upgraded by one full cycle" {
