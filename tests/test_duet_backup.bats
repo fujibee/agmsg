@@ -72,11 +72,21 @@ _gens() { ls "$ROOT" | grep -c '^g[0-9]*\.manifest$' || true; }
 
 @test "backup: two writers at once publish two whole generations, in order, and leave no lock" {
   _on_duet
-  bash "$AB" backup >/dev/null 2>&1 &
+  bash "$AB" backup >"$BATS_TEST_TMPDIR/taker1.out" 2>&1 &
   local p1=$!
-  bash "$AB" backup >/dev/null 2>&1 &
+  bash "$AB" backup >"$BATS_TEST_TMPDIR/taker2.out" 2>&1 &
   local p2=$!
-  wait "$p1"; wait "$p2"
+  local r1=0 r2=0
+  wait "$p1" || r1=$?
+  wait "$p2" || r2=$?
+  # Say what each taker did when either failed, so a failure here names itself.
+  if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ]; then
+    echo "taker1 exit $r1:"; cat "$BATS_TEST_TMPDIR/taker1.out"
+    echo "taker2 exit $r2:"; cat "$BATS_TEST_TMPDIR/taker2.out"
+    ls -la "$ROOT"
+  fi
+  [ "$r1" -eq 0 ]
+  [ "$r2" -eq 0 ]
   [ -f "$ROOT/g1.manifest" ]
   [ -f "$ROOT/g2.manifest" ]
   [ ! -e "$ROOT/lock.d" ]
@@ -108,11 +118,21 @@ _host_of() {
   _on_duet
   mkdir -p "$ROOT/lock.d"
   printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$ROOT/lock.d/owner"
-  bash "$AB" backup >/dev/null 2>&1 &
+  bash "$AB" backup >"$BATS_TEST_TMPDIR/taker1.out" 2>&1 &
   local p1=$!
-  bash "$AB" backup >/dev/null 2>&1 &
+  bash "$AB" backup >"$BATS_TEST_TMPDIR/taker2.out" 2>&1 &
   local p2=$!
-  wait "$p1"; wait "$p2"
+  local r1=0 r2=0
+  wait "$p1" || r1=$?
+  wait "$p2" || r2=$?
+  # Say what each taker did when either failed, so a failure here names itself.
+  if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ]; then
+    echo "taker1 exit $r1:"; cat "$BATS_TEST_TMPDIR/taker1.out"
+    echo "taker2 exit $r2:"; cat "$BATS_TEST_TMPDIR/taker2.out"
+    ls -la "$ROOT"
+  fi
+  [ "$r1" -eq 0 ]
+  [ "$r2" -eq 0 ]
   [ -f "$ROOT/g1.manifest" ]
   [ -f "$ROOT/g2.manifest" ]
   [ ! -e "$ROOT/lock.d" ]
