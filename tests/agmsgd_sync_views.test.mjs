@@ -460,6 +460,25 @@ test('sync stop ends an engine that holds the lifetime lock but wrote no pidfile
   assert.match(out.stdout, /is stopped/);
 });
 
+test('sync stop sends no KILL once the lifetime lock no longer confirms the engine after the TERM (a reused pid is never signalled)', async (t) => {
+  const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
+  writeState(root, { state: 'held_elsewhere', pid: null, reason: 'an engine for this team was started outside agmsgd' });
+  const lock = path.join(root, 'run', 'remote-sync.alpha.lifetime');
+  // An engine that ignores the first TERM and, as it does, rewrites the lock under a new token:
+  // from then on the lock names a different owner than the one the stop started with.
+  const script = 'process.on("SIGTERM", () => require("node:fs").writeFileSync(process.argv[2], JSON.stringify({ pid: process.pid, token: "changed", supervisor: null }))); setInterval(() => {}, 1000)';
+  const out = spawnSync('bash', ['-c', '"$0" -e "$1" "$2" "$3" run --team alpha >/dev/null 2>&1 & echo $!', process.execPath, script, path.join(root, 'scripts', 'internal', 'remote-sync.mjs'), lock], { encoding: 'utf8' });
+  const pid = Number(out.stdout.trim());
+  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } });
+  writeFileSync(lock, `${JSON.stringify({ pid, token: 'first', supervisor: null })}\n`);
+  const res = remote(root, 'stop', 'alpha');
+  assert.notEqual(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stderr, new RegExp(`pid ${pid}`));
+  assert.match(res.stderr, /nothing more was sent/);
+  assert.doesNotMatch(res.stdout, /is stopped/);
+  assert.ok(alive(pid), 'no KILL followed the TERM');
+});
+
 test('sync stop names the pid and stops nothing when the lifetime lock names a live process it cannot identify as the engine', async (t) => {
   const root = health(t, 'agmsgd', { desired: 'on', healthy: 'ready' });
   writeState(root, { state: 'held_elsewhere', pid: null, reason: 'an engine for this team was started outside agmsgd' });

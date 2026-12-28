@@ -4420,22 +4420,44 @@ _remote_sync_engine_status() {
 
 # The live engine named in the team's lifetime lock when it has no pidfile of ours (started by a
 # cron line or a unit that writes none). Prints its pid only when the process is this install's
-# engine for this team ("engine <pid>"); a live pid it cannot identify as that is "unknown <pid>";
+# engine for this team ("engine <pid> <token>"); a live pid it cannot identify as that is "unknown <pid>";
 # nothing when the lock is absent or its process is gone.
 _remote_lock_engine_pid() {
-  local team="$1" file pid command
+  local team="$1" file pid token command
   file="$CONNECTION_ROOT/run/remote-sync.$team.lifetime"
   [ -f "$file" ] || return 0
   pid="$(_remote_read_config_field "$file" '$.pid' 2>/dev/null)"
+  token="$(_remote_read_config_field "$file" '$.token' 2>/dev/null)"
   [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || return 0
   _agmsg_pid_alive_local "$pid" || return 0
   command="$(compat_get_cmdline "$pid" 2>/dev/null || true)"
   if agmsg_cmdline_names_path "$command" "$SCRIPT_DIR/internal/remote-sync.mjs" &&
      case "$command" in *" run --team $team") true ;; *) false ;; esac; then
-    printf 'engine %s' "$pid"
+    printf 'engine %s %s' "$pid" "$token"
   else
     printf 'unknown %s' "$pid"
   fi
+}
+
+# Ends the engine the lifetime lock names, like _remote_sync_engine_reap_owned does for the pidfile's:
+# before each signal the lock is read again, and the signal goes out only while it still names the
+# same pid and token and that pid is still this install's engine for the team. A pid that is gone
+# is done; one that is alive but no longer confirmed gets nothing more (returns 1).
+_remote_lock_engine_reap() {
+  local team="$1" owned="$2" token="$3" signal attempts now
+  for signal in TERM KILL; do
+    _agmsg_pid_alive_local "$owned" || return 0
+    now="$(_remote_lock_engine_pid "$team")"
+    [ "$now" = "engine $owned $token" ] || return 1
+    kill "-$signal" "$owned" 2>/dev/null || true
+    attempts=0
+    while [ "$attempts" -lt 100 ]; do
+      _agmsg_pid_alive_local "$owned" || return 0
+      attempts=$((attempts + 1))
+      sleep 0.05
+    done
+  done
+  ! _agmsg_pid_alive_local "$owned"
 }
 
 _remote_sync_engine_reap_owned() {
@@ -6726,23 +6748,18 @@ cmd_sync_stop() {
   fi
   if [ "$engine_state" != "running" ] && [ "$view_rc" -eq 3 ]; then
     # An engine that holds the lifetime lock but wrote no pidfile (a cron line, a unit).
-    local locked locked_pid attempts=0
+    local locked locked_pid locked_token
     locked="$(_remote_lock_engine_pid "$team")"
-    locked_pid="${locked#* }"
+    read -r _ locked_pid locked_token <<<"$locked"
     if [ "${locked%% *}" = unknown ]; then
       echo "agmsg: the lock of '$team' names pid $locked_pid, which is alive but could not be identified as this install's engine, so nothing was stopped. If it is the engine, end it by hand: kill $locked_pid" >&2
       agmsg_lock_release
       return 1
     fi
-    if [ "${locked%% *}" = engine ]; then
-      kill -TERM "$locked_pid" 2>/dev/null || true
-      while [ "$attempts" -lt 100 ] && _agmsg_pid_alive_local "$locked_pid"; do attempts=$((attempts + 1)); sleep 0.05; done
-      _agmsg_pid_alive_local "$locked_pid" && { kill -KILL "$locked_pid" 2>/dev/null || true; sleep 0.2; }
-      if _agmsg_pid_alive_local "$locked_pid"; then
-        echo "agmsg: sync engine pid $locked_pid for '$team' (it holds the team's lock and wrote no pidfile) did not stop. End it by hand: kill $locked_pid" >&2
-        agmsg_lock_release
-        return 1
-      fi
+    if [ "${locked%% *}" = engine ] && ! _remote_lock_engine_reap "$team" "$locked_pid" "$locked_token"; then
+      echo "agmsg: sync engine pid $locked_pid for '$team' (it holds the team's lock and wrote no pidfile) did not stop, or could no longer be confirmed as the engine before the next signal, so nothing more was sent. If it is still the engine, end it by hand: kill $locked_pid" >&2
+      agmsg_lock_release
+      return 1
     fi
   fi
   agmsg_lock_release
