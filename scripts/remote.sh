@@ -1399,8 +1399,6 @@ _remote_escrow_publish_epoch() {
     echo "agmsg: could not ask the server which team key epochs it holds; nothing was sent." >&2; return 1; }
   next=$((server_epoch + 1))
   _REMOTE_ESCROW_NEW_TEAM=0
-# The arguments of the running connect, as given; empty outside a connect.
-_REMOTE_CONNECT_ARGV=()
   [ "$server_epoch" -ne 0 ] || _REMOTE_ESCROW_NEW_TEAM=1
   if [ "$next" -gt "$local_epoch" ]; then next="$local_epoch"; fi
   # A rotation seals every epoch 1..N. Once per run, before any sealing, an account-key team fetches
@@ -1562,6 +1560,8 @@ _remote_escrow_send_epoch() {
 _REMOTE_ESCROW_RETRY_AFTER=""
 # Set when the server is agmsg cloud and the account has no key yet (the one line is already said).
 _REMOTE_NO_ACCOUNT_KEY=""
+# The arguments of the running connect, as given; empty outside a connect.
+_REMOTE_CONNECT_ARGV=()
 # Set by _remote_escrow_publish_epoch: the server holds no key for this team yet.
 _REMOTE_ESCROW_NEW_TEAM=0
 # One line on stdout, read by the engine that runs escrow-sync: the wait the server asked for.
