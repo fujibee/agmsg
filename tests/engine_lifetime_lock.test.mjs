@@ -273,12 +273,16 @@ for (const [label, stale] of [['a NUL-filled record', () => Buffer.alloc(334)], 
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const script = path.join(root, 'remote-sync.mjs');   // the command line must look like an engine
     writeFileSync(script, `
+      import { existsSync } from 'node:fs';
       import { acquireEngineLock } from ${JSON.stringify(path.join(REPO, 'scripts/internal/engine-lock.mjs'))};
-      const [, , , , runDir, startAt] = process.argv;
-      while (Date.now() < Number(startAt)) { /* start together */ }
+      // argv: node remote-sync.mjs run --team alpha <runDir> <startAt>
+      const runDir = process.argv[5];
+      const startAt = Number(process.argv[6]);
+      while (Date.now() < startAt) { /* start together */ }
       const got = acquireEngineLock({ runDir, team: 'alpha' });
       console.log(got.held ? 'HELD' : 'no');
-      if (got.held) await new Promise((r) => setTimeout(r, 200));
+      // A holder stays up until the test has every answer, so a later contender never sees it gone.
+      if (got.held) { for (let i = 0; i < 100 && !existsSync(runDir + '/release'); i += 1) await new Promise((r) => setTimeout(r, 50)); }
     `);
     for (let round = 0; round < 8; round += 1) {
       const runDir = path.join(root, `run${round}`);
@@ -287,14 +291,24 @@ for (const [label, stale] of [['a NUL-filled record', () => Buffer.alloc(334)], 
       writeFileSync(lock, stale());
       utimesSync(lock, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
       const startAt = Date.now() + 400;
+      let answered = 0;
+      let release = null;
+      const gotAll = new Promise((resolve) => { release = resolve; });
       const outs = await Promise.all(Array.from({ length: 12 }, () => new Promise((resolve) => {
         const child = spawn(process.execPath, [script, 'run', '--team', 'alpha', runDir, String(startAt)], { stdio: ['ignore', 'pipe', 'ignore'] });
         let out = '';
-        child.stdout.on('data', (d) => { out += d; });
+        child.stdout.on('data', (d) => {
+          out += d;
+          if (out.includes('\n') && !child.answered) { child.answered = true; answered += 1; if (answered === 12) { writeFileSync(path.join(runDir, 'release'), ''); release(); } }
+        });
         child.on('close', () => resolve(out));
       })));
+      await gotAll;
+      // The contenders used the fixture's run directory, not the working directory.
+      assert.equal(existsSync(path.join(process.cwd(), 'alpha')), false, 'no contender wrote under the working directory');
       const holders = outs.filter((o) => o.includes('HELD')).length;
       assert.equal(holders, 1, `round ${round}: ${holders} engines held the lock`);
+      assert.equal(readEngineLock(runDir, 'alpha') !== null, true);
     }
   });
 }
