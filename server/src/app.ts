@@ -23,6 +23,7 @@ import {
   messagesQuerySchema,
   parseSequence,
   postMessagesSchema,
+  readRangesSyncSchema,
   readStateSyncSchema,
   rosterSnapshotSchema,
   teamNameSchema,
@@ -38,6 +39,7 @@ import {
   getMessages,
   health,
   postMessages,
+  syncReadRanges,
   syncReadState,
   writeRosterSnapshot,
 } from "./storage.js";
@@ -274,6 +276,14 @@ async function dataPlaneRoutes(
     const body = readStateSyncSchema.parse(request.body);
     reply.header("Cache-Control", "no-store");
     return syncReadState(pool, teamId, body, config.readMarkGuardFn);
+  });
+
+  app.post("/v1/read-state/ranges", { bodyLimit: MAX_REQUEST_BYTES }, async (request, reply) => {
+    emptyQuerySchema.parse(request.query);
+    const teamId = await scopedTeamId(pool, request);
+    const body = readRangesSyncSchema.parse(request.body);
+    reply.header("Cache-Control", "no-store");
+    return syncReadRanges(pool, teamId, body, config.readMarkGuardFn);
   });
 
   app.post("/v1/roster-snapshot", { bodyLimit: MAX_REQUEST_BYTES }, async (request, reply) => {

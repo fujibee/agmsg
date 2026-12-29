@@ -476,8 +476,10 @@ Reads:
   client updates or the reads before it are covered. No message is lost by it.
 - Bound and cost are for a stable state, with no new reads arriving during
   the traversal: at most 1,000 exact items plus one frontier per member, which
-  may take two pages at the largest `page_limit`. That is less than a changed
-  cycle on the same client against a server without the feature.
+  may take two pages at the largest `page_limit`. On a measured 30,000-message
+  store with long-lived holes that is less than a changed cycle on the same
+  client against a server without the feature (nine pages there); a client
+  with sparse v1 state can cost less without the feature.
 - The selection is made per request from the state at that moment. The client
   sends nothing that pins a snapshot, so reads that arrive between two pages
   can add exact items to the same traversal beyond the bound, or move an item
@@ -490,7 +492,16 @@ The ranges live in `read_ranges(team_id, member_id, lo, hi)`. Creating it only
 adds; `read_frontiers` and `read_exact` stay. On every start the server unions
 `read_frontiers` and `read_exact` into `read_ranges`, idempotently, so an old
 server image that ran on the same database in between, and wrote there, loses
-nothing on the way back. That union keeps every fact even when a member ends
+nothing on the way back. Each member's ranges also take in the team's current
+floor, which an older image's retention may have raised. In a rolling start an
+older process can still write the old tables after the new one's union
+commits; the new server runs the same union again 2 and 10 minutes after it
+starts, and reads written later than that come in at the next start, so a
+deploy that keeps an older process serving longer restarts the new one once
+the older is gone. The union runs only while the old tables hold rows, so a
+server that never had them takes no lock for it. Each run logs one line with
+counts only (`read-ranges.union`: members rewritten, ranges written, and its
+duration in milliseconds). That union keeps every fact even when a member ends
 above the limit; such a member then accepts only updates that do not raise its
 count. Read marks the new server stored only in `read_ranges` are not seen by an old
 image rolled back onto the database, so they may show unread until the new

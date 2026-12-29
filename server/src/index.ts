@@ -1,6 +1,6 @@
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
-import { createPool, migrate } from "./db.js";
+import { createPool, migrate, reunionReadRanges } from "./db.js";
 import { assertGuardFunction } from "./read-mark-guard.js";
 import { EscrowConfigError, type EscrowBackend, loadEscrowBackend } from "./escrow.js";
 
@@ -25,7 +25,19 @@ try {
 }
 
 const app = createApp(pool, config, { escrow });
+// An older server process may still serve this database while it drains after
+// a rolling start; what it writes to the old read tables meanwhile is folded
+// in by these later runs of the start-time union. A failed run is logged and
+// the next start runs it again.
+const reunionTimers = [2, 10].map((minutes) => setTimeout(() => {
+  reunionReadRanges(pool).catch((error: unknown) => {
+    app.log.error({ event: "read-ranges.reunion-failed", err: error },
+      "read-state union of the old tables failed; it runs again on the next start");
+  });
+}, minutes * 60_000));
+for (const timer of reunionTimers) timer.unref();
 const shutdown = async () => {
+  for (const timer of reunionTimers) clearTimeout(timer);
   await app.close();
   await pool.end();
 };
