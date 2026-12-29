@@ -4721,7 +4721,10 @@ export const IDLE_SAFETY_NET_MS = 60000;
 // make it skip a read the store needs. It carries the driver generation, and the
 // prepare that follows checks both it and the cursor against what the store says
 // (see "the store moved" below).
-const cursorMemory = new Map();
+// Held per `dependencies` object, which runLoop hands to every cycle of one engine
+// unchanged. A caller that passes none (a one-shot fetch round, a single call) gets a
+// fresh object, so it has no memory and asks the store once.
+const cursorMemory = new WeakMap();
 
 export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = null, watchPaths = null,
   skips = newSkipState() }, dependencies = {}) {
@@ -4882,15 +4885,13 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // the last cycle (the first cycle of a process asks the store for it once).
   let prePulled = null;
   let prepareRemembered = null;
-  let prepareMemoryKey = null;
   if (!skipPrepare) {
-    const memoryKey = `${config.local_team}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`;
-    const remembered = cursorMemory.get(memoryKey) ?? null;
+    const remembered = cursorMemory.get(dependencies) ?? null;
     prepareRemembered = remembered;
-    prepareMemoryKey = memoryKey;
     let known = idleCheckpoint?.cursor ?? remembered?.cursor ?? null;
     if (known === null) {
-      // Nothing is sealed or reserved by this call: new rows are not allowed.
+      // Nothing is sealed or reserved by this call: new rows are not allowed. It is the one
+      // extra storage-driver process of a process's FIRST cycle; later cycles remember.
       const probe = await driverCall("prepare", config, [{ type: "sync_prepare", envelope_v: 1,
         cipher: writeProfile.profile, key_id: writeProfile.key_id ?? null,
         recipients: writeProfile.recipients ?? [], max_blob_bytes: Number(capabilities.max_blob_bytes),
@@ -4943,9 +4944,9 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // said "up to date", so the read before sealing may have been skipped. Forget
     // it and end the cycle before anything is posted; the next cycle asks the store.
     if (!skipPrepare && prepareRemembered && state &&
-        (BigInt(state.transport_cursor) < BigInt(prepareRemembered.cursor) ||
+        (BigInt(state.transport_cursor) < BigInt(prepareRemembered.storeSeen) ||
          (prepareRemembered.generation && state.driver_generation !== prepareRemembered.generation))) {
-      cursorMemory.delete(prepareMemoryKey);
+      cursorMemory.delete(dependencies);
       const error = new Error("the store's cursor moved back; the next cycle reads before it seals");
       error.retryable = true;
       throw error;
@@ -5138,8 +5139,9 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       fingerprintPaths.every((path, index) => path === reportedPaths[index])) {
     checkpoint = { paths: reportedPaths, fingerprint: currentFingerprint, eligible: true, cursor, armedAt: clockCall() };
   }
-  cursorMemory.set(`${config.local_team}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`,
-    { cursor, generation: state?.driver_generation ?? prepareRemembered?.generation ?? null });
+  cursorMemory.set(dependencies,
+    { cursor, storeSeen: state?.transport_cursor ?? prepareRemembered?.storeSeen ?? cursor,
+      generation: state?.driver_generation ?? prepareRemembered?.generation ?? null });
   return { pushSaturated, cursor, hadActivity: !pushEmpty || pulledCount > 0, checkpoint,
     watchPaths: skipPrepare ? idleCheckpoint.paths : reportedPaths };
 }

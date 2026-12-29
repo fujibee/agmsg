@@ -132,7 +132,7 @@ test("a: a store cursor behind the remembered one ends that cycle before any pos
   const wire = "550e8400-e29b-41d4-a716-446655440002";
   let posts = 0;
   let storeCursor = "7";
-  const run = () => cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+  const deps = {
     healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
     requestCall: async (_config, path, init) => {
       if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "7", boundary: "8" });
@@ -159,7 +159,8 @@ test("a: a store cursor behind the remembered one ends that cycle before any pos
     logApplyCall: async () => {},
     eventCall: async () => {},
     readStateCycleCall: async () => {},
-  });
+  };
+  const run = () => cycle(config, { pushLimit: 100, pullLimit: 1000 }, deps);
   try {
     await run();                       // first cycle: reads to 7, posts once, remembers 7
     assert.equal(posts, 1);
