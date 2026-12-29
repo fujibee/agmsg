@@ -1064,7 +1064,7 @@ plaintext_binding_endpoint() {
     SCRIPT_DIR="'"$BATS_TEST_TMPDIR"'/probe"
     _remote_escrow_local_epoch() { echo 3; }
     _remote_escrow_register_device() { return 0; }
-    _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
+    _remote_escrow_query_epoch() { _REMOTE_ESCROW_EPOCH="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"; }
     _remote_escrow_send_epoch() {
       # the server needs epoch N-1 before N, and the first send of epoch 3 fails
       local have; have="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"
@@ -1096,7 +1096,7 @@ plaintext_binding_endpoint() {
     _remote_escrow_install_bundle() { echo refresh >> "$EVENTS"; return 0; }
     _remote_escrow_local_epoch() { echo 3; }
     _remote_escrow_register_device() { return 0; }
-    _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
+    _remote_escrow_query_epoch() { _REMOTE_ESCROW_EPOCH="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"; }
     _remote_escrow_send_epoch() {
       # the server needs epoch N-1 before N
       local have; have="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"

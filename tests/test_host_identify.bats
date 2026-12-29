@@ -107,8 +107,9 @@ record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
   local out
   out="$(sed -n '/^_remote_host_line()/,/^}/p' "$SCRIPTS/remote.sh")"
   grep -Fq 'terminal-record.sh" identify --write' <<<"$out"
-  # Both callers that build a first approval body print it first.
-  [ "$(grep -c '^  _remote_host_line$' "$SCRIPTS/remote.sh")" -eq 2 ]
+  # The three callers that build an approval body print it first: the first approval (connect or pull),
+  # reapprove, and the repair that asks for one more approval naming a team.
+  [ "$(grep -c '^  _remote_host_line$' "$SCRIPTS/remote.sh")" -eq 3 ]
 }
 
 # The cloud CLI calls the body builder directly, without remote.sh: the builder applies the same
