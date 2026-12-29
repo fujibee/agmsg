@@ -45,6 +45,7 @@
 //       whatever this install already has on record; with neither, more than one match is
 //       {status:"ambiguous", orgs:[...]}, never picked silently.
 //       -> {status:"ok", device_id, org_id, data_origin} exit 0 | {status:"not_found"|"ambiguous"|<code>, ...} exit 1.
+import { resolveBash } from "./git-bash.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import {
@@ -679,7 +680,7 @@ function reconcileHost(installDir) {
   const script = join(SCRIPTS_DIR, "terminal-record.sh");
   if (!existsSync(script)) return;
   try {
-    execFileSync("bash", [script, "identify", "--write"], {
+    execFileSync(resolveBash(), [script, "identify", "--write"], {
       env: { ...process.env, SKILL_DIR: installDir }, stdio: ["ignore", "ignore", "ignore"], timeout: 20_000,
     });
   } catch { /* the record stays as it was */ }

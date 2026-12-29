@@ -12,6 +12,7 @@
 // one per request, at most one per poll; the script removes the request
 // whatever the outcome, so a request that cannot be served is not retried.
 
+import { resolveBash } from "../../internal/git-bash.mjs";
 import { spawn } from "node:child_process";
 import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -52,7 +53,7 @@ export function runFill({ scriptPath, requestPath, env = process.env, timeoutMs 
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawnProcess("bash", [scriptPath, requestPath], {
+      child = spawnProcess(resolveBash(), [scriptPath, requestPath], {
         env,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,

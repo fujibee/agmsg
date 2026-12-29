@@ -3,6 +3,7 @@
 // bounded output, a hard timeout plus a kill grace even if the child never
 // closes its inherited pipes.
 
+import { resolveBash } from "../../internal/git-bash.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -75,7 +76,7 @@ export async function runTerminalNudge({
 
   let child;
   try {
-    child = spawnProcess("bash", [scriptPath, team, agent, "--body-file", bodyPath], {
+    child = spawnProcess(resolveBash(), [scriptPath, team, agent, "--body-file", bodyPath], {
       // The seat's own type and project let the script find a pane for a seat with no
       // placement record (see lib/pane-discovery.sh).
       env: { ...env, AGMSG_NUDGE_TYPE: type ?? "", AGMSG_NUDGE_PROJECT: project ?? "", AGMSG_NUDGE_PEERS: peers.join("\n") },

@@ -1,3 +1,4 @@
+import { resolveBash } from "../../../internal/git-bash.mjs";
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -30,7 +31,7 @@ export class Bridge {
     this.violation=this.reservation+'.violations';
   }
   call(command,extra=[]) {
-    const r=spawnSync('bash',[transport,command,this.project,this.team,this.role,this.owner,...extra],{encoding:'utf8'});
+    const r=spawnSync(resolveBash(),[transport,command,this.project,this.team,this.role,this.owner,...extra],{encoding:'utf8'});
     if(r.status!==0) {
       const error=Error(`${command} failed: ${r.stderr.trim()}`);
       if(r.signal==='SIGINT'||r.signal==='SIGTERM')error.code='SIGNAL_TRANSPORT';
@@ -86,7 +87,7 @@ export class Bridge {
   async ack() {
     this.check();this.phase='ACK_PENDING';
     const ids=this.state.batch.messages.map(m=>m.id);
-    const c=spawn('bash',[transport,'ack',this.project,this.team,this.role,this.owner],{stdio:['pipe','pipe','pipe','pipe']});
+    const c=spawn(resolveBash(),[transport,'ack',this.project,this.team,this.role,this.owner],{stdio:['pipe','pipe','pipe','pipe']});
     let err='';c.stderr.on('data',d=>err+=d);c.stdout.resume();c.stdin.on('error',()=>{});c.stdio[3].on('error',()=>{});
     c.stdio[3].end(this.cap+'\n');c.stdin.end(JSON.stringify(ids));
     const [code]=await once(c,'close');if(code!==0) throw Error(`ack failed: ${err}`);

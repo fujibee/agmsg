@@ -48,6 +48,7 @@
 // No secret is on the child's command line, and nothing here reads or logs a
 // capability URL: only team names, states, pids and timestamps are written.
 
+import { resolveBash } from "../internal/git-bash.mjs";
 import { execFileSync, spawn as nodeSpawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -1213,7 +1214,7 @@ export function createSyncSupervisor({
     }
     let child;
     try {
-      child = spawnProcess("bash", [join(scriptsDir, "remote.sh"), "fetch", team, "--bound", String(FETCH_BOUND_S)], {
+      child = spawnProcess(resolveBash(), [join(scriptsDir, "remote.sh"), "fetch", team, "--bound", String(FETCH_BOUND_S)], {
         env: childEnv(team), stdio: ["ignore", fd, fd], windowsHide: true, detached: true,
       });
     } catch (error) {

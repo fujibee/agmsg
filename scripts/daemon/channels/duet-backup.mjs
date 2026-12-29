@@ -10,6 +10,7 @@
 // most once every 10 minutes. A failed backup is logged and tried again at the
 // next interval; it never stops the daemon.
 
+import { resolveBash } from "../../internal/git-bash.mjs";
 import { spawn } from "node:child_process";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -59,7 +60,7 @@ export function runBackup({ scriptPath, installRoot, env = process.env, timeoutM
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawnProcess("bash", [scriptPath, "backup"], {
+      child = spawnProcess(resolveBash(), [scriptPath, "backup"], {
         env: { ...env, SKILL_DIR: installRoot },
         stdio: ["ignore", "ignore", "pipe"],
         windowsHide: true,

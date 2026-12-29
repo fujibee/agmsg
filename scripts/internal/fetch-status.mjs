@@ -12,6 +12,7 @@
 //   run/remote-sync.<team>.cycles.json   written after each successful round trip
 //   teams/<team>/config.json         the binding, to name the server's team
 // The unsent count asks the storage driver, read only.
+import { resolveBash } from "./git-bash.mjs";
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -49,7 +50,7 @@ async function lastRoundTrip(team, root) {
 
 function runAdapter(installRoot, env, args) {
   return new Promise((done, fail) => {
-    execFile("bash", [join(installRoot, "scripts/internal/storage-sync-driver.sh"), ...args],
+    execFile(resolveBash(), [join(installRoot, "scripts/internal/storage-sync-driver.sh"), ...args],
       { env: { ...env, SKILL_DIR: installRoot }, timeout: 15000, maxBuffer: 1 << 20 },
       (error, stdout, stderr) => error ? fail(Object.assign(error, { stderr })) : done(stdout));
   });
