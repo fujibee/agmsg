@@ -2485,7 +2485,7 @@ _keyfile_path() { printf '%s' "$BATS_TEST_TMPDIR/keys/agmsg-keys.json"; }
   [ "$status" -eq 0 ]
   stop_engine
   before="$(cat "$AGMSG_KEY_FILE")"
-  mtime_before="$(stat -f %m "$AGMSG_KEY_FILE" 2>/dev/null || stat -c %Y "$AGMSG_KEY_FILE")"
+  mtime_before="$(stat -c %Y "$AGMSG_KEY_FILE" 2>/dev/null || stat -f %m "$AGMSG_KEY_FILE")"
   sleep 1
   run bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b
   out="$output"
@@ -2494,7 +2494,7 @@ _keyfile_path() { printf '%s' "$BATS_TEST_TMPDIR/keys/agmsg-keys.json"; }
   run bash "$SCRIPTS/inbox.sh" testteam bob
   out="$out$output"
   [ "$(cat "$AGMSG_KEY_FILE")" = "$before" ]
-  [ "$(stat -f %m "$AGMSG_KEY_FILE" 2>/dev/null || stat -c %Y "$AGMSG_KEY_FILE")" = "$mtime_before" ]
+  [ "$(stat -c %Y "$AGMSG_KEY_FILE" 2>/dev/null || stat -f %m "$AGMSG_KEY_FILE")" = "$mtime_before" ]
   lacks "$out" "$(jq -r '.device.age_secret' "$AGMSG_KEY_FILE")"
   lacks "$out" "PRIVATE KEY"
 }

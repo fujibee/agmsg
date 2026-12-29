@@ -1892,11 +1892,38 @@ account_after_connect() {
   [ "$(curl -sS "$ENDPOINT/_test/account-posts" | jq '.posts | length')" -eq 2 ]
 }
 
-@test "account key: a rotation whose first account-key read fails sends nothing, and the next run fetches its bundle, then registers v2" {
-  skip_if_no_age
-  account_after_connect 0 1
+# A rotation the next escrow-sync has to register, set up without a running engine: the connect
+# starts no engine (--sync fetch), the rotation is sent by one explicit round, and the key snapshot
+# is waited for (with a limit) until it holds epoch 2. Only then is the account given its key and
+# the fault armed, so the engine can neither answer the armed fault nor race the rotation.
+account_after_rotation() {
+  local fail_reads="${1:-0}" ids snap i epoch=""
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -eq 0 ]
   run bash "$SCRIPTS/key.sh" rotate testteam
   [ "$status" -eq 0 ]
+  push_once
+  snap="$BATS_TEST_TMPDIR/snapshot.json"
+  for i in $(seq 1 100); do
+    rm -f "$snap"
+    bash "$SCRIPTS/remote-sync.sh" export-age-snapshot --team testteam --out "$snap" >/dev/null 2>&1 || true
+    epoch="$(jq -r '.history[-1].epoch_revision // empty' "$snap" 2>/dev/null || true)"
+    [ "$epoch" = 1 ] && break
+    sleep 0.2
+  done
+  [ "$epoch" = 1 ]
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
+    console.log([a.recipient, d.recipient].join(" "));')"
+  set -- $ids
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":0,\"fail_reads\":$fail_reads}" >/dev/null
+}
+
+@test "account key: a rotation whose first account-key read fails sends nothing, and the next run fetches its bundle, then registers v2" {
+  skip_if_no_age
+  account_after_rotation 1
   run bash "$SCRIPTS/remote.sh" escrow-sync testteam
   [ "$status" -ne 0 ]
   has "$output" "could not tell which form of the team key the server takes"
@@ -1908,9 +1935,7 @@ account_after_connect() {
 
 @test "account key: a rotation whose own-bundle refresh fails says so and still registers when this computer's history is complete" {
   skip_if_no_age
-  account_after_connect 0
-  run bash "$SCRIPTS/key.sh" rotate testteam
-  [ "$status" -eq 0 ]
+  account_after_rotation 0
   curl -sS -X POST "$ENDPOINT/_test/account-bundle-corrupt" -d '{}' >/dev/null
   run bash "$SCRIPTS/remote.sh" escrow-sync testteam
   [ "$status" -eq 0 ]
