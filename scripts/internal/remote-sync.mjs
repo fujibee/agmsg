@@ -671,6 +671,63 @@ export async function keyRotationPending(config) {
   });
 }
 
+// A computer that holds the key chain up to a newer epoch must also have that epoch's
+// change record in its journal, or the epoch is not in force here and nothing may be
+// sealed (see selectWriteProfile). Normally the record arrives with a pull. A computer
+// that STARTED above it (a host, or a snapshot written after the change) never pulls it,
+// so the place is taken from the held chain (effective_from_seq - 1) and CHECKED against
+// the stream: the one message at that place is fetched, opened and compared with the
+// held epoch (number, key id, key fingerprint), then journaled like any pulled record.
+//   - the record does not match: the epoch is not put in force and the cycle ends with a
+//     plain text for the person (the sequence stays in the engine log);
+//   - the place is below the server's retention floor, or the record cannot be opened
+//     here: the held chain alone puts the epoch in force, said in the engine log only;
+//   - the request fails: the error goes up and the next cycle asks again.
+export async function confirmKeyChanges(config, capabilities, dependencies = {}) {
+  if (config.cipher_profile !== "age-v1" || !config.age_v1) return;
+  const chain = ageSnapshotChain(config.age_v1);
+  if (chain.length < 2) return;
+  const requestCall = dependencies.requestCall ?? request;
+  const evaluateCall = dependencies.evaluateCall ?? evaluatePull;
+  const rosterDriverCall = dependencies.rosterDriverCall ?? rosterDriver;
+  const eventCall = dependencies.eventCall ?? event;
+  const activateCall = dependencies.activateKeyRotationsCall ?? activateKeyRotations;
+  const floor = BigInt(capabilities.min_available_seq);
+  const current = BigInt(capabilities.current_seq);
+  let journaledNow = false;
+  for (let index = 1; index < chain.length; index += 1) {
+    const epoch = chain[index].history?.at(-1);
+    if (!epoch) continue;
+    const revision = String(epoch.epoch_revision);
+    const known = (await journalKeyRotations(config)).some((rotation) => String(rotation.epoch) === revision);
+    if (known || (config.age_v1_chain_only ?? []).includes(revision)) continue;
+    const place = BigInt(epoch.effective_from_seq) - 1n;
+    const chainOnly = async (why) => {
+      config.age_v1_chain_only = [...(config.age_v1_chain_only ?? []), revision];
+      await note(eventCall, "key-change.chain-only", { epoch: revision, server_seq: String(place), why });
+    };
+    if (place < 1n || place < floor || place > current) { await chainOnly("record-not-on-server"); continue; }
+    const page = await requestCall(config, `/v1/messages?after=${place - 1n}&limit=1`);
+    const message = page?.messages?.[0];
+    if (!message || BigInt(message.server_seq) !== place) { await chainOnly("record-not-on-server"); continue; }
+    const evaluated = await evaluateCall(config, capabilities, message);
+    if (evaluated.status !== "importable") { await chainOnly(`cannot-open:${evaluated.status}`); continue; }
+    const projection = evaluated.projection;
+    const fingerprint = epoch.recipients?.length === 1 ?
+      createHash("sha256").update(epoch.recipients[0], "utf8").digest("hex") : null;
+    if (projection?.kind !== "key_rotated" || String(projection.epoch) !== revision ||
+        projection.key_id !== epoch.key_id || projection.fingerprint !== fingerprint) {
+      await note(eventCall, "key-change.mismatch", { epoch: revision, server_seq: String(place) });
+      throw new Error(`agmsg: the key change of team '${config.local_team}' does not match on this computer, ` +
+        "so newer messages are not read here. Ask the person who changed the key.");
+    }
+    await rosterDriverCall("apply", config, [{ type: "sync_pull_message", ...message, ...evaluated }]);
+    await activateCall(config);
+    journaledNow = true;
+  }
+  return journaledNow;
+}
+
 export async function activateKeyRotations(config) {
   const rotations = await journalKeyRotations(config);
   if (rotations.length === 0) {
@@ -3351,11 +3408,19 @@ function currentLocalPolicy(config, serverSeq) {
 
 function ageHistory(config) {
   const initial = ageSnapshotChain(config.age_v1)[0]?.history ?? [];
-  return [
-    ...initial,
-    ...(config.age_v1_runtime_history ?? []),
-  ];
+  const runtime = config.age_v1_runtime_history ?? [];
+  // Epochs of the HELD, authority-confirmed chain that this computer could not check
+  // against a change record (the record is gone from the server, or cannot be opened
+  // here) are in force from the chain alone, after the journaled ones. See confirmKeyChanges.
+  const chainOnly = (config.age_v1_chain_only ?? []).map((revision) =>
+    ageSnapshotChain(config.age_v1)[Number(revision)]?.history?.at(-1))
+    .filter((entry) => entry && !runtime.some((known) => known.epoch_revision === entry.epoch_revision));
+  return [...initial, ...runtime, ...chainOnly]
+    .sort((left, right) => BigInt(left.epoch_revision) < BigInt(right.epoch_revision) ? -1 :
+      BigInt(left.epoch_revision) > BigInt(right.epoch_revision) ? 1 : 0);
 }
+
+export function ageHistoryFor(config) { return ageHistory(config); }
 
 // The epoch a roster snapshot AT `sequence` is sealed under: the one
 // effective for the message that would come right after it (effective_from_seq
@@ -4845,6 +4910,10 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // rotation) can change with the local store's own fingerprint never
   // moving at all (#1836 review point 3), so the skip decision below checks
   // both, not the fingerprint alone.
+  // A held key chain that is ahead of the journal is checked against the stream and
+  // journaled before the write key is chosen (see confirmKeyChanges).
+  await (dependencies.confirmKeyChangesCall ?? confirmKeyChanges)(config, capabilities,
+    { requestCall, evaluateCall, rosterDriverCall, eventCall, activateKeyRotationsCall });
   let writeProfile = selectWriteProfile(config, capabilities);
 
   // idle skip (#1836): the push `prepare` (on the order of 90 process

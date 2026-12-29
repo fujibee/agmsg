@@ -11,7 +11,8 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { cycle, evaluatePull, selectWriteProfile } from "../scripts/internal/remote-sync.mjs";
+import { createHash } from "node:crypto";
+import { ageHistoryFor, confirmKeyChanges, cycle, evaluatePull, selectWriteProfile } from "../scripts/internal/remote-sync.mjs";
 import { sealEnvelope } from "../scripts/internal/sync-cipher.mjs";
 
 const manifest = JSON.parse(await readFile(
@@ -207,7 +208,9 @@ for (const kind of ["a new always-on host", "a locked computer that has just bee
       else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
     }
     assert.deepEqual(preparedKeys, ["key-b"], `the message was sealed with ${preparedKeys.join(",")}`);
-    assert.equal(events[0], "GET 0", `first server call was ${events[0]}`);
+    // The change record at its place is looked for first (START), then the read to the server's place.
+    assert.ok(/^GET /.test(events[0]), `first server call was ${events[0]}`);
+    assert.ok(events.indexOf("GET 0") < events.indexOf("POST"), "the read did not come before the post");
     assert.ok(events.includes("POST"));
   });
 }
@@ -324,4 +327,85 @@ test("a2: a newer key that is held but not in force holds the write; once in for
   const ok = selectWriteProfile(read.config, capabilitiesFor(read.config));
   assert.equal(ok.eligible, true);
   assert.equal(ok.key_id, "key-b");
+});
+
+async function useRoot() { process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-")); }
+
+// START: a computer that holds the newer key but started above the change record takes
+// the record in from the server, checked against what it holds, before anything is sent.
+function startDeps(config, { records = {}, floor = "0", fail = false } = {}) {
+  const journaled = [];
+  const events = [];
+  return { journaled, events, deps: {
+    requestCall: async (_c, path) => {
+      if (fail) { const error = new Error("503"); error.status = 503; throw error; }
+      const after = Number(path.match(/after=(\d+)/)[1]);
+      const message = records[after + 1];
+      return { messages: message ? [message] : [], next_after: message ? message.server_seq : String(after), has_more: false };
+    },
+    evaluateCall: async (_c, _caps, message) => message.__evaluated ?? { status: "importable", projection: { kind: "key_rotated" } },
+    rosterDriverCall: async (_op, _c, recordsIn) => { journaled.push(...recordsIn); return []; },
+    activateKeyRotationsCall: async (target) => {
+      if (journaled.length > 0) target.age_v1_runtime_history = [target.age_v1.epoch_snapshots[1].history[1]];
+    },
+    eventCall: async (name, payload) => { events.push([name, payload]); },
+  } };
+}
+
+const startCaps = (config, floor = "0") => ({ ...capabilitiesFor(config, { currentSeq: "9", boundary: "10" }), min_available_seq: floor });
+
+test("START S1: the change record at effective_from_seq - 1 is fetched, checked against the held epoch and journaled, and the epoch is then in force", async () => {
+  await useRoot();
+  const { config, recipientB } = await twoEpochs({ inForce: false });
+  const fingerprint = createHash("sha256").update(recipientB, "utf8").digest("hex");
+  const message = { id: "550e8400-e29b-41d4-a716-446655440404", server_seq: "4", envelope: {},
+    __evaluated: { status: "importable", projection: { kind: "key_rotated", epoch: "1", key_id: "key-b", fingerprint } } };
+  const { journaled, deps } = startDeps(config, { records: { 4: message } });
+  await confirmKeyChanges(config, startCaps(config), deps);
+  assert.equal(journaled.length, 1);
+  assert.equal(journaled[0].server_seq, "4");
+  assert.equal(config.age_v1_runtime_history.at(-1).key_id, "key-b");
+});
+
+test("START S2: a record that does not match the held epoch puts nothing in force and ends with the plain text", async () => {
+  await useRoot();
+  const { config } = await twoEpochs({ inForce: false });
+  const message = { id: "550e8400-e29b-41d4-a716-446655440405", server_seq: "4", envelope: {},
+    __evaluated: { status: "importable", projection: { kind: "key_rotated", epoch: "1", key_id: "key-b", fingerprint: "0".repeat(64) } } };
+  const { journaled, deps } = startDeps(config, { records: { 4: message } });
+  await assert.rejects(confirmKeyChanges(config, startCaps(config), deps), (error) =>
+    error.message === "agmsg: the key change of team 'demo' does not match on this computer, so newer messages are not read here. Ask the person who changed the key." &&
+    !/\d/.test(error.message.replace("'demo'", "")) && error.retryable !== true);
+  assert.equal(journaled.length, 0);
+  assert.deepEqual(config.age_v1_runtime_history, []);
+});
+
+test("START S3: a record below the retention floor is not asked for; the held chain alone puts the epoch in force, said in the engine log only", async () => {
+  await useRoot();
+  const { config } = await twoEpochs({ inForce: false });
+  const { journaled, events, deps } = startDeps(config, { records: {} });
+  await confirmKeyChanges(config, startCaps(config, "6"), deps);
+  assert.equal(journaled.length, 0);
+  assert.ok(events.some(([name]) => name === "key-change.chain-only"));
+  assert.equal(ageHistoryFor(config).at(-1).key_id, "key-b");
+});
+
+test("START S4: a record that cannot be opened here puts the epoch in force from the chain alone, in the engine log only", async () => {
+  await useRoot();
+  const { config } = await twoEpochs({ inForce: false });
+  const message = { id: "550e8400-e29b-41d4-a716-446655440406", server_seq: "4", envelope: {}, __evaluated: { status: "pending_key", reason: "no key" } };
+  const { journaled, events, deps } = startDeps(config, { records: { 4: message } });
+  await confirmKeyChanges(config, startCaps(config), deps);
+  assert.equal(journaled.length, 0);
+  assert.ok(events.some(([name]) => name === "key-change.chain-only"));
+  assert.equal(ageHistoryFor(config).at(-1).key_id, "key-b");
+});
+
+test("START S5: a failing request is retried by the next cycle, nothing is put in force", async () => {
+  await useRoot();
+  const { config } = await twoEpochs({ inForce: false });
+  const { journaled, deps } = startDeps(config, { fail: true });
+  await assert.rejects(confirmKeyChanges(config, startCaps(config), deps), (error) => error.status === 503);
+  assert.equal(journaled.length, 0);
+  assert.deepEqual(config.age_v1_runtime_history, []);
 });
