@@ -39,15 +39,17 @@ export async function migrate(pool: Pool): Promise<void> {
   }
 }
 
-export type ReadRangesUnion = { members_rewritten: number; ranges_written: number };
+export type ReadRangesUnion = { members_rewritten: number; ranges_written: number; duration_ms: number };
 
 // The union in migrations/015 reports what it did in one NOTICE.
 function collectUnionNotice(client: PoolClient) {
   let found: ReadRangesUnion | null = null;
   const listener = (notice: { message?: string | undefined }) => {
-    const match = /^agmsg-read-ranges-union members_rewritten=(\d+) ranges_written=(\d+)$/u
+    const match = /^agmsg-read-ranges-union members_rewritten=(\d+) ranges_written=(\d+) duration_ms=(\d+)$/u
       .exec(notice.message ?? "");
-    if (match) found = { members_rewritten: Number(match[1]), ranges_written: Number(match[2]) };
+    if (match) {
+      found = { members_rewritten: Number(match[1]), ranges_written: Number(match[2]), duration_ms: Number(match[3]) };
+    }
   };
   client.on("notice", listener);
   return {

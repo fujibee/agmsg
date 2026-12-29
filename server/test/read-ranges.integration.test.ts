@@ -321,6 +321,8 @@ describeDatabase("read state as covered ranges", () => {
     await ranges({ updates: [{ member_id: alice, ranges: [["0", "1"], ["3", "4"], ["6", "8"]] }] });
     // An older image's retention raises the floor without touching read_ranges.
     await pool.query("UPDATE teams SET min_available_seq=5 WHERE team_id=$1", [teamId]);
+    // That retention also raised the old table's frontier for alice.
+    await pool.query("INSERT INTO read_frontiers(team_id, member_id, server_seq) VALUES ($1, $2, 5)", [teamId, alice]);
     const answer = (await ranges({ updates: [] })).json().items.filter((i: { member_id: string }) => i.member_id === alice);
     expect(answer).toEqual([{ member_id: alice, lo: "0", hi: "8" }]);
     await migrate(pool);
@@ -361,6 +363,28 @@ describeDatabase("read state as covered ranges", () => {
     expect(await stored(bob)).toEqual([["0", "6"]]);
   });
 
+  it("takes no lock and writes nothing when the old tables are empty, and still logs its line", async () => {
+    await ranges({ updates: [{ member_id: bob, ranges: [["0", "3"]] }] });
+    const blocker = await pool.connect();
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT 1 FROM teams WHERE team_id=$1 FOR UPDATE", [teamId]);
+      // A union that wanted the teams lock would wait for this transaction.
+      const lines: string[] = [];
+      const original = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; }) as typeof process.stderr.write;
+      try {
+        await reunionReadRanges(pool);
+      } finally {
+        process.stderr.write = original;
+      }
+      expect(lines.some((line) => line.includes('"members_rewritten":0'))).toBe(true);
+      await blocker.query("COMMIT");
+    } finally {
+      blocker.release();
+    }
+  });
+
   it("logs one line with counts for each union run", async () => {
     const lines: string[] = [];
     const original = process.stderr.write.bind(process.stderr);
@@ -378,7 +402,8 @@ describeDatabase("read state as covered ranges", () => {
     const unions = lines.filter((line) => line.includes('"read-ranges.union"')).map((line) => JSON.parse(line));
     expect(unions).toHaveLength(2);
     expect(unions[0]).toMatchObject({ when: "start", members_rewritten: 1 });
-    expect(unions[1]).toEqual({ event: "read-ranges.union", when: "later", members_rewritten: 0, ranges_written: 0 });
+    expect(unions[1]).toMatchObject({ event: "read-ranges.union", when: "later", members_rewritten: 0, ranges_written: 0 });
+    for (const union of unions) expect(Number.isSafeInteger(union.duration_ms)).toBe(true);
     expect(lines.join("\n")).not.toContain(alice);
   });
 

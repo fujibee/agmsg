@@ -498,8 +498,10 @@ older process can still write the old tables after the new one's union
 commits; the new server runs the same union again 2 and 10 minutes after it
 starts, and reads written later than that come in at the next start, so a
 deploy that keeps an older process serving longer restarts the new one once
-the older is gone. Each run logs one line with counts only
-(`read-ranges.union`, members rewritten and ranges written). That union keeps every fact even when a member ends
+the older is gone. The union runs only while the old tables hold rows, so a
+server that never had them takes no lock for it. Each run logs one line with
+counts only (`read-ranges.union`: members rewritten, ranges written, and its
+duration in milliseconds). That union keeps every fact even when a member ends
 above the limit; such a member then accepts only updates that do not raise its
 count. Read marks the new server stored only in `read_ranges` are not seen by an old
 image rolled back onto the database, so they may show unread until the new

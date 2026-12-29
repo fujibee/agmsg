@@ -17,9 +17,11 @@ DO $$
 DECLARE
   members_rewritten bigint := 0;
   ranges_written bigint := 0;
+  started timestamptz := clock_timestamp();
 BEGIN
-  IF EXISTS (SELECT 1 FROM read_frontiers) OR EXISTS (SELECT 1 FROM read_exact)
-     OR EXISTS (SELECT 1 FROM read_ranges) THEN
+  -- A server that never had old read rows (a new install) takes no lock here.
+  -- A floor raised since the ranges were written is folded in by the answer.
+  IF EXISTS (SELECT 1 FROM read_frontiers) OR EXISTS (SELECT 1 FROM read_exact) THEN
     -- Another server process may already serve this database (a rolling
     -- start, or the later runs in db.ts). Its writers take the team row FOR
     -- UPDATE and then read a member's ranges FOR UPDATE before they rewrite
@@ -87,7 +89,8 @@ BEGIN
     SELECT count(*) INTO members_rewritten FROM read_ranges_changed;
   END IF;
   -- One line per run, counts only, read by db.ts and logged.
-  RAISE NOTICE 'agmsg-read-ranges-union members_rewritten=% ranges_written=%',
-    members_rewritten, ranges_written;
+  RAISE NOTICE 'agmsg-read-ranges-union members_rewritten=% ranges_written=% duration_ms=%',
+    members_rewritten, ranges_written,
+    floor(extract(epoch FROM clock_timestamp() - started) * 1000)::bigint;
 END
 $$;
