@@ -3492,8 +3492,26 @@ storage_sync_apply_read_ranges() {
       SELECT agent FROM sync_read_members WHERE $b AND active=1);
     COMMIT;
     SELECT json_object('type','sync_read_ranges_apply_result',
+      'fingerprint',json_array((SELECT generation FROM sync_store_metadata WHERE singleton=1),
+        COALESCE((SELECT n FROM sync_read_dirty WHERE local_team='$tl'),0)),
       'min_available_seq',(SELECT f FROM rr_page),
       'member_count',(SELECT COUNT(*) FROM sync_read_members WHERE $b AND active=1),
       'range_count',(SELECT COUNT(*) FROM sync_read_ranges WHERE $b));" 2>/dev/null ||
     { _sqlite_sync_why; return 13; }
+}
+
+# read-ranges-fingerprint: one line that changes whenever read-ranges-prepare could give a different
+# answer for the same context: the store generation and the read-state change counter, which the
+# triggers above raise on every write to what the compute reads (quarantine rows, mappings, read
+# events, read cursors, the pulled tip, member rows). One query, no write. The engine keeps it in
+# memory and skips the compute while it and the context stay the same; read-ranges-apply returns the
+# same value after its own writes.
+storage_sync_read_ranges_fingerprint() {
+  local team="$1" server="$2" remote="$3" protocol="$4" tl
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  _sqlite_sync_schema "$team" || return $?
+  tl="$(_sqlite_lit "$team")"
+  _sqlite_data "$team" "SELECT json_object('type','sync_read_ranges_fingerprint','fingerprint',
+    json_array((SELECT generation FROM sync_store_metadata WHERE singleton=1),
+      COALESCE((SELECT n FROM sync_read_dirty WHERE local_team='$tl'),0)));"
 }

@@ -37,17 +37,21 @@ const capabilitiesWith = (features) => ({
 // A harness that records every driver operation and request. `pages` are the server's answers to
 // the ranges route, in order.
 function harness({ features = ["read-state-ranges"], driverCaps = ["stage1-sync", "stage2-read-state", "read-ranges"],
-  prepared, pages = [], failOnRequest = null } = {}) {
+  prepared, pages = [], failOnRequest = null, fingerprints = null } = {}) {
   const log = { driver: [], requests: [], events: [], paused: [] };
   let pageIndex = 0;
+  // the store fingerprint: a fixed value unless a test moves it
+  const store = { fingerprint: fingerprints ?? ["gen", 1] };
   return {
-    log,
+    log, store,
     deps: {
       driverCall: async (operation, _config, input) => {
         log.driver.push([operation, input]);
         if (operation === "capabilities") return [{ type: "sync_driver_capabilities", capabilities: driverCaps }];
+        if (operation === "read-ranges-fingerprint") return [{ type: "sync_read_ranges_fingerprint", fingerprint: store.fingerprint }];
         if (operation === "read-ranges-prepare") return prepared;
-        if (operation === "read-ranges-apply") return [{ type: "sync_read_ranges_apply_result", member_count: 2 }];
+        if (operation === "read-ranges-apply") return [{ type: "sync_read_ranges_apply_result", member_count: 2,
+          fingerprint: store.fingerprint }];
         if (operation === "read-prepare") return members.map((member) => ({
           type: "sync_read_frontier", member_id: member.member_id, server_seq: "0" }));
         if (operation === "read-apply") return [{ type: "sync_read_apply_result" }];
@@ -71,6 +75,7 @@ function harness({ features = ["read-state-ranges"], driverCaps = ["stage1-sync"
       rosterSequencesCall: async () => [],
       rosterNoticeMemo: new Map(),
       readPausedMemo: new Map(),
+      readRangesMemo: new Map(),
       recordReadPausedCall: async (_team, paused, memo) => {
         log.paused.push(paused);
         memo.set(config.local_team, { key: JSON.stringify(paused), paused });
@@ -92,12 +97,12 @@ test("a server with read-state-ranges and a driver that can work ranges out use 
   });
   await readStateCycle(config, 100, h.deps);
   assert.deepEqual(h.log.driver.map(([operation]) => operation),
-    ["capabilities", "read-ranges-prepare", "read-ranges-apply"]);
-  assert.equal(h.log.driver[1][1][0].type, "sync_read_context");
+    ["capabilities", "read-ranges-fingerprint", "read-ranges-prepare", "read-ranges-apply"]);
+  assert.equal(h.log.driver[2][1][0].type, "sync_read_context");
   assert.deepEqual(h.log.requests, [["/v1/read-state/ranges", {
     updates: [{ member_id: A, ranges: [["0", "3"], ["5", "9"]] }, { member_id: B, ranges: [["0", "9"]] }],
     page_after: null, page_limit: 100 }]]);
-  assert.deepEqual(h.log.driver[2][1], [{ type: "sync_read_ranges_page", min_available_seq: "0",
+  assert.deepEqual(h.log.driver[3][1], [{ type: "sync_read_ranges_page", min_available_seq: "0",
     current_seq: "9", items: [{ member_id: A, lo: "0", hi: "3" }, { member_id: A, lo: "5", hi: "9" },
       { member_id: B, lo: "0", hi: "9" }] }]);
   assert.deepEqual(h.log.paused, [[]]);
@@ -201,4 +206,35 @@ test("answer pages are checked: order, the next key, bounds and shape", () => {
   // a page after a key must continue past it
   assert.throws(() => validateReadRangesPage(config, page([{ member_id: A, lo: "5", hi: "9" }]), 5,
     { member_id: A, lo: "5" }), /order/u);
+});
+
+test("an idle cycle skips the compute and the apply but still asks the server; any change brings them back", async () => {
+  const answer = () => page([{ member_id: A, lo: "0", hi: "9" }, { member_id: B, lo: "0", hi: "9" }]);
+  const h = harness({ prepared: [ranges(A, [["0", "9"]]), ranges(B, [["0", "9"]])],
+    pages: [answer(), answer(), answer(), page([{ member_id: A, lo: "0", hi: "9" }, { member_id: B, lo: "0", hi: "8" }]), answer(), answer()] });
+  const ops = () => h.log.driver.splice(0).map(([operation]) => operation).filter((op) => op !== "capabilities");
+  await readStateCycle(config, 100, h.deps);
+  assert.deepEqual(ops(), ["read-ranges-fingerprint", "read-ranges-prepare", "read-ranges-apply"]);
+  // nothing moved: one fingerprint, the request, no compute, no apply
+  await readStateCycle(config, 100, h.deps);
+  assert.deepEqual(ops(), ["read-ranges-fingerprint"]);
+  assert.equal(h.log.requests.length, 2);
+  // the store moved: compute and apply again
+  h.store.fingerprint = ["gen", 2];
+  await readStateCycle(config, 100, h.deps);
+  assert.deepEqual(ops(), ["read-ranges-fingerprint", "read-ranges-prepare", "read-ranges-apply"]);
+  // the server's answer changed (another machine's reads): apply, no compute
+  await readStateCycle(config, 100, h.deps);
+  assert.deepEqual(ops(), ["read-ranges-fingerprint", "read-ranges-apply"]);
+  // an apply that failed leaves nothing to skip on: the next cycle applies
+  const failing = h.deps.driverCall;
+  h.deps.driverCall = async (operation, ...rest) => {
+    if (operation === "read-ranges-apply") throw new Error("store busy");
+    return failing(operation, ...rest);
+  };
+  await assert.rejects(readStateCycle(config, 100, h.deps), /store busy/u);
+  h.deps.driverCall = failing;
+  h.log.driver.length = 0;
+  await readStateCycle(config, 100, h.deps);
+  assert.deepEqual(ops(), ["read-ranges-fingerprint", "read-ranges-apply"]);
 });

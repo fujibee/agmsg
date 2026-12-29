@@ -301,3 +301,21 @@ _random_histories() {   # <seed>...
     [ "$(_db "SELECT (SELECT group_concat(member_id||lo||hi) FROM sync_read_ranges)||'|'||(SELECT COUNT(*) FROM events WHERE type='message_read');")" = "$snap" ]
   done
 }
+
+@test "read ranges fingerprint: moves with a read, a pull and the apply's own writes, not with a compute; the apply returns it" {
+  _basic_stream
+  _ranges 8 8 >/dev/null
+  local f0 f1 f2 f3
+  f0=$(storage_sync_read_ranges_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1 | jq -c .fingerprint)
+  _ranges 8 8 >/dev/null
+  [ "$(storage_sync_read_ranges_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1 | jq -c .fingerprint)" = "$f0" ]
+  _read_first bob 1
+  f1=$(storage_sync_read_ranges_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1 | jq -c .fingerprint)
+  [ "$f1" != "$f0" ]
+  { _rec 9 bob importable; printf '{"type":"sync_pull_cursor","next_after":"9"}\n'; } | _pull
+  f2=$(storage_sync_read_ranges_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1 | jq -c .fingerprint)
+  [ "$f2" != "$f1" ]
+  f3=$(_page 0 9 "$M_BOB" 0 9 | _apply | jq -c .fingerprint)
+  [ "$f3" != "$f2" ]
+  [ "$(storage_sync_read_ranges_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1 | jq -c .fingerprint)" = "$f3" ]
+}

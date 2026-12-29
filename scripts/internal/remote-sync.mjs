@@ -3633,6 +3633,7 @@ export function readStateUpdateBatches(members, records) {
 // is stored to clear, and both go out by themselves once the member reads the messages between.
 const READ_RANGES_BYTE_BUDGET = 1024 * 1024;
 const READ_RANGES_PER_MEMBER = 4097;
+const readRangesMemo = new Map();
 
 export function readRangesUpdates(members, records) {
   const memberIds = new Set(members.map((member) => member.member_id));
@@ -3727,10 +3728,29 @@ export function validateReadRangesPage(config, value, pageLimit, pageAfter = nul
 async function readRangesExchange(config, context) {
   const { capabilities, readMembers, readMemberIds, askUnlisted, localAgents, rosterSeqs,
     limit, driverCall, requestCall, eventCall, dependencies } = context;
-  const prepared = await driverCall("read-ranges-prepare", config, [{ type: "sync_read_context",
+  // The idle-cycle skip, kept in memory only (a restarted engine computes once). The compute is
+  // skipped while the store fingerprint and the context are what they were for the stored answer;
+  // the request still goes out, since other machines' reads arrive only through it. An apply is
+  // skipped while its page is the one applied before and the store has not moved since that apply.
+  const memoMap = dependencies.readRangesMemo ?? readRangesMemo;
+  const memoKey = `${config.local_team}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`;
+  const memo = memoMap.get(memoKey) ?? { prepKey: null, prepared: null, applyFingerprint: null, pages: [] };
+  memoMap.set(memoKey, memo);
+  const fingerprintRecord = (await driverCall("read-ranges-fingerprint", config, []))[0];
+  const fingerprint = JSON.stringify(fingerprintRecord?.fingerprint ?? null);
+  const readContext = { type: "sync_read_context",
     min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
-    members: readMembers, local_agents: localAgents, roster_seqs: rosterSeqs }]);
+    members: readMembers, local_agents: localAgents, roster_seqs: rosterSeqs };
+  const prepKey = fingerprintRecord?.fingerprint ? JSON.stringify([fingerprint, readContext]) : null;
+  let prepared;
+  if (prepKey !== null && memo.prepKey === prepKey) {
+    prepared = memo.prepared;
+  } else {
+    prepared = await driverCall("read-ranges-prepare", config, [readContext]);
+    memo.prepKey = null;
+  }
   const { updates, clipped } = readRangesUpdates(readMembers, prepared);
+  memo.prepKey = prepKey; memo.prepared = prepared;
   const pageLimit = Math.min(limit, 1000);
   const body = (batch, pageAfter, pageSize) => JSON.stringify(askUnlisted
     ? { updates: batch, page_after: pageAfter, page_limit: pageSize, include_unlisted_members: true }
@@ -3757,11 +3777,22 @@ async function readRangesExchange(config, context) {
     if (pageCount > maxPages) throw new Error("read-ranges pagination exceeded the bounded stream size");
     const items = page.items.filter((item) => readMemberIds.has(item.member_id))
       .map(({ member_id, lo, hi }) => ({ member_id, lo, hi }));
-    const applied = await driverCall("read-ranges-apply", config, [{ type: "sync_read_ranges_page",
-      min_available_seq: page.min_available_seq, current_seq: page.current_seq, items }]);
-    await eventCall("read-state.applied", { page: pageCount, item_count: page.items.length,
-      result: applied[0] ?? null });
-    if (!page.has_more) break;
+    const record = { type: "sync_read_ranges_page",
+      min_available_seq: page.min_available_seq, current_seq: page.current_seq, items };
+    const pageKey = JSON.stringify(record);
+    const storeNow = memo.applyFingerprint === null ? null : fingerprint;
+    if (storeNow !== null && storeNow === memo.applyFingerprint && memo.pages[pageCount - 1] === pageKey) {
+      await eventCall("read-state.applied", { page: pageCount, item_count: page.items.length,
+        result: null, unchanged: true });
+    } else {
+      memo.applyFingerprint = null;
+      const applied = await driverCall("read-ranges-apply", config, [record]);
+      memo.pages[pageCount - 1] = pageKey;
+      memo.applyFingerprint = applied[0]?.fingerprint ? JSON.stringify(applied[0].fingerprint) : null;
+      await eventCall("read-state.applied", { page: pageCount, item_count: page.items.length,
+        result: applied[0] ?? null });
+    }
+    if (!page.has_more) { memo.pages.length = pageCount; break; }
     pageAfter = page.next_page_after;
   }
   // Said where `status` looks, and in the log once per change.
@@ -3773,14 +3804,14 @@ async function readRangesExchange(config, context) {
       .map((entry) => ({ member_id: entry.member_id, agent: names.get(entry.member_id),
         reason: "clipped", above: entry.above })),
   ].sort((left, right) => (left.member_id < right.member_id ? -1 : 1));
-  const memo = dependencies.readPausedMemo ?? readPausedLogged;
-  const before = new Set((memo.get(config.local_team)?.paused ?? []).map((entry) => `${entry.member_id}:${entry.reason}`));
+  const pausedMemo = dependencies.readPausedMemo ?? readPausedLogged;
+  const before = new Set((pausedMemo.get(config.local_team)?.paused ?? []).map((entry) => `${entry.member_id}:${entry.reason}`));
   for (const entry of waiting) {
     if (!before.has(`${entry.member_id}:${entry.reason}`)) {
       await eventCall(entry.reason === "deferred" ? "read-state.deferred" : "read-state.clipped", entry);
     }
   }
-  await (dependencies.recordReadPausedCall ?? recordReadPaused)(config.local_team, waiting, memo, eventCall);
+  await (dependencies.recordReadPausedCall ?? recordReadPaused)(config.local_team, waiting, pausedMemo, eventCall);
 }
 
 export function stage2ReadStateSupported(records) {
