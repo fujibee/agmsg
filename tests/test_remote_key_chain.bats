@@ -227,3 +227,20 @@ connects_with_whole_chain() {
   has "$output" "so sync was not started. Run the same command on a computer that holds the whole key history."
   lacks "$output" "Connected:"
 }
+
+@test "chain: when the private working directory cannot be made nothing is written or deleted outside it, and the stop is stated" {
+  skip_if_no_age
+  epoch_team 2
+  local real stub cwd
+  real="$(command -v mktemp)"
+  stub="$BATS_TEST_TMPDIR/stubbin"; mkdir -p "$stub"
+  printf '#!/bin/sh\ncase "$*" in *agmsg-age-chain*) exit 1 ;; esac\nexec %s "$@"\n' "$real" > "$stub/mktemp"
+  chmod +x "$stub/mktemp"
+  cwd="$BATS_TEST_TMPDIR/cwd"; mkdir -p "$cwd"
+  start_mock MOCK_FEATURES="$PLAIN_FEATURES"
+  run env PATH="$stub:$PATH" bash -c "cd '$cwd' && bash '$SCRIPTS/remote.sh' connect --endpoint '$ENDPOINT' --e2ee testteam"
+  [ "$status" -ne 0 ]
+  has "$output" "Could not make a private working directory for the key history of team 'testteam'"
+  [ -z "$(ls -A "$cwd")" ]
+  stop_engine testteam
+}
