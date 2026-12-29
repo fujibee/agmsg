@@ -862,12 +862,14 @@ path_without_age() {
 
 @test "escrow device key: concurrent first creations end with one key on disk and the same public key for all" {
   skip_if_no_age
-  local i dir="$BATS_TEST_TMPDIR/install"
+  local i pid pids=() dir="$BATS_TEST_TMPDIR/install"
   mkdir -p "$dir"
   for i in 1 2 3 4 5 6 7 8; do
     ( AGMSG_INSTALL_DIR="$dir" node "$SCRIPTS/internal/device-token.mjs" keys > "$BATS_TEST_TMPDIR/r$i" 2>/dev/null ) 3>&- &
+    pids+=("$!")
   done
-  wait
+  # A bare wait also waits for Bats' own per-test timeout watchdog.
+  for pid in "${pids[@]}"; do wait "$pid"; done
   [ "$(cat "$BATS_TEST_TMPDIR"/r? | sort -u | wc -l | tr -d ' ')" = 1 ]
   [ "$(jq -r '.device_recipient' "$BATS_TEST_TMPDIR/r1")" = "$(age-keygen -y "$dir/run/device/age.key")" ]
   [ "$(find "$dir/run/device" -maxdepth 1 -name '*.key' | wc -l | tr -d ' ')" = 2 ]
