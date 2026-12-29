@@ -179,6 +179,44 @@ _fix_locator_of_proof() {   # <canonical-ref>
   agmsg_terminal_ref_qualify "$1"
 }
 
+# Is this shell a Codex session whose own thread is the one <team>/<agent>
+# recorded? CODEX_THREAD_ID is the session's own thread (the CLI sets it), the
+# role-session record is what the seat's own actas wrote. Both must name the
+# same thread; a seat recorded on another thread (or none) is not this session.
+_fix_codex_seat_is_this_thread() {   # <team> <agent>
+  local rec
+  [ -n "${CODEX_THREAD_ID:-}" ] || return 1
+  rec="$(agmsg_role_session_uuid "$1" "$2" 2>/dev/null)" || return 1
+  [ -n "$rec" ] && [ "$rec" = "$CODEX_THREAD_ID" ]
+}
+
+# The Codex seat this session is, when it holds no actas lock: exactly one
+# registered Codex seat of this project whose recorded thread is this session's
+# thread, and this session's own pane is established (not "unknown"). Prints the
+# same `ok\t<team>\t<agent>\t<owner>` line _fix_seats_of does; nothing and rc 1
+# otherwise, with the first miss named on stdout for the caller to report.
+_fix_codex_seat_by_thread() {
+  local env pairs team agent n=0 ft="" fa="" owner
+  [ -n "${CODEX_THREAD_ID:-}" ] || { printf 'codex_thread_id_not_set\n'; return 1; }
+  env="$(agmsg_terminal_self_env 2>/dev/null)"
+  case "$env" in
+    '') printf 'no_candidate_in_env\n'; return 1 ;;
+    unknown:*) printf '%s\n' "${env#unknown:}"; return 1 ;;
+  esac
+  pairs="$("$SKILL_DIR/scripts/identities.sh" "$PWD" codex 2>/dev/null || true)"
+  [ -n "$pairs" ] || { printf 'no_registered_codex_seat_for_project\n'; return 1; }
+  while IFS=$'\t' read -r team agent; do
+    [ -n "$team" ] && [ -n "$agent" ] || continue
+    _fix_codex_seat_is_this_thread "$team" "$agent" || continue
+    n=$((n + 1)); ft="$team"; fa="$agent"
+  done <<< "$pairs"
+  [ "$n" -ge 1 ] || { printf 'no_codex_seat_recorded_on_this_thread\n'; return 1; }
+  [ "$n" -eq 1 ] || { printf 'several_codex_seats_recorded_on_this_thread\n'; return 1; }
+  owner="$(agmsg_normalize_instance_id "$CODEX_THREAD_ID" codex 2>/dev/null)"
+  [ -n "$owner" ] || { printf 'owner_token_unresolvable\n'; return 1; }
+  printf 'ok\t%s\t%s\t%s\n' "$ft" "$fa" "$owner"
+}
+
 # Prove one seat's location. Prints "<state>\t<payload>\t<via>"; rc as the proof's.
 _fix_locate() {   # <team> <agent> <owner>
   local team="$1" agent="$2" owner="$3" env kind cand out rc=0 st
@@ -196,11 +234,20 @@ _fix_locate() {   # <team> <agent> <owner>
       agmsg_terminal_load "$kind" 2>/dev/null || true
       out="$(agmsg_self_proof "$team" "$agent" "$cand")" || rc=$?
       st="${out%%$'\t'*}"
+      # A Codex seat holds no actas lock (its actas records the role and the
+      # pane but never claims a lock), so the lock-owner proof above has nothing
+      # to start from. Its pane is proved the way its actas proves it: thread ->
+      # the one TUI that holds it -> that TUI's own terminal (codex-own-pane.sh).
+      # Only when this session's thread is this seat's recorded thread, and the
+      # environment answer above is a pane rather than "unknown".
+      if [ "$rc" -ne 0 ] && _fix_codex_seat_is_this_thread "$team" "$agent"; then
+        out="proved"$'\t'"$kind:$cand"; rc=0; st=proved; _FIX_VIA=own_pane
+      fi
       if [ "$rc" -eq 0 ] && [ "$st" = proved ]; then
         local qualified proof_ref
         proof_ref="${out#*$'\t'}"
         if qualified="$(_fix_locator_of_proof "$proof_ref")"; then
-          printf 'proved\t%s\tproof\n' "$qualified"
+          printf 'proved\t%s\t%s\n' "$qualified" "${_FIX_VIA:-proof}"
           return 0
         fi
         printf 'undetermined\tterminal_instance_unresolved\tproof\n'
@@ -494,8 +541,23 @@ agmsg_fix_run() {
       return 2
     else
       reassign_reason="$reassign_line"
-      echo "fix none:no_seat_for_this_session reason=${reassign_reason:-not_a_codex_seat}" >&2
-      return 1
+      # No lock and nothing stranded by /clear: a Codex seat that never claimed a
+      # lock (its actas does not) is still this session when its own recorded
+      # thread is this session's thread. Anything short of that writes nothing.
+      local _cs_rc=0 _cs_line
+      set +e
+      _cs_line="$(_fix_codex_seat_by_thread)"
+      _cs_rc=$?
+      [ "$_rl_restore_e" = 1 ] && set -e
+      if [ "$_cs_rc" -eq 0 ]; then
+        seats="$_cs_line"
+      else
+        # The reassign path's answer for a lockless seat is only "no lock to
+        # prove from"; the thread finder's miss says what actually stopped it.
+        [ "$reassign_reason" = no_proved_codex_seat_in_this_pane ] && [ -n "$_cs_line" ] && reassign_reason="$_cs_line"
+        echo "fix none:no_seat_for_this_session reason=${reassign_reason:-not_a_codex_seat}" >&2
+        return 1
+      fi
     fi
   fi
   while IFS=$'\t' read -r status a b c; do
