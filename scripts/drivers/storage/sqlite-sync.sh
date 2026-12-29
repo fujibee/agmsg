@@ -2280,9 +2280,15 @@ storage_sync_reprocess() {
   # the receiver itself failed to understand (#1284) -- a newer parser can
   # revisit those; authentication_failed, corrupt_state and policy_violation
   # cannot be fixed by a parser, and pending_key stays on the unlock path.
-  local status_sql
+  # A row refused because its key is OLDER than the one in force at its place is
+  # final: no key will make it readable here, so it is not a candidate and does
+  # not count as blocking. A row whose epoch is merely NOT IN FORCE here yet, and a
+  # row stored before the two reasons were told apart, stay candidates; the
+  # re-evaluation reprocess does gives the old ones their reason by comparing epochs.
+  local status_sql final_sql=""
   case "$scope" in
-    '') status_sql="'unsupported_cipher','pending_key','authentication_failed','malformed','policy_violation'" ;;
+    '') status_sql="'unsupported_cipher','pending_key','authentication_failed','malformed','policy_violation'"
+        final_sql="AND NOT (status='policy_violation' AND COALESCE(reason,'')='key-older-than-in-force')" ;;
     malformed) status_sql="'malformed'" ;;
     *) _sqlite_sync_why; return 13 ;;
   esac
@@ -2313,6 +2319,7 @@ storage_sync_reprocess() {
          AND remote_team_id='$remote' AND protocol_version=$protocol
          AND driver_generation='$generation'
          AND status IN ($status_sql)
+         $final_sql
          $after_sql
        ORDER BY CAST(server_seq AS INTEGER),wire_id LIMIT $((limit + 1))
     ), output AS (

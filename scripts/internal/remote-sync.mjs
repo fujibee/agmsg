@@ -3383,6 +3383,14 @@ function currentAgeEpoch(config, serverSeq) {
     BigInt(entry.epoch_revision) > BigInt(best.epoch_revision) ? entry : best);
 }
 
+// Two different refusals share the status `policy_violation` and used to share
+// one text. They are not the same: a message sealed with a key OLDER than the one
+// in force at its place is final (nothing will make it readable here), while one
+// whose epoch is NOT IN FORCE here yet can still open once the key change is read.
+// The reason is stored with the row, and the reprocess query tells them apart.
+export const REFUSAL_KEY_OLDER_THAN_IN_FORCE = "key-older-than-in-force";
+export const REFUSAL_EPOCH_NOT_IN_FORCE = "epoch-not-in-force";
+
 export async function evaluatePull(config, capabilities, message) {
   sequence(message.server_seq, "message server_seq");
   if (!UUID_V4.test(message.id) || !TIMESTAMP.test(message.server_received_at) || typeof message.envelope !== "object") {
@@ -3413,7 +3421,7 @@ export async function evaluatePull(config, capabilities, message) {
     }
     effectiveEpoch = currentAgeEpoch(config, message.server_seq);
     if (!effectiveEpoch) {
-      return { status: "policy_violation", reason: "envelope key_id violates effective epoch",
+      return { status: "policy_violation", reason: REFUSAL_EPOCH_NOT_IN_FORCE,
         policy_revision: serverPolicy.policy_revision,
         local_security_revision: localPolicy.local_security_revision };
     }
@@ -3422,7 +3430,7 @@ export async function evaluatePull(config, capabilities, message) {
       BigInt(sequence(entry.effective_from_seq, "age epoch effective_from_seq")) <=
         BigInt(message.server_seq));
     if (!openedEpoch) {
-      return { status: "policy_violation", reason: "envelope key_id violates effective epoch",
+      return { status: "policy_violation", reason: REFUSAL_EPOCH_NOT_IN_FORCE,
         policy_revision: serverPolicy.policy_revision,
         local_security_revision: localPolicy.local_security_revision };
     }
@@ -3443,7 +3451,7 @@ export async function evaluatePull(config, capabilities, message) {
         BigInt(openedEpoch.epoch_revision) + 1n ===
           BigInt(effectiveEpoch.epoch_revision);
       if (!announced) {
-        return { status: "policy_violation", reason: "envelope key_id violates effective epoch",
+        return { status: "policy_violation", reason: REFUSAL_KEY_OLDER_THAN_IN_FORCE,
           policy_revision: serverPolicy.policy_revision,
           local_security_revision: localPolicy.local_security_revision };
       }
@@ -3549,6 +3557,21 @@ export function selectWriteProfile(config, value) {
     if (!epoch || !Array.isArray(epoch.recipients)) {
       return { eligible: false, reason: "age-epoch-unavailable", profile };
     }
+    // Holding a newer key is not the same as having it in force: the epoch in
+    // force comes from the key changes this computer has READ. A computer whose
+    // held, authority-confirmed chain names an epoch above the one in force has
+    // not read that change yet, and anything sealed now would use the old key at a
+    // place after the change, where every computer refuses it. Nothing is sealed
+    // until the change is read. Only the confirmed chain counts: a key this
+    // computer staged itself, whose announcement lost, is not in the chain and
+    // holds nothing (it stays under keyRotationPending).
+    const held = ageSnapshotChain(config.age_v1)
+      .map((ageSnapshot) => ageSnapshot?.history?.at(-1)?.epoch_revision)
+      .filter((revision) => revision !== undefined)
+      .reduce((best, revision) => BigInt(revision) > best ? BigInt(revision) : best, -1n);
+    const inForce = ageHistory(config)
+      .reduce((best, entry) => BigInt(entry.epoch_revision) > best ? BigInt(entry.epoch_revision) : best, -1n);
+    if (held > inForce) return { eligible: false, reason: "key-change-unread", profile };
     return { eligible: true, profile, key_id: epoch.key_id, recipients: epoch.recipients };
   }
   return { eligible: false, reason: "cipher-profile-unsupported", profile };
@@ -4707,6 +4730,14 @@ async function postCandidates(config, candidates, requestCall, eventCall) {
 // again only by a real `prepare`, so one runs at least this often.
 export const IDLE_SAFETY_NET_MS = 60000;
 
+// The cursor each team reached at the end of its last cycle, for the read before
+// sealing. In memory only: a process that starts knows nothing and asks the store.
+// Memory is only ever a shortcut: it can make the read before sealing happen, never
+// make it skip a read the store needs. It carries the driver generation, and the
+// prepare that follows checks both it and the cursor against what the store says
+// (see "the store moved" below).
+const cursorMemory = new Map();
+
 export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = null, watchPaths = null,
   skips = newSkipState() }, dependencies = {}) {
   const healthCall = dependencies.healthCall ?? health;
@@ -4728,6 +4759,82 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // SAME `dependencies` object runLoop forwards to this function unchanged.
   const clockCall = dependencies.clockCall ?? Date.now;
 
+  // The pull loop, usable twice per cycle: before anything is sealed (when this
+  // computer is behind the server) and after the push. It applies page by page and
+  // moves the stored cursor with each page, so a page that fails leaves the next
+  // run to continue from the last page taken in, never from zero.
+  const pullPages = async (startCursor, startCapabilities) => {
+    let cursor = startCursor;
+    let pulledCount = 0;
+    let pullCapabilities = startCapabilities;
+    for (;;) {
+      // Trap 1: the request param AND this validation must both use pullLimit —
+      // fixing only one makes a legitimate full page throw "pull page is invalid".
+      const page = await requestCall(config, `/v1/messages?after=${encodeURIComponent(cursor)}&limit=${pullLimit}`);
+      sequence(page.next_after, "next_after");
+      if (!Array.isArray(page.messages) || page.messages.length > pullLimit || typeof page.has_more !== "boolean") {
+        throw new Error("pull page is invalid");
+      }
+      let expected = BigInt(cursor) + 1n;
+      for (const message of page.messages) {
+        sequence(message.server_seq, "message server_seq");
+        if (BigInt(message.server_seq) !== expected) throw new Error("pull page sequence is not contiguous");
+        expected += 1n;
+      }
+      const expectedNext = page.messages.at(-1)?.server_seq ?? cursor;
+      if (page.next_after !== expectedNext || (page.has_more && page.messages.length === 0)) {
+        throw new Error("pull page cursor/has_more is inconsistent");
+      }
+      if (BigInt(page.next_after) > BigInt(pullCapabilities.current_seq)) {
+        pullCapabilities = await requestCall(config, "/v1/capabilities");
+        validateCapabilities(config, pullCapabilities);
+        if (BigInt(page.next_after) > BigInt(pullCapabilities.current_seq)) {
+          throw new Error("capability history does not cover the pull page");
+        }
+      }
+      const records = [];
+      for (const message of page.messages) {
+        const evaluated = await evaluateCall(config, pullCapabilities, message);
+        const record = { type: "sync_pull_message", ...message, ...evaluated };
+        if (record.status === "importable" && record.projection?.kind === "key_rotated") {
+          await rosterDriverCall("apply", config, [record]);
+          await activateKeyRotationsCall(config);
+        } else {
+          records.push(record);
+        }
+      }
+      records.push({ type: "sync_pull_cursor", next_after: page.next_after });
+      pulledCount += page.messages.length;
+      await eventCall("pull.received", { after: cursor, next_after: page.next_after,
+        messages: page.messages.map((message) => ({ id: message.id, server_seq: message.server_seq })) });
+      const cursorRecord = records.at(-1);
+      const rosterRecords = records.filter((record) =>
+        record.type === "sync_pull_message" && record.status === "importable" &&
+        STORAGE_ROSTER_KINDS.includes(record.projection?.kind));
+      const messageRecords = records.filter((record) =>
+        record.type !== "sync_pull_message" || !record.projection?.kind);
+      const rosterApplied = rosterRecords.length > 0 ?
+        await rosterDriverCall("apply", config, [...rosterRecords, cursorRecord]) : [];
+      // The storage cursor is the transport checkpoint. Apply the idempotent
+      // roster side first so a registry failure cannot advance past an event it
+      // did not durably record; a later storage failure simply replays roster.
+      // A page that brought nothing and did not move the cursor changes nothing in the store, so the
+      // idle cycle does not start a driver process to say so; the event is still written.
+      const nothingPulled = page.messages.length === 0 && page.next_after === cursor &&
+        messageRecords.length === 1 && messageRecords[0] === cursorRecord && rosterRecords.length === 0;
+      const applied = nothingPulled ? [] : await driverCall("apply", config, messageRecords);
+      if (!nothingPulled) await logApplyCall(config, messageRecords, applied);
+      await eventCall("pull.applied", {
+        result: applied[0] ?? null,
+        roster_result: rosterApplied[0] ?? null,
+        ...(nothingPulled ? { skipped: "nothing pulled" } : {}),
+      });
+      cursor = page.next_after;
+      if (!page.has_more) break;
+    }
+    return { cursor, pulledCount, pullCapabilities };
+  };
+
   const ready = await healthCall(config.server_url, config.remote_team_id);
   if (ready.server_instance_id !== config.server_instance_id) throw new Error("health server instance changed");
   // Read back the team as well. Sending the header without checking the answer
@@ -4746,7 +4853,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // rotation) can change with the local store's own fingerprint never
   // moving at all (#1836 review point 3), so the skip decision below checks
   // both, not the fingerprint alone.
-  const writeProfile = selectWriteProfile(config, capabilities);
+  let writeProfile = selectWriteProfile(config, capabilities);
 
   // idle skip (#1836): the push `prepare` (on the order of 90 process
   // starts between the storage and roster drivers) is skipped when the
@@ -4779,6 +4886,39 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   let state = null;
   let candidates = [];
   let reportedPaths = null;
+  // Read before sealing. A message is sealed when it is prepared, with the key in
+  // force HERE, which comes only from the key changes this computer has read. A
+  // computer that is behind the server may not have read a change yet; sealing
+  // first sent the waiting message under the old key at a place after the change,
+  // and every computer that knows the change refuses it. So when the server is
+  // ahead of this computer's cursor, read up to the server's place first, and
+  // choose the key afterwards. Nothing extra is asked of a computer that is up to
+  // date: the capabilities are already in hand and the cursor is remembered from
+  // the last cycle (the first cycle of a process asks the store for it once).
+  let prePulled = null;
+  let prepareRemembered = null;
+  let prepareMemoryKey = null;
+  if (!skipPrepare) {
+    const memoryKey = `${config.local_team}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`;
+    const remembered = cursorMemory.get(memoryKey) ?? null;
+    prepareRemembered = remembered;
+    prepareMemoryKey = memoryKey;
+    let known = idleCheckpoint?.cursor ?? remembered?.cursor ?? null;
+    if (known === null) {
+      // Nothing is sealed or reserved by this call: new rows are not allowed.
+      const probe = await driverCall("prepare", config, [{ type: "sync_prepare", envelope_v: 1,
+        cipher: writeProfile.profile, key_id: writeProfile.key_id ?? null,
+        recipients: writeProfile.recipients ?? [], max_blob_bytes: Number(capabilities.max_blob_bytes),
+        allow_new: false }], ["1"]);
+      const probed = probe.find((record) => record.type === "sync_state");
+      if (probed) known = sequence(probed.transport_cursor, "transport_cursor");
+    }
+    if (known !== null && BigInt(capabilities.current_seq) > BigInt(known)) {
+      prePulled = await pullPages(known, capabilities);
+      await eventCall("pull.before-seal", { from: known, to: prePulled.cursor });
+      writeProfile = selectWriteProfile(config, prePulled.pullCapabilities);
+    }
+  }
   if (skipPrepare) {
     if (idleCheckpoint.cursor === null) throw new Error("cycle: an idle checkpoint must carry a cursor");
     await eventCall("push.skipped", { reason: "idle-no-local-change" });
@@ -4813,6 +4953,18 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     }
     if (skips.dirty) await (dependencies.recordSkipsCall ?? recordSkips)(config.local_team, skips);
     state = prepared.find((record) => record.type === "sync_state");
+    // The store moved: a resync or another store under the same engine puts the
+    // cursor behind what this process remembered. The remembered cursor was what
+    // said "up to date", so the read before sealing may have been skipped. Forget
+    // it and end the cycle before anything is posted; the next cycle asks the store.
+    if (!skipPrepare && prepareRemembered && state &&
+        (BigInt(state.transport_cursor) < BigInt(prepareRemembered.cursor) ||
+         (prepareRemembered.generation && state.driver_generation !== prepareRemembered.generation))) {
+      cursorMemory.delete(prepareMemoryKey);
+      const error = new Error("the store's cursor moved back; the next cycle reads before it seals");
+      error.retryable = true;
+      throw error;
+    }
     const rosterState = rosterPrepared.find((record) => record.type === "roster_sync_state");
     // Registry mutations lead the page. They establish the identity needed to
     // interpret every following message, and UUIDv7 values minted in the same
@@ -4959,73 +5111,15 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   const pushSaturated = !skipPrepare && writeProfile.eligible && candidates.length === pushLimit;
 
   let cursor = skipPrepare ? idleCheckpoint.cursor : state.transport_cursor;
-  let pulledCount = 0;
-  let pullCapabilities = capabilities;
-  for (;;) {
-    // Trap 1: the request param AND this validation must both use pullLimit —
-    // fixing only one makes a legitimate full page throw "pull page is invalid".
-    const page = await requestCall(config, `/v1/messages?after=${encodeURIComponent(cursor)}&limit=${pullLimit}`);
-    sequence(page.next_after, "next_after");
-    if (!Array.isArray(page.messages) || page.messages.length > pullLimit || typeof page.has_more !== "boolean") {
-      throw new Error("pull page is invalid");
-    }
-    let expected = BigInt(cursor) + 1n;
-    for (const message of page.messages) {
-      sequence(message.server_seq, "message server_seq");
-      if (BigInt(message.server_seq) !== expected) throw new Error("pull page sequence is not contiguous");
-      expected += 1n;
-    }
-    const expectedNext = page.messages.at(-1)?.server_seq ?? cursor;
-    if (page.next_after !== expectedNext || (page.has_more && page.messages.length === 0)) {
-      throw new Error("pull page cursor/has_more is inconsistent");
-    }
-    if (BigInt(page.next_after) > BigInt(pullCapabilities.current_seq)) {
-      pullCapabilities = await requestCall(config, "/v1/capabilities");
-      validateCapabilities(config, pullCapabilities);
-      if (BigInt(page.next_after) > BigInt(pullCapabilities.current_seq)) {
-        throw new Error("capability history does not cover the pull page");
-      }
-    }
-    const records = [];
-    for (const message of page.messages) {
-      const evaluated = await evaluateCall(config, pullCapabilities, message);
-      const record = { type: "sync_pull_message", ...message, ...evaluated };
-      if (record.status === "importable" && record.projection?.kind === "key_rotated") {
-        await rosterDriverCall("apply", config, [record]);
-        await activateKeyRotationsCall(config);
-      } else {
-        records.push(record);
-      }
-    }
-    records.push({ type: "sync_pull_cursor", next_after: page.next_after });
-    pulledCount += page.messages.length;
-    await eventCall("pull.received", { after: cursor, next_after: page.next_after,
-      messages: page.messages.map((message) => ({ id: message.id, server_seq: message.server_seq })) });
-    const cursorRecord = records.at(-1);
-    const rosterRecords = records.filter((record) =>
-      record.type === "sync_pull_message" && record.status === "importable" &&
-      STORAGE_ROSTER_KINDS.includes(record.projection?.kind));
-    const messageRecords = records.filter((record) =>
-      record.type !== "sync_pull_message" || !record.projection?.kind);
-    const rosterApplied = rosterRecords.length > 0 ?
-      await rosterDriverCall("apply", config, [...rosterRecords, cursorRecord]) : [];
-    // The storage cursor is the transport checkpoint. Apply the idempotent
-    // roster side first so a registry failure cannot advance past an event it
-    // did not durably record; a later storage failure simply replays roster.
-    // A page that brought nothing and did not move the cursor changes nothing in the store, so the
-    // idle cycle does not start a driver process to say so; the event is still written.
-    const nothingPulled = page.messages.length === 0 && page.next_after === cursor &&
-      messageRecords.length === 1 && messageRecords[0] === cursorRecord && rosterRecords.length === 0;
-    const applied = nothingPulled ? [] : await driverCall("apply", config, messageRecords);
-    if (!nothingPulled) await logApplyCall(config, messageRecords, applied);
-    await eventCall("pull.applied", {
-      result: applied[0] ?? null,
-      roster_result: rosterApplied[0] ?? null,
-      ...(nothingPulled ? { skipped: "nothing pulled" } : {}),
-    });
-    cursor = page.next_after;
-    if (!page.has_more) break;
-  }
+  let pulledCount = prePulled ? prePulled.pulledCount : 0;
+  let pullCapabilities = prePulled ? prePulled.pullCapabilities : capabilities;
+  // Nothing was pushed and the read before sealing already reached the place the
+  // capabilities named: the second read would ask for nothing new.
+  const pullAgain = !(prePulled && candidates.length === 0 &&
+    BigInt(cursor) >= BigInt(pullCapabilities.current_seq));
+  let pulledNow = 0;
+  if (pullAgain) ({ cursor, pulledCount: pulledNow, pullCapabilities } = await pullPages(cursor, pullCapabilities));
+  pulledCount += pulledNow;
   // The read-state round and the roster-snapshot check that follows it use what
   // this round trip already read, not a second and third GET /v1/capabilities.
   // The one re-read that guards against the server changing mid-round stays: the
@@ -5059,6 +5153,8 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       fingerprintPaths.every((path, index) => path === reportedPaths[index])) {
     checkpoint = { paths: reportedPaths, fingerprint: currentFingerprint, eligible: true, cursor, armedAt: clockCall() };
   }
+  cursorMemory.set(`${config.local_team}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`,
+    { cursor, generation: state?.driver_generation ?? prepareRemembered?.generation ?? null });
   return { pushSaturated, cursor, hadActivity: !pushEmpty || pulledCount > 0, checkpoint,
     watchPaths: skipPrepare ? idleCheckpoint.paths : reportedPaths };
 }

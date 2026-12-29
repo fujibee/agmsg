@@ -2656,3 +2656,35 @@ store_file_stats() {
   prepare_push >/dev/null
   [ "$(push_fingerprint | jq -c '.fingerprint')" = "$after_ack" ]
 }
+
+@test "sync contract: reprocess does not offer a row refused for an older key, and still finds the recoverable rows behind a page of them" {
+  local final_ids=() i row page pending
+  page=""
+  for i in 1 2 3; do
+    row=$(jq -nc --arg id "550e8400-e29b-41d4-a716-4466554400a$i" --arg seq "$i" '
+      {type:"sync_pull_message",server_seq:$seq,id:$id,
+       server_received_at:"2026-07-20T13:05:00.000000Z",
+       envelope:{v:1,cipher:"age-v1",key_id:"epoch-1",blob:"YWdl"},
+       status:"policy_violation",reason:"key-older-than-in-force",
+       policy_revision:"0",local_security_revision:"0"}')
+    page="$page$row"$'\n'
+  done
+  # Not in force HERE yet: a change may still be missing, so it stays a candidate.
+  page="$page$(jq -nc '{type:"sync_pull_message",server_seq:"4",id:"550e8400-e29b-41d4-a716-4466554400b4",
+     server_received_at:"2026-07-20T13:05:01.000000Z",
+     envelope:{v:1,cipher:"age-v1",key_id:"epoch-2",blob:"YWdl"},
+     status:"policy_violation",reason:"epoch-not-in-force",
+     policy_revision:"0",local_security_revision:"0"}')"$'\n'
+  page="$page$(jq -nc '{type:"sync_pull_message",server_seq:"5",id:"550e8400-e29b-41d4-a716-4466554400b5",
+     server_received_at:"2026-07-20T13:05:02.000000Z",
+     envelope:{v:1,cipher:"age-v1",key_id:"epoch-2",blob:"YWdl"},
+     status:"pending_key",reason:"age identity missing",
+     policy_revision:"0",local_security_revision:"0"}')"$'\n'
+  page="$page"'{"type":"sync_pull_cursor","next_after":"5"}'
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # One row per page: the first page must not be the final-only rows.
+  pending=$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 1)
+  [ "$(printf '%s\n' "$pending" | jq -sc '[.[]|select(.type=="sync_reprocess_candidate")|.server_seq]')" = '["4"]' ]
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 |
+    jq -sc '[.[]|select(.type=="sync_reprocess_candidate")|.server_seq]')" = '["4","5"]' ]
+}

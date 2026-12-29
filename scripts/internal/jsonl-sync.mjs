@@ -636,8 +636,13 @@ function reprocess(path, target, limit, afterText, scope) {
   const state = fold(records, target);
   process.stdout.write(`${JSON.stringify({ type: "sync_state", driver_generation: generation,
     transport_cursor: state.transportCursor })}\n`);
+  // Final rows (refused because the key is OLDER than the one in force at the
+  // place) are not candidates and do not block; see the sqlite driver. Only the
+  // default scope: it is the one that decides whether a start may go on.
+  const isFinal = (message) => (scope ?? "") === "" && message.status === "policy_violation" &&
+    message.reason === "key-older-than-in-force";
   const eligible = [...state.quarantineByWire.values()]
-    .filter((message) => statuses.includes(message.status))
+    .filter((message) => statuses.includes(message.status) && !isFinal(message))
     .sort((left, right) => BigInt(left.server_seq) < BigInt(right.server_seq) ? -1 :
       BigInt(left.server_seq) > BigInt(right.server_seq) ? 1 : left.id.localeCompare(right.id))
     .filter((message) => afterReprocessToken(message, after));

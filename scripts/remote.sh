@@ -5712,6 +5712,10 @@ EOF
       else
         echo "		encryption: age-v1, key present"
       fi
+      final_unreadable="$(_remote_quarantine_final_count "$team")"
+      if [ -n "$final_unreadable" ]; then
+        echo "		$final_unreadable message(s) were sealed with a different key than the one in force and are not shown here"
+      fi
     else
       echo "		encryption: age-v1, local key missing"
     fi
@@ -6141,6 +6145,28 @@ _remote_quarantine_has_malformed() {
     0) return 1 ;;
     *) return 0 ;;
   esac
+}
+
+# Count of this team's stored rows refused because they were sealed with a key OLDER
+# than the one in force at their place. They are final (no key makes them readable
+# here, so they never block), and status says how many. Rows waiting for a missing
+# key are never counted here. SQLite store only; anything unreadable prints nothing.
+_remote_quarantine_final_count() {
+  local team="$1" store_path="" count="" team_lit
+  [ "$(agmsg_storage_driver 2>/dev/null)" = sqlite ] || return 0
+  store_path="$(agmsg_storage_dir 2>/dev/null)" || return 0
+  store_path="$store_path/teams/$team/messages.db"
+  [ -f "$store_path" ] && [ -r "$store_path" ] || return 0
+  count="$(agmsg_sqlite "$store_path" \
+    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sync_quarantine';" \
+    2>/dev/null | LC_ALL=C tr -d '\r')" || return 0
+  [ "$count" = 1 ] || return 0
+  team_lit="'$(printf '%s' "$team" | LC_ALL=C sed "s/'/''/g")'"
+  count="$(agmsg_sqlite "$store_path" \
+    "SELECT COUNT(*) FROM sync_quarantine WHERE local_team=$team_lit AND status='policy_violation' AND reason='key-older-than-in-force';" \
+    2>/dev/null | LC_ALL=C tr -d '\r')" || return 0
+  case "$count" in ''|*[!0-9]*|0) return 0 ;; esac
+  printf '%s' "$count"
 }
 
 # Re-evaluates quarantine rows this client's own earlier parser could not
