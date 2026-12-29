@@ -486,8 +486,10 @@ export async function syncReadState(
 
     if (input.updates.length > 0) {
       const stored = await client.query<{ member_id: string; lo: string; hi: string }>(
+        // FOR UPDATE: the start-time union (migrations/015) waits for a
+        // writer that has read, so it cannot slip in before this rewrite.
         `SELECT member_id::text, lo::text, hi::text FROM read_ranges
-          WHERE team_id = $1 AND member_id = ANY($2::uuid[])`,
+          WHERE team_id = $1 AND member_id = ANY($2::uuid[]) FOR UPDATE`,
         [teamId, input.updates.map((update) => update.member_id)],
       );
       const storedBy = new Map<string, SeqRange[]>();
@@ -544,8 +546,9 @@ export async function syncReadState(
     }
 
     // A member's v1 frontier is the end of its coverage contiguous with the
-    // floor. Its exact items are the wire IDs of every live message and
-    // tombstone inside its ranges above that, with no cap.
+    // floor. Its exact items are the wire IDs of live messages and tombstones
+    // inside its ranges above that, the newest V1_EXACT_ITEMS_PER_RESULT of
+    // the whole result.
     const after = input.page_after;
     const afterKind = after?.kind === "exact" ? 1 : 0;
     const afterWire = after?.kind === "exact" ? after.wire_id : null;
@@ -686,6 +689,25 @@ export async function syncReadRanges(
     const stale = await staleMarkMembers(client, guardFunction, teamId, rawInput.updates);
     const updates = rawInput.updates.filter((update) => !stale.has(update.member_id));
 
+    // A member without a members row is accepted only when the client asked
+    // for unlisted members, the same opt-in that answers for them.
+    if (updates.length > 0 && rawInput.include_unlisted_members !== true) {
+      const listed = new Set((await client.query<{ member_id: string }>(
+        "SELECT member_id::text FROM members WHERE team_id = $1 AND member_id = ANY($2::uuid[])",
+        [teamId, updates.map((update) => update.member_id)],
+      )).rows.map((row) => row.member_id));
+      const unlisted = updates.find((update) => !listed.has(update.member_id));
+      if (unlisted) {
+        throw new ProtocolError(
+          400,
+          "invalid-request",
+          "read ranges name a member that is not listed; set include_unlisted_members",
+          { member_id: unlisted.member_id },
+          binding,
+        );
+      }
+    }
+
     for (const update of updates) {
       const last = update.ranges.at(-1);
       if (last && BigInt(last[1]) > current) {
@@ -702,8 +724,10 @@ export async function syncReadRanges(
     const deferred: Record<string, unknown>[] = [];
     if (updates.length > 0) {
       const stored = await client.query<{ member_id: string; lo: string; hi: string }>(
+        // FOR UPDATE: the start-time union (migrations/015) waits for a
+        // writer that has read, so it cannot slip in before this rewrite.
         `SELECT member_id::text, lo::text, hi::text FROM read_ranges
-          WHERE team_id = $1 AND member_id = ANY($2::uuid[])`,
+          WHERE team_id = $1 AND member_id = ANY($2::uuid[]) FOR UPDATE`,
         [teamId, updates.map((update) => update.member_id)],
       );
       const storedBy = new Map<string, SeqRange[]>();
@@ -760,14 +784,27 @@ export async function syncReadRanges(
          SELECT member_id FROM members WHERE team_id=$1
          UNION
          SELECT member_id FROM read_ranges WHERE team_id=$1 AND $6::boolean
+       ), head AS (
+         -- Stored ranges can lag a floor that rose since they were written
+         -- (an older image's retention): every range that starts at or next
+         -- to the floor is answered as part of the range from 0.
+         SELECT r.member_id, GREATEST($2::bigint, MAX(r.hi)) AS hi
+           FROM read_ranges r JOIN listed l ON l.member_id = r.member_id
+          WHERE r.team_id = $1 AND r.lo <= $2::bigint + 1
+          GROUP BY r.member_id
+       ), answer AS (
+         SELECT member_id, 0::bigint AS lo, hi FROM head
+         UNION ALL
+         SELECT r.member_id, r.lo, r.hi
+           FROM read_ranges r JOIN listed l ON l.member_id = r.member_id
+           LEFT JOIN head h ON h.member_id = r.member_id
+          WHERE r.team_id = $1 AND r.lo > COALESCE(h.hi, $2::bigint) + 1
        )
-       SELECT r.member_id::text, r.lo::text,
-              (CASE WHEN r.lo = 0 THEN GREATEST(r.hi, $2::bigint) ELSE r.hi END)::text AS hi
-         FROM read_ranges r JOIN listed l ON l.member_id = r.member_id
-        WHERE r.team_id = $1
-          AND ($3::uuid IS NULL OR r.member_id > $3::uuid
-               OR (r.member_id = $3::uuid AND r.lo > $4::bigint))
-        ORDER BY r.member_id, r.lo
+       SELECT member_id::text, lo::text, hi::text
+         FROM answer
+        WHERE $3::uuid IS NULL OR member_id > $3::uuid
+           OR (member_id = $3::uuid AND lo > $4::bigint)
+        ORDER BY answer.member_id, answer.lo
         LIMIT $5`,
       [
         teamId,

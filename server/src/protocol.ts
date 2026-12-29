@@ -184,6 +184,9 @@ export const readRangesSyncSchema = z
           .superRefine((value, context) => {
             let previousHi: bigint | null = null;
             for (const [index, [lo, hi]] of value.ranges.entries()) {
+              // A malformed element already failed its own check; do not
+              // convert it here.
+              if (!sequencePattern.test(lo) || !sequencePattern.test(hi)) return;
               const low = BigInt(lo);
               const high = BigInt(hi);
               if (high < low) {

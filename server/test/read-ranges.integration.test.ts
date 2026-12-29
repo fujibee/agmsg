@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import { migrate } from "../src/db.js";
+import { migrate, reunionReadRanges } from "../src/db.js";
 import { retainThrough } from "../src/storage.js";
 import { testConfig } from "./helpers/config.js";
 
@@ -298,6 +298,89 @@ describeDatabase("read state as covered ranges", () => {
       expect(new Set(exacts.map((i) => `${i.member_id}:${i.wire_id}`)).size).toBe(1000);
     }
   }, 300_000);
+
+  it("refuses a member without a members row unless the client asked for unlisted members, and stores nothing", async () => {
+    for (const extra of [{}, { include_unlisted_members: false }]) {
+      const response = await ranges({ updates: [{ member_id: late, ranges: [["0", "3"]] }, { member_id: alice, ranges: [["0", "2"]] }], ...extra });
+      expect(response.statusCode).toBe(400);
+    }
+    expect(await stored(late)).toEqual([]);
+    expect(await stored(alice)).toEqual([]);
+    expect((await ranges({ updates: [{ member_id: late, ranges: [["0", "3"]] }], include_unlisted_members: true })).statusCode).toBe(200);
+    expect(await stored(late)).toEqual([["0", "3"]]);
+  });
+
+  it("refuses a malformed sequence with a 400, not a crash", async () => {
+    for (const bad of [[["0x1", "2"]], [["1", "02"]], [["-1", "2"]], [["1.5", "2"]]]) {
+      const response = await ranges({ updates: [{ member_id: alice, ranges: bad }] });
+      expect(response.statusCode).toBe(400);
+    }
+  });
+
+  it("answers canonical ranges after an older image raised the floor, and the union folds it in", async () => {
+    await ranges({ updates: [{ member_id: alice, ranges: [["0", "1"], ["3", "4"], ["6", "8"]] }] });
+    // An older image's retention raises the floor without touching read_ranges.
+    await pool.query("UPDATE teams SET min_available_seq=5 WHERE team_id=$1", [teamId]);
+    const answer = (await ranges({ updates: [] })).json().items.filter((i: { member_id: string }) => i.member_id === alice);
+    expect(answer).toEqual([{ member_id: alice, lo: "0", hi: "8" }]);
+    await migrate(pool);
+    expect(await stored(alice)).toEqual([["0", "8"]]);
+  });
+
+  for (const path of ["start", "later"] as const) {
+    it(`a writer that has already read its ranges is not undone by a union beside it (${path} run)`, async () => {
+      await pool.query("INSERT INTO read_frontiers(team_id, member_id, server_seq) VALUES ($1, $2, 9)", [teamId, carol]);
+      await ranges({ updates: [{ member_id: carol, ranges: [["0", "2"]] }] });
+      // A writer paused between its read and its rewrite, taking the same
+      // locks in the same order as storage.ts.
+      const writer = await pool.connect();
+      try {
+        await writer.query("BEGIN");
+        await writer.query("SELECT 1 FROM teams WHERE team_id=$1 FOR UPDATE", [teamId]);
+        await writer.query("SELECT * FROM read_ranges WHERE team_id=$1 AND member_id=$2 FOR UPDATE", [teamId, carol]);
+        let done = false;
+        const union = (path === "start" ? migrate(pool) : reunionReadRanges(pool)).then(() => { done = true; });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        expect(done).toBe(false);
+        // The writer rewrites carol from what it read, then commits.
+        await writer.query("DELETE FROM read_ranges WHERE team_id=$1 AND member_id=$2", [teamId, carol]);
+        await writer.query("INSERT INTO read_ranges(team_id, member_id, lo, hi) VALUES ($1,$2,0,2),($1,$2,20,21)", [teamId, carol]);
+        await writer.query("COMMIT");
+        await union;
+      } finally {
+        writer.release();
+      }
+      // Both the old-table frontier and the writer's own range survive.
+      expect(await stored(carol)).toEqual([["0", "9"], ["20", "21"]]);
+    });
+  }
+
+  it("a start and a later run beside each other neither deadlock nor lose a fact", async () => {
+    await pool.query("INSERT INTO read_frontiers(team_id, member_id, server_seq) VALUES ($1, $2, 6)", [teamId, bob]);
+    await Promise.all([migrate(pool), reunionReadRanges(pool), migrate(pool), reunionReadRanges(pool)]);
+    expect(await stored(bob)).toEqual([["0", "6"]]);
+  });
+
+  it("logs one line with counts for each union run", async () => {
+    const lines: string[] = [];
+    const original = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      lines.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      await pool.query("INSERT INTO read_frontiers(team_id, member_id, server_seq) VALUES ($1, $2, 4)", [teamId, alice]);
+      await migrate(pool);
+      await reunionReadRanges(pool);
+    } finally {
+      process.stderr.write = original;
+    }
+    const unions = lines.filter((line) => line.includes('"read-ranges.union"')).map((line) => JSON.parse(line));
+    expect(unions).toHaveLength(2);
+    expect(unions[0]).toMatchObject({ when: "start", members_rewritten: 1 });
+    expect(unions[1]).toEqual({ event: "read-ranges.union", when: "later", members_rewritten: 0, ranges_written: 0 });
+    expect(lines.join("\n")).not.toContain(alice);
+  });
 
   it("the start-time union carries old-table reads into ranges, and running it again changes nothing", async () => {
     await pool.query("INSERT INTO read_frontiers(team_id, member_id, server_seq) VALUES ($1, $2, 4)", [teamId, bob]);
