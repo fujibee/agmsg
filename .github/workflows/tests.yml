@@ -236,7 +236,8 @@ jobs:
       # true where the macOS shards run: the daily run, the release pull request, and a pull
       # request labelled `macos` (for a change to macOS-only behaviour; the label must be on
       # before the push, since a rerun keeps the labels of the event it reruns). false on every
-      # other pull request. Anything but an exact 'false' runs them (fail open).
+      # other pull request. Anything but an exact 'false' runs them (fail open). The label does not
+      # override a docs-only diff: no shard runs a suite there, macOS included.
       macos: ${{ steps.detect.outputs.macos }}
       # "|leg|leg|" — the Windows legs with nothing to run; they report from an
       # ubuntu runner instead of waiting for a Windows one.
@@ -358,6 +359,10 @@ jobs:
             inc_changed=""
             if [ "${PR_HEAD_REPO_ID:-}" != "${GITHUB_REPOSITORY_ID:-}" ]; then
               inc_reason="pull request from another repository"
+            elif case ",${PR_LABELS:-}," in *,macos,*) true ;; *) false ;; esac; then
+              # An earlier green head may have run without macOS (the label came later), so it
+              # is not a base for a macOS run: the whole diff runs there.
+              inc_reason="labelled macos"
             elif ! runs="$(curl -fsS --max-time 20 -H "Authorization: Bearer $GH_TOKEN" \
                 -H "Accept: application/vnd.github+json" \
                 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=pull_request&status=success&per_page=50&branch=$(jq -rn --arg b "$PR_HEAD_REF" '$b|@uri')")"; then

@@ -145,6 +145,13 @@ _base_record() {
   [ "$(_changed)" = "docs/c.md" ]
 }
 
+@test "ci-incremental: a pull request labelled macos uses the whole diff, not an earlier green head" {
+  _runs "$B"; _base_record "$A2"
+  _detect pull_request synchronize FAKE_RUNS="$FAKE_RUNS" FAKE_ART="$FAKE_ART" FAKE_ZIP="$FAKE_ZIP" PR_LABELS=macos
+  grep -qF "Incremental run not possible (labelled macos)" "$LOG"
+  [ "$(_out macos)" = true ]
+}
+
 @test "ci-incremental: when main moved, the base's changes join the list" {
   _runs "$B"; _base_record "$A"
   _detect pull_request synchronize FAKE_RUNS="$FAKE_RUNS" FAKE_ART="$FAKE_ART" FAKE_ZIP="$FAKE_ZIP"
