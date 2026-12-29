@@ -172,3 +172,18 @@ nothing_changed() {
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
   lacks "$output" "This server does not use --e2ee"
 }
+
+@test "connect: --machine-name does not make a computer that is already approved go through the approval again" {
+  start_mock MOCK_FEATURES="$NOT_LISTING_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  bash "$SCRIPTS/join.sh" secondteam alice claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --machine-name other-name secondteam
+  [ "$status" -eq 0 ]
+  stop_engine secondteam
+  # still one code request: the approval already held was used, the name changed nothing
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  has "$output" "this machine is already approved at that server"
+}
