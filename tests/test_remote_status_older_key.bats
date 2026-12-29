@@ -38,6 +38,12 @@ store_row() {
     bash "$SCRIPTS/internal/storage-sync-driver.sh" apply testteam "$SERVER" "$REMOTE" 1 >/dev/null
 }
 
+# A key change known on this computer: a key_rotated line in the roster journal.
+know_key_change() {
+  printf '%s\n' '{"type":"key_rotated","id":"018f0000-0000-7000-8000-0000000000a1","epoch":"1","key_id":"epoch-2","fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","at":"2026-07-30T00:00:00Z"}' \
+    >> "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+}
+
 final_count() {
   bash -c '. "$1/remote.sh" 2>/dev/null; _remote_quarantine_final_count testteam' _ "$SCRIPTS" </dev/null
 }
@@ -52,6 +58,7 @@ json_count() {
 }
 
 @test "sqlite store (default shared file): final rows are counted, a missing-key row is not" {
+  know_key_change
   store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
   store_row 2 550e8400-e29b-41d4-a716-4466554400e2 pending_key "age identity missing"
   store_row 3 550e8400-e29b-41d4-a716-4466554400e3 policy_violation epoch-not-in-force
@@ -61,6 +68,7 @@ json_count() {
 
 @test "jsonl store: final rows are counted, a missing-key row is not" {
   export AGMSG_STORAGE_DRIVER=jsonl AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/jsonl-store"
+  know_key_change
   store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
   store_row 2 550e8400-e29b-41d4-a716-4466554400e2 pending_key "age identity missing"
   store_row 3 550e8400-e29b-41d4-a716-4466554400e4 policy_violation key-older-than-in-force
@@ -71,6 +79,7 @@ json_count() {
 @test "sqlite per-team store: final rows are counted from the team's own file" {
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
   jq '.drivers.partition="per-team"' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  know_key_change
   store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
   [ -f "$TEST_SKILL_DIR/db/teams/testteam/messages.db" ] || [ -n "$(find "$TEST_SKILL_DIR" -path '*testteam*' -name messages.db | head -n 1)" ]
   [ "$(final_count)" = 1 ]
@@ -94,6 +103,7 @@ tree_sum() {
 @test "jsonl store: status leaves an old store without a read-cursor marker byte for byte as it was" {
   export AGMSG_STORAGE_DRIVER=jsonl AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/jsonl-store"
   local before after log
+  know_key_change
   store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
   log=$(find "$AGMSG_STORAGE_PATH" -name events.jsonl | head -n 1)
   [ -n "$log" ]
@@ -103,4 +113,11 @@ tree_sum() {
   [ "$(json_count)" = 1 ]
   after=$(tree_sum "$(dirname "$log")")
   [ "$before" = "$after" ]
+}
+
+@test "a team with no key change known here is not asked at all, even with a final row in its store" {
+  store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
+  [ -z "$(final_count)" ]
+  know_key_change
+  [ "$(final_count)" = 1 ]
 }

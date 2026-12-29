@@ -1458,6 +1458,9 @@ _drop_local_member() {
      status:"pending_key",reason:"age identity missing",policy_revision:"0",local_security_revision:"0"}')
   printf '%s\n%s\n' "$row" '{"type":"sync_pull_cursor","next_after":"93"}' |
     bash "$SCRIPTS/internal/storage-sync-driver.sh" apply testteam "$server" "$remote" 1 >/dev/null
+  # A key change is known here (a journal line): only then is the store asked.
+  printf '%s\n' '{"type":"key_rotated","id":"018f0000-0000-7000-8000-0000000000a1","epoch":"1","key_id":"epoch-2","fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","at":"2026-07-30T00:00:00Z"}' \
+    >> "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
   run bash "$SCRIPTS/remote.sh" status testteam
   [ "$status" -eq 0 ]
   printf '%s\n' "$output" | grep -q -F "messages not shown: 2 (sent with an older key after the key was changed)"
