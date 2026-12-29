@@ -31,7 +31,7 @@
 //   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
 //       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
-//   code-body <origin> [--team <team_id>]... [--machine <name>] [--agent <name>] [--e2ee] [--features "<f> ..."]
+//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--e2ee] [--features "<f> ..."]
 //       -> the /v1/device/code body for this install at that approval origin, one JSON object.
 //       env_markers and machine_anchor are included only when the server lists the feature
 //       (env-markers, machine-anchor); --features passes a list already read from the server's
@@ -1107,13 +1107,11 @@ async function main(argv) {
       const v = pick("--agent");
       return v === undefined ? null : v;
     };
-    // --team may repeat: the first is the team asked for, the others are teams this computer
-    // already reads, named again so that a new approval keeps their keys reachable.
-    const teams = opts.flatMap((o, i) => (o === "--team" && opts[i + 1] ? [opts[i + 1]] : []));
+    const team = pick("--team");
     const featuresArg = pick("--features");
     const issuedAtAfterArg = pick("--issued-at-after");
     const r = await fullCodeBody(need(), origin, {
-      teamIds: [...new Set(teams)],
+      teamIds: team ? [team] : [],
       machineName: pick("--machine") ?? null,
       agentName: agentArg(),
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),

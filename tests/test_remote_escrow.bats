@@ -2093,15 +2093,15 @@ keyed_server_and_new_computer() {
   has "$output" "state starting"
 }
 
-@test "escrow-install: the one more approval keeps the device and the other teams this computer reads, and names them again" {
+@test "escrow-install: the one more approval names only the asked team and keeps the device and the grants of the other teams, one of them an own-key team" {
   skip_if_no_age
   keyed_server_and_new_computer
   # two other teams this computer already reads at this server, granted to its device
   local other
   for other in teamA teamB; do
     mkdir -p "$AGMSG_SYNC_CONNECTION_DIR/teams/$other"
-    printf '{"name":"%s","members":[],"remote_binding":{"endpoint":"%s","remote_team_id":"id-%s","disconnected_at":null,"cipher_profile":"age-v1"}}' \
-      "$other" "$ENDPOINT" "$other" > "$AGMSG_SYNC_CONNECTION_DIR/teams/$other/config.json"
+    printf '{"name":"%s","members":[],"remote_binding":{"endpoint":"%s","remote_team_id":"id-%s","disconnected_at":null,"cipher_profile":"age-v1","team_mode":"%s"}}' \
+      "$other" "$ENDPOINT" "$other" "$([ "$other" = teamA ] && echo own || echo default)" > "$AGMSG_SYNC_CONNECTION_DIR/teams/$other/config.json"
   done
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
   [ "$status" -eq 0 ]
@@ -2112,8 +2112,8 @@ keyed_server_and_new_computer() {
   [ "$status" -eq 0 ]
   # same device keys as the first approval: the server keeps the device row and the grants it holds
   [ "$(device_state | jq -r '.last_code_body.device_sign_key')" = "$key_before" ]
-  # the approval names the asked team first, then the two it already reads
-  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$tid\",\"id-teamA\",\"id-teamB\"]" ]
+  # the approval names only the asked team; the grants of A (own key) and B are still there
+  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$tid\"]" ]
   [ "$(curl -sS "$ENDPOINT/_test/granted" | jq -c '.granted')" = "[\"$tid\",\"id-teamA\",\"id-teamB\"]" ]
   stop_engine pulled-team
 }

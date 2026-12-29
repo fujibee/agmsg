@@ -1698,11 +1698,10 @@ _remote_key_repair_say() {   # <kind> <team>
   cmd="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")"
   case "$kind" in
     pulled)
-      echo "agmsg: team '$team' was pulled, but its key is not on this computer yet: the approval of this computer does not name the team." >&2
-      echo "agmsg: to finish, run this. It asks for one more approval and then installs the key:" >&2
+      echo "agmsg: team '$team' was pulled, but this computer may not read it yet. To finish, run this and approve once more in the browser:" >&2
       echo "agmsg:   $cmd" >&2 ;;
     asking)
-      echo "agmsg: the approval of this computer does not name team '$team', so its key cannot be fetched yet. Asking for one more approval, for this team." >&2 ;;
+      echo "agmsg: this computer may not read team '$team' yet. Asking for one more approval, for this team." >&2 ;;
     failed)
       echo "agmsg: team '$team' was pulled, but its key could not be installed, so its messages cannot be read here yet." >&2
       echo "agmsg: to try again: $cmd" >&2 ;;
@@ -1711,30 +1710,6 @@ _remote_key_repair_say() {   # <kind> <team>
     still)
       echo "agmsg: the server still does not give the key of team '$team' to this computer after that approval." >&2 ;;
   esac
-}
-
-# _remote_known_team_ids <data-origin> <except-team-id> -> the remote team ids of every local team
-# that is bound to that server (one process for all of them). A new approval names them again, so that
-# the keys of teams this computer already reads stay reachable whatever the server does with the
-# approval it replaces.
-_remote_known_team_ids() {
-  local origin="$1" skip="$2" cfg doc ends sql="" first=1 file
-  for cfg in "$TEAMS_DIR"/*/config.json; do
-    [ -f "$cfg" ] || continue
-    doc="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
-    [ "$first" -eq 1 ] || sql="$sql UNION ALL "
-    first=0
-    sql="${sql}SELECT CASE WHEN json_valid('$doc') AND json_extract('$doc','\$.remote_binding.disconnected_at') IS NULL THEN json_extract('$doc','\$.remote_binding.endpoint') || ' ' || json_extract('$doc','\$.remote_binding.remote_team_id') END"
-  done
-  [ -n "$sql" ] || return 0
-  _remote_sql "$sql;" 2>/dev/null | while IFS= read -r ends; do
-    case "$ends" in
-      "$origin "*|"$origin/"*" "*) : ;;
-      *) continue ;;
-    esac
-    file="${ends##* }"
-    [ -n "$file" ] && [ "$file" != "$skip" ] && printf '%s\n' "$file"
-  done
 }
 
 # _remote_escrow_install_asking <team> <origin> <address> <remote-team-id> <device-origin> <may-ask> -> 0 when
@@ -1755,7 +1730,7 @@ _remote_escrow_install_asking() {
   # A team that keeps its own key never takes one from the server: no approval is asked for it.
   [ "$(_remote_team_mode_of "$(_remote_team_config "$team")")" != own ] || return 1
   _remote_key_repair_say asking "$team"
-  _remote_device_approve_team "$device_origin" "$team" "$team_id" "$origin" || return 1
+  _remote_device_approve_team "$device_origin" "$team" "$team_id" || return 1
   _remote_escrow_install_bundle "$team" "$origin" "$address" "$team_id" && return 0
   [ "$_REMOTE_ESCROW_NOT_FOUND" -ne 1 ] || _remote_key_repair_say still "$team"
   return 1
@@ -1976,7 +1951,6 @@ _remote_device_approve() {
 # 1 when this run opened a device approval itself (not when it found one already held). A pull by
 # name opens its approval before the team's id is known, so that approval names no team.
 REMOTE_DEVICE_APPROVAL_OPENED_NOW=0
-REMOTE_DEVICE_EXTRA_TEAMS=""
 
 # _remote_device_approve_team <device-origin> <team> <team-id>
 # An approved computer that asks for a team's key and is answered 404 not_found holds an approval
@@ -1985,18 +1959,14 @@ REMOTE_DEVICE_EXTRA_TEAMS=""
 # label as reapprove, and stores the device it returns. Nothing local is deleted: the team, its
 # messages and the keys stay. Called from one place, the pull that needs the key.
 _remote_device_approve_team() {
-  local origin="${1%/}" team="$2" team_id="$3" data_origin="${4:-}" machine body flow_rc=0
+  local origin="${1%/}" team="$2" team_id="$3" machine body flow_rc=0
   [ -n "$team_id" ] || return 1
   machine="$(_remote_device_machine_label)" || return 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")" || return 1
   _remote_host_line
-  # The teams this computer already reads at that server are named again (after the new one).
-  REMOTE_DEVICE_EXTRA_TEAMS="$(_remote_known_team_ids "${data_origin:-$origin}" "$team_id" | tr '\n' ' ')"
   _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
-    REMOTE_DEVICE_EXTRA_TEAMS=""
     [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
     rm -f "$body"; return 1; }
-  REMOTE_DEVICE_EXTRA_TEAMS=""
   _remote_device_flow "$origin" "approve this machine for team '$team'" "$body" "$team_id" "$machine" || flow_rc=$?
   rm -f "$body"
   [ "$flow_rc" -eq 0 ] || return 1
@@ -8352,9 +8322,6 @@ _remote_device_new_body() {
   # line; an empty --agent-name= is passed on so it is refused too, never taken as "not given".
   [ "$REMOTE_DEVICE_AGENT_NAME_SET" -eq 1 ] && args+=("--agent=$REMOTE_DEVICE_AGENT_NAME")
   [ -n "$team_id" ] && args+=(--team "$team_id")
-  # Teams this computer already reads, named again by _remote_device_approve_team only.
-  local extra_team
-  for extra_team in ${REMOTE_DEVICE_EXTRA_TEAMS:-}; do args+=(--team "$extra_team"); done
   # Said only for a team connected with --e2ee; the server keeps it and refuses a server-held epoch later.
   [ "$REMOTE_DEVICE_E2EE" -eq 1 ] && args+=(--e2ee)
   [[ "$issued_at_after" =~ ^[0-9]+$ ]] && args+=(--issued-at-after "$issued_at_after")
