@@ -24,9 +24,22 @@ shift
 
 # The app that hosts this process (the one macOS attributes the Accessibility
 # and Automation grants to), found by walking up the process tree to the first
-# executable inside a .app bundle.
+# executable inside a .app bundle. Prints its name and returns 0; or returns 1
+# and prints why there is none: "ssh" when an sshd process is met first (the
+# session was started over ssh: no GUI app can hold the permission), else
+# "none". AGMSG_SKYDIVE_PROCESS_CHAIN (tests only) is the chain, nearest first.
 host_app() {
-  local pid="$$" i line comm
+  local pid="$$" i line comm chain=""
+  if [ -n "${AGMSG_SKYDIVE_PROCESS_CHAIN:-}" ]; then
+    chain="$AGMSG_SKYDIVE_PROCESS_CHAIN"
+    while IFS= read -r comm; do
+      case "$comm" in
+        *.app/*) comm="${comm%%.app/*}.app"; printf '%s' "${comm##*/}"; return 0 ;;
+        */sshd|*/sshd-session|sshd|sshd-session) printf 'ssh'; return 1 ;;
+      esac
+    done <<<"$chain"
+    printf 'none'; return 1
+  fi
   for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     line="$(ps -o ppid=,comm= -p "$pid" 2>/dev/null)" || break
     [ -n "$line" ] || break
@@ -36,10 +49,12 @@ host_app() {
     comm="${comm#"${comm%%[![:space:]]*}"}"
     case "$comm" in
       *.app/*) comm="${comm%%.app/*}.app"; printf '%s' "${comm##*/}"; return 0 ;;
+      */sshd|*/sshd-session|sshd|sshd-session) printf 'ssh'; return 1 ;;
     esac
     [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null || break
   done
-  printf '%s' "(unknown: no .app found above this process)"
+  printf 'none'
+  return 1
 }
 
 check_app() {   # prints one JSON line, returns 0 when ok
@@ -59,7 +74,14 @@ check_app() {   # prints one JSON line, returns 0 when ok
 
 check_accessibility() {   # prints one JSON line, returns 0 when ok
   local host probe ui_ok reason
-  host="$(host_app)"
+  host="$(host_app)" || {
+    if [ "$host" = ssh ]; then
+      jq -cn '{ok: false, reason: "ssh_session", error: "this session was started over ssh (or by a service) and has no desktop app above it: macOS Accessibility and Automation cannot be held here, so Skydive cannot be driven from this session. Run the agent from an app on the Mac itself (for example Terminal), then check again."}'
+    else
+      jq -cn '{ok: false, reason: "no_host_app", error: "no desktop app was found above this process: macOS Accessibility and Automation cannot be held, so Skydive cannot be driven from this session. Run the agent from an app on the Mac itself (for example Terminal), then check again."}'
+    fi
+    return 1
+  }
   probe="$("$(_sd_osascript)" -l JavaScript "$SCRIPT_DIR/submit.js" probe 2>/dev/null)" || probe=""
   jq -e . >/dev/null 2>&1 <<<"$probe" || { jq -cn --arg h "$host" '{ok: false, host_app: $h, error: "the probe gave no JSON"}'; return 1; }
   ui_ok="$(jq -r '.ui.ok // false' <<<"$probe")"

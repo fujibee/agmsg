@@ -151,25 +151,29 @@ _sd_pick_db() {
 
 # Schema check on every open, one sqlite3 start: user_version 4 and the
 # tasks(id INTEGER PRIMARY KEY, record BLOB) columns. Prints the highest task id.
-SD_CHECK_SQL="PRAGMA query_only=ON; SELECT CASE WHEN (SELECT user_version FROM pragma_user_version)=4 AND (SELECT count(*) FROM sqlite_master WHERE name='tasks' AND type='table')=1 AND (SELECT count(*) FROM pragma_table_info('tasks') WHERE (name='id' AND type='INTEGER' AND pk=1) OR (name='record' AND type='BLOB'))=2 THEN 'ok' ELSE 'bad' END || char(31) || ifnull((SELECT max(id) FROM tasks),0);"
+SD_CHECK_SQL="PRAGMA query_only=ON; SELECT CASE WHEN (SELECT user_version FROM pragma_user_version)=4 AND (SELECT count(*) FROM sqlite_master WHERE name='tasks' AND type='table')=1 AND (SELECT count(*) FROM pragma_table_info('tasks') WHERE (name='id' AND type='INTEGER' AND pk=1) OR (name='record' AND type='BLOB'))=2 THEN 'ok' ELSE 'bad' END || '|' || ifnull((SELECT max(id) FROM tasks),0);"
 _sd_db_check() {   # <db> -> SD_MAXID
   local out
   SD_MAXID=""
   out="$(sqlite3 -batch -noheader -readonly "$1" "$SD_CHECK_SQL" 2>/dev/null)" || return 1
-  [ "${out%%"$US"*}" = ok ] || return 1
-  SD_MAXID="${out#*"$US"}"
+  [ "${out%%|*}" = ok ] || return 1
+  SD_MAXID="${out#*|}"
   case "$SD_MAXID" in ''|*[!0-9]*) return 1 ;; esac
   return 0
 }
 
 # The query for one task: rows after <before> whose record holds <tag>, narrowed
-# to those whose request is exactly <request>. One output line, US-separated:
+# to those whose request is exactly <request>. One output line, '|'-separated:
 #   matches, accepted (source typed, a submission id, json id = row id),
-#   row id, submission id, state, reason, title (title last; CR/LF become \001).
+#   row id, submission id, state, title-has-control-characters (0/1), reason,
+#   title (last, so a '|' inside it is harmless). A title with a newline is
+#   flagged by the control-character field and is never accepted.
 _sd_lookup_sql() {   # <before> <tag> <request> -> SD_SQL
-  local t
+  local t cc
   t="CAST(record AS TEXT)"
-  SD_SQL="WITH r AS (SELECT id AS rid, json_extract($t,'\$.id') AS jid, json_extract($t,'\$.submission_id') AS sub, json_extract($t,'\$.request') AS req, json_extract($t,'\$.source') AS src, json_extract($t,'\$.state') AS st, json_extract($t,'\$.reason') AS rs, json_extract($t,'\$.title') AS ti FROM tasks WHERE id > $1 AND instr($t, $(_sd_lit "$2")) > 0), m AS (SELECT * FROM r WHERE req = $(_sd_lit "$3")) SELECT (SELECT count(*) FROM m) || char(31) || (SELECT count(*) FROM m WHERE src='typed' AND ifnull(sub,'')<>'' AND jid = rid) || char(31) || ifnull((SELECT rid FROM m LIMIT 1),'') || char(31) || ifnull((SELECT sub FROM m LIMIT 1),'') || char(31) || ifnull((SELECT st FROM m LIMIT 1),'') || char(31) || ifnull((SELECT rs FROM m LIMIT 1),'') || char(31) || ifnull((SELECT replace(replace(ti,char(10),char(1)),char(13),char(1)) FROM m LIMIT 1),'');"
+  # control characters, found in SQL (the sqlite3 shell prints them escaped)
+  cc="'*[' || char(1) || '-' || char(31) || char(127) || ']*'"
+  SD_SQL="WITH r AS (SELECT id AS rid, json_extract($t,'\$.id') AS jid, json_extract($t,'\$.submission_id') AS sub, json_extract($t,'\$.request') AS req, json_extract($t,'\$.source') AS src, json_extract($t,'\$.state') AS st, json_extract($t,'\$.reason') AS rs, json_extract($t,'\$.title') AS ti FROM tasks WHERE id > $1 AND instr($t, $(_sd_lit "$2")) > 0), m AS (SELECT * FROM r WHERE req = $(_sd_lit "$3")) SELECT (SELECT count(*) FROM m) || '|' || (SELECT count(*) FROM m WHERE src='typed' AND ifnull(sub,'')<>'' AND jid = rid) || '|' || ifnull((SELECT rid FROM m LIMIT 1),'') || '|' || ifnull((SELECT replace(sub,'|','/') FROM m LIMIT 1),'') || '|' || ifnull((SELECT st FROM m LIMIT 1),'') || '|' || ifnull((SELECT ti GLOB $cc FROM m LIMIT 1),0) || '|' || ifnull((SELECT replace(rs,'|','/') FROM m LIMIT 1),'') || '|' || ifnull((SELECT ti FROM m LIMIT 1),'');"
 }
 
 # Decode one answer line of the query above against the row (r_* globals:
@@ -179,14 +183,15 @@ _sd_lookup_sql() {   # <before> <tag> <request> -> SD_SQL
 # matched. A record seen once is bound: later reads must be the same row and
 # submission.
 _sd_decode() {   # <line>
-  local rest="$1" n nok st rs ti end raw prefix
+  local rest="$1" n nok st rs ti ctrl end raw prefix
   SD_STATUS=""; SD_TEXT=""
-  n="${rest%%"$US"*}"; rest="${rest#*"$US"}"
-  nok="${rest%%"$US"*}"; rest="${rest#*"$US"}"
-  p_id="${rest%%"$US"*}"; rest="${rest#*"$US"}"
-  p_sub="${rest%%"$US"*}"; rest="${rest#*"$US"}"
-  st="${rest%%"$US"*}"; rest="${rest#*"$US"}"
-  rs="${rest%%"$US"*}"; ti="${rest#*"$US"}"
+  n="${rest%%|*}"; rest="${rest#*|}"
+  nok="${rest%%|*}"; rest="${rest#*|}"
+  p_id="${rest%%|*}"; rest="${rest#*|}"
+  p_sub="${rest%%|*}"; rest="${rest#*|}"
+  st="${rest%%|*}"; rest="${rest#*|}"
+  ctrl="${rest%%|*}"; rest="${rest#*|}"
+  rs="${rest%%|*}"; ti="${rest#*|}"
   case "$n" in 0) SD_STATUS=absent; return 0 ;; esac
   if [ "$n" != 1 ] || [ "$nok" != 1 ]; then
     SD_STATUS=problem; SD_TEXT="the record for this task is not unique or not from a typed task"; return 0
@@ -202,7 +207,7 @@ _sd_decode() {   # <line>
   esac
   [ "$st" = done ] || { SD_STATUS=pending; return 0; }
   end=" $r_tag"
-  case "$ti" in *[[:cntrl:]]*) SD_STATUS=unverified; return 0 ;; esac
+  [ "$ctrl" = 0 ] || { SD_STATUS=unverified; return 0; }
   case "$ti" in
     "DONE "*) prefix=DONE ;;
     "FAIL "*) prefix=FAIL ;;

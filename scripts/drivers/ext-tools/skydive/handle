@@ -302,7 +302,7 @@ if [ "$s_ok" = true ] && [ "$s_state" = submitted ]; then
   render
 fi
 
-if [ "$s_ok" = false ]; then
+if [ "$s_ok" = false ] && [ "$s_reason" != return_not_taken ]; then
   # Refused by the UI step: Return was not pressed, nothing was submitted.
   txt="$(refusal_text "$s_reason" "$s_detail")"
   if [ "$s_left" = true ]; then
@@ -320,5 +320,8 @@ case "$SD_STATUS" in
   pending|result|failed|unverified) render ;;
 esac
 close_row unknown "no record of it in Skydive's task store"
+if [ "$s_reason" = return_not_taken ]; then
+  say "skydive: may not have been submitted (ticket $r_id). Return was posted but the input box still held the task text, and no record of it is in Skydive's task store. The text may be left in the input box; a person must clear it. It is not resubmitted."
+fi
 SD_STATUS=absent
 render

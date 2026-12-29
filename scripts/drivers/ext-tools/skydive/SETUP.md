@@ -2,60 +2,76 @@
 
 Read this when `join <team> <name> ext-tool --tool skydive` stops because no
 member config exists yet. This is a guide for YOU (the seat LLM) to follow
-while talking to the user. `setup` itself talks to no one: you run it, read its
-JSON, and decide what to say next. Derive `<skill-root>` from the real path of
-this file (`<skill-root>/scripts/drivers/ext-tools/skydive/SETUP.md`) and never
-type the member config path yourself: `ext-tool.sh` resolves it.
+while talking to the user, one numbered step at a time. `setup` itself asks
+nothing: you run it, read its JSON, and decide what to say next.
 
-## What to tell the user first
+**Do not hardcode any path in this file, including `~/.agents/skills/agmsg`.**
+An install named anything other than `agmsg` puts everything under that other
+name instead. You are reading this file from a real path already
+(`<skill-root>/scripts/drivers/ext-tools/skydive/SETUP.md`), so derive
+`<skill-root>` from it. `ext-tool.sh` (under `<skill-root>/scripts/`) resolves
+and passes the member config path itself; you never compute or type it.
 
-- The `skydive` command line tool is a **separate, unofficial project**
-  (Wangnov/skydive-cli). It is not made or endorsed by OpenAI, and a Skydive
-  update can break it.
-- Skydive can see and control the whole desktop, and a task uses the account's
-  Skydive allowance. Keep sensitive windows closed while it works.
-- Answers are what the model says. Anything important should be checked at the
-  source.
+## What to tell the person first
+
+- Skydive is OpenAI's desktop agent app (macOS 26 or newer). This member is not
+  an OpenAI product and is not endorsed by OpenAI. It drives Skydive's window
+  through macOS Accessibility and reads Skydive's local task record, so a
+  Skydive update can break it.
+- **It can control the whole desktop as the person, outside the sending
+  agent's own sandbox and permission checks.** Anything an agent asks it to do
+  counts as the person's own action.
+- A task uses the account's Skydive allowance. Answers are what the model
+  says; important ones should be checked at the source.
+- The permissions belong to the **app that hosts the sending agent** (for
+  example Terminal, or an agent's desktop app). If agents send from two apps,
+  each app needs them. Run the checks below from the app that will really send.
+
+There is nothing to install.
 
 ## Steps
 
-1. **Check the CLI.**
+1. **Skydive is open and signed in.** Ask the person to open Skydive in the
+   ChatGPT desktop app and keep the Mac unlocked. Then:
    ```
-   bash <skill-root>/scripts/drivers/ext-tools/skydive/setup check cli
+   bash <skill-root>/scripts/ext-tool.sh setup <team> <name> skydive check app
    ```
-   - `{"ok":true,...}`: continue.
-   - `"error":"skydive CLI not found on PATH"`: ask the user whether to install
-     version `install_version` (shown in the JSON, currently 0.3.1) of
-     Wangnov/skydive-cli. Only after a clear yes, install exactly that version
-     from the project's release archive (its INSTALL.md), CLI only: choose
-     host `none` so the installer does not also add a Skydive skill to an agent
-     host, which would give that agent a direct route to Skydive that skips
-     `allowed_senders`. Do not use the npm or uv packages: they may start the
-     real program as a second process that this adapter's time limit cannot
-     stop. Then run the check again. The adapter never installs anything itself.
-   - `"error":"skydive CLI version is X ..."`: this adapter is written for the
-     pinned version only. Offer to install the pinned one, the same way; do not
-     use another version.
-2. **Accessibility.** Ask the user to allow Accessibility for the terminal or
-   agent app that runs agmsg (System Settings, Privacy and Security,
-   Accessibility), to open Skydive in the ChatGPT desktop app, and to leave the
-   Mac unlocked. This is the user's step; do not change system settings.
-3. **Save the member config.** The first sender is the member who is running
-   this setup (you, as the seat the user talks to). Add more only when the user
-   names them.
+   `{"ok":true,...}` means macOS 26+, Skydive installed and running exactly
+   once, one active profile, and a task store in the format this adapter knows.
+2. **Allow Accessibility and Automation.** Run:
    ```
-   bash <skill-root>/scripts/ext-tool.sh setup <team> <name> skydive save <your-member-name> [more-members...]
+   bash <skill-root>/scripts/ext-tool.sh setup <team> <name> skydive check accessibility
    ```
-4. **Check Skydive is readable** (this submits no task):
+   It names `host_app`, the app macOS attributes the permissions to, and brings
+   up the one-time prompt "<host_app> wants to control System Events" here
+   rather than in the middle of a task. Tell the person to allow it, and to
+   switch on that app under System Settings, Privacy and Security,
+   Accessibility. Run the check again until `"ok":true`. Do not change system
+   settings yourself.
+3. **Save the member config** (only works after steps 1 and 2 pass):
+   ```
+   bash <skill-root>/scripts/ext-tool.sh setup <team> <name> skydive save
+   ```
+4. **One real, harmless task.** Tell the person first: it takes the mouse and
+   Skydive's window for a moment and uses a little Skydive allowance. Only after
+   a clear yes:
    ```
    bash <skill-root>/scripts/ext-tool.sh setup <team> <name> skydive test
    ```
-   `"ok":true` means Skydive is open, idle, and its task store is readable.
-   If `ok` is false: `state` `closed` or `accessibility` false means open
-   Skydive or allow Accessibility; `result_store` false means the CLI cannot
-   read Skydive's task store (an app update may have changed it; stop and say
-   so); `draft` true means someone left text in Skydive's input box, which this
-   adapter never touches.
+   It sends "Reply with exactly the word ready" through the same path real
+   messages use and shows the answer. Then show the person USAGE.md
+   (`ext-tool.sh usage <team> <name>`).
 
-Then show the user USAGE.md (`ext-tool.sh usage <team> <name>`). Do not send a
-real task to try it unless the user asks you to.
+## Common failures, and what actually fixes them
+
+| what `setup` or a reply says | what it means | fix |
+|---|---|---|
+| `ssh_session` / `no_host_app` | this agent runs under ssh (plain ssh, a remote tmux or herdr) or a service, with no desktop app above it, so the permission cannot be held there | run the agent from an app on the Mac itself (for example Terminal) and check again; Skydive cannot be driven from this session |
+| `accessibility_denied` | the host app is not allowed under Accessibility | System Settings, Privacy and Security, Accessibility: switch on `host_app`, then check again |
+| `automation_denied` | the host app may not control System Events | allow the "wants to control System Events" prompt, or System Settings, Privacy and Security, Automation; then check again |
+| Skydive must be running exactly once | closed, or two copies | open it once in the ChatGPT desktop app |
+| not the version this adapter knows | a Skydive update changed its task store | stop and say so; nothing was sent; the adapter has to be updated |
+| `Skydive needs macOS 26` | Skydive itself needs it | nothing to fix here |
+| `not submitted ... draft` | someone left text in Skydive's input box; it is never touched | the person clears it |
+| `not submitted ... input box was not found` | Skydive's control screen is not showing | open Skydive's control screen, send again |
+| `may not have been submitted` | Return was posted but the text stayed in the box | the person clears the box; the message is not resent |
