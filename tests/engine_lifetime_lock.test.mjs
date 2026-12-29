@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -316,6 +316,39 @@ test('replacing a stale record: a lock published while another is aside stays, a
   assert.equal(readEngineLock(runDir, 'alpha').pid, 400);
   assert.deepEqual(readdirSync(runDir).filter((n) => n.includes('.reap.') || n.endsWith('.takeover')), []);
 });
+
+// Putting a lock back can fail for a reason other than "already there" (a scanner holding the file
+// on Windows, a full disk). The lock that was moved aside may be a live engine's, so it is kept, and
+// this start ends as busy: it neither deletes it nor publishes over it.
+for (const [label, failures, restored] of [['keeps it aside and ends busy when the put-back keeps failing', Infinity, false], ['tries the put-back again and restores it after a short failure', 2, true]]) {
+  test(`replacing a stale record: a lock moved aside that is not the one judged: ${label}`, (t) => {
+    const runDir = runDirIn(t);
+    mkdirSync(runDir, { recursive: true });
+    const lock = engineLockPath(runDir, 'alpha');
+    writeFileSync(lock, `${JSON.stringify({ pid: 99, token: 'old', team: 'alpha' })}\n`);
+    const live = new Set([200, 300]);
+    let b = null;
+    let failed = 0;
+    const a = acquireEngineLock({
+      runDir, team: 'alpha', pid: 200, isAlive: alive(live), cmdlineOf: engineCmd('alpha'),
+      afterCheck: () => { if (!b) b = acquireEngineLock({ runDir, team: 'alpha', pid: 300, isAlive: alive(live), cmdlineOf: engineCmd('alpha'), now: () => Date.now() + 3_600_000 }); },
+      restoreLink: (from, to) => { if (failed < failures) { failed += 1; throw Object.assign(new Error('injected'), { code: 'EIO' }); } return linkSync(from, to); },
+      sleepMs: () => {},
+    });
+    assert.equal(b.held, true);
+    assert.equal(a.held, false, 'the contender that could not put the lock back must not publish its own');
+    const aside = readdirSync(runDir).filter((n) => n.includes('.reap.'));
+    if (restored) {
+      assert.equal(readEngineLock(runDir, 'alpha').pid, 300);
+      assert.deepEqual(aside, []);
+    } else {
+      assert.equal(readEngineLock(runDir, 'alpha'), null, 'the path stays empty; nothing was published over it');
+      assert.equal(aside.length, 1, 'the live record is kept aside');
+      assert.equal(JSON.parse(readFileSync(path.join(runDir, aside[0]), 'utf8')).pid, 300);
+      assert.equal(a.kept !== undefined && a.reason, 'EIO');
+    }
+  });
+}
 
 test('replacing a stale record: a contender that read it before another replaced it leaves the new lock alone', (t) => {
   const runDir = runDirIn(t);

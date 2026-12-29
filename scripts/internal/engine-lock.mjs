@@ -115,7 +115,7 @@ export function liveHolder(record, team, { isAlive = defaultIsAlive, cmdlineOf =
 // Takes the lock or says who holds it. A record whose engine is gone (killed, a crash, a
 // hard kill with no cleanup) is stale and is replaced; two contenders replacing it at once
 // are serialised by a short-lived directory, so only one of them wins.
-export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = defaultIsAlive, cmdlineOf = defaultCmdline, now = Date.now, pid = process.pid, beforeUnlink = null, afterCheck = null, afterMove = null }) {
+export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = defaultIsAlive, cmdlineOf = defaultCmdline, now = Date.now, pid = process.pid, beforeUnlink = null, afterCheck = null, afterMove = null, restoreLink = linkSync, sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }) {
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const path = engineLockPath(runDir, team);
   const token = randomBytes(12).toString("hex");
@@ -194,7 +194,23 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
           else if (taken === null) { try { judged = statSync(aside).ino === unreadable.ino; } catch { judged = false; } }
           // Not the one judged: put it back. link(2) never overwrites, so a lock published at
           // the path in the meantime stays.
-          if (!judged) { try { linkSync(aside, path); } catch { /* the path is taken again */ } }
+          // Only a path taken again (EEXIST) is a reason to let go of what was moved. Any other
+          // failure (a scanner holding the file on Windows, a full disk) is tried again a few
+          // times within a second; if it still fails the file stays aside, because it may be a
+          // live engine's record, and this start ends as busy instead of publishing over it.
+          if (!judged) {
+            let restored = false;
+            let lastError = null;
+            for (let tries = 0; tries < 5 && !restored; tries += 1) {
+              try { restoreLink(aside, path); restored = true; }
+              catch (error) {
+                if (error?.code === "EEXIST") { restored = true; break; }
+                lastError = error;
+                sleepMs(150);
+              }
+            }
+            if (!restored) return { held: false, holder: null, busy: true, kept: aside, reason: lastError?.code ?? "unknown" };
+          }
           try { unlinkSync(aside); } catch { /* gone */ }
         }
       }
