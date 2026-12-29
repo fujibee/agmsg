@@ -257,6 +257,22 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     const exported = JSON.parse(await readFile(exportedPath, "utf8"));
     assert.equal(exported.epoch_revision, "1");
     assert.equal(exported.history.length, 2);
+    const stagedTeamConfig = JSON.parse(await readFile(join(teamDir, "config.json"), "utf8"));
+    stagedTeamConfig.remote_key.epochs.push(laterEpoch);
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(stagedTeamConfig), authorityFileOptions);
+    // A staged or announced rotation must be stated without exporting its unconfirmed identity.
+    await writeFile(join(teamDir, "roster.jsonl"), JSON.stringify({ type: "key_rotated", epoch: "2" }) + "\n", { flag: "a" });
+    const warnings = [];
+    const stderrWrite = process.stderr.write;
+    const pendingHandoffPath = join(root, "pending-age-handoff.json");
+    try {
+      process.stderr.write = chunk => { warnings.push(String(chunk)); return true; };
+      await exportAgeHandoff({ team: "demo", out: pendingHandoffPath });
+    } finally { process.stderr.write = stderrWrite; }
+    assert.match(warnings.join(""), /rotation is pending.*earlier confirmed key history/su);
+    const pendingHandoff = JSON.parse(await readFile(pendingHandoffPath, "utf8"));
+    assert.deepEqual(pendingHandoff.snapshots, stored.age_v1.epoch_snapshots);
+    assert.deepEqual(pendingHandoff.identities.map(entry => entry.key_id), [oldKeyId, newKeyId]);
     const handoffPath = join(root, "age-handoff.json");
     await exportAgeHandoff({ team: "demo", out: handoffPath });
     const handoff = JSON.parse(await readFile(handoffPath, "utf8"));

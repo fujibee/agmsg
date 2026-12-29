@@ -937,9 +937,9 @@ path_without_age() {
 @test "escrow sync: a team that was not joined by device approval is left alone, and an unknown option is refused" {
   run bash "$SCRIPTS/remote.sh" escrow-sync testteam
   [ "$status" -eq 0 ]
-  # its key never came from a server, so a newer one cannot either: exit 11
+  # No approval is not evidence of own-key intent: the newer key could not be checked.
   run bash "$SCRIPTS/remote.sh" escrow-sync testteam --fetch
-  [ "$status" -eq 11 ]
+  [ "$status" -eq 1 ]
   run bash "$SCRIPTS/remote.sh" escrow-sync testteam --nonsense
   [ "$status" -eq 1 ]
   has "$output" "unknown escrow-sync option"
@@ -2223,6 +2223,8 @@ repair_body_for_recorded_kind() {   # <mode, or "none"> -> runs the repair, leav
   # Model only the old key that a recovery backup imports, without running a
   # recovery command or touching any platform secure store.
   bash "$SCRIPTS/join.sh" cloned restored claude-code /tmp/restored-project >/dev/null
+  jq --arg tid "$tid" '.team_id=$tid' "$TEST_SKILL_DIR/teams/cloned/config.json" > "$TEST_SKILL_DIR/teams/cloned/config.json.new"
+  mv "$TEST_SKILL_DIR/teams/cloned/config.json.new" "$TEST_SKILL_DIR/teams/cloned/config.json"
   grep '^AGE-SECRET-KEY-' "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys/$old_key.key" |
     bash "$SCRIPTS/key.sh" import cloned --key-id "$old_key" --identity-stdin >/dev/null
   run bash "$SCRIPTS/key.sh" rotate testteam
@@ -2247,6 +2249,7 @@ repair_body_for_recorded_kind() {   # <mode, or "none"> -> runs the repair, leav
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
   jq '.remote_binding={endpoint:"https://sync.example.test", connected_at:"2026-12-29T00:00:00Z", disconnected_at:null, cipher_profile:"age-v1"} | .remote_key.current={key_id:"old", recipient:"age1test"}' "$cfg" > "$cfg.new"
   mv "$cfg.new" "$cfg"
+  mkdir -p "$TEST_SKILL_DIR/run"
   printf '%s\n' '{"type":"sync_refusal","status":null,"code":"key-approval-required","key_route":"approval","at":"2026-12-29T09:00:00Z","endpoint_host":"sync.example.test"}' > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
   run bash "$SCRIPTS/remote.sh" status testteam
   [ "$status" -eq 0 ]

@@ -54,6 +54,7 @@ async function fixture(t, mode = "own", options = {}) {
     if (request.url === "/v1/keys/bundle") {
       reads += 1;
       if (options.unavailable) { request.socket.destroy(); return; }
+      if (options.denied) return send(404, { error: { code: "not_found" } });
       if (options.limited) { response.setHeader("retry-after", "1"); return send(429, { error: { code: "rate_limited" }, retry_after_s: 1 }); }
       return options.held ? send(200, options.held) : send(409, { error: { code: "no_team_key" } });
     }
@@ -149,7 +150,7 @@ async function fixture(t, mode = "own", options = {}) {
       "--age-checkpoint", `${count - 1}:${createHash("sha256").update(canonicalJson(chain.at(-1))).digest("hex")}`,
       "--age-confirmation", "operator-live", ...identities.flatMap(identity => ["--age-identity", identity])], { env, timeout: 20000 });
   };
-  return { root, origin, bodies, run, body, snapshot, advance, setHeld(value) { options.held = value; }, setQueryUnavailable() { options.unavailable = true; }, setLimited() { options.limited = true; }, config, env, device, get reads() { return reads; } };
+  return { root, origin, bodies, run, body, snapshot, advance, setHeld(value) { options.held = value; }, setQueryUnavailable() { options.unavailable = true; }, setLimited() { options.limited = true; }, setDenied() { options.denied = true; }, config, env, device, get reads() { return reads; } };
 }
 
 test("own-key manual publish never puts a readable made-up key on the recording server", async t => {
@@ -315,6 +316,35 @@ test("a rate-limited key question preserves retry-after and sends no body", asyn
   assert.match(result.stdout, /retry-after 1/);
   assert.doesNotMatch(result.stderr, /Could not tell/);
   assert.equal(f.bodies.length, 0);
+});
+
+for (const route of ["approval", "checking", "own"]) test(`persisted key state is actionable in fresh text and JSON status processes (${route})`, async t => {
+  const f = await fixture(t, route === "own" ? "own" : "default");
+  await writeFile(join(f.root, "run", "remote-sync.t.refusal.json"), JSON.stringify({
+    type: "sync_refusal", status: null, code: route === "approval" ? "key-approval-required" : "key-import-required",
+    key_route: route, at: new Date().toISOString(),
+  }));
+  const text = await f.run("status", "t");
+  assert.equal(text.code, 0, text.stderr);
+  assert.doesNotMatch(text.stdout, /encryption: age-v1, key present/);
+  if (route === "approval") assert.match(text.stdout, /Messages sent since then cannot be read.*[\s\S]*escrow-install 't'/);
+  if (route === "checking") assert.match(text.stdout, /newest team key could not be checked/);
+  if (route === "own") assert.match(text.stdout, /own-key team never takes its key from the server/);
+  const json = await f.run("status", "t", "--json");
+  assert.equal(json.code, 0, json.stderr);
+  const state = JSON.parse(json.stdout).key_status;
+  assert.equal(state.state, { approval: "approval_required", checking: "checking", own: "handoff_required" }[route]);
+  if (route === "approval") assert.match(state.command, /escrow-install t$/);
+  else assert.equal(state.command, null);
+});
+
+test("the real escrow child distinguishes an explicit key denial from an unreachable server", async t => {
+  const f = await fixture(t, "default"); f.setDenied();
+  const report = {};
+  const spawnCall = (command, args, options) => spawn(command, args, { ...options, env: f.env });
+  assert.equal(await runEscrowSync("t", scripts, true, spawnCall, report), 16);
+  assert.equal(f.bodies.length, 0);
+  assert.equal(report.retryAfterS, undefined);
 });
 
 for (const fetchNewer of [false, true]) test(`the engine receives the server wait through the real shell (fetch=${fetchNewer})`, async t => {

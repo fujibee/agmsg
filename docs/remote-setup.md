@@ -405,6 +405,8 @@ On a host with the muse wake hook, the hook only wakes members registered with t
 
 Either way, do not start a sync engine by hand on such a host; an on-demand team needs none.
 
+When an older recovery copy has a team key, `pull` still checks it against the server's newest confirmed snapshot before saying that this computer holds the current key. A default team first tries its existing device approval. Only an explicit refusal from the key endpoint asks for another approval; a network failure keeps the key state unknown and does not open an approval page. `remote.sh status <team>` and its `--json` form keep that state after the engine exits. The approval command is `remote.sh escrow-install <team>` from this installation; it asks once, installs the authenticated bundle, reprocesses the retained messages and requests the engine restart. Existing keys and messages are kept.
+
 ## Extra: end-to-end encryption
 
 The remote team's encryption choice is fixed by its first connect and cannot
@@ -424,6 +426,8 @@ snapshot chain and every epoch identity:
 ```sh
 bash ~/.agents/skills/agmsg/scripts/key.sh handoff <team> --out <bundle-file>
 ```
+
+If a key rotation is still pending on machine A, handoff warns that the file carries the earlier confirmed key history. It does not include the pending key. Wait until the rotation is confirmed on that computer and export a new handoff before trying to read messages that use the newer key.
 
 Transfer that bundle to machine B through a separate trusted channel. The
 message server never distributes key material. Compare the displayed snapshot

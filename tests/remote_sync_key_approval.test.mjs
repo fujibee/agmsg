@@ -1,6 +1,9 @@
+import { isolateTerminalEnv } from "./fixture-env.mjs";
+isolateTerminalEnv();
+
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KEY_IMPORT_REQUIRED, ESCROW_SYNC_INSTALLED, ESCROW_SYNC_OWN_KEY,
@@ -36,8 +39,10 @@ test("a rotated default team first fetches with its existing approval, then reco
 
 test("an unreachable key server does not turn into an approval request or an own-key handoff", async () => {
   const { records, order } = await waitingLoop(1);
-  assert.deepEqual(order, ["cycle", "fetch", "wait"]);
-  assert.deepEqual(records, []);
+  assert.deepEqual(order, ["cycle", "fetch", "record", "wait"]);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].key_route, "checking");
+  assert.notEqual(records[0].code, "key-approval-required");
 });
 
 test("an own-key team records the handoff state immediately instead of requesting another server approval", async () => {
@@ -86,6 +91,26 @@ test("startup denial is persisted for status after the engine has exited", async
     assert.equal(record.code, "key-approval-required");
     assert.equal(record.key_route, "approval");
     assert.doesNotMatch(JSON.stringify(record), /AGE-SECRET|Bearer|access_token/);
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;
+  }
+});
+
+test("a successful startup load clears a persisted key wait without deleting another refusal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-key-wait-clear-"));
+  await mkdir(join(root, "run"));
+  const previous = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = root;
+  const file = join(root, "run", "remote-sync.demo.refusal.json");
+  try {
+    await writeFile(file, JSON.stringify({ code: "key-approval-required", key_route: "approval" }));
+    const loaded = { local_team: "demo" };
+    assert.equal(await loadConfigFetchingNewerKey("demo", "/fixture/scripts", { loadConfigCall: async () => loaded }), loaded);
+    await assert.rejects(access(file), { code: "ENOENT" });
+    await writeFile(file, JSON.stringify({ status: 403, code: "device_revoked" }));
+    await loadConfigFetchingNewerKey("demo", "/fixture/scripts", { loadConfigCall: async () => loaded });
+    assert.equal(JSON.parse(await readFile(file, "utf8")).code, "device_revoked");
   } finally {
     if (previous === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
     else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;

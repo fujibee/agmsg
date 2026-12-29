@@ -535,6 +535,13 @@ async function recordRefusal(team, fact, writeFileCall = writeFile) {
   } catch { /* best-effort */ }
 }
 
+async function clearKeyWait(team) {
+  try {
+    const fact = JSON.parse(await readFile(refusalPath(team), "utf8"));
+    if ([KEY_IMPORT_REQUIRED, "key-approval-required"].includes(fact.code)) await rm(refusalPath(team), { force: true });
+  } catch { /* best-effort */ }
+}
+
 /**
  * Forget it, because a cycle has since succeeded.
  *
@@ -1446,6 +1453,14 @@ export async function exportAgeHandoff(args) {
   validateConfiguredAgeIdentities(config);
   const snapshots = ageSnapshotChain(config.age_v1);
   const latest = snapshots.at(-1);
+  const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+    await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false)));
+  const staged = (teamConfig.remote_key?.epochs ?? []).some(epoch =>
+    /^(0|[1-9][0-9]*)$/u.test(String(epoch?.epoch_revision)) &&
+    BigInt(epoch.epoch_revision) > BigInt(latest.epoch_revision));
+  if (staged || await keyRotationPending(config)) {
+    process.stderr.write("agmsg: a key rotation is pending on this computer. This handoff carries the earlier confirmed key history and cannot open messages using the pending key. Wait for the rotation to be confirmed here, then make a new handoff.\n");
+  }
   const identities = [];
   const seen = new Set();
   for (const epoch of latest.history) {
@@ -5149,9 +5164,11 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
 // could not be started.
 export const ESCROW_SYNC_INSTALLED = 10;
 // remote.sh escrow-sync --fetch exits with this when the server holds no key for the
-// team at all: the team keeps its own key (connected with --e2ee), so a newer key can
-// only come by hand from the machine that rotated it.
+// team because its local binding explicitly keeps its own key (connected with --e2ee).
+// A newer key comes by hand from a computer that has it.
 export const ESCROW_SYNC_OWN_KEY = 11;
+// The key endpoint explicitly refused this approved device (not a network failure).
+export const ESCROW_SYNC_APPROVAL_REQUIRED = 16;
 
 // What to run when this machine does not hold the team's current key. A team that
 // keeps its own key (connected with --e2ee) gets it by hand from the machine that
@@ -5209,7 +5226,9 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
   let ownKey = false;
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await load(team);
+      const loaded = await load(team);
+      await clearKeyWait(team);
+      return loaded;
     } catch (error) {
       if (error?.code !== KEY_IMPORT_REQUIRED) throw error;
       if (attempt > 10) {
@@ -5221,6 +5240,13 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
       const asked = {};
       const status = await sync(team, true, asked);
       ownKey = status === ESCROW_SYNC_OWN_KEY;
+      if (status !== ESCROW_SYNC_INSTALLED) {
+        await recordRefusal(team, {
+          status: null, code: status === ESCROW_SYNC_APPROVAL_REQUIRED ? "key-approval-required" : KEY_IMPORT_REQUIRED,
+          key_route: ownKey ? "own" : status === ESCROW_SYNC_APPROVAL_REQUIRED ? "approval" : "checking",
+          at: new Date().toISOString(),
+        });
+      }
       if (status !== ESCROW_SYNC_INSTALLED) {
         const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, 15 * 60_000) : 0;
         await sleep(Math.max(3000, askedMs));
@@ -5250,6 +5276,7 @@ export async function runLoop(config, options, dependencies = {}) {
   const KEY_FETCH_LIMIT = 40;
   const KEY_FETCH_WAIT_MS = 3000;
   let keyFetchAttempts = 0;
+  let keyWaitRoute = null;
   let escrowEpochsSeen = null;
   // The post-rotation publish of the newest key epoch can fail (the server limiting this machine, a
   // network fault). It is offered again at a spaced cadence, not every cycle: each attempt runs a
@@ -5328,6 +5355,7 @@ export async function runLoop(config, options, dependencies = {}) {
         { pushLimit, pullLimit, idleCheckpoint, watchPaths, skips }, dependencies);
       consecutiveFailures = 0;
       keyFetchAttempts = 0;
+      keyWaitRoute = null;
       {
         // A key rotation became effective (pulled and activated), or the engine
         // just started on a team that has rotated: send the newest epoch to the
@@ -5431,6 +5459,8 @@ export async function runLoop(config, options, dependencies = {}) {
             Object.assign(config, fresh);
             escrowEpochsSeen = config.age_v1_runtime_history?.length ?? 0;
             keyFetchAttempts = 0;
+            keyWaitRoute = null;
+            await clearKeyWait(config.local_team);
           } catch (reloadError) {
             process.stderr.write(`agmsg: the new team key was installed but could not be loaded (${reloadError.message}); queued messages are kept. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
           }
@@ -5439,18 +5469,24 @@ export async function runLoop(config, options, dependencies = {}) {
         // A team that keeps its own key never gets one from the server, so asking
         // KEY_FETCH_LIMIT times first only delays the instruction: say it now.
         const ownKey = status === ESCROW_SYNC_OWN_KEY;
-        if (ownKey && keyFetchAttempts < KEY_FETCH_LIMIT) keyFetchAttempts = KEY_FETCH_LIMIT;
-        if (keyFetchAttempts === KEY_FETCH_LIMIT) {
-          // `remote.sh status` shows a refusal record, so the waiting is visible
-          // there too; the next good cycle clears it.
+        const approvalRequired = status === ESCROW_SYNC_APPROVAL_REQUIRED;
+        if ((ownKey || approvalRequired) && keyFetchAttempts < KEY_FETCH_LIMIT) keyFetchAttempts = KEY_FETCH_LIMIT;
+        const route = ownKey ? "own" : approvalRequired ? "approval" : "checking";
+        if (route !== keyWaitRoute) {
           try {
             await recordRefusalCall(config.local_team, {
-              status: null, code: KEY_IMPORT_REQUIRED, at: nowCall(), endpoint_host: hostOf(config.endpoint),
+              status: null, code: approvalRequired ? "key-approval-required" : KEY_IMPORT_REQUIRED,
+              key_route: route, at: nowCall(), endpoint_host: hostOf(config.endpoint),
             });
           } catch { /* best-effort */ }
+          keyWaitRoute = route;
+        }
+        if (keyFetchAttempts === KEY_FETCH_LIMIT) {
           process.stderr.write(ownKey
             ? `agmsg: another machine rotated the team key, and the server holds no copy of it; queued messages are kept and it will keep asking once a minute. If this team keeps its own key (it was connected with --e2ee), the new one comes by hand. ${keyImportRoute(config.local_team, scriptsRoot, true)}\n`
-            : `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. ${keyImportRoute(config.local_team, scriptsRoot, false)}\n`);
+            : approvalRequired
+              ? `agmsg: the server did not give this computer the newer team key with its existing approval. Messages sent since then cannot be read here yet; queued messages are kept. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(config.local_team)}\n`
+              : `agmsg: another machine rotated the team key and this one could not check the newer key; queued messages are kept and it will keep asking once a minute.\n`);
         }
         // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.
         const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, ESCROW_RETRY_CAP_MS) : 0;
