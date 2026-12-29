@@ -2616,7 +2616,7 @@ empty_pull_two_held_epochs() {
   [ "$status" -eq 0 ]
   db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_db_path testteam' _ "$SCRIPTS")"
   for attempt in $(seq 1 100); do
-    wire="$(sqlite3 "$db" "SELECT m.wire_id FROM sync_messages m JOIN events e ON m.local_id=e.id WHERE m.local_team='testteam' AND e.body='no-change-key-in-force' AND m.server_seq IS NOT NULL LIMIT 1;")"
+    wire="$(sqlite3 -cmd '.timeout 5000' "$db" "SELECT m.wire_id FROM sync_messages m JOIN events e ON m.local_id=e.id WHERE m.local_team='testteam' AND e.body='no-change-key-in-force' AND m.server_seq IS NOT NULL LIMIT 1;")"
     [ -z "$wire" ] || break
     sleep 0.1
   done
