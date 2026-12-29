@@ -61,7 +61,11 @@ export function readProgress(root, team, expectedPid = null, now = Date.now()) {
   return p;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+function isMain() {
+  try { return !!process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; }
+  catch { return false; } // stdin/eval imports have no entrypoint file
+}
+if (isMain()) {
   const [root, team, mode = "text", pid] = process.argv.slice(2);
   if (!root || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(team ?? "")) process.exitCode = 2;
   else {

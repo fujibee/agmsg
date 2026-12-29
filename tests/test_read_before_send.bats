@@ -165,3 +165,40 @@ JS
   [ "$status" -eq 0 ]
   [ "$output" = null ]
 }
+
+count_reader_starts() {
+  local real_node
+  real_node="$(command -v node)"
+  export READER_STARTS="$BATS_TEST_TMPDIR/reader-starts"
+  export AGMSG_NODE="$BATS_TEST_TMPDIR/count-node"
+  {
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf '%s\n' 'case "${1:-}" in */internal/read-before-send.mjs) printf "reader\\n" >> "$READER_STARTS" ;; esac'
+    printf 'exec %q "$@"\n' "$real_node"
+  } > "$AGMSG_NODE"
+  chmod +x "$AGMSG_NODE"
+}
+@test "an ordinary cycle stamp adds zero reader processes to status and a queued send" {
+  count_reader_starts
+  printf '%s\n' '{"type":"sync_cycle_stamp","last_success_at":"2026-12-29T00:00:00Z"}' > "$STAMP"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$READER_STARTS" ]
+  run bash "$SCRIPTS/remote.sh" status testteam --json
+  [ "$status" -eq 0 ]
+  [ ! -e "$READER_STARTS" ]
+  printf 'fetch\nfrom-now\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  printf '%s\n' 'agmsg_fetch_round() { AGMSG_FETCH_REASON=""; return 0; }' >> "$SCRIPTS/lib/fetch-team.sh"
+  bash "$SCRIPTS/internal/storage-sync-driver.sh" start-after testteam "$SERVER" "$REMOTE" 1 0 >/dev/null
+  run bash "$SCRIPTS/send.sh" testteam alice bob waiting
+  [ "$status" -eq 0 ]
+  grep -qF "queued on this machine, not sent yet:" <<< "$output"
+  [ ! -e "$READER_STARTS" ]
+}
+@test "the invocation counter observes one reader when the stamp carries active progress" {
+  count_reader_starts
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  grep -qF "reading earlier messages before sending:" <<< "$output"
+  [ "$(wc -l < "$READER_STARTS" | tr -d ' ')" -eq 1 ]
+}
