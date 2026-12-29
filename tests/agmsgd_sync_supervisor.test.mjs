@@ -783,6 +783,40 @@ test('a fetch team names the same states as the engine: awaiting_unlock, removed
   assert.equal(h.spawned.length, 3, 'a removed device is not asked again until it reconnects');
 });
 
+test('a fetch team waiting for its key tries again at once when a key install records a restart request, and starts no engine', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(12);
+  assert.equal(h.state('od').state, 'awaiting_unlock');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'no request: it waits for the retry window');
+  // the key install asks for a retry (the same file an engine team's install writes)
+  mkdirSync(path.join(h.root, 'run', 'sync-supervisor'), { recursive: true });
+  writeFileSync(path.join(h.root, 'run', 'sync-supervisor', 'od.restart'), `${new Date().toISOString()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'the request ends the wait: one on-demand round trip');
+  assert.match(h.spawned[1].args.join(' '), /fetch/);
+  assert.doesNotMatch(h.spawned[1].args.join(' '), /\brun\b/, 'a round trip, not an engine');
+  h.spawned[1].child.die(0);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'one request is served once: the next round trip is the ordinary tick, not another request');
+});
+
+test('a restart request that arrives inside the tick throttle is kept, and served at the next poll that may run', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(12);
+  assert.equal(h.state('od').state, 'awaiting_unlock');
+  mkdirSync(path.join(h.root, 'run', 'sync-supervisor'), { recursive: true });
+  writeFileSync(path.join(h.root, 'run', 'sync-supervisor', 'od.restart'), `${new Date().toISOString()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'inside the tick throttle nothing starts yet');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'the request was kept, not lost');
+});
+
 test('a round trip that outlives its bound is ended, and one for a team switched back to the engine is ended too', async (t) => {
   const h = fetchHarness(t);
   await h.supervisor.pollOnce();

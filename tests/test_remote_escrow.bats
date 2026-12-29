@@ -1064,7 +1064,7 @@ plaintext_binding_endpoint() {
     SCRIPT_DIR="'"$BATS_TEST_TMPDIR"'/probe"
     _remote_escrow_local_epoch() { echo 3; }
     _remote_escrow_register_device() { return 0; }
-    _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
+    _remote_escrow_query_epoch() { _REMOTE_ESCROW_EPOCH="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"; }
     _remote_escrow_send_epoch() {
       # the server needs epoch N-1 before N, and the first send of epoch 3 fails
       local have; have="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"
@@ -1096,7 +1096,7 @@ plaintext_binding_endpoint() {
     _remote_escrow_install_bundle() { echo refresh >> "$EVENTS"; return 0; }
     _remote_escrow_local_epoch() { echo 3; }
     _remote_escrow_register_device() { return 0; }
-    _remote_escrow_server_epoch() { cat "'"$BATS_TEST_TMPDIR"'/server_epoch"; }
+    _remote_escrow_query_epoch() { _REMOTE_ESCROW_EPOCH="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"; }
     _remote_escrow_send_epoch() {
       # the server needs epoch N-1 before N
       local have; have="$(cat "'"$BATS_TEST_TMPDIR"'/server_epoch")"
@@ -1980,4 +1980,231 @@ account_after_rotation() {
   [ "$(printf '%s' "$posts" | jq -r '.posts[0].account.account_key_version')" = 2 ]
   [ "$(printf '%s' "$posts" | jq '.posts[0].device_copies | length')" -eq 2 ]
   stop_engine testteam
+}
+
+# A device with an account key gets a team's key only when its approval NAMED that team
+# (MOCK_KEYS_REQUIRE_GRANT=1 is that rule). An approved computer that pulls another default
+# team has no such grant yet: the pull itself asks for an approval that names the team.
+@test "escrow pull: an approved computer pulling a second default team by name is approved for that team, then gets its key" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_KEYS_REQUIRE_GRANT=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  # this computer was approved for its own team only
+  curl -sS "$ENDPOINT/_test/clear-grants" >/dev/null
+  local codes_before
+  codes_before="$(device_state | jq -r '.codes')"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "The team key came from the server's escrow."
+  [ "$(device_state | jq -r '.codes')" = "$((codes_before + 1))" ]
+  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$tid\"]" ]
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/pulled-team/keys/$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/pulled-team/config.json").key" ]
+  stop_engine pulled-team
+}
+
+@test "escrow pull: a first pull by name from a new computer ends with the one command that finishes it, and that command gets the key" {
+  skip_if_no_age
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_KEYS_REQUIRE_GRANT=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  curl -sS "$ENDPOINT/_test/clear-grants" >/dev/null
+  # a different computer: its own connection root, so no approval is held
+  export AGMSG_SYNC_CONNECTION_DIR="$BATS_TEST_TMPDIR/second-computer"
+  mkdir -p "$AGMSG_SYNC_CONNECTION_DIR"
+  local codes_before
+  codes_before="$(device_state | jq -r '.codes')"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  # one approval, and it named no team (a pull by name does not know the id yet)
+  [ "$(device_state | jq -r '.codes')" = "$((codes_before + 1))" ]
+  has "$output" "escrow-install 'pulled-team'"
+  lacks "$output" "The team key came from the server's escrow."
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "Asking for one more approval, for this team."
+  has "$output" "Unlocked 'pulled-team'"
+  [ "$(device_state | jq -r '.codes')" = "$((codes_before + 2))" ]
+  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$tid\"]" ]
+  stop_engine pulled-team
+}
+
+# The same setup for the cases below: a team on the server whose key the server holds, and a
+# computer approved for no team.
+keyed_server_and_new_computer() {
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_KEYS_REQUIRE_GRANT=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  curl -sS "$ENDPOINT/_test/clear-grants" >/dev/null
+  export AGMSG_SYNC_CONNECTION_DIR="$BATS_TEST_TMPDIR/second-computer"
+  mkdir -p "$AGMSG_SYNC_CONNECTION_DIR"
+  codes_before="$(device_state | jq -r '.codes')"
+}
+
+@test "escrow pull: a first pull by team id names the team in its one approval and gets the key with no second approval" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "The team key came from the server's escrow."
+  lacks "$output" "does not name"
+  [ "$(device_state | jq -r '.codes')" = "$((codes_before + 1))" ]
+  stop_engine pulled-team
+}
+
+@test "escrow pull: an --e2ee pull is never given an extra approval for a key the server does not hand out" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  # an approved computer pulling an --e2ee team: the 404 is not answered with an approval
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" pulled-team
+  [ "$status" -eq 0 ]
+  stop_engine pulled-team
+  run bash "$SCRIPTS/remote.sh" forget pulled-team
+  curl -sS "$ENDPOINT/_test/clear-grants" >/dev/null
+  codes_before="$(device_state | jq -r '.codes')"
+  run bash "$SCRIPTS/remote.sh" pull --e2ee --endpoint "$ENDPOINT" pulled-team
+  lacks "$output" "Asking for one more approval"
+  [ "$(device_state | jq -r '.codes')" = "$codes_before" ]
+}
+
+@test "escrow-install: a background run (the reason-only ask fetch makes) never opens an approval; it says the command to run" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "escrow-install 'pulled-team'"
+  local after_pull
+  after_pull="$(device_state | jq -r '.codes')"
+  AGMSG_ESCROW_INSTALL_REASON_ONLY=1 run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -ne 0 ]
+  has "$output" "run: bash"
+  has "$output" "escrow-install 'pulled-team'"
+  [ "$(device_state | jq -r '.codes')" = "$after_pull" ]
+}
+
+@test "escrow-install under agmsgd: after the key is installed the retry is asked for at once, and status no longer says to unlock" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  mkdir -p "$AGMSG_SYNC_CONNECTION_DIR/run/sync-supervisor"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  export AGMSG_TEST_DAEMON_HEALTH=ready
+  # agmsgd reported the team as waiting for its key, a moment ago
+  printf '{"state":"awaiting_unlock","reason":"the team has no sync configuration yet; run remote.sh unlock for it","supervisor_pid":%s,"updated_at":"%s"}\n' "$$" \
+    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" > "$AGMSG_SYNC_CONNECTION_DIR/run/sync-supervisor/pulled-team.json"
+  sleep 1
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  local keyfile restartfile
+  keyfile="$AGMSG_SYNC_CONNECTION_DIR/run/remote-credentials/pulled-team/keys/$(jq -r '.remote_key.current.key_id' "$AGMSG_SYNC_CONNECTION_DIR/teams/pulled-team/config.json").key"
+  restartfile="$AGMSG_SYNC_CONNECTION_DIR/run/sync-supervisor/pulled-team.restart"
+  # the order of events: the key is in place first, then agmsgd is asked to try again
+  [ -f "$keyfile" ]
+  [ -s "$restartfile" ]
+  [ "$restartfile" -nt "$keyfile" ] || [ "$(stat -f %m "$restartfile" 2>/dev/null || stat -c %Y "$restartfile")" -ge "$(stat -f %m "$keyfile" 2>/dev/null || stat -c %Y "$keyfile")" ]
+  run bash "$SCRIPTS/remote.sh" status pulled-team
+  lacks "$output" "awaiting_unlock"
+  lacks "$output" "run remote.sh unlock"
+  has "$output" "state starting"
+}
+
+@test "escrow-install: the one more approval names only the asked team and keeps the device and the grants of the other teams, one of them an own-key team" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  # two other teams this computer already reads at this server, granted to its device
+  local other
+  for other in teamA teamB; do
+    mkdir -p "$AGMSG_SYNC_CONNECTION_DIR/teams/$other"
+    printf '{"name":"%s","members":[],"remote_binding":{"endpoint":"%s","remote_team_id":"id-%s","disconnected_at":null,"cipher_profile":"age-v1","team_mode":"%s"}}' \
+      "$other" "$ENDPOINT" "$other" "$([ "$other" = teamA ] && echo own || echo default)" > "$AGMSG_SYNC_CONNECTION_DIR/teams/$other/config.json"
+  done
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  curl -sS "$ENDPOINT/_test/grant?ids=id-teamA,id-teamB" >/dev/null
+  local key_before
+  key_before="$(device_state | jq -r '.last_code_body.device_sign_key')"
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  # same device keys as the first approval: the server keeps the device row and the grants it holds
+  [ "$(device_state | jq -r '.last_code_body.device_sign_key')" = "$key_before" ]
+  # the approval names only the asked team; the grants of A (own key) and B are still there
+  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$tid\"]" ]
+  [ "$(curl -sS "$ENDPOINT/_test/granted" | jq -c '.granted')" = "[\"$tid\",\"id-teamA\",\"id-teamB\"]" ]
+  stop_engine pulled-team
+}
+
+@test "escrow-install: a key refused with another code than not_found (the open-source server answers team-not-found) never opens an approval page" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  local codes_after_pull
+  codes_after_pull="$(device_state | jq -r '.codes')"
+  curl -sS "$ENDPOINT/_test/refusal-code?value=team-not-found" >/dev/null
+  # the answer's code contains the letters but is not the exact code
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -ne 0 ]
+  lacks "$output" "Asking for one more approval"
+  [ "$(device_state | jq -r '.codes')" = "$codes_after_pull" ]
+}
+
+@test "escrow-install: a team that keeps its own key is never asked for an approval" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  local codes_after_pull cfg
+  cfg="$(find "$TEST_SKILL_DIR" "$AGMSG_SYNC_CONNECTION_DIR" -path '*teams/pulled-team/config.json' 2>/dev/null | head -1)"
+  [ -f "$cfg" ]
+  jq '.remote_binding.team_mode="own"' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  codes_after_pull="$(device_state | jq -r '.codes')"
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -ne 0 ]
+  lacks "$output" "Asking for one more approval"
+  [ "$(device_state | jq -r '.codes')" = "$codes_after_pull" ]
+}
+
+# What the repair's approval says about the team's kind: the same as reapprove, from the binding.
+repair_body_for_recorded_kind() {   # <mode, or "none"> -> runs the repair, leaves the sent body in device_state
+  local mode="$1" cfg
+  # a server that takes the kind of each named team
+  ESCROW_FEATURES="$ESCROW_FEATURES,e2ee-team-flag"
+  keyed_server_and_new_computer
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  cfg="$(find "$AGMSG_SYNC_CONNECTION_DIR" -path '*teams/pulled-team/config.json' | head -1)"
+  [ -f "$cfg" ]
+  if [ "$mode" = none ]; then
+    jq 'del(.remote_binding.team_mode)' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  else
+    jq --arg m "$mode" '.remote_binding.team_mode=$m' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  fi
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "Unlocked 'pulled-team'"
+  stop_engine pulled-team
+}
+
+@test "escrow-install: the repair's approval for a team of no recorded kind leaves e2ee_team_ids out, and the team still gets its key" {
+  skip_if_no_age
+  repair_body_for_recorded_kind none
+  [ "$(device_state | jq -c '.last_code_body | has("e2ee_team_ids")')" = false ]
+  lacks "$(device_state | jq -c '.last_code_body')" "e2ee"
+  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$tid\"]" ]
+}
+
+@test "escrow-install: the repair's approval for a default team sends an empty e2ee_team_ids" {
+  skip_if_no_age
+  repair_body_for_recorded_kind default
+  [ "$(device_state | jq -c '.last_code_body.e2ee_team_ids')" = "[]" ]
 }

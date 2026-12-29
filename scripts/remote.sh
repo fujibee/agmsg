@@ -1636,11 +1636,23 @@ _remote_escrow_query_epoch() {
 # Set by _remote_escrow_open_bundle when the server answered that it holds no key for
 # the team: either the team keeps its own key (connected with --e2ee) or the computer
 # that created it has not sent the key yet.
+_remote_escrow_error_code() {   # <response-file> -> the answer's error code, exactly (error.code, or error when it is a string)
+  local doc code
+  doc="$(cat "$1" 2>/dev/null || true)"
+  code="$(_remote_device_field "$doc" '$.error.code')"
+  [ -n "$code" ] || code="$(_remote_device_field "$doc" '$.error')"
+  printf '%s' "$code"
+}
 _REMOTE_ESCROW_NO_KEY=0
+# Set to 1 when the server answered 404 not_found for the key: with an account key that is how it
+# says this device's approval did not name the team (see _remote_device_approve_team). A caller that
+# means to act on it sets _REMOTE_ESCROW_NOT_FOUND_QUIET=1 so the answer is not also printed as an error.
+_REMOTE_ESCROW_NOT_FOUND=0
 _remote_escrow_open_bundle() {
   local team="$1" origin="${2%/}" address="${3%/}" remote_team_id="$4" out_file="$5" \
     identity_file resp code rc=0 team_mode
   _REMOTE_ESCROW_NO_KEY=0
+  _REMOTE_ESCROW_NOT_FOUND=0
   _remote_escrow_ensure_device_key || return 1
   identity_file="$(_remote_device_identity_file "$origin" "$team")"
   team_mode="$(_remote_team_mode_of "$(_remote_team_config "$team")")"
@@ -1659,6 +1671,10 @@ _remote_escrow_open_bundle() {
       [ "${_REMOTE_ESCROW_NO_KEY_QUIET:-0}" = 1 ] \
         || echo "agmsg: the server holds no key for this team yet; nothing was installed." >&2
       _REMOTE_ESCROW_NO_KEY=1
+    elif [ "$code" = "404" ] && [ "$(_remote_escrow_error_code "$resp")" = "not_found" ]; then
+      _REMOTE_ESCROW_NOT_FOUND=1
+      [ "${_REMOTE_ESCROW_NOT_FOUND_QUIET:-0}" = 1 ] \
+        || _remote_escrow_error "$code" "$resp" "the server did not send the team's key bundle"
     else
       _remote_escrow_error "$code" "$resp" "the server did not send the team's key bundle"
     fi
@@ -1742,6 +1758,53 @@ _remote_escrow_install_bundle() {
   AGMSG_UNLOCK_KEY_KIND=service-key bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
   rm -rf "$opened_dir"
   return "$rc"
+}
+
+# The words of the key repair, all in one place (a later change that makes one approval cover every
+# team takes this out). <kind>: pulled (a first pull by name ended without the key), asking (about to
+# ask for one more approval), failed (the key could not be installed), background (a run that never
+# opens an approval page), still (asked, and the server still does not give the key).
+_remote_key_repair_say() {   # <kind> <team>
+  local kind="$1" team="$2" cmd
+  cmd="bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")"
+  case "$kind" in
+    pulled)
+      echo "agmsg: team '$team' was pulled, but this computer may not read it yet. To finish, run this and approve once more in the browser:" >&2
+      echo "agmsg:   $cmd" >&2 ;;
+    asking)
+      echo "agmsg: this computer may not read team '$team' yet. Asking for one more approval, for this team." >&2 ;;
+    failed)
+      echo "agmsg: team '$team' was pulled, but its key could not be installed, so its messages cannot be read here yet." >&2
+      echo "agmsg: to try again: $cmd" >&2 ;;
+    background)
+      echo "agmsg: the approval of this computer does not name team '$team'; run: $cmd" >&2 ;;
+    still)
+      echo "agmsg: the server still does not give the key of team '$team' to this computer after that approval." >&2 ;;
+  esac
+}
+
+# _remote_escrow_install_asking <team> <origin> <address> <remote-team-id> <device-origin> <may-ask> -> 0 when
+# the key was installed. The server answers 404 not_found for the key of a team that this computer's
+# approval did not name (agmsg cloud hands a key to a device only for the teams its approval named).
+# When <may-ask> is 1 that answer is acted on once: an approval that names the team id is asked for
+# (the page opens), then the key is fetched again. When it is 0 the answer is left for the caller to
+# state (a first approval opened in this run, a background run, an own-key team: none opens a page here).
+# One approval at most; a refused or closed page ends it, and the same command can be run again.
+# _REMOTE_ESCROW_NOT_FOUND tells the caller afterwards whether the key was refused that way.
+# This is the only caller of _remote_device_approve_team.
+_remote_escrow_install_asking() {
+  local team="$1" origin="$2" address="$3" team_id="$4" device_origin="$5" may_ask="$6"
+  if _REMOTE_ESCROW_NOT_FOUND_QUIET=1 _remote_escrow_install_bundle "$team" "$origin" "$address" "$team_id"; then
+    return 0
+  fi
+  [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ] && [ "$may_ask" = 1 ] || return 1
+  # A team that keeps its own key never takes one from the server: no approval is asked for it.
+  [ "$(_remote_team_mode_of "$(_remote_team_config "$team")")" != own ] || return 1
+  _remote_key_repair_say asking "$team"
+  _remote_device_approve_team "$device_origin" "$team" "$team_id" || return 1
+  _remote_escrow_install_bundle "$team" "$origin" "$address" "$team_id" && return 0
+  [ "$_REMOTE_ESCROW_NOT_FOUND" -ne 1 ] || _remote_key_repair_say still "$team"
+  return 1
 }
 
 # _remote_pull_team_cipher <address> <team-id> prints the cipher profile the
@@ -1927,6 +1990,7 @@ _remote_device_approve() {
   _remote_device_new_body "$origin" "$team_id_arg" "$machine" "$body" || {
     [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
     rm -f "$body"; return 1; }
+  REMOTE_DEVICE_APPROVAL_OPENED_NOW=1
   if ! _remote_device_flow "$origin" "connect team '$team'" "$body" "$team_id_arg" "$machine"; then
     # Nothing was approved: the saved position has nothing to wait for.
     rm -f "$body" "$pending"
@@ -1953,6 +2017,47 @@ _remote_device_approve() {
       echo "agmsg: this machine's device could not be identified, so the allowed team was not recorded; connecting it again may ask the owner again." >&2
     fi
   fi
+}
+
+# 1 when this run opened a device approval itself (not when it found one already held). A pull by
+# name opens its approval before the team's id is known, so that approval names no team.
+REMOTE_DEVICE_APPROVAL_OPENED_NOW=0
+
+# _remote_device_approve_team <device-origin> <team> <team-id>
+# An approved computer that asks for a team's key and is answered 404 not_found holds an approval
+# that did not name that team (agmsg cloud hands a key to a device only for the teams its approval
+# named). This asks for an approval that names the team id, the same page and the same machine
+# label as reapprove, and stores the device it returns. Nothing local is deleted: the team, its
+# messages and the keys stay. Called from one place, the pull that needs the key.
+_remote_device_approve_team() {
+  local origin="${1%/}" team="$2" team_id="$3" machine body flow_rc=0
+  [ -n "$team_id" ] || return 1
+  machine="$(_remote_device_machine_label)" || return 1
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")" || return 1
+  _remote_host_line
+  # The request names what this team's binding says it is (as reapprove does), so the approval does not
+  # turn a team that keeps its own key, or one with no recorded kind, into an ordinary one. It is cleared
+  # as soon as the approval has run, so nothing after it in the same command is sent with it.
+  REMOTE_DEVICE_TEAM_KIND="$(_remote_team_mode_of "$(_remote_team_config "$team")")"
+  [ -n "$REMOTE_DEVICE_TEAM_KIND" ] || REMOTE_DEVICE_TEAM_KIND=unrecorded
+  _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
+    [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
+    REMOTE_DEVICE_TEAM_KIND=""
+    rm -f "$body"; return 1; }
+  _remote_device_flow "$origin" "approve this machine for team '$team'" "$body" "$team_id" "$machine" || flow_rc=$?
+  REMOTE_DEVICE_TEAM_KIND=""
+  rm -f "$body"
+  [ "$flow_rc" -eq 0 ] || return 1
+  _remote_device_adopt "$origin" "$team" || return 1
+  _remote_device_machine_remember "$machine"
+  if [ -n "$REMOTE_DEVICE_DATA_PLANE_URL" ]; then
+    local data_origin
+    data_origin="$(_remote_endpoint_origin "$REMOTE_DEVICE_DATA_PLANE_URL")"
+    if [ "$data_origin" != "$origin" ]; then
+      _remote_device_data_plane_adopt "$origin" "$data_origin" "$team" "approved again" || return 1
+    fi
+  fi
+  return 0
 }
 
 # _remote_device_data_plane_adopt <device-origin> <data-origin> <team> <what>
@@ -3209,11 +3314,20 @@ cmd_pull() {
   local escrow_refused=0
   if [ "$device_pulled" -eq 1 ] && [ "$binding_cipher" = "age-v1" ] && ! _remote_holds_current_key "$team" "$cfg" \
       && _remote_server_lists_feature "$device_origin" key-escrow; then
-    if _REMOTE_ESCROW_NO_KEY_QUIET=1 _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$pulled_id"; then
+    # An approval opened by this very run (a pull by name opens it before the team's id is known, so
+    # it names no team) is not followed by a second one here: the run ends with the command that
+    # finishes it. An --e2ee team never takes a key from the server.
+    local ask_for_team=1
+    [ "$REMOTE_DEVICE_APPROVAL_OPENED_NOW" -eq 0 ] && [ "$e2ee" -eq 0 ] || ask_for_team=0
+    if _REMOTE_ESCROW_NO_KEY_QUIET=1 _remote_escrow_install_asking "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$pulled_id" "$device_origin" "$ask_for_team"; then
       echo "The team key came from the server's escrow."
     else
       escrow_refused=1
-      if [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ]; then
+      if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ] && [ "$ask_for_team" -eq 0 ] && [ "$e2ee" -eq 0 ]; then
+        _remote_key_repair_say pulled "$team"
+      elif [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+        _remote_key_repair_say failed "$team"
+      elif [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ]; then
         echo "agmsg: the team was pulled; its key is not on this computer yet (the server holds no copy of it), and sync starts once the key is installed." >&2
         _remote_own_key_route "$team" "$endpoint"
       else
@@ -3435,7 +3549,25 @@ cmd_escrow_install() {
   if [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" != "age-v1" ]; then
     echo "agmsg: team '$team' is not an encrypted team; there is no key to fetch." >&2; exit 1
   fi
-  _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" || {
+  # A person running this command may be asked for one more approval (see
+  # _remote_escrow_install_asking); a background run (fetch asks for the reason alone) never opens
+  # an approval page: its last line says the command to run.
+  local device_origin device_ep legacy_origin may_ask=1
+  device_ep="$(_remote_read_config_field "$cfg" '$.remote_binding.device_endpoint')"
+  [ "$device_ep" != "null" ] || device_ep=""
+  if [ -n "$device_ep" ]; then
+    device_origin="$(_remote_endpoint_display "$device_ep")"
+  else
+    legacy_origin="$(_remote_legacy_cloud_device_origin "$endpoint")"
+    device_origin="$(_remote_endpoint_display "${legacy_origin:-$endpoint}")"
+  fi
+  [ "${AGMSG_ESCROW_INSTALL_REASON_ONLY:-0}" != 1 ] || may_ask=0
+  _remote_escrow_install_asking "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" "$device_origin" "$may_ask" || {
+    if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ] && [ "$may_ask" -eq 0 ]; then
+      _remote_key_repair_say background "$team"
+    elif [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+      _remote_key_repair_say failed "$team"
+    fi
     # fetch reads the last line of this command's stderr as its reason, so it asks
     # for the reason alone (AGMSG_ESCROW_INSTALL_REASON_ONLY=1).
     [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ] && [ "${AGMSG_ESCROW_INSTALL_REASON_ONLY:-0}" != 1 ] \
@@ -3749,6 +3881,13 @@ EOF
     _remote_set_catch_up_owed "$team" 0 || true
     [ -z "$catch_up_err" ] || printf '%s\n' "$catch_up_err" >&2
     [ -n "$catch_up_out" ] && printf '%s\n' "$catch_up_out"
+    # Under agmsgd the supervisor waits on this team's missing key and tries again by its own timer
+    # (minutes); the key is here now, so it is asked to try at once.
+    # Only a team agmsgd has reported on is asked: a team it knows nothing about has nothing waiting,
+    # and no engine is started by this request (the supervisor retries one on-demand round trip).
+    if _remote_mode_is_agmsgd && [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.json" ]; then
+      _remote_sync_view request-restart "$team" >/dev/null || echo "agmsg: the key is installed, but agmsgd could not be asked to retry at once; it uses the key at its next try." >&2
+    fi
     echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; this team syncs on demand, so no sync engine was started."
     echo "This team is now local and ready for normal use."
     [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
