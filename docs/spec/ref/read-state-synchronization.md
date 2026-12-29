@@ -355,20 +355,22 @@ read-mark guard rules as `/v1/read-state/sync`. The strict request is:
 
 - `ranges` is a list of `[lo, hi]` pairs of canonical signed-BIGINT decimal
   strings with `0 <= lo <= hi <= current_seq`, sorted by `lo`, neither
-  overlapping nor touching (`hi + 1 < next lo`). It is the member's whole
-  coverage as the client knows it, lowest first; sending it again is
-  idempotent.
+  overlapping nor touching (`hi + 1 < next lo`). It is the member's coverage
+  as the client knows it, lowest first: the range that contains the floor plus
+  at most the lowest 4,096 ranges above it. Sending it again is idempotent. A
+  client with more ranges keeps the rest, sends them once the lower holes close,
+  and reports the clipped tail in its status even when the response is a 200.
 - A member appears at most once per request and is sent whole, never split
-  across requests. A member carries at most 4,097 ranges: the range that
-  contains the floor plus 4,096 above it. A request carries at most 1,000
+  across requests. A request carries at most 1,000
   members and is filled by serialized bytes up to 1 MiB, within the 2 MiB body
   limit, so one member at the limit always fits.
 - `holder_counter` and `include_unlisted_members` mean what they mean on
   `/v1/read-state/sync`. The read-mark guard is called once per request with the
   updated members and their counters, and a stale member's update is dropped
   whole, still answered with 200 and not counted toward any limit.
-- `page_after` is null or `{"member_id":"...","lo":"..."}` from the previous
-  response.
+- `page_limit` is an integer from 1 through 1,000. `page_after` is null or
+  exactly the `next_page_after` of the previous response, `{"member_id":"...",
+  "lo":"..."}`; it is exclusive, and `lo` compares as a number.
 
 In one transaction the server:
 
@@ -398,16 +400,20 @@ The response has the same binding fields as `/v1/read-state/sync`, then:
   "deferred": [
     {"member_id":"018f3f7e-0000-7000-8000-000000000011","reason":"read-state-limit-exceeded","ranges":4120,"limit":4096}
   ],
-  "next_page_after": {"member_id":"018f3f7e-0000-7000-8000-000000000010","lo":"43"},
+  "next_page_after": null,
   "has_more": false
 }
 ```
 
-Items are every stored range of every member, sorted by `(member_id, lo)`. A
-member with no stored range is covered up to `min_available_seq` only. Items
-never exceed `page_limit`; `next_page_after` is null exactly when `has_more` is
-false. `deferred` lists the members of this request whose update was not
-stored, and is empty on pages requested with an empty update list. A deferred
+Items are the stored ranges of the team's active members, and of members
+without a members row only when the request sets `include_unlisted_members`,
+filtered before paging and sorted by `(member_id, numeric lo)`. A member with
+no stored range is covered up to `min_available_seq` only. Items never exceed
+`page_limit`; `next_page_after` is null exactly when `has_more` is false and
+otherwise is the key of the last item returned. `deferred` lists only the
+members of this request whose update was refused by the limit; an update the
+read-mark guard dropped is not listed there. It is empty on pages requested
+with an empty update list. A deferred
 update is not an error: the client keeps every fact, reports the member in its
 status, and sends its ranges again on the next cycle, where it passes once the
 member reads the holes that split them. No block is stored and nothing has to
