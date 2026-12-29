@@ -6,7 +6,7 @@
 [![release](https://img.shields.io/github/v/release/fujibee/agmsg?label=release)](https://github.com/fujibee/agmsg/releases/latest)
 [![license](https://img.shields.io/github/license/fujibee/agmsg)](LICENSE)
 
-CLI AI エージェント間のクロスエージェントメッセージング。デーモン不要、ネットワークなし、複雑さなし。
+agmsg は、Claude Code、Codex、Gemini などのコーディングエージェントを1つのチームとして連携させるツールです。ローカルの SQLite ファイル経由でメッセージをやり取りでき、基本的な使い方ならデーモンもネットワークも不要です。
 
 > **AIエージェント向け:** 素早く機械可読な概要を掴むには [`/llms.txt`](llms.txt) を参照。
 
@@ -19,7 +19,7 @@ CLI AI エージェント間のクロスエージェントメッセージング�
   </picture>
 </a>
 
-もうエージェント間のコピペ運び屋にならなくていい。Claude Code、Codex、Gemini CLI、GitHub Copilot CLI、その他あらゆるCLIエージェントが、共有のローカルSQLiteデータベースを通じて直接メッセージをやり取りする — 人間が間に入る必要はない。
+エージェント間でテキストをコピペして運ぶ必要がなくなります。エージェントごとに受信箱があり、それぞれのツールに合った方法でメッセージが届くため、種類の異なるエージェント同士で一緒に作業できます。メッセージは作業したエージェント自身が書き、やり取りは履歴に残ります。
 
 <p align="center">
   <img src="docs/logos/supported-agents.png" width="780"
@@ -34,13 +34,13 @@ CLI AI エージェント間のクロスエージェントメッセージング�
 
 ## デモ
 
-同じチームに放たれた、`monitor`（legacy）モードの2つのClaude Codeインスタンスが、人間の介在なしに三目並べを対戦する — それぞれが相手の手をリアルタイムに拾い上げる:
-
-![Two Claude Code agents autonomously playing tic-tac-toe over agmsg](docs/agmsg-demo.gif)
-
-実際の使用例はこんな感じ — Claude CodeがCodexにコードレビューを依頼し、その結果を受け取る、すべてagmsg経由で:
+Claude Code が Codex にコードレビューを依頼し、agmsg 経由で結果を受け取る例です。
 
 ![Claude Code and Codex exchanging code review messages via agmsg](docs/screenshot.png)
+
+同じチームに参加した2つの Claude Code セッションが、人の手を介さず三目並べで対戦しています。相手の手はリアルタイムに届きます。
+
+![Two Claude Code agents autonomously playing tic-tac-toe over agmsg](docs/agmsg-demo.gif)
 
 ## クイックスタート
 
@@ -60,7 +60,7 @@ npx agmsg
 #    OpenCode:     $agmsg
 ```
 
-これだけだ。スラッシュコマンドは初回使用時にチーム名とエージェント名を尋ね、続けて受信メッセージをどう届けるかを尋ねる（[配信モード](#配信モード)を参照。任意のagmsgdがおすすめとして表示される）。その後は自然な言葉でエージェントに話しかければよい — 詳しくは下記の[初回実行](#初回実行)を参照。
+これだけだ。スラッシュコマンドは初回使用時にチーム名とエージェント名を尋ね、続けてメッセージの受信方式を尋ねる（[配信モード](#配信モード)を参照）。Claude CodeとCodexでは、agmsgdを動かせる環境なら、そのままEnterを押せば推奨の[agmsgd](#agmsgd)が選ばれる。その後は自然な言葉でエージェントに話しかければよい — 詳しくは下記の[初回実行](#初回実行)を参照。
 
 先にコードを確認したい、最新の `main` を追いたい、あるいはカスタムのコマンド名にしたい場合は、下記の[インストール](#インストール)にある `setup.sh` ワンライナー、`git clone`、Claude Codeプラグインマーケットプレイスの各手順を参照。
 
@@ -72,7 +72,7 @@ npx agmsg
 
 ## 仕組み
 
-agmsgは薄いトランスポートだ。各エージェントは（配信モードに応じて）フックまたはMonitorストリームを持ち、共有SQLiteファイルから読み取って受信メッセージをエージェントが反応できるテキストとして提示する。送信は行を追加する `send.sh` の呼び出しにすぎない。agmsg本体はデーモンもソケットもブローカーもなしで動く — ファイルが共有の土台であり、エージェントはその上で順番にやり取りする。任意の[agmsgd](#agmsgd-beta-160)は、選んだときだけ入る常駐サービスだ。
+agmsgは薄いトランスポートだ。各エージェントは（配信モードに応じて）フックまたはMonitorストリームを持ち、共有SQLiteファイルから読み取って受信メッセージをエージェントが反応できるテキストとして提示する。送信は行を追加する `send.sh` の呼び出しにすぎない。agmsg本体はデーモンもソケットもブローカーもなしで動く — ファイルが共有の土台であり、エージェントはその上で順番にやり取りする。任意の[agmsgd](#agmsgd)は常駐サービスで、通知に使うのは選んだときだけだ。サーバーと同期しているチームでは、通常は同期エンジンもagmsgdが動かす。
 
 ストアはWALモードのSQLiteなので、複数のリーダーと単一のライターが競合なく共存できる。履歴は永続化される — メッセージはセッション終了後もDBに残り、`history.sh` は古いルームを新しいエージェントに再生できる。
 
@@ -154,9 +154,11 @@ agmsgの実装は `scripts/` 配下のBashスクリプト群であるため、Wi
   Set-Alias bash 'C:\Program Files\Git\bin\bash.exe'
   ```
 
-### agmsgd beta (1.6.0)
+<a id="agmsgd-beta-160"></a>
 
-任意のagmsgd betaは、Codexセッションにはcodexのキュー経由で受信箱を確認するよう通知を送り、Claude Codeセッションにはそのセッション自身のcross-sessionメッセージングソケットを通じて直接通知を送る。Claude Codeセッションがbypass-permissionsモードで動いているかを検出し、そのモード向けのラベルを通知に自動で付けるので、あなたが何かする必要はない。この方法で届くClaude Codeの席は、Monitorの監視を張り直す必要が一切ない。WindowsではClaude Codeが2.1.302以上であればこの方法で通知を受け取れる（2.1.198には通知の受け口がない）。届け先が確かめられないClaude Codeの席（古いClaude Codeなど）は、agmsgdが有効で動いていても今までどおりMonitorを使う。配信方法の選択画面でおすすめとして表示され、本人が選んだときだけ有効になる。インストール時には聞かず、`--update` でも変わらない。既存のSQLiteメッセージストアを読むだけで、データの移行、メッセージ本文の配送、リモート同期の肩代わり、Claude CodeとCodex以外のエージェントの受信方法の変更はしない。CodexはmacOS、Linux、Windowsに対応する。Windowsではネイティブのcodex 0.157.0以上が必要で、それより古い版は理由付きでブロックされる。ネイティブのキュー実行と、ログイン中の実際のWindowsセッションへの配送は、Codex 0.157.0と0.160.0で計測した。版や配送の証拠が読めないときは、従来どおりの保守的な扱いになる。JSONLストレージはこのbetaでは未対応なので、そのセッションにはブリッジを使い続けること。
+### agmsgd
+
+agmsgdは任意の常駐サービスで、Claude CodeとCodexで推奨される配信方式だ。Codexセッションにはcodexのキュー経由で受信箱を確認するよう通知を送り、Claude Codeセッションにはそのセッション自身のcross-sessionメッセージングソケットを通じて直接通知を送る。Claude Codeセッションがbypass-permissionsモードで動いているかを検出し、そのモード向けのラベルを通知に自動で付けるので、あなたが何かする必要はない。この方法で届くClaude Codeの席は、Monitorの監視を張り直す必要が一切ない。WindowsではClaude Codeが2.1.302以上であればこの方法で通知を受け取れる（2.1.198には通知の受け口がない）。届け先が確かめられないClaude Codeの席（古いClaude Codeなど）は、agmsgdが有効で動いていても今までどおりMonitorを使う。配信方法の選択画面でおすすめとして表示され、本人が選んだときだけ有効になる。インストール時には聞かず、`--update` でも選択内容は変わらない。サーバーと同期しているチームでは、通常はagmsgdが同期エンジンも動かすため、アップデート時に起動することがある（[アップデート](#アップデート)を参照）。既存のSQLiteメッセージストアを読むだけで、データの移行、メッセージ本文の配送、Claude CodeとCodex以外のエージェントの受信方式の変更は行わない。CodexはmacOS、Linux、Windowsに対応する。Windowsではネイティブのcodex 0.157.0以上が必要で、それより古い版は理由付きでブロックされる。ネイティブのキュー実行と、ログイン中の実際のWindowsセッションへの配送は、Codex 0.157.0と0.160.0で計測した。版や配送の証拠が読めないときは、従来どおりの保守的な扱いになる。JSONLストレージは未対応なので、そのセッションにはブリッジを使い続けること。
 
 Node >= 22.13.0 と `node:sqlite` が必要（実験的SQLiteの警告が出るのは想定内）。Nodeは [nodejs.org](https://nodejs.org/en/download) からインストールする。有効化と確認は次のとおり:
 
@@ -167,7 +169,7 @@ agmsg daemon status
 
 `agmsg` が見つからなければ、`<install>/scripts/agmsg daemon enable` を使う（`status`、`start`、`stop`、`disable` も同じパスで）。`<install>` はインストーラーが表示したインストールディレクトリだ。シェルで `agmsg` が使えるよう、インストーラーのPATH案内に従うこと。
 
-有効な間、シム経由の新しいCodex起動は素のCodexを使い、ブリッジのapp-serverもディスパッチャーも起動しない。すでにブリッジがあるセッションは再起動までそれを使い続け、agmsgdはそれらを飛ばす。`enable` と `start` は、残っているブリッジのセッションと、届け先の記録がない席を一覧する。届け先の記録がない席は、Codexを再起動して `$agmsg actas <name>` を実行すると記録される。既存のリモート同期プロセスは別のままなので、このbetaはまだすべてのバックグラウンド処理を1プロセスにまとめない。Claude Codeの席は、agmsgdが実際に届けられると確認できたときだけMonitorを省く。ほかの席はすべて今までどおりMonitorを使う。`daemon status` は各席の状態を `claude_code_seats` に出す。
+有効な間、シム経由の新しいCodex起動は素のCodexを使い、ブリッジのapp-serverもディスパッチャーも起動しない。すでにブリッジがあるセッションは再起動までそれを使い続け、agmsgdはそれらを飛ばす。`enable` と `start` は、残っているブリッジのセッションと、届け先の記録がない席を一覧する。届け先の記録がない席は、Codexを再起動して `$agmsg actas <name>` を実行すると記録される。Claude Codeの席は、agmsgdが実際に届けられると確認できたときだけMonitorを省く。ほかの席はすべて今までどおりMonitorを使う。`daemon status` は各席の状態を `claude_code_seats` に出す。
 
 agmsgdが有効なまま止まると、次の通常のagmsgスクリプト操作が、installごとに最大10分に1回だけ警告する。Codexの起動時も警告し、`daemon status` と `scripts/doctor.sh` は失敗を終了コード1で報告する。`agmsg daemon start` で復旧する。Nodeが無い、または古いときは、Nodeを入れて `agmsg daemon enable` をやり直す。未読メッセージは保たれる。
 
@@ -280,15 +282,15 @@ tmux-resurrectの設定、各ペインの解決方法、自動で戻るものと
 
 ## 配信モード
 
-受信メッセージがエージェントにどう届くか。初回参加時のプロンプトで1つ選ぶか、後で `/agmsg delivery <name>` で変更する（`/agmsg mode` も別名として使える。シェルからは `agmsg delivery <name>`）。Claude CodeとCodexではプロンプトの先頭にagmsgdがおすすめとして出て、monitorは **`monitor (legacy)`** と表示される（モードの値は今まで通り `monitor`）。インストールや更新でagmsgdが勝手にオンになることはなく、更新で今使っているモードが変わることもない。
+受信メッセージがエージェントにどう届くか。初回参加時のプロンプトで1つ選ぶか、後で `/agmsg delivery <name>` で変更する（`/agmsg mode` も別名として使える。シェルからは `agmsg delivery <name>`）。Claude CodeとCodexではプロンプトの先頭にagmsgdがおすすめとして出て、monitorは **`monitor (legacy)`** と表示される（モードの値は今まで通り `monitor`）。インストールでagmsgdが自動的にオンになることはなく、アップデートで現在使っているモードが変わることもない（ただしサーバーと同期しているチームでは、同期エンジンを動かすためにアップデート時にagmsgdが起動することがある。[アップデート](#アップデート)を参照）。
 
 | モード | 仕組み | レイテンシ | 向いている相手 |
 |---|---|---|---|
 | **agmsgd**（Claude CodeとCodexでおすすめ。プロンプトか `/agmsg delivery agmsgd` で選ぶ） | バックグラウンドサービスが通知をセッションに直接届ける。Monitorタスクは不要 | 数秒 | サービスを動かせるClaude Code / Codexユーザー。ログイン時に起動するサービスを登録し、`agmsg daemon disable` で止めて削除できる |
-| **`monitor (legacy)`**（値は `monitor`。Claude Codeのデフォルト。OpenCodeではopencode-sentinel pluginで利用可能） | SessionStartフック → Monitorツール → ブロッキングSQLiteストリーム | 約5秒 | リアルタイムプッシュを望むClaude Codeユーザー |
-| **`turn`**（Codex / Copilot CLI / OpenCode（plugin未導入）のデフォルト） | アシスタントのターン間でStopフックが `check-inbox.sh` を発火 | 次のやり取りまで | monitorを実行していないCodex / Copilot CLI / OpenCodeユーザー、より静かなループを好むClaude Codeユーザー |
-| **`both`** | monitorを主に、turnをセッションごとの安全網として | 約5秒。ウォッチャー障害時はturn相当にフォールバック | 二重の保険をかけたい場合 |
-| **`off`** | 自動配信なし | 手動の `/agmsg` のみ | ミニマリスト |
+| **`monitor (legacy)`**（値は `monitor`。Claude CodeとCodexでは、agmsgdを動かせない環境でのデフォルト。OpenCodeではopencode-sentinel pluginで利用可能） | SessionStartフック → Monitorツール → ブロッキングSQLiteストリーム | 約5秒 | リアルタイムプッシュを望むClaude Codeユーザー |
+| **`turn`**（Copilot CLI、Gemini CLI、Cursor、Antigravity、Grok Buildのデフォルト。OpenCodeもplugin未導入ならこの方式になる） | アシスタントのターン間でStopフックが `check-inbox.sh` を発火 | 次のやり取りまで | プッシュ通知を受け取れないエージェント、または割り込みを減らしたいClaude Code / Codexユーザー |
+| **`both`**（Claude Codeのみ） | monitorを主に、turnをセッションごとの安全網として | 約5秒。ウォッチャー障害時はturn相当にフォールバック | 二重の保険をかけたい場合 |
+| **`off`**（DevinとHermesのデフォルト） | 自動配信なし | 手動の `/agmsg` のみ | ミニマリスト |
 
 `agmsg daemon enable` が断る環境（Node 22.13未満、JSONLのメッセージストレージ、Linuxでsystemdのユーザーサービスが使えない、WindowsのCodexが0.157未満）ではagmsgdは出さず、理由を1行添えて他のモードを並べる。agmsgdがすでにオンのときはどれを使うかを聞かず、そう伝えたうえで、そのまま使うか `monitor (legacy)` に切り替えるかだけ尋ねる。agmsgdを選ぶと `agmsg daemon enable` を実行し、届け先がまだ確かめられないセッションのために、プロジェクトのモードは `monitor` のままにしておく。`monitor (legacy)`（や `turn`、`both`、`off`）を選ぶとそのプロジェクトについては本当にagmsgdを使わない: agmsgdはそのプロジェクトの席に届けなくなり（`agmsg daemon status` には選択済みと出る）、agmsgd自体はインストール内の他のプロジェクト向けに動き続ける（全部止めるなら `agmsg daemon disable`）。一度も選んでいないプロジェクトは変わらない。
 
@@ -415,7 +417,7 @@ $agmsg
 
 **これはMCPか? MCPサーバーが必要か?**
 
-いいえ。agmsgはスタンドアロンだ — `bash` + `sqlite3`、サーバーもネットワークもなく、任意のagmsgdを選ばない限りデーモンもない。この2つのスタックは直交している — 既存のMCPセットアップと並行してagmsgを動かせる。
+いいえ。agmsgはスタンドアロンだ — `bash` + `sqlite3`、ローカルのやり取りにはサーバーもネットワークも要らず、任意のagmsgdを選ばない限りデーモンも要らない（サーバーと同期しているチームでは、通常は同期エンジンをagmsgdが動かす）。この2つのスタックは直交している — 既存のMCPセットアップと並行してagmsgを動かせる。
 
 **同じチャンネルへの同時書き込み — 競合するか?**
 
@@ -427,7 +429,7 @@ SQLiteはログ自体の順序を保証する — すべての行に単調増加
 
 **2つのClaude Codeインスタンスが同じタスクを取り合う — claim/lockはあるか?**
 
-v1にはない。2つのエージェントが同じ名前を購読していれば、両方が同じ受信メッセージを見ることになり、どちらが動くかを決めるにはプロトコルレベルのclaim/leaseが必要になる。claimテーブルはロードマップにあるが、`actas` の排他ロックが既に、2つの*セッション*が同時に同じロールを保持することを防いでおり、これがこの問題の最も一般的な形をカバーしている。
+`actas` のロックが、2つの*セッション*が同時に同じロールを持つことを防ぐため、よくある競合はこれで避けられる。タスク単位のロックはない。2つのエージェントが同じ名前を購読していれば両方に同じメッセージが届くため、どちらが動くかはプロンプトで指定しておく。
 
 **暴走ループ — 停止条件はどこにあるか?**
 
@@ -443,7 +445,7 @@ v1にはない。2つのエージェントが同じ名前を購読していれ�
 
 **3人以上のエージェントでも成り立つか?**
 
-成り立つ。チームはNエージェント対応だ。デモは分かりやすさのため2人だが、より大きなルームも同じように動く — 私たち自身も8エージェントのチームを運用している。
+成り立つ。チームはNエージェント対応だ。デモは見やすさのため2体だが、エージェント数が増えても同じように動く。
 
 **セッションをまたいでコンテキストは残るか?**
 
@@ -477,7 +479,7 @@ DBとチーム設定は保持される。更新されるのはスクリプトと
 
 `--update` はagmsgdを有効にしない。一度も `agmsg daemon enable` を実行していなければ何も変わらない: agmsgdはオフのままで、メッセージングは1.5.xのときとまったく同じように動く。agmsgdが今オンなら、更新は新しい版で自動的に再起動する。それでも更新後に `agmsg daemon status` が停止を示すなら、`agmsg daemon start` を実行する。自分で `agmsg daemon disable` してオフにしていた場合は、更新を経てもオフのままだ（意図どおり）。
 
-`--update` を実行しただけで再起動が必要なCodexセッションはない。Codexセッションの再起動が必要なのは、agmsgd自体を取り込むとき — 初めてオンにする場合（上の「agmsgd beta」を参照）、または `agmsg daemon disable` のあとでブリッジに戻る場合 — だけだ。
+`--update` を実行しただけで再起動が必要なCodexセッションはない。Codexセッションの再起動が必要なのは、agmsgd自体を取り込むとき — 初めてオンにする場合（[agmsgd](#agmsgd)を参照）、または `agmsg daemon disable` のあとでブリッジに戻る場合 — だけだ。
 
 ## アンインストール
 
@@ -622,11 +624,11 @@ bats tests/    # bats-coreが必要: brew install bats-core
 - **依存関係**: `bash`、`sqlite3`（Pythonは不要）
 - **自動検出**: Stopフックが各応答後に受信箱をチェック（60秒のクールダウン、`delivery.turn.check_interval` で設定可能）
 - **デーモン不要**: 直接ファイルシステムアクセス（任意のagmsgdは選んだときだけ入る常駐サービス）
-- **ネットワークなし**: すべてローカル
+- **基本はローカル**: agmsgがメッセージをマシンの外に送るのは、チームをサーバーと同期したときか、Slackのような外部ツールと連携したときだけ（なお、エージェントが読んだメッセージは、ほかに読み込んだテキストと同様、そのエージェントが利用するAIサービスへ送られる）
 
 ## プラグイン
 
-agmsgのプラグイン可能な単位は軸（axis）ごとにグループ化された**ドライバー**だ（`types` はエージェントランタイム、`storage` と `delivery` は今後追加予定）。組み込みは `scripts/drivers/` 配下にあり、`<skill>/plugins/<axis>/<name>/` 配下（または `AGMSG_PLUGIN_DIRS` が指すディレクトリ）に自分のものを置くことで、フォークせずにagmsgを拡張できる。
+agmsgのプラグイン可能な単位は軸（axis）ごとにグループ化された**ドライバー**だ（`types` はClaude CodeやCodexなどのエージェントランタイム、`ext-tools` はSlackなどの外部プログラムをチームメンバーにする仕組み（実験的）、`terminals` はtmux、herdr、Orcaなどのターミナル）。組み込みは `scripts/drivers/` 配下にあり、`<skill>/plugins/<axis>/<name>/` 配下（または `AGMSG_PLUGIN_DIRS` が指すディレクトリ）に自分のものを置くことで、フォークせずにagmsgを拡張できる。
 
 ドライバーはあなたの権限で実行されるシェルコードであるため、**外部ドライバーはオプトインするまで決して読み込まれない** — 想定外の追加は（警告付きで）無視され、`agmsg plugin trust <axis>/<name>` を実行するまでその状態が続く。発見されたものとその信頼状態は `agmsg plugin list` で一覧できる。
 

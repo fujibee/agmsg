@@ -165,6 +165,59 @@ export const readStateSyncSchema = z
 
 export type ReadStateSyncInput = z.infer<typeof readStateSyncSchema>;
 
+// Covered ranges (feature "read-state-ranges"): a member's coverage as sorted
+// [lo, hi] pairs of server_seq, neither overlapping nor touching. At most the
+// range that contains the floor plus 4,096 above it.
+export const MAX_RANGES_ABOVE_FLOOR = 4096;
+const readRangeSchema = z.tuple([sequenceSchema, sequenceSchema]);
+export const readRangesSyncSchema = z
+  .object({
+    updates: z
+      .array(
+        z
+          .object({
+            member_id: uuidV7Schema,
+            ranges: z.array(readRangeSchema).max(MAX_RANGES_ABOVE_FLOOR + 1),
+            holder_counter: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+          })
+          .strict()
+          .superRefine((value, context) => {
+            let previousHi: bigint | null = null;
+            for (const [index, [lo, hi]] of value.ranges.entries()) {
+              // A malformed element already failed its own check; do not
+              // convert it here.
+              if (!sequencePattern.test(lo) || !sequencePattern.test(hi)) return;
+              const low = BigInt(lo);
+              const high = BigInt(hi);
+              if (high < low) {
+                context.addIssue({ code: "custom", path: ["ranges", index], message: "range ends before it starts" });
+                return;
+              }
+              if (previousHi !== null && low <= previousHi + 1n) {
+                context.addIssue({ code: "custom", path: ["ranges", index], message: "ranges must be sorted and must not overlap or touch" });
+                return;
+              }
+              previousHi = high;
+            }
+          }),
+      )
+      .max(1000),
+    page_after: z
+      .object({ member_id: uuidV7Schema, lo: sequenceSchema })
+      .strict()
+      .nullable(),
+    page_limit: z.number().int().min(1).max(1000),
+    include_unlisted_members: z.boolean().optional(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (new Set(value.updates.map((update) => update.member_id)).size !== value.updates.length) {
+      context.addIssue({ code: "custom", path: ["updates"], message: "member IDs must be distinct" });
+    }
+  });
+
+export type ReadRangesSyncInput = z.infer<typeof readRangesSyncSchema>;
+
 export const agentNameSchema = z.string().refine((value) => {
   const scalars = [...value];
   return (

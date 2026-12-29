@@ -464,6 +464,44 @@ export async function recordSkips(team, skips, writeFileCall = writeFile, rmCall
   } catch { /* best-effort: the next change tries again */ }
 }
 
+// READ MARKS PAUSED, SAID WHERE `status` LOOKS (#2467). A member the server
+// refused for too many exact reads is left out of read updates until the cause
+// can have gone; the driver then tries it again by itself. While it is out,
+// `run/remote-sync.<team>.read-paused.json` names it, so `remote.sh status` can
+// say whose read marks are waiting and that nothing needs to be run. Written
+// only when the set changes (and once after a restart), and removed when it is
+// empty. Best-effort, like the other records: bookkeeping must never take
+// syncing down.
+function readPausedPath(team) {
+  const connectionRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!connectionRoot) throw new Error("sync connection root is unavailable");
+  return join(connectionRoot, "run", `remote-sync.${team}.read-paused.json`);
+}
+
+const readPausedLogged = new Map();
+
+export async function recordReadPaused(team, paused, memo = readPausedLogged,
+  eventCall = async () => {}, writeFileCall = writeFile, rmCall = rm) {
+  const key = JSON.stringify(paused.map((member) => member.member_id));
+  const last = memo.get(team);
+  if (last?.key === key) return;
+  for (const member of last?.paused ?? []) {
+    if (!paused.some((now) => now.member_id === member.member_id)) {
+      await eventCall("read-state.resumed", { member_id: member.member_id, agent: member.agent });
+    }
+  }
+  memo.set(team, { key, paused });
+  try {
+    if (paused.length === 0) {
+      await rmCall(readPausedPath(team), { force: true });
+    } else {
+      await writeFileCall(readPausedPath(team), `${JSON.stringify({
+        type: "sync_read_paused", updated_at: new Date().toISOString(),
+        reason: "read-state-limit-exceeded", members: paused })}\n`);
+    }
+  } catch { /* best-effort: a restarted engine writes it again */ }
+}
+
 export function isRefusal(error) {
   const status = error?.status;
   if (typeof status !== "number") return false;
@@ -4209,14 +4247,28 @@ export async function readStateCycle(config, limit, dependencies = {}, roundCapa
           throw error;
         }
         blockedThisCycle.add(memberId);
+        // The limit the server named goes with the block, so the driver can tell when the member
+        // is under it again (#2467). An absent or odd value leaves the driver's default.
+        const limitNamed = error?.body?.error?.details?.max_exact_per_member;
         await driverCall("read-block", config, [{ type: "sync_read_block", member_id: memberId,
-          reason: "read-state-limit-exceeded" }]);
+          reason: "read-state-limit-exceeded",
+          ...(Number.isSafeInteger(limitNamed) && limitNamed > 0 && limitNamed < 1e9
+            ? { limit: limitNamed } : {}) }]);
         remaining = remaining.filter((update) => update.member_id !== memberId);
         await eventCall("read-state.blocked", { member_id: memberId,
           reported_member_id: reportedMemberId, reason: "read-state-limit-exceeded" });
       }
     }
   }
+  const pausedIds = new Set([...blockedThisCycle, ...prepared
+    .filter((record) => record?.type === "sync_read_blocked" &&
+      record.reason === "read-state-limit-exceeded")
+    .map((record) => record.member_id)]);
+  await (dependencies.recordReadPausedCall ?? recordReadPaused)(config.local_team,
+    members.filter((member) => pausedIds.has(member.member_id))
+      .map((member) => ({ member_id: member.member_id, agent: member.name }))
+      .sort((left, right) => (left.member_id < right.member_id ? -1 : 1)),
+    dependencies.readPausedMemo ?? readPausedLogged, eventCall);
   let pageAfter = null;
   let pageCount = 0;
   const seenFrontiers = new Set();

@@ -2,7 +2,7 @@ export default {
   meta: {
     title: "agmsg — CLI AIエージェント間のクロスエージェントメッセージング",
     description:
-      "エージェント間の伝書鳩をやめましょう。Claude Code、Codex、Gemini、Copilotなどが、共有のローカルSQLiteファイル経由で直接メッセージをやり取りします。デーモンなし、ネットワークなし。",
+      "agmsg は、Claude Code、Codex、Gemini などのコーディングエージェントを1つのチームとして連携させるツールです。ローカルの SQLite ファイル経由でメッセージをやり取りでき、基本的な使い方ならデーモンもネットワークも不要です。",
     ogImageAlt:
       "agmsg — CLI AIエージェントが共有のローカルSQLiteファイル経由でメッセージをやり取りする様子",
   },
@@ -20,7 +20,7 @@ export default {
     titleHighlight: "伝書鳩",
     titleLine2: "もうやめよう。",
     subtitle:
-      "Claude Code、Codex、Gemini、Copilotなどが、共有のローカルSQLiteファイル経由で直接メッセージをやり取りします。デーモンなし、ネットワークなし。",
+      "Claude Code、Codex、Gemini、Copilot などが1つのチームとして連携します。エージェントごとに受信箱があり、ローカルのファイル経由でメッセージをやり取りできます。基本的な使い方なら、デーモンもネットワークも不要です。",
     installTabCli: "CLI",
     installTabMac: "macOS",
     installTabWin: "Windows",
@@ -45,8 +45,8 @@ export default {
       badge: "agmsgなら",
       heading: "エージェント同士が直接メッセージをやり取り",
       sharedLogLabel: "共有ログ",
-      tagNoDaemon: "デーモンなし",
-      tagNoNetwork: "ネットワークなし",
+      tagNoDaemon: "サーバー不要",
+      tagNoNetwork: "基本はローカル",
       tagRealTime: "リアルタイム",
     },
   },

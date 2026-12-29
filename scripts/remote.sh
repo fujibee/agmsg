@@ -3764,6 +3764,7 @@ _remote_sync_engine_refusal() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1
 # through (run/remote-sync.<team>.skipped.json). Nothing is dropped: the engine
 # offers them again and sends them once they can be sent.
 _remote_sync_engine_skipped() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.skipped.json"; }
+_remote_sync_engine_read_paused() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.read-paused.json"; }
 
 # The refusal record, or nothing when a cycle has SINCE succeeded.
 #
@@ -5414,6 +5415,22 @@ _remote_status_one() {
     done
     skipped_id="$(_remote_read_config_field "$skipped_file" '$.rows[5].id' 2>/dev/null)"
     { [ -z "$skipped_id" ] || [ "$skipped_id" = "null" ]; } || echo "		skipped: and more (see $skipped_file)"
+  fi
+  # Whose read marks the server refused for now (#2467), one line each. The engine tries them
+  # again by itself, so the line says there is nothing to run.
+  # One sed and one sqlite3 for the whole list, however many members it names; an unreadable
+  # record prints nothing, like the skipped one above.
+  local paused_file paused_escaped paused_agent
+  paused_file="$(_remote_sync_engine_read_paused "$team")"
+  if [ -f "$paused_file" ]; then
+    paused_escaped=$(LC_ALL=C sed "s/'/''/g" "$paused_file")
+    while IFS= read -r paused_agent; do
+      [ -n "$paused_agent" ] || continue
+      echo "		read marks for $paused_agent are paused: too many reads after an unread message. They resume by themselves once that message is read."
+    done <<EOF
+$(agmsg_sqlite_mem "SELECT json_extract(value,'\$.agent') FROM json_each(json_extract('$paused_escaped','\$.members'))
+  WHERE json_valid('$paused_escaped') AND json_type(value,'\$.agent')='text';" 2>/dev/null)
+EOF
   fi
   if [ "$binding_cipher" = "age-v1" ]; then
     if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then

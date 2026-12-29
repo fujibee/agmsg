@@ -294,6 +294,7 @@ describeDatabase("claim-generation fence", () => {
     const writes = [
       ["/v1/messages", messageBody],
       ["/v1/read-state/sync", { updates: [], page_after: null, page_limit: 10 }],
+      ["/v1/read-state/ranges", { updates: [], page_after: null, page_limit: 10 }],
       ["/v1/roster-snapshot", { sequence: "5", epoch: 0, blob: "c2VhbGVkLXJvc3Rlci12MQ==" }],
     ] as const;
     for (const [path, body] of writes) {

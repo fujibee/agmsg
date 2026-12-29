@@ -185,6 +185,10 @@ try {
         "DELETE FROM read_exact WHERE team_id = $1 AND member_id = ANY($2::uuid[])",
         [manifest.team_id, retiredMemberIds],
       );
+      await client.query(
+        "DELETE FROM read_ranges WHERE team_id = $1 AND member_id = ANY($2::uuid[])",
+        [manifest.team_id, retiredMemberIds],
+      );
     }
     await client.query(
       "DELETE FROM members WHERE team_id = $1 AND NOT (member_id = ANY($2::uuid[]))",

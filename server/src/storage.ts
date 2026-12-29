@@ -6,6 +6,8 @@ import {
   envelopeDigest,
   type Envelope,
   type MessageInput,
+  MAX_RANGES_ABOVE_FLOOR,
+  type ReadRangesSyncInput,
   type ReadStateSyncInput,
   type RosterSnapshotInput,
 } from "./protocol.js";
@@ -57,6 +59,9 @@ const timestampSql = (column: string) => `to_char(${column} AT TIME ZONE 'UTC',
   'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 const MAX_EXACT_PER_MEMBER = 4096;
 const MAX_EXACT_PER_TEAM = 65536;
+// Exact items in one /v1/read-state/sync result answered from ranges, across
+// all members and pages (spec, "The same state for /v1/read-state/sync").
+const V1_EXACT_ITEMS_PER_RESULT = 1000;
 // A name matching more teams than this is answered with an error, not a
 // truncated list. Truncation would be the worse failure: a caller shown "the
 // first N" cannot tell whether its own team is among them, so it would choose
@@ -413,6 +418,9 @@ export async function postMessages(
   return response;
 }
 
+// POST /v1/read-state/sync for clients that speak frontier + exact wire IDs.
+// The state is the same read_ranges that /v1/read-state/ranges keeps; see the
+// spec section "The same state for /v1/read-state/sync".
 export async function syncReadState(
   pool: Pool,
   teamId: string,
@@ -437,8 +445,7 @@ export async function syncReadState(
 
     // member_id is opaque read-state identity here, the same as wire_id
     // below: a late joiner may sync read state before its own member row
-    // has propagated, so this no longer requires membership to exist first
-    // (migration 003 drops the matching foreign keys for the same reason).
+    // has propagated (migration 003).
     for (const update of input.updates) {
       if (BigInt(update.server_seq) > current) {
         throw new ProtocolError(
@@ -451,26 +458,21 @@ export async function syncReadState(
       }
     }
 
-    const exactMembers: string[] = [];
-    const exactWires: string[] = [];
-    for (const update of input.updates) {
-      for (const wireId of update.exact_wire_ids) {
-        exactMembers.push(update.member_id);
-        exactWires.push(wireId);
-      }
-    }
-    const exactIds = [...new Set(exactWires)];
-    const novelExactPairs = new Set<string>();
+    // Each exact wire ID becomes the sequence of its live message or of its
+    // permanent tombstone.
+    const exactIds = [...new Set(input.updates.flatMap((update) => update.exact_wire_ids))];
+    const seqOf = new Map<string, bigint>();
     if (exactIds.length > 0) {
-      const resolved = await client.query<{ id: string }>(
-        `SELECT id::text FROM messages WHERE team_id = $1 AND id = ANY($2::uuid[])
-         UNION
-         SELECT id::text FROM message_tombstones
+      const resolved = await client.query<{ id: string; seq: string }>(
+        `SELECT id::text, team_seq::text AS seq FROM messages
+          WHERE team_id = $1 AND id = ANY($2::uuid[])
+         UNION ALL
+         SELECT id::text, original_team_seq::text FROM message_tombstones
           WHERE team_id = $1 AND id = ANY($2::uuid[])`,
         [teamId, exactIds],
       );
-      const found = new Set(resolved.rows.map((row) => row.id));
-      const missing = exactIds.find((id) => !found.has(id));
+      for (const row of resolved.rows) seqOf.set(row.id, BigInt(row.seq));
+      const missing = exactIds.find((id) => !seqOf.has(id));
       if (missing) {
         throw new ProtocolError(
           400,
@@ -480,121 +482,73 @@ export async function syncReadState(
           binding,
         );
       }
-      const novel = await client.query<{ member_id: string; wire_id: string }>(
-        `SELECT incoming.member_id::text, incoming.wire_id::text
-           FROM unnest($2::uuid[], $3::uuid[]) AS incoming(member_id, wire_id)
-           LEFT JOIN read_exact existing
-             ON existing.team_id=$1 AND existing.member_id=incoming.member_id
-            AND existing.wire_id=incoming.wire_id
-          WHERE existing.wire_id IS NULL`,
-        [teamId, exactMembers, exactWires],
-      );
-      for (const row of novel.rows)
-        novelExactPairs.add(`${row.member_id}:${row.wire_id}`);
     }
-
-    // The authenticated retention floor is a safe baseline for every existing
-    // row. Members without a row receive the same floor logically in the page
-    // query below.
-    await client.query(
-      `UPDATE read_frontiers SET server_seq = GREATEST(server_seq, $2::bigint)
-        WHERE team_id = $1`,
-      [teamId, floor.toString()],
-    );
 
     if (input.updates.length > 0) {
-      await client.query(
-        `INSERT INTO read_frontiers(team_id, member_id, server_seq)
-         SELECT $1, member_id, GREATEST(server_seq, $4::bigint)
-           FROM unnest($2::uuid[], $3::bigint[]) AS incoming(member_id, server_seq)
-         ON CONFLICT (team_id, member_id) DO UPDATE
-           SET server_seq = GREATEST(read_frontiers.server_seq, EXCLUDED.server_seq, $4::bigint)`,
-        [
-          teamId,
-          input.updates.map((update) => update.member_id),
-          input.updates.map((update) => update.server_seq),
-          floor.toString(),
-        ],
+      const stored = await client.query<{ member_id: string; lo: string; hi: string }>(
+        // FOR UPDATE: the start-time union (migrations/015) waits for a
+        // writer that has read, so it cannot slip in before this rewrite.
+        `SELECT member_id::text, lo::text, hi::text FROM read_ranges
+          WHERE team_id = $1 AND member_id = ANY($2::uuid[]) FOR UPDATE`,
+        [teamId, input.updates.map((update) => update.member_id)],
       );
-    }
-
-    if (exactWires.length > 0) {
-      await client.query(
-        `INSERT INTO read_exact(team_id, member_id, wire_id)
-         SELECT $1, member_id, wire_id
-           FROM unnest($2::uuid[], $3::uuid[]) AS incoming(member_id, wire_id)
-         ON CONFLICT DO NOTHING`,
-        [teamId, exactMembers, exactWires],
-      );
-    }
-
-    await deleteCoveredExact(client, teamId, floor);
-
-    const survivingRequestExact =
-      exactWires.length === 0
-        ? new Set<string>()
-        : new Set(
-            (
-              await client.query<{ member_id: string; wire_id: string }>(
-                `SELECT incoming.member_id::text, incoming.wire_id::text
-           FROM unnest($2::uuid[], $3::uuid[]) AS incoming(member_id, wire_id)
-           JOIN read_exact current
-             ON current.team_id=$1 AND current.member_id=incoming.member_id
-            AND current.wire_id=incoming.wire_id`,
-                [teamId, exactMembers, exactWires],
-              )
-            ).rows
-              .filter((row) =>
-                novelExactPairs.has(`${row.member_id}:${row.wire_id}`),
-              )
-              .map((row) => row.member_id),
+      const storedBy = new Map<string, SeqRange[]>();
+      for (const row of stored.rows) {
+        const list = storedBy.get(row.member_id) ?? [];
+        list.push([BigInt(row.lo), BigInt(row.hi)]);
+        storedBy.set(row.member_id, list);
+      }
+      const rowMembers: string[] = [];
+      const rowLo: string[] = [];
+      const rowHi: string[] = [];
+      for (const update of input.updates) {
+        const before = coalesceRanges(storedBy.get(update.member_id) ?? [], floor);
+        const incoming: SeqRange[] = [[0n, BigInt(update.server_seq)]];
+        for (const wireId of update.exact_wire_ids) {
+          const seq = seqOf.get(wireId) as bigint;
+          incoming.push([seq, seq]);
+        }
+        const after = coalesceRanges([...before, ...incoming], floor);
+        const above = after.length - 1;
+        // v1 has no deferred form: an update that does not fit fails whole,
+        // as before, and nothing it carried is acknowledged.
+        if (above > MAX_RANGES_ABOVE_FLOOR && after.length > before.length) {
+          throw new ProtocolError(
+            409,
+            "read-state-limit-exceeded",
+            "read state exceeds the protocol limit",
+            {
+              member_id: update.member_id,
+              member_exact_count: String(above),
+              team_exact_count: String(above),
+              max_exact_per_member: MAX_EXACT_PER_MEMBER,
+              max_exact_per_team: MAX_EXACT_PER_TEAM,
+            },
+            binding,
           );
-
-    const memberOverflow = await client.query<{
-      member_id: string;
-      exact_count: string;
-    }>(
-      `SELECT member_id::text, COUNT(*)::text AS exact_count
-         FROM read_exact WHERE team_id = $1
-        GROUP BY member_id HAVING COUNT(*) > $2
-        ORDER BY COUNT(*) DESC, member_id LIMIT 1`,
-      [teamId, MAX_EXACT_PER_MEMBER],
-    );
-    const teamCountResult = await client.query<{ exact_count: string }>(
-      "SELECT COUNT(*)::text AS exact_count FROM read_exact WHERE team_id = $1",
-      [teamId],
-    );
-    const teamCount = Number(teamCountResult.rows[0]?.exact_count ?? "0");
-    if (memberOverflow.rows[0] || teamCount > MAX_EXACT_PER_TEAM) {
-      const causalMemberId = input.updates.find((update) =>
-        survivingRequestExact.has(update.member_id),
-      )?.member_id;
-      const offender =
-        memberOverflow.rows[0] ??
-        (
-          await client.query<{ member_id: string; exact_count: string }>(
-            `SELECT member_id::text, COUNT(*)::text AS exact_count
-           FROM read_exact WHERE team_id = $1
-            AND ($2::uuid IS NULL OR member_id=$2::uuid)
-          GROUP BY member_id ORDER BY COUNT(*) DESC, member_id LIMIT 1`,
-            [teamId, causalMemberId ?? null],
-          )
-        ).rows[0];
-      throw new ProtocolError(
-        409,
-        "read-state-limit-exceeded",
-        "unabsorbed exact read state exceeds the protocol limit",
-        {
-          member_id: offender?.member_id ?? null,
-          member_exact_count: offender?.exact_count ?? "0",
-          team_exact_count: String(teamCount),
-          max_exact_per_member: MAX_EXACT_PER_MEMBER,
-          max_exact_per_team: MAX_EXACT_PER_TEAM,
-        },
-        binding,
+        }
+        for (const [lo, hi] of after) {
+          rowMembers.push(update.member_id);
+          rowLo.push(lo.toString());
+          rowHi.push(hi.toString());
+        }
+      }
+      await client.query(
+        "DELETE FROM read_ranges WHERE team_id = $1 AND member_id = ANY($2::uuid[])",
+        [teamId, input.updates.map((update) => update.member_id)],
+      );
+      await client.query(
+        `INSERT INTO read_ranges(team_id, member_id, lo, hi)
+         SELECT $1, member_id, lo, hi
+           FROM unnest($2::uuid[], $3::bigint[], $4::bigint[]) AS r(member_id, lo, hi)`,
+        [teamId, rowMembers, rowLo, rowHi],
       );
     }
 
+    // A member's v1 frontier is the end of its coverage contiguous with the
+    // floor. Its exact items are the wire IDs of live messages and tombstones
+    // inside its ranges above that, the newest V1_EXACT_ITEMS_PER_RESULT of
+    // the whole result.
     const after = input.page_after;
     const afterKind = after?.kind === "exact" ? 1 : 0;
     const afterWire = after?.kind === "exact" ? after.wire_id : null;
@@ -611,19 +565,38 @@ export async function syncReadState(
          -- encrypted message stream, so the server never gets its row.
          SELECT member_id FROM members WHERE team_id=$1
          UNION
-         SELECT member_id FROM read_frontiers WHERE team_id=$1 AND $7::boolean
-         UNION
-         SELECT member_id FROM read_exact WHERE team_id=$1 AND $7::boolean
-       ), items AS (
-         SELECT l.member_id, 0 AS kind_order,
-                GREATEST(COALESCE(f.server_seq, 0), $2::bigint) AS server_seq,
-                NULL::uuid AS wire_id
-           FROM listed l LEFT JOIN read_frontiers f
-             ON f.team_id=$1 AND f.member_id=l.member_id
+         SELECT member_id FROM read_ranges WHERE team_id=$1 AND $7::boolean
+       ), frontier AS (
+         SELECT l.member_id,
+                GREATEST($2::bigint, COALESCE(MAX(r.hi), 0)) AS server_seq
+           FROM listed l LEFT JOIN read_ranges r
+             ON r.team_id=$1 AND r.member_id=l.member_id AND r.lo <= $2::bigint + 1
+          GROUP BY l.member_id
+       ), candidates AS (
+         SELECT m.id AS wire_id, m.team_seq AS seq, r.member_id
+           FROM read_ranges r
+           JOIN frontier f ON f.member_id = r.member_id
+           JOIN messages m ON m.team_id=$1 AND m.team_seq BETWEEN r.lo AND r.hi
+          WHERE r.team_id=$1 AND r.lo > f.server_seq
          UNION ALL
-         SELECT e.member_id, 1 AS kind_order, NULL::bigint AS server_seq, e.wire_id
-           FROM read_exact e JOIN listed l ON l.member_id=e.member_id
-          WHERE e.team_id=$1
+         SELECT t.id, t.original_team_seq, r.member_id
+           FROM read_ranges r
+           JOIN frontier f ON f.member_id = r.member_id
+           JOIN message_tombstones t ON t.team_id=$1 AND t.original_team_seq BETWEEN r.lo AND r.hi
+          WHERE r.team_id=$1 AND r.lo > f.server_seq
+       ), covered AS (
+         -- The newest exact items of the whole result, before paging: a
+         -- 1.10 client spends process starts on every item it applies, and
+         -- keeps the older ones from earlier cycles.
+         SELECT DISTINCT wire_id, member_id FROM (
+           SELECT wire_id, member_id FROM candidates
+            ORDER BY seq DESC, member_id
+            LIMIT $8
+         ) newest
+       ), items AS (
+         SELECT member_id, 0 AS kind_order, server_seq, NULL::uuid AS wire_id FROM frontier
+         UNION ALL
+         SELECT member_id, 1 AS kind_order, NULL::bigint, wire_id FROM covered
        )
        SELECT member_id::text, kind_order, server_seq::text, wire_id::text
          FROM items
@@ -641,6 +614,7 @@ export async function syncReadState(
         afterWire,
         input.page_limit + 1,
         input.include_unlisted_members === true,
+        V1_EXACT_ITEMS_PER_RESULT,
       ],
     );
     const hasMore = result.rows.length > input.page_limit;
@@ -667,6 +641,189 @@ export async function syncReadState(
       current_seq: team.current_seq,
       items,
       next_page_after: nextPageAfter,
+      has_more: hasMore,
+    };
+  });
+}
+
+type SeqRange = [bigint, bigint];
+
+// Union of ranges, with everything at or below the floor folded into one range
+// that starts at 0, coalesced so no two ranges overlap or touch. The result
+// always starts with that floor range.
+export function coalesceRanges(ranges: readonly SeqRange[], floor: bigint): SeqRange[] {
+  const all: SeqRange[] = [[0n, floor] as SeqRange, ...ranges].sort(
+    (a: SeqRange, b: SeqRange) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0,
+  );
+  const merged: SeqRange[] = [];
+  for (const [lo, hi] of all) {
+    const last = merged.at(-1);
+    if (last && lo <= last[1] + 1n) {
+      if (hi > last[1]) last[1] = hi;
+    } else {
+      merged.push([lo, hi]);
+    }
+  }
+  return merged;
+}
+
+// POST /v1/read-state/ranges (feature "read-state-ranges"); see
+// docs/spec/ref/read-state-synchronization.md, "Covered ranges".
+export async function syncReadRanges(
+  pool: Pool,
+  teamId: string,
+  rawInput: ReadRangesSyncInput,
+  guardFunction: string | null = null,
+): Promise<Record<string, unknown>> {
+  return inTransaction(pool, async (client) => {
+    const serverId = await serverInstanceId(client);
+    const team = await teamRow(client, teamId, true);
+    if (!team) throw notFound(serverId, teamId);
+    const binding = { serverInstanceId: serverId, teamId };
+    const floor = BigInt(team.min_available_seq);
+    const current = BigInt(team.current_seq);
+
+    // The read-mark guard, as on /v1/read-state/sync: a stale member's update
+    // is dropped whole, before any check, and is not reported as deferred.
+    const stale = await staleMarkMembers(client, guardFunction, teamId, rawInput.updates);
+    const updates = rawInput.updates.filter((update) => !stale.has(update.member_id));
+
+    // A member without a members row is accepted only when the client asked
+    // for unlisted members, the same opt-in that answers for them.
+    if (updates.length > 0 && rawInput.include_unlisted_members !== true) {
+      const listed = new Set((await client.query<{ member_id: string }>(
+        "SELECT member_id::text FROM members WHERE team_id = $1 AND member_id = ANY($2::uuid[])",
+        [teamId, updates.map((update) => update.member_id)],
+      )).rows.map((row) => row.member_id));
+      const unlisted = updates.find((update) => !listed.has(update.member_id));
+      if (unlisted) {
+        throw new ProtocolError(
+          400,
+          "invalid-request",
+          "read ranges name a member that is not listed; set include_unlisted_members",
+          { member_id: unlisted.member_id },
+          binding,
+        );
+      }
+    }
+
+    for (const update of updates) {
+      const last = update.ranges.at(-1);
+      if (last && BigInt(last[1]) > current) {
+        throw new ProtocolError(
+          400,
+          "invalid-request",
+          "read range exceeds the current team sequence",
+          { member_id: update.member_id, hi: last[1] },
+          binding,
+        );
+      }
+    }
+
+    const deferred: Record<string, unknown>[] = [];
+    if (updates.length > 0) {
+      const stored = await client.query<{ member_id: string; lo: string; hi: string }>(
+        // FOR UPDATE: the start-time union (migrations/015) waits for a
+        // writer that has read, so it cannot slip in before this rewrite.
+        `SELECT member_id::text, lo::text, hi::text FROM read_ranges
+          WHERE team_id = $1 AND member_id = ANY($2::uuid[]) FOR UPDATE`,
+        [teamId, updates.map((update) => update.member_id)],
+      );
+      const storedBy = new Map<string, SeqRange[]>();
+      for (const row of stored.rows) {
+        const list = storedBy.get(row.member_id) ?? [];
+        list.push([BigInt(row.lo), BigInt(row.hi)]);
+        storedBy.set(row.member_id, list);
+      }
+      const writeMembers: string[] = [];
+      const rowMembers: string[] = [];
+      const rowLo: string[] = [];
+      const rowHi: string[] = [];
+      for (const update of updates) {
+        const before = coalesceRanges(storedBy.get(update.member_id) ?? [], floor);
+        const incoming = update.ranges.map(([lo, hi]) => [BigInt(lo), BigInt(hi)] as SeqRange);
+        const after = coalesceRanges([...before, ...incoming], floor);
+        const above = after.length - 1;
+        // Stored when it fits, or when it does not add ranges (a read that
+        // bridges two ranges, on a member already over the limit after a
+        // rollback). Otherwise the member keeps what it has and is reported.
+        if (above > MAX_RANGES_ABOVE_FLOOR && after.length > before.length) {
+          deferred.push({
+            member_id: update.member_id,
+            reason: "read-state-limit-exceeded",
+            ranges: above,
+            limit: MAX_RANGES_ABOVE_FLOOR,
+          });
+          continue;
+        }
+        writeMembers.push(update.member_id);
+        for (const [lo, hi] of after) {
+          rowMembers.push(update.member_id);
+          rowLo.push(lo.toString());
+          rowHi.push(hi.toString());
+        }
+      }
+      if (writeMembers.length > 0) {
+        await client.query(
+          "DELETE FROM read_ranges WHERE team_id = $1 AND member_id = ANY($2::uuid[])",
+          [teamId, writeMembers],
+        );
+        await client.query(
+          `INSERT INTO read_ranges(team_id, member_id, lo, hi)
+           SELECT $1, member_id, lo, hi
+             FROM unnest($2::uuid[], $3::bigint[], $4::bigint[]) AS r(member_id, lo, hi)`,
+          [teamId, rowMembers, rowLo, rowHi],
+        );
+      }
+    }
+
+    const after = rawInput.page_after;
+    const result = await client.query<{ member_id: string; lo: string; hi: string }>(
+      `WITH listed AS (
+         SELECT member_id FROM members WHERE team_id=$1
+         UNION
+         SELECT member_id FROM read_ranges WHERE team_id=$1 AND $6::boolean
+       ), head AS (
+         -- Stored ranges can lag a floor that rose since they were written
+         -- (an older image's retention): every range that starts at or next
+         -- to the floor is answered as part of the range from 0.
+         SELECT r.member_id, GREATEST($2::bigint, MAX(r.hi)) AS hi
+           FROM read_ranges r JOIN listed l ON l.member_id = r.member_id
+          WHERE r.team_id = $1 AND r.lo <= $2::bigint + 1
+          GROUP BY r.member_id
+       ), answer AS (
+         SELECT member_id, 0::bigint AS lo, hi FROM head
+         UNION ALL
+         SELECT r.member_id, r.lo, r.hi
+           FROM read_ranges r JOIN listed l ON l.member_id = r.member_id
+           LEFT JOIN head h ON h.member_id = r.member_id
+          WHERE r.team_id = $1 AND r.lo > COALESCE(h.hi, $2::bigint) + 1
+       )
+       SELECT member_id::text, lo::text, hi::text
+         FROM answer
+        WHERE $3::uuid IS NULL OR member_id > $3::uuid
+           OR (member_id = $3::uuid AND lo > $4::bigint)
+        ORDER BY answer.member_id, answer.lo
+        LIMIT $5`,
+      [
+        teamId,
+        floor.toString(),
+        after?.member_id ?? null,
+        after?.lo ?? "0",
+        rawInput.page_limit + 1,
+        rawInput.include_unlisted_members === true,
+      ],
+    );
+    const hasMore = result.rows.length > rawInput.page_limit;
+    const items = result.rows.slice(0, rawInput.page_limit);
+    const last = items.at(-1);
+    return {
+      ...common(serverId, team),
+      current_seq: team.current_seq,
+      items,
+      deferred: rawInput.updates.length === 0 ? [] : deferred,
+      next_page_after: hasMore && last ? { member_id: last.member_id, lo: last.lo } : null,
       has_more: hasMore,
     };
   });
@@ -731,6 +888,22 @@ async function retainThroughLocked(
     [teamId, through.toString()],
   );
   await deleteCoveredExact(client, teamId, through);
+  // Covered ranges: every range that starts at or next to the new floor joins
+  // the range from 0, so a member's count of ranges above the floor only
+  // falls when the floor rises.
+  await client.query(
+    `INSERT INTO read_ranges(team_id, member_id, lo, hi)
+     SELECT $1, member_id, 0, GREATEST($2::bigint, MAX(hi))
+       FROM read_ranges WHERE team_id = $1 AND lo <= $2::bigint + 1
+      GROUP BY member_id
+     ON CONFLICT (team_id, member_id, lo) DO UPDATE
+       SET hi = GREATEST(read_ranges.hi, EXCLUDED.hi)`,
+    [teamId, through.toString()],
+  );
+  await client.query(
+    "DELETE FROM read_ranges WHERE team_id = $1 AND lo > 0 AND lo <= $2::bigint + 1",
+    [teamId, through.toString()],
+  );
   return {
     team_id: teamId,
     old_floor: currentFloor.toString(),

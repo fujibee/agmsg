@@ -19,6 +19,11 @@ setup() {
   printf '%s\n' "$ME" > "$RUN_DIR/cc-instance.$$"
   export HERDR_ENV=1 HERDR_PANE_ID=w1:pB HERDR_SOCKET_PATH=/tmp/herdr/sessions/a/herdr.sock
   unset TMUX TMUX_PANE
+  # Every case here assumes the session is not a child of a Codex managed
+  # daemon. That check walks the real process ancestry, so run from a Codex
+  # tool shell it would say yes and send fix down the token-locate path.
+  # A platform other than Darwin/Linux makes the check answer no.
+  export _AGMSG_COP_PLATFORM=other
   # the writer is a spy: it records its arguments and writes nothing
   agmsg_self_write() { printf 'write %s %s %s %s\n' "$1" "$2" "$3" "$4" >> "$SPY"; echo "seat=$1/$2 sid=$4 pane=$3"; echo "policy=accepted"; return 0; }
 }
