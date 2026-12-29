@@ -444,9 +444,11 @@ Writes:
   may clear its block, send again and be refused again. It re-blocks the
   member with its new frontier and tries once more only after that frontier
   moves, so the refusal costs at most one request per frontier move, never a
-  loop. Nothing stays blocked for good: the frontier moves when the member reads
-  the message holding it back, and that read also closes the hole that split
-  the ranges.
+  loop. The refusal can last as long as its cause does: a hole that stays open
+  (an unread message, a quarantined or unknown sequence) or a range count still
+  over the limit. Meanwhile that member's reads stay local on that client and
+  no message is lost; the block clears once the hole is read or resolved, or
+  by the client's existing unblock command.
 
 Reads:
 
@@ -469,15 +471,18 @@ Reads:
   its frontier passes it, and never withdraws one that stops being sent. The
   older reads above a hole are the ones it already has from earlier cycles;
   the newest are the ones it lacks and the ones a person would notice. A read
-  left out shows as unread on that client, never the reverse. With the cap, a
-  changed cycle on a 1.10 client applies at most one page of exact items plus
-  one frontier per member, less than a changed cycle against a server without
-  the feature.
+  left out shows as unread on that client, never the reverse, and is not
+  promised for a later cycle: an older read may stay unread there until the
+  client updates or the reads before it are covered. No message is lost by it.
+- Bound and cost are for a stable state, with no new reads arriving during
+  the traversal: at most 1,000 exact items plus one frontier per member, which
+  may take two pages at the largest `page_limit`. That is less than a changed
+  cycle on the same client against a server without the feature.
 - The selection is made per request from the state at that moment. The client
-  sends nothing that pins a snapshot, so a read that arrives between two pages
-  can move an item into or out of the newest 1,000. Pages still never repeat
-  or reorder a frontier, and each page stays within the keyset order. An item
-  skipped that way is sent on the next cycle.
+  sends nothing that pins a snapshot, so reads that arrive between two pages
+  can add exact items to the same traversal beyond the bound, or move an item
+  out of the newest 1,000. Pages still never repeat or reorder a frontier, and
+  each page stays within the keyset order.
 
 #### Moving existing state, and rollback
 
