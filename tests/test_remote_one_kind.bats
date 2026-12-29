@@ -187,3 +187,32 @@ nothing_changed() {
   [ "$(device_state | jq -r '.codes')" = 1 ]
   has "$output" "this machine is already approved at that server"
 }
+
+own_key_team() {
+  jq '.remote_key = {current: {key_id: "k-own-key"}}' "$TEST_SKILL_DIR/teams/testteam/config.json" > "$TEST_SKILL_DIR/cfg.tmp" &&
+    mv "$TEST_SKILL_DIR/cfg.tmp" "$TEST_SKILL_DIR/teams/testteam/config.json"
+}
+
+@test "one kind: a team with its own key is named in own_key_team_ids, and e2ee_team_ids is not sent at all" {
+  start_mock MOCK_FEATURES="$ONE_KIND_FEATURES"
+  own_key_team
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >/dev/null 2>&1 || true
+  [ "$(device_state | jq -r '.last_code_body.own_key_team_ids | length')" = 1 ]
+  [ "$(device_state | jq -r '.last_code_body.own_key_team_ids[0] == .last_code_body.team_ids[0]')" = true ]
+  [ "$(device_state | jq -r '.last_code_body | has("e2ee_team_ids")')" = false ]
+}
+
+@test "one kind: a team without a key of its own sends an empty own_key_team_ids, still no e2ee_team_ids" {
+  start_mock MOCK_FEATURES="$ONE_KIND_FEATURES"
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >/dev/null 2>&1 || true
+  [ "$(device_state | jq -r '.last_code_body.own_key_team_ids | length')" = 0 ]
+  [ "$(device_state | jq -r '.last_code_body | has("e2ee_team_ids")')" = false ]
+}
+
+@test "one kind: a server that does not list it keeps e2ee_team_ids and sends no own_key_team_ids" {
+  start_mock MOCK_FEATURES="$NOT_LISTING_FEATURES"
+  own_key_team
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >/dev/null 2>&1 || true
+  [ "$(device_state | jq -r '.last_code_body.e2ee_team_ids | length')" = 1 ]
+  [ "$(device_state | jq -r '.last_code_body | has("own_key_team_ids")')" = false ]
+}
