@@ -216,7 +216,8 @@ If argument is "team" or "team --json":
 
 If argument starts with "send" (e.g. "send misaki check the server"):
 1. Parse target agent and message from the arguments
-2. Determine which team the target agent belongs to, then run:
+2. Determine which team the target agent belongs to. If the target is an ext-tool member (`team.sh` shows its type as `ext-tool (<tool>)`), then before your first send to it in this session run `bash ~/.agents/skills/agmsg/scripts/ext-tool.sh usage $TEAM <to_agent>` and follow what it says.
+3. Run:
    `~/.agents/skills/agmsg/scripts/send.sh $TEAM $AGENT <to_agent> "<message>"`
 
 If argument is "config":
