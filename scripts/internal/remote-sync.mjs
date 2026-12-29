@@ -699,6 +699,8 @@ export async function confirmKeyChanges(config, capabilities, dependencies = {})
     const epoch = chain[index].history?.at(-1);
     if (!epoch) continue;
     const revision = String(epoch.epoch_revision);
+    // Already in force here (journaled, or taken from the chain before): nothing to look up.
+    if (ageHistory(config).some((entry) => String(entry.epoch_revision) === revision)) continue;
     const known = (await journalKeyRotations(config)).some((rotation) => String(rotation.epoch) === revision);
     if (known || (config.age_v1_chain_only ?? []).includes(revision)) continue;
     const place = BigInt(epoch.effective_from_seq) - 1n;
@@ -3421,6 +3423,20 @@ function ageHistory(config) {
 }
 
 export function ageHistoryFor(config) { return ageHistory(config); }
+
+// The epoch entry of a key id among every key this computer holds: the history of the latest
+// confirmed snapshot (it carries all epochs up to it), the first snapshot's, and the journaled
+// runtime epochs. First match from the newest.
+export function heldEpoch(config, keyId) {
+  const chain = ageSnapshotChain(config.age_v1);
+  const lists = [...chain].reverse().map((snapshot) => snapshot.history ?? []);
+  lists.push(config.age_v1_runtime_history ?? []);
+  for (const list of lists) {
+    const entry = [...list].reverse().find((candidate) => candidate.key_id === keyId);
+    if (entry) return entry;
+  }
+  return null;
+}
 
 // The epoch a roster snapshot AT `sequence` is sealed under: the one
 // effective for the message that would come right after it (effective_from_seq
@@ -6858,8 +6874,10 @@ export async function unlockCatchUp(config, dependencies = {}) {
   } catch {
     throw new Error("the roster snapshot blob is not a sealed envelope");
   }
-  const epochEntry = typeof keyId === "string" ?
-    ageHistory(config).find((entry) => entry.key_id === keyId) : null;
+  // The keys this computer HOLDS (the latest confirmed snapshot chain), not only the ones
+  // in force from its journal: a computer that holds the newer key but has not yet taken in
+  // the change record would otherwise say its key is "not installed" and stay locked.
+  const epochEntry = typeof keyId === "string" ? heldEpoch(config, keyId) : null;
   const identityFile = epochEntry ? config.age_v1?.identity_files?.[keyId] : null;
   if (!identityFile) {
     throw new Error("this team's key is still not installed for the roster snapshot's key_id");

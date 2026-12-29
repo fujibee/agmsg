@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { ageHistoryFor, confirmKeyChanges, cycle, evaluatePull, selectWriteProfile } from "../scripts/internal/remote-sync.mjs";
+import { ageHistoryFor, confirmKeyChanges, cycle, evaluatePull, heldEpoch, selectWriteProfile } from "../scripts/internal/remote-sync.mjs";
 import { sealEnvelope } from "../scripts/internal/sync-cipher.mjs";
 
 const manifest = JSON.parse(await readFile(
@@ -499,4 +499,13 @@ test("START S5: a failing request is retried by the next cycle, nothing is put i
   await assert.rejects(confirmKeyChanges(config, startCaps(config), deps), (error) => error.status === 503);
   assert.equal(journaled.length, 0);
   assert.deepEqual(config.age_v1_runtime_history, []);
+});
+
+test("START S6: a key held in the latest confirmed chain is found by key id although its change record is not journaled (a locked machine's catch-up)", async () => {
+  const { config } = await twoEpochs({ inForce: false });
+  // Not in force (no journal line, nothing put in force), yet held: the catch-up must find it.
+  assert.equal(ageHistoryFor(config).some((entry) => entry.key_id === "key-b"), false);
+  assert.equal(heldEpoch(config, "key-b")?.key_id, "key-b");
+  assert.equal(heldEpoch(config, "key-a")?.key_id, "key-a");
+  assert.equal(heldEpoch(config, "key-unknown"), null);
 });
