@@ -472,3 +472,38 @@ print('CLEAN' if not bad else repr(bad))
   run down_notice_print_seats "$(printf 'crew\tdana')"
   [ -z "$output" ]
 }
+
+# A record can hold NUL bytes: a file the OS zero-filled after a hard reset (Windows), one written
+# as UTF-16, or a good record with a NUL tail. The shell drops them and, on bash 4.4 and newer,
+# warns on stderr for every read. The records are read without that noise, and a record that is
+# nothing but NUL bytes (the notice itself is gone until the component reports again) is skipped,
+# not shown as an empty row.
+@test "records with NUL bytes: read silently, the readable ones still shown, an all-NUL one skipped" {
+  down_notice_set good down "the engine is down" "bash remote.sh sync start t1"
+  python3 - "$DIR" <<'PY'
+import sys
+d = sys.argv[1]
+rec = open(d + '/good.json', 'rb').read()
+open(d + '/nulfill.json', 'wb').write(b'\0' * len(rec))
+open(d + '/nultail.json', 'wb').write(rec.replace(b'good', b'nultail') + b'\0' * 40)
+open(d + '/utf16.json', 'wb').write(rec.replace(b'good', b'utf16').decode().encode('utf-16-le'))
+PY
+  down_notice_list >"$BATS_TEST_TMPDIR/list.out" 2>"$BATS_TEST_TMPDIR/list.err"
+  [ ! -s "$BATS_TEST_TMPDIR/list.err" ]
+  [ "$(wc -l <"$BATS_TEST_TMPDIR/list.out" | tr -d ' ')" -eq 3 ]
+  refute grep -q "^$(printf '\t')" "$BATS_TEST_TMPDIR/list.out"
+  cut -f1 "$BATS_TEST_TMPDIR/list.out" | sort | tr '\n' ' ' | grep -qF "good nultail utf16 "
+  down_notice_print >"$BATS_TEST_TMPDIR/print.out" 2>"$BATS_TEST_TMPDIR/print.err"
+  [ ! -s "$BATS_TEST_TMPDIR/print.err" ]
+  [ "$(grep -c '^AGMSG: ' "$BATS_TEST_TMPDIR/print.out")" -eq 3 ]
+  down_notice_print_once >"$BATS_TEST_TMPDIR/once.out" 2>"$BATS_TEST_TMPDIR/once.err"
+  [ ! -s "$BATS_TEST_TMPDIR/once.err" ]
+  [ "$(grep -c '^AGMSG: ' "$BATS_TEST_TMPDIR/once.out")" -eq 3 ]
+}
+
+@test "a record without a trailing newline is read whole" {
+  mkdir -p "$DIR"
+  printf '{"component":"nonl","state":"down","reason":"r","recovery":"c","since":"2026-12-29T00:00:00Z","updated":"2026-12-29T00:00:00Z"}' > "$DIR/nonl.json"
+  run down_notice_list
+  [ "$output" = "$(printf 'nonl\tdown\t2026-12-29T00:00:00Z\tr\tc')" ]
+}
