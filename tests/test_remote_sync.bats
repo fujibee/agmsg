@@ -2710,3 +2710,25 @@ store_file_stats() {
     storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
   [ "$(storage_history demo | jq -s '[.[]|select(.body=="opened by a new pull")]|length')" -eq 1 ]
 }
+
+@test "sync contract: a row stored before the older-key mark is a candidate once and leaves the blocking count when reprocessing marks it" {
+  local wire=550e8400-e29b-41d4-a716-4466554400d1 old marked count
+  old=$(jq -nc --arg id "$wire" '
+    {type:"sync_pull_message",server_seq:"1",id:$id,
+     server_received_at:"2026-07-20T13:05:00.000000Z",
+     envelope:{v:1,cipher:"age-v1",key_id:"epoch-1",blob:"YWdl"},
+     status:"policy_violation",reason:"envelope key_id violates effective epoch",
+     policy_revision:"0",local_security_revision:"0"}')
+  printf '%s\n%s\n' "$old" '{"type":"sync_pull_cursor","next_after":"1"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  count=$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 </dev/null |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')
+  [ "$count" -eq 1 ]
+  # Reprocessing evaluates it again; the epochs now say the key is older, so it is marked.
+  marked=$(printf '%s\n' "$old" | jq -c '.reason="key-older-than-in-force"')
+  printf '%s\n%s\n' "$marked" '{"type":"sync_pull_cursor","next_after":"1"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  count=$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 </dev/null |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')
+  [ "$count" -eq 0 ]
+}

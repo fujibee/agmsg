@@ -5714,11 +5714,7 @@ EOF
       fi
       final_unreadable="$(_remote_quarantine_final_count "$team")"
       if [ -n "$final_unreadable" ]; then
-        if [ "$final_unreadable" = 1 ]; then
-          echo "		1 message was sealed with an older key than the one in force and is not shown here"
-        else
-          echo "		$final_unreadable messages were sealed with an older key than the one in force and are not shown here"
-        fi
+        echo "		messages not shown: $final_unreadable (sent with an older key after the key was changed)"
       fi
     else
       echo "		encryption: age-v1, local key missing"
@@ -5938,9 +5934,9 @@ status = {
     "skipped": skipped,
 }
 # Messages sealed with a key older than the one in force at their place: final, never
-# blocking. Present only when there are some; a missing key is reported elsewhere.
-if os.environ.get("OLD_KEY_COUNT", "").isdigit():
-    status["messages_sealed_with_older_key"] = int(os.environ["OLD_KEY_COUNT"])
+# blocking. Always present, 0 when none; a missing key is reported elsewhere.
+status["messages_sealed_with_older_key"] = int(os.environ["OLD_KEY_COUNT"]) \
+    if os.environ.get("OLD_KEY_COUNT", "").isdigit() else 0
 if os.environ.get("ENGINE_RUNNER"):
     status["engine_runner"] = os.environ["ENGINE_RUNNER"]
 # The device credential, when this install holds one: the device id, how long the cached token
