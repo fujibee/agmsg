@@ -4920,7 +4920,7 @@ cmd_connect() {
     if ! _remote_escrow_pending_read "$escrow_pending"; then
       # Stopped, not guessed past: the team chose escrow, and running on without the
       # record would take the manual-key (or plain) path for a team that already has
-      # its key. Stated stop with cause and recovery (class B, koit 11-04).
+      # its key. Stop with the cause and a way to recover the unfinished connect.
       echo "agmsg: the record of this team's unfinished connect ($escrow_pending) cannot be read; nothing was sent." >&2
       echo "agmsg: to go on, remove that file and run the line again with --e2ee: the team then keeps its own key, and another machine needs that key by hand (key.sh handoff)." >&2
       exit 1
