@@ -17,14 +17,25 @@
 //         text_left is true only when the request text may still be in the
 //         input box (Return was not pressed). A draft that was already there
 //         is never touched.
-// --type  chooses the fallback way of entering the text: System Events
-//         keystroke into Skydive (Skydive is brought to the front for it)
-//         instead of setting the value. For the probe to try if setting the
-//         value does not make Skydive take the text. Untested until a real run.
+// --type  the fallback way of entering the text: System Events keystroke
+//         instead of setting the value. IT TAKES FOCUS: Skydive is brought to
+//         the front, and keystroke goes to whatever app is in front, so it is
+//         refused unless Skydive really is frontmost right before typing.
+//         Not used by the probe; untested until a real run shows it is needed.
+//
+// Phases: before the text is set a refusal means nothing was typed; after it
+// is set and before Return a refusal means the text may be left in the box
+// (text_left true); once Return has started nothing is ever reported as a
+// refusal: an error then is {ok: null, state: "uncertain"}, which the adapter
+// treats as "may have been submitted".
+//
+// "submitted" is claimed only after Return is seen to have taken: within about
+// 3 s the box is empty (or gone), or Stop Skydive is enabled, or Working
+// appears. Otherwise: reason return_not_taken, text_left true.
 //
 // Refusal codes: closed, twice, accessibility_denied, automation_denied,
-// ui_error, busy, state_unknown, draft, no_composer, no_request,
-// value_mismatch, became_busy, return_failed.
+// ui_error, busy, state_unknown, draft, no_composer, no_request, not_frontmost,
+// value_mismatch, became_busy, return_not_taken. Other result: uncertain.
 
 ObjC.import('Foundation');
 ObjC.import('CoreGraphics');
@@ -47,8 +58,11 @@ function safe(fn, dflt) {
   try { var v = fn(); return v === undefined ? dflt : v; } catch (e) { return dflt; }
 }
 
+var walked = 0;   // elements visited, for the probe's timings
+
 // Walk the accessibility tree below `el`, depth-limited.
 function walk(el, depth, visit) {
+  walked++;
   visit(el);
   if (depth >= 9) return;
   var kids = safe(function () { return el.uiElements(); }, []);
@@ -58,7 +72,7 @@ function walk(el, depth, visit) {
 function classifyError(e) {
   var m = String(e && e.message ? e.message : e);
   if (m.indexOf('-1743') >= 0) return { reason: 'automation_denied', detail: m };
-  if (m.indexOf('-25211') >= 0 || m.toLowerCase().indexOf('assistive') >= 0)
+  if (m.indexOf('-25211') >= 0 || m.indexOf('-1719') >= 0 || m.toLowerCase().indexOf('assistive') >= 0)
     return { reason: 'accessibility_denied', detail: m };
   return { reason: 'ui_error', detail: m };
 }
@@ -150,9 +164,17 @@ function probe() {
     var wins = proc.windows();
     out.windows = wins.map(function (w) { return safe(function () { return w.name(); }, null); });
     out.ui = { ok: true };
+    var t0 = Date.now();
     out.session_menu = sessionItems(proc).map(function (i) { return { name: i.name, enabled: i.enabled }; });
+    var t1 = Date.now();
+    walked = 0;
     out.working_element = hasWorking(proc);
+    var w1 = walked, t2 = Date.now();
+    walked = 0;
     out.composer = describeComposer(findComposer(proc));
+    var w2 = walked, t3 = Date.now();
+    out.timings = { session_items_ms: t1 - t0, has_working_ms: t2 - t1, find_composer_ms: t3 - t2,
+                    elements_walked_has_working: w1, elements_walked_find_composer: w2 };
   } catch (e) {
     out.ui = classifyError(e);
   }
@@ -172,6 +194,20 @@ function postReturn(pid) {
   }
 }
 
+// Has Return taken? Looked for up to about 3 s.
+function returnTaken(proc) {
+  for (var i = 0; i < 12; i++) {
+    delay(0.25);
+    var c = findComposer(proc);
+    if (!c) return true;
+    var v = safe(function () { return c.value(); }, null);
+    if (v !== null && String(v) === '') return true;
+    var st = sessionState(proc);
+    if (st === 'working' || st === 'active') return true;
+  }
+  return false;
+}
+
 function submit(useType) {
   var request = readStdin();
   if (!request) return refuse('no_request', 'no request text on stdin');
@@ -182,6 +218,7 @@ function submit(useType) {
   if (procs.length > 1) return refuse('twice', 'Skydive is running more than once');
   var proc = procs[0];
   var pid = safe(function () { return proc.unixId(); }, null);
+  var phase = 'pre';   // pre -> set -> return
   try {
     var st = sessionState(proc);
     if (st === 'working' || st === 'active') return refuse('busy', 'Skydive is working');
@@ -211,9 +248,13 @@ function submit(useType) {
     if (useType) {
       proc.frontmost = true;
       delay(0.3);
+      if (safe(function () { return proc.frontmost(); }, false) !== true)
+        return refuse('not_frontmost', 'Skydive is not in front; nothing typed');
+      phase = 'set';
       se.keystroke(request);
       delay(0.3);
     } else {
+      phase = 'set';
       composer.value = request;
       delay(0.2);
     }
@@ -223,11 +264,15 @@ function submit(useType) {
     if (sessionState(proc) !== 'idle')
       return refuse('became_busy', 'Skydive stopped being idle before Return; Return not pressed', true);
 
+    phase = 'return';
     postReturn(pid);
+    if (!returnTaken(proc))
+      return refuse('return_not_taken', 'Return was posted but the input box still holds the text', true);
     return emit({ ok: true, state: 'submitted' });
   } catch (e) {
     var k = classifyError(e);
-    return refuse(k.reason, k.detail, false);
+    if (phase === 'return') return emit({ ok: null, state: 'uncertain', detail: k.reason + ': ' + k.detail });
+    return refuse(k.reason, k.detail, phase === 'set');
   }
 }
 
