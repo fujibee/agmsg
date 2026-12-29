@@ -145,3 +145,23 @@ set_epochs() {
              '{"key_id":"epoch-2","epoch_revision":1,"writer_generation":1,"recipient":"age1y","previous_snapshot_sha256":"00","created_at":"2026-07-30T00:01:00Z"}'
   [ "$(final_count)" = 1 ]
 }
+
+skip_if_no_age() {
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
+    skip "age/age-keygen not installed"
+}
+
+@test "a team key made by key.sh itself (one epoch, no journal line) does not ask the store" {
+  skip_if_no_age
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  bash "$SCRIPTS/join.sh" keyteam alice claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/key.sh" generate keyteam
+  [ "$status" -eq 0 ]
+  # The key block exactly as key.sh wrote it, moved onto the team under test.
+  jq --slurpfile k "$TEST_SKILL_DIR/teams/keyteam/config.json" '.remote_key = $k[0].remote_key' "$cfg" > "$cfg.new"
+  mv "$cfg.new" "$cfg"
+  [ "$(jq -r '.remote_key.epochs | length' "$cfg")" = 1 ]
+  [ "$(jq -r '.remote_key.current.epoch_revision' "$cfg")" = "$(jq -r '.remote_key.epochs[0].epoch_revision' "$cfg")" ]
+  store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
+  [ -z "$(final_count)" ]
+}

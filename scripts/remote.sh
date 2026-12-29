@@ -6168,12 +6168,14 @@ _remote_quarantine_final_count() {
   # started above the change holds two epochs and may have no journal line).
   # Anywhere else the answer is 0 without a process. Read with builtins only.
   local _kc_text _kc_rest _kc_first="" _kc_value _kc_known=0
-  if [ -f "$(dirname "$cfg")/roster.jsonl" ]; then
-    _kc_text="$(<"$(dirname "$cfg")/roster.jsonl")"
+  # Files are read with the shell's own read and the directory cut with a parameter
+  # expansion: no command substitution, no external dirname.
+  if [ -f "${cfg%/*}/roster.jsonl" ]; then
+    IFS= read -r -d '' _kc_text < "${cfg%/*}/roster.jsonl" || true
     case "$_kc_text" in *'"key_rotated"'*) _kc_known=1 ;; esac
   fi
   if [ "$_kc_known" = 0 ]; then
-    _kc_rest="$(<"$cfg")"
+    IFS= read -r -d '' _kc_rest < "$cfg" || true
     _kc_rest="${_kc_rest//[[:space:]]/}"
     while [ "$_kc_known" = 0 ]; do
       case "$_kc_rest" in *'"epoch_revision":'*) ;; *) break ;; esac
