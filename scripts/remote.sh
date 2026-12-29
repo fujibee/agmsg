@@ -5514,11 +5514,22 @@ _remote_status_one() {
   paused_file="$(_remote_sync_engine_read_paused "$team")"
   if [ -f "$paused_file" ]; then
     paused_escaped=$(LC_ALL=C sed "s/'/''/g" "$paused_file")
-    while IFS= read -r paused_agent; do
+    # Each entry: agent, then its reason (none from older engines), then the last sequence sent,
+    # tab-separated (a name cannot hold a control character; /bin/bash 3.2 does not split on \037).
+    local paused_reason paused_above
+    while IFS=$'\t' read -r paused_agent paused_reason paused_above; do
       [ -n "$paused_agent" ] || continue
-      echo "		read marks for $paused_agent are paused: too many reads after an unread message. They resume by themselves once that message is read."
+      case "$paused_reason" in
+        deferred)
+          echo "		read marks for $paused_agent are waiting: they are split into more runs than the server keeps. They go out by themselves once the unread messages between them are read." ;;
+        clipped)
+          echo "		read marks for $paused_agent above $paused_above are not synced yet: they go out by themselves once the unread messages below them are read." ;;
+        *)
+          echo "		read marks for $paused_agent are paused: too many reads after an unread message. They resume by themselves once that message is read." ;;
+      esac
     done <<EOF
-$(agmsg_sqlite_mem "SELECT json_extract(value,'\$.agent') FROM json_each(json_extract('$paused_escaped','\$.members'))
+$(agmsg_sqlite_mem "SELECT json_extract(value,'\$.agent')||char(9)||COALESCE(json_extract(value,'\$.reason'),'')||char(9)||COALESCE(json_extract(value,'\$.above'),'')
+  FROM json_each(json_extract('$paused_escaped','\$.members'))
   WHERE json_valid('$paused_escaped') AND json_type(value,'\$.agent')='text';" 2>/dev/null)
 EOF
   fi
