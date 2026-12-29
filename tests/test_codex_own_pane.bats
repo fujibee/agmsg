@@ -46,7 +46,7 @@ EOF
 echo "pgrep $*" >> "$PSDIR/calls"
 [ -f "$PSDIR/pgrep_fail" ] && exit "$(cat "$PSDIR/pgrep_fail")"
 if [ "$1" = -P ]; then awk -v pp="$2" '$2 == pp { print $1 }' "$PSDIR/list"
-else awk -v pat="$2" '{ c = $4; for (i = 5; i <= NF; i++) c = c " " $i; if (index(c, pat)) print $1 }' "$PSDIR/list"; fi
+else awk -v pat="$2" '{ c = $4; for (i = 5; i <= NF; i++) c = c " " $i; if (c ~ pat) print $1 }' "$PSDIR/list"; fi
 EOF
   cat > "$FAKEBIN/lsof" <<'EOF'
 #!/usr/bin/env bash
@@ -677,4 +677,231 @@ _role_moves_to() {   # <hook file> <thread>: a script that moves the seat's role
   refute test -e "$FAKEBIN/on_rename"
   [ "$(cat "$rec")" = "$(printf 'herdr:%s:w1:pC\t/new/project\tcodex' "$HERDR_SOCKET_PATH")" ]
   grep -qx 'session=t-new' "$SKILL_DIR/run/role-session.seatteam__alice"
+}
+
+# --- argv shapes: the codex binary is read by words, flags allowed anywhere ----
+
+_pane_is() {   # <pane>: the seat's pane is the one named
+  run agmsg_terminal_self_env
+  [ "$status" -eq 0 ]
+  case "$output" in "herdr"$'\t'"$HERDR_SOCKET_PATH:$1"$'\t'*) ;; *) echo "$output"; return 1 ;; esac
+}
+_unknown_is() { run agmsg_terminal_self_env; [ "$output" = "unknown:codex:shared_daemon_pane_unproven:$1" ]; }
+
+@test "argv shape: flags between codex and resume, with the thread id" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol resume t-old
+  _seat t-old
+  _pane_is w1:p9
+}
+
+@test "argv shape: --yolo before resume and a flag after the thread id" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --yolo resume t-old --no-alt-screen
+  _seat t-old
+  _pane_is w1:p9
+}
+
+@test "argv shape: -c k=v, --profile p, -p p and --flag=value around resume" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 -c model_reasoning_effort=low --profile fast -p other --model=x resume t-old
+  _seat t-old
+  _pane_is w1:p9
+}
+
+@test "argv shape: a node launcher with flags and its TUI are still one pane" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  printf '92000 1 03:00 node /n/bin/codex --yolo resume t-old\n' >> "$PSDIR/list"
+  _tui 92001 03:00 /work/a w1:p9 --yolo resume t-old
+  # the launcher is the TUI's parent
+  sed -i.bak 's/^92001 1 /92001 92000 /' "$PSDIR/list"
+  _seat t-old
+  _pane_is w1:p9
+}
+
+@test "argv shape: resume with no id is proved only by the start time and cwd rule" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --dangerously-bypass-approvals-and-sandbox resume
+  _seat t-new
+  _pane_is w1:p9
+}
+
+@test "argv shape: resume with no id started long after the thread: not proved, nothing named" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --dangerously-bypass-approvals-and-sandbox resume
+  _seat t-old
+  _unknown_is no_codex_tui_holds_this_thread
+}
+
+@test "argv shape: resume --last follows the same time and cwd rule" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --yolo resume --last
+  _seat t-new
+  _pane_is w1:p9
+  _thread t-old /work/a 90000
+  _seat t-old
+  _unknown_is no_codex_tui_holds_this_thread
+}
+
+@test "argv shape: the bare TUI with flags is proved by the start time and cwd rule" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --yolo -m gpt-6.1-sol
+  _seat t-new
+  _pane_is w1:p9
+}
+
+@test "argv shape: two flagged TUIs that fit the thread stay several_codex_tuis_may_hold_this_thread" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --yolo
+  _tui 92002 10:00 /work/a w1:p8 resume
+  _seat t-new
+  _unknown_is several_codex_tuis_may_hold_this_thread
+}
+
+@test "argv shape: a resume with an id and a flagged TUI that fits the thread are two candidates" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --yolo resume t-new
+  _tui 92002 10:00 /work/a w1:p8 --yolo
+  _seat t-new
+  _unknown_is several_codex_tuis_may_hold_this_thread
+}
+
+@test "argv shape: a flag value that equals the thread id is not the thread" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --profile t-old resume other-thread
+  _tui 92002 03:00 /work/a w1:p8 -m t-old
+  _seat t-old
+  _unknown_is no_codex_tui_holds_this_thread
+}
+
+@test "argv shape: resume as a flag value is not the subcommand" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 -m resume t-old
+  _seat t-old
+  _unknown_is no_codex_process_listed
+}
+
+@test "argv shape: other subcommands never count (exec resume, app-server)" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _thread t-new /work/a 600
+  _tui 92001 03:00 /work/a w1:p9 exec resume t-old
+  _tui 92002 10:00 /work/a w1:p8 app-server --listen unix:// --managed-daemon
+  _tui 92003 10:00 /work/a w1:p7 app-server resume t-new
+  _seat t-old
+  _unknown_is no_codex_process_listed
+  _seat t-new
+  _unknown_is no_codex_process_listed
+}
+
+@test "argv shape: a flagged second resume of the remembered thread invalidates the remembered pane" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 resume t-old
+  _seat t-old
+  _pane_is w1:p9
+  _tui 92002 01:00 /work/a w1:p8 --yolo -m x resume t-old
+  _pane_is w1:p9 && return 1
+  _unknown_is several_codex_tuis_may_hold_this_thread
+}
+
+@test "argv shape: one ps pass and no other process per proof" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --yolo -m x resume t-old
+  _seat t-old
+  : > "$PSDIR/calls"
+  _pane_is w1:p9
+  [ "$(grep -c '^LIST' "$PSDIR/calls")" -eq 1 ]
+}
+
+# --- a restart brings two Codex seats back swapped, both launched with flags ----
+# Each seat runs its normal start (the codex actas step, codex-record-session.sh);
+# afterwards each placement record points at its own pane and no old record holds
+# either pane, whichever seat starts first.
+
+_seat_run() {   # <agent> <thread>: that seat's own start, in its own tool shell
+  export CODEX_THREAD_ID="$2" HERDR_ENV=1 HERDR_PANE_ID='w1:p17'
+  run bash -c 'cd "$1" && bash "$2" seatteam "$3" "$1" 2>&1' _ "$BATS_TEST_TMPDIR/proj" \
+    "$SKILL_DIR/scripts/drivers/types/codex/codex-record-session.sh" "$1"
+}
+_spawn_of() { cat "$(agmsg_spawn_path seatteam "$1" 2>/dev/null)" 2>/dev/null; }
+_swap_setup() {
+  export AGMSG_STORAGE_PATH="$TEST_SKILL_DIR/db/messages.db"
+  mkdir -p "$BATS_TEST_TMPDIR/proj"
+  bash "$SKILL_DIR/scripts/join.sh" seatteam alice codex "$BATS_TEST_TMPDIR/proj" >/dev/null 2>&1 || true
+  bash "$SKILL_DIR/scripts/join.sh" seatteam bob codex "$BATS_TEST_TMPDIR/proj" >/dev/null 2>&1 || true
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  cat > "$FAKEBIN/herdr" <<'EOT'
+#!/usr/bin/env bash
+if [ "$1" = agent ] && [ "$2" = get ]; then printf '{"result":{"agent":{"pane_id":"%s","name":""}}}\n' "${3##*:w}"; fi
+exit 0
+EOT
+  chmod +x "$FAKEBIN/herdr"
+  _under_daemon
+  _thread t-alice /work/a 90000
+  _thread t-bob /work/a 80000
+  # before the restart: alice in p1, bob in p2, both recorded
+  : > "$PSDIR/list"
+  _tui 93001 03:00 /work/a w1:p1 -m x resume t-alice
+  _tui 93002 03:00 /work/a w1:p2 -m x resume t-bob
+  _seat_run alice t-alice
+  _seat_run bob t-bob
+  [ "$(_spawn_of alice | grep -c 'w1:p1')" -ge 1 ]
+  [ "$(_spawn_of bob | grep -c 'w1:p2')" -ge 1 ]
+  # after the restart: the panes are swapped, new pids, flags on every argv
+  : > "$PSDIR/list"
+  _tui 93101 01:00 /work/a w1:p2 --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol resume t-alice
+  _tui 93102 01:00 /work/a w1:p1 --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol resume t-bob
+  rm -f "$PSDIR"/{env,lstart,cwd}/93001 "$PSDIR"/{env,lstart,cwd}/93002   # the old processes are gone
+}
+_both_own() {
+  local a b
+  a="$(_spawn_of alice)"; b="$(_spawn_of bob)"
+  case "$a" in *"w1:p2"*) ;; *) echo "alice: $a"; return 1 ;; esac
+  case "$a" in *"w1:p1"*) echo "alice still p1: $a"; return 1 ;; esac
+  case "$b" in *"w1:p1"*) ;; *) echo "bob: $b"; return 1 ;; esac
+  case "$b" in *"w1:p2"*) echo "bob still p2: $b"; return 1 ;; esac
+  # no stale record under any other name
+  [ "$(ls "$(dirname "$(agmsg_spawn_path seatteam alice)")"/spawn.* 2>/dev/null | wc -l | tr -d ' ')" -eq 2 ]
+}
+
+@test "restart, seats swapped, flags on argv: alice starts first, then bob" {
+  _swap_setup
+  _seat_run alice t-alice
+  _seat_run bob t-bob
+  _both_own
+}
+
+@test "restart, seats swapped, flags on argv: bob starts first, then alice" {
+  _swap_setup
+  _seat_run bob t-bob
+  _seat_run alice t-alice
+  _both_own
+}
+
+@test "argv shape: a second resume with flags between resume and the id invalidates the remembered pane" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 resume t-old
+  _seat t-old
+  _pane_is w1:p9
+  _tui 92002 01:00 /work/a w1:p8 resume --yolo t-old
+  _pane_is w1:p9 && return 1
+  _unknown_is several_codex_tuis_may_hold_this_thread
+  _tui 92003 01:00 /work/a w1:p7 resume -m x t-old
+  _pane_is w1:p9 && return 1
+  true
 }
