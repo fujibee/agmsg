@@ -95,6 +95,11 @@ CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
 REMOTE_DEVICE_LINK_ONLY=0
 # 1 when `connect --e2ee` was given: the device code request then names its team in "e2ee_team_ids" (an ordinary connect sends an empty list).
 REMOTE_DEVICE_E2EE=0
+# Set by a command that asks for a new approval for a team that is already bound (reapprove): the kind that
+# binding records, own, default, or unrecorded (an older connect). The request then says what the binding
+# says: an own team's id is also listed as its own, a default team sends the empty list, and an unrecorded
+# team sends no field at all (nothing is written for it). Empty outside such a command.
+REMOTE_DEVICE_TEAM_KIND=""
 # Set only while cmd_connect runs, to own/default/empty: the Agmsg-Team-Mode value for every
 # request this connect sends that also carries Agmsg-Team-ID, INCLUDING the ones sent before
 # the binding exists -- those are the requests that can claim the team (the first request
@@ -7849,6 +7854,18 @@ _remote_device_flow_show() {
   [ "${REMOTE_DEVICE_LINK_ONLY:-0}" = 1 ] || echo "Waiting for approval (up to $(( (expires + 59) / 60 )) minutes)..." >&2
 }
 
+# _remote_device_sent_form <body-file> -> listed (the team's id is in e2ee_team_ids), empty (the field is an empty
+# list) or absent (no field), as the request body says it.
+_remote_device_sent_form() {
+  local doc listed
+  doc="$(cat "$1" 2>/dev/null)"
+  # No field for a team recorded as own can only be a server that does not list the flag: said as nofield,
+  # so a saved request to such a server is still resumed.
+  case "$doc" in *'"e2ee_team_ids"'*) ;; *) if [ "$REMOTE_DEVICE_TEAM_KIND" = own ]; then printf nofield; else printf absent; fi; return 0 ;; esac
+  listed="$(_remote_device_field "$doc" '$.e2ee_team_ids[0]')"
+  if [ -n "$listed" ] && [ "$listed" != null ]; then printf listed; else printf empty; fi
+}
+
 # _remote_device_flow <origin> <what> <body-file> -> sets REMOTE_DEVICE_ID and REMOTE_DEVICE_NONCE
 #
 # Opens an approval with the body already built (keys for a new device, or a signed grant request
@@ -7868,7 +7885,15 @@ _remote_device_flow_run() {
   # private record; a rerun polls that same grant first, so the owner's approval is not wasted.
   if [ "$allow_resume" = 1 ] && [ -n "$rec" ] && [ -s "$rec" ]; then
     local tag exp_at ivl dc uc u cu
-    { IFS= read -r tag; IFS= read -r exp_at; IFS= read -r ivl; IFS= read -r dc; IFS= read -r uc; IFS= read -r u; IFS= read -r cu; } < "$rec" || true
+    local ignored_what ignored_line sent_form
+    { IFS= read -r tag; IFS= read -r exp_at; IFS= read -r ivl; IFS= read -r dc; IFS= read -r uc; IFS= read -r u; IFS= read -r cu; IFS= read -r ignored_what; IFS= read -r ignored_line; IFS= read -r sent_form; } < "$rec" || true
+    # A request an older version saved said nothing about its team's kind (or said the empty list), and the
+    # approval would then write an ordinary record for a team that keeps its own key. For such a team only a
+    # request that carried the right form is polled; any other is dropped and asked for anew.
+    case "$REMOTE_DEVICE_TEAM_KIND:$sent_form" in
+      own:listed|own:nofield|unrecorded:absent|unrecorded:nofield|default:*|:*) ;;
+      own:*|unrecorded:*) tag="" ;;
+    esac
     # The saved code is polled even when the clock says the first window is over: an approved grant
     # may be collected well after the request's own 15 minutes, and only the server knows. A code a
     # day past its end is dropped without asking.
@@ -7979,7 +8004,7 @@ _remote_device_flow_run() {
     # code is a polling secret and is never printed. A record that cannot be written is said once.
     if [ -n "$rec" ]; then
       mkdir -p "$CRED_ROOT" 2>/dev/null
-      if ! ( umask 077; printf 'device-grant-v1\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$(( $(date +%s) + expires ))" "$interval" "$device_code" "$user_code" "$uri" "$complete_uri" "$what" "${REMOTE_RERUN_LINE:-}" > "$rec.tmp.$$" ) 2>/dev/null \
+      if ! ( umask 077; printf 'device-grant-v1\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$(( $(date +%s) + expires ))" "$interval" "$device_code" "$user_code" "$uri" "$complete_uri" "$what" "${REMOTE_RERUN_LINE:-}" "$(_remote_device_sent_form "$body")" > "$rec.tmp.$$" ) 2>/dev/null \
          || ! mv -f "$rec.tmp.$$" "$rec" 2>/dev/null; then
         rm -f "$rec.tmp.$$" 2>/dev/null
         echo "agmsg: the approval request could not be saved, so stopping this command before the owner approves would waste the request." >&2
@@ -8303,7 +8328,9 @@ _remote_device_new_body() {
   [ "$REMOTE_DEVICE_AGENT_NAME_SET" -eq 1 ] && args+=("--agent=$REMOTE_DEVICE_AGENT_NAME")
   [ -n "$team_id" ] && args+=(--team "$team_id")
   # Said only for a team connected with --e2ee; the server keeps it and refuses a server-held epoch later.
-  [ "$REMOTE_DEVICE_E2EE" -eq 1 ] && args+=(--e2ee)
+  if [ "$REMOTE_DEVICE_E2EE" -eq 1 ] || [ "$REMOTE_DEVICE_TEAM_KIND" = own ]; then args+=(--e2ee)
+  elif [ "$REMOTE_DEVICE_TEAM_KIND" = unrecorded ]; then args+=(--e2ee-unset)
+  fi
   [[ "$issued_at_after" =~ ^[0-9]+$ ]] && args+=(--issued-at-after "$issued_at_after")
   # Exit 3 is a refused --agent-name, already stated by the module; passed on so the caller adds
   # no second line.
@@ -8599,6 +8626,10 @@ cmd_reapprove() {
   machine="$(_remote_device_machine_label)" || exit 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")"
   _remote_host_line
+  # The request names what this team's binding says it is, so the approval does not turn a team that keeps
+  # its own key into an ordinary one.
+  REMOTE_DEVICE_TEAM_KIND="$(_remote_team_mode_of "$cfg")"
+  [ -n "$REMOTE_DEVICE_TEAM_KIND" ] || REMOTE_DEVICE_TEAM_KIND=unrecorded
   _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
     [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
     rm -f "$body"; exit 1; }
