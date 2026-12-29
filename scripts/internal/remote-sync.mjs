@@ -226,6 +226,24 @@ function cycleStampPath(team) {
   return join(connectionRoot, "run", `remote-sync.${team}.cycles.json`);
 }
 
+// Progress shares the cycle stamp; it never claims a completed cycle. Only the
+// read-before-seal branch calls this, in the existing Node process.
+export async function recordReadBeforeSend(config, progress) {
+  try {
+    const path = cycleStampPath(config.local_team);
+    let stamp = {};
+    try { stamp = JSON.parse(await readFile(path, "utf8")); } catch { /* first read */ }
+    const next = { ...stamp };
+    if (progress === null) delete next.read_before_send;
+    else next.read_before_send = { ...progress, pid: process.pid,
+      server_instance_id: config.server_instance_id, remote_team_id: config.remote_team_id,
+      at: new Date().toISOString() };
+    const temporary = `${path}.${process.pid}.tmp`;
+    await writeFile(temporary, `${JSON.stringify(next)}\n`, { mode: 0o600 });
+    await rename(temporary, path);
+  } catch { /* progress is best-effort, never a reason to stop reading */ }
+}
+
 // Written after a cycle returns, which is the only place a cycle is known to
 // have completed. Best-effort on purpose: an unwritable run directory must not
 // take down syncing, which is the thing that is working. The cost of failing to
@@ -4928,12 +4946,13 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // string, for its unrelated logging timestamps) when both read from the
   // SAME `dependencies` object runLoop forwards to this function unchanged.
   const clockCall = dependencies.clockCall ?? Date.now;
+  const readProgressCall = dependencies.readProgressCall ?? recordReadBeforeSend;
 
   // The pull loop, usable twice per cycle: before anything is sealed (when this
   // computer is behind the server) and after the push. It applies page by page and
   // moves the stored cursor with each page, so a page that fails leaves the next
   // run to continue from the last page taken in, never from zero.
-  const pullPages = async (startCursor, startCapabilities, stopAt = null) => {
+  const pullPages = async (startCursor, startCapabilities, stopAt = null, progress = null) => {
     let cursor = startCursor;
     let pulledCount = 0;
     let pullCapabilities = startCapabilities;
@@ -4992,7 +5011,8 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       // idle cycle does not start a driver process to say so; the event is still written.
       const nothingPulled = page.messages.length === 0 && page.next_after === cursor &&
         messageRecords.length === 1 && messageRecords[0] === cursorRecord && rosterRecords.length === 0;
-      const applied = nothingPulled ? [] : await driverCall("apply", config, messageRecords);
+      const applied = nothingPulled ? [] : await driverCall("apply", config, messageRecords,
+        progress === null ? [] : ["report-queued"]);
       if (!nothingPulled) await logApplyCall(config, messageRecords, applied);
       await eventCall("pull.applied", {
         result: applied[0] ?? null,
@@ -5000,6 +5020,16 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         ...(nothingPulled ? { skipped: "nothing pulled" } : {}),
       });
       cursor = page.next_after;
+      if (progress !== null) {
+        const waiting = applied[0]?.queued_messages;
+        if (!Number.isSafeInteger(waiting) || waiting < 1) {
+          await readProgressCall(config, null);
+          progress = null;
+        } else {
+          await readProgressCall(config, { ...progress, messages_waiting: waiting,
+            entries_read: String((stopAt !== null && BigInt(cursor) > stopAt ? stopAt : BigInt(cursor)) - BigInt(startCursor)) });
+        }
+      }
       // The read BEFORE the post stops as soon as the store's place has reached the
       // sequence this cycle read at its start (the page that passes it is applied whole);
       // a team that grows faster than it is read cannot keep a computer from sending.
@@ -5109,8 +5139,19 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     let round = await prepareRound(writeProfile.profile === "age-v1" ? capabilities.current_seq : null);
     if (round.behindNow) {
       const behindState = round.storage.find((record) => record.type === "sync_state");
-      prePulled = await pullPages(sequence(behindState.transport_cursor, "transport_cursor"), capabilities,
-        BigInt(capabilities.current_seq));
+      const start = sequence(behindState.transport_cursor, "transport_cursor");
+      const distance = BigInt(capabilities.current_seq) - BigInt(start);
+      const waiting = behindState.queued_messages;
+      // Small reads finish within a page. Unknown waiting is not a claim that
+      // someone has mail queued; roster records are never counted as waiting.
+      const progress = distance > BigInt(pullLimit) && Number.isSafeInteger(waiting) && waiting > 0
+        ? { entries_read: "0", entries_total: String(distance), messages_waiting: waiting } : null;
+      if (progress !== null) await readProgressCall(config, progress);
+      try {
+        prePulled = await pullPages(start, capabilities, BigInt(capabilities.current_seq), progress);
+      } finally {
+        if (progress !== null) await readProgressCall(config, null);
+      }
       await eventCall("pull.before-seal", { from: behindState.transport_cursor, to: prePulled.cursor });
       writeProfile = selectWriteProfile(config, prePulled.pullCapabilities);
       rotationPending = writeProfile.eligible && await keyRotationPending(config);

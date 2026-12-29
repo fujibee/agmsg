@@ -486,6 +486,11 @@ rather than assuming a two-way encrypted / not-encrypted split. A
 disconnected team's status has no `encryption:` line at all; reconnect
 first.
 
+
+When an encrypted team's engine is more than one pull page behind and messages are waiting to be sent, status shows its progress, for example: `reading earlier messages before sending: 12,000 of 30,000 read, 1 message waiting to be sent`. With no known total it says `12,000 read so far`. These entry counts start where this read began; entries also count joins and key changes. They are progress indicators, not a count of readable messages. The waiting count is only messages. A queued send shows the same reason while that engine is reading, without a completion-time promise.
+
+`status --json` includes `read_before_send` with decimal-string `entries_read`, decimal-string or null `entries_total`, and integer `messages_waiting`. The engine updates its existing cycle stamp once per applied page and removes the progress before sending. No line is shown with zero waiting, for a one-page-or-smaller gap, for a plain team, for a stopped or replaced engine, or when the progress stamp is over five minutes old. Storage drivers without an exact queued count (currently JSONL) omit the progress rather than estimate it.
+
 ## Reference
 
 ### Network boundary
