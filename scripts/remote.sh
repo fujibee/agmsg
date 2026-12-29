@@ -6178,6 +6178,19 @@ _remote_quarantine_final_count() {
     IFS= read -r -d '' _kc_text < "$cfg" || true
     [[ "$_kc_text" =~ $_kc_re ]] && _kc_known=1
   fi
+  if [ "$_kc_known" = 0 ]; then
+    # A computer that started above a change (unlock or escrow) holds its epochs in the
+    # sync configuration kept with the store, not in the team config.
+    local _kc_sync
+    case "$team" in
+      *[!A-Za-z0-9._-]*) _kc_sync="$(_remote_sync_config_file "$team")" ;;
+      *) _kc_sync="$(agmsg_storage_dir)/remote-sync/$team.json" ;;
+    esac
+    if [ -f "$_kc_sync" ]; then
+      IFS= read -r -d '' _kc_text < "$_kc_sync" || true
+      [[ "$_kc_text" =~ $_kc_re ]] && _kc_known=1
+    fi
+  fi
   [ "$_kc_known" = 1 ] || return 0
   # The three binding fields in ONE read (one sqlite process, not three).
   local ids

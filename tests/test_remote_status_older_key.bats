@@ -186,3 +186,14 @@ skip_if_no_age() {
   [ -z "$output" ]
   [ $((t1 - t0)) -le 3 ]
 }
+
+@test "a snapshot start whose epochs are in the sync configuration only (team config has revision 0 alone) asks the store" {
+  local dir
+  store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
+  set_epochs '{"key_id":"epoch-1","epoch_revision":0,"writer_generation":1,"recipient":"age1x","previous_snapshot_sha256":null,"created_at":"2026-07-30T00:00:00Z"}'
+  [ -z "$(final_count)" ]
+  dir="$(bash -c '. "$1/lib/storage.sh"; agmsg_storage_dir' _ "$SCRIPTS")"
+  mkdir -p "$dir/remote-sync"
+  printf '%s\n' '{"age_v1":{"epoch_snapshots":[{"history":[{"epoch_revision":"0","key_id":"epoch-1"},{"epoch_revision":"1","key_id":"epoch-2"}]}]}}' > "$dir/remote-sync/testteam.json"
+  [ "$(final_count)" = 1 ]
+}
