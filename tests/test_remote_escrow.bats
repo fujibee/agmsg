@@ -137,7 +137,7 @@ recorded_endpoint() {
 # that installs age runs them (it picks up every file that calls skip_if_no_age).
 skip_if_no_age() {
   command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
-    skip "age/age-keygen not installed"
+    agmsg_age_unavailable "age/age-keygen not installed"
 }
 
 ESCROW_FEATURES="device-approval,key-escrow"

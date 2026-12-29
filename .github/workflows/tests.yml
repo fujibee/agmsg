@@ -717,6 +717,9 @@ jobs:
       # cap (test_remote #54, then a rerun on top of it). No test legitimately
       # runs this long; the offender is named in the log and fails alone.
       BATS_TEST_TIMEOUT: 180
+      # The Linux shards install a pinned age (below), so a missing age is a failure there, not a skip.
+      # A user's own machine, and the macOS shards, still skip the tests that need it.
+      AGMSG_REQUIRE_AGE: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -823,12 +826,30 @@ jobs:
           npm install -g bats
           echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
 
+      # The standard age implementation, the same pinned release the age-v1 contract job uses, from its
+      # release tarball and checked against a digest written here, so it costs seconds and needs no Go
+      # toolchain or cache. Linux only: AGMSG_REQUIRE_AGE makes a missing age fail the tests that need it.
+      - name: Install pinned age (Linux)
+        if: runner.os == 'Linux' && steps.gate.outputs.run == 'true' && steps.plan.outputs.all_skip != 'true'
+        env:
+          AGE_VERSION: v1.3.1
+          AGE_SHA256: bdc69c09cbdd6cf8b1f333d372a1f58247b3a33146406333e30c0f26e8f51377
+        run: |
+          set -euo pipefail
+          tgz="$RUNNER_TEMP/age.tar.gz"
+          curl -fsSL --retry 3 -o "$tgz" "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-amd64.tar.gz"
+          echo "${AGE_SHA256}  ${tgz}" | sha256sum -c -
+          mkdir -p "$HOME/.local/age-bin"
+          tar -xzf "$tgz" -C "$HOME/.local/age-bin" --strip-components=1 age/age age/age-keygen
+          echo "$HOME/.local/age-bin" >> "$GITHUB_PATH"
+
       - name: Show tool versions
         if: steps.gate.outputs.run == 'true' && steps.plan.outputs.all_skip != 'true'
         run: |
           bash --version | head -1
           sqlite3 --version
           bats --version
+          if [ "$RUNNER_OS" = Linux ]; then age --version; age-keygen --version; fi
 
       # Diagnostics for the shards that report every test ok and then sit
       # silent until the job's cap. The sampler writes to a file and never to

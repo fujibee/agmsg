@@ -13,7 +13,7 @@ require_age() {
   if [ -n "${AGMSG_AGE_BIN:-}" ]; then
     [ -x "$AGMSG_AGE_BIN" ] || skip "AGMSG_AGE_BIN is not executable"
   elif ! command -v age >/dev/null 2>&1; then
-    skip "standard age CLI is not installed"
+    agmsg_age_unavailable "standard age CLI is not installed"
   fi
 }
 

@@ -210,7 +210,7 @@ EOF
 
 @test "harness: unlock of a small sealed history measures the reprocess over every row" {
   command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
-    skip "age/age-keygen not installed"
+    agmsg_age_unavailable "age/age-keygen not installed"
   local out="$TEST_SKILL_DIR/perf-out" summary
   run bash "$PERF/join-harness.sh" --scenario unlock --messages 4 --roster 2 --out "$out"
   [ "$status" -eq 0 ]
