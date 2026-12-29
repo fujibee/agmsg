@@ -92,6 +92,25 @@ read-only synchronization can continue. Concrete counts, page shapes, and
 recovery operations are specification details, but finite representation and
 fail-closed overflow are architecture requirements.
 
+### Revision (2026-12-29): covered ranges
+
+The remote layer may also be kept as covered ranges of `server_seq` per member
+(the `read-state-ranges` feature). This changes "exact facts use portable
+identity" for the remote layer only. Within one binding a server sequence is
+assigned once and never changes, so it identifies a message as exactly as its
+wire ID, and the remote frontier already depends on that. A range is the
+frontier's coverage rule applied above a hole. Merge stays monotonic: union,
+then coalesce, which is max for the first range and set union for the rest.
+Local facts and their wire-ID promotion are unchanged.
+
+What stays fixed: a range never covers a sequence without a known outcome
+(quarantine, an unknown recipient, a sequence never received, a purge above the
+floor); coverage is decided by the client, never by the server; the floor is a
+minimum range, never a local cursor; overflow stays finite and fails closed. A
+member over the limit keeps its stored ranges and is reported, other members
+continue, and nothing that was accepted is dropped. The range count grows with
+a member's unread holes, not with its reads.
+
 ## Failure scenarios that fix the boundary
 
 - **Scalar cursor overwrite.** Mapping remote sequence 10 to local position 6

@@ -313,6 +313,189 @@ team credential can destroy unread availability for every member by advancing
 their read state, in addition to reading and writing the team message stream.
 Stage 2 does not claim per-member credential isolation.
 
+### Covered ranges (feature `read-state-ranges`)
+
+A server that lists the `read-state-ranges` feature keeps each member's remote
+read state as a set of covered ranges of `server_seq` instead of a frontier and
+exact wire IDs. A sequence is covered for a member when the store that reports
+it has a durable outcome for that sequence and the message is either not
+addressed to the member or read by the member. The rule is the frontier's own
+rule applied above a hole: the frontier is the range that starts at the
+authenticated floor, and each later range is coverage above an unread message or
+a sequence without a known outcome. Coverage is decided by the client from its
+local delivery outcomes; the server never sees recipients and never judges it.
+
+A range never covers a sequence whose outcome the reporting store does not
+know: a blocking quarantine, an unknown recipient, a sequence the store never
+received, or a message purged above the floor. Nothing is inferred from a
+purge. Everything at or below `min_available_seq` is covered.
+
+Within one binding, `server_seq` is assigned once by the server when it accepts
+a message and never changes, so a sequence names a message as exactly as its
+wire ID. A message whose sequence the store does not know yet is a hole until
+its mapping lands; its local read stays local meanwhile.
+
+`POST /v1/read-state/ranges` uses the same credential, binding, version and
+read-mark guard rules as `/v1/read-state/sync`. The strict request is:
+
+```json
+{
+  "updates": [
+    {
+      "member_id": "018f3f7e-0000-7000-8000-000000000010",
+      "ranges": [["0", "41"], ["43", "57"]],
+      "holder_counter": 7
+    }
+  ],
+  "include_unlisted_members": true,
+  "page_after": null,
+  "page_limit": 1000
+}
+```
+
+- `ranges` is a list of `[lo, hi]` pairs of canonical signed-BIGINT decimal
+  strings with `0 <= lo <= hi <= current_seq`, sorted by `lo`, neither
+  overlapping nor touching (`hi + 1 < next lo`). It is the member's coverage
+  as the client knows it, lowest first: the range that contains the floor plus
+  at most the lowest 4,096 ranges above it. Sending it again is idempotent. A
+  client with more ranges keeps the rest, sends them once the lower holes close,
+  and reports the clipped tail in its status even when the response is a 200.
+- A member appears at most once per request and is sent whole, never split
+  across requests. A request carries at most 1,000
+  members and is filled by serialized bytes up to 1 MiB, within the 2 MiB body
+  limit, so one member at the limit always fits.
+- `holder_counter` and `include_unlisted_members` mean what they mean on
+  `/v1/read-state/sync`. The read-mark guard is called once per request with the
+  updated members and their counters, and a stale member's update is dropped
+  whole, still answered with 200 and not counted toward any limit.
+- `page_limit` is an integer from 1 through 1,000. `page_after` is null or
+  exactly the `next_page_after` of the previous response, `{"member_id":"...",
+  "lo":"..."}`; it is exclusive, and `lo` compares as a number.
+
+In one transaction the server:
+
+1. locks the team row used by message and policy sequencing;
+2. validates the members (active, or unlisted when asked for) and that every
+   range ends at or below `current_seq`;
+3. for each updated member, unions the stored and incoming ranges, folds
+   everything at or below `min_available_seq` into the range that starts at 0,
+   and coalesces overlapping and touching ranges;
+4. stores the result when it has at most 4,096 ranges above the one that
+   contains the floor, or when it has no more ranges than the member has
+   stored now; otherwise leaves that member's stored ranges exactly as they
+   are and reports the member as deferred;
+5. leaves every other member as it is; and
+6. reads the response page from the same snapshot.
+
+The response has the same binding fields as `/v1/read-state/sync`, then:
+
+```json
+{
+  "min_available_seq": "0",
+  "current_seq": "57",
+  "items": [
+    {"member_id":"018f3f7e-0000-7000-8000-000000000010","lo":"0","hi":"41"},
+    {"member_id":"018f3f7e-0000-7000-8000-000000000010","lo":"43","hi":"57"}
+  ],
+  "deferred": [
+    {"member_id":"018f3f7e-0000-7000-8000-000000000011","reason":"read-state-limit-exceeded","ranges":4120,"limit":4096}
+  ],
+  "next_page_after": null,
+  "has_more": false
+}
+```
+
+Items are the stored ranges of the team's active members, and of members
+without a members row only when the request sets `include_unlisted_members`,
+filtered before paging and sorted by `(member_id, numeric lo)`. A member with
+no stored range is covered up to `min_available_seq` only. Items never exceed
+`page_limit`; `next_page_after` is null exactly when `has_more` is false and
+otherwise is the key of the last item returned. `deferred` lists only the
+members of this request whose update was refused by the limit; an update the
+read-mark guard dropped is not listed there. It is empty on pages requested
+with an empty update list. A deferred
+update is not an error: the client keeps every fact, reports the member in its
+status, and sends its ranges again on the next cycle, where it passes once the
+member reads the holes that split them. No block is stored and nothing has to
+be cleared by hand.
+
+The client applies every range as a union into its remote overlay. A covered
+sequence makes the message read for that member when the message is addressed
+to the member; a message imported later under a covered range is read on
+import.
+
+#### The same state for `/v1/read-state/sync` (v1 clients)
+
+A server with the feature keeps answering `/v1/read-state/sync` from the same
+ranges.
+
+Writes:
+
+- A v1 frontier becomes a range from 0. Each exact wire ID resolves, through a
+  live message or a permanent tombstone's `original_seq`, to its sequence and
+  becomes a single-sequence range. The union is checked as above.
+- An update that does not fit fails atomically with `409
+  read-state-limit-exceeded`, as today; a dropped fact is never acknowledged.
+  `error.details` carries `member_id`, the member refused, and
+  `max_exact_per_member`, which is the range limit, 4096.
+- The client's count of its own exact reads only approximates the server's
+  count of ranges: neighbouring exact reads join into one range, and other
+  devices add ranges the client does not know about. A 1.10 client therefore
+  may clear its block, send again and be refused again. It re-blocks the
+  member with its new frontier and tries once more only after that frontier
+  moves, so the refusal costs at most one request per frontier move, never a
+  loop. The refusal can last as long as its cause does: a hole that stays open
+  (an unread message, a quarantined or unknown sequence) or a range count still
+  over the limit. Meanwhile that member's reads stay local on that client and
+  no message is lost; the block clears once the hole is read or resolved, or
+  by the client's existing unblock command.
+
+Reads:
+
+- Every active member, and every member without a members row when the
+  request sets `include_unlisted_members`, gets exactly one frontier item, also
+  with no stored range. Its `server_seq` is the end of the coverage contiguous
+  with `min_available_seq`, and only that range: with floor 0, sequence 1
+  unread and a range `[2,9]`, the frontier is 0. With no stored range it is
+  `min_available_seq`.
+- Exact items are wire IDs of live messages and tombstones inside the ranges
+  above each member's frontier. Because a range also covers other members'
+  messages, uncapped this would be one item per live message above the first
+  hole, for every member, and a 1.10 client spends several process starts on
+  each item it applies. So the exact items of one logical result, across all
+  members and all pages, before `page_after` and `page_limit`, are capped at
+  1,000 in total: the 1,000 with the highest sequences, ties broken by member
+  ID. The result is then paged with the v1 keyset as before, so every frontier
+  is reached however small `page_limit` is.
+- Newest first because a 1.10 client keeps every exact ID it has stored until
+  its frontier passes it, and never withdraws one that stops being sent. The
+  older reads above a hole are the ones it already has from earlier cycles;
+  the newest are the ones it lacks and the ones a person would notice. A read
+  left out shows as unread on that client, never the reverse, and is not
+  promised for a later cycle: an older read may stay unread there until the
+  client updates or the reads before it are covered. No message is lost by it.
+- Bound and cost are for a stable state, with no new reads arriving during
+  the traversal: at most 1,000 exact items plus one frontier per member, which
+  may take two pages at the largest `page_limit`. That is less than a changed
+  cycle on the same client against a server without the feature.
+- The selection is made per request from the state at that moment. The client
+  sends nothing that pins a snapshot, so reads that arrive between two pages
+  can add exact items to the same traversal beyond the bound, or move an item
+  out of the newest 1,000. Pages still never repeat or reorder a frontier, and
+  each page stays within the keyset order.
+
+#### Moving existing state, and rollback
+
+The ranges live in `read_ranges(team_id, member_id, lo, hi)`. Creating it only
+adds; `read_frontiers` and `read_exact` stay. On every start the server unions
+`read_frontiers` and `read_exact` into `read_ranges`, idempotently, so an old
+server image that ran on the same database in between, and wrote there, loses
+nothing on the way back. That union keeps every fact even when a member ends
+above the limit; such a member then accepts only updates that do not raise its
+count. Read marks the new server stored only in `read_ranges` are not seen by an old
+image rolled back onto the database, so they may show unread until the new
+image returns, never the reverse.
+
 ### Limit failure and recovery
 
 `read-state-limit-exceeded` is definitive and non-retryable without a state
