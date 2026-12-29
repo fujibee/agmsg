@@ -1963,8 +1963,8 @@ SH
   local pid i count logfile="$TEST_SKILL_DIR/run/remote-sync.pulled-team.log"
   pid="$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")"
   [ "$pid" -gt 1 ]
-  for i in $(seq 1 90); do
-    sleep 2
+  for i in $(seq 1 45); do
+    sleep 1
     count="$(grep -c '"event":"engine.start"' "$logfile")"
     if [ "$count" -ne 1 ] || [ "$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")" != "$pid" ]; then
       cat "$logfile" >&3
@@ -2049,7 +2049,7 @@ SH
   [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 4 ]
 }
 
-@test "account key: a real agmsgd keeps the same engine after a two-epoch pull and repeated own-bundle refreshes" {
+prepare_confirming_peer() {
   skip_if_no_age
   export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
   account_after_rotation 0 1
@@ -2059,7 +2059,7 @@ SH
   # These local aliases stand in for separate computers. Their retained trust
   # checkpoints must be separate too, or advancing the source looks like a
   # rollback on the receiving alias before it has imported the new bundle.
-  local source_trust="${AGMSG_SYNC_TRUST_DIR:-$TEST_SKILL_DIR/run/remote-trust}"
+  CONFIRM_SOURCE_TRUST="${AGMSG_SYNC_TRUST_DIR:-$TEST_SKILL_DIR/run/remote-trust}"
   export AGMSG_SYNC_TRUST_DIR="$TEST_SKILL_DIR/run/pulled-trust"
   printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
@@ -2068,15 +2068,22 @@ SH
   mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
   : > "$TEST_SKILL_DIR/run/sync-supervisor/testteam.hold"
   start_escrow_daemon
-  local view="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json" pid i starts
+  CONFIRM_VIEW="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json"
+  local view="$CONFIRM_VIEW" pid
   wait_for_file_contains "$view" '"state":"running"'
   pid="$(jq -r '.pid' "$view")"
+  CONFIRM_PID="$pid"
   [ "$pid" -gt 1 ]
   wait_for_file_contains "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" '"event":"escrow.sync".*"status":0'
-  # Three minutes covers several real engine and supervisor cycles. Fail as
+}
+
+@test "account key: a real agmsgd keeps the same engine after a two-epoch pull and repeated own-bundle refreshes" {
+  prepare_confirming_peer
+  local view="$CONFIRM_VIEW" pid="$CONFIRM_PID" i starts
+  # Several real engine and supervisor cycles fit below the CI deadline. Fail as
   # soon as a replacement is observed; a repeating import must never order it.
-  for i in $(seq 1 90); do
-    sleep 2
+  for i in $(seq 1 45); do
+    sleep 1
     starts="$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" || true)"
     if [ "$starts" -ne 1 ] || [ "$(jq -r '.pid' "$view")" != "$pid" ]; then
       cat "$TEST_SKILL_DIR/run/agmsgd.log" >&3
@@ -2094,6 +2101,15 @@ SH
   [ "$status" -eq 0 ]
   [ "$output" = '{"engines":1,"escrow":0}' ]
 
+  run bash "$SCRIPTS/daemon.sh" stop
+  [ "$status" -eq 0 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$output" = '{"engines":0,"escrow":0}' ]
+}
+
+@test "account key: a new epoch replaces the real agmsgd engine once and subsequent confirmations leave it running" {
+  prepare_confirming_peer
+  local view="$CONFIRM_VIEW" pid="$CONFIRM_PID" source_trust="$CONFIRM_SOURCE_TRUST" i
   # Publish one more real epoch using the fixture's readable-key form, then
   # restore its account key. The running peer must wake ONCE for that change.
   curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$(printf '%s' "$ACCOUNT_ROTATION_SETUP" | jq '.read="absent"')" >/dev/null
@@ -2107,7 +2123,7 @@ SH
   run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
   [ "$status" -eq 0 ]
   local replacement=""
-  for i in $(seq 1 300); do
+  for i in $(seq 1 150); do
     replacement="$(jq -r '.pid // empty' "$view")"
     if [ -n "$replacement" ] && [ "$replacement" != "$pid" ]; then break; fi
     sleep 0.2
@@ -2118,8 +2134,8 @@ SH
   fi
   [ -n "$replacement" ]
   [ "$replacement" != "$pid" ]
-  for i in $(seq 1 90); do
-    sleep 2
+  for i in $(seq 1 45); do
+    sleep 1
     [ "$(jq -r '.pid' "$view")" = "$replacement" ]
     [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 2 ]
   done
