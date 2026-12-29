@@ -224,7 +224,10 @@ EOF
   [ "$(jq -r '.stages["unlock.reprocess"].items' "$summary")" -eq 4 ]
   [ "$(jq -r '.stages["unlock.reprocess"].exercised' "$summary")" = "true" ]
   [ "$(jq -r '.state.messages_in_store' "$summary")" -eq 4 ]
-  [ "$(jq -r '[.state.sync_quarantine[] | select(.status=="imported") | .n] | add' "$summary")" -eq 4 ]
+  # Every quarantined row was opened: none is left waiting for the key or unsupported. A row that only
+  # repeats a stored message is removed once it is imported (the stored copy is the record), so the
+  # imported ones are not counted; the four messages are the four in the store, checked above.
+  [ "$(jq -r '[.state.sync_quarantine[] | select(.status!="imported" and .status!="reconciled") | .n] | add // 0' "$summary")" -eq 0 ]
 }
 
 # The one fatal the unlock report tolerates, and the ones it must not. Driven
