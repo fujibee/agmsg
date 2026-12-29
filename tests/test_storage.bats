@@ -218,9 +218,9 @@ SH
 
 @test "storage: the escape answer the sync engine hands over skips the probe; anything else probes as before" {
   source "$SCRIPTS/lib/storage.sh"
-  local count="$BATS_TEST_TMPDIR/sqlite-calls-hint" real args="$BATS_TEST_TMPDIR/sqlite-args-hint"
-  real="$(command -v sqlite3)"
-  sqlite3() { echo call >> "$count"; printf '%s\n' "$*" >> "$args"; "$real" "$@"; }
+  local count="$BATS_TEST_TMPDIR/sqlite-calls-hint" args="$BATS_TEST_TMPDIR/sqlite-args-hint"
+  # a stand-in that accepts both forms, so the check does not depend on this machine's sqlite3
+  sqlite3() { echo call >> "$count"; printf '%s\n' "$*" >> "$args"; }
   local v
   for v in on off; do
     : > "$count"; : > "$args"; _AGMSG_ESCAPE_PROBED=; _AGMSG_ESCAPE_FLAG=

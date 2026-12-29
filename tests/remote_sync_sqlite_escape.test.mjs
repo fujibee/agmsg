@@ -4,6 +4,8 @@ isolateTerminalEnv();
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { sqliteEscapeAnswer } from "../scripts/internal/remote-sync.mjs";
 
 // The engine asks once whether the drivers' sqlite3 takes `-escape off`, through bash with the
@@ -24,7 +26,36 @@ test("the escape answer comes from one probe through bash; a given answer is kep
   assert.equal(calls.length, 0);
 });
 
-test("the real probe agrees with the shell's own", () => {
-  const answer = sqliteEscapeAnswer();
-  assert.ok(answer === "on" || answer === "off");
+test("the real probe agrees with the one storage.sh makes in a driver", () => {
+  const environment = { ...process.env };
+  delete environment.AGMSG_INTERNAL_SQLITE_ESCAPE;
+  const answer = sqliteEscapeAnswer(undefined, environment);
+  const storage = fileURLToPath(new URL("../scripts/lib/storage.sh", import.meta.url));
+  const shell = spawnSync("bash", ["-c", 'source "$1" >/dev/null 2>&1; _agmsg_escape_flag >/dev/null; printf "[%s]" "$_AGMSG_ESCAPE_FLAG"', "probe", storage],
+    { env: environment, encoding: "utf8" });
+  assert.equal(shell.status, 0);
+  assert.equal(answer, shell.stdout === "[-escape off]" ? "on" : "off");
+});
+
+test("the probe runs with the drivers' stripped environment: no secret reaches it, and PATH does", () => {
+  const sentinels = { AGMSG_SYNC_TOKEN: "sentinel-token", AGMSG_SYNC_CONNECTION_DIR: "/sentinel/connection",
+    AGMSG_SYNC_TRUST_DIR: "/sentinel/trust", AGMSG_AGE_IDENTITY: "sentinel-age",
+    AGMSG_SYNC_AGE_IDENTITY_FILE: "/sentinel/age-file" };
+  const saved = Object.fromEntries(Object.keys(sentinels).map((key) => [key, process.env[key]]));
+  const savedHint = process.env.AGMSG_INTERNAL_SQLITE_ESCAPE;
+  let seen;
+  try {
+    Object.assign(process.env, sentinels);
+    delete process.env.AGMSG_INTERNAL_SQLITE_ESCAPE;
+    assert.equal(sqliteEscapeAnswer((command, args, options) => { seen = { ...options.env }; return { status: 0 }; }), "on");
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    if (savedHint === undefined) delete process.env.AGMSG_INTERNAL_SQLITE_ESCAPE;
+    else process.env.AGMSG_INTERNAL_SQLITE_ESCAPE = savedHint;
+  }
+  for (const key of Object.keys(sentinels)) assert.equal(seen[key], undefined, `${key} reached the probe`);
+  assert.equal(JSON.stringify(seen).includes("sentinel"), false);
+  assert.equal(seen.PATH, process.env.PATH);
 });

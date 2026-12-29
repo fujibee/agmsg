@@ -29,23 +29,29 @@ _db() { sqlite3 "$DB" "$1" | tr -d '\r'; }
 # One driver process, as the engine starts it; prints the sqlite3 starts it made (excluding the
 # escape probe, handed over as the engine does).
 _driver_starts() {   # <op> [stdin]
-  local shim="$BATS_TEST_TMPDIR/shim" log="$BATS_TEST_TMPDIR/sqlite-log" real
+  local shim="$BATS_TEST_TMPDIR/shim" log="$BATS_TEST_TMPDIR/sqlite-log" real hint=off
   real="$(command -v sqlite3)"; mkdir -p "$shim"; : > "$log"
+  # the answer this machine's sqlite3 gives, as the engine would hand it over
+  if "$real" -escape off :memory: "SELECT 1;" >/dev/null 2>&1; then hint=on; fi
   printf '#!/usr/bin/env bash\nprintf "x\\n" >> "%s"\nexec "%s" "$@"\n' "$log" "$real" > "$shim/sqlite3"
   chmod +x "$shim/sqlite3"
-  printf '%s\n' "${2:-}" | AGMSG_INTERNAL_SQLITE_ESCAPE=on PATH="$shim:$PATH" \
+  printf '%s\n' "${2:-}" | AGMSG_INTERNAL_SQLITE_ESCAPE="$hint" PATH="$shim:$PATH" \
     bash "$SCRIPTS/internal/storage-sync-driver.sh" "$1" demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
   wc -l < "$log" | tr -d ' '
 }
 
 @test "sync schema rev: the functions that make the sync schema match the revision they are stamped with" {
-  # A change to either function changes this checksum. Bump _SQLITE_SYNC_SCHEMA_REV with it, then
-  # record the new checksum here: a store stamped with the old number must run the new step.
-  local sum
+  # A change to either function changes this checksum. Bump _SQLITE_SYNC_SCHEMA_REV with it and add
+  # a line for the new revision below; never edit an earlier line, since a store stamped with the old
+  # number must run the new step. If schema statements ever move into a helper these functions call,
+  # that helper joins the awk list.
+  local sum known
   sum=$(awk '/^_sqlite_sync_schema_apply\(\) \{/,/^\}/; /^_sqlite_sync_read_dirty_schema\(\) \{/,/^\}/' \
     "$SCRIPTS/drivers/storage/sqlite-sync.sh" | cksum | tr -s ' ' | cut -d' ' -f1)
-  [ "$_SQLITE_SYNC_SCHEMA_REV" = 1 ]
-  [ "$sum" = 1130087284 ]
+  known='1 1130087284'
+  # the newest line is the current revision, and no two revisions share a checksum
+  [ "$(printf '%s\n' "$known" | tail -n 1)" = "$_SQLITE_SYNC_SCHEMA_REV $sum" ]
+  [ "$(printf '%s\n' "$known" | cut -d' ' -f2 | sort | uniq -d)" = "" ]
 }
 
 @test "sync schema rev: the first call runs the step and stamps the store; later driver calls skip it with one read" {
