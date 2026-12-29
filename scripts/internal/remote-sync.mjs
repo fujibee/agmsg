@@ -4901,12 +4901,15 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         [{ ...storageInput[0], server_current_seq: String(checkSeq) }];
       const storage = await driverCall("prepare", config, input, [String(pushLimit)]);
       const behindNow = storage.find((record) => record.type === "sync_state")?.behind === true;
-      const rosterInput = checkSeq === null ? prepareInput :
-        [{ ...prepareInput[0], server_current_seq: String(checkSeq) }];
+      // The roster driver's own read position moves only with roster records, so it is no
+      // sign of being behind (plain messages never move it). It is handed the place the
+      // storage prepare has just confirmed instead, and compares that with the server's.
+      const confirmed = storage.find((record) => record.type === "sync_state")?.transport_cursor;
+      const rosterInput = checkSeq === null || confirmed === undefined ? prepareInput :
+        [{ ...prepareInput[0], server_current_seq: String(checkSeq), confirmed_cursor: String(confirmed) }];
       const roster = behindNow ? [] :
         await rosterDriverCall("prepare", config, rosterInput, [String(pushLimit)]);
-      const rosterBehind = roster.find((record) => record.type === "roster_sync_state")?.behind === true;
-      return { storage, roster, behindNow: behindNow || rosterBehind };
+      return { storage, roster, behindNow };
     };
     // A team without encryption has no key to get wrong, so it keeps the order it always
     // had: post first, then read. Only an age-v1 team asks the driver to check the place.

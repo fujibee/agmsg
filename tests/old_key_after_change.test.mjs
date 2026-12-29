@@ -358,3 +358,50 @@ test("a team without encryption keeps today's order: it posts first and reads af
   assert.deepEqual(calls.slice(0, 2), ["POST", "GET"]);
   assert.deepEqual(asked, [undefined]);
 });
+
+test("normal state: all read, plain messages only, three cycles cost one storage prepare, one roster prepare and one page request each", async () => {
+  const { config } = await twoEpochs({ inForce: true });
+  const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
+  const calls = { storage: 0, roster: 0, gets: 0 };
+  const rosterOwnPlace = "0"; // moves only with roster records: five plain messages never move it
+  try {
+    for (let n = 0; n < 3; n += 1) {
+      await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+        healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+        requestCall: async (_c, path) => {
+          if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "5", boundary: "6" });
+          calls.gets += 1;
+          return { messages: [], next_after: "5", has_more: false };
+        },
+        driverCall: async (operation, _c, input) => {
+          if (operation === "prepare") {
+            calls.storage += 1;
+            const behind = input[0].server_current_seq !== undefined && 5n < BigInt(input[0].server_current_seq);
+            return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "5", behind }];
+          }
+          if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
+          if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "5", corrupt_count: 0 }];
+          throw new Error(`unexpected driver op ${operation}`);
+        },
+        rosterDriverCall: async (operation, _c, input) => {
+          if (operation !== "prepare") return [];
+          calls.roster += 1;
+          const request = input[0];
+          // The real contract: the place handed in is compared; its own place (rosterOwnPlace) is not.
+          const behind = request.server_current_seq !== undefined &&
+            BigInt(request.confirmed_cursor ?? rosterOwnPlace) < BigInt(request.server_current_seq);
+          return [{ type: "roster_sync_state", transport_cursor: rosterOwnPlace, behind }];
+        },
+        evaluateCall: async () => ({ status: "imported" }),
+        activateKeyRotationsCall: async () => {}, logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+      });
+    }
+  } finally {
+    if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
+  }
+  assert.equal(calls.storage, 3, "more than one storage prepare per cycle");
+  assert.equal(calls.roster, 3, "more than one roster prepare per cycle");
+  assert.equal(calls.gets, 3, "more than one page request per cycle");
+});

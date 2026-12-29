@@ -167,13 +167,14 @@ function prepare() {
     record.type === "roster_synced" &&
     record.server_instance_id === serverId &&
     record.remote_team_id === remoteTeamId).map((record) => record.mutation_id));
-  // Behind: this store's own read position is below the server sequence the caller named,
+  // Behind: the read position the caller has just confirmed (the storage driver's; this
+  // driver's own moves only with roster records, so it says nothing) is below the server sequence the caller named,
   // so nothing new is sealed or reserved (a key change may sit in the unread part); the
   // caller reads first and prepares again. Decided here, in the same run that writes
   // the reservations, not by the caller from an earlier look.
   const serverSeq = request.server_current_seq;
   const behind = typeof serverSeq === "string" && /^[0-9]+$/u.test(serverSeq) &&
-    BigInt(target.transport_cursor) < BigInt(serverSeq);
+    /^[0-9]+$/u.test(request.confirmed_cursor ?? "") && BigInt(request.confirmed_cursor) < BigInt(serverSeq);
   const allowNew = request.allow_new && !behind;
   const mutations = records.filter((record) =>
     ROSTER_KINDS.includes(record.type) &&

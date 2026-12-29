@@ -191,22 +191,22 @@ test("key rotation is transported as a fingerprint-only journal mutation", async
   }
 });
 
-test("roster prepare seals and reserves nothing while its read position is below the server's", async () => {
+test("roster prepare seals and reserves nothing while the confirmed read position is below the server's, and does not look at its own", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "agmsg-roster-behind-"));
   try {
     const root = join(scratch, "a");
     await mkdir(root);
     const a = await machine(root, memberA, mutationA);
-    const request = (seq) => [{ type: "sync_prepare", envelope_v: 1, cipher: "none", key_id: null,
-      recipients: [], max_blob_bytes: 1_048_576, allow_new: true,
-      ...(seq === undefined ? {} : { server_current_seq: seq }) }];
-    const state = () => readFile(join(root, "roster-sync.json"), "utf8").catch(() => "");
-    const behind = call("prepare", a.config, request("5"), ["10"]);
+    const request = (confirmed) => [{ type: "sync_prepare", envelope_v: 1, cipher: "none", key_id: null,
+      recipients: [], max_blob_bytes: 1_048_576, allow_new: true, server_current_seq: "5",
+      confirmed_cursor: confirmed }];
+    const behind = call("prepare", a.config, request("3"), ["10"]);
     assert.equal(behind.find((record) => record.type === "roster_sync_state").behind, true);
     assert.equal(behind.filter((record) => record.type === "roster_sync_push_candidate").length, 0);
-    assert.doesNotMatch(await state(), /"reservations":\s*\{\s*"[^"]/u, "a reservation was written while behind");
-    // Read up to the server's place: the same call now seals.
-    call("apply", a.config, [{ type: "sync_pull_cursor", next_after: "5" }]);
+    assert.doesNotMatch(await readFile(join(root, "roster-sync.json"), "utf8").catch(() => ""),
+      /"reservations":\s*\{\s*"[^"]/u, "a reservation was written while behind");
+    // Its own place was never moved (no roster record came), yet it is not behind once the
+    // storage side has confirmed the server's place.
     const ready = call("prepare", a.config, request("5"), ["10"]);
     assert.equal(ready.find((record) => record.type === "roster_sync_state").behind, false);
     assert.equal(ready.filter((record) => record.type === "roster_sync_push_candidate").length, 1);
