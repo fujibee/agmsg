@@ -101,6 +101,11 @@ HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
 # so a test can have a server drop the feature between two reads of its capabilities.
 ESCROW_LISTED_HEALTH_CALLS = int(os.environ.get("MOCK_ESCROW_LISTED_HEALTH_CALLS", "-1") or -1)
 HEALTH_CALLS = 0
+# One kind of cloud team (feature "one-team-kind"). GET /v1/teams/<id>/mode answers
+# {"mode": own|default|new, "key_form": old|account|null, "account_key": true|false}; the answer is the same
+# for an unregistered team and for another account's team ("new"). Set with
+# GET /_test/one-kind?team=<id>&mode=<m>&key_form=<f>&account_key=<true|false>&fail=<status|garbage>
+ONE_KIND = {"teams": {}, "account_key": True, "fail": ""}
 SYNC_HEALTH_FAIL_FIRST = int(os.environ.get("MOCK_SYNC_HEALTH_FAIL_FIRST", "0") or 0)
 # MOCK_ESCROW_EXISTS=samekey_otherrecipient | empty: how a repeat of epoch 1 is answered.
 ESCROW_EXISTS = os.environ.get("MOCK_ESCROW_EXISTS", "")
@@ -694,6 +699,27 @@ class Handler(BaseHTTPRequestHandler):
         # Read before write, and only for a route under test: the inspection
         # route itself is a request too, and capturing unconditionally would
         # have it overwrite the very value it was asked to report.
+        if self.path.startswith("/_test/one-kind"):
+            q = dict(kv.split("=", 1) for kv in self.path.partition("?")[2].split("&") if "=" in kv)
+            if "account_key" in q:
+                ONE_KIND["account_key"] = q["account_key"] == "true"
+            if "fail" in q:
+                ONE_KIND["fail"] = q["fail"]
+            if "team" in q:
+                ONE_KIND["teams"][q["team"]] = {"mode": q.get("mode", "new"), "key_form": q.get("key_form") or None}
+            self._send_json(200, ONE_KIND)
+            return
+        if self.path.startswith("/v1/teams/") and self.path.endswith("/mode"):
+            team = self.path[len("/v1/teams/"):-len("/mode")]
+            if ONE_KIND["fail"] == "garbage":
+                self._send_json(200, {"mode": "something-new"})
+                return
+            if ONE_KIND["fail"]:
+                self._send_json(int(ONE_KIND["fail"]), {"error": {"code": "forbidden"}})
+                return
+            t = ONE_KIND["teams"].get(team, {"mode": "new", "key_form": None})
+            self._send_json(200, {"mode": t["mode"], "key_form": t["key_form"], "account_key": ONE_KIND["account_key"]})
+            return
         if self.path == "/_test/last-client-version":
             self._send_json(200, {"value": LAST_CLIENT_VERSION})
             return
@@ -730,6 +756,10 @@ class Handler(BaseHTTPRequestHandler):
             # engine asks for health too, on its own account.
             if self.headers.get("User-Agent", "").startswith("curl"):
                 ESCROW["curl_health_gets"] = ESCROW.get("curl_health_gets", 0) + 1
+                if os.environ.get("MOCK_HEALTH_CURL_STATUS"):
+                    # every shell probe answers this status (an unreadable feature list)
+                    self._send_json(int(os.environ["MOCK_HEALTH_CURL_STATUS"]), {"error": "unavailable"})
+                    return
                 if HEALTH_FAIL_AFTER and ESCROW["curl_health_gets"] > HEALTH_FAIL_AFTER:
                     self._send_json(503, {"error": "unavailable"})
                     return

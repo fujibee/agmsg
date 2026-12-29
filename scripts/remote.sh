@@ -4660,6 +4660,20 @@ cmd_connect() {
       team_id="$(_remote_read_config_field "$cfg" '$.team_id')"
       ;;
   esac
+  # A server that lists one-team-kind takes one kind of team: each computer's own key, sealed under
+  # the account's lock. --e2ee and --plain ask for another kind, so they stop here, before the
+  # approval, before a key is made and before anything is sent. A server that does not list the name
+  # (the open-source server, an older cloud) and a health answer that cannot be read go on as today.
+  if [ "$e2ee" -eq 1 ] || [ "$plain" -eq 1 ]; then
+    if _remote_server_lists_feature "$endpoint" one-team-kind; then
+      if [ "$e2ee" -eq 1 ]; then
+        echo "agmsg: This server does not use --e2ee. Without it, this team's messages are encrypted on your computers, and its key is stored on the server only under the lock of your account. Run the same command without --e2ee. Nothing was changed." >&2
+      else
+        echo "agmsg: This server only takes encrypted messages, so --plain cannot be used here. Run the same command without --plain. Nothing was changed." >&2
+      fi
+      exit 1
+    fi
+  fi
   # Device approval, when the server offers it and this team is not already
   # connected. `endpoint` is then the server's origin; the approval turns it
   # into the data address the rest of this command uses unchanged. A team that
