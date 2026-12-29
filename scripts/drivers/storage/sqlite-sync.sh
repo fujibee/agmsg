@@ -3449,15 +3449,22 @@ storage_sync_apply_read_ranges() {
                ROWS UNBOUNDED PRECEDING) AS g FROM flagged
       )
       SELECT member_id,MIN(lo) AS lo,MAX(hi) AS hi FROM grouped GROUP BY member_id,g;
-    -- Write only what changed.
-    DELETE FROM sync_read_ranges WHERE $b AND member_id IN (SELECT DISTINCT member_id FROM rr_merged)
-      AND NOT EXISTS(SELECT 1 FROM rr_merged x WHERE x.member_id=sync_read_ranges.member_id
-        AND x.lo=sync_read_ranges.lo AND x.hi=sync_read_ranges.hi);
+    -- Write only what changed. The differences are taken as sorted sets (EXCEPT): a per-row
+    -- NOT EXISTS against the merged table cost a scan per stored range (0.54 s at 4,598 ranges,
+    -- against 6 ms this way).
+    CREATE TEMP TABLE rr_gone AS
+      SELECT member_id,lo,hi FROM sync_read_ranges WHERE $b
+         AND member_id IN (SELECT member_id FROM rr_merged)
+      EXCEPT SELECT member_id,lo,hi FROM rr_merged;
+    CREATE INDEX temp.rr_gone_k ON rr_gone(member_id,lo);
+    CREATE TEMP TABLE rr_new AS
+      SELECT member_id,lo,hi FROM rr_merged
+      EXCEPT SELECT member_id,lo,hi FROM sync_read_ranges WHERE $b;
+    DELETE FROM sync_read_ranges WHERE $b AND EXISTS(SELECT 1 FROM rr_gone g
+      WHERE g.member_id=sync_read_ranges.member_id AND g.lo=sync_read_ranges.lo);
     INSERT INTO sync_read_ranges(local_team,server_instance_id,remote_team_id,protocol_version,
         driver_generation,member_id,lo,hi)
-      SELECT '$tl','$server','$remote',$protocol,'$generation',x.member_id,x.lo,x.hi FROM rr_merged x
-       WHERE NOT EXISTS(SELECT 1 FROM sync_read_ranges r WHERE r.${b// AND / AND r.}
-         AND r.member_id=x.member_id AND r.lo=x.lo AND r.hi=x.hi);
+      SELECT '$tl','$server','$remote',$protocol,'$generation',member_id,lo,hi FROM rr_new;
     -- Read for each member: its unread messages (above its cursor) that a stored range covers and
     -- whose outcome here is known.
     INSERT INTO events(type,id,team,agent,msg_id,at)
