@@ -6161,9 +6161,15 @@ _remote_quarantine_final_count() {
   local team="$1" cfg server remote protocol out count
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || return 0
-  server="$(_remote_read_config_field "$cfg" '$.remote_binding.server_instance_id')"
-  remote="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
-  protocol="$(_remote_read_config_field "$cfg" '$.remote_binding.protocol_version')"
+  # The three binding fields in ONE read (one sqlite process, not three).
+  local ids
+  ids="$(_remote_sql "SELECT json_extract(j,'\$.remote_binding.server_instance_id') || ' ' ||
+    json_extract(j,'\$.remote_binding.remote_team_id') || ' ' ||
+    json_extract(j,'\$.remote_binding.protocol_version')
+    FROM (SELECT CAST(readfile('$(agmsg_sql_readfile_path "$cfg")') AS TEXT) AS j);" 2>/dev/null)" || return 0
+  # shellcheck disable=SC2086
+  set -- $ids
+  server="${1:-}"; remote="${2:-}"; protocol="${3:-}"
   [ -n "$server" ] && [ -n "$remote" ] && [ -n "$protocol" ] || return 0
   out="$(bash "$SCRIPT_DIR/internal/storage-sync-driver.sh" final-count \
     "$team" "$server" "$remote" "$protocol" </dev/null 2>/dev/null)" || return 0
