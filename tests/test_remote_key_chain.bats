@@ -244,3 +244,22 @@ connects_with_whole_chain() {
   [ -z "$(ls -A "$cwd")" ]
   stop_engine testteam
 }
+
+@test "chain: with a TMPDIR that ends in a slash the working directory is made and then removed, after a success and after a stop" {
+  skip_if_no_age
+  epoch_team 2
+  local tmp="$BATS_TEST_TMPDIR/slashtmp"; mkdir -p "$tmp"
+  start_mock MOCK_FEATURES="$PLAIN_FEATURES"
+  run env TMPDIR="$tmp/" bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  [ -z "$(ls -A "$tmp" | grep agmsg-age-chain || true)" ]
+  # and after a stop: a hole in the stored chain
+  local setup
+  setup="$(find "$TEST_SKILL_DIR" -path '*remote-sync/testteam.json' | head -1)"
+  jq 'del(.age_v1.epoch_snapshots[1])' "$setup" > "$setup.new" && mv "$setup.new" "$setup"
+  run env TMPDIR="$tmp/" bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -ne 0 ]
+  stop_engine testteam
+  [ -z "$(ls -A "$tmp" | grep agmsg-age-chain || true)" ]
+}

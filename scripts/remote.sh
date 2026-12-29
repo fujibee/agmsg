@@ -4613,7 +4613,7 @@ _remote_binding_allows_cipher() {
 
 _remote_configure_keyed_team() {
   local team="$1" cfg="$2" key_id endpoint remote_team_id \
-    identity_file snapshot_file snapshot_sha chain_dir chain_meta chain_count chain_why chain_args=()
+    identity_file snapshot_file snapshot_sha chain_dir chain_meta chain_count chain_why chain_tmp chain_args=()
   key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
   if [ -z "$key_id" ] || [ "$key_id" = "null" ]; then
     return 0
@@ -4635,7 +4635,8 @@ _remote_configure_keyed_team() {
   # The team's whole key chain goes to the setup, oldest first, with the checkpoint at the newest revision
   # (a team whose key was changed has more than one snapshot, and the setup wants every revision from 0).
   # mktemp -d makes the directory private (0700). The caller runs with errexit off, so its result is checked here.
-  chain_dir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-age-chain.XXXXXX")" || chain_dir=""
+  chain_tmp="${TMPDIR:-/tmp}"; chain_tmp="${chain_tmp%/}"
+  chain_dir="$(mktemp -d "$chain_tmp/agmsg-age-chain.XXXXXX")" || chain_dir=""
   if [ -z "$chain_dir" ] || [ ! -d "$chain_dir" ]; then
     echo "agmsg: Could not make a private working directory for the key history of team '$team', so sync was not started." >&2
     return 1
@@ -4675,7 +4676,7 @@ _remote_configure_keyed_team() {
 _remote_rm_chain_dir() {
   local dir="$1" f tmp="${TMPDIR:-/tmp}"
   tmp="${tmp%/}"
-  case "$dir" in "$tmp"/agmsg-age-chain.*) ;; *) return 0 ;; esac
+  case "$dir" in "$tmp"/agmsg-age-chain.*/*) return 0 ;; "$tmp"/agmsg-age-chain.*) ;; *) return 0 ;; esac
   [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
   for f in "$dir"/snapshots/*.json "$dir"/err.txt; do [ -f "$f" ] && rm -f "$f"; done
   rmdir "$dir/snapshots" 2>/dev/null || true
