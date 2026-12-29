@@ -2359,71 +2359,15 @@ _sqlite_sync_read_state_output() {
 
 # Derive the remote read frontier and exact wire exceptions from durable local
 # outcomes. The authenticated member roster/floor is supplied by the engine.
-storage_sync_prepare_read_state() {
-  local team="$1" server="$2" remote="$3" protocol="$4"
-  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
-  # Resolve the jq capability ONCE per entry, in this function's own shell.
-  # The wrapper caches in `_AGMSG_JQ_BINARY_OK`, but nearly every call site here
-  # is a `$( )` or a pipeline, so the probe ran in a subshell and the cached
-  # answer died with it -- measured: 10 probes for one
-  # `storage_sync_prepare_read_state`, against 1 for `storage_sync_prepare_push`,
-  # which already resolved it at function scope. Warming it here makes the
-  # subshells inherit `yes` and collapses that to 1.
-  _sqlite_sync_require_jq_binary || { _sqlite_sync_why; return 13; }
-  _sqlite_sync_schema "$team" || return $?
-  local generation db tl context floor current members local_agents count values="" local_values=""
-  local member id name agent insert_members="" insert_local_agents=""
-  generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
-  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
-  _sqlite_sync_ensure_binding "$team" "$server" "$remote" "$protocol" "$generation" || { _sqlite_sync_why; return 13; }
-  context=$(cat)
-  # The same context as the one a stored answer was worked out for, and nothing changed in the
-  # store since: that context was checked then, so none of the per-member checks below need to run
-  # again (they start a process or two per member, every cycle).
-  local raw_lit pre
-  _sqlite_sync_lit_into "$context"; raw_lit="$_SQLITE_SYNC_LIT"
-  pre=$(_sqlite_data_stdin "$team" "SELECT 1 FROM sync_read_mark m
-    WHERE m.local_team='$tl' AND m.server_instance_id='$server' AND m.remote_team_id='$remote'
-      AND m.protocol_version=$protocol AND m.driver_generation='$generation' AND m.algo='read-v3'
-      AND m.ctx_raw='$raw_lit'
-      AND m.n=COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0);" 2>/dev/null) || pre=""
-  if [ "$pre" = 1 ]; then
-    _sqlite_sync_read_state_output "$team" "$server" "$remote" "$protocol" "$generation" "$tl"
-    return $?
-  fi
-  # One jq call checks the context and prints the fields the rest of this step needs, one per line
-  # (it used to be six calls, every changed cycle). Line 1 is "ok", "bad" (the shape) or
-  # "badroster" (the roster list); then min_available_seq and current_seq as JSON strings, the
-  # roster VALUES list, each roster sequence, and "end". Anything else -- a second JSON value in the
-  # context, a jq error, a field that is not a plain string -- is refused as the shape was.
-  # The roster list is checked after the shape, and a refusal of it is told
-  # apart from the eight context checks by its own message (#968, #911). The bound is the
-  # size the contract test actually passes through this path (10,000): the
-  # list is one entry per roster mutation the team ever applied, so a team
-  # past it has had ten thousand joins, leaves or renames, which is a signal
-  # to look at the design, not a size to wave through. Over the bound is
-  # refused (13), which leaves the frontier where it was -- the safe side.
-  # Shape and size in jq, then the DOMAIN per entry through
-  # _sqlite_sync_sequence -- the same bound (9223372036854775807) this
-  # function already holds current_seq to, a hundred lines above. Two review
-  # findings shaped this:
-  #   - Shape alone let 9223372036854775808..9999999999999999999 through. The
-  #     temp table's INTEGER PRIMARY KEY (a rowid alias) refuses such a value
-  #     outright, so the whole read-prepare transaction died with a datatype
-  #     mismatch -- neither a 13 nor "no evidence", a way of failing the
-  #     contract does not name. Hence the domain check.
-  #   - The shape test is anchored \A..\z, not ^..$: in jq's regex engine $
-  #     also matches before one trailing newline, so "1\n" passed as a
-  #     sequence; the per-entry loop below then read "1", skipped the empty
-  #     line, and the SQL got (1\n), which SQLite accepts as 1 -- a malformed
-  #     entry exempting a real sequence, the one direction this must never
-  #     take. With absolute anchors no accepted entry can carry a newline, so
-  #     the line-framed loop sees exactly the entries jq accepted.
-  # Pure bash per entry, no fork; at most 10,000 entries.
-  # The jq program lives in a variable: bash 3.2 misparses the backslashes of
-  # \A and \z when they sit in a quoted string inside $( ), and the check
-  # then fails closed for every list (macOS CI, and the same 3.2 divergence
-  # #928 met with a quote). The same reason _SQLITE_SYNC_WIRE_RE is a variable.
+# Checks a sync_read_context record (the engine's view of the team for one read
+# cycle) and sets, for the caller: _RC_FLOOR, _RC_CURRENT, _RC_VALUES (the
+# members as a VALUES list), _RC_LOCAL_VALUES, _RC_ROSTER_VALUES, and the INSERT
+# statements _RC_INSERT_MEMBERS, _RC_INSERT_LOCAL_AGENTS, _RC_INSERT_ROSTER_SEQS
+# for the temp tables incoming_read_members, local_read_agents and
+# roster_read_seqs. Returns 13 on any malformed context, as the callers always did.
+_sqlite_sync_parse_read_context() {   # <context>
+  local context="$1" floor current members local_agents count values="" local_values=""
+  local agent insert_members="" insert_local_agents=""
   local ctx_jq ctx_out ctx_rest roster_values roster_seq roster_list=""
   ctx_jq='if (type=="object" and .type=="sync_read_context" and (.min_available_seq|type)=="string" and
       (.current_seq|type)=="string" and (.members|type)=="array" and
@@ -2514,6 +2458,82 @@ EOF
   if [ -n "$local_values" ]; then
     insert_local_agents="INSERT INTO local_read_agents VALUES $local_values;"
   fi
+  _RC_FLOOR="$floor"; _RC_CURRENT="$current"; _RC_VALUES="$values"
+  _RC_LOCAL_VALUES="$local_values"; _RC_ROSTER_VALUES="$roster_values"
+  _RC_INSERT_MEMBERS="$insert_members"; _RC_INSERT_LOCAL_AGENTS="$insert_local_agents"
+  _RC_INSERT_ROSTER_SEQS="$insert_roster_seqs"
+}
+
+storage_sync_prepare_read_state() {
+  local team="$1" server="$2" remote="$3" protocol="$4"
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  # Resolve the jq capability ONCE per entry, in this function's own shell.
+  # The wrapper caches in `_AGMSG_JQ_BINARY_OK`, but nearly every call site here
+  # is a `$( )` or a pipeline, so the probe ran in a subshell and the cached
+  # answer died with it -- measured: 10 probes for one
+  # `storage_sync_prepare_read_state`, against 1 for `storage_sync_prepare_push`,
+  # which already resolved it at function scope. Warming it here makes the
+  # subshells inherit `yes` and collapses that to 1.
+  _sqlite_sync_require_jq_binary || { _sqlite_sync_why; return 13; }
+  _sqlite_sync_schema "$team" || return $?
+  local generation db tl context floor current members local_agents count values="" local_values=""
+  local member id name agent insert_members="" insert_local_agents=""
+  generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  _sqlite_sync_ensure_binding "$team" "$server" "$remote" "$protocol" "$generation" || { _sqlite_sync_why; return 13; }
+  context=$(cat)
+  # The same context as the one a stored answer was worked out for, and nothing changed in the
+  # store since: that context was checked then, so none of the per-member checks below need to run
+  # again (they start a process or two per member, every cycle).
+  local raw_lit pre
+  _sqlite_sync_lit_into "$context"; raw_lit="$_SQLITE_SYNC_LIT"
+  pre=$(_sqlite_data_stdin "$team" "SELECT 1 FROM sync_read_mark m
+    WHERE m.local_team='$tl' AND m.server_instance_id='$server' AND m.remote_team_id='$remote'
+      AND m.protocol_version=$protocol AND m.driver_generation='$generation' AND m.algo='read-v3'
+      AND m.ctx_raw='$raw_lit'
+      AND m.n=COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0);" 2>/dev/null) || pre=""
+  if [ "$pre" = 1 ]; then
+    _sqlite_sync_read_state_output "$team" "$server" "$remote" "$protocol" "$generation" "$tl"
+    return $?
+  fi
+  # One jq call checks the context and prints the fields the rest of this step needs, one per line
+  # (it used to be six calls, every changed cycle). Line 1 is "ok", "bad" (the shape) or
+  # "badroster" (the roster list); then min_available_seq and current_seq as JSON strings, the
+  # roster VALUES list, each roster sequence, and "end". Anything else -- a second JSON value in the
+  # context, a jq error, a field that is not a plain string -- is refused as the shape was.
+  # The roster list is checked after the shape, and a refusal of it is told
+  # apart from the eight context checks by its own message (#968, #911). The bound is the
+  # size the contract test actually passes through this path (10,000): the
+  # list is one entry per roster mutation the team ever applied, so a team
+  # past it has had ten thousand joins, leaves or renames, which is a signal
+  # to look at the design, not a size to wave through. Over the bound is
+  # refused (13), which leaves the frontier where it was -- the safe side.
+  # Shape and size in jq, then the DOMAIN per entry through
+  # _sqlite_sync_sequence -- the same bound (9223372036854775807) this
+  # function already holds current_seq to, a hundred lines above. Two review
+  # findings shaped this:
+  #   - Shape alone let 9223372036854775808..9999999999999999999 through. The
+  #     temp table's INTEGER PRIMARY KEY (a rowid alias) refuses such a value
+  #     outright, so the whole read-prepare transaction died with a datatype
+  #     mismatch -- neither a 13 nor "no evidence", a way of failing the
+  #     contract does not name. Hence the domain check.
+  #   - The shape test is anchored \A..\z, not ^..$: in jq's regex engine $
+  #     also matches before one trailing newline, so "1\n" passed as a
+  #     sequence; the per-entry loop below then read "1", skipped the empty
+  #     line, and the SQL got (1\n), which SQLite accepts as 1 -- a malformed
+  #     entry exempting a real sequence, the one direction this must never
+  #     take. With absolute anchors no accepted entry can carry a newline, so
+  #     the line-framed loop sees exactly the entries jq accepted.
+  # Pure bash per entry, no fork; at most 10,000 entries.
+  # The jq program lives in a variable: bash 3.2 misparses the backslashes of
+  # \A and \z when they sit in a quoted string inside $( ), and the check
+  # then fails closed for every list (macOS CI, and the same 3.2 divergence
+  # #928 met with a quote). The same reason _SQLITE_SYNC_WIRE_RE is a variable.
+  _sqlite_sync_parse_read_context "$context" || return $?
+  floor="$_RC_FLOOR"; current="$_RC_CURRENT"; values="$_RC_VALUES"
+  local_values="$_RC_LOCAL_VALUES"; roster_values="$_RC_ROSTER_VALUES"
+  insert_members="$_RC_INSERT_MEMBERS"; insert_local_agents="$_RC_INSERT_LOCAL_AGENTS"
+  local insert_roster_seqs="$_RC_INSERT_ROSTER_SEQS"
 
   # What this step reads and writes, and why it is split in two (the store-lock fix).
   #
