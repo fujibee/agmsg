@@ -161,3 +161,19 @@ _rec() { cat "$(agmsg_spawn_path seatteam "$1" 2>/dev/null)" 2>/dev/null; }
   printf '%s\n' "$output" | grep -q 'fix none:no_seat_for_this_session reason=.*several_codex_tuis'
   refute test -e "$(agmsg_spawn_path seatteam alice)"
 }
+
+@test "fix: outside the shared daemon the raw environment is not a thread proof; a seat recorded elsewhere is not moved" {
+  _fix_setup
+  _thread t-alice /work/a 90000
+  _tui 93001 03:00 /work/a w1:p2 resume t-alice
+  _actas_of alice t-alice
+  before="$(_rec alice)"
+  case "$before" in *"w1:p2"*) ;; *) return 1 ;; esac
+  # no shared app-server any more: the shell's own environment names another pane
+  _not_under_daemon
+  export AGMSG_CODEX_PANE_TTL=0
+  _fix_in t-alice
+  [ "$status" -ne 0 ]
+  printf '%s\n' "$output" | grep -q 'fix none:no_seat_for_this_session'
+  [ "$(_rec alice)" = "$before" ]
+}

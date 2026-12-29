@@ -190,6 +190,22 @@ _fix_codex_seat_is_this_thread() {   # <team> <agent>
   [ -n "$rec" ] && [ "$rec" = "$CODEX_THREAD_ID" ]
 }
 
+# Did the own-pane proof tie THIS session's thread to the one TUI that holds it
+# (and so to that TUI's own terminal)? Only an `env` answer is that proof. An
+# empty answer means the environment is believed as it stands (not under the
+# shared app-server), which says nothing about a thread, and `unknown` is a miss:
+# neither may stand in for a proof here.
+_fix_codex_thread_tui_proved() {
+  local own
+  if ! declare -F agmsg_codex_own_pane >/dev/null 2>&1; then
+    # shellcheck disable=SC1091
+    . "$SKILL_DIR/scripts/lib/codex-own-pane.sh" 2>/dev/null || return 1
+    declare -F agmsg_codex_own_pane >/dev/null 2>&1 || return 1
+  fi
+  own="$(agmsg_codex_own_pane 2>/dev/null | head -n 1)"
+  [ "$own" = env ]
+}
+
 # The Codex seat this session is, when it holds no actas lock: exactly one
 # registered Codex seat of this project whose recorded thread is this session's
 # thread, and this session's own pane is established (not "unknown"). Prints the
@@ -203,6 +219,7 @@ _fix_codex_seat_by_thread() {
     '') printf 'no_candidate_in_env\n'; return 1 ;;
     unknown:*) printf '%s\n' "${env#unknown:}"; return 1 ;;
   esac
+  _fix_codex_thread_tui_proved || { printf 'no_thread_to_tui_proof_for_this_session\n'; return 1; }
   pairs="$("$SKILL_DIR/scripts/identities.sh" "$PWD" codex 2>/dev/null || true)"
   [ -n "$pairs" ] || { printf 'no_registered_codex_seat_for_project\n'; return 1; }
   while IFS=$'\t' read -r team agent; do
@@ -240,7 +257,7 @@ _fix_locate() {   # <team> <agent> <owner>
       # the one TUI that holds it -> that TUI's own terminal (codex-own-pane.sh).
       # Only when this session's thread is this seat's recorded thread, and the
       # environment answer above is a pane rather than "unknown".
-      if [ "$rc" -ne 0 ] && _fix_codex_seat_is_this_thread "$team" "$agent"; then
+      if [ "$rc" -ne 0 ] && _fix_codex_seat_is_this_thread "$team" "$agent" && _fix_codex_thread_tui_proved; then
         out="proved"$'\t'"$kind:$cand"; rc=0; st=proved; _FIX_VIA=own_pane
       fi
       if [ "$rc" -eq 0 ] && [ "$st" = proved ]; then
