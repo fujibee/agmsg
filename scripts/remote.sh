@@ -6162,18 +6162,27 @@ _remote_quarantine_final_count() {
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || return 0
   # A row can only be "older than the key in force" where a key change is known here:
-  # a key_rotated line in the roster journal, or more than one epoch in the held key
-  # chain (a computer that started above the change has two epochs and may have no
-  # line). Anywhere else the answer is 0 without a process. Read with builtins only.
-  local _kc_text _kc_rest _kc_known=0
+  # a key_rotated line in the roster journal, or TWO DIFFERENT epoch revisions in the
+  # team config (key.sh writes the first epoch twice, as remote_key.current and as
+  # remote_key.epochs[0], so a second mention alone proves nothing; a computer that
+  # started above the change holds two epochs and may have no journal line).
+  # Anywhere else the answer is 0 without a process. Read with builtins only.
+  local _kc_text _kc_rest _kc_first="" _kc_value _kc_known=0
   if [ -f "$(dirname "$cfg")/roster.jsonl" ]; then
     _kc_text="$(<"$(dirname "$cfg")/roster.jsonl")"
     case "$_kc_text" in *'"key_rotated"'*) _kc_known=1 ;; esac
   fi
   if [ "$_kc_known" = 0 ]; then
-    _kc_text="$(<"$cfg")"
-    _kc_rest="${_kc_text#*\"epoch_revision\"}"
-    case "$_kc_rest" in *'"epoch_revision"'*) _kc_known=1 ;; esac
+    _kc_rest="$(<"$cfg")"
+    _kc_rest="${_kc_rest//[[:space:]]/}"
+    while [ "$_kc_known" = 0 ]; do
+      case "$_kc_rest" in *'"epoch_revision":'*) ;; *) break ;; esac
+      _kc_rest="${_kc_rest#*\"epoch_revision\":}"
+      _kc_value="${_kc_rest%%[,\}]*}"
+      _kc_value="${_kc_value//\"/}"
+      if [ -z "$_kc_first" ]; then _kc_first="$_kc_value"
+      elif [ "$_kc_value" != "$_kc_first" ]; then _kc_known=1; fi
+    done
   fi
   [ "$_kc_known" = 1 ] || return 0
   # The three binding fields in ONE read (one sqlite process, not three).

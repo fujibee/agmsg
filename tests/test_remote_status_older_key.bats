@@ -123,3 +123,25 @@ tree_sum() {
   know_key_change
   [ "$(final_count)" = 1 ]
 }
+
+# key.sh writes the first epoch twice: as remote_key.current and as remote_key.epochs[0].
+set_epochs() {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" first="$1" second="${2:-}"
+  jq --argjson e1 "$first" --argjson e2 "${second:-null}" '
+    .remote_key = {current: (if $e2 == null then $e1 else $e2 end),
+                   epochs: (if $e2 == null then [$e1] else [$e1, $e2] end)}' "$cfg" > "$cfg.new"
+  mv "$cfg.new" "$cfg"
+}
+
+@test "a config as key.sh writes it for one epoch (current and epochs[0] the same) does not ask the store" {
+  store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
+  set_epochs '{"key_id":"epoch-1","epoch_revision":0,"writer_generation":1,"recipient":"age1x","previous_snapshot_sha256":null,"created_at":"2026-07-30T00:00:00Z"}'
+  [ -z "$(final_count)" ]
+}
+
+@test "a snapshot start (two different epochs, no journal line) asks the store and counts" {
+  store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
+  set_epochs '{"key_id":"epoch-1","epoch_revision":0,"writer_generation":1,"recipient":"age1x","previous_snapshot_sha256":null,"created_at":"2026-07-30T00:00:00Z"}' \
+             '{"key_id":"epoch-2","epoch_revision":1,"writer_generation":1,"recipient":"age1y","previous_snapshot_sha256":"00","created_at":"2026-07-30T00:01:00Z"}'
+  [ "$(final_count)" = 1 ]
+}
