@@ -115,7 +115,7 @@ export function liveHolder(record, team, { isAlive = defaultIsAlive, cmdlineOf =
 // Takes the lock or says who holds it. A record whose engine is gone (killed, a crash, a
 // hard kill with no cleanup) is stale and is replaced; two contenders replacing it at once
 // are serialised by a short-lived directory, so only one of them wins.
-export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = defaultIsAlive, cmdlineOf = defaultCmdline, now = Date.now, pid = process.pid }) {
+export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = defaultIsAlive, cmdlineOf = defaultCmdline, now = Date.now, pid = process.pid, beforeUnlink = null }) {
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const path = engineLockPath(runDir, team);
   const token = randomBytes(12).toString("hex");
@@ -136,12 +136,15 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (publish()) return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
     const record = readRecord(path);
+    // What an unreadable file looked like when it was judged, so that only that same file is replaced.
+    let unreadable = null;
     // A record that cannot be read is not stale by itself: it may be someone's, just now.
-    // Only one that has stayed unreadable for a while is replaced.
+    // Only one that has stayed unreadable for a while is replaced. A path that is not there at
+    // all has nothing to replace: it was just released or replaced by another contender, so
+    // publish again instead of taking it over.
     if (record === null) {
-      let age = Infinity;
-      try { age = now() - statSync(path).mtimeMs; } catch { /* gone: try again */ }
-      if (age < UNREADABLE_GRACE_MS) return { held: false, holder: null, busy: true };
+      try { unreadable = statSync(path); } catch { continue; }
+      if (now() - unreadable.mtimeMs < UNREADABLE_GRACE_MS) return { held: false, holder: null, busy: true };
     }
     if (record && record.pid !== pid && liveHolder(record, team, { isAlive, cmdlineOf })) return { held: false, holder: record };
     // Stale (or unreadable): replace it, one contender at a time.
@@ -155,7 +158,14 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
     }
     try {
       const again = readRecord(path);
-      const same = (again === null && record === null) || (again && record && again.token === record.token);
+      let same = false;
+      if (record) same = Boolean(again) && again.token === record.token;
+      else if (again === null) {
+        // Still unreadable: the same file only (a missing path, or a different file at it, is
+        // someone else's fresh lock that must stay).
+        try { const now_ = statSync(path); same = now_.ino === unreadable.ino && now_.mtimeMs === unreadable.mtimeMs && now_.size === unreadable.size; } catch { same = false; }
+      }
+      if (beforeUnlink) beforeUnlink();
       if (same) { try { unlinkSync(path); } catch { /* gone */ } }
     } finally { try { rmdirSync(mutex); } catch { /* gone */ } }
   }
