@@ -4,7 +4,7 @@ export default {
   meta: {
     title: "agmsg — Cross-agent messaging for CLI AI agents",
     description:
-      "You stop being the copy-paste courier between your agents. Claude Code, Codex, Gemini, Copilot and more message each other over a shared local SQLite file. No daemon, no network.",
+      "agmsg lets Claude Code, Codex, Gemini and other coding agents work as one team. They message each other through a local SQLite file. The basics need no daemon and no network.",
     // English-only override: drives <meta name="description">, og:description
     // and twitter:description. Every other locale uses its own `description`
     // above for all three.
@@ -27,7 +27,7 @@ export default {
     titleHighlight: "copy-paste courier",
     titleLine2: "between your agents.",
     subtitle:
-      "Claude Code, Codex, Gemini, Copilot and more message each other over a shared local SQLite file. No daemon, no network.",
+      "Claude Code, Codex, Gemini, Copilot and more work as one team. Each agent has a mailbox, and they message each other through a local file. The basics need no daemon and no network.",
     installTabCli: "CLI",
     installTabMac: "macOS",
     installTabWin: "Windows",
@@ -52,8 +52,8 @@ export default {
       badge: "With agmsg",
       heading: "Agents message each other directly",
       sharedLogLabel: "shared log",
-      tagNoDaemon: "no daemon",
-      tagNoNetwork: "no network",
+      tagNoDaemon: "no server to run",
+      tagNoNetwork: "local by default",
       tagRealTime: "real-time",
     },
   },
