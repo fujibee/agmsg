@@ -8,7 +8,7 @@ import http from "node:http";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, readFile, writeFile, copyFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile, copyFile, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,7 @@ const NOW = "2026-12-29T00:00:00Z";
 async function fixture(t, mode = "own", options = {}) {
   const root = await mkdtemp(join(tmpdir(), "agmsg-own-guard-"));
   const bodies = [];
-  let reads = 0;
+  let reads = 0, accountPub;
   const server = http.createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -34,32 +34,43 @@ async function fixture(t, mode = "own", options = {}) {
       response.end(JSON.stringify(value));
     };
     if (request.url === "/v1/token") return send(200, { access_token: "fixture-access-token", expires_in: 900, expires_at: new Date(Date.now() + 900000).toISOString() });
-    if (request.url === "/v1/capabilities") return send(200, {
+    const capabilities = {
       protocol_version: 1, server_instance_id: INSTANCE, team_id: TEAM,
       current_seq: "3", min_available_seq: "0", policy_revision: "0", effective_from_seq: "1",
       next_sequence_boundary: "4", max_blob_bytes: "1048576",
       accepted_envelope_versions: [1], write_allowed_ciphers: ["age-v1"],
       policy_history: [{ policy_revision: "0", effective_from_seq: "1",
         accepted_envelope_versions: [1], write_allowed_ciphers: ["age-v1"] }],
-    });
-    if (request.url === "/v1/account/key") return send(404, { error: { code: "no_account_key" } });
+    };
+    if (request.url === "/v1/capabilities") return send(200, capabilities);
+    if (request.url === "/v1/connect") return send(200, { ...capabilities, team_name: "t", cipher_profile: "age-v1" });
+    if (request.url === "/v1/members") return send(200, { protocol_version: 1, server_instance_id: INSTANCE,
+      team_id: TEAM, members_revision: "0", min_available_seq: "0", members: [] });
+    if (request.url === "/v1/account/key") return options.accountMode
+      ? send(200, { account_key_version: 1, account_pub: accountPub })
+      : send(404, { error: { code: "no_account_key" } });
+    if (request.url === `/v1/teams/${TEAM}/devices`) return send(200,
+      { devices: [{ device_id: "fixture-device", recipient: accountPub, state: "ok" }] });
     if (request.url === "/v1/keys/bundle") {
       reads += 1;
       if (options.unavailable) { request.socket.destroy(); return; }
+      if (options.limited) { response.setHeader("retry-after", "1"); return send(429, { error: { code: "rate_limited" }, retry_after_s: 1 }); }
       return options.held ? send(200, options.held) : send(409, { error: { code: "no_team_key" } });
     }
     if (request.url === "/v1/keys/epochs" && request.method === "POST") {
       const body = JSON.parse(raw);
       bodies.push(body);
       options.held = { epochs: Array.from({ length: body.epoch }, (_, index) => index + 1),
-        snapshot_sha256: createHash("sha256").update(Buffer.from(body.snapshot_b64, "base64")).digest("hex") };
+        snapshot_sha256: createHash("sha256").update(Buffer.from(body.snapshot_b64, "base64")).digest("hex"),
+        ...(body.v === 2 ? { format: "agmsg_age_v1_handoff", bundle: body.device_copies[0].sealed_b64 } : {}) };
       return send(201, { protocol_version: 1, team_id: TEAM, status: "registered", epoch: body.epoch });
     }
-    if (request.url === "/v1/health" || request.url === "/health") return send(200, { status: "ok", database: "ok", server_instance_id: INSTANCE, team_id: TEAM, features: ["device-approval", "key-escrow"] });
+    if (request.url === "/v1/health" || request.url === "/health") return send(200, { status: "ok", database: "ok", server_instance_id: INSTANCE, team_id: TEAM, features: ["device-approval", "key-escrow", "team-mode-header"] });
     return send(404, { error: { code: "not_found" } });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  let cleanup = () => new Promise(resolve => server.close(resolve));
+  t.after(() => cleanup());
   const origin = `http://127.0.0.1:${server.address().port}`;
   // Device and team keys are generated for this fixture. The device key file
   // mode is explicitly disabled here so no ambient key file is ever opened.
@@ -68,6 +79,7 @@ async function fixture(t, mode = "own", options = {}) {
   let device;
   try {
     device = ensureDevice(root);
+    accountPub = device.recipient;
     await adopt(origin, root, "fixture-device", "fixture-nonce");
   } finally {
     if (oldKeyFile === undefined) delete process.env.AGMSG_KEY_FILE;
@@ -86,11 +98,12 @@ async function fixture(t, mode = "own", options = {}) {
   await writeFile(join(root, "run", "sync-mode"), "standalone\n");
   const env = { ...process.env, AGMSG_SYNC_CONNECTION_DIR: root, SKILL_DIR: root,
     AGMSG_STORAGE_PATH: join(root, "db"), AGMSG_INSTALL_DIR: root, AGMSG_KEY_FILE: "",
-    AGMSG_SELF_NAME: "off", AGMSG_TEST_REAPPROVE_NO_ENGINE: "1" };
+    AGMSG_SELF_NAME: "off", AGMSG_DUET_IN_ACTION: "1", AGMSG_TEST_REAPPROVE_NO_ENGINE: "1" };
   const run = async (...args) => {
     try { const result = await exec("bash", [join(scripts, "remote.sh"), ...args], { env, timeout: 20000 }); return { code: 0, ...result }; }
     catch (error) { return { code: error.code, stdout: error.stdout ?? "", stderr: error.stderr ?? "" }; }
   };
+  cleanup = async () => { await run("sync", "stop", "t"); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); };
   const body = async (...args) => {
     try { const result = await exec("bash", [join(scripts, "remote-sync.sh"), "escrow-epoch-body", "--team", "t", "--epoch", "1", "--team-id", TEAM, ...args], { env, timeout: 20000 }); return { code: 0, ...result }; }
     catch (error) { return { code: error.code, stdout: error.stdout ?? "", stderr: error.stderr ?? "" }; }
@@ -100,36 +113,43 @@ async function fixture(t, mode = "own", options = {}) {
     await exec("bash", [join(scripts, "remote-sync.sh"), "export-age-snapshot", "--team", "t", "--out", path], { env, timeout: 20000 });
     return (await readFile(path, "utf8")).trim();
   };
-  const advance = async () => {
+  const advance = async (count = 2) => {
     const base = initialAgeSnapshot(config, "t");
-    const previousKeyFile = process.env.AGMSG_KEY_FILE;
-    delete process.env.AGMSG_KEY_FILE;
-    let nextDevice;
-    try { nextDevice = ensureDevice(join(root, "next-made-up-key")); }
-    finally {
-      if (previousKeyFile === undefined) delete process.env.AGMSG_KEY_FILE;
-      else process.env.AGMSG_KEY_FILE = previousKeyFile;
+    const chain = [base];
+    const paths = [], identities = [`fixture-key=${join(root, "run", "remote-credentials", "t", "keys", "fixture-key.key")}`];
+    for (let revision = 1; revision < count; revision += 1) {
+      const previousKeyFile = process.env.AGMSG_KEY_FILE;
+      delete process.env.AGMSG_KEY_FILE;
+      let nextDevice;
+      try { nextDevice = ensureDevice(join(root, `next-made-up-key-${revision}`)); }
+      finally {
+        if (previousKeyFile === undefined) delete process.env.AGMSG_KEY_FILE;
+        else process.env.AGMSG_KEY_FILE = previousKeyFile;
+      }
+      const keyId = `fixture-key-${revision + 1}`;
+      const staged = { key_id: keyId, epoch_revision: revision, writer_generation: revision,
+        recipient: nextDevice.recipient, previous_snapshot_sha256: createHash("sha256").update(canonicalJson(chain.at(-1))).digest("hex") };
+      config.remote_key.epochs.push(staged);
+      const next = nextLocalAgeSnapshot({ age_v1: { epoch_snapshots: chain } }, config, {
+        epoch: String(revision), key_id: keyId, fingerprint: createHash("sha256").update(staged.recipient).digest("hex"), server_seq: String(revision * 3) });
+      assert.ok(next);
+      chain.push(next);
+      const nextKey = join(root, "run", "remote-credentials", "t", "keys", `${keyId}.key`);
+      await copyFile(nextDevice.age_identity_file, nextKey);
+      identities.push(`${keyId}=${nextKey}`);
     }
-    const staged = { key_id: "fixture-key-2", epoch_revision: 1, writer_generation: 1,
-      recipient: nextDevice.recipient, previous_snapshot_sha256: createHash("sha256").update(canonicalJson(base)).digest("hex") };
-    config.remote_key.epochs.push(staged);
-    const next = nextLocalAgeSnapshot({ age_v1: { epoch_snapshots: [base] } }, config, {
-      epoch: "1", key_id: staged.key_id, fingerprint: createHash("sha256").update(staged.recipient).digest("hex"), server_seq: "3" });
-    assert.ok(next);
     await writeFile(join(root, "teams", "t", "config.json"), JSON.stringify(config));
-    const nextKey = join(root, "run", "remote-credentials", "t", "keys", "fixture-key-2.key");
-    await copyFile(nextDevice.age_identity_file, nextKey);
-    const basePath = join(root, "base-snapshot.json"), nextPath = join(root, "next-snapshot.json");
-    await writeFile(basePath, canonicalJson(base));
-    await writeFile(nextPath, canonicalJson(next));
+    for (let i = 0; i < chain.length; i += 1) {
+      const path = join(root, `snapshot-${i}.json`);
+      await writeFile(path, canonicalJson(chain[i])); paths.push(path);
+    }
     await exec("bash", [join(scripts, "remote-sync.sh"), "configure", "--team", "t", "--server", origin,
       "--team-id", TEAM, "--minimum-security", "e2ee-required", "--cipher", "age-v1",
-      "--age-snapshot", basePath, "--age-snapshot", nextPath,
-      "--age-checkpoint", `1:${createHash("sha256").update(canonicalJson(next)).digest("hex")}`,
-      "--age-confirmation", "operator-live", "--age-identity", `fixture-key=${join(root, "run", "remote-credentials", "t", "keys", "fixture-key.key")}`,
-      "--age-identity", `fixture-key-2=${nextKey}`], { env, timeout: 20000 });
+      ...paths.flatMap(path => ["--age-snapshot", path]),
+      "--age-checkpoint", `${count - 1}:${createHash("sha256").update(canonicalJson(chain.at(-1))).digest("hex")}`,
+      "--age-confirmation", "operator-live", ...identities.flatMap(identity => ["--age-identity", identity])], { env, timeout: 20000 });
   };
-  return { root, origin, bodies, run, body, snapshot, advance, setHeld(value) { options.held = value; }, setQueryUnavailable() { options.unavailable = true; }, device, get reads() { return reads; } };
+  return { root, origin, bodies, run, body, snapshot, advance, setHeld(value) { options.held = value; }, setQueryUnavailable() { options.unavailable = true; }, setLimited() { options.limited = true; }, config, env, device, get reads() { return reads; } };
 }
 
 test("own-key manual publish never puts a readable made-up key on the recording server", async t => {
@@ -204,7 +224,9 @@ test("a legacy retry is allowed only when the server names a snapshot from this 
 
 test("a server's unknown snapshot cannot induce a legacy client to publish a readable key", async t => {
   const f = await fixture(t, null, { held: { epochs: [1], snapshot_sha256: "f".repeat(64) } });
-  await f.run("escrow-publish", "t");
+  const result = await f.run("escrow-publish", "t");
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /Could not tell/);
   assert.equal(f.bodies.length, 0);
 });
 
@@ -257,4 +279,78 @@ for (const kind of ["default", null]) test(`ordinary confirmed rotation and retr
   assert.deepEqual(f.bodies.map(body => body.epoch), [1, 2]);
   await f.run("escrow-sync", "t");
   assert.deepEqual(f.bodies.map(body => body.epoch), [1, 2, 2]);
+});
+
+
+test("an old ordinary computer behind another computer's rotation stays quiet and sends no key", async t => {
+  const f = await fixture(t, null, { held: { epochs: [1, 2], snapshot_sha256: "f".repeat(64) } });
+  const result = await f.run("escrow-sync", "t");
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, ""); assert.equal(result.stderr, "");
+  assert.equal(f.bodies.length, 0); assert.equal(f.reads, 1);
+});
+
+test("an unmatched legacy repeat stays quiet instead of reporting a pending upload", async t => {
+  const f = await fixture(t, null, { held: { epochs: [1], snapshot_sha256: "f".repeat(64) } });
+  const result = await f.run("escrow-sync", "t");
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, ""); assert.equal(result.stderr, "");
+  assert.equal(f.bodies.length, 0); assert.equal(f.reads, 1);
+});
+
+test("a transport failure names the failed question rather than an unknown team kind", async t => {
+  const f = await fixture(t, null); f.setQueryUnavailable();
+  const result = await f.run("escrow-sync", "t");
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /could not ask the server about the team key/i);
+  assert.doesNotMatch(result.stderr, /Could not tell/);
+  assert.equal(f.bodies.length, 0);
+});
+
+test("a rate-limited key question preserves retry-after and sends no body", async t => {
+  const f = await fixture(t, null); f.setLimited();
+  const result = await f.run("escrow-sync", "t");
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /retry-after 1/);
+  assert.doesNotMatch(result.stderr, /Could not tell/);
+  assert.equal(f.bodies.length, 0);
+});
+
+for (const accountMode of [false, true]) test(`one and five epochs use one bundle GET per publication run (v${accountMode ? 2 : 1})`, async t => {
+  const f = await fixture(t, null, { accountMode });
+  await writeFile(join(f.root, "run", "remote-credentials", "escrow-pending.t"),
+    `escrow-pending-v1\n${f.origin}\n${f.origin}\nall\n`, { mode: 0o600 });
+  await f.run("escrow-publish", "t");
+  assert.equal(f.reads, 1); assert.deepEqual(f.bodies.map(body => body.epoch), [1]);
+  await f.advance(5);
+  const before = f.reads;
+  const result = await f.run("escrow-sync", "t");
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(f.bodies.map(body => body.epoch), [1, 2, 3, 4, 5]);
+  assert.equal(f.reads - before, 1);
+  if (accountMode) assert.ok(f.bodies.every(body => body.v === 2 && !("identity" in body)));
+});
+
+
+test("an abandoned ordinary connect record is removed when the same team connects with --e2ee", async t => {
+  const f = await fixture(t, null);
+  const pending = join(f.root, "run", "remote-credentials", "escrow-pending.t");
+  await writeFile(pending, `escrow-pending-v1\n${f.origin}\n${f.origin}\nall\n`, { mode: 0o600 });
+  delete f.config.remote_binding;
+  await writeFile(join(f.root, "teams", "t", "config.json"), JSON.stringify(f.config));
+  const result = await f.run("connect", "--endpoint", f.origin, "--e2ee", "t");
+  assert.equal(result.code, 0, result.stderr);
+  await assert.rejects(access(pending));
+  const binding = JSON.parse(await readFile(join(f.root, "teams", "t", "config.json"), "utf8")).remote_binding;
+  assert.equal(binding.team_mode, "own");
+  await f.run("escrow-publish", "t");
+  assert.equal(f.bodies.length, 0);
+});
+
+test("deleting a team's run records removes its unfinished first-key permission", async t => {
+  const f = await fixture(t, null);
+  const pending = join(f.root, "run", "remote-credentials", "escrow-pending.t");
+  await writeFile(pending, `escrow-pending-v1\n${f.origin}\n${f.origin}\nall\n`, { mode: 0o600 });
+  await exec("bash", ["-c", 'source "$1/lib/team-delete.sh"; _agmsg_team_delete_all_names() { :; }; agmsg_team_delete_run_records t "$SKILL_DIR/teams/t" "$SKILL_DIR/teams/t/config.json"', "fixture", scripts], { env: f.env, timeout: 20000 });
+  await assert.rejects(access(pending));
 });

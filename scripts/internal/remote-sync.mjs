@@ -6969,11 +6969,12 @@ export async function buildEscrowBodyV2({ chain, epoch, identities, account, dev
 // A local own-key decision always wins over the server. Older bindings have
 // no kind: only a matching unfinished connect, or the server naming a snapshot
 // already in this computer's confirmed chain, establishes publication intent.
-export async function assertEscrowPublishAllowed(team) {
+export async function assertEscrowPublishAllowed(team, { ownOnly = false } = {}) {
   const stored = await readConnectedBinding(team);
   if (stored.team_mode === "own") {
     throw new Error(`Team '${team}' keeps its own key, so it is not sent to the server. Nothing was sent.`);
   }
+  if (ownOnly) return stored;
   if (stored.team_mode === "default") return stored;
   const unknown = () => new Error(`Could not tell whether team '${team}' keeps its own key, so nothing was sent.`);
   const root = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
@@ -6990,9 +6991,9 @@ export async function assertEscrowPublishAllowed(team) {
         /^(?:all|from:.+)$/u.test(lines[3])) return stored;
   } catch { /* no authenticated local connect intent; require an existing epoch */ }
   try {
-    const answer = await requestUnbound({ server_url: origin.origin,
-      remote_team_id: stored.remote_team_id, server_instance_id: stored.server_instance_id },
-    "/v1/keys/bundle", { method: "GET" });
+    const responseFile = process.env.AGMSG_ESCROW_SERVER_RESPONSE;
+    if (!responseFile) throw unknown();
+    const answer = parseStrictJson((await readBoundedAuthorityFile(responseFile, 8 * 1024 * 1024, true)).toString("utf8"));
     if (!Array.isArray(answer?.epochs) || answer.epochs.length === 0 || answer.epochs.length > 1000 ||
         answer.epochs.some((epoch, index) => epoch !== index + 1) ||
         !/^[0-9a-f]{64}$/u.test(answer.snapshot_sha256 ?? "")) throw unknown();
@@ -7363,7 +7364,7 @@ async function main() {
   if (command === "export-age-snapshot") { await exportAgeSnapshot(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
   if (command === "escrow-epoch-body") { await escrowEpochBody(args); return; }
-  if (command === "escrow-publish-check") { await assertEscrowPublishAllowed(requireName(args.team, "team")); return; }
+  if (command === "escrow-publish-check") { await assertEscrowPublishAllowed(requireName(args.team, "team"), { ownOnly: args["own-only"] !== undefined }); return; }
   if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }
   if (command === "export-age-handoff") { await exportAgeHandoff(args); return; }
   if (command === "write-roster-snapshot") {
