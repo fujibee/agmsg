@@ -82,6 +82,7 @@ function usage() {
   remote-sync.sh install-age-handoff-identities --team NAME --bundle FILE
   remote-sync.sh escrow-epoch-body --epoch N --key-id ID --recipient AGE1 --identity FILE --snapshot FILE
   remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
+  remote-sync.sh check-epoch-keys --team NAME
   remote-sync.sh once --team NAME [--limit N]
   remote-sync.sh history --team NAME [--limit N]
   remote-sync.sh run --team NAME [--limit N] [--interval SECONDS]
@@ -7300,19 +7301,39 @@ async function historyCommand(team, args) {
   if (result.outcome === "fetched") process.stdout.write(`range=${result.from}:${result.through}\n`);
 }
 
+// Which epochs of this team's key history have no private key on this computer, read in this one process
+// for every epoch (a connect that moves a team's key history checks it before anything is sent).
+// Prints {"epochs": N, "missing": [epoch, ...]} (the epoch is the 1-based position in the chain).
+export async function checkEpochKeys(args) {
+  const team = requireName(args.team, "team");
+  const chain = await localSnapshotChain(team);
+  const missing = [];
+  for (let index = 0; index < chain.length; index += 1) {
+    const entry = chain[index]?.history?.at(-1);
+    let held = false;
+    if (entry && typeof entry.key_id === "string") {
+      const text = await readFile(replacementIdentityPath(team, entry.key_id), "utf8").catch(() => "");
+      held = text.split("\n").map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line)).length === 1;
+    }
+    if (!held) missing.push(index + 1);
+  }
+  process.stdout.write(`${canonicalJson({ epochs: chain.length, missing })}\n`);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
-        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
+        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "check-epoch-keys"].includes(command)) {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
   if (command === "export-age-snapshot") { await exportAgeSnapshot(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
   if (command === "escrow-epoch-body") { await escrowEpochBody(args); return; }
+  if (command === "check-epoch-keys") { await checkEpochKeys(args); return; }
   if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }
   if (command === "export-age-handoff") { await exportAgeHandoff(args); return; }
   if (command === "write-roster-snapshot") {

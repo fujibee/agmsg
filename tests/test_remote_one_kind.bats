@@ -216,3 +216,62 @@ own_key_team() {
   [ "$(device_state | jq -r '.last_code_body.e2ee_team_ids | length')" = 1 ]
   [ "$(device_state | jq -r '.last_code_body | has("own_key_team_ids")')" = false ]
 }
+
+skip_if_no_age() {
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
+    skip "age/age-keygen not installed"
+}
+
+# three_epoch_team: connects testteam to a plain escrow server, rotates its key twice and has each rotation
+# confirmed, so the team holds epochs 1..3 and its keys; the connect is then undone with disconnect, so a
+# later connect is a NEW connect of a team that keeps its own key history. The server is stopped here.
+three_epoch_team() {
+  start_mock MOCK_FEATURES="device-approval,key-escrow"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local i
+  for i in 1 2; do
+    bash "$SCRIPTS/key.sh" rotate testteam >/dev/null 2>&1
+    bash "$SCRIPTS/remote-sync.sh" once --team testteam >/dev/null 2>&1 || true
+  done
+  run bash "$SCRIPTS/remote-sync.sh" check-epoch-keys --team testteam
+  [ "$(printf '%s' "$output" | jq -r '.epochs')" = 3 ]
+  run bash "$SCRIPTS/remote.sh" disconnect testteam
+  stop_engine testteam
+}
+
+LISTING_ESCROW_FEATURES="device-approval,key-escrow,e2ee-team-flag,team-mode-header,one-team-kind"
+
+# listing_server_with_account_key: a one-kind server whose account has a key (version 3) and one live device.
+listing_server_with_account_key() {
+  local ids
+  start_mock MOCK_FEATURES="$LISTING_ESCROW_FEATURES"
+  ids="$(node --input-type=module -e '
+    import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
+    const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), n = await jsGenerateIdentity();
+    console.log([a.identity, a.recipient, d.identity, d.recipient, n.recipient].join(" "));')"
+  set -- $ids
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$2\",\"version\":3,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$4\",\"state\":\"ok\"}],\"change_after\":0,\"devices_next\":[]}" >/dev/null
+}
+
+account_posts() { curl -sS "$ENDPOINT/_test/account-posts"; }
+
+@test "one kind: a team with its own key and three epochs is registered in the ordinary mode and sends epochs 1, 2 and 3, each, in order, under the account key" {
+  skip_if_no_age
+  three_epoch_team
+  listing_server_with_account_key
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  echo "$output" >&3
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local posts
+  posts="$(account_posts)"
+  [ "$(printf '%s' "$posts" | jq '.posts | length')" -eq 3 ]
+  [ "$(printf '%s' "$posts" | jq -c '[.posts[].epoch]')" = "[1,2,3]" ]
+  [ "$(printf '%s' "$posts" | jq -c '[.posts[].v]')" = "[2,2,2]" ]
+  lacks "$posts" "AGE-SECRET-KEY"
+  # the mode question was asked once, before registering; the team registered in the ordinary mode
+  [ "$(requests_made | grep -c '^GET /v1/teams/.*/mode$')" -eq 1 ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+}
