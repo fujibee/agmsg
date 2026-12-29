@@ -427,19 +427,57 @@ import.
 #### The same state for `/v1/read-state/sync` (v1 clients)
 
 A server with the feature keeps answering `/v1/read-state/sync` from the same
-ranges:
+ranges.
+
+Writes:
 
 - A v1 frontier becomes a range from 0. Each exact wire ID resolves, through a
   live message or a permanent tombstone's `original_seq`, to its sequence and
-  becomes a single-sequence range. The union is checked as above, and an update
-  that does not fit fails atomically with today's `409
-  read-state-limit-exceeded`; a dropped fact is never acknowledged.
-- A v1 frontier is the end of the range contiguous with `min_available_seq`,
-  and only that range: with floor 0, sequence 1 unread and a range `[2,9]`, the
-  frontier is 0. Exact items are the wire IDs of every live message and
-  tombstone inside the ranges above it, paged with the v1 keyset and with no
-  cap. Because a range also covers other members' messages, a v1 client
-  receives one exact ID per live message above its first hole.
+  becomes a single-sequence range. The union is checked as above.
+- An update that does not fit fails atomically with `409
+  read-state-limit-exceeded`, as today; a dropped fact is never acknowledged.
+  `error.details` carries `member_id`, the member refused, and
+  `max_exact_per_member`, which is the range limit, 4096.
+- The client's count of its own exact reads only approximates the server's
+  count of ranges: neighbouring exact reads join into one range, and other
+  devices add ranges the client does not know about. A 1.10 client therefore
+  may clear its block, send again and be refused again. It re-blocks the
+  member with its new frontier and tries once more only after that frontier
+  moves, so the refusal costs at most one request per frontier move, never a
+  loop. Nothing stays blocked for good: the frontier moves when the member reads
+  the message holding it back, and that read also closes the hole that split
+  the ranges.
+
+Reads:
+
+- Every active member, and every member without a members row when the
+  request sets `include_unlisted_members`, gets exactly one frontier item, also
+  with no stored range. Its `server_seq` is the end of the coverage contiguous
+  with `min_available_seq`, and only that range: with floor 0, sequence 1
+  unread and a range `[2,9]`, the frontier is 0. With no stored range it is
+  `min_available_seq`.
+- Exact items are wire IDs of live messages and tombstones inside the ranges
+  above each member's frontier. Because a range also covers other members'
+  messages, uncapped this would be one item per live message above the first
+  hole, for every member, and a 1.10 client spends several process starts on
+  each item it applies. So the exact items of one logical result, across all
+  members and all pages, before `page_after` and `page_limit`, are capped at
+  1,000 in total: the 1,000 with the highest sequences, ties broken by member
+  ID. The result is then paged with the v1 keyset as before, so every frontier
+  is reached however small `page_limit` is.
+- Newest first because a 1.10 client keeps every exact ID it has stored until
+  its frontier passes it, and never withdraws one that stops being sent. The
+  older reads above a hole are the ones it already has from earlier cycles;
+  the newest are the ones it lacks and the ones a person would notice. A read
+  left out shows as unread on that client, never the reverse. With the cap, a
+  changed cycle on a 1.10 client applies at most one page of exact items plus
+  one frontier per member, less than a changed cycle against a server without
+  the feature.
+- The selection is made per request from the state at that moment. The client
+  sends nothing that pins a snapshot, so a read that arrives between two pages
+  can move an item into or out of the newest 1,000. Pages still never repeat
+  or reorder a frontier, and each page stays within the keyset order. An item
+  skipped that way is sent on the next cycle.
 
 #### Moving existing state, and rollback
 
