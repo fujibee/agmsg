@@ -1755,7 +1755,8 @@ _remote_escrow_install_bundle() {
   if ! _remote_escrow_open_bundle "$1" "$2" "$3" "$4" "$opened_dir/bundle"; then
     rm -rf "$opened_dir"; return 1
   fi
-  AGMSG_UNLOCK_KEY_KIND=service-key bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
+  AGMSG_UNLOCK_KEY_KIND=service-key AGMSG_UNLOCK_BACKGROUND_CONFIRMATION="${_REMOTE_ESCROW_CONFIRMATION:-0}" \
+    bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
   rm -rf "$opened_dir"
   return "$rc"
 }
@@ -3469,7 +3470,10 @@ cmd_escrow_sync() {
 }
 
 _remote_cmd_escrow_sync() {
+  local engine_confirmation="${AGMSG_ESCROW_ENGINE_CONFIRMATION:-0}"
+  unset AGMSG_ESCROW_ENGINE_CONFIRMATION
   local _REMOTE_ESCROW_BACKGROUND=1
+  local _REMOTE_ESCROW_CONFIRMATION=0
   local team="" fetch=0 cfg endpoint remote_team_id snap_file snap local_epoch server_epoch
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -3480,6 +3484,9 @@ _remote_cmd_escrow_sync() {
     esac
   done
   [ -n "$team" ] || { echo "Usage: remote.sh escrow-sync <team> [--fetch]" >&2; return 1; }
+  if [ "$fetch" -eq 0 ] && [ "$engine_confirmation" = 1 ]; then
+    _REMOTE_ESCROW_CONFIRMATION=1
+  fi
   agmsg_validate_team_name "$team" || return 1
   cfg="$(_remote_team_config "$team")" || return 1
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; return 1; }
@@ -3606,6 +3613,8 @@ _remote_unlock_split() {
 }
 
 cmd_unlock() {
+  local background_confirmation="${AGMSG_UNLOCK_BACKGROUND_CONFIRMATION:-0}"
+  unset AGMSG_UNLOCK_BACKGROUND_CONFIRMATION AGMSG_ESCROW_ENGINE_CONFIRMATION
   local team="" identity_file="" identity_stdin=0 confirm_digest="" bundle="" \
     authenticated_stdin=0 snapshots=()
   while [ $# -gt 0 ]; do
@@ -3654,7 +3663,7 @@ cmd_unlock() {
     fi
   fi
 
-  local cfg binding_cipher metadata digest epoch_revision key_id recipient
+  local cfg binding_cipher metadata digest epoch_revision key_id recipient restart_flag=""
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team not found: $team" >&2; exit 1; }
   binding_cipher="$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')"
@@ -3735,6 +3744,10 @@ EOF
   epoch_revision="$(_remote_json_field "$metadata" '$.epoch_revision')"
   key_id="$(_remote_json_field "$metadata" '$.key_id')"
   recipient="$(_remote_json_field "$metadata" '$.recipient')"
+  if [ "$background_confirmation" = 1 ] &&
+      [ "$(_remote_json_field "$metadata" '$.key_material_changed')" = 0 ]; then
+    restart_flag=--if-not-running
+  fi
   echo "Snapshot SHA-256: $digest"
   echo "Snapshot key_id: $key_id"
 
@@ -3886,7 +3899,7 @@ EOF
     # Only a team agmsgd has reported on is asked: a team it knows nothing about has nothing waiting,
     # and no engine is started by this request (the supervisor retries one on-demand round trip).
     if _remote_mode_is_agmsgd && [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.json" ]; then
-      _remote_sync_view request-restart "$team" >/dev/null || echo "agmsg: the key is installed, but agmsgd could not be asked to retry at once; it uses the key at its next try." >&2
+      _remote_sync_view request-restart "$team" "$restart_flag" >/dev/null || echo "agmsg: the key is installed, but agmsgd could not be asked to retry at once; it uses the key at its next try." >&2
     fi
     echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; this team syncs on demand, so no sync engine was started."
     echo "This team is now local and ready for normal use."
@@ -3900,7 +3913,7 @@ EOF
   # recorded for agmsgd (not waited on) so it reads with it. Reporting a failure to start an engine that was never ours
   # to start made a good key install look like a failed one.
   if _remote_mode_is_agmsgd; then
-    _remote_sync_view request-restart "$team" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
+    _remote_sync_view request-restart "$team" "$restart_flag" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
     echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; agmsgd runs the sync engine for this team."
     echo "This team is now local and ready for normal use."
     [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
@@ -3908,6 +3921,23 @@ EOF
     return 0
   fi
 
+  # The same no-op confirmation must leave standalone and user-unit engines
+  # alone too. This existing status check verifies the live script/team argv,
+  # through the pidfile or systemd's MainPID. An explicit import still restarts.
+  # If a lexical path alias made that older reader say stale/unknown, the
+  # shared Node verifier checks the candidate's canonical script path again.
+  if [ "$restart_flag" = --if-not-running ]; then
+    local current_state current_pid
+    IFS=$'\t' read -r current_state current_pid < <(_remote_sync_engine_status "$team")
+    if [ "$current_state" = running ] ||
+        _remote_sync_view is-running "$team" "$current_pid" >/dev/null; then
+      echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; engine running (pid $current_pid)."
+      echo "This team is now local and ready for normal use."
+      [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
+      trap - EXIT INT TERM HUP
+      return 0
+    fi
+  fi
   _remote_sync_engine_stop "$team" || {
     echo "agmsg: the previous sync engine did not stop; unlock cannot safely restart it" >&2
     exit 1
