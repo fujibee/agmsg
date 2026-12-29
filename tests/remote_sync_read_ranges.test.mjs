@@ -238,3 +238,42 @@ test("an idle cycle skips the compute and the apply but still asks the server; a
   await readStateCycle(config, 100, h.deps);
   assert.deepEqual(ops(), ["read-ranges-fingerprint", "read-ranges-apply"]);
 });
+
+// <items> split into pages of <size>, each with its next key
+const pagesOf = (items, size) => {
+  const out = [];
+  for (let start = 0; start < items.length; start += size) {
+    const chunk = items.slice(start, start + size);
+    const more = start + size < items.length;
+    const last = chunk.at(-1);
+    out.push(page(chunk, more ? { has_more: true, next_page_after: { member_id: last.member_id, lo: last.lo } } : {}));
+  }
+  return out;
+};
+const member = (n) => `018f3f7e-0000-7000-8000-${String(n).padStart(12, "0")}`;
+const full = (memberId, count) => Array.from({ length: count }, (_, i) => ({ member_id: memberId, lo: String(i * 2), hi: String(i * 2) }));
+
+test("the page bound counts the members the server returns, unlisted ones included, not only the local ones", async () => {
+  // four members unknown here, each at the limit, sort ahead of both local members; one item a page
+  const items = [...[1, 2, 3, 4].flatMap((n) => full(member(n), 4097)),
+    { member_id: A, lo: "0", hi: "3" }, { member_id: B, lo: "0", hi: "9" }];
+  const h = harness({ prepared: [ranges(A, [["0", "3"]]), ranges(B, [["0", "9"]])],
+    pages: pagesOf(items, 1).map((p) => ({ ...p, current_seq: "9000" })) });
+  await readStateCycle(config, 1, h.deps);
+  const applied = h.log.driver.filter(([operation]) => operation === "read-ranges-apply").flatMap(([, input]) => input[0].items);
+  assert.deepEqual(applied, [{ member_id: A, lo: "0", hi: "3" }, { member_id: B, lo: "0", hi: "9" }]);
+});
+
+test("a stream past the server's own limits is refused before the next page is asked for", async () => {
+  // one member with one range more than the server keeps
+  const over = pagesOf(full(A, 4098), 1000).map((p) => ({ ...p, current_seq: "9000" }));
+  const h = harness({ prepared: [ranges(A, [["0", "3"]]), ranges(B, [["0", "9"]])], pages: over });
+  await assert.rejects(readStateCycle(config, 1000, h.deps), /bounded stream size/u);
+  assert.equal(h.log.requests.length, 5);
+  assert.equal(h.log.driver.filter(([operation]) => operation === "read-ranges-apply").length, 4);
+  // more members than a roster holds
+  const many = pagesOf(Array.from({ length: 1001 }, (_, i) => ({ member_id: member(i + 100), lo: "0", hi: "0" })), 1000);
+  const m = harness({ prepared: [ranges(A, [["0", "3"]]), ranges(B, [["0", "9"]])], pages: many });
+  await assert.rejects(readStateCycle(config, 1000, m.deps), /bounded stream size/u);
+  assert.equal(m.log.driver.filter(([operation]) => operation === "read-ranges-apply").length, 1);
+});

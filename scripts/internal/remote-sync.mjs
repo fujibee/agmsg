@@ -3633,6 +3633,8 @@ export function readStateUpdateBatches(members, records) {
 // is stored to clear, and both go out by themselves once the member reads the messages between.
 const READ_RANGES_BYTE_BUDGET = 1024 * 1024;
 const READ_RANGES_PER_MEMBER = 4097;
+// The most members a team roster holds on the server (connect and provision both cap it).
+const READ_RANGES_MAX_MEMBERS = 1000;
 const readRangesMemo = new Map();
 
 export function readRangesUpdates(members, records) {
@@ -3768,13 +3770,22 @@ async function readRangesExchange(config, context) {
       if (readMemberIds.has(entry.member_id)) deferred.set(entry.member_id, entry);
     }
   }
-  // Every page is a union, so stopping between pages leaves confirmed state only. Bounded by the
-  // most ranges the members can hold, one item a page at worst.
-  const maxPages = (readMembers.length + 1) * (READ_RANGES_PER_MEMBER + 1) + 1;
+  // Every page is a union, so stopping between pages leaves confirmed state only. The stream is
+  // bounded by what the server can hold: at most READ_RANGES_PER_MEMBER ranges for each member of a
+  // roster of at most READ_RANGES_MAX_MEMBERS, unlisted members included (the server returns them
+  // too). Each page is checked against that before the next one is asked for.
+  const memberBound = Math.max(READ_RANGES_MAX_MEMBERS, readMembers.length);
+  const seen = new Map();
   let pageAfter = null;
   for (let pageCount = 1; ; pageCount += 1) {
     if (pageAfter !== null) page = validateReadRangesPage(config, await post(body([], pageAfter, pageLimit)), pageLimit, pageAfter);
-    if (pageCount > maxPages) throw new Error("read-ranges pagination exceeded the bounded stream size");
+    for (const item of page.items) {
+      const count = (seen.get(item.member_id) ?? 0) + 1;
+      seen.set(item.member_id, count);
+      if (count > READ_RANGES_PER_MEMBER || seen.size > memberBound) {
+        throw new Error("read-ranges pagination exceeded the bounded stream size");
+      }
+    }
     const items = page.items.filter((item) => readMemberIds.has(item.member_id))
       .map(({ member_id, lo, hi }) => ({ member_id, lo, hi }));
     const record = { type: "sync_read_ranges_page",

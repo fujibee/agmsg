@@ -3293,14 +3293,16 @@ storage_sync_prepare_read_ranges() {
                          WHERE q.${b// AND / AND q.}
                            AND q.server_seq=m.server_seq)
     )
+    -- A mapping whose message is gone (purged above the floor) has no known recipient: it is not
+    -- vouched for, so it is a hole for every member rather than covered for all of them.
     SELECT h.seq,
            CASE WHEN h.status NOT IN ('imported','reconciled')
-                  OR (m.local_position IS NULL AND h.roster=0) THEN 1 ELSE 0 END,
+                  OR (e.id IS NULL AND h.roster=0) THEN 1 ELSE 0 END,
            e.to_agent,m.local_position,e.id
       FROM held h
       LEFT JOIN sync_messages m ON m.server_instance_id='$server' AND m.remote_team_id='$remote'
        AND m.protocol_version=$protocol AND m.wire_id=h.wire_id
-      LEFT JOIN events e ON e.seq=m.local_position;
+      LEFT JOIN events e ON e.seq=m.local_position AND e.type='message_sent';
     -- Known sequences: held once, with a known outcome. A sequence held twice is not vouched for.
     CREATE TEMP TABLE rr_known(seq INTEGER PRIMARY KEY);
     INSERT INTO rr_known SELECT seq FROM rr_held GROUP BY seq HAVING MAX(viol)=0 AND COUNT(*)=1;
@@ -3481,7 +3483,7 @@ storage_sync_apply_read_ranges() {
       LEFT JOIN sync_quarantine q ON q.server_instance_id=m.server_instance_id
        AND q.remote_team_id=m.remote_team_id AND q.protocol_version=m.protocol_version
        AND q.wire_id=m.wire_id
-     WHERE rm.${b// AND / AND rm.} AND rm.active=1
+     WHERE rm.${b// AND / AND rm.} AND rm.active=1 AND rm.name_mismatch=0
        AND (m.direction='push' OR q.status IN ('imported','reconciled') OR q.wire_id IS NULL)
        AND COALESCE((SELECT r.hi FROM sync_read_ranges r WHERE r.${b// AND / AND r.}
              AND r.member_id=rm.member_id AND r.lo<=CAST(m.server_seq AS INTEGER)
@@ -3497,13 +3499,16 @@ storage_sync_apply_read_ranges() {
          AND r.team=e.team AND r.agent=read_cursors.agent AND r.msg_id=e.id)
     ),$hw)) WHERE team='$tl' AND agent IN (
       SELECT agent FROM sync_read_members WHERE $b AND active=1);
-    COMMIT;
+    -- The result, fingerprint included, is read inside the write transaction: a change that lands
+    -- after the commit must not be counted as applied. Printed only if the commit succeeds, since
+    -- a failed commit fails the whole call.
     SELECT json_object('type','sync_read_ranges_apply_result',
       'fingerprint',json_array((SELECT generation FROM sync_store_metadata WHERE singleton=1),
         COALESCE((SELECT n FROM sync_read_dirty WHERE local_team='$tl'),0)),
       'min_available_seq',(SELECT f FROM rr_page),
       'member_count',(SELECT COUNT(*) FROM sync_read_members WHERE $b AND active=1),
-      'range_count',(SELECT COUNT(*) FROM sync_read_ranges WHERE $b));" 2>/dev/null ||
+      'range_count',(SELECT COUNT(*) FROM sync_read_ranges WHERE $b));
+    COMMIT;" 2>/dev/null ||
     { _sqlite_sync_why; return 13; }
 }
 

@@ -94,6 +94,18 @@ _basic_stream() {
 
 # --- compute --------------------------------------------------------------------------------
 
+@test "read ranges: a message purged above the floor with its mapping kept is a hole for every member" {
+  _basic_stream
+  # 3 (bob's) is gone from the store, its mapping is still there: its recipient is unknown now
+  _db "DELETE FROM events WHERE type='message_sent' AND body='m3';"
+  [ "$(_db "SELECT COUNT(*) FROM sync_messages WHERE server_seq='3';")" = 1 ]
+  run _ranges 8 8
+  [ "$status" -eq 0 ]
+  [ "$(_of "$M_DAVE" "$output")" = "0-2 4-8" ]
+  [ "$(_of "$M_CAROL" "$output")" = "0-2 5-5 7-8" ]
+}
+
+
 @test "read ranges: a member's unread messages split its coverage; reads close the holes" {
   _basic_stream
   run _ranges 8 8
@@ -321,4 +333,39 @@ _random_histories() {   # <seed>...
   f3=$(_page 0 9 "$M_BOB" 0 9 | _apply | jq -c .fingerprint)
   [ "$f3" != "$f2" ]
   [ "$(storage_sync_read_ranges_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1 | jq -c .fingerprint)" = "$f3" ]
+}
+
+@test "read ranges apply: the fingerprint it returns is taken inside its own transaction, so a change landing after the commit is not counted as applied" {
+  _basic_stream
+  _ranges 8 8 >/dev/null
+  local real shim
+  real=$(command -v sqlite3); shim="$BATS_TEST_TMPDIR/shim"; mkdir -p "$shim"
+  # a writer that lands right after the apply's commit, in the same sqlite3 run
+  cat > "$shim/sqlite3" <<EOF
+#!/usr/bin/env bash
+case "\$*" in *-bail*-batch*)
+  sql=\$(cat)
+  case "\$sql" in *sync_read_ranges_apply_result*)
+    sql="\${sql%COMMIT;*}COMMIT;
+UPDATE sync_read_dirty SET n=n+1000;\${sql##*COMMIT;}" ;;
+  esac
+  printf '%s\n' "\$sql" | exec "$real" "\$@" ;;
+esac
+exec "$real" "\$@"
+EOF
+  chmod +x "$shim/sqlite3"
+  local returned now
+  returned=$(_page 0 8 "$M_BOB" 0 8 | PATH="$shim:$PATH" _apply | jq -c .fingerprint)
+  now=$(storage_sync_read_ranges_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1 | jq -c .fingerprint)
+  [ "$returned" != null ]
+  [ "$returned" != "$now" ]
+}
+
+@test "read ranges apply: a member whose name does not match its local agent gets no read marks from the ranges" {
+  _basic_stream
+  _ranges 8 8 >/dev/null
+  _ranges 8 8 "" rename-bob >/dev/null
+  [ "$(_db "SELECT name_mismatch FROM sync_read_members WHERE member_id='$M_BOB';")" = 1 ]
+  _page 0 8 "$M_BOB" 0 8 | _apply >/dev/null
+  [ "$(_read_by bob)" = "" ]
 }
