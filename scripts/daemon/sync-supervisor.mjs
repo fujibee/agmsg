@@ -1190,7 +1190,12 @@ export function createSyncSupervisor({
       entry.removed = null; entry.failures = 0;
     }
     if (entry.state === "awaiting_unlock") {
-      if (mtimeOf(join(root, "teams", team, "config.json")) === entry.configMtime && t - (entry.lastStartAt ?? 0) < L.UNLOCK_RETRY_MS) { persist(entry); return; }
+      // A key install records a restart request (as it does for an engine team); a newer one than
+      // the last seen ends the wait now instead of at the next timer.
+      const requestedAt = mtimeOf(supervisorRestartPath(installRoot, team));
+      const requested = requestedAt !== null && entry.restartSeen !== requestedAt;
+      if (requested) entry.restartSeen = requestedAt;
+      if (!requested && mtimeOf(join(root, "teams", team, "config.json")) === entry.configMtime && t - (entry.lastStartAt ?? 0) < L.UNLOCK_RETRY_MS) { persist(entry); return; }
     }
     if (entry.lastStartAt !== null && t - entry.lastStartAt < (limits.FETCH_TICK_MS ?? fetchIntervalMs(installRoot))) { persist(entry); return; }
     let fd;

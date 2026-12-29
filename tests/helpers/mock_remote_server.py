@@ -897,6 +897,13 @@ class Handler(BaseHTTPRequestHandler):
             DATA_STATUS_TOKENS = set(AUTHZ["tokens"]) if tokens == "current" and value else None
             self._send_json(200, {"status": DATA_STATUS})
             return
+        if self.path == "/_test/clear-grants":
+            # The device keeps its approval; the teams that approval named are forgotten, as for a
+            # computer approved earlier for other teams only.
+            GRANTED_TEAM_IDS.clear()
+            sync_shared_device()
+            self._send_json(200, {"granted": 0})
+            return
         if self.path.startswith("/_test/activate-status"):
             DEVICE_ACTIVATE_STATUS = self.path.partition("?value=")[2]
             self._send_json(200, {"status": DEVICE_ACTIVATE_STATUS})

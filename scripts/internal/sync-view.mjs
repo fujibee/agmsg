@@ -50,6 +50,20 @@ function lastCycle(state) {
   return copied;
 }
 
+// A team the supervisor last reported as waiting for its key, whose key was installed since (an
+// install records a restart request newer than that report): the report is stale, and the wait is
+// over. Shown as "starting" so status never sends the person to a step that is already done.
+function effective(state, team) {
+  if (!state || state.state !== "awaiting_unlock") return state;
+  let requested = null;
+  try { requested = statSync(supervisorRestartPath(installRoot, team ?? state.team)).mtimeMs; } catch { return state; }
+  const reported = Date.parse(state.updated_at);
+  if (Number.isFinite(reported) && requested > reported) {
+    return { ...state, state: "starting", reason: "the team key was installed; agmsgd is trying the sync again now" };
+  }
+  return state;
+}
+
 function say(state) {
   const parts = [`state ${state.state}`];
   if (state.pid) parts.push(`pid ${state.pid}`);
@@ -86,7 +100,7 @@ async function waitFor(team, wanted) {
 function allRows() {
   const out = [];
   for (const team of listConnectedTeams(installRoot)) {
-    const state = readJson(supervisorStatePath(installRoot, team));
+    const state = effective(readJson(supervisorStatePath(installRoot, team)), team);
     const current = fresh(state);
     const safe = current && /^[a-z_]{1,32}$/u.test(String(state.state)) ? state.state : "unknown";
     out.push(`${team}\tjson\t${JSON.stringify({ engine_state: current ? safe : "unknown", engine_pid: current && Number.isInteger(state.pid) ? state.pid : null })}`);
@@ -113,7 +127,7 @@ async function main() {
     const end = Date.now() + 15_000;
     while (!running && Date.now() < end) { await pause(500); running = agmsgdRunning(team); }
   }
-  const state = readJson(supervisorStatePath(installRoot, team));
+  const state = effective(readJson(supervisorStatePath(installRoot, team)), team);
   if (action === "json") {
     // The engine fields of `remote.sh status --json` under agmsgd mode, from the same state
     // file `status` reads. A state that is not fresh (agmsgd down, or not reporting this
