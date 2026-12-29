@@ -9,11 +9,11 @@
 // that agmsgd (pid, start time), so a new agmsgd can end only the engine its own previous
 // run started, and never an engine that is not its own.
 
-import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 export const EXIT_SYNC_HELD = 14;
 const TAKEOVER_STALE_MS = 30_000;
@@ -112,38 +112,10 @@ export function liveHolder(record, team, { isAlive = defaultIsAlive, cmdlineOf =
   return isAlive(record.pid) && isEngineCommand(cmdlineOf(record.pid), team);
 }
 
-// Files a contender moved aside while replacing a lock (<lock>.reap.*). Looked at right after a
-// start has published its own lock, so that either the one who moved a lock aside or the one who
-// published sees the other. A record whose engine is gone is deleted. A record whose engine is
-// alive was moved aside by a contender that could not put it back: this start gives its own lock
-// up again, puts that one back (link never overwrites) and answers with that engine as holder.
-// No work has been started yet, so no running engine stops. A file that cannot be read is left.
-function settleAsideLocks({ runDir, path, token, team, isAlive, cmdlineOf, restoreLink }) {
-  let names = [];
-  try { names = readdirSync(runDir).filter((n) => n.startsWith(`${basename(path)}.reap.`)); } catch { return null; }
-  for (const name of names) {
-    const file = `${runDir}/${name}`;
-    const kept = readRecord(file);
-    if (!kept) continue;
-    // A stalled mover can have taken this start's own lock aside between its publish and this look:
-    // put it back and carry on as the holder.
-    if (kept.token === token) { try { restoreLink(file, path); unlinkSync(file); } catch { /* the path is taken, or it failed */ } continue; }
-    if (!liveHolder(kept, team, { isAlive, cmdlineOf })) { try { unlinkSync(file); } catch { /* gone */ } continue; }
-    if (readRecord(path)?.token === token) { try { unlinkSync(path); } catch { /* gone */ } }
-    try { restoreLink(file, path); try { unlinkSync(file); } catch { /* gone */ } return { holder: kept }; }
-    catch (error) {
-      // The path taken again is not a failure: that lock is someone's, and the file stays for the
-      // next start. Any other failure is reported with the file's path.
-      return error?.code === "EEXIST" ? { holder: kept } : { holder: kept, kept: file, reason: error?.code ?? "unknown" };
-    }
-  }
-  return null;
-}
-
 // Takes the lock or says who holds it. A record whose engine is gone (killed, a crash, a
 // hard kill with no cleanup) is stale and is replaced; two contenders replacing it at once
 // are serialised by a short-lived directory, so only one of them wins.
-export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = defaultIsAlive, cmdlineOf = defaultCmdline, now = Date.now, pid = process.pid, beforeUnlink = null, afterCheck = null, afterMove = null, restoreLink = linkSync, sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }) {
+export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = defaultIsAlive, cmdlineOf = defaultCmdline, now = Date.now, pid = process.pid, beforeUnlink = null }) {
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const path = engineLockPath(runDir, team);
   const token = randomBytes(12).toString("hex");
@@ -162,11 +134,7 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
     finally { try { unlinkSync(staged); } catch { /* gone */ } }
   };
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (publish()) {
-      const settled = settleAsideLocks({ runDir, path, token, team, isAlive, cmdlineOf, restoreLink });
-      if (settled) return { held: false, ...settled };
-      return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
-    }
+    if (publish()) return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
     const record = readRecord(path);
     // What an unreadable file looked like when it was judged, so that only that same file is replaced.
     let unreadable = null;
@@ -199,57 +167,23 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
     catch { try { rmdirSync(mutex); } catch { /* gone */ } continue; }
     const stillMine = () => { try { return readFileSync(`${mutex}/owner`, "utf8") === token; } catch { return false; } };
     try {
-      const again = readRecord(path);
-      let same = false;
-      if (record) same = Boolean(again) && again.token === record.token;
-      else if (again === null) {
+      // Is the path still holding exactly what was judged stale?
+      const unchanged = () => {
+        const again = readRecord(path);
+        if (record) return Boolean(again) && again.token === record.token;
+        if (again !== null) return false;
         // Still unreadable: the same file only (a missing path, or a different file at it, is
         // someone else's fresh lock that must stay).
-        try { const now_ = statSync(path); same = now_.ino === unreadable.ino && now_.mtimeMs === unreadable.mtimeMs && now_.size === unreadable.size; } catch { same = false; }
-      }
+        try { const now_ = statSync(path); return now_.ino === unreadable.ino && now_.mtimeMs === unreadable.mtimeMs && now_.size === unreadable.size; } catch { return false; }
+      };
+      const same = unchanged();
       if (beforeUnlink) beforeUnlink();
-      // A holder that stalled past the limit may have been taken over: what it judged is then
-      // old news, and the lock at the path may be a newer contender's. Replace only while the
-      // claim is still its own.
-      if (same && stillMine()) {
-        if (afterCheck) afterCheck();
-        // Take the lock out of the way in one step and look at what was taken, so that a lock
-        // that is not the one judged stale is never deleted unseen.
-        const aside = `${path}.reap.${pid}.${token}`;
-        let moved = false;
-        try { renameSync(path, aside); moved = true; } catch { /* gone */ }
-        if (moved) {
-          if (afterMove) afterMove();
-          const taken = readRecord(aside);
-          let judged = false;
-          if (record) judged = Boolean(taken) && taken.token === record.token;
-          else if (taken === null) { try { judged = statSync(aside).ino === unreadable.ino; } catch { judged = false; } }
-          // Not the one judged: put it back. link(2) never overwrites, so a lock published at
-          // the path in the meantime stays.
-          // Only a path taken again (EEXIST) is a reason to let go of what was moved. Any other
-          // failure (a scanner holding the file on Windows, a full disk) is tried again a few
-          // times within a second; if it still fails the file stays aside, because it may be a
-          // live engine's record, and this start ends as busy instead of publishing over it.
-          let exists = false;
-          if (!judged) {
-            let restored = false;
-            let lastError = null;
-            for (let tries = 0; tries < 5 && !restored; tries += 1) {
-              try { restoreLink(aside, path); restored = true; }
-              catch (error) {
-                if (error?.code === "EEXIST" || error?.code === "ENOENT") { restored = true; exists = error.code === "EEXIST"; break; }
-                lastError = error;
-                sleepMs(150);
-              }
-            }
-            if (!restored) return { held: false, holder: null, busy: true, kept: aside, reason: lastError?.code ?? "unknown" };
-          }
-          // The path was taken again while a live lock was aside: leave that file for the one who
-          // published to find when it looks after its own publish.
-          if (!(exists && taken && liveHolder(taken, team, { isAlive, cmdlineOf }))) { try { unlinkSync(aside); } catch { /* gone */ } }
-        }
-      }
+      // A holder that stalled past the limit may have been taken over: what it judged is then old
+      // news, and the lock at the path may be a newer contender's. Replace only while the claim is
+      // still its own and the path still holds what was judged, checked right before the unlink.
+      if (same && stillMine() && unchanged()) { try { unlinkSync(path); } catch { /* gone */ } }
     } finally {
+      // The directory is removed only by its owner.
       if (stillMine()) { try { unlinkSync(`${mutex}/owner`); } catch { /* gone */ } try { rmdirSync(mutex); } catch { /* gone */ } }
     }
   }
