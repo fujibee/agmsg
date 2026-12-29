@@ -28,6 +28,10 @@
 # while still passing tests. Re-planned from this run, each shard was about
 # 1357 s. (Superseded by the 2026-12-25 rows, see the MEASURED AGAINST note
 # above.)
+# ROWS ADDED 2026-12-29: test_remote_device.bats and test_remote_escrow.bats had no row, so the
+# plan estimated each at the table average (48 s). Their real cost is the largest of any file after
+# test_remote.bats: 396 s and 571 s, measured as wall time on the ubuntu shards of tests.yml run
+# 52539149797 (head f9ecd141, Linux, not macOS), where every age-gated test now runs.
 #
 test_actas_integration.bats	73
 test_actas_lock.bats	35
@@ -149,7 +153,9 @@ test_remote_concurrent_cycles.bats	20
 test_remote_curl_config_paths.bats	4
 test_remote_curl_stderr.bats	5
 test_remote_curl_stderr_get.bats	4
+test_remote_device.bats	396
 test_remote_engine_start_refusal.bats	53
+test_remote_escrow.bats	571
 test_remote_forget.bats	14
 test_remote_header_sink.bats	3
 test_remote_refusal.bats	18
