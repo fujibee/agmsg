@@ -40,6 +40,24 @@ teardown() {
   [ "$line" = "    before your first send: bash $SCRIPTS/ext-tool.sh usage myteam carol" ]
 }
 
+@test "team: the pointer is shell-quoted for a path with a space and a name with shell characters" {
+  # Run the row renderer directly with awkward values and execute the line it prints.
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/team-status.sh"
+  SCRIPT_DIR="$BATS_TEST_TMPDIR/dir with space"
+  mkdir -p "$SCRIPT_DIR"
+  printf '#!/usr/bin/env bash\nprintf "%%s|" "$@"\n' > "$SCRIPT_DIR/ext-tool.sh"
+  TEAM="my team"
+  run agmsg_team_render_human_row 'two words;$(x)' ext-tool "(ext-tool:faketool)" - - - - - - - - ok can x faketool
+  [ "$status" -eq 0 ]
+  local line
+  line="$(grep -F 'before your first send' <<<"$output")"
+  line="${line#*before your first send: }"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'usage|my team|two words;$(x)|' ]
+}
+
 @test "team: rows of members that are not ext-tool carry no pointer" {
   run bash "$SCRIPTS/team.sh" myteam
   [ "$status" -eq 0 ]

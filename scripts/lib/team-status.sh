@@ -452,8 +452,15 @@ agmsg_team_render_human_row() {
   # send step of SKILL.md uses. Text only (no process started, nothing read);
   # --json output is unchanged. The command answers plainly when the tool has
   # no USAGE.md.
-  [ -n "$tool" ] && [ -n "${SCRIPT_DIR:-}" ] && [ -n "${TEAM:-}" ] \
-    && printf '    before your first send: bash %s/ext-tool.sh usage %s %s\n' "$SCRIPT_DIR" "$TEAM" "$member"
+  # The three values are shell-quoted (printf -v, a builtin: no process) so the
+  # line runs as shown for a path or a name with a space or a shell character.
+  if [ -n "$tool" ] && [ -n "${SCRIPT_DIR:-}" ] && [ -n "${TEAM:-}" ]; then
+    local _q_script _q_team _q_member
+    printf -v _q_script '%q' "$SCRIPT_DIR/ext-tool.sh"
+    printf -v _q_team '%q' "$TEAM"
+    printf -v _q_member '%q' "$member"
+    printf '    before your first send: bash %s usage %s %s\n' "$_q_script" "$_q_team" "$_q_member"
+  fi
   [ "$consistency" = ok ] && return 0
   _agmsg_team_identity_detail pane_label "$pane_label"
   _agmsg_team_identity_detail agent_key "$agent_key"
