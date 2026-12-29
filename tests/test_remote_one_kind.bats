@@ -189,14 +189,15 @@ nothing_changed() {
 }
 
 own_key_team() {
-  jq '.remote_key = {current: {key_id: "k-own-key"}}' "$TEST_SKILL_DIR/teams/testteam/config.json" > "$TEST_SKILL_DIR/cfg.tmp" &&
-    mv "$TEST_SKILL_DIR/cfg.tmp" "$TEST_SKILL_DIR/teams/testteam/config.json"
+  # a real key, so this computer holds the private key of its one epoch (the connect checks that first)
+  bash "$SCRIPTS/key.sh" generate testteam >/dev/null 2>&1
 }
 
 @test "one kind: a team with its own key is named in own_key_team_ids, and e2ee_team_ids is not sent at all" {
   start_mock MOCK_FEATURES="$ONE_KIND_FEATURES"
   own_key_team
-  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >/dev/null 2>&1 || true
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >&3 2>&3 || true
+  device_state >&3
   [ "$(device_state | jq -r '.last_code_body.own_key_team_ids | length')" = 1 ]
   [ "$(device_state | jq -r '.last_code_body.own_key_team_ids[0] == .last_code_body.team_ids[0]')" = true ]
   [ "$(device_state | jq -r '.last_code_body | has("e2ee_team_ids")')" = false ]

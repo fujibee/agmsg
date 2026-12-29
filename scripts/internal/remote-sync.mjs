@@ -7373,7 +7373,16 @@ async function historyCommand(team, args) {
 // Prints {"epochs": N, "missing": [epoch, ...]} (the epoch is the 1-based position in the chain).
 export async function checkEpochKeys(args) {
   const team = requireName(args.team, "team");
-  const chain = await localSnapshotChain(team);
+  // The stored chain when this team was connected before; otherwise the epochs its own config lists.
+  let chain;
+  try {
+    chain = await localSnapshotChain(team);
+  } catch (error) {
+    const bytes = await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
+    const epochs = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes))?.remote_key?.epochs;
+    if (!Array.isArray(epochs) || epochs.length < 1) throw error;
+    chain = epochs.map((epoch) => ({ history: [epoch] }));
+  }
   const missing = [];
   for (let index = 0; index < chain.length; index += 1) {
     const entry = chain[index]?.history?.at(-1);
