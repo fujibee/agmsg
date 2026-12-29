@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { before, after, beforeEach } from "node:test";
 import { fileURLToPath } from "node:url";
-import { readNativeAgeIdentity, sealRosterSnapshot } from "../scripts/internal/sync-cipher.mjs";
+import { ageProcessTimeout, readNativeAgeIdentity, sealRosterSnapshot } from "../scripts/internal/sync-cipher.mjs";
 import {
   ageSnapshotDigest,
   activateKeyRotations,
@@ -8217,4 +8217,45 @@ test("reprocess evaluates again what was started ahead of a key rotation", async
   assert.equal(calls["2"], 1);
   assert.equal(calls["3"], 2);
   assert.equal(calls["4"], 2);
+});
+
+test("an age deadline leaves the pull cursor and row verdict untouched for the next cycle", async () => {
+  let expired = true, cursor = "0";
+  const applied = [], requested = [];
+  const deps = idleCycleBaseDeps({ extra: {
+    requestCall: async (_config, path) => {
+      if (path === "/v1/capabilities") return idleCapabilities;
+      if (path.startsWith("/v1/messages?after=")) {
+        requested.push(path);
+        return { messages: [{ server_seq: "1", id: "10000000-0000-4000-8000-000000000001",
+          server_received_at: "2026-07-29T05:00:00.000000Z",
+          envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" } }],
+          next_after: "1", has_more: false };
+      }
+      throw new Error(`unexpected request ${path}`);
+    },
+    driverCall: async (operation, _config, input) => {
+      if (operation === "prepare") return [{ type: "sync_state", driver_generation: "g", transport_cursor: cursor }];
+      if (operation === "apply") {
+        applied.push(input);
+        cursor = input.at(-1).next_after;
+        return [{ type: "sync_apply_result", transport_cursor: cursor, corrupt_count: 0 }];
+      }
+      throw new Error(`unexpected operation ${operation}`);
+    },
+    evaluateCall: async () => {
+      if (expired) throw ageProcessTimeout();
+      return { status: "importable", policy_revision: "0", local_security_revision: "0",
+        projection: { body: "retry", from_agent: "a", to_agent: "b", created_at: "2026-07-29T05:00:00Z" } };
+    },
+  } });
+  await assert.rejects(cycle(config, { pushLimit: 10, pullLimit: 10 }, deps), { code: "age-timeout" });
+  assert.equal(cursor, "0");
+  assert.deepEqual(applied, [], "no corrupt/quarantine verdict or cursor write");
+  expired = false;
+  await cycle(config, { pushLimit: 10, pullLimit: 10 }, deps);
+  assert.equal(cursor, "1");
+  assert.equal(requested.length, 2);
+  assert.ok(requested.every(path => path.includes("after=0&")), "the same row is fetched again");
+  assert.equal(applied[0][0].status, "importable");
 });

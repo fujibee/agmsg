@@ -4,7 +4,7 @@ import { isolateTerminalEnv } from "./fixture-env.mjs";
 isolateTerminalEnv();
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -19,6 +19,49 @@ const manifest = JSON.parse(await readFile(
 const rustGrease = JSON.parse(await readFile(
   new URL("../docs/spec/vectors/age-v1-rust-grease.json", import.meta.url), "utf8"));
 const byName = new Map(manifest.vectors.map((vector) => [vector.name, vector]));
+
+test("native age deadlines are retryable operation failures for both reading and sealing", { skip: process.platform === "win32" }, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "agmsg-age-deadline-"));
+  const fake = join(scratch, "age");
+  const identity = join(scratch, "identity");
+  await writeFile(fake, `#!/bin/sh\nexec "${process.execPath}" -e 'setInterval(()=>{},1000)'\n`);
+  await chmod(fake, 0o700);
+  await writeFile(identity, `${manifest.recipient_sets.team_a.identity}\n`, { mode: 0o600 });
+  const previousBin = process.env.AGMSG_AGE_BIN, previousImpl = process.env.AGMSG_AGE_IMPL;
+  const vector = manifest.vectors.find(v => v.expected_state === "importable" && v.identity === "team_a" && !v.binding_override);
+  assert.ok(vector);
+  const config = {
+    local_team: "demo", protocol_version: 1, remote_team_id: manifest.binding.team_id,
+    cipher_profile: "age-v1",
+    local_security_history: [{ local_security_revision: "0", effective_from_seq: "1", minimum_security_mode: "e2ee-required" }],
+    age_v1: { epoch_snapshot: { history: [{ epoch_revision: "0", effective_from_seq: "1",
+      cipher: "age-v1", key_id: manifest.binding.key_id, recipients: [manifest.recipient_sets.team_a.recipient] }] },
+      identity_files: { [manifest.binding.key_id]: identity } },
+  };
+  const message = { server_seq: "1", id: manifest.binding.wire_id,
+    server_received_at: "2026-07-20T06:30:01.000000Z", envelope: resolveEnvelope(vector) };
+  const seal = { type: "sync_seal", envelope_v: 1, max_blob_bytes: 1_048_576,
+    wire_id: manifest.binding.wire_id, team_id: manifest.binding.team_id, protocol_version: 1,
+    projection: manifest.canonical_message, cipher: "age-v1", key_id: manifest.binding.key_id,
+    recipients: [manifest.recipient_sets.team_a.recipient] };
+  const timeout = error => error.code === "age-timeout" && error.retryable === true && error.state === undefined && error.row !== true;
+  try {
+    process.env.AGMSG_AGE_BIN = fake; process.env.AGMSG_AGE_IMPL = "binary";
+    // Both real age children run together. Evaluation must reject the whole
+    // operation, never return a quarantine verdict that can advance a cursor.
+    const reading = assert.rejects(evaluatePull(config, capabilities(config, "age-v1"), message), timeout);
+    // Let the async reader spawn before blocking this thread on sealing.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.throws(() => sealEnvelope(seal), timeout);
+    await reading;
+    process.env.AGMSG_AGE_IMPL = "js";
+    assert.equal((await evaluatePull(config, capabilities(config, "age-v1"), message)).status, "importable");
+    assert.equal(sealEnvelope(seal).cipher, "age-v1", "the same pending message seals on retry");
+  } finally {
+    if (previousBin === undefined) delete process.env.AGMSG_AGE_BIN; else process.env.AGMSG_AGE_BIN = previousBin;
+    if (previousImpl === undefined) delete process.env.AGMSG_AGE_IMPL; else process.env.AGMSG_AGE_IMPL = previousImpl;
+  }
+});
 
 function resolveEnvelope(vector) {
   const source = vector.envelope_from ? byName.get(vector.envelope_from) : vector;

@@ -601,9 +601,17 @@ export function readNativeAgeIdentity(path) {
   }
 }
 
+export const AGE_PROCESS_TIMEOUT_MS = 60_000;
+export function ageProcessTimeout() {
+  return Object.assign(new Error("age process timed out; the same operation can be retried"),
+    { code: "age-timeout", retryable: true });
+}
+
 function runAge(args, input) {
   const age = process.env.AGMSG_AGE_BIN || "age";
-  const result = spawnSync(age, args, { input, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+  const result = spawnSync(age, args, { input, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
+    timeout: AGE_PROCESS_TIMEOUT_MS, killSignal: "SIGKILL" });
+  if (result.error?.code === "ETIMEDOUT") throw ageProcessTimeout();
   if (result.error?.code === "ENOENT") {
     throw new CipherStateError("unsupported_cipher",
       `age executable "${age}" was not found on PATH (set AGMSG_AGE_BIN to its path)`);
@@ -664,6 +672,11 @@ function runAgeAsync(args, input) {
   return new Promise((resolve, reject) => {
     const child = spawn(age, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     const out = []; const err = []; let size = 0; let failed = null;
+    const timer = setTimeout(() => {
+      failed ??= ageProcessTimeout();
+      // age computes bytes only; it never owns the store or a key-file write.
+      child.kill("SIGKILL");
+    }, AGE_PROCESS_TIMEOUT_MS);
     try { nodeOs.setPriority(child.pid, 10); } catch { /* priority is a courtesy */ }
     child.stdout.on("data", (chunk) => {
       size += chunk.length;
@@ -673,6 +686,7 @@ function runAgeAsync(args, input) {
     child.on("error", (error) => { failed ??= error; });
     child.stdin.on("error", () => { /* age may exit before reading all of it */ });
     child.on("close", (status) => {
+      clearTimeout(timer);
       if (failed) {
         if (failed.code === "ENOENT") {
           reject(new CipherStateError("unsupported_cipher",
