@@ -891,3 +891,17 @@ _both_own() {
   _seat_run alice t-alice
   _both_own
 }
+
+@test "argv shape: a second resume with flags between resume and the id invalidates the remembered pane" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 resume t-old
+  _seat t-old
+  _pane_is w1:p9
+  _tui 92002 01:00 /work/a w1:p8 resume --yolo t-old
+  _pane_is w1:p9 && return 1
+  _unknown_is several_codex_tuis_may_hold_this_thread
+  _tui 92003 01:00 /work/a w1:p7 resume -m x t-old
+  _pane_is w1:p9 && return 1
+  true
+}
