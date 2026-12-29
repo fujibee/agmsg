@@ -1434,7 +1434,7 @@ export async function exportAgeSnapshot(args) {
   process.stderr.write(`Snapshot SHA-256: ${ageSnapshotDigest(snapshot)}\n`);
 }
 
-// Every snapshot of this team's local key chain, one file per revision (000.json, 001.json, ...) in
+// Every snapshot of this team's local key chain, one file per revision (000000.json, 000001.json, ...) in
 // --out-dir, in order; prints the digest of the newest one. The snapshots are public; no key is written.
 export async function exportAgeChain(args) {
   const team = requireName(args.team, "team");
