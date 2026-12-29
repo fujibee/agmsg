@@ -2035,10 +2035,17 @@ _remote_device_approve_team() {
   machine="$(_remote_device_machine_label)" || return 1
   body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")" || return 1
   _remote_host_line
+  # The request names what this team's binding says it is (as reapprove does), so the approval does not
+  # turn a team that keeps its own key, or one with no recorded kind, into an ordinary one. It is cleared
+  # as soon as the approval has run, so nothing after it in the same command is sent with it.
+  REMOTE_DEVICE_TEAM_KIND="$(_remote_team_mode_of "$(_remote_team_config "$team")")"
+  [ -n "$REMOTE_DEVICE_TEAM_KIND" ] || REMOTE_DEVICE_TEAM_KIND=unrecorded
   _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
     [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
+    REMOTE_DEVICE_TEAM_KIND=""
     rm -f "$body"; return 1; }
   _remote_device_flow "$origin" "approve this machine for team '$team'" "$body" "$team_id" "$machine" || flow_rc=$?
+  REMOTE_DEVICE_TEAM_KIND=""
   rm -f "$body"
   [ "$flow_rc" -eq 0 ] || return 1
   _remote_device_adopt "$origin" "$team" || return 1

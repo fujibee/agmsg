@@ -2148,3 +2148,38 @@ keyed_server_and_new_computer() {
   lacks "$output" "Asking for one more approval"
   [ "$(device_state | jq -r '.codes')" = "$codes_after_pull" ]
 }
+
+# What the repair's approval says about the team's kind: the same as reapprove, from the binding.
+repair_body_for_recorded_kind() {   # <mode, or "none"> -> runs the repair, leaves the sent body in device_state
+  local mode="$1" cfg
+  # a server that takes the kind of each named team
+  ESCROW_FEATURES="$ESCROW_FEATURES,e2ee-team-flag"
+  keyed_server_and_new_computer
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  cfg="$(find "$AGMSG_SYNC_CONNECTION_DIR" -path '*teams/pulled-team/config.json' | head -1)"
+  [ -f "$cfg" ]
+  if [ "$mode" = none ]; then
+    jq 'del(.remote_binding.team_mode)' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  else
+    jq --arg m "$mode" '.remote_binding.team_mode=$m' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  fi
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "Unlocked 'pulled-team'"
+  stop_engine pulled-team
+}
+
+@test "escrow-install: the repair's approval for a team of no recorded kind leaves e2ee_team_ids out, and the team still gets its key" {
+  skip_if_no_age
+  repair_body_for_recorded_kind none
+  [ "$(device_state | jq -c '.last_code_body | has("e2ee_team_ids")')" = false ]
+  lacks "$(device_state | jq -c '.last_code_body')" "e2ee"
+  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$tid\"]" ]
+}
+
+@test "escrow-install: the repair's approval for a default team sends an empty e2ee_team_ids" {
+  skip_if_no_age
+  repair_body_for_recorded_kind default
+  [ "$(device_state | jq -c '.last_code_body.e2ee_team_ids')" = "[]" ]
+}
