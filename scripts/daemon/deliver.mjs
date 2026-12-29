@@ -15,6 +15,7 @@
 // Process starts: one `bash deliver-one.sh` per request (plus, inside it, the one sqlite3 per
 // lookup and the same `remote.sh fetch` round trip `send` runs itself today). Nothing at idle.
 
+import { resolveBash } from "../internal/git-bash.mjs";
 import { spawn as nodeSpawn } from "node:child_process";
 import { join } from "node:path";
 
@@ -42,7 +43,7 @@ export function createDeliverHandler({ installRoot, spawnProcess = nodeSpawn, en
         finish(unknown(id, "the round trip did not answer in time"));
       }, ms + KILL_GRACE_MS);
       try {
-        child = spawnProcess("bash", [join(installRoot, "scripts", "internal", "deliver-one.sh"), team, id, String(seconds)], {
+        child = spawnProcess(resolveBash(), [join(installRoot, "scripts", "internal", "deliver-one.sh"), team, id, String(seconds)], {
           env, stdio: ["ignore", "pipe", "ignore"],
         });
       } catch (error) {

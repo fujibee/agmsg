@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { resolveBash } from "./git-bash.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
@@ -436,7 +437,7 @@ function setSkipNotice(team, skips, scriptsRoot) {
   const reason = skips.rows.size === 0 ? "" : skipNoticeReason(team, skips);
   return new Promise((done) => {
     try {
-      const writer = spawn("bash", ["-c", SKIP_NOTICE_SCRIPT, "skip-notice", scriptsRoot, root, team, reason],
+      const writer = spawn(resolveBash(), ["-c", SKIP_NOTICE_SCRIPT, "skip-notice", scriptsRoot, root, team, reason],
         { stdio: "ignore" });
       const timer = setTimeout(() => { try { writer.kill("SIGKILL"); } catch { /* gone */ } done(); }, 5000);
       writer.on("error", () => { clearTimeout(timer); done(); });
@@ -2918,7 +2919,7 @@ export function runDriver({ args, label, operation, parse, input, rosterFile, te
       // On POSIX the driver leads its own process group, so a timeout or a stopped engine can end the
       // whole group: a sqlite3 started by the driver is a grandchild, and killing only the driver's pid
       // left it running (and holding the store's writer lock) after the engine had given up on it.
-      child = spawn("bash", childArgs, {
+      child = spawn(resolveBash(), childArgs, {
         stdio: [stdin, "pipe", "pipe"],
         env: childEnvironment,
         windowsHide: true,
@@ -4913,7 +4914,7 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
   for (const key of Object.keys(childEnvironment)) {
     if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY)/u.test(key)) delete childEnvironment[key];
   }
-  const child = spawnCall("bash", standDownRestartArgs(team, scriptsRoot),
+  const child = spawnCall(resolveBash(), standDownRestartArgs(team, scriptsRoot),
     { detached: true, stdio: "ignore", env: childEnvironment, windowsHide: true });
   // A spawn that fails (no bash) is reported on 'error' later, not thrown.
   child.on?.("error", (error) => {
@@ -4970,7 +4971,7 @@ export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall =
       ...(fetchNewer ? ["--fetch"] : [])];
     let child;
     try {
-      child = spawnCall("bash", args, { stdio: ["ignore", "pipe", "inherit"], env: childEnvironment, windowsHide: true });
+      child = spawnCall(resolveBash(), args, { stdio: ["ignore", "pipe", "inherit"], env: childEnvironment, windowsHide: true });
     } catch { resolveStatus(1); return; }
     let said = "";
     child.stdout?.on?.("data", (chunk) => { if (said.length < 4096) said += String(chunk); });
