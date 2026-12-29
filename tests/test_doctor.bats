@@ -723,3 +723,12 @@ configured_off() {
   grep -qF '~/.agents/skills/__SKILL_NAME__/scripts/doctor.sh' "$BATS_TEST_DIRNAME/../scripts/drivers/types/claude-code/template.md"
   [ -f "$SCRIPTS/doctor.sh" ]
 }
+
+@test "doctor: a damaged down record is reported by its name as possibly down, with no time and no recovery" {
+  mkdir -p "$TEST_SKILL_DIR/run/down"
+  printf '\0\0\0\0\0\0\0\0' > "$TEST_SKILL_DIR/run/down/sync.alpha-0123abcd.json"
+  run bash "$SCRIPTS/doctor.sh"
+  [ "$status" -eq 1 ]
+  grep -qF "sync.alpha-0123abcd may be down: its record is damaged and cannot be read." <<<"$output"
+  refute grep -qE "sync.alpha-0123abcd is .* since" <<<"$output"
+}
