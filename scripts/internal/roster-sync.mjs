@@ -167,15 +167,23 @@ function prepare() {
     record.type === "roster_synced" &&
     record.server_instance_id === serverId &&
     record.remote_team_id === remoteTeamId).map((record) => record.mutation_id));
+  // Behind: this store's own read position is below the server sequence the caller named,
+  // so nothing new is sealed or reserved (a key change may sit in the unread part); the
+  // caller reads first and prepares again. Decided here, in the same run that writes
+  // the reservations, not by the caller from an earlier look.
+  const serverSeq = request.server_current_seq;
+  const behind = typeof serverSeq === "string" && /^[0-9]+$/u.test(serverSeq) &&
+    BigInt(target.transport_cursor) < BigInt(serverSeq);
+  const allowNew = request.allow_new && !behind;
   const mutations = records.filter((record) =>
     ROSTER_KINDS.includes(record.type) &&
     !synced.has(record.id) &&
-    (request.allow_new || target.reservations[record.id])).slice(0, limit);
+    (allowNew || target.reservations[record.id])).slice(0, limit);
 
   for (const record of mutations) {
     let reserved = target.reservations[record.id];
     if (!reserved) {
-      if (!request.allow_new) continue;
+      if (!allowNew) continue;
       const wireId = randomUUID();
       const envelope = sealEnvelope({
         type: "sync_seal",
@@ -200,7 +208,7 @@ function prepare() {
     // the one place that already knows AGMSG_SYNC_LOCAL_ROSTER_FILE's
     // fallback and any future override, so a caller watching for the next
     // local change does not need its own copy of that resolution logic.
-    type: "roster_sync_state", transport_cursor: target.transport_cursor,
+    type: "roster_sync_state", transport_cursor: target.transport_cursor, behind,
     config_path: configPath, journal_path: journalPath,
   })}\n`);
   for (const record of mutations) {

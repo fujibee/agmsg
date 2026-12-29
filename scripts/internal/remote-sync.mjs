@@ -4901,9 +4901,12 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         [{ ...storageInput[0], server_current_seq: String(checkSeq) }];
       const storage = await driverCall("prepare", config, input, [String(pushLimit)]);
       const behindNow = storage.find((record) => record.type === "sync_state")?.behind === true;
+      const rosterInput = checkSeq === null ? prepareInput :
+        [{ ...prepareInput[0], server_current_seq: String(checkSeq) }];
       const roster = behindNow ? [] :
-        await rosterDriverCall("prepare", config, prepareInput, [String(pushLimit)]);
-      return { storage, roster, behindNow };
+        await rosterDriverCall("prepare", config, rosterInput, [String(pushLimit)]);
+      const rosterBehind = roster.find((record) => record.type === "roster_sync_state")?.behind === true;
+      return { storage, roster, behindNow: behindNow || rosterBehind };
     };
     // A team without encryption has no key to get wrong, so it keeps the order it always
     // had: post first, then read. Only an age-v1 team asks the driver to check the place.

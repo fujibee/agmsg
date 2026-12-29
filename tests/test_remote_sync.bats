@@ -2758,3 +2758,24 @@ store_file_stats() {
   [ "$(printf '%s\n' "$ready_out" | jq -sr '[.[]|select(.type=="sync_push_candidate")][0].envelope.key_id')" = epoch-2 ]
   [ "$(agmsg_sqlite "$(agmsg_db_path demo)" "SELECT COUNT(*) FROM sync_messages;" | tr -d "\r")" -eq 1 ]
 }
+
+@test "sync contract: a cursor put back between the row selection and the write leaves no reservation" {
+  local input out count db
+  storage_send demo alice bob pending >/dev/null
+  printf '%s\n' '{"type":"sync_pull_cursor","next_after":"3"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db="$(agmsg_db_path demo)"
+  PROBE_DB="$db"
+  # The seam: the cursor goes back to 0 right after the rows were selected and before the
+  # sealed rows are written (the bulk id source is the first thing the loop uses).
+  eval "$(declare -f _sqlite_sync_uuid4_bulk | sed '1s/_sqlite_sync_uuid4_bulk/_saved_uuid_bulk/')"
+  _sqlite_sync_uuid4_bulk() {
+    agmsg_sqlite "$PROBE_DB" "UPDATE sync_bindings SET transport_cursor='0' WHERE local_team='demo';"
+    _saved_uuid_bulk "$@"
+  }
+  input="$(jq -nc '{type:"sync_prepare",envelope_v:1,cipher:"none",key_id:null,recipients:[],max_blob_bytes:1048576,allow_new:true,server_current_seq:"3"}')"
+  out="$(printf '%s\n' "$input" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)"
+  count="$(agmsg_sqlite "$db" "SELECT count(*) FROM sync_messages WHERE local_team='demo' AND direction='push';")"
+  [ "$count" = 0 ]
+  [ "$(printf '%s\n' "$out" | jq -s '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 0 ]
+}
