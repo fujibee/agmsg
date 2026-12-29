@@ -195,7 +195,7 @@ _agmsg_cop_scan() {   # <thread>
 _agmsg_cop_no_other_resume() {   # <thread> <remembered pid>
   local out rc=0 others="" p parent kids
   command -v pgrep >/dev/null 2>&1 || return 1
-  out="$(pgrep -f "codex.* resume $1" 2>/dev/null)" || rc=$?
+  out="$(pgrep -f "codex.* resume( .*)? $1( |$)" 2>/dev/null)" || rc=$?
   [ "$rc" -le 1 ] || return 2
   for p in $out; do [ "$p" = "$2" ] || others="$others $p"; done
   [ -n "$others" ] || return 0
