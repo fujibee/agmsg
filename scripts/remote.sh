@@ -129,6 +129,12 @@ _remote_local_roster_count() {
 _remote_team_config() { printf '%s' "$TEAMS_DIR/$1/config.json"; }
 _remote_sync_config_file() {
   local encoded
+  # A name made only of A-Z a-z 0-9 . _ - encodes to itself: no process for it. Any other
+  # name goes the long way below.
+  case "$1" in
+    ''|*[!A-Za-z0-9._-]*) ;;
+    *) printf '%s/remote-sync/%s.json' "$(agmsg_storage_dir)" "$1"; return 0 ;;
+  esac
   encoded="$(python3 -c \
     "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=\"-_.!~*'()\"))" \
     "$1")"
@@ -6162,27 +6168,31 @@ _remote_quarantine_final_count() {
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || return 0
   # A row can only be "older than the key in force" where a key change is known here:
-  # a key_rotated line in the roster journal, or TWO DIFFERENT epoch revisions in the
-  # team config (key.sh writes the first epoch twice, as remote_key.current and as
-  # remote_key.epochs[0], so a second mention alone proves nothing; a computer that
-  # started above the change holds two epochs and may have no journal line).
-  # Anywhere else the answer is 0 without a process. Read with builtins only.
-  local _kc_text _kc_rest _kc_first="" _kc_value _kc_known=0
-  if [ -f "$(dirname "$cfg")/roster.jsonl" ]; then
-    _kc_text="$(<"$(dirname "$cfg")/roster.jsonl")"
+  # a key_rotated line in the roster journal, or an epoch revision above the first in the
+  # team config (key.sh gives the first epoch revision 0 and writes it twice, as
+  # remote_key.current and remote_key.epochs[0]; every later epoch has a higher number; a
+  # computer that started above a change holds one and may have no journal line).
+  # Anywhere else the answer is 0 without a process. Read with the shell's own read and
+  # a regular expression: no command substitution, no dirname, and nothing quadratic
+  # (a prefix cut or a replace over the whole text is, in bash 3.2).
+  local _kc_text _kc_known=0 _kc_re='"epoch_revision"[[:space:]]*:[[:space:]]*"?0*[1-9]'
+  if [ -f "${cfg%/*}/roster.jsonl" ]; then
+    IFS= read -r -d '' _kc_text < "${cfg%/*}/roster.jsonl" || true
     case "$_kc_text" in *'"key_rotated"'*) _kc_known=1 ;; esac
   fi
   if [ "$_kc_known" = 0 ]; then
-    _kc_rest="$(<"$cfg")"
-    _kc_rest="${_kc_rest//[[:space:]]/}"
-    while [ "$_kc_known" = 0 ]; do
-      case "$_kc_rest" in *'"epoch_revision":'*) ;; *) break ;; esac
-      _kc_rest="${_kc_rest#*\"epoch_revision\":}"
-      _kc_value="${_kc_rest%%[,\}]*}"
-      _kc_value="${_kc_value//\"/}"
-      if [ -z "$_kc_first" ]; then _kc_first="$_kc_value"
-      elif [ "$_kc_value" != "$_kc_first" ]; then _kc_known=1; fi
-    done
+    IFS= read -r -d '' _kc_text < "$cfg" || true
+    [[ "$_kc_text" =~ $_kc_re ]] && _kc_known=1
+  fi
+  if [ "$_kc_known" = 0 ]; then
+    # A computer that started above a change (unlock or escrow) holds its epochs in the
+    # sync configuration kept with the store, not in the team config.
+    local _kc_sync
+    _kc_sync="$(_remote_sync_config_file "$team")"
+    if [ -f "$_kc_sync" ]; then
+      IFS= read -r -d '' _kc_text < "$_kc_sync" || true
+      [[ "$_kc_text" =~ $_kc_re ]] && _kc_known=1
+    fi
   fi
   [ "$_kc_known" = 1 ] || return 0
   # The three binding fields in ONE read (one sqlite process, not three).

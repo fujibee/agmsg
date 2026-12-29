@@ -145,3 +145,69 @@ set_epochs() {
              '{"key_id":"epoch-2","epoch_revision":1,"writer_generation":1,"recipient":"age1y","previous_snapshot_sha256":"00","created_at":"2026-07-30T00:01:00Z"}'
   [ "$(final_count)" = 1 ]
 }
+
+skip_if_no_age() {
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
+    skip "age/age-keygen not installed"
+}
+
+@test "a team key made by key.sh itself (one epoch, no journal line) does not ask the store" {
+  skip_if_no_age
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  bash "$SCRIPTS/join.sh" keyteam alice claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/key.sh" generate keyteam
+  [ "$status" -eq 0 ]
+  # The key block exactly as key.sh wrote it, moved onto the team under test.
+  jq --slurpfile k "$TEST_SKILL_DIR/teams/keyteam/config.json" '.remote_key = $k[0].remote_key' "$cfg" > "$cfg.new"
+  mv "$cfg.new" "$cfg"
+  [ "$(jq -r '.remote_key.epochs | length' "$cfg")" = 1 ]
+  [ "$(jq -r '.remote_key.current.epoch_revision' "$cfg")" = "$(jq -r '.remote_key.epochs[0].epoch_revision' "$cfg")" ]
+  store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
+  [ -z "$(final_count)" ]
+}
+
+# The gate reads the whole config and journal with the shell's own read. A replace over the
+# whole text is quadratic in bash 3.2 (13 s on a 6 KB config of 40 members), so the gate
+# must stay linear: a big indented config and a long journal end within seconds on /bin/bash.
+@test "the gate is fast on a config of 200 members and a journal of 5000 lines (/bin/bash)" {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" t0 t1 i
+  jq '.agents = ([range(200) | {key: ("member-\(.)"), value: {member_id: "018f0000-0000-7000-8000-000000000\(.)", registrations: [{type: "codex", project: "/tmp/p"}]}}] | from_entries)
+      | .remote_key = {current: {key_id: "epoch-1", epoch_revision: 0, recipient: "age1x"}, epochs: [{key_id: "epoch-1", epoch_revision: 0, recipient: "age1x"}]}' "$cfg" > "$cfg.new"
+  mv "$cfg.new" "$cfg"
+  [ "$(wc -c < "$cfg")" -gt 20000 ]
+  : > "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+  for i in $(seq 1 5000); do
+    printf '%s\n' '{"type":"member_joined","id":"018f0000-0000-7000-8000-000000000001","member_id":"m","name":"a","at":"2026-07-30T00:00:00Z"}'
+  done >> "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+  t0=$(date +%s)
+  run /bin/bash -c '. "$1/remote.sh" 2>/dev/null; _remote_quarantine_final_count testteam' _ "$SCRIPTS" </dev/null
+  t1=$(date +%s)
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ $((t1 - t0)) -le 3 ]
+}
+
+@test "a snapshot start whose epochs are in the sync configuration only (team config has revision 0 alone) asks the store" {
+  local dir
+  store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
+  set_epochs '{"key_id":"epoch-1","epoch_revision":0,"writer_generation":1,"recipient":"age1x","previous_snapshot_sha256":null,"created_at":"2026-07-30T00:00:00Z"}'
+  [ -z "$(final_count)" ]
+  dir="$(bash -c '. "$1/lib/storage.sh"; agmsg_storage_dir' _ "$SCRIPTS")"
+  mkdir -p "$dir/remote-sync"
+  printf '%s\n' '{"age_v1":{"epoch_snapshots":[{"history":[{"epoch_revision":"0","key_id":"epoch-1"},{"epoch_revision":"1","key_id":"epoch-2"}]}]}}' > "$dir/remote-sync/testteam.json"
+  [ "$(final_count)" = 1 ]
+}
+
+@test "the sync config path: an ordinary name is built without a process and equals the long way; other names still go the long way" {
+  local dir name want got
+  dir="$(bash -c '. "$1/lib/storage.sh"; agmsg_storage_dir' _ "$SCRIPTS")"
+  for name in testteam team-1 a.b_c; do
+    want="$dir/remote-sync/$(python3 -c "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=\"-_.!~*'()\"))" "$name").json"
+    got="$(bash -c '. "$1/remote.sh" 2>/dev/null; _remote_sync_config_file "$2"' _ "$SCRIPTS" "$name")"
+    [ "$got" = "$want" ]
+  done
+  got="$(bash -c '. "$1/remote.sh" 2>/dev/null; _remote_sync_config_file "$2"' _ "$SCRIPTS" "my team")"
+  [ "$got" = "$dir/remote-sync/my%20team.json" ]
+  got="$(bash -c '. "$1/remote.sh" 2>/dev/null; _remote_sync_config_file "$2"' _ "$SCRIPTS" "チーム")"
+  [ "$got" = "$dir/remote-sync/%E3%83%81%E3%83%BC%E3%83%A0.json" ]
+}
