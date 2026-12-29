@@ -5,6 +5,7 @@
 //
 //   sync-view.mjs status|json|start|stop|restart|request-restart <team> [--after-daemon-start]
 //   sync-view.mjs all
+//   sync-view.mjs is-running <team> [pid]  (internal, verified process only)
 //
 // Exit 0 when the asked state is reached or shown, 1 when it is not, 2 for a bad call, 3 for a
 // stop whose hold is recorded while an engine agmsgd does not own may still run.
@@ -31,16 +32,21 @@ function fresh(state) {
   return Number.isFinite(at) && Date.now() - at <= FRESH_MS;
 }
 
-function runningTeamEngine(state, team) {
-  if (state?.state !== "running" || !fresh(state) ||
-      !Number.isInteger(state.pid) || state.pid <= 1 || !alive(state.pid)) return false;
-  const command = defaultCmdline(state.pid);
+function liveTeamEngine(pid, team) {
+  if (!Number.isInteger(pid) || pid <= 1 || !alive(pid)) return false;
+  const command = defaultCmdline(pid);
   if (!isEngineCommand(command, team)) return false;
-  const expected = realpathSync(join(installRoot, "scripts/internal/remote-sync.mjs"));
+  let expected;
+  try { expected = realpathSync(join(installRoot, "scripts/internal/remote-sync.mjs")); }
+  catch { return false; }
   return splitCommandLine(command).some(word => {
     if (!/(^|[\\/])remote-sync\.mjs$/u.test(word)) return false;
     try { return realpathSync(word) === expected; } catch { return false; }
   });
+}
+
+function runningTeamEngine(state, team) {
+  return state?.state === "running" && fresh(state) && liveTeamEngine(state.pid, team);
 }
 
 // agmsgd is running when any team's state file was written lately by a live supervisor.
@@ -127,6 +133,14 @@ function allRows() {
 async function main() {
   const [action, team, flag] = process.argv.slice(2);
   if (action === "all") { const rows = allRows(); if (rows.length) process.stdout.write(`${rows.join("\n")}\n`); return 0; }
+  if (action === "is-running" && NAME.test(team ?? "")) {
+    let pid = Number(flag);
+    if (!flag) {
+      try { pid = Number(readFileSync(join(dirname(dirname(supervisorStatePath(installRoot, team))), `remote-sync.${team}.pid`), "utf8").trim()); }
+      catch { return 1; }
+    }
+    return liveTeamEngine(pid, team) ? 0 : 1;
+  }
   if (!["status", "json", "start", "stop", "restart", "request-restart"].includes(action) || !NAME.test(team ?? "")) {
     process.stderr.write("usage: sync-view.mjs status|json|start|stop|restart|request-restart <team>\n");
     return 2;

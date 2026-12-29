@@ -3470,6 +3470,8 @@ cmd_escrow_sync() {
 }
 
 _remote_cmd_escrow_sync() {
+  local engine_confirmation="${AGMSG_ESCROW_ENGINE_CONFIRMATION:-0}"
+  unset AGMSG_ESCROW_ENGINE_CONFIRMATION
   local _REMOTE_ESCROW_BACKGROUND=1
   local _REMOTE_ESCROW_CONFIRMATION=0
   local team="" fetch=0 cfg endpoint remote_team_id snap_file snap local_epoch server_epoch
@@ -3482,7 +3484,7 @@ _remote_cmd_escrow_sync() {
     esac
   done
   [ -n "$team" ] || { echo "Usage: remote.sh escrow-sync <team> [--fetch]" >&2; return 1; }
-  if [ "$fetch" -eq 0 ] && [ "${AGMSG_ESCROW_ENGINE_CONFIRMATION:-0}" = 1 ]; then
+  if [ "$fetch" -eq 0 ] && [ "$engine_confirmation" = 1 ]; then
     _REMOTE_ESCROW_CONFIRMATION=1
   fi
   agmsg_validate_team_name "$team" || return 1
@@ -3611,6 +3613,8 @@ _remote_unlock_split() {
 }
 
 cmd_unlock() {
+  local background_confirmation="${AGMSG_UNLOCK_BACKGROUND_CONFIRMATION:-0}"
+  unset AGMSG_UNLOCK_BACKGROUND_CONFIRMATION AGMSG_ESCROW_ENGINE_CONFIRMATION
   local team="" identity_file="" identity_stdin=0 confirm_digest="" bundle="" \
     authenticated_stdin=0 snapshots=()
   while [ $# -gt 0 ]; do
@@ -3740,7 +3744,7 @@ EOF
   epoch_revision="$(_remote_json_field "$metadata" '$.epoch_revision')"
   key_id="$(_remote_json_field "$metadata" '$.key_id')"
   recipient="$(_remote_json_field "$metadata" '$.recipient')"
-  if [ "${AGMSG_UNLOCK_BACKGROUND_CONFIRMATION:-0}" = 1 ] &&
+  if [ "$background_confirmation" = 1 ] &&
       [ "$(_remote_json_field "$metadata" '$.key_material_changed')" = 0 ]; then
     restart_flag=--if-not-running
   fi
@@ -3917,6 +3921,23 @@ EOF
     return 0
   fi
 
+  # The same no-op confirmation must leave standalone and user-unit engines
+  # alone too. This existing status check verifies the live script/team argv,
+  # through the pidfile or systemd's MainPID. An explicit import still restarts.
+  # If a lexical path alias made that older reader say stale/unknown, the
+  # shared Node verifier checks the candidate's canonical script path again.
+  if [ "$restart_flag" = --if-not-running ]; then
+    local current_state current_pid
+    IFS=$'\t' read -r current_state current_pid < <(_remote_sync_engine_status "$team")
+    if [ "$current_state" = running ] ||
+        _remote_sync_view is-running "$team" "$current_pid" >/dev/null; then
+      echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; engine running (pid $current_pid)."
+      echo "This team is now local and ready for normal use."
+      [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
+      trap - EXIT INT TERM HUP
+      return 0
+    fi
+  fi
   _remote_sync_engine_stop "$team" || {
     echo "agmsg: the previous sync engine did not stop; unlock cannot safely restart it" >&2
     exit 1

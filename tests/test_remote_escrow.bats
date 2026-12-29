@@ -1935,6 +1935,70 @@ start_escrow_daemon() {
   [ "$status" -eq 0 ]
 }
 
+@test "account key: standalone confirmation leaves the same engine running and consumes private markers" {
+  skip_if_no_age
+  export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  # Audit only these two private flags in this fixture's children, never the
+  # child's environment or credentials. All work still uses the real engine.
+  mv "$SCRIPTS/remote-sync.sh" "$SCRIPTS/remote-sync.actual.sh"
+  cat > "$SCRIPTS/remote-sync.sh" <<'SH'
+#!/usr/bin/env bash
+here="$(cd "$(dirname "$0")" && pwd)"
+printf '%s\t%s\t%s\n' "$1" "${AGMSG_ESCROW_ENGINE_CONFIRMATION-unset}" "${AGMSG_UNLOCK_BACKGROUND_CONFIRMATION-unset}" >> "$here/../marker-audit"
+exec bash "$here/remote-sync.actual.sh" "$@"
+SH
+  chmod +x "$SCRIPTS/remote-sync.sh"
+  account_after_rotation 0 1
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 2 ]
+  export AGMSG_SYNC_TRUST_DIR="$TEST_SKILL_DIR/run/pulled-trust"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --sync fetch pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "The team key came from the server's escrow."
+  run bash "$SCRIPTS/remote.sh" sync-mode pulled-team engine
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" sync start pulled-team
+  [ "$status" -eq 0 ]
+  local pid i count logfile="$TEST_SKILL_DIR/run/remote-sync.pulled-team.log"
+  pid="$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")"
+  [ "$pid" -gt 1 ]
+  for i in $(seq 1 90); do
+    sleep 2
+    count="$(grep -c '"event":"engine.start"' "$logfile")"
+    if [ "$count" -ne 1 ] || [ "$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")" != "$pid" ]; then
+      cat "$logfile" >&3
+      return 1
+    fi
+  done
+  grep -q '"event":"escrow.sync".*"status":0' "$logfile"
+  grep -q '^run' "$TEST_SKILL_DIR/marker-audit"
+  awk -F '\t' '$2 != "unset" || $3 != "unset" { bad=1 } END { exit bad }' "$TEST_SKILL_DIR/marker-audit"
+  # Exercise the existing user-unit status road with the real engine's PID;
+  # this fixture does not install or start a systemd service.
+  cat > "$TEST_SKILL_DIR/fake-systemctl" <<'SH'
+#!/usr/bin/env bash
+root="${0%/*}"
+printf '%s\n' "$*" >> "$root/systemctl-audit"
+printf 'LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=%s\n' "$(cat "$root/run/remote-sync.pulled-team.pid")"
+SH
+  chmod +x "$TEST_SKILL_DIR/fake-systemctl"
+  run env AGMSG_SYSTEMCTL="$TEST_SKILL_DIR/fake-systemctl" AGMSG_ESCROW_ENGINE_CONFIRMATION=1 \
+    bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
+  [ "$status" -eq 0 ]
+  grep -q -- '--user show agmsg-remote-sync-pulled-team.service' "$TEST_SKILL_DIR/systemctl-audit"
+  [ "$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")" = "$pid" ]
+  [ "$(grep -c '"event":"engine.start"' "$logfile")" = 1 ]
+  # A person's command still replaces this healthy standalone engine once.
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")" != "$pid" ]
+  sleep 12
+  [ "$(grep -c '"event":"engine.start"' "$logfile")" = 2 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$output" = '{"engines":1,"escrow":0}' ]
+}
+
 @test "account key: user imports wake waiting, running and stopped engines under real agmsgd" {
   skip_if_no_age
   export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"

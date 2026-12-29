@@ -91,6 +91,10 @@ const gone = async (pid) => { for (let i = 0; i < 40 && alive(pid); i += 1) awai
 test('an unchanged key import leaves a live team engine alone but wakes stopped, waiting, stale and foreign processes', (t) => {
   const root = install(t, 'agmsgd');
   const child = foreignEngine(t, root);
+  assert.equal(view(root, 'is-running').status, 0);
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.pid'), `${process.pid}\n`);
+  assert.equal(view(root, 'is-running').status, 1);
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.pid'), `${child.pid}\n`);
   writeState(root, { pid: child.pid });
   const request = path.join(root, 'run/sync-supervisor/alpha.restart');
   assert.equal(conditionalWake(root).status, 0);
