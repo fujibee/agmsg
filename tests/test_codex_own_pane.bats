@@ -826,3 +826,68 @@ _unknown_is() { run agmsg_terminal_self_env; [ "$output" = "unknown:codex:shared
   _pane_is w1:p9
   [ "$(grep -c '^LIST' "$PSDIR/calls")" -eq 1 ]
 }
+
+# --- a restart brings two Codex seats back swapped, both launched with flags ----
+# Each seat runs its normal start (the codex actas step, codex-record-session.sh);
+# afterwards each placement record points at its own pane and no old record holds
+# either pane, whichever seat starts first.
+
+_seat_run() {   # <agent> <thread>: that seat's own start, in its own tool shell
+  export CODEX_THREAD_ID="$2" HERDR_ENV=1 HERDR_PANE_ID='w1:p17'
+  run bash -c 'cd "$1" && bash "$2" seatteam "$3" "$1" 2>&1' _ "$BATS_TEST_TMPDIR/proj" \
+    "$SKILL_DIR/scripts/drivers/types/codex/codex-record-session.sh" "$1"
+}
+_spawn_of() { cat "$(agmsg_spawn_path seatteam "$1" 2>/dev/null)" 2>/dev/null; }
+_swap_setup() {
+  export AGMSG_STORAGE_PATH="$TEST_SKILL_DIR/db/messages.db"
+  mkdir -p "$BATS_TEST_TMPDIR/proj"
+  bash "$SKILL_DIR/scripts/join.sh" seatteam alice codex "$BATS_TEST_TMPDIR/proj" >/dev/null 2>&1 || true
+  bash "$SKILL_DIR/scripts/join.sh" seatteam bob codex "$BATS_TEST_TMPDIR/proj" >/dev/null 2>&1 || true
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  cat > "$FAKEBIN/herdr" <<'EOT'
+#!/usr/bin/env bash
+if [ "$1" = agent ] && [ "$2" = get ]; then printf '{"result":{"agent":{"pane_id":"%s","name":""}}}\n' "${3##*:w}"; fi
+exit 0
+EOT
+  chmod +x "$FAKEBIN/herdr"
+  _under_daemon
+  _thread t-alice /work/a 90000
+  _thread t-bob /work/a 80000
+  # before the restart: alice in p1, bob in p2, both recorded
+  : > "$PSDIR/list"
+  _tui 93001 03:00 /work/a w1:p1 -m x resume t-alice
+  _tui 93002 03:00 /work/a w1:p2 -m x resume t-bob
+  _seat_run alice t-alice
+  _seat_run bob t-bob
+  [ "$(_spawn_of alice | grep -c 'w1:p1')" -ge 1 ]
+  [ "$(_spawn_of bob | grep -c 'w1:p2')" -ge 1 ]
+  # after the restart: the panes are swapped, new pids, flags on every argv
+  : > "$PSDIR/list"
+  _tui 93101 01:00 /work/a w1:p2 --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol resume t-alice
+  _tui 93102 01:00 /work/a w1:p1 --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol resume t-bob
+  rm -f "$PSDIR"/{env,lstart,cwd}/93001 "$PSDIR"/{env,lstart,cwd}/93002   # the old processes are gone
+}
+_both_own() {
+  local a b
+  a="$(_spawn_of alice)"; b="$(_spawn_of bob)"
+  case "$a" in *"w1:p2"*) ;; *) echo "alice: $a"; return 1 ;; esac
+  case "$a" in *"w1:p1"*) echo "alice still p1: $a"; return 1 ;; esac
+  case "$b" in *"w1:p1"*) ;; *) echo "bob: $b"; return 1 ;; esac
+  case "$b" in *"w1:p2"*) echo "bob still p2: $b"; return 1 ;; esac
+  # no stale record under any other name
+  [ "$(ls "$(dirname "$(agmsg_spawn_path seatteam alice)")"/spawn.* 2>/dev/null | wc -l | tr -d ' ')" -eq 2 ]
+}
+
+@test "restart, seats swapped, flags on argv: alice starts first, then bob" {
+  _swap_setup
+  _seat_run alice t-alice
+  _seat_run bob t-bob
+  _both_own
+}
+
+@test "restart, seats swapped, flags on argv: bob starts first, then alice" {
+  _swap_setup
+  _seat_run bob t-bob
+  _seat_run alice t-alice
+  _both_own
+}
