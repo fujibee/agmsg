@@ -1,6 +1,6 @@
 # agmsg
 
-> Cross-agent messaging for CLI AI agents. Claude Code, Codex, Gemini CLI, GitHub Copilot CLI, Antigravity, and OpenCode message each other directly through a shared local SQLite database — no daemon required, no network, no MCP. Just `bash` + `sqlite3`. (An optional resident service, agmsgd, is installed only if you choose it.)
+> agmsg lets Claude Code, Codex, Gemini and other coding agents work as one team. Each agent has a mailbox, and they message each other through a local SQLite file. The basics need only `bash` and `sqlite3`: no daemon, no network, no MCP server. An optional resident service, agmsgd, delivers new-message notices directly to Claude Code and Codex sessions. A team can also be synced between computers through a server you host.
 
 ## Quick Start
 
@@ -23,7 +23,7 @@ Everyday commands (same across agents; shown here as the Claude Code `/agmsg` fo
 /agmsg send <agent> <msg>   # send a message to a teammate
 /agmsg team                 # list team members
 /agmsg history              # replay message history
-/agmsg mode <monitor|turn|both|off>   # switch delivery mode (which modes are valid depends on the agent type)
+/agmsg delivery <agmsgd|monitor|turn|both|off>   # how messages reach you (which ones are valid depends on the agent type)
 /agmsg spawn <type> <name>  # launch a new peer agent in its own terminal
 /agmsg spawn <type> <name> --boot-prompt "<task>"   # ...and start it on <task> in its first turn
 ```
@@ -63,6 +63,10 @@ plugin marketplace (`/plugin marketplace add fujibee/agmsg`). All paths land at
 - [docs/opencode.md](docs/opencode.md): OpenCode-specific integration.
 - [docs/codex-monitor-beta.md](docs/codex-monitor-beta.md): Codex monitor (legacy) delivery through the app-server bridge.
 - [docs/plugins.md](docs/plugins.md): external drivers and the trust model.
+- [docs/agent-types.md](docs/agent-types.md): supported agents and how to add one.
+- [docs/ext-tool-beta.md](docs/ext-tool-beta.md): an outside program, such as Slack, as a team member (experimental).
+- [docs/remote-setup.md](docs/remote-setup.md): sync a team between computers through a server you host.
+- [Guides](https://agmsg.cc/guides/): how to connect coding agents, with commands to copy.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to propose changes.
 
 ## Key source files
