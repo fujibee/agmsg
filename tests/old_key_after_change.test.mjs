@@ -262,3 +262,55 @@ test("a read before sealing that fails on a later page goes on from the last pag
     else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
   }
 });
+
+test("a busy team that keeps adding messages during the read cannot keep a computer from sending", async () => {
+  const { config } = await twoEpochs({ inForce: true });
+  const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
+  let serverSeq = 4;
+  let stored = "0";
+  let posts = 0;
+  let prepares = 0;
+  const message = (n) => ({ id: `550e8400-e29b-41d4-a716-4466554403${String(n).padStart(2, "0")}`, server_seq: String(n),
+    server_received_at: "2026-07-20T13:05:00.000000Z", envelope: { v: 1, cipher: "age-v1", key_id: "key-b", blob: "e30=" } });
+  try {
+    await cycle(config, { pushLimit: 100, pullLimit: 2 }, {
+      healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+      requestCall: async (_config, path, init) => {
+        if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: String(serverSeq), boundary: String(serverSeq + 1) });
+        if (path === "/v1/messages" && init?.method === "POST") {
+          posts += 1;
+          return { acks: JSON.parse(init.body).messages.map((m) => ({ id: m.id, server_seq: String(serverSeq + 1), disposition: "stored" })) };
+        }
+        const after = Number(path.match(/after=(\d+)/)[1]);
+        const page = [after + 1, after + 2].filter((n) => n <= serverSeq).map(message);
+        serverSeq += 1; // someone else posts while this computer reads: it never catches up fully
+        return { messages: page, next_after: page.length ? page.at(-1).server_seq : String(after), has_more: after + 2 < serverSeq - 1 };
+      },
+      driverCall: async (operation, _config, input) => {
+        if (operation === "prepare") {
+          prepares += 1;
+          const behind = input[0].server_current_seq !== undefined && BigInt(stored) < BigInt(input[0].server_current_seq);
+          return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: stored, behind },
+            ...(behind ? [] : [{ type: "sync_push_candidate", local_position: "1", id: "550e8400-e29b-41d4-a716-446655440399",
+              envelope: { v: 1, cipher: "age-v1", key_id: input[0].key_id, blob: "e30=" } }])];
+        }
+        if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
+        if (operation === "apply") {
+          const cursorRecord = input.find((record) => record.type === "sync_pull_cursor");
+          if (cursorRecord) stored = cursorRecord.next_after;
+          return [{ type: "sync_apply_result", transport_cursor: stored, corrupt_count: 0 }];
+        }
+        throw new Error(`unexpected driver op ${operation}`);
+      },
+      rosterDriverCall: async () => [],
+      evaluateCall: async () => ({ status: "imported" }),
+      activateKeyRotationsCall: async () => {}, logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    });
+  } finally {
+    if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
+  }
+  assert.equal(posts, 1, "the waiting message did not go out");
+  assert.equal(prepares, 2, "exactly one behind answer, then one prepare that is not measured again");
+});

@@ -67,3 +67,12 @@ json_count() {
   [ "$(final_count)" = 2 ]
   [ "$(json_count)" = 2 ]
 }
+
+@test "sqlite per-team store: final rows are counted from the team's own file" {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq '.drivers.partition="per-team"' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
+  [ -f "$TEST_SKILL_DIR/db/teams/testteam/messages.db" ] || [ -n "$(find "$TEST_SKILL_DIR" -path '*testteam*' -name messages.db | head -n 1)" ]
+  [ "$(final_count)" = 1 ]
+  [ "$(json_count)" = 1 ]
+}
