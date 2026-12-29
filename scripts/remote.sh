@@ -1428,7 +1428,10 @@ _remote_escrow_publish_epoch_run() {
   # A legacy repeat with an unmatched snapshot is not permission to send a
   # key, and it is not evidence that this computer has a key waiting to upload.
   if [ "$policy_status" -ne 0 ]; then
-    if [ "$server_epoch" -eq "$local_epoch" ] && [ "${_REMOTE_ESCROW_BACKGROUND:-0}" = 1 ]; then return 0; fi
+    if [ "$server_epoch" -eq "$local_epoch" ] && [ "${_REMOTE_ESCROW_BACKGROUND:-0}" = 1 ]; then
+      echo "agmsg: the server's copy of the key of team $team differs from this computer's; nothing was sent." >&2
+      return 0
+    fi
     [ -z "$policy_out" ] || printf '%s\n' "$policy_out" >&2
     return "$policy_status"
   fi

@@ -290,11 +290,12 @@ test("an old ordinary computer behind another computer's rotation stays quiet an
   assert.equal(f.bodies.length, 0); assert.equal(f.reads, 1);
 });
 
-test("an unmatched legacy repeat stays quiet instead of reporting a pending upload", async t => {
+test("an unmatched legacy repeat logs divergence without reporting a pending upload", async t => {
   const f = await fixture(t, null, { held: { epochs: [1], snapshot_sha256: "f".repeat(64) } });
   const result = await f.run("escrow-sync", "t");
   assert.equal(result.code, 0);
-  assert.equal(result.stdout, ""); assert.equal(result.stderr, "");
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr.trim(), "agmsg: the server's copy of the key of team t differs from this computer's; nothing was sent.");
   assert.equal(f.bodies.length, 0); assert.equal(f.reads, 1);
 });
 
