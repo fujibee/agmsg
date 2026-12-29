@@ -35,23 +35,27 @@ _sd_row_get() {   # <file> <key>
 
 # Run a command with a time limit, output in <out_file>. Returns the
 # command's exit code, or 124 when the limit ran out (the command, which is
-# this function's own child, is then stopped by PID).
+# this function's own child, is then stopped by PID). One watchdog sleep per
+# call, not a polling loop: the number of process starts does not grow with
+# the wait.
 _sd_run_limited() {   # <seconds> <out_file> <cmd> [args...]
-  local limit="$1" out="$2" pid rc start
+  local limit="$1" out="$2" pid wd rc
   shift 2
-  start=$SECONDS
   "$@" > "$out" 2>/dev/null </dev/null &
   pid=$!
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ $((SECONDS - start)) -ge "$limit" ]; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      return 124
-    fi
-    sleep 1
-  done
+  (
+    trap 'kill "$sp" 2>/dev/null; exit 0' TERM
+    sleep "$limit" &
+    sp=$!
+    wait "$sp"
+    kill "$pid" 2>/dev/null
+  ) >/dev/null 2>&1 &
+  wd=$!
   wait "$pid"
   rc=$?
+  kill "$wd" 2>/dev/null
+  wait "$wd" 2>/dev/null
+  [ "$rc" = 143 ] && rc=124
   return "$rc"
 }
 

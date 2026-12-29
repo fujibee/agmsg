@@ -28,6 +28,13 @@ ask() {
   run bash "$HANDLE" <<<"$input"
 }
 
+# has <text>: $output contains <text> (a plain command, so it fails the test anywhere).
+has() {
+  case "$output" in *"$1"*) return 0 ;; esac
+  printf 'expected to contain: %s\ngot: %s\n' "$1" "$output" >&2
+  return 1
+}
+
 count() { grep -c "^$1" "$D/calls.log" 2>/dev/null || true; }
 
 # Start handle in the background for message $2 and wait until the fake has
@@ -57,8 +64,8 @@ kill_hanging() {
 @test "skydive handle: a finished task replies with the result, marked as the model's claim" {
   ask alice "add 246 and 137"
   [ "$status" -eq 0 ]
-  [[ "${lines[0]}" == "skydive result (ZK100001): 383" ]]
-  [[ "$output" == *"model's own claim"* ]]
+  [ "${lines[0]}" = "skydive result (ZK100001): 383" ]
+  has "model's own claim"
   [ "$(count status)" -eq 1 ]
   [ "$(count send)" -eq 1 ]
   [ "$(count wait)" -eq 1 ]
@@ -69,7 +76,7 @@ kill_hanging() {
   printf '2' > "$D/wait_rc"
   ask alice "do a thing"
   [ "$status" -eq 0 ]
-  [[ "$output" == "skydive: failed (ZK100001): app not found" ]]
+  [ "$output" = "skydive: failed (ZK100001): app not found" ]
 }
 
 @test "skydive handle: not finished inside the wait: still running, with the ticket ID" {
@@ -77,8 +84,8 @@ kill_hanging() {
   printf '2' > "$D/wait_rc"
   ask alice "slow task"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"still running. Ticket ZK100001"* ]]
-  [[ "$output" == *"result ZK100001"* ]]
+  has "still running. Ticket ZK100001"
+  has "result ZK100001"
 }
 
 @test "skydive handle: paused and unconfirmed need a person and are never retried" {
@@ -89,8 +96,8 @@ kill_hanging() {
     printf '2' > "$D/wait_rc"
     ask alice "task $st" "m-$st"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"needs a person (state: $st)"* ]]
-    [[ "$output" == *"Ticket ZK100001"* ]]
+    has "needs a person (state: $st)"
+    has "Ticket ZK100001"
     [ "$(count send)" -eq 1 ]
   done
 }
@@ -98,13 +105,13 @@ kill_hanging() {
 @test "skydive handle: Skydive closed, busy, or with a draft: an immediate reply, nothing sent, no ledger row" {
   printf '%s\n' '{"state":"closed","accessibility":true,"ready":false,"composer":false,"result_store":true}' > "$D/status_out"
   ask alice "x" m-closed
-  [[ "$output" == *"not ready. Skydive is closed"* ]]
+  has "not ready. Skydive is closed"
   printf '%s\n' '{"state":"working","ready":false,"draft":false,"result_store":true}' > "$D/status_out"
   ask alice "x" m-busy
-  [[ "$output" == *"busy. Skydive is working"* ]]
+  has "busy. Skydive is working"
   printf '%s\n' '{"state":"idle","ready":false,"draft":true,"result_store":true}' > "$D/status_out"
   ask alice "x" m-draft
-  [[ "$output" == *"A draft is sitting"* ]]
+  has "A draft is sitting"
   [ "$(count send)" -eq 0 ]
   [ ! -e "$LEDGER/m-closed" ]
   [ ! -e "$LEDGER/m-busy" ]
@@ -114,37 +121,37 @@ kill_hanging() {
   printf 'Segmentation fault garbage\n' > "$D/wait_out"
   printf '2' > "$D/wait_rc"
   ask alice "task"
-  [[ "$output" == *"output was not JSON; shown as text"* ]]
-  [[ "$output" == *"Segmentation fault garbage"* ]]
+  has "output was not JSON; shown as text"
+  has "Segmentation fault garbage"
 }
 
 @test "skydive handle: a sender who is not allowed gets a refusal and Skydive is not touched" {
   ask mallory "do it"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"refused. 'mallory' is not an allowed sender"* ]]
+  has "refused. 'mallory' is not an allowed sender"
   [ ! -e "$D/calls.log" ]
 }
 
 @test "skydive handle: a task that is not one clean line is refused before anything runs" {
   ask alice $'line one\nline two'
-  [[ "$output" == *"must be one line"* ]]
+  has "must be one line"
   ask alice "--help"
-  [[ "$output" == *"cannot start with --"* ]]
+  has "cannot start with --"
   ask alice ""
-  [[ "$output" == *"task is empty"* ]]
+  has "task is empty"
   [ ! -e "$D/calls.log" ]
 }
 
 @test "skydive handle: 'result ID' fetches a later answer with one CLI call and no ledger" {
   ask alice "result ZK100001"
-  [[ "${lines[0]}" == "skydive result (ZK100001): 383" ]]
+  [ "${lines[0]}" = "skydive result (ZK100001): 383" ]
   [ "$(cat "$D/calls.log")" = "result ZK100001" ]
 }
 
 @test "skydive handle: the same message delivered twice is submitted once" {
   ask alice "add 246 and 137" same-id
   ask alice "add 246 and 137" same-id
-  [[ "${lines[0]}" == "skydive result (ZK100001): 383" ]]
+  [ "${lines[0]}" = "skydive result (ZK100001): 383" ]
   [ "$(count send)" -eq 1 ]
   [ "$(count status)" -eq 1 ]
 }
@@ -153,9 +160,9 @@ kill_hanging() {
   printf '%s\n' '{"error":"already a draft"}' > "$D/send_out"
   printf '1' > "$D/send_rc"
   ask alice "task" refused-id
-  [[ "$output" == "skydive: not submitted. The CLI refused: already a draft" ]]
+  [ "$output" = "skydive: not submitted. The CLI refused: already a draft" ]
   ask alice "task" refused-id
-  [[ "$output" == "skydive: not submitted. already a draft" ]]
+  [ "$output" = "skydive: not submitted. already a draft" ]
   [ "$(count send)" -eq 1 ]
 }
 
@@ -166,7 +173,7 @@ kill_hanging() {
   printf '%s\n' "$holder" > "$BATS_TEST_TMPDIR/cfg/skydive-bot.skydive/lock/pid"
   ask alice "task"
   kill "$holder" 2>/dev/null || true
-  [[ "$output" == *"busy. Another task is being handled"* ]]
+  has "busy. Another task is being handled"
   [ ! -e "$D/calls.log" ]
 }
 
@@ -174,7 +181,7 @@ kill_hanging() {
   mkdir -p "$BATS_TEST_TMPDIR/cfg/skydive-bot.skydive/lock"
   printf '999999\n' > "$BATS_TEST_TMPDIR/cfg/skydive-bot.skydive/lock/pid"
   ask alice "task"
-  [[ "${lines[0]}" == "skydive result (ZK100001): 383" ]]
+  [ "${lines[0]}" = "skydive result (ZK100001): 383" ]
 }
 
 @test "skydive handle: reply url passes --url" {
@@ -188,7 +195,7 @@ kill_hanging() {
   kill_hanging
   printf 'ok' > "$D/wait_mode"
   ask alice "task" kill-wait
-  [[ "${lines[0]}" == "skydive result (ZK100001): 383" ]]
+  [ "${lines[0]}" = "skydive result (ZK100001): 383" ]
   [ "$(count send)" -eq 1 ]
   [ "$(count wait)" -eq 2 ]
 }
@@ -200,7 +207,7 @@ kill_hanging() {
   [ -z "$(grep '^ticket=.' "$LEDGER/crash-ticket" || true)" ]
   printf 'ok' > "$D/send_mode"
   ask alice "task" crash-ticket
-  [[ "${lines[0]}" == "skydive result (ZK100001): 383" ]]
+  [ "${lines[0]}" = "skydive result (ZK100001): 383" ]
   [ "$(count send)" -eq 1 ]
   grep -q '^ticket=ZK100001$' "$LEDGER/crash-ticket"
 }
@@ -211,9 +218,9 @@ kill_hanging() {
   kill_hanging
   printf 'ok' > "$D/send_mode"
   ask alice "task" crash-none
-  [[ "$output" == *"unknown."* ]]
+  has "unknown."
   ask alice "task" crash-none
-  [[ "$output" == *"unknown."* ]]
+  has "unknown."
   [ "$(count send)" -eq 1 ]
 }
 
@@ -225,7 +232,7 @@ kill_hanging() {
   mkdir -p "$D/tickets"
   printf '{"id":"ZK100001","profile":"p","before":0,"requestHash":"AAAA","tag":"0123456789abcdef","url":false}\n' > "$D/tickets/ZK100001.json"
   ask alice "task one" crash-other
-  [[ "$output" == *"unknown."* ]]
+  has "unknown."
   [ "$(count send)" -eq 1 ]
 }
 
@@ -235,18 +242,18 @@ kill_hanging() {
   printf 'hang' > "$D/wait_mode"
   ask alice "task"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"still running. Ticket ZK100001"* ]]
+  has "still running. Ticket ZK100001"
   kill -9 "$(cat "$D/hang.pid")" 2>/dev/null || true
 }
 
 @test "skydive setup: check cli reports a missing, wrong-version and pinned CLI" {
   run bash "$SETUP" check cli "$BATS_TEST_TMPDIR/nope"
   [ "$status" -eq 1 ]
-  [[ "$output" == *"not found"* ]]
+  has "not found"
   printf '0.2.1' > "$D/version"
   run bash "$SETUP" check cli "$D/skydive"
   [ "$status" -eq 1 ]
-  [[ "$output" == *"0.2.1"* ]]
+  has "0.2.1"
   rm "$D/version"
   run bash "$SETUP" check cli "$D/skydive"
   [ "$status" -eq 0 ]
@@ -260,7 +267,7 @@ kill_hanging() {
   run bash "$SETUP" save "$c" alice bob
   [ "$status" -eq 0 ]
   [ "$(cat "$c")" = "allowed_senders=alice bob" ]
-  [ "$(stat -f %Lp "$c" 2>/dev/null || stat -c %a "$c")" = "600" ]
+  [ "$(stat -c %a "$c" 2>/dev/null || stat -f %Lp "$c")" = "600" ]
   run bash "$SETUP" save "$c" 'bad name'
   [ "$status" -eq 1 ]
   run bash "$SETUP" test "$CONFIG"
