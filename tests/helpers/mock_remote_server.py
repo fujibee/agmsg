@@ -789,7 +789,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/keys/bundle" and ACCOUNT["bundle_fail"]:
             # the two epoch-count reads of a sync pass; the own-bundle fetch after them fails
             ACCOUNT["bundle_gets"] = ACCOUNT.get("bundle_gets", 0) + 1
-            if ACCOUNT["bundle_gets"] > 2:
+            if ACCOUNT["bundle_gets"] > ACCOUNT.get("bundle_fail_after", 2):
                 self._send_json(500, {"error": {"code": "internal_error"}})
                 return
         if self.path == "/v1/keys/bundle" and KEYS_REQUIRE_GRANT and self.headers.get("Agmsg-Team-ID", "") not in GRANTED_TEAM_IDS:
@@ -1292,7 +1292,7 @@ class Handler(BaseHTTPRequestHandler):
             ACCOUNT.update({"set": True, "account_pub": cfg["account_pub"], "version": cfg.get("version", 1),
                             "devices": cfg["devices"], "change_after": cfg.get("change_after", 0),
                             "devices_next": cfg.get("devices_next", []), "posts": [], "refuse": cfg.get("refuse", ""),
-                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0), "bundle_fail": bool(cfg.get("bundle_fail"))})
+                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0), "bundle_fail": bool(cfg.get("bundle_fail")), "bundle_fail_after": cfg.get("bundle_fail_after", 2)})
             self._send_json(200, {"ok": True})
             return
         if self.path == "/v1/device/code":
@@ -1621,6 +1621,11 @@ class Handler(BaseHTTPRequestHandler):
                 if AUTHZ["approved"] and not ed25519_verify(AUTHZ["sign_key"], signed, body.get("sig", "")):
                     self._send_json(403, {"error": {"code": "signature_invalid"}})
                     return
+                for existing in ESCROW["epochs"]:
+                    if existing["epoch"] == body["epoch"]:
+                        self._send_json(200, {"status": "exists", "epoch": existing["epoch"],
+                                              "key_id": existing["key_id"], "recipient": existing["recipient"]})
+                        return
                 ESCROW["epochs"].append({"epoch": body["epoch"], "key_id": body["key_id"], "recipient": body["recipient"]})
                 self._send_json(201, {"status": "registered", "epoch": body["epoch"]})
                 return

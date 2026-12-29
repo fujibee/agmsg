@@ -5,14 +5,16 @@
 //
 //   sync-view.mjs status|json|start|stop|restart|request-restart <team> [--after-daemon-start]
 //   sync-view.mjs all
+//   sync-view.mjs is-running <team> [pid]  (internal, verified process only)
 //
 // Exit 0 when the asked state is reached or shown, 1 when it is not, 2 for a bad call, 3 for a
 // stop whose hold is recorded while an engine agmsgd does not own may still run.
 
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fetchLines, fetchStatus } from "./fetch-status.mjs";
+import { defaultCmdline, isEngineCommand, splitCommandLine } from "./engine-lock.mjs";
 import { listConnectedTeams, supervisorHoldPath, supervisorRestartPath, supervisorStatePath } from "../daemon/sync-supervisor.mjs";
 
 const installRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -28,6 +30,23 @@ function fresh(state) {
   if (!state || !Number.isInteger(state.supervisor_pid) || !alive(state.supervisor_pid)) return false;
   const at = Date.parse(state.updated_at);
   return Number.isFinite(at) && Date.now() - at <= FRESH_MS;
+}
+
+function liveTeamEngine(pid, team) {
+  if (!Number.isInteger(pid) || pid <= 1 || !alive(pid)) return false;
+  const command = defaultCmdline(pid);
+  if (!isEngineCommand(command, team)) return false;
+  let expected;
+  try { expected = realpathSync(join(installRoot, "scripts/internal/remote-sync.mjs")); }
+  catch { return false; }
+  return splitCommandLine(command).some(word => {
+    if (!/(^|[\\/])remote-sync\.mjs$/u.test(word)) return false;
+    try { return realpathSync(word) === expected; } catch { return false; }
+  });
+}
+
+function runningTeamEngine(state, team) {
+  return state?.state === "running" && fresh(state) && liveTeamEngine(state.pid, team);
 }
 
 // agmsgd is running when any team's state file was written lately by a live supervisor.
@@ -114,6 +133,14 @@ function allRows() {
 async function main() {
   const [action, team, flag] = process.argv.slice(2);
   if (action === "all") { const rows = allRows(); if (rows.length) process.stdout.write(`${rows.join("\n")}\n`); return 0; }
+  if (action === "is-running" && NAME.test(team ?? "")) {
+    let pid = Number(flag);
+    if (!flag) {
+      try { pid = Number(readFileSync(join(dirname(dirname(supervisorStatePath(installRoot, team))), `remote-sync.${team}.pid`), "utf8").trim()); }
+      catch { return 1; }
+    }
+    return liveTeamEngine(pid, team) ? 0 : 1;
+  }
   if (!["status", "json", "start", "stop", "restart", "request-restart"].includes(action) || !NAME.test(team ?? "")) {
     process.stderr.write("usage: sync-view.mjs status|json|start|stop|restart|request-restart <team>\n");
     return 2;
@@ -154,6 +181,12 @@ async function main() {
   }
   mkdirSync(dirname(holdPath), { recursive: true, mode: 0o700 });
   if (action === "request-restart") {
+    // An equal key import must not make the engine's own escrow confirmation
+    // replace that engine forever. A stopped/waiting engine still needs a wake,
+    // including recovery after an earlier import died before recording one.
+    if (flag === "--if-not-running" && runningTeamEngine(state, team)) {
+      return 0;
+    }
     // Records the request and returns: nothing waits for agmsgd to act on it. For a
     // caller that must not tie its own outcome to the engine (a key install).
     try {
