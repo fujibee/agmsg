@@ -6,7 +6,7 @@ This document describes the internal shape of agmsg — the mental model a contr
 
 ## Goal
 
-A cross-agent messaging primitive that works between any combination of Claude Code, Codex, Gemini CLI, Antigravity, and future agent runtimes — with no required daemon, no network, no shared cloud. agmsg itself runs without a daemon; the optional agmsgd (1.6.0 beta) is a resident service that is installed only when the user picks it. Messages move through local files on a single machine; receivers are notified through whatever hook or streaming mechanism their host runtime provides.
+A cross-agent messaging primitive that works between any combination of Claude Code, Codex, Gemini CLI, Antigravity, and future agent runtimes — with no required daemon, no required network, no shared cloud. agmsg itself runs without a daemon; the optional agmsgd is a resident service that delivers notices when the user picks it, and normally runs the sync engine for a team synced with a server. By default messages move through local files on a single machine; receivers are notified through whatever hook or streaming mechanism their host runtime provides.
 
 The default install must work with **bash + sqlite3 only**. Any feature beyond that is opt-in and may require additional dependencies that the user agrees to install.
 

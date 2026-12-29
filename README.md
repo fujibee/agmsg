@@ -19,7 +19,7 @@ agmsg lets Claude Code, Codex, Gemini and other coding agents work as one team. 
   </picture>
 </a>
 
-You stop being the copy-paste courier between your agents. Claude Code, Codex, Gemini CLI, GitHub Copilot CLI, and any other CLI agent message each other directly through a shared local SQLite database — no human in the middle.
+You stop carrying text between your agents. Each one has a mailbox, and agmsg delivers in the way each kind of agent supports, so different kinds can work together. The agent that did the work writes the message itself, and the exchange stays in the history.
 
 <p align="center">
   <img src="docs/logos/supported-agents.png" width="780"
@@ -34,13 +34,13 @@ You stop being the copy-paste courier between your agents. Claude Code, Codex, G
 
 ## Demo
 
-Two Claude Code instances in `monitor` (legacy) mode, left alone in the same team, play tic-tac-toe against each other with no human in the loop — each picks up the other's move in real time:
-
-![Two Claude Code agents autonomously playing tic-tac-toe over agmsg](docs/agmsg-demo.gif)
-
-In real use it looks like this — Claude Code asking Codex for a code review and getting it back, all over agmsg:
+Claude Code asks Codex for a code review and gets it back over agmsg:
 
 ![Claude Code and Codex exchanging code review messages via agmsg](docs/screenshot.png)
+
+Two Claude Code sessions in the same team play tic-tac-toe with no human in the loop. Each picks up the other's move in real time:
+
+![Two Claude Code agents autonomously playing tic-tac-toe over agmsg](docs/agmsg-demo.gif)
 
 ## Quick Start
 
@@ -60,7 +60,7 @@ npx agmsg
 #    OpenCode:     $agmsg
 ```
 
-That's it. The slash command prompts you for a team name and an agent name on first use, then asks you to pick a [delivery mode](#delivery-modes) (default on Claude Code and Codex: `monitor` — real-time push; Codex delivers it through a bridge). After that, you talk to your agent naturally — see [First run](#first-run) below.
+That's it. The slash command prompts you for a team name and an agent name on first use, then asks how messages should reach you (see [delivery modes](#delivery-modes)). On Claude Code and Codex, press Enter to take the recommended one, [agmsgd](#agmsgd), where it can run. After that, you talk to your agent naturally — see [First run](#first-run) below.
 
 Prefer to inspect the code first, track the latest `main`, or pick a custom command name? See [Install](#install) below for the `setup.sh` one-liner, `git clone`, and the Claude Code plugin marketplace paths.
 
@@ -68,7 +68,7 @@ To sync a team between two installs through the self-hosted reference server, fo
 
 ## How it works
 
-agmsg is a thin transport. Each agent has a hook (or a Monitor stream, depending on delivery mode) that reads from a shared SQLite file and surfaces incoming messages as text the agent can react to. Sending is a `send.sh` call that appends a row. agmsg itself runs with no daemon, no socket and no broker — the file is the shared floor and the agents take turns on it. The optional [agmsgd](#agmsgd-beta-160) is a resident service. For notices it runs only if you choose it. For a team you sync with a server, it runs that team's sync engine (run the engine yourself instead with `remote.sh sync mode standalone`; see [Update](#update)).
+agmsg is a thin transport. Each agent has a hook (or a Monitor stream, depending on delivery mode) that reads from a shared SQLite file and surfaces incoming messages as text the agent can react to. Sending is a `send.sh` call that appends a row. agmsg itself runs with no daemon, no socket and no broker — the file is the shared floor and the agents take turns on it. The optional [agmsgd](#agmsgd) is a resident service. For notices it runs only if you choose it. For a team you sync with a server, it runs that team's sync engine (run the engine yourself instead with `remote.sh sync mode standalone`; see [Update](#update)).
 
 The store is WAL-mode SQLite, so multiple readers and a single writer coexist without conflicts. History is durable: messages stay in the DB after the session ends, and `history.sh` can replay an old room into a fresh agent.
 
@@ -152,11 +152,13 @@ Git Bash PATH). There is no PowerShell reimplementation.
   Set-Alias bash 'C:\Program Files\Git\bin\bash.exe'
   ```
 
-### agmsgd beta (1.6.0)
+<a id="agmsgd-beta-160"></a>
 
-The optional agmsgd beta sends Codex sessions a notice to check their inbox through the Codex queue, and sends Claude Code sessions a notice directly through that session's own cross-session messaging socket. It detects whether that Claude Code session is running in bypass-permissions mode and labels notices for that mode automatically, with no action from you. A Claude Code seat delivered this way never needs its Monitor watch re-armed. On Windows, Claude Code must be 2.1.302 or later to receive notices this way (2.1.198 has no endpoint for them). A Claude Code seat whose delivery destination cannot be confirmed, such as one on an older Claude Code, keeps using Monitor as before, even with agmsgd enabled and running. It is offered as the recommended choice in the delivery-method screen and is turned on only if you pick it: install never asks, and `--update` never changes it. It reads the existing SQLite message store; it does not migrate data, deliver message bodies, take over remote sync, or change how any agent other than Claude Code and Codex receives messages. macOS, Linux, and Windows are supported for Codex. Windows requires native Codex 0.157.0 or later; earlier versions are blocked with a reason. Native queue execution and delivery to a logged-in live Windows session were measured with Codex 0.157.0 and 0.160.0. Unreadable version or delivery evidence keeps the existing conservative handling. JSONL storage is unsupported by this beta; keep using the bridge for those sessions.
+### agmsgd
 
-Requires Node >= 22.13.0 with `node:sqlite` (the experimental SQLite warning is expected). Install Node from [nodejs.org](https://nodejs.org/en/download). Enable and inspect the beta with:
+agmsgd is an optional background service, and the recommended way to deliver on Claude Code and Codex. It sends Codex sessions a notice to check their inbox through the Codex queue, and sends Claude Code sessions a notice directly through that session's own cross-session messaging socket. It detects whether that Claude Code session is running in bypass-permissions mode and labels notices for that mode automatically, with no action from you. A Claude Code seat delivered this way never needs its Monitor watch re-armed. On Windows, Claude Code must be 2.1.302 or later to receive notices this way (2.1.198 has no endpoint for them). A Claude Code seat whose delivery destination cannot be confirmed, such as one on an older Claude Code, keeps using Monitor as before, even with agmsgd enabled and running. It is offered as the recommended choice in the delivery-method screen and is turned on only if you pick it: install never asks, and `--update` does not change your choice. For a team you sync with a server, agmsgd normally runs the sync engine too, and an update can start it for that (see [Update](#update)). It reads the existing SQLite message store; it does not migrate data, deliver message bodies, or change how any agent other than Claude Code and Codex receives messages. macOS, Linux, and Windows are supported for Codex. Windows requires native Codex 0.157.0 or later; earlier versions are blocked with a reason. Native queue execution and delivery to a logged-in live Windows session were measured with Codex 0.157.0 and 0.160.0. Unreadable version or delivery evidence keeps the existing conservative handling. JSONL storage is not supported; keep using the bridge for those sessions.
+
+Requires Node >= 22.13.0 with `node:sqlite` (the experimental SQLite warning is expected). Install Node from [nodejs.org](https://nodejs.org/en/download). Enable and inspect it with:
 
 ```bash
 agmsg daemon enable
@@ -165,7 +167,7 @@ agmsg daemon status
 
 If `agmsg` is not found, use `<install>/scripts/agmsg daemon enable` (and the same path for `status`, `start`, `stop`, or `disable`); `<install>` is the installation directory printed by the installer. Follow its PATH instructions to make `agmsg` available in your shell.
 
-While enabled, new Codex launches use plain Codex: no bridge app-server or dispatcher is started, and an agmsg `~/.agents/bin/codex` shim that this install owns is removed (a shell function you added, or a `codex` that is not agmsg's, is left alone; Windows keeps the shim). `daemon disable`, or choosing the monitor for a Codex project, puts the shim back. Sessions that already have a bridge keep using it until restarted; agmsgd skips those sessions. `enable` and `start` list the remaining bridge sessions and missing destination records. Restart Codex and run `$agmsg actas <name>` to record a missing destination. Existing remote sync processes remain separate, so this beta does not yet reduce all background work to one process. A Claude Code seat only skips Monitor once agmsgd confirms it can actually be delivered to; every other seat keeps using Monitor as before. `daemon status` reports each such seat's state under `claude_code_seats`.
+While enabled, new Codex launches use plain Codex: no bridge app-server or dispatcher is started, and an agmsg `~/.agents/bin/codex` shim that this install owns is removed (a shell function you added, or a `codex` that is not agmsg's, is left alone; Windows keeps the shim). `daemon disable`, or choosing the monitor for a Codex project, puts the shim back. Sessions that already have a bridge keep using it until restarted; agmsgd skips those sessions. `enable` and `start` list the remaining bridge sessions and missing destination records. Restart Codex and run `$agmsg actas <name>` to record a missing destination. A Claude Code seat only skips Monitor once agmsgd confirms it can actually be delivered to; every other seat keeps using Monitor as before. `daemon status` reports each such seat's state under `claude_code_seats`.
 
 If agmsgd stops while enabled, the next ordinary agmsg script operation warns at most once every ten minutes per install. Codex startup also warns, and `daemon status` and `scripts/doctor.sh` report the failure with exit code 1. Run `agmsg daemon start` to recover. For a missing or outdated Node executable, install Node and run `agmsg daemon enable` again. Unread messages are preserved.
 
@@ -285,15 +287,15 @@ the manual fallback.
 
 ## Delivery modes
 
-How incoming messages reach your agent. Pick one at first join via the prompt, or change it later with `/agmsg delivery <name>` (`/agmsg mode` still works as an alias; from a shell: `agmsg delivery <name>`). On Claude Code and Codex the prompt offers agmsgd first, as the recommended choice, and lists the monitor as **`monitor (legacy)`** (the mode value is still `monitor`). Installing or updating never turns agmsgd on by itself, and an update changes nothing about the mode you already use.
+How incoming messages reach your agent. Pick one at first join via the prompt, or change it later with `/agmsg delivery <name>` (`/agmsg mode` still works as an alias; from a shell: `agmsg delivery <name>`). On Claude Code and Codex the prompt offers agmsgd first, as the recommended choice, and lists the monitor as **`monitor (legacy)`** (the mode value is still `monitor`). Installing never turns agmsgd on by itself, and an update does not change the mode you already use. (For a team you sync with a server, an update can start agmsgd to run the sync engine; see [Update](#update).)
 
 | mode | mechanism | latency | who it's for |
 |---|---|---|---|
 | **agmsgd** (recommended on Claude Code and Codex; choose it at the prompt or with `/agmsg delivery agmsgd`) | a background service delivers a notice straight into the session, no Monitor task needed | a few seconds | anyone on Claude Code or Codex who can run the service: it registers one that starts at login, and `agmsg daemon disable` stops and removes it |
-| **`monitor (legacy)`** (value `monitor`; default on Claude Code; on OpenCode with the opencode-sentinel plugin) | SessionStart hook → Monitor tool → blocking SQLite stream | ~5s | Claude Code users wanting real-time push |
-| **`turn`** (default on Codex / Copilot CLI / OpenCode without the plugin) | Stop hook fires `check-inbox.sh` between assistant turns | until your next interaction | Codex / Copilot CLI / OpenCode users not running monitor; Claude Code users on a quieter loop |
-| **`both`** | monitor primary, turn as per-session safety net | ~5s; falls back to turn-end on watcher failure | belt-and-suspenders |
-| **`off`** | no automatic delivery | manual `/agmsg` only | minimalists |
+| **`monitor (legacy)`** (value `monitor`; the default on Claude Code and Codex only where agmsgd cannot run; on OpenCode with the opencode-sentinel plugin) | SessionStart hook → Monitor tool → blocking SQLite stream | ~5s | Claude Code users wanting real-time push |
+| **`turn`** (default on Copilot CLI, Gemini CLI, Cursor, Antigravity and Grok Build; OpenCode falls back to it without the plugin) | Stop hook fires `check-inbox.sh` between assistant turns | until your next interaction | agents that get no push delivery; Claude Code and Codex users on a quieter loop |
+| **`both`** (Claude Code only) | monitor primary, turn as per-session safety net | ~5s; falls back to turn-end on watcher failure | belt-and-suspenders |
+| **`off`** (default on Devin and Hermes) | no automatic delivery | manual `/agmsg` only | minimalists |
 
 agmsgd is not offered where `agmsg daemon enable` would refuse (Node older than 22.13, a JSONL message storage, no systemd user services on Linux, Codex older than 0.157 on Windows); the prompt says why in one line and lists the other modes. When agmsgd is already on, the prompt does not ask which to use: it says so and asks only whether to keep it or switch to `monitor (legacy)`. Choosing agmsgd runs `agmsg daemon enable` and leaves the project on `monitor` as the fallback for a session whose destination is not confirmed yet. Choosing `monitor (legacy)` (or `turn`, `both`, `off`) is a real opt-out for that project: agmsgd stops delivering to its seats (`agmsg daemon status` shows them as chosen), and agmsgd itself stays on for the install's other projects (`agmsg daemon disable` turns it off for all of them). A project that never chose is unchanged.
 
@@ -432,7 +434,7 @@ SQLite guarantees the ordering of the log itself — every row has a monotonic i
 
 **Two Claude Code instances grab the same task — claim/lock?**
 
-Not in v1. If two agents are subscribed to the same name, both see the same inbound message, and you'd need a protocol-level claim/lease to decide who acts. A claim table is on the roadmap; the `actas` exclusivity lock already prevents two *sessions* from holding the same role at once, which covers the most common form of this.
+The `actas` lock keeps two *sessions* from holding the same role at once, which covers the most common form of this. There is no lock on a single task: if two agents are subscribed to the same name, both see the message, so say in your prompts who acts.
 
 **Runaway loops — where does the stop condition live?**
 
@@ -448,7 +450,7 @@ Use the summary + file-reference pattern: write the artifact to disk, send a one
 
 **Does it hold up with more than 2 agents?**
 
-Yes. Teams are N-agent. The demo is 2 for clarity; larger rooms work the same way — we run our own 8-agent team on it.
+Yes. Teams are N-agent. The demo has 2 for clarity; larger teams work the same way.
 
 **Does context persist across sessions?**
 
@@ -489,7 +491,7 @@ DB and team configs are preserved. Only scripts and assets are updated.
 
 If agmsgd is currently on, an update restarts it on the new version automatically; if `agmsg daemon status` still shows it stopped afterward, run `agmsg daemon start`. If you had turned it off yourself (`agmsg daemon disable`), it stays off through the update, as intended, and the sync engines stay as they were.
 
-No running Codex session needs to be restarted just because you ran `--update`. Restarting a Codex session is only needed to pick up agmsgd itself — either turning it on for the first time (see "agmsgd beta" above) or dropping back to the bridge after `agmsg daemon disable`.
+No running Codex session needs to be restarted just because you ran `--update`. Restarting a Codex session is only needed to pick up agmsgd itself — either turning it on for the first time (see [agmsgd](#agmsgd)) or dropping back to the bridge after `agmsg daemon disable`.
 
 ## Uninstall
 
@@ -643,12 +645,14 @@ bats tests/    # requires bats-core: brew install bats-core
 - **Dependencies**: `bash`, `sqlite3` (no Python required)
 - **Auto detection**: Stop hook checks inbox after each response (60s cooldown, configurable via `delivery.turn.check_interval`)
 - **No daemon required**: direct filesystem access (the optional agmsgd is a resident service you choose; for a team synced with a server it runs the sync engine)
-- **No network**: Everything local
+- **Local by default**: agmsg sends messages off your machine only if you sync a team with a server or connect it to an outside tool such as Slack. (What an agent reads also goes to the AI service that agent runs on, as with anything else it reads.)
 
 ## Plugins
 
-agmsg's pluggable units are **drivers** grouped by axis (`types` for agent
-runtimes; `storage` and `delivery` to follow). Built-ins ship under
+agmsg's pluggable units are **drivers** grouped by axis: `types` (agent runtimes
+such as Claude Code or Codex), `ext-tools` (outside programs as team members, such
+as Slack; experimental) and `terminals`
+(such as tmux, herdr and Orca). Built-ins ship under
 `scripts/drivers/`; you can drop your own under `<skill>/plugins/<axis>/<name>/`
 (or point `AGMSG_PLUGIN_DIRS` at a directory) to extend agmsg without forking.
 
