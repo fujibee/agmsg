@@ -334,6 +334,10 @@ PER_TEAM_GRANTS = os.environ.get("MOCK_PER_TEAM_GRANTS") == "1"
 # every other route answers as before. An approval that names no team grants none.
 KEYS_REQUIRE_GRANT = os.environ.get("MOCK_KEYS_REQUIRE_GRANT") == "1"
 GRANTED_TEAM_IDS = set()
+# The grants of each device key set. An approval sent with the same keys keeps the device and its
+# grants (the server reuses the row); one sent with new keys is a new device with none of them.
+DEVICE_GRANTS = {}
+KEYS_REFUSAL = {"code": "not_found"}
 # Armed by GET /_test/drop-next-connect, consumed by the next /v1/connect:
 # commit the registration, answer nothing. Armed through a route rather than an
 # env var because the registration has to SURVIVE into the retry, and a restart
@@ -790,7 +794,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if self.path == "/v1/keys/bundle" and KEYS_REQUIRE_GRANT and self.headers.get("Agmsg-Team-ID", "") not in GRANTED_TEAM_IDS:
             ESCROW["bundle_refused"] = ESCROW.get("bundle_refused", 0) + 1
-            self._send_json(404, {"error": {"code": "not_found"}})
+            self._send_json(404, {"error": {"code": KEYS_REFUSAL["code"]}})
             return
         if self.path == "/v1/keys/bundle":
             ESCROW["bundle_gets"] += 1
@@ -897,10 +901,23 @@ class Handler(BaseHTTPRequestHandler):
             DATA_STATUS_TOKENS = set(AUTHZ["tokens"]) if tokens == "current" and value else None
             self._send_json(200, {"status": DATA_STATUS})
             return
+        if self.path.startswith("/_test/grant?"):
+            GRANTED_TEAM_IDS.update([t for t in self.path.partition("ids=")[2].split(",") if t])
+            sync_shared_device()
+            self._send_json(200, {"granted": sorted(GRANTED_TEAM_IDS)})
+            return
+        if self.path.startswith("/_test/refusal-code?"):
+            KEYS_REFUSAL["code"] = self.path.partition("value=")[2]
+            self._send_json(200, {"code": KEYS_REFUSAL["code"]})
+            return
+        if self.path == "/_test/granted":
+            self._send_json(200, {"granted": sorted(GRANTED_TEAM_IDS)})
+            return
         if self.path == "/_test/clear-grants":
             # The device keeps its approval; the teams that approval named are forgotten, as for a
             # computer approved earlier for other teams only.
             GRANTED_TEAM_IDS.clear()
+            DEVICE_GRANTS.clear()
             sync_shared_device()
             self._send_json(200, {"granted": 0})
             return
@@ -1396,7 +1413,13 @@ class Handler(BaseHTTPRequestHandler):
                 ESCROW["registrations"] += 1
                 # The home team(s) sent with this approval are granted by the approval itself,
                 # same as any real device's team_grants at creation.
+                _sk = last.get("device_sign_key") or ""
+                _kept = DEVICE_GRANTS.get(_sk, set())
+                GRANTED_TEAM_IDS.clear()
+                GRANTED_TEAM_IDS.update(_kept)
                 GRANTED_TEAM_IDS.update(last.get("team_ids") or [])
+                DEVICE_GRANTS[_sk] = set(GRANTED_TEAM_IDS)
+                AUTHZ["grants_sign_key"] = _sk
             nonce = "mocknonce" + secrets.token_hex(16)
             AUTHZ["nonces"][nonce] = time.time() + 60
             answer = {"device_id": AUTHZ["device_id"], "nonce": nonce}

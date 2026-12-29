@@ -2003,7 +2003,7 @@ account_after_connect() {
   lacks "$output" "The team key came from the server's escrow."
   run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
   [ "$status" -eq 0 ]
-  has "$output" "asking for an approval that names it" || has "$output" "Asking for an approval that names it"
+  has "$output" "Asking for one more approval, for this team."
   has "$output" "Unlocked 'pulled-team'"
   [ "$(device_state | jq -r '.codes')" = "$((codes_before + 2))" ]
   [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$tid\"]" ]
@@ -2047,7 +2047,7 @@ keyed_server_and_new_computer() {
   curl -sS "$ENDPOINT/_test/clear-grants" >/dev/null
   codes_before="$(device_state | jq -r '.codes')"
   run bash "$SCRIPTS/remote.sh" pull --e2ee --endpoint "$ENDPOINT" pulled-team
-  lacks "$output" "Asking for an approval that names it"
+  lacks "$output" "Asking for one more approval"
   [ "$(device_state | jq -r '.codes')" = "$codes_before" ]
 }
 
@@ -2091,4 +2091,60 @@ keyed_server_and_new_computer() {
   lacks "$output" "awaiting_unlock"
   lacks "$output" "run remote.sh unlock"
   has "$output" "state starting"
+}
+
+@test "escrow-install: the one more approval keeps the device and the other teams this computer reads, and names them again" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  # two other teams this computer already reads at this server, granted to its device
+  local other
+  for other in teamA teamB; do
+    mkdir -p "$AGMSG_SYNC_CONNECTION_DIR/teams/$other"
+    printf '{"name":"%s","members":[],"remote_binding":{"endpoint":"%s","remote_team_id":"id-%s","disconnected_at":null,"cipher_profile":"age-v1"}}' \
+      "$other" "$ENDPOINT" "$other" > "$AGMSG_SYNC_CONNECTION_DIR/teams/$other/config.json"
+  done
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  curl -sS "$ENDPOINT/_test/grant?ids=id-teamA,id-teamB" >/dev/null
+  local key_before
+  key_before="$(device_state | jq -r '.last_code_body.device_sign_key')"
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  # same device keys as the first approval: the server keeps the device row and the grants it holds
+  [ "$(device_state | jq -r '.last_code_body.device_sign_key')" = "$key_before" ]
+  # the approval names the asked team first, then the two it already reads
+  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$tid\",\"id-teamA\",\"id-teamB\"]" ]
+  [ "$(curl -sS "$ENDPOINT/_test/granted" | jq -c '.granted')" = "[\"$tid\",\"id-teamA\",\"id-teamB\"]" ]
+  stop_engine pulled-team
+}
+
+@test "escrow-install: a key refused with another error code than not_found never opens an approval page" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  local codes_after_pull
+  codes_after_pull="$(device_state | jq -r '.codes')"
+  curl -sS "$ENDPOINT/_test/refusal-code?value=team_not_found_here" >/dev/null
+  # the answer's code contains the letters but is not the exact code
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -ne 0 ]
+  lacks "$output" "Asking for one more approval"
+  [ "$(device_state | jq -r '.codes')" = "$codes_after_pull" ]
+}
+
+@test "escrow-install: a team that keeps its own key is never asked for an approval" {
+  skip_if_no_age
+  keyed_server_and_new_computer
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  local codes_after_pull cfg
+  cfg="$(find "$TEST_SKILL_DIR" "$AGMSG_SYNC_CONNECTION_DIR" -path '*teams/pulled-team/config.json' 2>/dev/null | head -1)"
+  [ -f "$cfg" ]
+  jq '.remote_binding.team_mode="own"' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  codes_after_pull="$(device_state | jq -r '.codes')"
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -ne 0 ]
+  lacks "$output" "Asking for one more approval"
+  [ "$(device_state | jq -r '.codes')" = "$codes_after_pull" ]
 }

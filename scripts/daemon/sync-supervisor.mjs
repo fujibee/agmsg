@@ -1189,15 +1189,19 @@ export function createSyncSupervisor({
       if (rejoinMarks(root, team) === entry.removed.marks) { persist(entry); return; }
       entry.removed = null; entry.failures = 0;
     }
+    let pendingSeen = null;
     if (entry.state === "awaiting_unlock") {
       // A key install records a restart request (as it does for an engine team); a newer one than
       // the last seen ends the wait now instead of at the next timer.
       const requestedAt = mtimeOf(supervisorRestartPath(installRoot, team));
+      // Taken as seen only once the retry can run (after the tick throttle below), so a request that
+      // arrives inside the throttle is kept for the next poll.
       const requested = requestedAt !== null && entry.restartSeen !== requestedAt;
-      if (requested) entry.restartSeen = requestedAt;
+      if (requested) pendingSeen = requestedAt;
       if (!requested && mtimeOf(join(root, "teams", team, "config.json")) === entry.configMtime && t - (entry.lastStartAt ?? 0) < L.UNLOCK_RETRY_MS) { persist(entry); return; }
     }
     if (entry.lastStartAt !== null && t - entry.lastStartAt < (limits.FETCH_TICK_MS ?? fetchIntervalMs(installRoot))) { persist(entry); return; }
+    if (pendingSeen !== null) entry.restartSeen = pendingSeen;
     let fd;
     try {
       mkdirSync(runDir, { recursive: true, mode: 0o700 });
