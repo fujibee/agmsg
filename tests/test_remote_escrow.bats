@@ -2480,7 +2480,9 @@ SEQUENCES
 }
 
 @test "known full pull: an old computer must apply a fetched key change before sending" {
-  # Full pull advances past a change without activating it; the separate activation fix enables this case.
+  # With no message history, a repeated pull is allowed and can leave a
+  # held-key-readable change sealed. This also occurs on the product base;
+  # the separate activation fix enables this case.
   [ "${AGMSG_TEST_KNOWN_FULL_PULL:-0}" = 1 ] || skip "known: full pull can advance past an unapplied key change"
   skip_if_no_age
   waiting_key_keeps_new_mail approval full-pull
