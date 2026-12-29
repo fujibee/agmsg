@@ -476,8 +476,10 @@ Reads:
   client updates or the reads before it are covered. No message is lost by it.
 - Bound and cost are for a stable state, with no new reads arriving during
   the traversal: at most 1,000 exact items plus one frontier per member, which
-  may take two pages at the largest `page_limit`. That is less than a changed
-  cycle on the same client against a server without the feature.
+  may take two pages at the largest `page_limit`. On a measured 30,000-message
+  store with long-lived holes that is less than a changed cycle on the same
+  client against a server without the feature (nine pages there); a client
+  with sparse v1 state can cost less without the feature.
 - The selection is made per request from the state at that moment. The client
   sends nothing that pins a snapshot, so reads that arrive between two pages
   can add exact items to the same traversal beyond the bound, or move an item

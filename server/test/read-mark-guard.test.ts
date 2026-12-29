@@ -32,7 +32,7 @@ describeDatabase("read-mark guard on the read-state commit", () => {
     });
   const frontier = async (member: string) =>
     (await pool.query<{ server_seq: string }>(
-      "SELECT server_seq::text FROM read_frontiers WHERE team_id=$1 AND member_id=$2", [teamId, member],
+      "SELECT hi::text AS server_seq FROM read_ranges WHERE team_id=$1 AND member_id=$2 AND lo=0", [teamId, member],
     )).rows[0]?.server_seq ?? null;
 
   beforeAll(async () => {
@@ -73,6 +73,7 @@ describeDatabase("read-mark guard on the read-state commit", () => {
   beforeEach(async () => {
     await pool.query("DELETE FROM read_frontiers WHERE team_id=$1", [teamId]);
     await pool.query("DELETE FROM read_exact WHERE team_id=$1", [teamId]);
+    await pool.query("DELETE FROM read_ranges WHERE team_id=$1", [teamId]);
     await pool.query("DELETE FROM guard_calls");
   });
 
@@ -98,7 +99,7 @@ describeDatabase("read-mark guard on the read-state commit", () => {
   it("applies a mark whose counter is current, and treats a missing counter as the function decides", async () => {
     expect((await sync(guardedApp, guarded(), marks(5))).statusCode).toBe(200);
     expect(await frontier(stale)).toBe("20");
-    await pool.query("DELETE FROM read_frontiers WHERE team_id=$1", [teamId]);
+    await pool.query("DELETE FROM read_ranges WHERE team_id=$1", [teamId]);
     await sync(guardedApp, guarded(), marks(undefined));
     expect(await frontier(stale)).toBeNull();
   });
@@ -109,11 +110,34 @@ describeDatabase("read-mark guard on the read-state commit", () => {
       { member_id: fresh, server_seq: "10", exact_wire_ids: [], holder_counter: 9 },
     ]);
     expect(response.statusCode).toBe(200);
-    expect((await pool.query("SELECT 1 FROM read_exact WHERE team_id=$1", [teamId])).rowCount).toBe(0);
+    expect((await pool.query("SELECT 1 FROM read_ranges WHERE team_id=$1 AND member_id=$2", [teamId, stale])).rowCount).toBe(0);
     expect(await frontier(fresh)).toBe("10");
     // The same marks from a fresh holder still fail as they always did.
     const plain = await sync(plainApp, headers, [{ member_id: stale, server_seq: "999", exact_wire_ids: [], holder_counter: 1 }]);
     expect(plain.statusCode).toBe(400);
+  });
+
+  it("on /v1/read-state/ranges drops the stale member's update whole and does not list it as deferred", async () => {
+    const response = await guardedApp.inject({
+      method: "POST",
+      url: "/v1/read-state/ranges",
+      headers: guarded(),
+      payload: {
+        updates: [
+          { member_id: fresh, ranges: [["0", "10"]], holder_counter: 9 },
+          { member_id: stale, ranges: [["0", "20"], ["999", "999"]], holder_counter: 3 },
+        ],
+        page_after: null,
+        page_limit: 100,
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().deferred).toEqual([]);
+    expect(await frontier(fresh)).toBe("10");
+    expect(await frontier(stale)).toBeNull();
+    const calls = await pool.query<{ members: string[] }>("SELECT members::text[] FROM guard_calls");
+    expect(calls.rows).toHaveLength(1);
+    expect(calls.rows[0]!.members).toEqual([fresh, stale].sort());
   });
 
   it("a member named twice is refused by the protocol before the guard is asked", async () => {
@@ -134,10 +158,11 @@ describeDatabase("read-mark guard on the read-state commit", () => {
       { member_id: stale, server_seq: "20", exact_wire_ids: [], holder_counter: 1 },
     ]);
     expect(second.statusCode).toBe(200);
-    expect((await pool.query("SELECT server_seq::text FROM read_frontiers WHERE team_id=$1 AND member_id=$2", [other, stale])).rows[0]?.server_seq).toBe("20");
+    expect((await pool.query("SELECT hi::text AS server_seq FROM read_ranges WHERE team_id=$1 AND member_id=$2 AND lo=0", [other, stale])).rows[0]?.server_seq).toBe("20");
     await sync(guardedApp, guarded(), [{ member_id: stale, server_seq: "20", exact_wire_ids: [], holder_counter: 1 }]);
     expect(await frontier(stale)).toBeNull();
     await pool.query("DELETE FROM read_frontiers WHERE team_id=$1", [other]);
+    await pool.query("DELETE FROM read_ranges WHERE team_id=$1", [other]);
   });
 
   it("refuses at boot a configured function that does not exist, and accepts the real one", async () => {
@@ -150,7 +175,7 @@ describeDatabase("read-mark guard on the read-state commit", () => {
     await sync(guardedApp, headers, marks(1));
     expect(await frontier(stale)).toBe("20");
     expect((await pool.query("SELECT 1 FROM guard_calls")).rowCount).toBe(0);
-    await pool.query("DELETE FROM read_frontiers WHERE team_id=$1", [teamId]);
+    await pool.query("DELETE FROM read_ranges WHERE team_id=$1", [teamId]);
     await sync(plainApp, guarded(), marks(1));
     expect(await frontier(stale)).toBe("20");
     expect((await pool.query("SELECT 1 FROM guard_calls")).rowCount).toBe(0);

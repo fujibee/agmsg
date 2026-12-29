@@ -16,7 +16,7 @@ export type AuthClass = "none" | "open" | "device-flow" | "bearer" | "owner";
 
 const DATA = [
   "GET /v1/capabilities", "GET /v1/members", "GET /v1/messages", "POST /v1/messages",
-  "POST /v1/read-state/sync", "POST /v1/roster-snapshot", "GET /v1/roster-snapshot",
+  "POST /v1/read-state/sync", "POST /v1/read-state/ranges", "POST /v1/roster-snapshot", "GET /v1/roster-snapshot",
   "POST /v1/connect", "GET /v1/teams", "GET /v1/teams/:teamId", "GET /v1/teams/:teamId/messages",
 ];
 
