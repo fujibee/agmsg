@@ -9,11 +9,11 @@
 // that agmsgd (pid, start time), so a new agmsgd can end only the engine its own previous
 // run started, and never an engine that is not its own.
 
-import { linkSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 export const EXIT_SYNC_HELD = 14;
 const TAKEOVER_STALE_MS = 30_000;
@@ -112,6 +112,27 @@ export function liveHolder(record, team, { isAlive = defaultIsAlive, cmdlineOf =
   return isAlive(record.pid) && isEngineCommand(cmdlineOf(record.pid), team);
 }
 
+// Files a contender moved aside while replacing a lock (<lock>.reap.*). Looked at right after a
+// start has published its own lock, so that either the one who moved a lock aside or the one who
+// published sees the other. A record whose engine is gone is deleted. A record whose engine is
+// alive was moved aside by a contender that could not put it back: this start gives its own lock
+// up again, puts that one back (link never overwrites) and answers with that engine as holder.
+// No work has been started yet, so no running engine stops. A file that cannot be read is left.
+function settleAsideLocks({ runDir, path, token, team, isAlive, cmdlineOf, restoreLink }) {
+  let names = [];
+  try { names = readdirSync(runDir).filter((n) => n.startsWith(`${basename(path)}.reap.`)); } catch { return null; }
+  for (const name of names) {
+    const file = `${runDir}/${name}`;
+    const kept = readRecord(file);
+    if (!kept) continue;
+    if (!liveHolder(kept, team, { isAlive, cmdlineOf })) { try { unlinkSync(file); } catch { /* gone */ } continue; }
+    if (readRecord(path)?.token === token) { try { unlinkSync(path); } catch { /* gone */ } }
+    try { restoreLink(file, path); try { unlinkSync(file); } catch { /* gone */ } } catch { /* the path is taken, or it failed: the file stays for the next start */ }
+    return kept;
+  }
+  return null;
+}
+
 // Takes the lock or says who holds it. A record whose engine is gone (killed, a crash, a
 // hard kill with no cleanup) is stale and is replaced; two contenders replacing it at once
 // are serialised by a short-lived directory, so only one of them wins.
@@ -134,7 +155,11 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
     finally { try { unlinkSync(staged); } catch { /* gone */ } }
   };
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (publish()) return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
+    if (publish()) {
+      const kept = settleAsideLocks({ runDir, path, token, team, isAlive, cmdlineOf, restoreLink });
+      if (kept) return { held: false, holder: kept };
+      return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
+    }
     const record = readRecord(path);
     // What an unreadable file looked like when it was judged, so that only that same file is replaced.
     let unreadable = null;
@@ -198,20 +223,23 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
           // failure (a scanner holding the file on Windows, a full disk) is tried again a few
           // times within a second; if it still fails the file stays aside, because it may be a
           // live engine's record, and this start ends as busy instead of publishing over it.
+          let exists = false;
           if (!judged) {
             let restored = false;
             let lastError = null;
             for (let tries = 0; tries < 5 && !restored; tries += 1) {
               try { restoreLink(aside, path); restored = true; }
               catch (error) {
-                if (error?.code === "EEXIST") { restored = true; break; }
+                if (error?.code === "EEXIST" || error?.code === "ENOENT") { restored = true; exists = error.code === "EEXIST"; break; }
                 lastError = error;
                 sleepMs(150);
               }
             }
             if (!restored) return { held: false, holder: null, busy: true, kept: aside, reason: lastError?.code ?? "unknown" };
           }
-          try { unlinkSync(aside); } catch { /* gone */ }
+          // The path was taken again while a live lock was aside: leave that file for the one who
+          // published to find when it looks after its own publish.
+          if (!(exists && taken && liveHolder(taken, team, { isAlive, cmdlineOf }))) { try { unlinkSync(aside); } catch { /* gone */ } }
         }
       }
     } finally {

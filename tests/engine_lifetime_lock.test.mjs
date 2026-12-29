@@ -6,7 +6,7 @@ import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, read
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { acquireEngineLock, engineLockPath, readEngineLock } from '../scripts/internal/engine-lock.mjs';
+import { acquireEngineLock, engineLockPath, readEngineLock, releaseEngineLock } from '../scripts/internal/engine-lock.mjs';
 import { createSyncSupervisor } from '../scripts/daemon/sync-supervisor.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -297,10 +297,9 @@ test('replacing a stale record: a stall after the last check does not delete the
   assert.deepEqual(readdirSync(runDir).filter((n) => n.includes('.reap.')), [], 'nothing is left aside');
 });
 
-// The gap that remains, stated by a test: while the second contender's lock is aside, a third can
-// publish, and then the second's lock cannot go back. Nothing is left behind and the third's lock
-// stays; the second's engine is the one that is no longer recorded.
-test('replacing a stale record: a lock published while another is aside stays, and nothing is left aside', (t) => {
+// While a lock is aside a third contender can publish. It looks for files moved aside right after
+// its own publish, finds a live engine's record, gives its own lock up and puts that one back.
+test('replacing a stale record: a contender that publishes while a live lock is aside puts that lock back and does not hold', (t) => {
   const runDir = runDirIn(t);
   mkdirSync(runDir, { recursive: true });
   writeFileSync(engineLockPath(runDir, 'alpha'), `${JSON.stringify({ pid: 99, token: 'old', team: 'alpha' })}\n`);
@@ -312,8 +311,9 @@ test('replacing a stale record: a lock published while another is aside stays, a
     afterCheck: () => { if (!b) b = acquireEngineLock({ runDir, team: 'alpha', pid: 300, isAlive: alive(live), cmdlineOf: engineCmd('alpha'), now: () => Date.now() + 3_600_000 }); },
     afterMove: () => { if (!c) c = acquireEngineLock({ runDir, team: 'alpha', pid: 400, isAlive: alive(live), cmdlineOf: engineCmd('alpha') }); },
   });
-  assert.equal(c.held, true);
-  assert.equal(readEngineLock(runDir, 'alpha').pid, 400);
+  assert.equal(c.held, false, 'the third contender gave its lock up');
+  assert.equal(c.holder.pid, 300);
+  assert.equal(readEngineLock(runDir, 'alpha').pid, 300, 'the live engine is recorded again');
   assert.deepEqual(readdirSync(runDir).filter((n) => n.includes('.reap.') || n.endsWith('.takeover')), []);
 });
 
@@ -349,6 +349,65 @@ for (const [label, failures, restored] of [['keeps it aside and ends busy when t
     }
   });
 }
+
+// A put-back that kept failing left a live engine's record aside and the path empty. The next
+// start publishes, finds the file, gives its own lock up and puts the record back.
+test('a record kept aside for a live engine: the next start puts it back and answers held by that engine', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  const kept = { format: 1, team: 'alpha', pid: 300, token: 'kept', host: 'h', command: 'remote-sync.mjs run --team alpha' };
+  writeFileSync(`${engineLockPath(runDir, 'alpha')}.reap.200.zz`, `${JSON.stringify(kept)}\n`);
+  const next = acquireEngineLock({ runDir, team: 'alpha', pid: 500, isAlive: alive(new Set([300, 500])), cmdlineOf: engineCmd('alpha') });
+  assert.equal(next.held, false);
+  assert.equal(next.holder.pid, 300);
+  assert.equal(readEngineLock(runDir, 'alpha').token, 'kept');
+  assert.deepEqual(readdirSync(runDir).filter((n) => n.includes('.reap.')), []);
+});
+
+test('a record kept aside for an engine that is gone: the next start holds and the file is deleted', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(`${engineLockPath(runDir, 'alpha')}.reap.200.zz`, `${JSON.stringify({ format: 1, team: 'alpha', pid: 300, token: 'kept' })}\n`);
+  const next = acquireEngineLock({ runDir, team: 'alpha', pid: 500, isAlive: alive(new Set([500])), cmdlineOf: engineCmd('alpha') });
+  assert.equal(next.held, true);
+  assert.deepEqual(readdirSync(runDir).filter((n) => n.includes('.reap.')), []);
+});
+
+test('a file kept aside that cannot be read is left alone', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  const f = `${engineLockPath(runDir, 'alpha')}.reap.200.zz`;
+  writeFileSync(f, Buffer.alloc(40));
+  const next = acquireEngineLock({ runDir, team: 'alpha', pid: 500, isAlive: alive(new Set([500])), cmdlineOf: engineCmd('alpha') });
+  assert.equal(next.held, true);
+  assert.equal(existsSync(f), true);
+});
+
+// The put-back in that step can fail as well: the file stays and the next start looks again.
+test('a record kept aside for a live engine: when putting it back fails, the file stays and the start is busy', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  const f = `${engineLockPath(runDir, 'alpha')}.reap.200.zz`;
+  writeFileSync(f, `${JSON.stringify({ format: 1, team: 'alpha', pid: 300, token: 'kept', command: 'remote-sync.mjs run --team alpha' })}\n`);
+  const next = acquireEngineLock({ runDir, team: 'alpha', pid: 500, isAlive: alive(new Set([300, 500])), cmdlineOf: engineCmd('alpha'), restoreLink: () => { throw Object.assign(new Error('x'), { code: 'EIO' }); } });
+  assert.equal(next.held, false);
+  assert.equal(existsSync(f), true);
+});
+
+// The live engine releases its lock while its record is aside: it finds nothing at the path and
+// deletes nothing; the record put back afterwards names an engine that has stopped, and the next
+// start replaces it as it would any dead one.
+test('a live engine that releases while its record is aside: the record put back is replaced as a dead one', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  const f = `${engineLockPath(runDir, 'alpha')}.reap.200.zz`;
+  const kept = { format: 1, team: 'alpha', pid: 300, token: 'kept', command: 'remote-sync.mjs run --team alpha' };
+  writeFileSync(f, `${JSON.stringify(kept)}\n`);
+  releaseEngineLock({ runDir, team: 'alpha', token: 'kept' });
+  assert.equal(existsSync(f), true, 'release looked at the path only');
+  const live = new Set([500]);
+  assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 500, isAlive: alive(live), cmdlineOf: engineCmd('alpha') }).held, true);
+});
 
 test('replacing a stale record: a contender that read it before another replaced it leaves the new lock alone', (t) => {
   const runDir = runDirIn(t);
