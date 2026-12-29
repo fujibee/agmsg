@@ -567,17 +567,32 @@ function keyWaitLine(team, scriptsRoot, route) {
 async function recordKeyWait(team, route, scriptsRoot, dependencies = {}) {
   const previous = await (dependencies.readKeyWaitCall ?? readKeyWait)(team);
   const alreadySaid = previous?.key_route === route && previous?.notice_said === true;
+  let heldEpoch = Number.isSafeInteger(previous?.held_epoch) && previous.held_epoch >= 0
+    ? previous.held_epoch : null;
+  if (heldEpoch === null) {
+    try { heldEpoch = await (dependencies.waitHeldEpochCall ?? heldKeyEpochForNotice)(team, true); }
+    catch { /* An unreadable baseline cannot prove a later key advance. */ }
+  }
+  if (!Number.isSafeInteger(heldEpoch) || heldEpoch < 0) heldEpoch = null;
   await (dependencies.recordRefusalCall ?? recordRefusal)(team, {
     status: null, code: route === "approval" ? "key-approval-required" : KEY_IMPORT_REQUIRED,
-    key_route: route, notice_said: true, at: (dependencies.nowCall ?? (() => new Date().toISOString()))(),
+    key_route: route, held_epoch: heldEpoch, notice_said: true,
+    at: (dependencies.nowCall ?? (() => new Date().toISOString()))(),
     ...(dependencies.endpoint ? { endpoint_host: hostOf(dependencies.endpoint) } : {}),
   });
   if (!alreadySaid) await (dependencies.keyWaitLogCall ?? logKeyWait)(team, keyWaitLine(team, scriptsRoot, route));
 }
 
-async function clearKeyWait(team) {
+async function clearKeyWait(team, dependencies = {}) {
   const fact = await readKeyWait(team);
   if (!fact) return;
+  // A successful load/reprocess with the old key is not a key acquisition.
+  // Older markers without a baseline stay until there is evidence to replace them.
+  if (!Number.isSafeInteger(fact.held_epoch) || fact.held_epoch < 0) return;
+  let heldEpoch;
+  try { heldEpoch = await (dependencies.confirmedHeldEpochCall ?? heldKeyEpochForNotice)(team, false); }
+  catch { return; }
+  if (!Number.isSafeInteger(heldEpoch) || heldEpoch <= fact.held_epoch) return;
   try {
     await rm(refusalPath(team), { force: true });
     if (fact.notice_said) await logKeyWait(team,
@@ -1507,6 +1522,41 @@ export async function heldAgeState(team) {
   const initial = heldRevision === 0 && config.remote_key.epochs.length === 1
     ? initialAgeSnapshot(config, team) : null;
   return { epoch: heldRevision + 1, snapshot_sha256: initial ? ageSnapshotDigest(initial) : null, source: "keys" };
+}
+
+// Notice resolution needs the actual private identity, not just the public
+// freshness counter. It never changes the authority used to seal or publish.
+async function heldKeyEpochForNotice(team, allowUnconfigured) {
+  let stored;
+  try { stored = await readStoredSyncConfig(team); }
+  catch (error) {
+    if (!allowUnconfigured || error?.code !== "ENOENT") throw error;
+    let local;
+    try { local = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+      await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false))); }
+    catch (missing) { if (missing?.code === "ENOENT") return 0; throw missing; }
+    if (!local.remote_key?.current && (!local.remote_key?.epochs || local.remote_key.epochs.length === 0)) return 0;
+    return (await heldAgeState(team)).epoch;
+  }
+  validateAgeConfiguration(stored);
+  await validateRetainedAgeCheckpoint(stored);
+  const latest = ageSnapshotChain(stored.age_v1).at(-1);
+  let heldEpoch = 0;
+  for (const epoch of latest.history) {
+    const path = stored.age_v1.identity_files?.[epoch.key_id];
+    if (!path) continue;
+    const present = await lstat(path).catch(error => { if (error?.code === "ENOENT") return null; throw error; });
+    if (!present) continue;
+    let identity;
+    try { identity = readNativeAgeIdentity(path); }
+    catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+    if (!epoch.recipients.includes(identity.recipient)) throw new Error("held key does not match its confirmed recipient");
+    heldEpoch = Math.max(heldEpoch, Number(epoch.epoch_revision) + 1);
+  }
+  if (!allowUnconfigured && heldEpoch !== Number(latest.epoch_revision) + 1) {
+    throw new Error("this computer does not hold the latest confirmed key");
+  }
+  return heldEpoch;
 }
 
 export async function exportAgeSnapshot(args) {
@@ -5325,7 +5375,7 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
   for (let attempt = 1; ; attempt += 1) {
     try {
       const loaded = await load(team);
-      await clearKeyWait(team);
+      await clearKeyWait(team, dependencies);
       return loaded;
     } catch (error) {
       if (error?.code !== KEY_IMPORT_REQUIRED) throw error;
@@ -5448,7 +5498,7 @@ export async function runLoop(config, options, dependencies = {}) {
       const cycleBeganMs = clockMsCall();
       const result = await cycleCall(config,
         { pushLimit, pullLimit, idleCheckpoint, watchPaths, skips }, dependencies);
-      if (keyWaitRoute !== null) await clearKeyWait(config.local_team);
+      if (keyWaitRoute !== null) await clearKeyWait(config.local_team, dependencies);
       consecutiveFailures = 0;
       keyFetchAttempts = 0;
       keyWaitRoute = null;
@@ -5556,7 +5606,7 @@ export async function runLoop(config, options, dependencies = {}) {
             escrowEpochsSeen = config.age_v1_runtime_history?.length ?? 0;
             keyFetchAttempts = 0;
             keyWaitRoute = null;
-            await clearKeyWait(config.local_team);
+            await clearKeyWait(config.local_team, dependencies);
           } catch (reloadError) {
             process.stderr.write(`agmsg: the new team key was installed but could not be loaded (${reloadError.message}); queued messages are kept. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
           }
@@ -7698,7 +7748,11 @@ async function main() {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
-  if (command === "held-age-state") { process.stdout.write(`${canonicalJson(await heldAgeState(args.team))}\n`); return; }
+  if (command === "held-age-state") {
+    const state = args["for-key-wait"] === undefined ? await heldAgeState(args.team)
+      : { epoch: await heldKeyEpochForNotice(requireName(args.team, "team"), true) };
+    process.stdout.write(`${canonicalJson(state)}\n`); return;
+  }
   if (command === "export-age-snapshot") { await exportAgeSnapshot(args); return; }
   if (command === "export-age-chain") { await exportAgeChain(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
@@ -7755,8 +7809,8 @@ async function main() {
     if (args.scope !== undefined && args.scope !== "malformed") {
       throw new Error("scope must be 'malformed' when given");
     }
-    await reprocessCycle(config, limit, {}, args.scope ?? "");
-    await clearKeyWait(team);
+    const result = await reprocessCycle(config, limit, {}, args.scope ?? "");
+    if (!args.scope && result.blocking_remaining === false) await clearKeyWait(team);
     return;
   }
   if (command === "unlock-catch-up") {

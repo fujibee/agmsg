@@ -97,9 +97,10 @@ async function fixture(t, mode = "own", options = {}) {
   await mkdir(join(root, "run", "remote-credentials", "t", "keys"), { recursive: true });
   await copyFile(device.age_identity_file, join(root, "run", "remote-credentials", "t", "keys", "fixture-key.key"));
   await writeFile(join(root, "teams", "t", "config.json"), JSON.stringify(config));
+  await writeFile(join(root, "config.json"), JSON.stringify({ storage: "sqlite" }));
   await writeFile(join(root, "run", "sync-mode"), "standalone\n");
   const env = { ...process.env, AGMSG_SYNC_CONNECTION_DIR: root, SKILL_DIR: root,
-    AGMSG_STORAGE_PATH: join(root, "db"), AGMSG_INSTALL_DIR: root, AGMSG_KEY_FILE: "",
+    AGMSG_STORAGE_PATH: join(root, "db"), AGMSG_CONFIG: join(root, "config.json"), AGMSG_INSTALL_DIR: root, AGMSG_KEY_FILE: "",
     AGMSG_SELF_NAME: "off", AGMSG_DUET_IN_ACTION: "1", AGMSG_TEST_REAPPROVE_NO_ENGINE: "1" };
   const run = async (...args) => {
     try { const result = await exec("bash", [join(scripts, "remote.sh"), ...args], { env, timeout: 20000 }); return { code: 0, ...result }; }
@@ -421,4 +422,58 @@ test("deleting a team's run records removes its unfinished first-key permission"
   await writeFile(pending, `escrow-pending-v1\n${f.origin}\n${f.origin}\nall\n`, { mode: 0o600 });
   await exec("bash", ["-c", 'source "$1/lib/team-delete.sh"; _agmsg_team_delete_all_names() { :; }; agmsg_team_delete_run_records t "$SKILL_DIR/teams/t" "$SKILL_DIR/teams/t/config.json"', "fixture", scripts], { env: f.env, timeout: 20000 });
   await assert.rejects(access(pending));
+});
+
+for (const route of ["approval", "checking"]) test(`zero or blocked reprocess keeps the ${route} wait until a newer key is really held`, async t => {
+  const f = await fixture(t, "default");
+  await f.advance(1);
+  const marker = join(f.root, "run", "remote-sync.t.refusal.json");
+  const log = join(f.root, "run", "remote-sync.t.log");
+  const fact = { status: null, code: route === "approval" ? "key-approval-required" : "key-import-required",
+    key_route: route, held_epoch: 1, notice_said: true, at: new Date().toISOString() };
+  const reprocess = async (scope) => exec("bash", [join(scripts, "remote-sync.sh"), "reprocess", "--team", "t",
+    ...(scope ? ["--scope", scope] : [])], { env: f.env, timeout: 20000 });
+  const endCount = async () => ((await readFile(log, "utf8").catch(() => "")).match(/now holds the newer key/gu) ?? []).length;
+  await writeFile(marker, JSON.stringify(fact));
+  for (const scope of ["", "malformed"]) {
+    const result = await reprocess(scope);
+    assert.match(result.stdout, /"imported_count":0/u);
+    assert.equal(JSON.parse(await readFile(marker, "utf8")).held_epoch, 1);
+    assert.equal(await endCount(), 0);
+  }
+  // A real retained row remains blocked after reprocess; success is not resolution.
+  const db = (await exec("bash", ["-c", 'source "$1/lib/storage.sh"; agmsg_db_path t', "_", scripts], { env: f.env })).stdout.trim();
+  const blockedSql = `INSERT INTO sync_quarantine
+    (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,server_seq,wire_id,
+     server_received_at,envelope_v,cipher,key_id,blob,status,policy_revision,local_security_revision,reason)
+    SELECT local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,'3',
+     '550e8400-e29b-41d4-a716-446655440003','2026-12-29T00:00:00.000000Z',1,'fixture-future-cipher',NULL,'',
+     'unsupported_cipher','0','0','fixture' FROM sync_bindings WHERE local_team='t' LIMIT 1;`;
+  await exec("sqlite3", [db, blockedSql], { env: f.env });
+  const blocked = await reprocess("");
+  assert.match(blocked.stdout, /"blocking_remaining":true/u);
+  assert.equal(JSON.parse(await readFile(marker, "utf8")).held_epoch, 1);
+  assert.equal(await endCount(), 0);
+  await exec("sqlite3", [db, "DELETE FROM sync_quarantine WHERE wire_id='550e8400-e29b-41d4-a716-446655440003';"], { env: f.env });
+  const legacy = { ...fact }; delete legacy.held_epoch;
+  await writeFile(marker, JSON.stringify(legacy));
+  await reprocess("");
+  assert.equal(JSON.parse(await readFile(marker, "utf8")).held_epoch, undefined);
+  assert.equal(await endCount(), 0);
+  await writeFile(marker, JSON.stringify(fact));
+  await f.advance(2);
+  await reprocess("malformed");
+  assert.equal(JSON.parse(await readFile(marker, "utf8")).held_epoch, 1);
+  assert.equal(await endCount(), 0);
+  await exec("sqlite3", [db, blockedSql], { env: f.env });
+  const stillBlocked = await reprocess("");
+  assert.match(stillBlocked.stdout, /"blocking_remaining":true/u);
+  assert.equal(JSON.parse(await readFile(marker, "utf8")).held_epoch, 1);
+  assert.equal(await endCount(), 0);
+  await exec("sqlite3", [db, "DELETE FROM sync_quarantine WHERE wire_id='550e8400-e29b-41d4-a716-446655440003';"], { env: f.env });
+  await reprocess("");
+  await assert.rejects(access(marker), { code: "ENOENT" });
+  assert.equal(await endCount(), 1);
+  await reprocess("");
+  assert.equal(await endCount(), 1);
 });

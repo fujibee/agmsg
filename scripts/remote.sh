@@ -1421,14 +1421,22 @@ _remote_escrow_key_current() { # <team> <cfg> <endpoint> <team-id>
 
 # Public pending-key state, shared with the engine's existing refusal record.
 _remote_key_wait_record() { # <team> <approval|checking|own> [notice-said]
-  local team="$1" route="$2" said="${3:-0}" code=key-import-required doc old
+  local team="$1" route="$2" said="${3:-0}" code=key-import-required doc old held_epoch state
   [ "$route" != approval ] || code=key-approval-required
   old="$(_remote_sync_engine_refusal_current "$team")"
+  held_epoch="$(_remote_device_field "$old" '$.held_epoch')"
+  case "$held_epoch" in ''|null|*[!0-9]*)
+    held_epoch=null
+    if state="$(bash "$SCRIPT_DIR/remote-sync.sh" held-age-state --team "$team" --for-key-wait 1 2>/dev/null)"; then
+      held_epoch="$(_remote_device_field "$state" '$.epoch')"
+      case "$held_epoch" in ''|*[!0-9]*) held_epoch=null ;; esac
+    fi ;;
+  esac
   if [ "$(_remote_device_field "$old" '$.key_route')" = "$route" ] &&
       [ "$(_remote_device_field "$old" '$.notice_said')" = 1 ]; then said=1; fi
   [ "$said" != 1 ] || said=true
   [ "$said" = true ] || said=false
-  doc="$(_remote_sql "SELECT json_object('type','sync_refusal','status',null,'code','$code','key_route','$route','notice_said',json('$said'),'at','$(date -u +%Y-%m-%dT%H:%M:%SZ)');")" || return 1
+  doc="$(_remote_sql "SELECT json_object('type','sync_refusal','status',null,'code','$code','key_route','$route','held_epoch',$held_epoch,'notice_said',json('$said'),'at','$(date -u +%Y-%m-%dT%H:%M:%SZ)');")" || return 1
   agmsg_write_atomic "$(_remote_sync_engine_refusal "$team")" "$doc"
 }
 
@@ -3425,12 +3433,19 @@ cmd_pull() {
     # finishes it. An --e2ee team never takes a key from the server.
     local ask_for_team=1
     [ "$REMOTE_DEVICE_APPROVAL_OPENED_NOW" -eq 0 ] && [ "$e2ee" -eq 0 ] || ask_for_team=0
+    [ "$held_key" -eq 0 ] || ask_for_team=0
     if _REMOTE_ESCROW_NO_KEY_QUIET=1 _remote_escrow_install_asking "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$pulled_id" "$device_origin" "$ask_for_team"; then
       echo "The team key came from the server's escrow."
     else
-      if [ "$held_key" -eq 1 ] && [ "$_REMOTE_ESCROW_NOT_FOUND" -ne 1 ]; then
+      if [ "$held_key" -eq 1 ]; then
+        # A newer escrow entry need not have an effective change record yet.
+        # Only the existing engine barrier may hold mail; pull keeps its key path.
         key_check_unconfirmed=1
-        echo "agmsg: could not check with the server whether team '$team' has a newer key. Your messages are kept. Run the same command again later." >&2
+        if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+          echo "agmsg: the server has a newer key for team '$team'. This computer has to be approved once more to get it. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+        else
+          echo "agmsg: could not check with the server whether team '$team' has a newer key. Your messages are kept. Run the same command again later." >&2
+        fi
       else
         escrow_refused=1
         if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
@@ -3465,6 +3480,9 @@ cmd_pull() {
   local opened_with_key=$((1 - cannot_read))
   [ "$key_check_unconfirmed" -eq 0 ] || opened_with_key=0
   pulled_phrase="$(_remote_count_phrase "$imported" "$pulled_m" "$pulled_r" "$pulled_s" "$opened_with_key")"
+  if [ "$key_check_unconfirmed" -eq 1 ]; then
+    pulled_phrase="$(_remote_count_phrase "$imported" -1 -1 "$pulled_s" 0)"
+  fi
   # The binding is recorded, so the saved copy of the approved address has done
   # its job.
   [ "$device_pulled" -eq 0 ] || rm -f "$(_remote_device_pending_file "$device_origin" "$team")"

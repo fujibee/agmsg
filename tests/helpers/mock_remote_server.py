@@ -786,6 +786,17 @@ class Handler(BaseHTTPRequestHandler):
                 "epoch_count": len(ESCROW["epochs"]),
                 "first_epoch": ESCROW["epochs"][0] if ESCROW["epochs"] else None})
             return
+        if self.path == "/_test/newer-key-then-denied":
+            KEYS_REFUSAL["newer_then_denied_gets"] = 0
+            self._send_json(200, {"ok": True})
+            return
+        if self.path == "/v1/keys/bundle" and "newer_then_denied_gets" in KEYS_REFUSAL:
+            KEYS_REFUSAL["newer_then_denied_gets"] += 1
+            if KEYS_REFUSAL["newer_then_denied_gets"] == 1:
+                self._send_json(200, {"epochs": [1, 2], "snapshot_sha256": "a" * 64})
+            else:
+                self._send_json(404, {"error": {"code": "not_found"}})
+            return
         if self.path == "/v1/keys/bundle" and KEYS_REFUSAL["status"]:
             self._send_json(KEYS_REFUSAL["status"], {"error": {"code": "temporary_failure"}})
             return

@@ -2579,3 +2579,50 @@ empty_pull_two_held_epochs() {
   skip_if_no_age
   empty_pull_two_held_epochs fetch
 }
+
+@test "pull with a held key: a listed newer key and denial without a change record keep mail flowing under the key in force" {
+  skip_if_no_age
+  local tid old_key before_codes db receiver_db wire="" attempt
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  : > "$BATS_TEST_TMPDIR/empty.jsonl"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES,team-mode-header" MOCK_PULL_TEAM_ID="$tid" \
+    MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_PULL_FILE="$BATS_TEST_TMPDIR/empty.jsonl"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote-sync.sh" once --team testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --sync fetch --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  old_key="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  before_codes="$(device_state | jq -r '.codes')"
+  curl -fsS "$ENDPOINT/_test/newer-key-then-denied" >/dev/null
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --sync engine --team-id "$tid" testteam
+  [ "$status" -eq 0 ]
+  has "$output" "the server has a newer key for team 'testteam'"
+  has "$output" "has to be approved once more to get it"
+  has "$output" "escrow-install"
+  lacks "$output" "local but locked"
+  lacks "$output" "messages you send are kept and go out after"
+  lacks "$output" "has a newer key. Your messages are kept"
+  [ "$(device_state | jq -r '.codes')" = "$before_codes" ]
+  run bash "$SCRIPTS/remote.sh" status testteam --json
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r '.engine_state')" = running ]
+  [ "$(printf '%s' "$output" | jq -r '.key_status // null')" = null ]
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json" ]
+  run bash "$SCRIPTS/send.sh" testteam alice alice "no-change-key-in-force"
+  [ "$status" -eq 0 ]
+  db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_db_path testteam' _ "$SCRIPTS")"
+  for attempt in $(seq 1 100); do
+    wire="$(sqlite3 "$db" "SELECT m.wire_id FROM sync_messages m JOIN events e ON m.local_id=e.id WHERE m.local_team='testteam' AND e.body='no-change-key-in-force' AND m.server_seq IS NOT NULL LIMIT 1;")"
+    [ -z "$wire" ] || break
+    sleep 0.1
+  done
+  [ -n "$wire" ]
+  [ "$(curl -fsS "$ENDPOINT/_test/pushed" | jq -r --arg id "$wire" '.messages[] | select(.id==$id) | .envelope.key_id')" = "$old_key" ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote-sync.sh" once --team cloned
+  [ "$status" -eq 0 ]
+  receiver_db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_db_path cloned' _ "$SCRIPTS")"
+  [ "$(sqlite3 "$receiver_db" "SELECT count(*) FROM messages WHERE team='cloned' AND body='no-change-key-in-force';")" = 1 ]
+}
