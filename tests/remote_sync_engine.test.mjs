@@ -237,12 +237,17 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     await writeFile(join(keyDir, `${oldKeyId}.key`), `${identity}\n`, { mode: 0o600 });
     await writeFile(join(keyDir, `${newKeyId}.key`), `${identity}\n`, { mode: 0o600 });
     // A pull has the imported key files before configure persists the chain.
+    const importing = JSON.parse(await readFile(join(teamDir, "config.json"), "utf8"));
+    importing.remote_key.current = importing.remote_key.epochs[0];
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(importing), authorityFileOptions);
     assert.deepEqual(await heldAgeState("demo"), {
       epoch: 2, snapshot_sha256: null, source: "keys",
     });
     await unlink(join(keyDir, `${newKeyId}.key`));
     assert.equal((await heldAgeState("demo")).epoch, 1);
     await writeFile(join(keyDir, `${newKeyId}.key`), `${identity}\n`, { mode: 0o600 });
+    importing.remote_key.current = localEpoch;
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(importing), authorityFileOptions);
     const snapshot = nextLocalAgeSnapshot(rotationConfig, teamConfig, rotation);
     assert.equal(snapshot.epoch_revision, "1");
     assert.equal(snapshot.writer_generation, "1");

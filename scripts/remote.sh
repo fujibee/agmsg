@@ -1376,8 +1376,8 @@ _remote_escrow_error() {
   echo "agmsg: $what (HTTP $status${code:+, $code})." >&2
 }
 
-# The held epoch comes from the confirmed chain, or from the team's current
-# key metadata while an authenticated import is still writing its sync config.
+# The held epoch comes from the confirmed chain, or from the team's key list
+# and identity files while an authenticated import is writing its sync config.
 # This is a refresh counter only: body builders still require a confirmed chain.
 _remote_escrow_local_state() {
   local doc
@@ -3652,6 +3652,13 @@ _remote_cmd_escrow_sync() {
     fi
     # The server has no newer key yet (the other machine publishes it right after
     # its rotation is confirmed), so ask again soon.
+    return 0
+  fi
+  # During an authenticated multi-key import the identity files precede the
+  # confirmed sync configuration. There is no configured chain to publish yet.
+  if [ ! -f "$(_remote_sync_config_file "$team")" ] \
+      && [ "$(_remote_read_config_field "$cfg" '$.remote_key.epochs[1].key_id')" != null ] \
+      && [ -n "$(_remote_read_config_field "$cfg" '$.remote_key.epochs[1].key_id')" ]; then
     return 0
   fi
   # A team that holds its own key (the server was never given epoch 1) has no

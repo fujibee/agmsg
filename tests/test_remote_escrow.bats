@@ -2288,7 +2288,7 @@ waiting_b() {
 }
 
 waiting_key_keeps_new_mail() {
-  local route="$1" tid old_key new_key db id wire before_codes bundle digest key_route attempt before_pushed
+  local route="$1" entry="${2:-engine}" tid old_key new_key db id wire before_codes bundle digest key_route attempt before_pushed
   tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
   : > "$BATS_TEST_TMPDIR/empty.jsonl"
   start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
@@ -2362,7 +2362,26 @@ PYCONFIG
     curl -fsS "$ENDPOINT/_test/clear-grants" >/dev/null
     if [ "$route" = checking ]; then curl -fsS "$ENDPOINT/_test/refusal-code?value=temporary_failure" >/dev/null; fi
   fi
-  run waiting_b remote.sh sync start cloned
+  if [ "$entry" = full-pull ]; then
+    node --input-type=module - "$TEST_SKILL_DIR" "$ENDPOINT" <<'SEQUENCES' >&3
+import { readFile } from 'node:fs/promises';
+const [root, endpoint] = process.argv.slice(2);
+const { openEnvelope } = await import(`${root}/scripts/internal/sync-cipher.mjs`);
+const config = JSON.parse(await readFile(`${root}/db/remote-sync/testteam.json`, 'utf8'));
+const { messages } = await (await fetch(`${endpoint}/_test/pushed`)).json();
+for (const message of messages) {
+  const epoch = config.age_v1.epoch_snapshots.at(-1).history.find(e => e.key_id === message.envelope.key_id);
+  const projection = await openEnvelope({envelope: message.envelope,
+    protocol_version: config.protocol_version, team_id: config.remote_team_id,
+    wire_id: message.id, identity_file: config.age_v1.identity_files[epoch.key_id],
+    expected_recipients: epoch.recipients, max_blob_bytes: 1048576});
+  console.log(JSON.stringify({server_seq: message.server_seq, kind: projection.kind, epoch: projection.epoch}));
+}
+SEQUENCES
+    run waiting_b remote.sh pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  else
+    run waiting_b remote.sh sync start cloned
+  fi
   [ "$status" -eq 0 ]
   key_route=""
   for attempt in $(seq 1 80); do
@@ -2370,8 +2389,15 @@ PYCONFIG
     [ "$key_route" != "$route" ] || break
     sleep 0.1
   done
+  if [ "$entry" = full-pull ] && [ "$key_route" != "$route" ]; then
+    printf 'Full-pull fixture: old=%s new=%s route=%s\n' "$old_key" "$new_key" "$key_route" >&3
+    printf 'This fixture does not advertise roster-snapshot.\n' >&3
+    jq -c 'select(.type=="key_rotated" or .type=="roster_synced") | {type,epoch,server_seq,mutation_id,id}' \
+      "$WAITING_B_ROOT/teams/cloned/roster.jsonl" >&3
+    tail -15 "$WAITING_B_ROOT/run/remote-sync.cloned.log" >&3
+  fi
   [ "$key_route" = "$route" ]
-  if [ "$route" = approval ]; then
+  if [ "$route" = approval ] && [ "$entry" != full-pull ]; then
     run waiting_b remote.sh pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
     [ "$status" -eq 0 ]
     lacks "$output" "fetched and opened"
@@ -2453,6 +2479,13 @@ PYCONFIG
   waiting_key_keeps_new_mail approval
 }
 
+@test "known full pull: an old computer must apply a fetched key change before sending" {
+  # Full pull advances past a change without activating it; the separate activation fix enables this case.
+  [ "${AGMSG_TEST_KNOWN_FULL_PULL:-0}" = 1 ] || skip "known: full pull can advance past an unapplied key change"
+  skip_if_no_age
+  waiting_key_keeps_new_mail approval full-pull
+}
+
 @test "unknown key wait: new mail is held without an old-key seal and arrives exactly once after the server returns" {
   skip_if_no_age
   waiting_key_keeps_new_mail checking
@@ -2500,4 +2533,49 @@ PYCONFIG
   [ "$status" -eq 0 ]
   [ "$(printf '%s' "$output" | jq -r '.engine_state')" = running ]
   stop_engine testteam
+}
+
+empty_pull_two_held_epochs() {
+  local mode="$1" tid attempt
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  : > "$BATS_TEST_TMPDIR/empty.jsonl"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES,team-mode-header" MOCK_TEAM_FEATURES=roster-snapshot MOCK_PULL_TEAM_ID="$tid" \
+    MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_PULL_FILE="$BATS_TEST_TMPDIR/empty.jsonl"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote-sync.sh" once --team testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote-sync.sh" once --team testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote-sync.sh" write-roster-snapshot --team testteam
+  [ "$status" -eq 0 ]
+
+  WAITING_B_ROOT="$BATS_TEST_TMPDIR/old-computer"
+  mkdir "$WAITING_B_ROOT"
+  cp -R "$SCRIPTS" "$WAITING_B_ROOT/scripts"
+  printf '{}\n' > "$WAITING_B_ROOT/config.json"
+  run waiting_b remote.sh pull --endpoint "$ENDPOINT" --sync "$mode" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  lacks "$output" "canonical initial age epoch"
+  lacks "$output" "could not check with the server"
+  lacks "$output" "has to be approved once more"
+  run waiting_b remote-sync.sh held-age-state --team cloned
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r '.epoch')" -eq 2 ]
+  [ "$(printf '%s' "$output" | jq -r '.source')" = chain ]
+}
+
+@test "empty computer pull: two imported epochs cause no initial-epoch or newer-key notice" {
+  skip_if_no_age
+  empty_pull_two_held_epochs engine
+}
+
+@test "empty fetch pull: two imported epochs cause no initial-epoch or newer-key notice" {
+  skip_if_no_age
+  empty_pull_two_held_epochs fetch
 }
