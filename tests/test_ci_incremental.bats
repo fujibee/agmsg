@@ -121,11 +121,35 @@ _base_record() {
   [ "$(_out app_changed)" = true ]
 }
 
+@test "ci-incremental: macOS is on daily, on the release pull request and with the macos label, off on any other pull request" {
+  _detect schedule ""
+  [ "$(_out macos)" = true ]
+  _detect pull_request opened PR_HEAD_REF=release/v9.9.9
+  [ "$(_out macos)" = true ]
+  _detect pull_request opened
+  [ "$(_out macos)" = false ]
+  _detect pull_request opened PR_LABELS=bug,macos
+  [ "$(_out macos)" = true ]
+  grep -qF "Labelled macos" "$LOG"
+  # Only the exact label: a longer name that contains it does not count.
+  _detect pull_request opened PR_LABELS=macos-later
+  [ "$(_out macos)" = false ]
+  _detect push ""
+  [ "$(_out macos)" = false ]
+}
+
 @test "ci-incremental: a new push runs only what changed since the last all-green head" {
   _runs "$B"; _base_record "$A2"
   _detect pull_request synchronize FAKE_RUNS="$FAKE_RUNS" FAKE_ART="$FAKE_ART" FAKE_ZIP="$FAKE_ZIP"
   grep -qF "Incremental run: changes since head $B" "$LOG"
   [ "$(_changed)" = "docs/c.md" ]
+}
+
+@test "ci-incremental: a pull request labelled macos uses the whole diff, not an earlier green head" {
+  _runs "$B"; _base_record "$A2"
+  _detect pull_request synchronize FAKE_RUNS="$FAKE_RUNS" FAKE_ART="$FAKE_ART" FAKE_ZIP="$FAKE_ZIP" PR_LABELS=macos
+  grep -qF "Incremental run not possible (labelled macos)" "$LOG"
+  [ "$(_out macos)" = true ]
 }
 
 @test "ci-incremental: when main moved, the base's changes join the list" {
@@ -200,16 +224,16 @@ _gate() {
   sed -n "$((start + 1)),$((end - 1))p" "$WORKFLOW" | sed 's/^          //' > "$script"
   OUT="$BATS_TEST_TMPDIR/gate-out"
   : > "$OUT"
-  DOCS_ONLY="$1" FULL="$2" MATRIX_OS="$3" GITHUB_OUTPUT="$OUT" bash "$script" >/dev/null
+  DOCS_ONLY="$1" MACOS="$2" MATRIX_OS="$3" GITHUB_OUTPUT="$OUT" bash "$script" >/dev/null
   _out run
 }
 
-@test "ci-incremental: macOS shards run only on a full run; ubuntu shards on any non-docs diff" {
+@test "ci-incremental: macOS shards run only where macOS is on (daily, release, macos label); ubuntu shards on any non-docs diff" {
   [ "$(_gate false false ubuntu-latest)" = true ]
   [ "$(_gate false false macos-latest)" = false ]
   [ "$(_gate false true macos-latest)" = true ]
   [ "$(_gate true true ubuntu-latest)" = false ]
-  # An empty or unexpected "full" (the changes job broke) runs macOS: fail open.
+  # An empty or unexpected "macos" (the changes job broke) runs macOS: fail open.
   [ "$(_gate false '' macos-latest)" = true ]
 }
 
@@ -218,7 +242,7 @@ _gate() {
   shard="$(grep -A4 '^  bats-shard:' "$WORKFLOW" >/dev/null; awk '/^  bats-shard:/{f=1} f && /^    runs-on:/{print; exit}' "$WORKFLOW")"
   win="$(awk '/^  bats-windows:/{f=1} f && /^    runs-on:/{print; exit}' "$WORKFLOW")"
   # The skip goes to ubuntu only on explicit values.
-  grep -Fq "needs.changes.outputs.full == 'false'" <<<"$shard"
+  grep -Fq "needs.changes.outputs.macos == 'false'" <<<"$shard"
   grep -Fq "needs.changes.outputs.docs_only == 'true'" <<<"$shard"
   grep -Fq "|| matrix.os }}" <<<"$shard"
   grep -Fq "contains(needs.changes.outputs.windows_idle_legs, format('|{0}|', matrix.leg))" <<<"$win"
