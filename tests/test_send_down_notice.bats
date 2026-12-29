@@ -60,16 +60,3 @@ teardown() { teardown_test_env; }
   run bash "$SCRIPTS/send.sh" team alice bob "hi"
   [ "$output" = "Sent to bob in team team" ]
 }
-
-# A record the OS zero-filled keeps only its file name. The sender is told no more than that.
-@test "damaged records: the sender is told agmsgd may be down and may not deliver, with no time and no start command" {
-  mkdir -p "$TEST_SKILL_DIR/run/down"
-  local key; key="$(down_notice_key agmsgd.seat team/bob)"
-  printf '\0\0\0\0\0\0\0\0' > "$TEST_SKILL_DIR/run/down/$key.json"
-  printf '\0\0\0\0\0\0\0\0' > "$TEST_SKILL_DIR/run/down/agmsgd.json"
-  run bash "$SCRIPTS/send.sh" team alice bob "hi"
-  [ "$status" -eq 0 ]
-  printf '%s\n' "$output" | grep -qxF "Note: agmsgd may be down: its record is damaged and cannot be read."
-  printf '%s\n' "$output" | grep -qxF "Note: agmsgd may not be delivering to bob: its record is damaged and cannot be read."
-  refute grep -qE "since|Start it" <<<"$output"
-}

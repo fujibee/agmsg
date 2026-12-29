@@ -476,9 +476,9 @@ print('CLEAN' if not bad else repr(bad))
 # A record can hold NUL bytes: a file the OS zero-filled after a hard reset (Windows), one written
 # as UTF-16, or a good record with a NUL tail. The shell drops them and, on bash 4.4 and newer,
 # warns on stderr for every read. The records are read without that noise, and a record that is
-# nothing but NUL bytes lost its content, but not its name: it shows as a damaged record of that
-# component, once at session start, and the component's own clear removes it.
-@test "records with NUL bytes: read silently, the readable ones shown, an all-NUL one shown as damaged by its name" {
+# nothing but NUL bytes (the notice itself is gone until the component reports again) is skipped,
+# not shown as an empty row.
+@test "records with NUL bytes: read silently, the readable ones still shown, an all-NUL one skipped" {
   down_notice_set good down "the engine is down" "bash remote.sh sync start t1"
   python3 - "$DIR" <<'PY'
 import sys
@@ -490,35 +490,15 @@ open(d + '/utf16.json', 'wb').write(rec.replace(b'good', b'utf16').decode().enco
 PY
   down_notice_list >"$BATS_TEST_TMPDIR/list.out" 2>"$BATS_TEST_TMPDIR/list.err"
   [ ! -s "$BATS_TEST_TMPDIR/list.err" ]
-  [ "$(wc -l <"$BATS_TEST_TMPDIR/list.out" | tr -d ' ')" -eq 4 ]
+  [ "$(wc -l <"$BATS_TEST_TMPDIR/list.out" | tr -d ' ')" -eq 3 ]
   refute grep -q "^$(printf '\t')" "$BATS_TEST_TMPDIR/list.out"
-  cut -f1 "$BATS_TEST_TMPDIR/list.out" | sort | tr '\n' ' ' | grep -qF "good nulfill nultail utf16 "
-  [ "$(grep '^nulfill' "$BATS_TEST_TMPDIR/list.out")" = "$(printf 'nulfill\tdown\t-\t-\t')" ]
+  cut -f1 "$BATS_TEST_TMPDIR/list.out" | sort | tr '\n' ' ' | grep -qF "good nultail utf16 "
   down_notice_print >"$BATS_TEST_TMPDIR/print.out" 2>"$BATS_TEST_TMPDIR/print.err"
   [ ! -s "$BATS_TEST_TMPDIR/print.err" ]
-  [ "$(grep -c '^AGMSG: ' "$BATS_TEST_TMPDIR/print.out")" -eq 4 ]
-  grep -qxF "AGMSG: nulfill may be down: its record is damaged and cannot be read." "$BATS_TEST_TMPDIR/print.out"
+  [ "$(grep -c '^AGMSG: ' "$BATS_TEST_TMPDIR/print.out")" -eq 3 ]
   down_notice_print_once >"$BATS_TEST_TMPDIR/once.out" 2>"$BATS_TEST_TMPDIR/once.err"
   [ ! -s "$BATS_TEST_TMPDIR/once.err" ]
-  [ "$(grep -c '^AGMSG: ' "$BATS_TEST_TMPDIR/once.out")" -eq 4 ]
-  # shown once: the second start prints nothing for any of them
-  down_notice_print_once >"$BATS_TEST_TMPDIR/once2.out" 2>"$BATS_TEST_TMPDIR/once2.err"
-  [ ! -s "$BATS_TEST_TMPDIR/once2.out" ]
-  [ ! -s "$BATS_TEST_TMPDIR/once2.err" ]
-  # the component's own clear removes the record and its shown marker by the same name
-  down_notice_clear nulfill
-  [ ! -e "$DIR/nulfill.json" ]
-  [ ! -e "$DIR/nulfill.json.shown" ]
-  down_notice_list | cut -f1 | refute grep -qx nulfill
-}
-
-@test "a damaged agmsgd.seat record is named at that seat's start, without a recovery line" {
-  local key
-  key="$(down_notice_key agmsgd.seat "t/a")"
-  mkdir -p "$DIR"
-  printf '\0\0\0\0\0\0\0\0' > "$DIR/$key.json"
-  run down_notice_print_seats "$(printf 't\ta')"
-  [ "$output" = "AGMSG: agmsgd may not be delivering to this seat (a@t): its record is damaged and cannot be read." ]
+  [ "$(grep -c '^AGMSG: ' "$BATS_TEST_TMPDIR/once.out")" -eq 3 ]
 }
 
 @test "a record without a trailing newline is read whole" {

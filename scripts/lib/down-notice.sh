@@ -248,42 +248,26 @@ _down_notice_row() {   # <json> -> one list line
     "$(_down_notice_field "$1" since)" "$(_down_notice_field "$1" reason)" "$(_down_notice_field "$1" recovery)"
 }
 
-# A record that is empty once its NUL bytes are dropped (a file the OS zero-filled) lost its
-# content, but its name still says which component it was: one row from the name, so the notice
-# does not vanish without a word. The row keeps the list's columns; a "-" in `since` (an empty
-# field would be swallowed by the tab-separated read) is what tells the printers it is a
-# damaged record. No recovery command is made up.
-_down_notice_damaged_row() {   # <file> -> one list line
-  local name="${1##*/}"
-  printf '%s\tdown\t-\t-\t\n' "${name%.json}"
-}
-
 down_notice_list() {
   local dir f json
   dir="$(_down_notice_dir)" || return 0
   for f in "$dir"/*.json; do
     [ -f "$f" ] || continue
     { json="$(<"$f")"; } 2>/dev/null || continue
-    if [ -z "$json" ]; then _down_notice_damaged_row "$f"; continue; fi
+    # A record that is empty after its NUL bytes were dropped (a file the OS zero-filled) has
+    # nothing to show.
+    [ -n "$json" ] || continue
     _down_notice_row "$json"
   done
   return 0
-}
-
-_down_notice_line() {   # component state since reason recovery
-  if [ "$3" = "-" ]; then
-    printf 'AGMSG: %s may be down: its record is damaged and cannot be read.\n' "$1"
-  else
-    printf 'AGMSG: %s is %s since %s: %s\n' "$1" "$2" "$3" "$4"
-    [ -z "$5" ] || printf '  recover with: %s\n' "$5"
-  fi
 }
 
 _down_notice_text() {   # records on stdin
   local component state since reason recovery
   while IFS=$'\t' read -r component state since reason recovery; do
     [ -n "$component" ] || continue
-    _down_notice_line "$component" "$state" "$since" "$reason" "$recovery"
+    printf 'AGMSG: %s is %s since %s: %s\n' "$component" "$state" "$since" "$reason"
+    [ -z "$recovery" ] || printf '  recover with: %s\n' "$recovery"
   done
 }
 
@@ -294,7 +278,8 @@ down_notice_print() {
   while IFS=$'\t' read -r component state since reason recovery; do
     [ -n "$component" ] || continue
     case "$component" in "$prefix"*) ;; *) continue ;; esac
-    _down_notice_line "$component" "$state" "$since" "$reason" "$recovery"
+    printf 'AGMSG: %s is %s since %s: %s\n' "$component" "$state" "$since" "$reason"
+    [ -z "$recovery" ] || printf '  recover with: %s\n' "$recovery"
   done < <(down_notice_list)
   return 0
 }
@@ -309,7 +294,8 @@ down_notice_print_once() {
   for f in "$dir"/*.json; do
     [ -f "$f" ] || continue
     { json="$(<"$f")"; } 2>/dev/null || continue
-    if [ -n "$json" ]; then row="$(_down_notice_row "$json")"; else row="$(_down_notice_damaged_row "$f")"; fi
+    [ -n "$json" ] || continue
+    row="$(_down_notice_row "$json")"
     if [ -f "$f.shown" ] && { shown="$(<"$f.shown")"; } 2>/dev/null && [ "$shown" = "$row" ]; then continue; fi
     printf '%s\n' "$row" | _down_notice_text
     printf '%s\n' "$row" >"$f.shown" 2>/dev/null || true
@@ -344,11 +330,7 @@ down_notice_print_seats() {
     f="$dir/$key.json"
     [ -f "$f" ] || continue
     { json="$(<"$f")"; } 2>/dev/null || continue
-    if [ -z "$json" ]; then
-      printf 'AGMSG: agmsgd may not be delivering to this seat (%s@%s): its record is damaged and cannot be read.\n' "$agent" "$team"
-      _down_notice_damaged_row "$f" >"$f.shown" 2>/dev/null || true
-      continue
-    fi
+    [ -n "$json" ] || continue
     reason="$(_down_notice_field "$json" reason)" || reason=""
     recovery="$(_down_notice_field "$json" recovery)" || recovery=""
     since="$(_down_notice_field "$json" since)" || since=""

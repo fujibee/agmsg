@@ -261,14 +261,6 @@ if [ -r "$SCRIPT_DIR/lib/down-notice.sh" ]; then
   . "$SCRIPT_DIR/lib/down-notice.sh"
   _agmsg_seat_key="$(down_notice_key agmsgd.seat "$TEAM/$TO")"
   while IFS=$'\t' read -r _dn_component _dn_state _dn_since _dn_reason _dn_recovery; do
-    if [ "$_dn_since" = "-" ]; then
-      # A record that was zero-filled (down-notice.sh marks it with "-" in the time): only its
-      # name is left, so say no more than that.
-      if [ "$_dn_component" = agmsgd ]; then echo "Note: agmsgd may be down: its record is damaged and cannot be read."
-      elif [ "$_dn_component" = "$_agmsg_seat_key" ]; then echo "Note: agmsgd may not be delivering to $TO: its record is damaged and cannot be read."
-      fi
-      continue
-    fi
     if [ "$_dn_component" = agmsgd ]; then
       # agmsgd itself is down (a start that failed, or one that never came back): one line with the
       # command that starts it. Same loop, no new process.

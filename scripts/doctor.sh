@@ -1119,7 +1119,6 @@ unset _st_part _st_name _st_marker_state _st_marker_skill
 # (scripts/lib/down-notice.sh): installation-wide, one warning per record.
 while IFS=$'\t' read -r _dn_component _dn_state _dn_since _dn_reason _dn_recovery; do
   [ -n "$_dn_component" ] || continue
-  if [ "$_dn_since" = "-" ]; then _warn "$_dn_component may be down: its record is damaged and cannot be read."; continue; fi
   _warn "$_dn_component is $_dn_state since $_dn_since: $_dn_reason${_dn_recovery:+ (recover with: $_dn_recovery)}"
 done < <(down_notice_list)
 # Claude Code seats of projects on agmsgd that agmsgd cannot reach, read from
