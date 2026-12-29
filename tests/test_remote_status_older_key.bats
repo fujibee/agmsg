@@ -76,3 +76,31 @@ json_count() {
   [ "$(final_count)" = 1 ]
   [ "$(json_count)" = 1 ]
 }
+
+# A look at status must not change the store: no log is made, and an old store that has no
+# read-cursor marker does not get one (that migration belongs to a writer).
+tree_sum() {
+  (cd "$1" 2>/dev/null && find . -type f | LC_ALL=C sort | while IFS= read -r f; do
+    printf '%s %s\n' "$f" "$(cksum < "$f")"; done; find . | LC_ALL=C sort)
+}
+
+@test "jsonl store: status creates nothing when there is no log" {
+  export AGMSG_STORAGE_DRIVER=jsonl AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/jsonl-store"
+  [ -z "$(final_count)" ]
+  [ "$(json_count)" = 0 ]
+  [ ! -e "$AGMSG_STORAGE_PATH" ] || [ -z "$(find "$AGMSG_STORAGE_PATH" -type f | head -n 1)" ]
+}
+
+@test "jsonl store: status leaves an old store without a read-cursor marker byte for byte as it was" {
+  export AGMSG_STORAGE_DRIVER=jsonl AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/jsonl-store"
+  local before after log
+  store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
+  log=$(find "$AGMSG_STORAGE_PATH" -name events.jsonl | head -n 1)
+  [ -n "$log" ]
+  rm -f "$(dirname "$log")"/read-cursors.tsv* "$(dirname "$log")"/.read-cursors* 2>/dev/null || true
+  before=$(tree_sum "$(dirname "$log")")
+  [ "$(final_count)" = 1 ]
+  [ "$(json_count)" = 1 ]
+  after=$(tree_sum "$(dirname "$log")")
+  [ "$before" = "$after" ]
+}

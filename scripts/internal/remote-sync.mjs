@@ -4740,7 +4740,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // computer is behind the server) and after the push. It applies page by page and
   // moves the stored cursor with each page, so a page that fails leaves the next
   // run to continue from the last page taken in, never from zero.
-  const pullPages = async (startCursor, startCapabilities) => {
+  const pullPages = async (startCursor, startCapabilities, stopAt = null) => {
     let cursor = startCursor;
     let pulledCount = 0;
     let pullCapabilities = startCapabilities;
@@ -4807,7 +4807,10 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         ...(nothingPulled ? { skipped: "nothing pulled" } : {}),
       });
       cursor = page.next_after;
-      if (!page.has_more) break;
+      // The read BEFORE the post stops as soon as the store's place has reached the
+      // sequence this cycle read at its start (the page that passes it is applied whole);
+      // a team that grows faster than it is read cannot keep a computer from sending.
+      if (!page.has_more || (stopAt !== null && BigInt(page.next_after) >= stopAt)) break;
     }
     return { cursor, pulledCount, pullCapabilities };
   };
@@ -4905,7 +4908,8 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     let round = await prepareRound(capabilities.current_seq);
     if (round.behindNow) {
       const behindState = round.storage.find((record) => record.type === "sync_state");
-      prePulled = await pullPages(sequence(behindState.transport_cursor, "transport_cursor"), capabilities);
+      prePulled = await pullPages(sequence(behindState.transport_cursor, "transport_cursor"), capabilities,
+        BigInt(capabilities.current_seq));
       await eventCall("pull.before-seal", { from: behindState.transport_cursor, to: prePulled.cursor });
       writeProfile = selectWriteProfile(config, prePulled.pullCapabilities);
       rotationPending = writeProfile.eligible && await keyRotationPending(config);

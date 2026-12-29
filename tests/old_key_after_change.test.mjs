@@ -263,15 +263,16 @@ test("a read before sealing that fails on a later page goes on from the last pag
   }
 });
 
-test("a busy team that keeps adding messages during the read cannot keep a computer from sending", async () => {
+test("a busy team that adds a full page during every page read cannot keep a computer from sending: the read before the post stops at the sequence read at the start", async () => {
   const { config } = await twoEpochs({ inForce: true });
   const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
   process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
   let serverSeq = 4;
   let stored = "0";
+  let gets = 0;
+  let getsAtPost = null;
   let posts = 0;
-  let prepares = 0;
-  const message = (n) => ({ id: `550e8400-e29b-41d4-a716-4466554403${String(n).padStart(2, "0")}`, server_seq: String(n),
+  const message = (n) => ({ id: `550e8400-e29b-41d4-a716-4466554403${String(n).padStart(3, "0")}`.slice(0, 36), server_seq: String(n),
     server_received_at: "2026-07-20T13:05:00.000000Z", envelope: { v: 1, cipher: "age-v1", key_id: "key-b", blob: "e30=" } });
   try {
     await cycle(config, { pushLimit: 100, pullLimit: 2 }, {
@@ -279,17 +280,17 @@ test("a busy team that keeps adding messages during the read cannot keep a compu
       requestCall: async (_config, path, init) => {
         if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: String(serverSeq), boundary: String(serverSeq + 1) });
         if (path === "/v1/messages" && init?.method === "POST") {
-          posts += 1;
+          posts += 1; getsAtPost = gets;
           return { acks: JSON.parse(init.body).messages.map((m) => ({ id: m.id, server_seq: String(serverSeq + 1), disposition: "stored" })) };
         }
         const after = Number(path.match(/after=(\d+)/)[1]);
+        gets += 1;
         const page = [after + 1, after + 2].filter((n) => n <= serverSeq).map(message);
-        serverSeq += 1; // someone else posts while this computer reads: it never catches up fully
-        return { messages: page, next_after: page.length ? page.at(-1).server_seq : String(after), has_more: after + 2 < serverSeq - 1 };
+        if (gets <= 6) serverSeq += 2; // a full page more arrives while each page is read (then it calms down)
+        return { messages: page, next_after: page.length ? page.at(-1).server_seq : String(after), has_more: after + 2 < serverSeq };
       },
       driverCall: async (operation, _config, input) => {
         if (operation === "prepare") {
-          prepares += 1;
           const behind = input[0].server_current_seq !== undefined && BigInt(stored) < BigInt(input[0].server_current_seq);
           return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: stored, behind },
             ...(behind ? [] : [{ type: "sync_push_candidate", local_position: "1", id: "550e8400-e29b-41d4-a716-446655440399",
@@ -311,6 +312,7 @@ test("a busy team that keeps adding messages during the read cannot keep a compu
     if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
     else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
   }
-  assert.equal(posts, 1, "the waiting message did not go out");
-  assert.equal(prepares, 2, "exactly one behind answer, then one prepare that is not measured again");
+  assert.equal(posts, 1, "the waiting message did not go out exactly once");
+  // Cursor 0, server at 4, pages of 2: the read before the post is two pages, however much arrived meanwhile.
+  assert.ok(getsAtPost <= 2, `${getsAtPost} page reads before the post`);
 });
