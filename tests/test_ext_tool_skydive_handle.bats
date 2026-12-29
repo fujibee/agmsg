@@ -354,14 +354,28 @@ kill_hanging() {
   [ "$output" = "skydive: no open messages from you." ]
 }
 
-@test "skydive handle: a ticket the CLI can no longer load closes its row as unknown, once" {
+@test "skydive handle: a CLI error while the ticket file exists is temporary: the row stays open and is listed" {
+  printf 'hang' > "$D/wait_mode"
+  start_hanging "first task" temp1
+  kill_hanging
+  printf '%s\n' '{"error":"Skydive task store unavailable"}' > "$D/result_out"
+  printf '1' > "$D/result_rc"
+  ask alice "result ZK100001"
+  has "unknown for now (CLI said: Skydive task store unavailable)"
+  ask alice "pending"
+  has "earlier message temp1: still open, ticket ZK100001"
+}
+
+@test "skydive handle: a ticket the CLI no longer has closes its row as unknown, once" {
   printf 'hang' > "$D/wait_mode"
   start_hanging "first task" gone1
   kill_hanging
+  rm "$D/tickets/ZK100001.json"
   printf '%s\n' '{"error":"ticket record is missing"}' > "$D/result_out"
   printf '1' > "$D/result_rc"
   ask alice "result ZK100001"
   has "unknown. CLI said: ticket record is missing"
+  has "no longer has this ticket"
   ask alice "pending"
   [ "$output" = "skydive: no open messages from you." ]
 }

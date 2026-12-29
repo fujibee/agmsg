@@ -124,10 +124,15 @@ render() {
     paused|unconfirmed|controls_unavailable|access_denied)
       say "skydive: needs a person (state: $st). Ticket $id. Look at Skydive on the Mac and deal with its prompt yourself; this adapter never answers it. Then send 'result $id'. Nothing is resent." ;;
     *)
-      # Final: the CLI cannot say more about this ticket (for example its
-      # record is gone), and asking again will not change that.
-      [ -z "${row:-}" ] || write_row unknown "$id" "$err" 1
-      if [ -n "$err" ]; then say "skydive: unknown. CLI said: $err${id:+ Ticket $id.}"; fi
+      # Closed only when the ticket itself is gone from the CLI's ticket
+      # directory. Any other CLI error can be temporary (Skydive closed or
+      # open twice makes result/wait fail while the ticket is fine), so the
+      # row stays open and the reply says to ask again later.
+      if [ -n "$err" ] && [ -n "$id" ] && [ ! -e "$ticket_dir/$id.json" ]; then
+        [ -z "${row:-}" ] || write_row unknown "$id" "$err" 1
+        say "skydive: unknown. CLI said: $err Ticket $id. The CLI no longer has this ticket."
+      fi
+      if [ -n "$err" ]; then say "skydive: unknown for now (CLI said: $err). Ticket $id. Send 'result $id' again later."; fi
       say "skydive: unknown (state '$st')${id:+. Ticket $id}" ;;
   esac
 }
