@@ -25,17 +25,30 @@ _sd_write_atomic() {   # <file> <content>
   printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$file"
 }
 
-# One ledger row = key=value lines. Value of <key>, empty if absent.
-_sd_row_get() {   # <file> <key>
+# One ledger row = key=value lines. Loaded with builtins only (no process
+# start) into r_state r_ticket r_url r_reason r_from r_answered r_task.
+_sd_row_load() {   # <file>
   local line
-  [ -f "$1" ] || return 0
-  line="$(grep -E "^$2=" "$1" 2>/dev/null | head -1)" || true
-  printf '%s' "${line#*=}"
+  r_state=""; r_ticket=""; r_url=0; r_reason=""; r_from=""; r_answered=0; r_task=""
+  [ -f "$1" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      state=*) r_state="${line#*=}" ;;
+      ticket=*) r_ticket="${line#*=}" ;;
+      url=*) r_url="${line#*=}" ;;
+      reason=*) r_reason="${line#*=}" ;;
+      from=*) r_from="${line#*=}" ;;
+      answered=*) r_answered="${line#*=}" ;;
+      task=*) r_task="${line#*=}" ;;
+    esac
+  done < "$1"
+  return 0
 }
 
 # Run a command with a time limit, output in <out_file>. Returns the
 # command's exit code, or 124 when the limit ran out (the command, which is
-# this function's own child, is then stopped by PID). One watchdog sleep per
+# this function's own child, is then stopped by PID; a CLI that starts the real
+# program as a second process is why SETUP.md names the archive install). One watchdog sleep per
 # call, not a polling loop: the number of process starts does not grow with
 # the wait.
 _sd_run_limited() {   # <seconds> <out_file> <cmd> [args...]

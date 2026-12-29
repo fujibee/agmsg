@@ -27,8 +27,12 @@ type the member config path yourself: `ext-tool.sh` resolves it.
    - `"error":"skydive CLI not found on PATH"`: ask the user whether to install
      version `install_version` (shown in the JSON, currently 0.3.1) of
      Wangnov/skydive-cli. Only after a clear yes, install exactly that version
-     by the project's own instructions (its INSTALL.md), then run the check
-     again. The adapter never installs anything itself.
+     from the project's release archive (its INSTALL.md), CLI only: choose
+     host `none` so the installer does not also add a Skydive skill to an agent
+     host, which would give that agent a direct route to Skydive that skips
+     `allowed_senders`. Do not use the npm or uv packages: they may start the
+     real program as a second process that this adapter's time limit cannot
+     stop. Then run the check again. The adapter never installs anything itself.
    - `"error":"skydive CLI version is X ..."`: this adapter is written for the
      pinned version only. Offer to install the pinned one, the same way; do not
      use another version.

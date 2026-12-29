@@ -160,7 +160,8 @@ kill_hanging() {
   printf '%s\n' '{"error":"already a draft"}' > "$D/send_out"
   printf '1' > "$D/send_rc"
   ask alice "task" refused-id
-  [ "$output" = "skydive: not submitted. The CLI refused: already a draft" ]
+  has "not submitted. The CLI refused: already a draft"
+  has "may still be in Skydive's input box"
   ask alice "task" refused-id
   [ "$output" = "skydive: not submitted. already a draft" ]
   [ "$(count send)" -eq 1 ]
@@ -274,4 +275,71 @@ kill_hanging() {
   [ "$status" -eq 0 ]
   [ "$(jq -r .ok <<<"$output")" = "true" ]
   [ "$(cat "$D/calls.log")" = "status" ]
+}
+
+@test "skydive handle: as 1.10.1 runs it (handle killed, never redelivered): the sender's next reply lists the open message" {
+  printf 'hang' > "$D/wait_mode"
+  start_hanging "first task" kill1
+  kill_hanging
+  printf 'ok' > "$D/wait_mode"
+  printf 'ZK100002' > "$D/ticket_id"
+  ask alice "second task" msg-2
+  has "skydive result (ZK100002): 383"
+  has "earlier message kill1: still open, ticket ZK100001. Send 'result ZK100001'"
+}
+
+@test "skydive handle: a killed submit with no ticket anywhere is stated unknown once on the next reply, then closed" {
+  printf 'crash_no_ticket' > "$D/send_mode"
+  start_hanging "first task" crash1
+  kill_hanging
+  printf 'ok' > "$D/send_mode"
+  ask alice "second task" msg-2
+  has "earlier message crash1: no ticket, unknown"
+  ask alice "pending"
+  [ "$output" = "skydive: no open messages from you." ]
+  [ "$(count send)" -eq 2 ]
+}
+
+@test "skydive handle: pending finds the CLI's ticket for a killed submit, submits nothing, and a fetched result closes the row" {
+  printf 'crash_after_ticket' > "$D/send_mode"
+  start_hanging "first task" crash2
+  kill_hanging
+  ask alice "pending"
+  has "open messages from you:"
+  has "earlier message crash2: still open, ticket ZK100001. Send 'result ZK100001'"
+  [ "$(count send)" -eq 1 ]
+  ask alice "result ZK100001"
+  has "skydive result (ZK100001): 383"
+  ask alice "pending"
+  [ "$output" = "skydive: no open messages from you." ]
+}
+
+@test "skydive handle: pending shows only the asking sender's own rows" {
+  printf 'hang' > "$D/wait_mode"
+  start_hanging "first task" kill-own
+  kill_hanging
+  input="$(jq -cn --arg cp "$CONFIG" '{team: "t", from: "bob", to: "skydive-bot", body: "pending", message_id: "p-1", config_path: $cp}')"
+  run bash "$HANDLE" <<<"$input"
+  [ "$output" = "skydive: no open messages from you." ]
+}
+
+@test "skydive handle: closed rows older than 30 days are pruned, open ones are kept" {
+  mkdir -p "$LEDGER"
+  printf 'state=submitted\nticket=ZK100009\nurl=0\nreason=\nfrom=alice\nanswered=1\ntask=old\n' > "$LEDGER/old-closed"
+  printf 'state=submitted\nticket=ZK100008\nurl=0\nreason=\nfrom=alice\nanswered=0\ntask=old\n' > "$LEDGER/old-open"
+  touch -t 202001010000 "$LEDGER/old-closed" "$LEDGER/old-open"
+  ask alice "a task" fresh
+  [ ! -e "$LEDGER/old-closed" ]
+  [ -e "$LEDGER/old-open" ]
+  has "earlier message old-open: still open, ticket ZK100008"
+}
+
+@test "skydive handle: a lock with no pid yet is busy, unless the lock is old" {
+  mkdir -p "$BATS_TEST_TMPDIR/cfg/skydive-bot.skydive/lock"
+  ask alice "task"
+  has "busy. Another task is being handled"
+  [ ! -e "$D/calls.log" ]
+  touch -t 202001010000 "$BATS_TEST_TMPDIR/cfg/skydive-bot.skydive/lock"
+  ask alice "task" m-after
+  has "skydive result (ZK100001): 383"
 }

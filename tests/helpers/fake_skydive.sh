@@ -8,9 +8,10 @@
 D="$(cd "$(dirname "$0")" && pwd)"
 printf '%s\n' "$*" >> "$D/calls.log"
 mode() { [ -f "$D/$1" ] && cat "$D/$1" || printf '%s' "$2"; }
+tid="$(mode ticket_id ZK100001)"
 emit() {   # <name> <default_json> <default_rc>
   local f="$D/$1_out" rc
-  if [ -f "$f" ]; then cat "$f"; else printf '%s\n' "$2"; fi
+  if [ -f "$f" ]; then cat "$f"; else printf '%s\n' "$2" | sed "s/ZK100001/$tid/g"; fi
   rc="$(mode "$1_rc" "$3")"
   exit "$rc"
 }
@@ -21,8 +22,8 @@ write_ticket() {   # <task> <url:0|1>
   req="$1 Finish by setting the task title to exactly 'OK $value $tag'. Replace the angle-bracket placeholder with the exact single-line answer. On failure set title 'NO <reason> $tag'. Use the task title only. Do not draw, speak, type or paste the reply into any app."
   hash="$(printf '%s' "$req" | openssl dgst -sha256 -binary | openssl base64)"
   mkdir -p "$D/tickets"
-  printf '{"id":"ZK100001","profile":"p","before":0,"requestHash":"%s","tag":"%s","url":%s}\n' \
-    "$hash" "$tag" "$([ "$2" = 1 ] && echo true || echo false)" > "$D/tickets/ZK100001.json"
+  printf '{"id":"%s","profile":"p","before":0,"requestHash":"%s","tag":"%s","url":%s}\n' \
+    "$tid" "$hash" "$tag" "$([ "$2" = 1 ] && echo true || echo false)" > "$D/tickets/$tid.json"
 }
 case "${1:-}" in
   --version) printf '{"version":"%s"}\n' "$(mode version 0.3.1)" ;;

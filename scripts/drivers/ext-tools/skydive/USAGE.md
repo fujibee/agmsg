@@ -37,13 +37,25 @@ This adapter never answers Skydive's own prompts.
 | `skydive: still running. Ticket ID` | Not done inside the adapter's wait limit. Send the body `result ID` later to fetch it. |
 | `skydive: needs a person` | Paused or unconfirmed: someone has to look at Skydive on the Mac. Then send `result ID`. |
 | `skydive: busy` / `not ready` | Nothing was sent: Skydive is busy, closed, or has a draft in its input box. |
-| `skydive: not submitted` | The CLI refused the task before typing it (the reason follows). |
+| `skydive: not submitted` | The CLI refused the task and Return was not pressed (the reason follows). If it had already typed the text, the text may still be in Skydive's input box, which blocks the next task until a person clears it. |
 | `skydive: unknown` | It cannot be said whether Skydive got the task. It is never sent again; check Skydive. |
 | `skydive: refused` | Not an allowed sender, or the task is not one line of acceptable text. |
 
 A message is never submitted twice, including after a crash or when the same
 message is delivered again; a repeat just fetches the answer for the first
 submit.
+
+## Open messages
+
+agmsg runs the adapter once per message and never runs it again for the same
+one, so a crash, a restart, or the dispatcher's time limit can leave a message
+without an answer. Every reply therefore ends with one short line for each
+earlier message of yours that is still open, for example
+`earlier message <id>: still open, ticket ZK123456. Send 'result ZK123456' for the answer.`,
+or `... no ticket, unknown.` (stated once, then closed). A row stops being
+listed once its result or failure was returned. The body `pending` lists them
+on request and submits nothing; it shows only your own messages. `pending` is
+therefore not a task. Closed rows are deleted after 30 days.
 
 ## Fetch a later answer
 
