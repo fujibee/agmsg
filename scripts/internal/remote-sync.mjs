@@ -82,6 +82,7 @@ function usage() {
   remote-sync.sh install-age-handoff-identities --team NAME --bundle FILE
   remote-sync.sh escrow-epoch-body --team NAME --epoch N --team-id UUID
   remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
+  remote-sync.sh export-age-chain --team NAME --out-dir DIRECTORY
   remote-sync.sh once --team NAME [--limit N]
   remote-sync.sh history --team NAME [--limit N]
   remote-sync.sh run --team NAME [--limit N] [--interval SECONDS]
@@ -1434,6 +1435,21 @@ export async function exportAgeSnapshot(args) {
     process.stdout.write(`${canonical}\n`);
   }
   process.stderr.write(`Snapshot SHA-256: ${ageSnapshotDigest(snapshot)}\n`);
+}
+
+// Every snapshot of this team's local key chain, one file per revision (000000.json, 000001.json, ...) in
+// --out-dir, in order; prints the digest of the newest one. The snapshots are public; no key is written.
+export async function exportAgeChain(args) {
+  const team = requireName(args.team, "team");
+  if (!args["out-dir"]) throw new Error("export-age-chain requires --out-dir");
+  const chain = await localSnapshotChain(team);
+  const directory = resolve(args["out-dir"]);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  for (let index = 0; index < chain.length; index += 1) {
+    const path = join(directory, `${String(index).padStart(6, "0")}.json`);
+    await writeFile(path, canonicalJson(chain[index]), { mode: 0o600, flag: "wx" });
+  }
+  process.stdout.write(`${canonicalJson({ snapshots: chain.length, newest_revision: chain.at(-1).epoch_revision, newest_sha256: ageSnapshotDigest(chain.at(-1)) })}\n`);
 }
 
 export async function exportAgeHandoff(args) {
@@ -7594,11 +7610,12 @@ async function main() {
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
-        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check"].includes(command)) {
+        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check", "export-age-chain"].includes(command)) {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
   if (command === "export-age-snapshot") { await exportAgeSnapshot(args); return; }
+  if (command === "export-age-chain") { await exportAgeChain(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
   if (command === "escrow-epoch-body") { await escrowEpochBody(args); return; }
   if (command === "escrow-publish-check") { await assertEscrowPublishAllowed(requireName(args.team, "team"), { ownOnly: args["own-only"] !== undefined }); return; }

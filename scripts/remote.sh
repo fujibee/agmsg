@@ -4787,7 +4787,7 @@ _remote_binding_allows_cipher() {
 
 _remote_configure_keyed_team() {
   local team="$1" cfg="$2" key_id endpoint remote_team_id \
-    identity_file snapshot_file snapshot_sha
+    identity_file snapshot_file snapshot_sha chain_dir chain_meta chain_count chain_why chain_tmp chain_args=()
   key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
   if [ -z "$key_id" ] || [ "$key_id" = "null" ]; then
     return 0
@@ -4806,28 +4806,55 @@ _remote_configure_keyed_team() {
     return 1
   fi
 
-  snapshot_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-age-snapshot.XXXXXX")"
-  if ! bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot \
-      --team "$team" --out "$snapshot_file"; then
-    rm -f "$snapshot_file"
-    echo "agmsg: could not export the initial age-v1 snapshot for team '$team'; sync was not started." >&2
+  # The team's whole key chain goes to the setup, oldest first, with the checkpoint at the newest revision
+  # (a team whose key was changed has more than one snapshot, and the setup wants every revision from 0).
+  # mktemp -d makes the directory private (0700). The caller runs with errexit off, so its result is checked here.
+  chain_tmp="${TMPDIR:-/tmp}"; chain_tmp="${chain_tmp%/}"
+  chain_dir="$(mktemp -d "$chain_tmp/agmsg-age-chain.XXXXXX")" || chain_dir=""
+  if [ -z "$chain_dir" ] || [ ! -d "$chain_dir" ]; then
+    echo "agmsg: Could not make a private working directory for the key history of team '$team', so sync was not started." >&2
     return 1
   fi
-  snapshot_sha="$(agmsg_sha256 < "$snapshot_file")"
+  chain_meta="$(bash "$SCRIPT_DIR/remote-sync.sh" export-age-chain --team "$team" --out-dir "$chain_dir/snapshots" 2>"$chain_dir/err.txt")" || {
+    chain_why=""; IFS= read -r chain_why < "$chain_dir/err.txt" || true
+    _remote_rm_chain_dir "$chain_dir"
+    echo "agmsg: The key history of team '$team' on this computer cannot be read in full (${chain_why:-no reason given}), so sync was not started. Run the same command on a computer that holds the whole key history." >&2
+    return 1
+  }
+  snapshot_sha="$(_remote_json_field "$chain_meta" '$.newest_sha256')"
+  chain_count="$(_remote_json_field "$chain_meta" '$.newest_revision')"
+  case "$chain_count" in ''|*[!0-9]*)
+    _remote_rm_chain_dir "$chain_dir"
+    echo "agmsg: The key history of team '$team' on this computer cannot be read in full (no newest revision), so sync was not started. Run the same command on a computer that holds the whole key history." >&2
+    return 1 ;;
+  esac
+  for snapshot_file in "$chain_dir"/snapshots/*.json; do chain_args+=(--age-snapshot "$snapshot_file"); done
   if ! AGMSG_REMOTE_ENDPOINT="$endpoint" bash "$SCRIPT_DIR/remote-sync.sh" configure \
       --team "$team" \
       --team-id "$remote_team_id" \
       --minimum-security e2ee-required \
       --cipher age-v1 \
-      --age-snapshot "$snapshot_file" \
-      --age-checkpoint "0:$snapshot_sha" \
+      "${chain_args[@]}" \
+      --age-checkpoint "$chain_count:$snapshot_sha" \
       --age-confirmation operator-live \
       --age-identity "$key_id=$identity_file"; then
-    rm -f "$snapshot_file"
+    _remote_rm_chain_dir "$chain_dir"
     echo "agmsg: age-v1 setup failed for team '$team'; refusing to start plaintext sync." >&2
     return 1
   fi
-  rm -f "$snapshot_file"
+  _remote_rm_chain_dir "$chain_dir"
+}
+
+# Removes a chain directory made by _remote_configure_keyed_team and nothing else: the path must be a
+# directory named agmsg-age-chain.* directly under the temp directory, and only its own files are removed.
+_remote_rm_chain_dir() {
+  local dir="$1" f tmp="${TMPDIR:-/tmp}"
+  tmp="${tmp%/}"
+  case "$dir" in "$tmp"/agmsg-age-chain.*/*) return 0 ;; "$tmp"/agmsg-age-chain.*) ;; *) return 0 ;; esac
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  for f in "$dir"/snapshots/*.json "$dir"/err.txt; do [ -f "$f" ] && rm -f "$f"; done
+  rmdir "$dir/snapshots" 2>/dev/null || true
+  rmdir "$dir" 2>/dev/null || true
 }
 
 # _remote_encrypted_only_stop <why> <command> [<what stays>]: --encrypted-only found no way to keep the team
