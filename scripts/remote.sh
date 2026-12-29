@@ -7742,12 +7742,6 @@ _remote_device_flow_show() {
   [ "${REMOTE_DEVICE_LINK_ONLY:-0}" = 1 ] || echo "Waiting for approval (up to $(( (expires + 59) / 60 )) minutes)..." >&2
 }
 
-# _remote_device_flow <origin> <what> <body-file> -> sets REMOTE_DEVICE_ID and REMOTE_DEVICE_NONCE
-#
-# Opens an approval with the body already built (keys for a new device, or a signed grant request
-# for an existing one), shows the address and code, waits, and returns the device id and the
-# first nonce. The server sends no credential here: the token is bought afterwards with the
-# nonce, through the token module. Nothing local changes in this function.
 # _remote_device_sent_form <body-file> -> listed (the team's id is in e2ee_team_ids), empty (the field is an empty
 # list) or absent (no field), as the request body says it.
 _remote_device_sent_form() {
@@ -7758,6 +7752,12 @@ _remote_device_sent_form() {
   if [ -n "$listed" ] && [ "$listed" != null ]; then printf listed; else printf empty; fi
 }
 
+# _remote_device_flow <origin> <what> <body-file> -> sets REMOTE_DEVICE_ID and REMOTE_DEVICE_NONCE
+#
+# Opens an approval with the body already built (keys for a new device, or a signed grant request
+# for an existing one), shows the address and code, waits, and returns the device id and the
+# first nonce. The server sends no credential here: the token is bought afterwards with the
+# nonce, through the token module. Nothing local changes in this function.
 _remote_device_flow_run() {
   local origin="${1%/}" what="$2" body="$3" allow_resume="${4:-0}" team_id="${5-}" machine="${6-}" rebuild="${7:-0}" out code doc err uri complete_uri user_code device_code interval expires deadline pollbody resumed=0 transient=0 last_transient="" rec="${REMOTE_DEVICE_GRANT_FILE:-}"
   REMOTE_DEVICE_ID=""
