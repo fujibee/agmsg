@@ -5,13 +5,13 @@ import { isolateTerminalEnv } from "./fixture-env.mjs";
 isolateTerminalEnv();
 
 import assert from "node:assert/strict";
-import { createHash, createPrivateKey, createPublicKey, verify } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, createPrivateKey } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ensureDevice, signEpoch } from "../scripts/internal/device-token.mjs";
-import { escrowEpochBody } from "../scripts/internal/remote-sync.mjs";
+import { escrowEpochBody, initialAgeSnapshot } from "../scripts/internal/remote-sync.mjs";
 
 const vectors = JSON.parse(readFileSync(new URL("./fixtures/authz-vectors.json", import.meta.url), "utf8"));
 
@@ -40,15 +40,26 @@ function pemFromDer(der) {
   return createPrivateKey({ key: der, format: "der", type: "pkcs8" }).export({ format: "pem", type: "pkcs8" });
 }
 
-test("escrowEpochBody sends exactly epoch, key_id, recipient, identity, snapshot_b64 and sig", async () => {
+test("escrowEpochBody builds the v1 fields only for a locally permitted team", async () => {
   const dir = keyedInstall();
   const work = mkdtempSync(join(tmpdir(), "agmsg-epoch-body-"));
-  const previous = { dir: process.env.AGMSG_SYNC_CONNECTION_DIR, write: process.stdout.write };
+  const previous = { dir: process.env.AGMSG_SYNC_CONNECTION_DIR, storage: process.env.AGMSG_SYNC_STORAGE_DIR, write: process.stdout.write };
   try {
     process.env.AGMSG_SYNC_CONNECTION_DIR = dir;
-    const snapshot = { epoch_revision: "2", history: [{ key_id: "k2", recipients: [`age1${"q".repeat(58)}`] }] };
-    writeFileSync(join(work, "snapshot.json"), JSON.stringify(snapshot));
-    writeFileSync(join(work, "identity"), "AGE-SECRET-KEY-1" + "Q".repeat(58) + "\n");
+    process.env.AGMSG_SYNC_STORAGE_DIR = work;
+    const teamId = "018f3f7e-2222-7000-8000-000000000002";
+    const current = { key_id: "k2", epoch_revision: 0, writer_generation: 0,
+      recipient: `age1${"q".repeat(58)}`, previous_snapshot_sha256: null };
+    const config = { name: "wire", remote_key: { current, epochs: [current] }, remote_binding: {
+      endpoint: "http://127.0.0.1:1", server_instance_id: "018f3f7e-1111-7000-8000-000000000001",
+      remote_team_id: teamId, protocol_version: 1, cipher_profile: "age-v1", team_mode: "default",
+      connected_at: "2026-12-29T00:00:00Z", disconnected_at: null,
+      capabilities: { write_allowed_ciphers: ["age-v1"] } } };
+    mkdirSync(join(dir, "teams", "wire"), { recursive: true });
+    mkdirSync(join(dir, "run", "remote-credentials", "wire", "keys"), { recursive: true });
+    writeFileSync(join(dir, "teams", "wire", "config.json"), JSON.stringify(config));
+    const snapshot = initialAgeSnapshot(config, "wire");
+    writeFileSync(join(dir, "run", "remote-credentials", "wire", "keys", "k2.key"), "AGE-SECRET-KEY-1" + "Q".repeat(58) + "\n");
     let captured = "";
     process.stdout.write = (chunk, ...rest) => {
       if (typeof chunk === "string" && chunk.includes('"snapshot_b64"')) captured += chunk;
@@ -56,22 +67,18 @@ test("escrowEpochBody sends exactly epoch, key_id, recipient, identity, snapshot
       return true;
     };
     await escrowEpochBody({
-      epoch: "2", "key-id": "k2", recipient: `age1${"q".repeat(58)}`,
-      identity: join(work, "identity"), snapshot: join(work, "snapshot.json"), "team-id": "team-1",
+      team: "wire", epoch: "1",
     });
     process.stdout.write = previous.write;
     const body = JSON.parse(captured);
-    assert.deepEqual(Object.keys(body).sort(), ["epoch", "identity", "key_id", "recipient", "sig", "snapshot_b64"]);
+    assert.deepEqual(Object.keys(body).sort(), ["epoch", "identity", "key_id", "recipient", "snapshot_b64"]);
     assert.equal("snapshot" in body, false);
     const sent = Buffer.from(body.snapshot_b64, "base64");
     assert.equal(sent.toString("base64"), body.snapshot_b64, "standard base64, no stray characters");
     assert.deepEqual(JSON.parse(sent.toString("utf8")), snapshot);
-    const device = ensureDevice(dir);
-    const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(device.sign_pub, "base64url")]);
-    const message = Buffer.from(`agmsg-epoch-v1\nteam-1\n2\nk2\n${createHash("sha256").update(sent).digest("hex")}`, "utf8");
-    assert.ok(verify(null, message, createPublicKey({ key: spki, format: "der", type: "spki" }), Buffer.from(body.sig, "base64url")));
   } finally {
     process.stdout.write = previous.write;
+    if (previous.storage === undefined) delete process.env.AGMSG_SYNC_STORAGE_DIR; else process.env.AGMSG_SYNC_STORAGE_DIR = previous.storage;
     if (previous.dir === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR; else process.env.AGMSG_SYNC_CONNECTION_DIR = previous.dir;
     rmSync(dir, { recursive: true, force: true });
     rmSync(work, { recursive: true, force: true });

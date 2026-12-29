@@ -1393,6 +1393,7 @@ _remote_escrow_local_epoch() {
 _remote_escrow_publish_epoch() {
   local team="$1" cfg="$2" origin="${3%/}" address="${4%/}" remote_team_id="$5" \
     local_epoch server_epoch next team_mode
+  bash "$SCRIPT_DIR/remote-sync.sh" escrow-publish-check --team "$team" || return 1
   team_mode="$(_remote_team_mode_of "$cfg")"
   local_epoch="$(_remote_escrow_local_epoch "$team")" || return 1
   server_epoch="$(_remote_escrow_server_epoch "$address" "$remote_team_id" "$team_mode")" || {
@@ -3293,6 +3294,12 @@ cmd_escrow_sync() {
   agmsg_validate_team_name "$team" || exit 1
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 1; }
+  # An own-key binding never synchronizes a server-held copy, even if the
+  # server claims to have one. Fetching it keeps the existing handoff route.
+  if [ "$(_remote_team_mode_of "$cfg")" = own ]; then
+    [ "$fetch" -eq 0 ] || exit 11
+    exit 0
+  fi
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
   # not a device-approved team: nothing to keep in step (and, asked to fetch, the
   # team holds its own key, which the server never had)
