@@ -31,10 +31,12 @@
 //   forget <endpoint>          -> {status:"ok"}. Drops this install's device id, cached token and last
 //       refusal for that server (the keys stay), so the next connect approves again. Exit 0.
 //   sign-epoch <team_id> <epoch> <key_id> <snapshot-file>  -> base64url signature on stdout.
-//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--e2ee] [--features "<f> ..."]
+//   code-body <origin> [--team <team_id>] [--machine <name>] [--agent <name>] [--e2ee|--e2ee-unset] [--features "<f> ..."]
 //       -> the /v1/device/code body for this install at that approval origin, one JSON object.
 //       env_markers and machine_anchor are included only when the server lists the feature
-//       (env-markers, machine-anchor); --features passes a list already read from the server's
+//       (env-markers, machine-anchor); --e2ee-unset leaves the e2ee_team_ids field out (a team whose
+//       kind this install never recorded: nothing is said, so the server writes nothing);
+//       --features passes a list already read from the server's
 //       /v1/health, otherwise it is read here. Exit 0; exit 1 with {status, message}.
 //   resume <origin> [--org <org_id>] [--data-origin <origin>]
 //       proves this install's sign key to the server and adopts whichever already-approved
@@ -948,7 +950,7 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   // (no key, no message). The ids are a subset of team_ids, else the server answers 400. A server without the feature
   // gets no field at all (it refuses a key it does not know). Not covered by the key proof, which signs
   // origin, sign key, recipient and issued_at.
-  if (has("e2ee-team-flag") && body.team_ids?.length) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
+  if (has("e2ee-team-flag") && body.team_ids?.length && opts.e2eeUnset !== true) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);
@@ -1117,6 +1119,7 @@ async function main(argv) {
       features: featuresArg === undefined ? null : featuresArg.split(/\s+/).filter(Boolean),
       issuedAtAfter: issuedAtAfterArg === undefined ? null : Number(issuedAtAfterArg),
       e2ee: opts.includes("--e2ee"),
+      e2eeUnset: opts.includes("--e2ee-unset"),
     });
     // Exit 3 for a refused --agent-name: the caller has nothing to add to the stated rule.
     if (r.status !== "ok") { process.stderr.write(`agmsg: ${r.message}\n`); out(r); process.exit(r.status === "bad_agent_name" ? 3 : 1); }

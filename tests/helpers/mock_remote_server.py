@@ -92,7 +92,7 @@ ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 
 #   {"account_pub","version","devices":[{device_id,recipient,state}],"change_after":n,"devices_next":[...]}
 # The first `change_after` v2 registrations are answered 409 devices_changed and the device list
 # then becomes devices_next. Recorded v2 bodies are read at GET /_test/account-posts.
-ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": "", "read": "", "covers_less": 0, "fail_reads": 0, "bundle_fail": False}
+ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": "", "read": "", "covers_less": 0, "fail_reads": 0, "bundle_fail": False, "bundle_corrupt": False}
 # MOCK_HEALTH_FAIL_AFTER=<n>: every curl health probe after the n-th is a 503.
 HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
 # MOCK_SYNC_HEALTH_FAIL_FIRST=<n>: the first n health checks made by the sync code
@@ -820,6 +820,8 @@ class Handler(BaseHTTPRequestHandler):
             digest = snapshot_digest(ordered[-1]["snapshot"])
             if ESCROW_BUNDLE_DIGEST == "wrong":
                 digest = "0" * 64
+            if ACCOUNT["bundle_corrupt"]:
+                sealed = b"not an age document"
             self._send_json(200, {"format": "agmsg_age_v1_handoff", "epochs": [e["epoch"] for e in ordered],
                                   "snapshot_sha256": digest, "bundle": base64.b64encode(sealed).decode()})
             return
@@ -1277,6 +1279,10 @@ class Handler(BaseHTTPRequestHandler):
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        if self.path == "/_test/account-bundle-corrupt":
+            ACCOUNT["bundle_corrupt"] = True
+            self._send_json(200, {"ok": True})
+            return
         if self.path == "/_test/account-bundle-fail":
             ACCOUNT["bundle_fail"] = True
             self._send_json(200, {"ok": True})

@@ -1,6 +1,6 @@
-import { execFile, spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -115,14 +115,26 @@ describeDatabase("sync client against the reference server", () => {
     expect(curl.stdout).toBe("200");
 
     // the epoch body the client's own command writes is accepted as sent
+    const current = { key_id: "client-key-1", epoch_revision: 0, writer_generation: 0,
+      recipient: keys.recipient, previous_snapshot_sha256: null };
+    const config = { name: "client-wire", remote_key: { current, epochs: [current] }, remote_binding: {
+      endpoint: origin, server_instance_id: "018f3f7e-1111-7000-8000-000000000001",
+      remote_team_id: teamId, protocol_version: 1, cipher_profile: "age-v1", team_mode: "default",
+      connected_at: "2026-12-29T00:00:00Z", disconnected_at: null,
+      capabilities: { write_allowed_ciphers: ["age-v1"] } } };
+    mkdirSync(join(home, "teams", "client-wire"), { recursive: true });
+    writeFileSync(join(home, "teams", "client-wire", "config.json"), JSON.stringify(config));
+    mkdirSync(join(home, "run", "remote-credentials", "client-wire", "keys"), { recursive: true });
+    copyFileSync(keys.age_identity_file, join(home, "run", "remote-credentials", "client-wire", "keys", "client-key-1.key"));
+    const sync = await import(resolve(repo, "scripts/internal/remote-sync.mjs"));
     const snapshotFile = join(home, "snapshot.json");
-    writeFileSync(snapshotFile, JSON.stringify({ epoch_revision: "0", history: [{ epoch_revision: "0" }] }));
-    const made = spawnSync(process.execPath, [
-      resolve(repo, "scripts/internal/remote-sync.mjs"), "escrow-epoch-body",
+    writeFileSync(snapshotFile, JSON.stringify(sync.initialAgeSnapshot(config, "client-wire")));
+    // Body construction may ask this server about account-key support, so keep its event loop running.
+    const made = await promisify(execFile)(process.execPath, [
+      resolve(repo, "scripts/internal/remote-sync.mjs"), "escrow-epoch-body", "--team", "client-wire",
       "--epoch", "1", "--key-id", "client-key-1", "--recipient", keys.recipient,
       "--identity", keys.age_identity_file, "--snapshot", snapshotFile, "--team-id", teamId,
-    ], { encoding: "utf8", env: { ...process.env, AGMSG_SYNC_CONNECTION_DIR: home, SKILL_DIR: home } });
-    expect(made.status, made.stderr).toBe(0);
+    ], { encoding: "utf8", env: { ...process.env, AGMSG_SYNC_CONNECTION_DIR: home, AGMSG_SYNC_STORAGE_DIR: home, SKILL_DIR: home } });
     const epochBody = JSON.parse(made.stdout);
     expect(Object.keys(epochBody).sort()).toEqual(["epoch", "identity", "key_id", "recipient", "sig", "snapshot_b64"]);
     const token = JSON.parse((await import("node:fs")).readFileSync(issued.file, "utf8")).access_token as string;
