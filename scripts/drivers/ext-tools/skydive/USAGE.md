@@ -35,6 +35,7 @@ This adapter never answers Skydive's own prompts.
 | `skydive result (ZKnnnnnn): ...` | The model's own answer, read from the task title. Check important results at the source. |
 | `skydive: failed (ID)` | Skydive reported the task failed. |
 | `skydive: still running. Ticket ID` | Not done inside the adapter's wait limit. Send the body `result ID` later to fetch it. |
+| `skydive: finished, but the answer did not come back in the expected form` | The task is done but its title was not in the expected shape; look at it in Skydive. Final. |
 | `skydive: needs a person` | Paused or unconfirmed: someone has to look at Skydive on the Mac. Then send `result ID`. |
 | `skydive: busy` / `not ready` | Nothing was sent: Skydive is busy, closed, or has a draft in its input box. |
 | `skydive: not submitted` | The CLI refused the task and Return was not pressed (the reason follows). If it had already typed the text, the text may still be in Skydive's input box, which blocks the next task until a person clears it. |
@@ -53,7 +54,9 @@ without an answer. Every reply therefore ends with one short line for each
 earlier message of yours that is still open, for example
 `earlier message <id>: still open, ticket ZK123456. Send 'result ZK123456' for the answer.`,
 or `... no ticket, unknown.` (stated once, then closed). A row stops being
-listed once its result or failure was returned. The body `pending` lists them
+listed once its result or failure was returned, or the CLI can say nothing more
+about it, or it has been open for more than 7 days (then it is stated once as
+unknown). The body `pending` lists them
 on request and submits nothing; it shows only your own messages. `pending` is
 therefore not a task. Closed rows are deleted after 30 days.
 

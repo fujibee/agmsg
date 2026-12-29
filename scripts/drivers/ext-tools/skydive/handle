@@ -118,9 +118,15 @@ render() {
       say "skydive: failed ($id)${text:+: $text}" ;;
     pending|submitted|timeout)
       say "skydive: still running. Ticket $id. Send the body 'result $id' later to fetch the answer. Nothing is resent." ;;
-    paused|unconfirmed|unverified|controls_unavailable|access_denied)
+    unverified)
+      [ -z "${row:-}" ] || write_row submitted "$id" "" 1
+      say "skydive: finished, but the answer did not come back in the expected form (ticket $id). Look at the task in Skydive. It is not resubmitted." ;;
+    paused|unconfirmed|controls_unavailable|access_denied)
       say "skydive: needs a person (state: $st). Ticket $id. Look at Skydive on the Mac and deal with its prompt yourself; this adapter never answers it. Then send 'result $id'. Nothing is resent." ;;
     *)
+      # Final: the CLI cannot say more about this ticket (for example its
+      # record is gone), and asking again will not change that.
+      [ -z "${row:-}" ] || write_row unknown "$id" "$err" 1
       if [ -n "$err" ]; then say "skydive: unknown. CLI said: $err${id:+ Ticket $id.}"; fi
       say "skydive: unknown (state '$st')${id:+. Ticket $id}" ;;
   esac
@@ -174,15 +180,20 @@ other_submit_live() {
 # An open row with no ticket gets the certain-match lookup first; no match
 # closes it as unknown (stated once). Submits nothing.
 build_note() {
-  local f id line
+  local f id line old_open
   NOTE=""
+  # Open for more than 7 days: nothing will change it any more.
+  old_open="$(find "$ledger" -maxdepth 1 -type f ! -name '*.tmp.*' -mtime +7 -exec grep -L -x 'answered=1' {} + 2>/dev/null || true)"
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     id="${f##*/}"
     [ "$id" != "${mid:-}" ] || continue
     _sd_row_load "$f" || continue
     [ "$r_answered" != 1 ] || continue
-    if [ -n "$r_ticket" ]; then
+    if [ -n "$old_open" ] && printf '%s\n' "$old_open" | grep -q -x -F "$f"; then
+      put_row "$f" unknown "$r_ticket" "open for more than 7 days" 1 "$r_task" "$r_url"
+      line="earlier message $id: open for more than 7 days, closed as unknown${r_ticket:+ (ticket $r_ticket)}. Check Skydive on the Mac."
+    elif [ -n "$r_ticket" ]; then
       line="earlier message $id: still open, ticket $r_ticket. Send 'result $r_ticket' for the answer."
     elif other_submit_live; then
       line="earlier message $id: being submitted right now."

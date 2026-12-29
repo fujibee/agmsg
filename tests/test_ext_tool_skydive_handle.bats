@@ -323,7 +323,7 @@ kill_hanging() {
   [ "$output" = "skydive: no open messages from you." ]
 }
 
-@test "skydive handle: closed rows older than 30 days are pruned, open ones are kept" {
+@test "skydive handle: closed rows older than 30 days are pruned, an old open row is closed not deleted" {
   mkdir -p "$LEDGER"
   printf 'state=submitted\nticket=ZK100009\nurl=0\nreason=\nfrom=alice\nanswered=1\ntask=old\n' > "$LEDGER/old-closed"
   printf 'state=submitted\nticket=ZK100008\nurl=0\nreason=\nfrom=alice\nanswered=0\ntask=old\n' > "$LEDGER/old-open"
@@ -331,7 +331,7 @@ kill_hanging() {
   ask alice "a task" fresh
   [ ! -e "$LEDGER/old-closed" ]
   [ -e "$LEDGER/old-open" ]
-  has "earlier message old-open: still open, ticket ZK100008"
+  has "earlier message old-open: open for more than 7 days, closed as unknown (ticket ZK100008)"
 }
 
 @test "skydive handle: a lock with no pid yet is busy, unless the lock is old" {
@@ -342,4 +342,36 @@ kill_hanging() {
   touch -t 202001010000 "$BATS_TEST_TMPDIR/cfg/skydive-bot.skydive/lock"
   ask alice "task" m-after
   has "skydive result (ZK100001): 383"
+}
+
+@test "skydive handle: unverified is final: stated plainly, not a prompt to deal with, and the row closes" {
+  printf '%s\n' '{"id":"ZK100001","state":"unverified"}' > "$D/wait_out"
+  printf '2' > "$D/wait_rc"
+  ask alice "task" unv-1
+  has "did not come back in the expected form"
+  [ "${output#*needs a person}" = "$output" ]
+  ask alice "pending"
+  [ "$output" = "skydive: no open messages from you." ]
+}
+
+@test "skydive handle: a ticket the CLI can no longer load closes its row as unknown, once" {
+  printf 'hang' > "$D/wait_mode"
+  start_hanging "first task" gone1
+  kill_hanging
+  printf '%s\n' '{"error":"ticket record is missing"}' > "$D/result_out"
+  printf '1' > "$D/result_rc"
+  ask alice "result ZK100001"
+  has "unknown. CLI said: ticket record is missing"
+  ask alice "pending"
+  [ "$output" = "skydive: no open messages from you." ]
+}
+
+@test "skydive handle: an open row older than 7 days is closed as unknown, stated once" {
+  mkdir -p "$LEDGER"
+  printf 'state=submitted\nticket=ZK100007\nurl=0\nreason=\nfrom=alice\nanswered=0\ntask=old\n' > "$LEDGER/stuck"
+  touch -t 202001010000 "$LEDGER/stuck"
+  ask alice "a task" fresh-1
+  has "earlier message stuck: open for more than 7 days, closed as unknown (ticket ZK100007)"
+  ask alice "a task" fresh-2
+  [ "${output#*stuck}" = "$output" ]
 }
