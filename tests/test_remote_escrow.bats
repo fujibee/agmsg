@@ -1976,15 +1976,23 @@ start_escrow_daemon() {
   run bash "$SCRIPTS/remote.sh" escrow-sync testteam
   [ "$status" -eq 0 ]
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 2 ]
+  # These local aliases stand in for separate computers. Their retained trust
+  # checkpoints must be separate too, or advancing the source looks like a
+  # rollback on the receiving alias before it has imported the new bundle.
+  local source_trust="${AGMSG_SYNC_TRUST_DIR:-$TEST_SKILL_DIR/run/remote-trust}"
+  export AGMSG_SYNC_TRUST_DIR="$TEST_SKILL_DIR/run/pulled-trust"
   printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
   [ "$status" -eq 0 ]
   has "$output" "The team key came from the server's escrow."
+  mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
+  : > "$TEST_SKILL_DIR/run/sync-supervisor/testteam.hold"
   start_escrow_daemon
   local view="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json" pid i starts
   wait_for_file_contains "$view" '"state":"running"'
   pid="$(jq -r '.pid' "$view")"
   [ "$pid" -gt 1 ]
+  wait_for_file_contains "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" '"event":"escrow.sync".*"status":0'
   # Three minutes covers several real engine and supervisor cycles. Fail as
   # soon as a replacement is observed; a repeating import must never order it.
   for i in $(seq 1 90); do
@@ -2009,19 +2017,25 @@ start_escrow_daemon() {
   # Publish one more real epoch using the fixture's readable-key form, then
   # restore its account key. The running peer must wake ONCE for that change.
   curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$(printf '%s' "$ACCOUNT_ROTATION_SETUP" | jq '.read="absent"')" >/dev/null
-  run bash "$SCRIPTS/key.sh" rotate testteam
+  run env AGMSG_SYNC_TRUST_DIR="$source_trust" bash "$SCRIPTS/key.sh" rotate testteam
   [ "$status" -eq 0 ]
-  push_once
-  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  AGMSG_SYNC_TRUST_DIR="$source_trust" push_once
+  run env AGMSG_SYNC_TRUST_DIR="$source_trust" bash "$SCRIPTS/remote.sh" escrow-sync testteam
   [ "$status" -eq 0 ]
   [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 3 ]
   curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$ACCOUNT_ROTATION_SETUP" >/dev/null
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
   local replacement=""
   for i in $(seq 1 300); do
     replacement="$(jq -r '.pid // empty' "$view")"
     if [ -n "$replacement" ] && [ "$replacement" != "$pid" ]; then break; fi
     sleep 0.2
   done
+  if [ -z "$replacement" ] || [ "$replacement" = "$pid" ]; then
+    cat "$TEST_SKILL_DIR/run/agmsgd.log" >&3
+    cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" >&3
+  fi
   [ -n "$replacement" ]
   [ "$replacement" != "$pid" ]
   for i in $(seq 1 90); do
