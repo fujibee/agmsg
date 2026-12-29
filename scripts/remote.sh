@@ -3435,7 +3435,7 @@ cmd_pull() {
         escrow_refused=1
         if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
           _remote_key_wait_record "$team" approval || true
-        else
+        elif [ "$_REMOTE_ESCROW_NO_KEY" -ne 1 ]; then
           _remote_key_wait_record "$team" checking || true
         fi
         if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ] && [ "$ask_for_team" -eq 0 ] && [ "$e2ee" -eq 0 ]; then
