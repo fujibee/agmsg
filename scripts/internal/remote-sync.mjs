@@ -80,7 +80,7 @@ function usage() {
   remote-sync.sh export-age-handoff --team NAME --out FILE
   remote-sync.sh verify-age-handoff --team NAME --bundle FILE --out-dir DIRECTORY
   remote-sync.sh install-age-handoff-identities --team NAME --bundle FILE
-  remote-sync.sh escrow-epoch-body --epoch N --key-id ID --recipient AGE1 --identity FILE --snapshot FILE
+  remote-sync.sh escrow-epoch-body --team NAME --epoch N --team-id UUID
   remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
   remote-sync.sh once --team NAME [--limit N]
   remote-sync.sh history --team NAME [--limit N]
@@ -6966,8 +6966,49 @@ export async function buildEscrowBodyV2({ chain, epoch, identities, account, dev
   return { body, text };
 }
 
+// A local own-key decision always wins over the server. Older bindings have
+// no kind: only a matching unfinished connect, or the server naming a snapshot
+// already in this computer's confirmed chain, establishes publication intent.
+export async function assertEscrowPublishAllowed(team, { ownOnly = false } = {}) {
+  const stored = await readConnectedBinding(team);
+  if (stored.team_mode === "own") {
+    throw new Error(`Team '${team}' keeps its own key, so it is not sent to the server. Nothing was sent.`);
+  }
+  if (ownOnly) return stored;
+  if (stored.team_mode === "default") return stored;
+  const unknown = () => new Error(`Could not tell whether team '${team}' keeps its own key, so nothing was sent.`);
+  const root = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!root) throw unknown();
+  const origin = apiOriginOf(root, stored.endpoint);
+  try {
+    const pending = await readBoundedAuthorityFile(
+      join(root, "run", "remote-credentials", `escrow-pending.${team}`), 8192, true);
+    const lines = pending.toString("utf8").split("\n");
+    if (lines.length === 5 && lines[4] === "" && lines[0] === "escrow-pending-v1" &&
+        lines[1] === stored.endpoint.replace(/\/$/u, "") &&
+        /^https?:\/\/.+/u.test(lines[2]) &&
+        new URL(lines[2]).origin === new URL(stored.device_endpoint || origin.origin).origin &&
+        /^(?:all|from:.+)$/u.test(lines[3])) return stored;
+  } catch { /* no authenticated local connect intent; require an existing epoch */ }
+  try {
+    const responseFile = process.env.AGMSG_ESCROW_SERVER_RESPONSE;
+    if (!responseFile) throw unknown();
+    const answer = parseStrictJson((await readBoundedAuthorityFile(responseFile, 8 * 1024 * 1024, true)).toString("utf8"));
+    if (!Array.isArray(answer?.epochs) || answer.epochs.length === 0 || answer.epochs.length > 1000 ||
+        answer.epochs.some((epoch, index) => epoch !== index + 1) ||
+        !/^[0-9a-f]{64}$/u.test(answer.snapshot_sha256 ?? "")) throw unknown();
+    const chain = await localSnapshotChain(team);
+    const known = chain[answer.epochs.length - 1];
+    // The digest binds the key id, recipient, revision and complete history;
+    // the server's uncorrelated claim that it has some key is insufficient.
+    if (!known || ageSnapshotDigest(known) !== answer.snapshot_sha256) throw unknown();
+    return stored;
+  } catch { throw unknown(); }
+}
+
 // The v2 body for a team whose account has a key; null when it has none (today's body then).
 async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
+  await assertEscrowPublishAllowed(team);
   const stored = await readConnectedBinding(team);
   // The account key and the device list are served by the api (app) host, not the data plane.
   const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
@@ -6999,6 +7040,16 @@ async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
 // The body of POST <address>/v1/keys/epochs. It carries the epoch's private
 // identity, so it goes to stdout for a 0600 file and nowhere else.
 export async function escrowEpochBody(args) {
+  // No team key is read, including for a sealed v2 body, until the local
+  // binding permits publication. A server's refusal comes too late to protect
+  // a readable v1 request body.
+  if (args.meta === undefined) {
+    if (args.team === undefined) throw new Error("Could not tell whether this team keeps its own key, so nothing was sent.");
+    const allowed = await assertEscrowPublishAllowed(requireName(args.team, "team"));
+    if (args["team-id"] !== undefined && args["team-id"] !== allowed.remote_team_id) {
+      throw new Error("the publication team does not match the connected team; nothing was sent");
+    }
+  }
   const epoch = Number(args.epoch);
   if (!Number.isInteger(epoch) || epoch < 1) throw new Error("escrow-epoch-body requires --epoch >= 1");
   let keyId = args["key-id"];
@@ -7306,13 +7357,14 @@ async function main() {
   if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
-        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle"].includes(command)) {
+        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check"].includes(command)) {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
   if (command === "export-age-snapshot") { await exportAgeSnapshot(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
   if (command === "escrow-epoch-body") { await escrowEpochBody(args); return; }
+  if (command === "escrow-publish-check") { await assertEscrowPublishAllowed(requireName(args.team, "team"), { ownOnly: args["own-only"] !== undefined }); return; }
   if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }
   if (command === "export-age-handoff") { await exportAgeHandoff(args); return; }
   if (command === "write-roster-snapshot") {

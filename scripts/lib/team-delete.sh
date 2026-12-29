@@ -139,6 +139,9 @@ _agmsg_team_delete_rm_family() {   # <team> <name> <prefix> <suffix> [rm_reclaim
 # so no extra name list needs to be threaded in from the caller.
 agmsg_team_delete_run_records() {
   local team="$1" team_dir="$2" config="$3" name t a
+  # A later team with the same local name must not inherit a previous
+  # connect's permission to publish its first key.
+  rm -f "${AGMSG_SYNC_CONNECTION_DIR:-$SKILL_DIR}/run/remote-credentials/escrow-pending.$team"
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     _agmsg_team_delete_rm_family "$team" "$name" actas .session 1
