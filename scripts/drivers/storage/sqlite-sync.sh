@@ -3506,12 +3506,19 @@ storage_sync_apply_read_ranges() {
 # events, read cursors, the pulled tip, member rows). One query, no write. The engine keeps it in
 # memory and skips the compute while it and the context stay the same; read-ranges-apply returns the
 # same value after its own writes.
+#
+# It runs every cycle, so it skips the schema step (several sqlite3 starts): a store without the
+# tables yet answers a null fingerprint, which the engine reads as "unknown" and answers with a
+# real compute.
 storage_sync_read_ranges_fingerprint() {
-  local team="$1" server="$2" remote="$3" protocol="$4" tl
+  local team="$1" server="$2" remote="$3" protocol="$4" tl out
   _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
-  _sqlite_sync_schema "$team" || return $?
   tl="$(_sqlite_lit "$team")"
-  _sqlite_data "$team" "SELECT json_object('type','sync_read_ranges_fingerprint','fingerprint',
+  out=$(_sqlite_data "$team" "SELECT json_object('type','sync_read_ranges_fingerprint','fingerprint',
     json_array((SELECT generation FROM sync_store_metadata WHERE singleton=1),
-      COALESCE((SELECT n FROM sync_read_dirty WHERE local_team='$tl'),0)));"
+      COALESCE((SELECT n FROM sync_read_dirty WHERE local_team='$tl'),0)));" 2>/dev/null) || out=""
+  case "$out" in
+    '{"type":"sync_read_ranges_fingerprint","fingerprint":['*) printf '%s\n' "$out" ;;
+    *) printf '%s\n' '{"type":"sync_read_ranges_fingerprint","fingerprint":null}' ;;
+  esac
 }

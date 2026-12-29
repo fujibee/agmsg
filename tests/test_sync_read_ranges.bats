@@ -303,6 +303,9 @@ _random_histories() {   # <seed>...
 }
 
 @test "read ranges fingerprint: moves with a read, a pull and the apply's own writes, not with a compute; the apply returns it" {
+  # a store the sync step has never touched: unknown, which the engine answers with a compute
+  storage_init fresh >/dev/null
+  [ "$(storage_sync_read_ranges_fingerprint fresh "$SERVER_ID" "$TEAM_ID" 1)" = '{"type":"sync_read_ranges_fingerprint","fingerprint":null}' ]
   _basic_stream
   _ranges 8 8 >/dev/null
   local f0 f1 f2 f3
