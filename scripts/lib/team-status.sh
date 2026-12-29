@@ -448,6 +448,19 @@ agmsg_team_render_human_row() {
   printf '  %s (%s) — %s   [%s %s @%s activity=%s delivery=%s identity=%s reach=%s]\n' \
     "$member" "$type_display" "$project" "$terminal" "$pane" "$container" \
     "$activity" "$delivery" "$consistency" "$reach_summary"
+  # An ext-tool member: say where its usage notes are, in the same words the
+  # send step of SKILL.md uses. Text only (no process started, nothing read);
+  # --json output is unchanged. The command answers plainly when the tool has
+  # no USAGE.md.
+  # The three values are shell-quoted (printf -v, a builtin: no process) so the
+  # line runs as shown for a path or a name with a space or a shell character.
+  if [ -n "$tool" ] && [ -n "${SCRIPT_DIR:-}" ] && [ -n "${TEAM:-}" ]; then
+    local _q_script _q_team _q_member
+    printf -v _q_script '%q' "$SCRIPT_DIR/ext-tool.sh"
+    printf -v _q_team '%q' "$TEAM"
+    printf -v _q_member '%q' "$member"
+    printf '    before your first send: bash %s usage %s %s\n' "$_q_script" "$_q_team" "$_q_member"
+  fi
   [ "$consistency" = ok ] && return 0
   _agmsg_team_identity_detail pane_label "$pane_label"
   _agmsg_team_identity_detail agent_key "$agent_key"
