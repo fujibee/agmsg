@@ -2118,14 +2118,14 @@ keyed_server_and_new_computer() {
   stop_engine pulled-team
 }
 
-@test "escrow-install: a key refused with another error code than not_found never opens an approval page" {
+@test "escrow-install: a key refused with another code than not_found (the open-source server answers team-not-found) never opens an approval page" {
   skip_if_no_age
   keyed_server_and_new_computer
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
   [ "$status" -eq 0 ]
   local codes_after_pull
   codes_after_pull="$(device_state | jq -r '.codes')"
-  curl -sS "$ENDPOINT/_test/refusal-code?value=team_not_found_here" >/dev/null
+  curl -sS "$ENDPOINT/_test/refusal-code?value=team-not-found" >/dev/null
   # the answer's code contains the letters but is not the exact code
   run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
   [ "$status" -ne 0 ]
