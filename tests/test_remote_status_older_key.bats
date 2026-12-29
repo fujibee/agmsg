@@ -107,7 +107,9 @@ tree_sum() {
   store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
   log=$(find "$AGMSG_STORAGE_PATH" -name events.jsonl | head -n 1)
   [ -n "$log" ]
-  rm -f "$(dirname "$log")"/read-cursors.tsv* "$(dirname "$log")"/.read-cursors* 2>/dev/null || true
+  rm -f "$(dirname "$log")/.read-cursor-v1" "$(dirname "$log")"/read-cursors.tsv
+  [ ! -e "$(dirname "$log")/.read-cursor-v1" ]
+  [ ! -e "$(dirname "$log")/read-cursors.tsv" ]
   before=$(tree_sum "$(dirname "$log")")
   [ "$(final_count)" = 1 ]
   [ "$(json_count)" = 1 ]
