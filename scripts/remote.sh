@@ -1392,6 +1392,8 @@ _remote_escrow_local_epoch() {
 # same key already held there is fine; another key is a stop.
 # One private, run-scoped copy of the server's public answer. Every body still
 # checks local own-key intent; legacy permission checks reuse this answer.
+# A killed run may leave this private file: it contains public metadata and
+# sealed copies only, never a readable identity.
 _remote_escrow_with_query_cache() {
   local AGMSG_ESCROW_SERVER_RESPONSE _REMOTE_ESCROW_QUERY_CACHE_KEY="" _REMOTE_ESCROW_QUERY_CACHE_OWNED=1 rc=0
   AGMSG_ESCROW_SERVER_RESPONSE="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-query.XXXXXX")" || return 1
@@ -1569,9 +1571,9 @@ _remote_escrow_send_epoch() {
 # The server's wait after a 429, carried to the caller that schedules the next try (escrow-sync prints
 # it for the engine). Set to nothing at the start of every escrow-sync.
 _REMOTE_ESCROW_RETRY_AFTER=""
-# One line on stderr, read by the engine that runs escrow-sync: the wait the server asked for.
+# One line on stdout, read by the engine that runs escrow-sync: the wait the server asked for.
 _remote_escrow_say_wait() {
-  [ -z "$_REMOTE_ESCROW_RETRY_AFTER" ] || printf 'retry-after %s\n' "$_REMOTE_ESCROW_RETRY_AFTER" >&2
+  [ -z "$_REMOTE_ESCROW_RETRY_AFTER" ] || printf 'retry-after %s\n' "$_REMOTE_ESCROW_RETRY_AFTER"
 }
 _remote_escrow_note_wait() {
   local wait
@@ -3357,7 +3359,7 @@ _remote_cmd_escrow_sync() {
   done
   [ -n "$team" ] || { echo "Usage: remote.sh escrow-sync <team> [--fetch]" >&2; return 1; }
   agmsg_validate_team_name "$team" || return 1
-  cfg="$(_remote_team_config "$team")"
+  cfg="$(_remote_team_config "$team")" || return 1
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; return 1; }
   # An own-key binding never synchronizes a server-held copy, even if the
   # server claims to have one. Fetching it keeps the existing handoff route.
@@ -3365,18 +3367,20 @@ _remote_cmd_escrow_sync() {
     [ "$fetch" -eq 0 ] || return 11
     return 0
   fi
-  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')" || return 1
   # not a device-approved team: nothing to keep in step (and, asked to fetch, the
   # team holds its own key, which the server never had)
   _remote_has_device "$endpoint" || { [ "$fetch" -eq 0 ] || return 11; return 0; }
   _remote_validate_endpoint "$endpoint" || return 1
   [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ] || return 0
-  remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" || return 1
   if [ "$fetch" -eq 1 ]; then
-    snap_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")"; rm -f "$snap_file"
+    snap_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")" || return 1
+    rm -f "$snap_file" || return 1
     bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$team" --out "$snap_file" >/dev/null 2>&1 || {
       rm -f "$snap_file"; echo "agmsg: could not read this machine's key state; the paused messages are kept." >&2; return 1; }
-    snap="$(cat "$snap_file")"; rm -f "$snap_file"
+    snap="$(cat "$snap_file")" || { rm -f "$snap_file"; return 1; }
+    rm -f "$snap_file" || return 1
     local_epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
     case "$local_epoch" in ''|*[!0-9]*) echo "agmsg: this machine's key state is not readable; the paused messages are kept." >&2; return 1 ;; esac
     local_epoch=$((local_epoch + 1))

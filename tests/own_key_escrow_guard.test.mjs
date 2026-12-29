@@ -6,13 +6,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { createHash, createPublicKey, verify } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdir, mkdtemp, readFile, writeFile, copyFile, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { canonicalJson, initialAgeSnapshot, nextLocalAgeSnapshot } from "../scripts/internal/remote-sync.mjs";
+import { canonicalJson, initialAgeSnapshot, nextLocalAgeSnapshot, runEscrowSync } from "../scripts/internal/remote-sync.mjs";
 import { adopt, ensureDevice } from "../scripts/internal/device-token.mjs";
 
 const exec = promisify(execFile);
@@ -311,8 +311,17 @@ test("a rate-limited key question preserves retry-after and sends no body", asyn
   const f = await fixture(t, null); f.setLimited();
   const result = await f.run("escrow-sync", "t");
   assert.notEqual(result.code, 0);
-  assert.match(result.stderr, /retry-after 1/);
+  assert.match(result.stdout, /retry-after 1/);
   assert.doesNotMatch(result.stderr, /Could not tell/);
+  assert.equal(f.bodies.length, 0);
+});
+
+for (const fetchNewer of [false, true]) test(`the engine receives the server wait through the real shell (fetch=${fetchNewer})`, async t => {
+  const f = await fixture(t, null); f.setLimited();
+  const report = {};
+  const spawnCall = (command, args, options) => spawn(command, args, { ...options, env: f.env });
+  assert.equal(await runEscrowSync("t", scripts, fetchNewer, spawnCall, report), 1);
+  assert.equal(report.retryAfterS, 1);
   assert.equal(f.bodies.length, 0);
 });
 
