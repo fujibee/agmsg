@@ -127,7 +127,7 @@ setup_test_env() {
   # own pane. Tests that want a terminal set these AFTER this call, against a
   # fake on PATH. CI runners carry none of these, so nothing changes there.
   _agmsg_clear_terminal_env
-  unset AGMSG_HOME AGMSG_INSTALL_HOME
+  unset AGMSG_HOME AGMSG_INSTALL_HOME AGMSG_STORAGE_PATH
   agmsg_guard_real_state_begin
   # Saved ONCE (first call wins, via :=): a test that calls teardown_test_env
   # and then setup_test_env again within its OWN body (several in
