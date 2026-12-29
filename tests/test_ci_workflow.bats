@@ -190,10 +190,23 @@
   [ "$(grep -cF 'needs.changes.outputs.reuse_run' "$workflow" || true)" = 0 ]
 }
 
-@test "CI: the macOS storage contract runs whenever its inputs change, even when the shard skips its suite" {
+@test "CI: the macOS storage contract runs with the macOS shards when its inputs change" {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
-  # The step is gated on contracts_needed alone, not on the shard's gate, and
-  # bats is installed for it even when the suite is skipped.
-  grep -Fq "if: matrix.os == 'macos-latest' && matrix.shard == 5 && needs.changes.outputs.contracts_needed != 'false' && !cancelled()" "$workflow"
-  grep -Fq "|| (matrix.os == 'macos-latest' && matrix.shard == 5 && needs.changes.outputs.contracts_needed != 'false')" "$workflow"
+  # Gated on the macOS shards running (daily, release pull request, macos
+  # label) and on contracts_needed, not on the shard's own suite gate; bats is
+  # installed for it even when the suite is skipped.
+  grep -Fq "if: matrix.os == 'macos-latest' && matrix.shard == 5 && needs.changes.outputs.macos != 'false' && needs.changes.outputs.contracts_needed != 'false' && !cancelled()" "$workflow"
+  grep -Fq "|| (matrix.os == 'macos-latest' && matrix.shard == 5 && needs.changes.outputs.macos != 'false' && needs.changes.outputs.contracts_needed != 'false')" "$workflow"
+}
+
+@test "CI: an ordinary pull request takes no macOS runner for the bats shards" {
+  local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
+  grep -Fq "runs-on: \${{ (matrix.os == 'macos-latest' && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.macos == 'false')) && 'ubuntu-latest' || matrix.os }}" "$workflow"
+}
+
+@test "CI: where macOS runs, the bats gate checks all six macOS shards by name, runner and result" {
+  local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
+  grep -Fq "name: Check that every macOS shard ran on macOS and passed" "$workflow"
+  grep -Fq "if: needs.changes.outputs.macos != 'false' && needs.changes.outputs.docs_only != 'true'" "$workflow"
+  grep -Fq 'for shard in 1 2 3 4 5 6; do' "$workflow"
 }
