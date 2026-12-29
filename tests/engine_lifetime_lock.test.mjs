@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -407,6 +407,54 @@ test('a live engine that releases while its record is aside: the record put back
   assert.equal(existsSync(f), true, 'release looked at the path only');
   const live = new Set([500]);
   assert.equal(acquireEngineLock({ runDir, team: 'alpha', pid: 500, isAlive: alive(live), cmdlineOf: engineCmd('alpha') }).held, true);
+});
+
+// The real caller: an engine that cannot put a live engine's lock back ends with the usual exit
+// code and says why and where the file is, instead of "already running (another process)".
+test('the engine start: a lock that could not be put back is named on stderr with its reason and path, exit code unchanged', async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'agmsg-lock-caller-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(path.join(root, 'run'), { recursive: true });
+  const fake = path.join(root, 'remote-sync.mjs');   // its command line must look like the team's engine
+  writeFileSync(fake, 'setTimeout(() => {}, 60000);\n');
+  const live = spawn(process.execPath, [fake, 'run', '--team', 'alpha'], { stdio: 'ignore' });
+  t.after(() => live.kill());
+  await new Promise((r) => setTimeout(r, 200));
+  const kept = `${engineLockPath(path.join(root, 'run'), 'alpha')}.reap.200.zz`;
+  writeFileSync(kept, `${JSON.stringify({ format: 1, team: 'alpha', pid: live.pid, token: 'kept' })}\n`);
+  const harness = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const real = fs.linkSync;
+    fs.linkSync = (from, to) => { if (String(from).includes('.reap.')) throw Object.assign(new Error('injected'), { code: 'EIO' }); return real(from, to); };
+    syncBuiltinESMExports();
+    const m = await import(${JSON.stringify(path.join(REPO, 'scripts/internal/remote-sync.mjs'))});
+    m.takeEngineLifetimeLock('alpha');
+    process.stdout.write('HELD');`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', harness], { env: { ...process.env, SKILL_DIR: root, AGMSG_SYNC_CONNECTION_DIR: root }, encoding: 'utf8', timeout: 20000 });
+  assert.equal(r.stdout, '');
+  assert.equal(r.status, 14);
+  assert.match(r.stderr, /could not be put back \(EIO\)/);
+  assert.ok(r.stderr.includes(kept), r.stderr);
+  assert.equal(existsSync(kept), true);
+});
+
+// A stalled mover can take a start's own fresh lock aside between its publish and its look: it
+// puts it back and goes on as the holder.
+test('a start whose own lock was taken aside right after its publish puts it back and holds', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  const lock = engineLockPath(runDir, 'alpha');
+  const own = acquireEngineLock({
+    runDir, team: 'alpha', pid: 500, isAlive: alive(new Set([500])), cmdlineOf: engineCmd('alpha'),
+    restoreLink: (from, to) => linkSync(from, to),
+  });
+  assert.equal(own.held, true);
+  // the same situation, driven by hand: the lock goes aside, a second look finds it
+  renameSync(lock, `${lock}.reap.200.zz`);
+  const next = acquireEngineLock({ runDir, team: 'alpha', pid: 600, isAlive: alive(new Set([500, 600])), cmdlineOf: engineCmd('alpha') });
+  assert.equal(next.held, false);
+  assert.equal(next.holder.pid, 500);
 });
 
 test('replacing a stale record: a contender that read it before another replaced it leaves the new lock alone', (t) => {

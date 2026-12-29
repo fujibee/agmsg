@@ -125,10 +125,17 @@ function settleAsideLocks({ runDir, path, token, team, isAlive, cmdlineOf, resto
     const file = `${runDir}/${name}`;
     const kept = readRecord(file);
     if (!kept) continue;
+    // A stalled mover can have taken this start's own lock aside between its publish and this look:
+    // put it back and carry on as the holder.
+    if (kept.token === token) { try { restoreLink(file, path); unlinkSync(file); } catch { /* the path is taken, or it failed */ } continue; }
     if (!liveHolder(kept, team, { isAlive, cmdlineOf })) { try { unlinkSync(file); } catch { /* gone */ } continue; }
     if (readRecord(path)?.token === token) { try { unlinkSync(path); } catch { /* gone */ } }
-    try { restoreLink(file, path); try { unlinkSync(file); } catch { /* gone */ } } catch { /* the path is taken, or it failed: the file stays for the next start */ }
-    return kept;
+    try { restoreLink(file, path); try { unlinkSync(file); } catch { /* gone */ } return { holder: kept }; }
+    catch (error) {
+      // The path taken again is not a failure: that lock is someone's, and the file stays for the
+      // next start. Any other failure is reported with the file's path.
+      return error?.code === "EEXIST" ? { holder: kept } : { holder: kept, kept: file, reason: error?.code ?? "unknown" };
+    }
   }
   return null;
 }
@@ -156,8 +163,8 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
   };
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (publish()) {
-      const kept = settleAsideLocks({ runDir, path, token, team, isAlive, cmdlineOf, restoreLink });
-      if (kept) return { held: false, holder: kept };
+      const settled = settleAsideLocks({ runDir, path, token, team, isAlive, cmdlineOf, restoreLink });
+      if (settled) return { held: false, ...settled };
       return { held: true, token, record: mine, release: () => releaseEngineLock({ runDir, team, token }) };
     }
     const record = readRecord(path);

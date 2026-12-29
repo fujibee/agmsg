@@ -7143,6 +7143,10 @@ export function takeEngineLifetimeLock(team) {
     installTeamConfigLockSignalHandlers();
     return;
   }
+  if (lock.kept) {
+    process.stderr.write(`agmsg: this engine for team '${team}' is ending: a lock left by a running engine was moved aside and could not be put back (${lock.reason}). It is kept at ${lock.kept}; the next start looks at it again.\n  See: remote.sh sync status ${team}\n`);
+    process.exit(EXIT_SYNC_HELD);
+  }
   const who = lock.holder ? `pid ${lock.holder.pid}${lock.holder.supervisor ? " (started by agmsgd)" : ""}` : "another process";
   process.stderr.write(`agmsg: an engine for team '${team}' is already running (${who}); this one is ending so two engines never write at once.\n  See: remote.sh sync status ${team}\n`);
   process.exit(EXIT_SYNC_HELD);
