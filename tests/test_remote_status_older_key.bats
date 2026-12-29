@@ -165,3 +165,24 @@ skip_if_no_age() {
   store_row 1 550e8400-e29b-41d4-a716-4466554400e1 policy_violation key-older-than-in-force
   [ -z "$(final_count)" ]
 }
+
+# The gate reads the whole config and journal with the shell's own read. A replace over the
+# whole text is quadratic in bash 3.2 (13 s on a 6 KB config of 40 members), so the gate
+# must stay linear: a big indented config and a long journal end within seconds on /bin/bash.
+@test "the gate is fast on a config of 200 members and a journal of 5000 lines (/bin/bash)" {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" t0 t1 i
+  jq '.agents = ([range(200) | {key: ("member-\(.)"), value: {member_id: "018f0000-0000-7000-8000-000000000\(.)", registrations: [{type: "codex", project: "/tmp/p"}]}}] | from_entries)
+      | .remote_key = {current: {key_id: "epoch-1", epoch_revision: 0, recipient: "age1x"}, epochs: [{key_id: "epoch-1", epoch_revision: 0, recipient: "age1x"}]}' "$cfg" > "$cfg.new"
+  mv "$cfg.new" "$cfg"
+  [ "$(wc -c < "$cfg")" -gt 20000 ]
+  : > "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+  for i in $(seq 1 5000); do
+    printf '%s\n' '{"type":"member_joined","id":"018f0000-0000-7000-8000-000000000001","member_id":"m","name":"a","at":"2026-07-30T00:00:00Z"}'
+  done >> "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+  t0=$(date +%s)
+  run /bin/bash -c '. "$1/remote.sh" 2>/dev/null; _remote_quarantine_final_count testteam' _ "$SCRIPTS" </dev/null
+  t1=$(date +%s)
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ $((t1 - t0)) -le 3 ]
+}
