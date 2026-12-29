@@ -903,6 +903,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/_test/grant?"):
             GRANTED_TEAM_IDS.update([t for t in self.path.partition("ids=")[2].split(",") if t])
+            DEVICE_GRANTS.setdefault(AUTHZ.get("grants_sign_key", ""), set()).update(GRANTED_TEAM_IDS)
             sync_shared_device()
             self._send_json(200, {"granted": sorted(GRANTED_TEAM_IDS)})
             return
