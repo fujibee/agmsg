@@ -199,3 +199,63 @@ test("the older-key mark is given only when the newer epoch IS in force here; a 
     message("7", { ...inForce.sealA(), key_id: "key-zz" }));
   assert.notEqual(stranger.reason, "key-older-than-in-force");
 });
+
+// The real case seen on three always-on hosts and one locked computer: the machine holds
+// both keys, has not read the change record yet, and its first post used to go out first.
+for (const kind of ["a new always-on host", "a locked computer that has just been unlocked"]) {
+  test(`${kind} that sends at once after a key change seals its first message with the NEW key`, async () => {
+    const { config } = await twoEpochs({ inForce: false });
+    const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
+    process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
+    const events = [];
+    const preparedKeys = [];
+    let cursor = "0";
+    const changeRecord = { id: "550e8400-e29b-41d4-a716-446655440005", server_seq: "5",
+      server_received_at: "2026-07-20T13:05:00.000000Z", envelope: { v: 1, cipher: "age-v1", key_id: "key-a", blob: "e30=" } };
+    try {
+      await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+        healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+        requestCall: async (_config, path, init) => {
+          if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "5", boundary: "6" });
+          if (path === "/v1/messages" && init?.method === "POST") {
+            events.push("POST");
+            return { acks: JSON.parse(init.body).messages.map((message) => ({ id: message.id, server_seq: "6", disposition: "stored" })) };
+          }
+          if (path.startsWith("/v1/messages?after=")) {
+            const after = path.match(/after=(\d+)/)[1];
+            events.push(`GET ${after}`);
+            return after === "0" ? { messages: [1, 2, 3, 4].map((n) => ({ ...changeRecord, id: `550e8400-e29b-41d4-a716-44665544010${n}`, server_seq: String(n) })).concat([changeRecord]), next_after: "5", has_more: false } :
+              { messages: [], next_after: after, has_more: false };
+          }
+          throw new Error(`unexpected request ${path}`);
+        },
+        driverCall: async (operation, _config, input) => {
+          if (operation === "prepare") {
+            if (input[0].allow_new) preparedKeys.push(input[0].key_id);
+            return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: cursor },
+              ...(input[0].allow_new ? [{ type: "sync_push_candidate", local_position: "1",
+                id: "550e8400-e29b-41d4-a716-446655440006",
+                envelope: { v: 1, cipher: "age-v1", key_id: input[0].key_id, blob: "e30=" } }] : [])];
+          }
+          if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
+          if (operation === "apply") { cursor = "5"; return [{ type: "sync_apply_result", transport_cursor: "5", corrupt_count: 0 }]; }
+          throw new Error(`unexpected driver op ${operation}`);
+        },
+        rosterDriverCall: async () => [],
+        // The change record opens as the announcement; reading it puts epoch 1 in force.
+        evaluateCall: async (_c, _caps, message) => message.server_seq === "5" ?
+          { status: "importable", projection: { kind: "key_rotated" } } : { status: "imported" },
+        activateKeyRotationsCall: async (target) => {
+          target.age_v1_runtime_history = [target.age_v1.epoch_snapshots[1].history[1]];
+        },
+        logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+      });
+    } finally {
+      if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+      else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
+    }
+    assert.deepEqual(preparedKeys, ["key-b"], `the message was sealed with ${preparedKeys.join(",")}`);
+    assert.equal(events[0], "GET 0", `first server call was ${events[0]}`);
+    assert.ok(events.includes("POST"));
+  });
+}
