@@ -1911,7 +1911,7 @@ account_after_connect() {
   account_after_connect 0
   run bash "$SCRIPTS/key.sh" rotate testteam
   [ "$status" -eq 0 ]
-  curl -sS -X POST "$ENDPOINT/_test/account-bundle-fail" -d '{}' >/dev/null
+  curl -sS -X POST "$ENDPOINT/_test/account-bundle-corrupt" -d '{}' >/dev/null
   run bash "$SCRIPTS/remote.sh" escrow-sync testteam
   [ "$status" -eq 0 ]
   has "$output" "could not be refreshed before rotating"
