@@ -40,6 +40,10 @@ function engine(root, env) {
 function view(root, action, env = {}) {
   return spawnSync(process.execPath, [path.join(root, 'scripts', 'internal', 'sync-view.mjs'), action, 'alpha'], { env: cleanEnv(env), encoding: 'utf8' });
 }
+function conditionalWake(root) {
+  return spawnSync(process.execPath, [path.join(root, 'scripts/internal/sync-view.mjs'),
+    'request-restart', 'alpha', '--if-not-running'], { env: cleanEnv(), encoding: 'utf8' });
+}
 function writeState(root, patch = {}) {
   mkdirSync(path.join(root, 'run', 'sync-supervisor'), { recursive: true });
   writeFileSync(path.join(root, 'run', 'sync-supervisor', 'alpha.json'), `${JSON.stringify({
@@ -83,6 +87,40 @@ function foreignEngine(t, root) {
 }
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const gone = async (pid) => { for (let i = 0; i < 40 && alive(pid); i += 1) await new Promise((r) => setTimeout(r, 100)); return !alive(pid); };
+
+test('an unchanged key import leaves a live team engine alone but wakes stopped, waiting, stale and foreign processes', (t) => {
+  const root = install(t, 'agmsgd');
+  const child = foreignEngine(t, root);
+  writeState(root, { pid: child.pid });
+  const request = path.join(root, 'run/sync-supervisor/alpha.restart');
+  assert.equal(conditionalWake(root).status, 0);
+  assert.equal(existsSync(request), false);
+  // A previous request is not erased or refreshed by an equal import.
+  writeFileSync(request, 'previous request\n');
+  const before = statSync(request).mtimeMs;
+  assert.equal(conditionalWake(root).status, 0);
+  assert.equal(statSync(request).mtimeMs, before);
+  for (const patch of [
+    { state: 'awaiting_unlock', pid: null },
+    { state: 'fenced_awaiting_bundle', pid: child.pid },
+    { state: 'held', pid: null },
+    { state: 'stopped', pid: null },
+    { pid: 999999 },
+    { pid: process.pid },
+    { pid: child.pid, updated_at: '2000-01-01T00:00:00Z' },
+  ]) {
+    rmSync(request);
+    writeState(root, patch);
+    const result = conditionalWake(root);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(request), true, JSON.stringify(patch));
+  }
+  // A genuine key change requests one even while the old engine is running.
+  rmSync(request);
+  writeState(root, { pid: child.pid });
+  assert.equal(view(root, 'request-restart').status, 0);
+  assert.equal(existsSync(request), true);
+});
 
 test('an engine started outside agmsgd under agmsgd mode ends with a line naming agmsgd and the unit to disable', (t) => {
   const root = install(t, 'agmsgd');

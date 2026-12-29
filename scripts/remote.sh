@@ -3654,7 +3654,7 @@ cmd_unlock() {
     fi
   fi
 
-  local cfg binding_cipher metadata digest epoch_revision key_id recipient
+  local cfg binding_cipher metadata digest epoch_revision key_id recipient restart_flag=""
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || { echo "agmsg: team not found: $team" >&2; exit 1; }
   binding_cipher="$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')"
@@ -3735,6 +3735,9 @@ EOF
   epoch_revision="$(_remote_json_field "$metadata" '$.epoch_revision')"
   key_id="$(_remote_json_field "$metadata" '$.key_id')"
   recipient="$(_remote_json_field "$metadata" '$.recipient')"
+  if [ "$(_remote_json_field "$metadata" '$.key_material_changed')" = 0 ]; then
+    restart_flag=--if-not-running
+  fi
   echo "Snapshot SHA-256: $digest"
   echo "Snapshot key_id: $key_id"
 
@@ -3886,7 +3889,7 @@ EOF
     # Only a team agmsgd has reported on is asked: a team it knows nothing about has nothing waiting,
     # and no engine is started by this request (the supervisor retries one on-demand round trip).
     if _remote_mode_is_agmsgd && [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.json" ]; then
-      _remote_sync_view request-restart "$team" >/dev/null || echo "agmsg: the key is installed, but agmsgd could not be asked to retry at once; it uses the key at its next try." >&2
+      _remote_sync_view request-restart "$team" "$restart_flag" >/dev/null || echo "agmsg: the key is installed, but agmsgd could not be asked to retry at once; it uses the key at its next try." >&2
     fi
     echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; this team syncs on demand, so no sync engine was started."
     echo "This team is now local and ready for normal use."
@@ -3900,7 +3903,7 @@ EOF
   # recorded for agmsgd (not waited on) so it reads with it. Reporting a failure to start an engine that was never ours
   # to start made a good key install look like a failed one.
   if _remote_mode_is_agmsgd; then
-    _remote_sync_view request-restart "$team" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
+    _remote_sync_view request-restart "$team" "$restart_flag" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
     echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; agmsgd runs the sync engine for this team."
     echo "This team is now local and ready for normal use."
     [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"

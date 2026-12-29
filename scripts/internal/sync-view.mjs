@@ -9,10 +9,11 @@
 // Exit 0 when the asked state is reached or shown, 1 when it is not, 2 for a bad call, 3 for a
 // stop whose hold is recorded while an engine agmsgd does not own may still run.
 
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fetchLines, fetchStatus } from "./fetch-status.mjs";
+import { defaultCmdline, isEngineCommand, splitCommandLine } from "./engine-lock.mjs";
 import { listConnectedTeams, supervisorHoldPath, supervisorRestartPath, supervisorStatePath } from "../daemon/sync-supervisor.mjs";
 
 const installRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -28,6 +29,18 @@ function fresh(state) {
   if (!state || !Number.isInteger(state.supervisor_pid) || !alive(state.supervisor_pid)) return false;
   const at = Date.parse(state.updated_at);
   return Number.isFinite(at) && Date.now() - at <= FRESH_MS;
+}
+
+function runningTeamEngine(state, team) {
+  if (state?.state !== "running" || !fresh(state) ||
+      !Number.isInteger(state.pid) || state.pid <= 1 || !alive(state.pid)) return false;
+  const command = defaultCmdline(state.pid);
+  if (!isEngineCommand(command, team)) return false;
+  const expected = realpathSync(join(installRoot, "scripts/internal/remote-sync.mjs"));
+  return splitCommandLine(command).some(word => {
+    if (!/(^|[\\/])remote-sync\.mjs$/u.test(word)) return false;
+    try { return realpathSync(word) === expected; } catch { return false; }
+  });
 }
 
 // agmsgd is running when any team's state file was written lately by a live supervisor.
@@ -154,6 +167,12 @@ async function main() {
   }
   mkdirSync(dirname(holdPath), { recursive: true, mode: 0o700 });
   if (action === "request-restart") {
+    // An equal key import must not make the engine's own escrow confirmation
+    // replace that engine forever. A stopped/waiting engine still needs a wake,
+    // including recovery after an earlier import died before recording one.
+    if (flag === "--if-not-running" && runningTeamEngine(state, team)) {
+      return 0;
+    }
     // Records the request and returns: nothing waits for agmsgd to act on it. For a
     // caller that must not tie its own outcome to the engine (a key install).
     try {

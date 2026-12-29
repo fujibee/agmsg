@@ -17,6 +17,9 @@ setup() {
 }
 
 teardown() {
+  if [ -f "$TEST_SKILL_DIR/run/install.db" ]; then
+    bash "$SCRIPTS/daemon.sh" stop >/dev/null 2>&1 || true
+  fi
   # Let a stand-in that waits on this file finish, whatever the test did.
   : > "$BATS_TEST_TMPDIR/go" 2>/dev/null || true
   # Only a process whose command line still names what this test started is
@@ -1913,12 +1916,127 @@ account_after_rotation() {
     sleep 0.2
   done
   [ "$epoch" = 1 ]
+  if [ "${2:-0}" = 1 ]; then
+    run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+    [ "$status" -eq 0 ]
+  fi
   ids="$(node --input-type=module -e '
     import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
     const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
     console.log([a.recipient, d.recipient].join(" "));')"
   set -- $ids
-  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":0,\"fail_reads\":$fail_reads}" >/dev/null
+  ACCOUNT_ROTATION_SETUP="{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":0,\"fail_reads\":$fail_reads}"
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$ACCOUNT_ROTATION_SETUP" >/dev/null
+}
+
+start_escrow_daemon() {
+  node "$BATS_TEST_DIRNAME/helpers/seed_daemon_install.mjs" "$TEST_SKILL_DIR"
+  run bash "$SCRIPTS/daemon.sh" start
+  [ "$status" -eq 0 ]
+}
+
+@test "account key: first import wakes a real agmsgd waiting for its key, and a stopped equal import wakes it again" {
+  skip_if_no_age
+  export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  account_after_rotation 0 1
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$(printf '%s' "$ACCOUNT_ROTATION_SETUP" | jq '.bundle_fail=true | .bundle_fail_after=0')" >/dev/null
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "local but locked"
+  start_escrow_daemon
+  local view="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json" pid before
+  wait_for_file_contains "$view" '"state":"awaiting_unlock"'
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$ACCOUNT_ROTATION_SETUP" >/dev/null
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  wait_for_file_contains "$view" '"state":"running"'
+  pid="$(jq -r '.pid' "$view")"
+  sleep 12
+  [ "$(jq -r '.pid' "$view")" = "$pid" ]
+  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 2 ]
+  # A previous process could die between installing a key and requesting a
+  # wake. Stopping a keyed team models that persisted, equal-material state.
+  run bash "$SCRIPTS/remote.sh" sync stop pulled-team
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  wait_for_file_contains "$view" '"state":"running"'
+  before="$(jq -r '.pid' "$view")"
+  [ "$before" != "$pid" ]
+  sleep 12
+  [ "$(jq -r '.pid' "$view")" = "$before" ]
+  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 3 ]
+}
+
+@test "account key: a real agmsgd keeps the same engine after a two-epoch pull and repeated own-bundle refreshes" {
+  skip_if_no_age
+  export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  account_after_rotation 0 1
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 2 ]
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "The team key came from the server's escrow."
+  start_escrow_daemon
+  local view="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json" pid i starts
+  wait_for_file_contains "$view" '"state":"running"'
+  pid="$(jq -r '.pid' "$view")"
+  [ "$pid" -gt 1 ]
+  # Three minutes covers several real engine and supervisor cycles. Fail as
+  # soon as a replacement is observed; a repeating import must never order it.
+  for i in $(seq 1 90); do
+    sleep 2
+    starts="$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" || true)"
+    if [ "$starts" -ne 1 ] || [ "$(jq -r '.pid' "$view")" != "$pid" ]; then
+      cat "$TEST_SKILL_DIR/run/agmsgd.log" >&3
+      cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" >&3
+      return 1
+    fi
+  done
+  grep -q '"event":"escrow.sync".*"status":0' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log"
+  run bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
+  [ "$status" -eq 0 ]
+  sleep 6
+  [ "$(jq -r '.pid' "$view")" = "$pid" ]
+  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 1 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"engines":1,"escrow":0}' ]
+
+  # Publish one more real epoch using the fixture's readable-key form, then
+  # restore its account key. The running peer must wake ONCE for that change.
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$(printf '%s' "$ACCOUNT_ROTATION_SETUP" | jq '.read="absent"')" >/dev/null
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  push_once
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 3 ]
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$ACCOUNT_ROTATION_SETUP" >/dev/null
+  local replacement=""
+  for i in $(seq 1 300); do
+    replacement="$(jq -r '.pid // empty' "$view")"
+    if [ -n "$replacement" ] && [ "$replacement" != "$pid" ]; then break; fi
+    sleep 0.2
+  done
+  [ -n "$replacement" ]
+  [ "$replacement" != "$pid" ]
+  for i in $(seq 1 90); do
+    sleep 2
+    [ "$(jq -r '.pid' "$view")" = "$replacement" ]
+    [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 2 ]
+  done
+  run bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
+  [ "$status" -eq 0 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$output" = '{"engines":1,"escrow":0}' ]
+  run bash "$SCRIPTS/daemon.sh" stop
+  [ "$status" -eq 0 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$output" = '{"engines":0,"escrow":0}' ]
 }
 
 @test "account key: a rotation whose first account-key read fails sends nothing, and the next run fetches its bundle, then registers v2" {

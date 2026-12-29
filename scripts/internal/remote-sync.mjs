@@ -1654,8 +1654,26 @@ export async function verifyAgeSnapshot(args) {
   if (epoch.recipients.length !== 1) {
     throw new Error("unlock requires an epoch with exactly one handed recipient");
   }
+  // Compare before unlock writes anything. Confirmation timestamps and file
+  // mtimes are not new key material; a missing identity or a new snapshot is.
+  let keyMaterialChanged = true;
+  if (process.env.AGMSG_SYNC_STORAGE_DIR) {
+    try {
+      const previous = await readStoredSyncConfig(team);
+      if (previous.cipher_profile === "age-v1" &&
+          ageSnapshotDigest(ageSnapshotChain(previous.age_v1).at(-1)) === digest &&
+          snapshot.history.every(entry => previous.age_v1.identity_files?.[entry.key_id])) {
+        validateAgeConfiguration(previous);
+        validateConfiguredAgeIdentities(previous);
+        keyMaterialChanged = false;
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.state !== "pending_key") throw error;
+    }
+  }
   const result = {
     type: "age_snapshot_verified",
+    key_material_changed: keyMaterialChanged,
     epoch_revision: snapshot.epoch_revision,
     snapshot_sha256: digest,
     key_id: epoch.key_id,
