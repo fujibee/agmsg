@@ -1,4 +1,16 @@
 # Shared setup/teardown for agmsg BATS tests.
+#
+# agmsg_age_unavailable <reason>: what a test does when the age program it needs is missing.
+# On a user's own machine that is a skip. Where AGMSG_REQUIRE_AGE=1 (the Linux CI shards, which
+# install a pinned age) a missing program is a failure, so the encryption tests cannot go on
+# reporting green while running nothing.
+agmsg_age_unavailable() {
+  if [ "${AGMSG_REQUIRE_AGE:-}" = 1 ]; then
+    echo "age is required in this run but is not available: $1" >&2
+    return 1
+  fi
+  skip "$1"
+}
 # Each test gets an isolated skill directory with its own DB and teams.
 
 # #1095: a test that exercises join.sh/actas-claim.sh/spawn.sh/watch.sh/

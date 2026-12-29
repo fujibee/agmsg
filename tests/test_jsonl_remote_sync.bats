@@ -33,7 +33,7 @@ candidate_of() { printf '%s\n' "$1" | jq -c 'select(.type=="sync_push_candidate"
 
 @test "jsonl prepare publishes a byte-stable age-v1 envelope through the cipher seam" {
   local age_bin="${AGMSG_AGE_BIN:-age}"
-  command -v "$age_bin" >/dev/null 2>&1 || skip "age CLI is not installed"
+  command -v "$age_bin" >/dev/null 2>&1 || agmsg_age_unavailable "age CLI is not installed"
   local recipient age_prepare first second
   recipient=$(jq -r '.recipient_sets.team_a.recipient' \
     "$BATS_TEST_DIRNAME/../docs/spec/vectors/age-v1-vectors.json")
