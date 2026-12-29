@@ -7747,7 +7747,9 @@ _remote_device_flow_show() {
 _remote_device_sent_form() {
   local doc listed
   doc="$(cat "$1" 2>/dev/null)"
-  case "$doc" in *'"e2ee_team_ids"'*) ;; *) printf absent; return 0 ;; esac
+  # No field for a team recorded as own can only be a server that does not list the flag: said as nofield,
+  # so a saved request to such a server is still resumed.
+  case "$doc" in *'"e2ee_team_ids"'*) ;; *) if [ "$REMOTE_DEVICE_TEAM_KIND" = own ]; then printf nofield; else printf absent; fi; return 0 ;; esac
   listed="$(_remote_device_field "$doc" '$.e2ee_team_ids[0]')"
   if [ -n "$listed" ] && [ "$listed" != null ]; then printf listed; else printf empty; fi
 }
@@ -7777,7 +7779,7 @@ _remote_device_flow_run() {
     # approval would then write an ordinary record for a team that keeps its own key. For such a team only a
     # request that carried the right form is polled; any other is dropped and asked for anew.
     case "$REMOTE_DEVICE_TEAM_KIND:$sent_form" in
-      own:listed|unrecorded:absent|default:*|:*) ;;
+      own:listed|own:nofield|unrecorded:absent|unrecorded:nofield|default:*|:*) ;;
       own:*|unrecorded:*) tag="" ;;
     esac
     # The saved code is polled even when the clock says the first window is over: an approved grant

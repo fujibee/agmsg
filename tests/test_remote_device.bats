@@ -2594,3 +2594,20 @@ _sent_form() { device_state | jq -r '.last_code_body | if has("e2ee_team_ids") t
   [ "$status" -eq 0 ]
   [ "$(_sent_form)" = listed ]
 }
+
+@test "device reapprove: on a server without the e2ee flag, a saved request for a team recorded as own is resumed, not asked for again" {
+  start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ID_PER_APPROVAL=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq '.remote_binding.team_mode = "own"' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
+  curl -sS "$ENDPOINT/_test/revoke-device" >/dev/null
+  curl -sS "$ENDPOINT/_test/device-pending" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
