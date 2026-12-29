@@ -405,7 +405,7 @@ On a host with the muse wake hook, the hook only wakes members registered with t
 
 Either way, do not start a sync engine by hand on such a host; an on-demand team needs none.
 
-When an older recovery copy has a team key, `pull` still checks it against the server's newest confirmed snapshot before saying that this computer holds the current key. A default team first tries its existing device approval. Only an explicit refusal from the key endpoint asks for another approval; a network failure keeps the key state unknown and does not open an approval page. `remote.sh status <team>` and its `--json` form keep that state after the engine exits. The approval command is `remote.sh escrow-install <team>` from this installation; it asks once, installs the authenticated bundle, reprocesses the retained messages and requests the engine restart. Existing keys and messages are kept.
+When an older recovery copy has a team key, `pull` asks whether the server holds a newer confirmed copy. A newer copy is first fetched with this computer's existing device approval. If the server cannot be checked, an existing usable key and engine are kept; no approval page opens just because the server could not be reached. When the engine finds that it needs a newer key, text and JSON `remote.sh status` keep that state after it exits. Only an explicit key refusal asks for another approval. Run this installation's `remote.sh escrow-install <team>`: it asks once if needed, installs the authenticated bundle and reprocesses retained messages. Continuous sync resumes; an on-demand team keeps its next-fetch workflow. Existing keys and messages are kept.
 
 ## Extra: end-to-end encryption
 

@@ -67,6 +67,8 @@ test("runLoop: after a bounded number of tries it says what to run, waits a minu
       },
       escrowSyncCall: async () => { syncs += 1; return 0; },
       sleepCall: async (ms) => { sleeps.push(ms); },
+      readKeyWaitCall: async () => null,
+      keyWaitLogCall: async (_team, line) => { written.push(line); },
       recordRefusalCall: async (team, record) => { records.push([team, record.code]); },
       eventCall: async () => {},
     }), /stop/);
@@ -77,7 +79,7 @@ test("runLoop: after a bounded number of tries it says what to run, waits a minu
   assert.equal(syncs, 45);
   assert.equal(sleeps.filter((ms) => ms === 60000).length, 6);
   assert.equal(sleeps.filter((ms) => ms === 3000).length, 39);
-  const lines = written.filter((text) => text.includes("could not check the newer key"));
+  const lines = written.filter((text) => text.includes("new one could not be fetched yet"));
   assert.equal(lines.length, 1, "said once");
   assert.ok(lines.length >= 1, "a stated line names what happened");
   assert.doesNotMatch(lines[0], /escrow-install|approval|own key/u);
@@ -100,6 +102,8 @@ test("runLoop: a team that keeps its own key is told the hand route at once, not
       },
       escrowSyncCall: async () => { syncs += 1; return ESCROW_SYNC_OWN_KEY; },
       sleepCall: async () => {},
+      readKeyWaitCall: async () => null,
+      keyWaitLogCall: async (_team, line) => { written.push(line); },
       recordRefusalCall: async (team, record) => { records.push([team, record.code]); },
       eventCall: async () => {},
     }), /stop/);

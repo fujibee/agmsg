@@ -23,6 +23,8 @@ async function waitingLoop(status) {
     collectInstallBaselineCall: async () => null,
     cycleCall: async () => { order.push("cycle"); throw missing(); },
     escrowSyncCall: async (_team, fetch) => { assert.equal(fetch, true); order.push("fetch"); return status; },
+    readKeyWaitCall: async () => null,
+    keyWaitLogCall: async () => {},
     recordRefusalCall: async (team, fact) => { order.push("record"); records.push({ team, ...fact }); },
     eventCall: async () => {},
     sleepCall: async () => { order.push("wait"); throw stop(); },
@@ -104,13 +106,68 @@ test("a successful startup load clears a persisted key wait without deleting ano
   process.env.AGMSG_SYNC_CONNECTION_DIR = root;
   const file = join(root, "run", "remote-sync.demo.refusal.json");
   try {
-    await writeFile(file, JSON.stringify({ code: "key-approval-required", key_route: "approval" }));
+    await writeFile(file, JSON.stringify({ status: null, code: "key-approval-required", key_route: "approval" }));
     const loaded = { local_team: "demo" };
     assert.equal(await loadConfigFetchingNewerKey("demo", "/fixture/scripts", { loadConfigCall: async () => loaded }), loaded);
     await assert.rejects(access(file), { code: "ENOENT" });
     await writeFile(file, JSON.stringify({ status: 403, code: "device_revoked" }));
     await loadConfigFetchingNewerKey("demo", "/fixture/scripts", { loadConfigCall: async () => loaded });
     assert.equal(JSON.parse(await readFile(file, "utf8")).code, "device_revoked");
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;
+  }
+});
+
+for (const status of [APPROVAL_REQUIRED, 1]) test(`key-wait start and end logs occur once across startup restarts (child=${status})`, async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-key-wait-restart-"));
+  await mkdir(join(root, "run"));
+  const previous = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = root;
+  try {
+    for (let restart = 0; restart < 2; restart += 1) {
+      await assert.rejects(loadConfigFetchingNewerKey("demo", "/fixture/scripts", {
+        loadConfigCall: async () => { throw missing(); },
+        escrowSyncCall: async () => status,
+        sleepCall: async () => { throw stop(); },
+      }), /fixture stops here/);
+    }
+    const log = join(root, "run", "remote-sync.demo.log");
+    assert.equal((await readFile(log, "utf8")).trim().split("\n").length, 1);
+    await loadConfigFetchingNewerKey("demo", "/fixture/scripts", { loadConfigCall: async () => ({}) });
+    await loadConfigFetchingNewerKey("demo", "/fixture/scripts", { loadConfigCall: async () => ({}) });
+    const lines = (await readFile(log, "utf8")).trim().split("\n");
+    assert.equal(lines.length, 2);
+    assert.match(lines[1], /now holds the newer key.*Messages kept here are sent now/u);
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;
+  }
+});
+
+test("a wait that ends on a successful cycle logs its end without a child install result", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-key-wait-cycle-"));
+  await mkdir(join(root, "run"));
+  const previous = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = root;
+  let cycles = 0;
+  try {
+    await assert.rejects(runLoop({ local_team: "demo", endpoint: "https://sync.example.test" }, {}, {
+      collectInstallBaselineCall: async () => null,
+      cycleCall: async () => {
+        cycles += 1;
+        if (cycles === 1) throw missing();
+        if (cycles === 2) return {};
+        throw stop();
+      },
+      escrowSyncCall: async () => APPROVAL_REQUIRED,
+      sleepCall: async () => {}, eventCall: async () => {},
+      isRetryableCall: () => false, isRefusalCall: () => false,
+    }), /fixture stops here/);
+    const lines = (await readFile(join(root, "run", "remote-sync.demo.log"), "utf8")).trim().split("\n");
+    assert.equal(lines.length, 2);
+    assert.match(lines[1], /now holds the newer key/u);
+    await assert.rejects(access(join(root, "run", "remote-sync.demo.refusal.json")), { code: "ENOENT" });
   } finally {
     if (previous === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
     else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;
