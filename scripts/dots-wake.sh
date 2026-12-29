@@ -33,6 +33,8 @@ WAKE="bash $SKILL_DIR/scripts/dots-wake.sh"
 source "$SCRIPT_DIR/lib/duet-backup.sh"
 # shellcheck source=lib/instance-id.sh
 source "$SCRIPT_DIR/lib/instance-id.sh"
+# shellcheck source=lib/registry-lock.sh
+source "$SCRIPT_DIR/lib/registry-lock.sh"
 
 STAGE=""
 LOCKED=""
@@ -44,7 +46,7 @@ _cleanup() {
     local cur=""; { IFS= read -r cur < "$SKILL_DIR/run/dots-wake.lock/owner"; } 2>/dev/null || true
     if [ "$cur" = "$MY_TOKEN" ]; then
       rm -f "$SKILL_DIR/run/dots-wake.lock/owner" 2>/dev/null
-      rmdir "$SKILL_DIR/run/dots-wake.lock" 2>/dev/null
+      _agmsg_dir_drop "$SKILL_DIR/run/dots-wake.lock" 2>/dev/null
     fi
     LOCKED=""
   fi
@@ -87,7 +89,7 @@ _lock_take() {
   MY_TOKEN="$(_host_id) $$ $RANDOM$RANDOM $(date +%s)"
   local attempt
   for attempt in 1 2; do
-    if mkdir "$l" 2>/dev/null; then printf '%s\n' "$MY_TOKEN" > "$l/owner"; LOCKED=1; return 0; fi
+    if _agmsg_dir_take "$l" 2>/dev/null; then printf '%s\n' "$MY_TOKEN" > "$l/owner"; LOCKED=1; return 0; fi
     tok=""; { IFS= read -r tok < "$l/owner"; } 2>/dev/null || true
     judged=0
     if [ -z "$tok" ]; then
@@ -103,14 +105,14 @@ _lock_take() {
       fi
     fi
     [ "$judged" -eq 1 ] || return 1
-    mkdir "$l.takeover" 2>/dev/null || {
+    _agmsg_dir_take "$l.takeover" 2>/dev/null || {
       tn="$(find "$l.takeover" -maxdepth 0 -mmin +1 2>/dev/null)"
-      [ -z "$tn" ] || rmdir "$l.takeover" 2>/dev/null
+      [ -z "$tn" ] || _agmsg_dir_drop "$l.takeover" 2>/dev/null
       return 1
     }
     again=""; { IFS= read -r again < "$l/owner"; } 2>/dev/null || true
-    if [ "$again" = "$tok" ]; then rm -f "$l/owner" 2>/dev/null; rmdir "$l" 2>/dev/null; fi
-    rmdir "$l.takeover" 2>/dev/null
+    if [ "$again" = "$tok" ]; then rm -f "$l/owner" 2>/dev/null; _agmsg_dir_drop "$l" 2>/dev/null; fi
+    _agmsg_dir_drop "$l.takeover" 2>/dev/null
   done
   return 1
 }
