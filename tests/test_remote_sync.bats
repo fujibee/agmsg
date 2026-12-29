@@ -2733,19 +2733,28 @@ store_file_stats() {
   [ "$count" -eq 0 ]
 }
 
-@test "sync contract: prepare seals and reserves nothing while the store is behind the server, and seals with the key it is given once it has read" {
-  local plain behind_out ready_out
-  plain=$(jq -nc '{type:"sync_prepare",envelope_v:1,cipher:"none",key_id:null,
-     recipients:[],max_blob_bytes:1048576,allow_new:true,server_current_seq:"3"}')
+@test "sync contract: a store put back behind the server seals nothing; after reading, the message goes out with the NEW key (two real age keys)" {
+  local vectors="$BATS_TEST_DIRNAME/../docs/spec/vectors/age-v1-vectors.json" old_key new_key behind_out ready_out
+  old_key=$(jq -nc --arg r "$(jq -r '.recipient_sets.team_a.recipient' "$vectors")" '
+    {type:"sync_prepare",envelope_v:1,cipher:"age-v1",key_id:"epoch-1",recipients:[$r],
+     max_blob_bytes:1048576,allow_new:true,server_current_seq:"5"}')
+  new_key=$(jq -nc --arg r "$(jq -r '.recipient_sets.team_b.recipient' "$vectors")" '
+    {type:"sync_prepare",envelope_v:1,cipher:"age-v1",key_id:"epoch-2",recipients:[$r],
+     max_blob_bytes:1048576,allow_new:true,server_current_seq:"5"}')
   storage_send demo alice bob waiting >/dev/null
-  behind_out=$(printf '%s\n' "$plain" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)
+  # Cycle 1: the store was resynced (cursor 0) while the server is at 5. The key in force
+  # on this computer is still the old one, because the change record is in the unread part.
+  behind_out=$(printf '%s\n' "$old_key" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)
   [ "$(printf '%s\n' "$behind_out" | jq -s '.[0].behind')" = true ]
   [ "$(printf '%s\n' "$behind_out" | jq -s '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 0 ]
-  # Nothing was reserved by that call: reading up to the server's place and asking again
-  # with a DIFFERENT key (the one now in force) seals with that key, and only that key.
-  printf '%s\n%s\n' '{"type":"sync_pull_cursor","next_after":"3"}' '' | grep -v '^$' |
+  # Between the cycles, look into the store: no sealed row, no reservation.
+  [ "$(agmsg_sqlite "$(agmsg_db_path demo)" "SELECT COUNT(*) FROM sync_messages;" | tr -d "\r")" -eq 0 ]
+  # The read (here: the cursor reaching 5), then cycle 2 with the key now in force.
+  printf '%s\n' '{"type":"sync_pull_cursor","next_after":"5"}' |
     storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
-  ready_out=$(printf '%s\n' "$plain" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)
+  ready_out=$(printf '%s\n' "$new_key" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)
   [ "$(printf '%s\n' "$ready_out" | jq -s '.[0].behind')" = false ]
-  [ "$(printf '%s\n' "$ready_out" | jq -s '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 1 ]
+  [ "$(printf '%s\n' "$ready_out" | jq -sr '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 1 ]
+  [ "$(printf '%s\n' "$ready_out" | jq -sr '[.[]|select(.type=="sync_push_candidate")][0].envelope.key_id')" = epoch-2 ]
+  [ "$(agmsg_sqlite "$(agmsg_db_path demo)" "SELECT COUNT(*) FROM sync_messages;" | tr -d "\r")" -eq 1 ]
 }

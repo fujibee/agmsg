@@ -1443,7 +1443,7 @@ _drop_local_member() {
   server=$(jq -r '.remote_binding.server_instance_id' "$cfg")
   remote=$(jq -r '.remote_binding.remote_team_id' "$cfg")
   run bash "$SCRIPTS/remote.sh" status testteam
-  [[ "$output" != *"messages not shown"* ]]
+  [ "$(printf '%s\n' "$output" | grep -c -F "messages not shown")" -eq 0 ]
   [ "$(bash "$SCRIPTS/remote.sh" status testteam --json | jq -r '.messages_sealed_with_older_key')" = 0 ]
   for n in 1 2; do
     row=$(jq -nc --arg seq "9$n" --arg id "550e8400-e29b-41d4-a716-4466554400f$n" '

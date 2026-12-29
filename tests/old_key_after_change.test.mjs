@@ -316,3 +316,45 @@ test("a busy team that adds a full page during every page read cannot keep a com
   // Cursor 0, server at 4, pages of 2: the read before the post is two pages, however much arrived meanwhile.
   assert.ok(getsAtPost <= 2, `${getsAtPost} page reads before the post`);
 });
+
+test("a team without encryption keeps today's order: it posts first and reads after, and its driver is never asked to check the place", async () => {
+  const base = (await twoEpochs({ inForce: true })).config;
+  const config = { ...base, cipher_profile: "none", age_v1: undefined,
+    local_security_history: [{ local_security_revision: "0", effective_from_seq: "1", minimum_security_mode: "plaintext-allowed" }] };
+  const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
+  const calls = [];
+  const asked = [];
+  try {
+    await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+      healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+      requestCall: async (_c, path, init) => {
+        if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "9", boundary: "10", ciphers: ["none"] });
+        if (path === "/v1/messages" && init?.method === "POST") {
+          calls.push("POST");
+          return { acks: JSON.parse(init.body).messages.map((m) => ({ id: m.id, server_seq: "10", disposition: "stored" })) };
+        }
+        calls.push("GET");
+        return { messages: [], next_after: "0", has_more: false };
+      },
+      driverCall: async (operation, _c, input) => {
+        if (operation === "prepare") {
+          asked.push(input[0].server_current_seq);
+          return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
+            { type: "sync_push_candidate", local_position: "1", id: "550e8400-e29b-41d4-a716-446655440398",
+              envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" } }];
+        }
+        if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
+        if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0", corrupt_count: 0 }];
+        throw new Error(`unexpected driver op ${operation}`);
+      },
+      rosterDriverCall: async () => [], evaluateCall: async () => ({ status: "imported" }),
+      activateKeyRotationsCall: async () => {}, logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    });
+  } finally {
+    if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
+  }
+  assert.deepEqual(calls.slice(0, 2), ["POST", "GET"]);
+  assert.deepEqual(asked, [undefined]);
+});

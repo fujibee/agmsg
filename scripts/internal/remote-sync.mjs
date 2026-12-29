@@ -4905,7 +4905,9 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         await rosterDriverCall("prepare", config, prepareInput, [String(pushLimit)]);
       return { storage, roster, behindNow };
     };
-    let round = await prepareRound(capabilities.current_seq);
+    // A team without encryption has no key to get wrong, so it keeps the order it always
+    // had: post first, then read. Only an age-v1 team asks the driver to check the place.
+    let round = await prepareRound(writeProfile.profile === "age-v1" ? capabilities.current_seq : null);
     if (round.behindNow) {
       const behindState = round.storage.find((record) => record.type === "sync_state");
       prePulled = await pullPages(sequence(behindState.transport_cursor, "transport_cursor"), capabilities,
