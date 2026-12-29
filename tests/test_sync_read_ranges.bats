@@ -143,19 +143,26 @@ _basic_stream() {
   [ "$(_of "$M_DAVE" "$output")" = "0-8" ]
 }
 
-@test "read ranges: more than 4,096 ranges above the floor are clipped to the lowest 4,096, and the last one sent is named" {
-  local n=8200 page seq
-  page=$(for seq in $(seq 1 "$n"); do
-    if [ $((seq % 2)) -eq 1 ]; then _rec "$seq" bob importable; else _rec "$seq" carol importable; fi
-  done; printf '{"type":"sync_pull_cursor","next_after":"%s"}\n' "$n")
-  printf '%s\n' "$page" | _pull
-  run _ranges "$n" ""
+@test "read ranges: more ranges than the limit are clipped to the lowest ones, and the last one sent is named" {
+  # The limit is the server's 4,096; this test lowers it in its own shell so that a small history
+  # crosses it (importing 8,200 messages takes minutes).
+  [ "$_SQLITE_SYNC_RANGES_ABOVE_FLOOR" -eq 4096 ]
+  _SQLITE_SYNC_RANGES_ABOVE_FLOOR=4
+  local seq
+  { for seq in $(seq 1 20); do
+      if [ $((seq % 2)) -eq 1 ]; then _rec "$seq" bob importable; else _rec "$seq" carol importable; fi
+    done; printf '{"type":"sync_pull_cursor","next_after":"20"}\n'; } | _pull
+  run _ranges 20 ""
   [ "$status" -eq 0 ]
-  # bob's unread messages are the odd sequences: one range per even sequence, 4,100 of them
-  [ "$(printf '%s\n' "$output" | jq -r --arg m "$M_BOB" 'select(.member_id==$m)|.ranges|length')" -eq 4097 ]
-  [ "$(printf '%s\n' "$output" | jq -r --arg m "$M_BOB" 'select(.member_id==$m)|.clipped_above')" = 8192 ]
-  [ "$(printf '%s\n' "$output" | jq -r --arg m "$M_BOB" 'select(.member_id==$m)|.ranges[0]|join("-")')" = "0-0" ]
+  # bob's unread messages are the odd sequences: the floor range, then one per even sequence
+  [ "$(_of "$M_BOB" "$output")" = "0-0 2-2 4-4 6-6 8-8" ]
+  [ "$(printf '%s\n' "$output" | jq -r --arg m "$M_BOB" 'select(.member_id==$m)|.clipped_above')" = 8 ]
   [ "$(printf '%s\n' "$output" | jq -r --arg m "$M_DAVE" 'select(.member_id==$m)|.clipped_above')" = null ]
+  # exactly at the limit is not clipped
+  _read_first bob 6
+  run _ranges 20 ""
+  [ "$(_of "$M_BOB" "$output")" = "0-12 14-14 16-16 18-18 20-20" ]
+  [ "$(printf '%s\n' "$output" | jq -r --arg m "$M_BOB" 'select(.member_id==$m)|.clipped_above')" = null ]
 }
 
 @test "read ranges: compute marks nothing read and stores no ranges" {
