@@ -405,3 +405,14 @@ test("normal state: all read, plain messages only, three cycles cost one storage
   assert.equal(calls.roster, 3, "more than one roster prepare per cycle");
   assert.equal(calls.gets, 3, "more than one page request per cycle");
 });
+
+test("a2: a newer key that is held but not in force holds the write; once in force it seals with it", async () => {
+  const held = await twoEpochs({ inForce: false });
+  const hold = selectWriteProfile(held.config, capabilitiesFor(held.config));
+  assert.equal(hold.eligible, false, "sealed with the old key although the newer one is held");
+  assert.equal(hold.reason, "key-change-unread");
+  const read = await twoEpochs({ inForce: true });
+  const ok = selectWriteProfile(read.config, capabilitiesFor(read.config));
+  assert.equal(ok.eligible, true);
+  assert.equal(ok.key_id, "key-b");
+});
