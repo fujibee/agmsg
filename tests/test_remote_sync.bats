@@ -2614,7 +2614,7 @@ store_file_stats() {
   local f
   for f in "$@"; do
     if [ -e "$f" ]; then
-      stat -f '%m %z' "$f" 2>/dev/null || stat -c '%Y %s' "$f"
+      stat -c '%Y %s' "$f" 2>/dev/null || stat -f '%m %z' "$f"
     else
       echo "$f absent"
     fi
