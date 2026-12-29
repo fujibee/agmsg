@@ -1956,3 +1956,23 @@ account_after_connect() {
   [ "$(printf '%s' "$posts" | jq '.posts[0].device_copies | length')" -eq 2 ]
   stop_engine testteam
 }
+
+# A device with an account key gets a team's key only when its approval NAMED that team
+# (MOCK_KEYS_REQUIRE_GRANT=1 is that rule). An approved computer that pulls another default
+# team has no such grant yet: the pull itself asks for an approval that names the team.
+@test "escrow pull: an approved computer pulling a second default team by name is approved for that team, then gets its key" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_KEYS_REQUIRE_GRANT=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  local codes_before
+  codes_before="$(device_state | jq -r '.codes')"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "The team key came from the server's escrow."
+  [ "$(device_state | jq -r '.codes')" = "$((codes_before + 1))" ]
+  [ "$(device_state | jq -c '.last_code_body.team_ids')" = "[\"$PULL_TEAM_ID\"]" ]
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/pulled-team/keys/$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/pulled-team/config.json").key" ]
+  stop_engine pulled-team
+}

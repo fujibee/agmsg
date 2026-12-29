@@ -329,6 +329,10 @@ REGISTERED_TEAMS = {}
 # grants are org-wide and never set this (every team this device's org owns is
 # already granted).
 PER_TEAM_GRANTS = os.environ.get("MOCK_PER_TEAM_GRANTS") == "1"
+# MOCK_KEYS_REQUIRE_GRANT=1: agmsg cloud's rule for a device with an account key. /v1/keys/bundle
+# answers 404 not_found for a team the device's approval did not NAME (its team_ids at approval);
+# every other route answers as before. An approval that names no team grants none.
+KEYS_REQUIRE_GRANT = os.environ.get("MOCK_KEYS_REQUIRE_GRANT") == "1"
 GRANTED_TEAM_IDS = set()
 # Armed by GET /_test/drop-next-connect, consumed by the next /v1/connect:
 # commit the registration, answer nothing. Armed through a route rather than an
@@ -784,6 +788,10 @@ class Handler(BaseHTTPRequestHandler):
             if ACCOUNT["bundle_gets"] > 2:
                 self._send_json(500, {"error": {"code": "internal_error"}})
                 return
+        if self.path == "/v1/keys/bundle" and KEYS_REQUIRE_GRANT and self.headers.get("Agmsg-Team-ID", "") not in GRANTED_TEAM_IDS:
+            ESCROW["bundle_refused"] = ESCROW.get("bundle_refused", 0) + 1
+            self._send_json(404, {"error": {"code": "not_found"}})
+            return
         if self.path == "/v1/keys/bundle":
             ESCROW["bundle_gets"] += 1
             if not ESCROW["device_pubkey"]:
