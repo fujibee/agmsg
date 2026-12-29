@@ -50,6 +50,10 @@ if [ -z "$HIST_JSONL" ]; then
 fi
 
 # Parse to "from \x1f to \x1f body \x1f at \x1f id" rows (no jq; cf. lib/hooks-json.sh).
+# The quote is held in a variable, never written as \' in the pattern: bash 3.2
+# (macOS /bin/bash) keeps the backslash of a \' REPLACEMENT, so the inline form
+# doubles a quote into \'\' there while producing '' on bash 4+. Same shape as
+# _sqlite_sync_lit_into in sqlite-sync.sh, which documents the same hazard.
 _AGMSG_SQ="'"
 
 # #777: same argv-length exposure on the display path. Capping --limit does not bound this
@@ -64,7 +68,7 @@ trap 'rm -f "$_agmsg_rows_sql"' EXIT HUP INT TERM
   printf "%s\n" "       json_extract(value,'\$.id')"
   printf "FROM json_each('"
   (
-    # Bash 3.2's multibyte replacement can be slow on large inputs.
+    # In a UTF-8 locale, Bash replacement can be slow on large inputs containing non-ASCII text.
     # Quoting only touches ASCII bytes. Keep the locale change in this subshell.
     export LC_ALL=C
     v=$(paste -sd, - <<< "$HIST_JSONL") || exit
