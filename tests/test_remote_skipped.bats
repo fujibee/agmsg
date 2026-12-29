@@ -62,3 +62,36 @@ write_skipped() {
   [ "$status" -eq 0 ]
   [ "$(printf '%s' "$output" | jq -r '.skipped')" = null ]
 }
+
+# #2467: members whose read marks the server refused for too many exact reads.
+@test "status names each member whose read marks are paused, and says they resume by themselves" {
+  printf '%s\n' '{"type":"sync_read_paused","updated_at":"2026-12-29T00:00:00Z","reason":"read-state-limit-exceeded","members":[{"member_id":"018f3f7e-0000-7000-8000-000000000010","agent":"bob"},{"member_id":"018f3f7e-0000-7000-8000-000000000020","agent":"carol"}]}' \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.read-paused.json"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  grep -qF 'read marks for bob are paused: too many reads after an unread message. They resume by themselves once that message is read.' <<<"$output"
+  grep -qF 'read marks for carol are paused' <<<"$output"
+}
+
+@test "no paused record, or an unreadable one, prints no paused line" {
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -q 'read marks for' <<<"$output"
+  printf '%s\n' 'not json {' > "$TEST_SKILL_DIR/run/remote-sync.testteam.read-paused.json"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -q 'read marks for' <<<"$output"
+}
+
+@test "status prints every paused member, not just the first few" {
+  local members="" i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    members="$members${members:+,}{\"member_id\":\"018f3f7e-0000-7000-8000-0000000000$((10 + i))\",\"agent\":\"seat-$i\"}"
+  done
+  printf '{"type":"sync_read_paused","updated_at":"2026-12-29T00:00:00Z","reason":"read-state-limit-exceeded","members":[%s]}\n' "$members" \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.read-paused.json"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'read marks for seat-[0-9]* are paused' <<<"$output")" -eq 10 ]
+  grep -qF 'read marks for seat-10 are paused' <<<"$output"
+}

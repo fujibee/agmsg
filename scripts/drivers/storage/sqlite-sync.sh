@@ -715,6 +715,8 @@ _sqlite_sync_schema() {
       active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
       name_mismatch INTEGER NOT NULL DEFAULT 0 CHECK(name_mismatch IN (0,1)),
       blocked_reason TEXT,
+      blocked_frontier TEXT,
+      blocked_limit INTEGER,
       remote_server_seq TEXT NOT NULL DEFAULT '0',
       min_available_seq TEXT NOT NULL DEFAULT '0',
       PRIMARY KEY(local_team,server_instance_id,remote_team_id,
@@ -758,11 +760,14 @@ _sqlite_sync_schema() {
       PRIMARY KEY(local_team,server_instance_id,remote_team_id,
                   protocol_version,driver_generation,member_id)
     );
-    -- Read back by the check below, in this same call, so an up-to-date store costs no extra process.
-    SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent';
+    -- Read back by the checks below, in this same call, so an up-to-date store costs no extra process.
+    SELECT (SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent')
+      || ' ' || (SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='blocked_frontier');
   " 2>/dev/null)" || { _sqlite_sync_why; return 13; }
   members_cols="${members_cols//$'\r'/}"
   members_cols="${members_cols##*$'\n'}"
+  local blocked_cols="${members_cols#* }"
+  members_cols="${members_cols%% *}"
   _sqlite_sync_read_dirty_schema "$db" || { _sqlite_sync_why; return 13; }
   if [ "$members_cols" = 0 ]; then
     if ! agmsg_sqlite "$db" "BEGIN IMMEDIATE;
@@ -778,6 +783,24 @@ _sqlite_sync_schema() {
         { _sqlite_sync_why; return 13; }
       members_cols="${members_cols//$'\r'/}"
       [ "$members_cols" = 1 ] || { _sqlite_sync_why; return 13; }
+    fi
+  fi
+  # Where a member's read state was when the server refused it, and the limit the server named
+  # (#2467). A store made before these columns may already hold a refused member: its stored answer
+  # is set aside, so the next cycle works the answer out once and that member is looked at again.
+  if [ "$blocked_cols" = 0 ]; then
+    if ! agmsg_sqlite "$db" "BEGIN IMMEDIATE;
+      ALTER TABLE sync_read_members ADD COLUMN blocked_frontier TEXT;
+      ALTER TABLE sync_read_members ADD COLUMN blocked_limit INTEGER;
+      UPDATE sync_read_mark SET algo='' WHERE local_team IN
+        (SELECT local_team FROM sync_read_members WHERE blocked_reason='read-state-limit-exceeded');
+      COMMIT;" >/dev/null 2>&1; then
+      # Two processes upgrading the same store at once: the loser's ALTER fails because the winner
+      # added the columns. Look again before calling it a failure.
+      blocked_cols="$(agmsg_sqlite "$db" "SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='blocked_frontier';" 2>/dev/null)" ||
+        { _sqlite_sync_why; return 13; }
+      blocked_cols="${blocked_cols//$'\r'/}"
+      [ "$blocked_cols" = 1 ] || { _sqlite_sync_why; return 13; }
     fi
   fi
   generation=$(agmsg_sqlite "$db" \
@@ -2617,6 +2640,30 @@ ${AGMSG_TEST_READ_PREPARE_DURING:-}
               AND x.remote_team_id='$remote' AND x.protocol_version=$protocol
               AND x.driver_generation='$generation' AND x.member_id=c.member_id),0)) AS TEXT)
       FROM calc_prepared c;
+    -- A member the server refused for too many exact reads (#2467) is tried again by itself once
+    -- the cause can have gone: its frontier moved past the one that was refused (the message that
+    -- held it back was read), or the refusal came from a build that did not keep that frontier,
+    -- AND the exact reads it would send now are within the limit the server named (the server
+    -- accepts up to and including it). Refused again,
+    -- it is blocked again with the new frontier, so the same refusal cannot repeat every cycle.
+    UPDATE sync_read_members AS rm SET blocked_reason=NULL,blocked_frontier=NULL,blocked_limit=NULL
+     WHERE rm.local_team='$tl' AND rm.server_instance_id='$server'
+       AND rm.remote_team_id='$remote' AND rm.protocol_version=$protocol
+       AND rm.driver_generation='$generation' AND rm.active=1
+       AND rm.blocked_reason='read-state-limit-exceeded'
+       AND EXISTS(SELECT 1 FROM sync_read_prepared f
+         WHERE f.local_team=rm.local_team AND f.server_instance_id=rm.server_instance_id
+           AND f.remote_team_id=rm.remote_team_id AND f.protocol_version=rm.protocol_version
+           AND f.driver_generation=rm.driver_generation AND f.member_id=rm.member_id
+           AND (rm.blocked_frontier IS NULL
+                OR CAST(f.server_seq AS INTEGER)>CAST(rm.blocked_frontier AS INTEGER))
+           AND (SELECT COUNT(*) FROM sync_read_aliases x
+                 WHERE x.local_team=rm.local_team AND x.server_instance_id=rm.server_instance_id
+                   AND x.remote_team_id=rm.remote_team_id AND x.protocol_version=rm.protocol_version
+                   AND x.driver_generation=rm.driver_generation AND x.agent=rm.agent
+                   AND x.server_seq IS NOT NULL
+                   AND CAST(x.server_seq AS INTEGER)>CAST(f.server_seq AS INTEGER))
+               <=COALESCE(rm.blocked_limit,4096));
     DELETE FROM sync_read_pin WHERE local_team='$tl' AND server_instance_id='$server'
       AND remote_team_id='$remote' AND protocol_version=$protocol AND driver_generation='$generation';
     INSERT INTO sync_read_pin
@@ -2680,17 +2727,32 @@ storage_sync_block_read_state() {
   # subshells inherit `yes` and collapses that to 1.
   _sqlite_sync_require_jq_binary || { _sqlite_sync_why; return 13; }
   _sqlite_sync_schema "$team" || return $?
-  local generation db tl input member reason
+  local generation db tl input member reason limit fields
   generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
   db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"; input=$(cat)
-  member=$(printf '%s\n' "$input" | _sqlite_sync_jq -r 'select(.type=="sync_read_block")|.member_id // empty')
-  reason=$(printf '%s\n' "$input" | _sqlite_sync_jq -r 'select(.type=="sync_read_block")|.reason // empty')
+  # One jq call: member, reason, and the per-member limit the server named (absent from an older
+  # engine, which leaves the default the protocol states).
+  fields=$(printf '%s\n' "$input" | _sqlite_sync_jq -r 'select(.type=="sync_read_block")
+    | [(.member_id // ""), (.reason // ""), ((.limit // 4096) | tostring)] | join(" ")')
+  member="${fields%% *}"; fields="${fields#* }"; reason="${fields%% *}"; limit="${fields#* }"
   printf '%s\n' "$member" | grep -Eq \
     '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' || { _sqlite_sync_why; return 13; }
   [ "$reason" = read-state-limit-exceeded ] || { _sqlite_sync_why; return 13; }
+  case "$limit" in ''|*[!0-9]*|0*) _sqlite_sync_why; return 13 ;; esac
+  [ "${#limit}" -le 9 ] || { _sqlite_sync_why; return 13; }
+  # The frontier this refusal was for is kept with it: the member is tried again only once its
+  # frontier has moved past it (see storage_sync_prepare_read_state), so the same refusal cannot
+  # come back every cycle.
   agmsg_sqlite "$db" "BEGIN IMMEDIATE;
     CREATE TEMP TABLE sync_read_block_assert(ok INTEGER CHECK(ok=1));
-    UPDATE sync_read_members SET blocked_reason='$reason'
+    UPDATE sync_read_members SET blocked_reason='$reason',blocked_limit=$limit,
+      blocked_frontier=(SELECT f.server_seq FROM sync_read_prepared f
+        WHERE f.local_team=sync_read_members.local_team
+          AND f.server_instance_id=sync_read_members.server_instance_id
+          AND f.remote_team_id=sync_read_members.remote_team_id
+          AND f.protocol_version=sync_read_members.protocol_version
+          AND f.driver_generation=sync_read_members.driver_generation
+          AND f.member_id=sync_read_members.member_id)
      WHERE local_team='$tl' AND server_instance_id='$server'
        AND remote_team_id='$remote' AND protocol_version=$protocol
        AND driver_generation='$generation' AND member_id='$member' AND active=1;
@@ -2723,7 +2785,7 @@ storage_sync_unblock_read_state() {
      WHERE local_team='$tl' AND server_instance_id='$server'
        AND remote_team_id='$remote' AND protocol_version=$protocol
        AND driver_generation='$generation' AND member_id='$member' AND active=1;
-    UPDATE sync_read_members SET blocked_reason=NULL
+    UPDATE sync_read_members SET blocked_reason=NULL,blocked_frontier=NULL,blocked_limit=NULL
      WHERE local_team='$tl' AND server_instance_id='$server'
        AND remote_team_id='$remote' AND protocol_version=$protocol
        AND driver_generation='$generation' AND member_id='$member' AND active=1

@@ -890,7 +890,7 @@ _rq_prepare() {
   [ "$(printf '%s\n' "$prepared" | jq -s '[.[]|select(.type=="sync_read_frontier" or .type=="sync_read_exact")]|length')" -eq 0 ]
 }
 
-@test "Stage-2 exact limit block persists until explicit operator unblock" {
+@test "Stage-2 exact limit block persists while the frontier stays where it was refused, and an operator unblock still clears it" {
   local context member db result prepared
   member=018f3f7e-0000-7000-8000-000000000010
   storage_send demo alice bob "local bob authority" >/dev/null
@@ -916,6 +916,166 @@ _rq_prepare() {
   prepared=$(printf '%s\n' "$context" |
     storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1)
   [ "$(printf '%s\n' "$prepared" | jq -s '[.[]|select(.type=="sync_read_frontier")]|length')" -eq 1 ]
+}
+
+# Exact-read limit recovery (#2467). Messages 1..N go to bob (and, for _xl_pull2, alternate
+# bob/carol); a member is refused with a small limit, then reads the message that held it back.
+_xl_bob=018f3f7e-0000-7000-8000-000000000021
+_xl_carol=018f3f7e-0000-7000-8000-000000000022
+_xl_pull() {   # <last> [alternate]: importable messages 1..last to bob, or alternating bob/carol
+  jq -nc --argjson b "$1" --arg alt "${2:-}" '
+    range(1; $b + 1) as $s |
+    {type:"sync_pull_message",server_seq:($s|tostring),
+     id:("550e8400-e29b-41d4-a716-" + ("000000000000" + ($s|tostring))[-12:]),
+     server_received_at:"2026-07-21T06:00:00.000000Z",
+     envelope:{v:1,cipher:"none",key_id:null,blob:"e30="},status:"importable",
+     policy_revision:"0",local_security_revision:"0",
+     projection:{body:("m" + ($s|tostring)),created_at:"2026-07-21T06:00:00.000000Z",
+                 from_agent:"alice",
+                 to_agent:(if $alt == "" or $s % 2 == 0 then "bob" else "carol" end)}}' |
+    { cat; printf '{"type":"sync_pull_cursor","next_after":"%s"}\n' "$1"; } |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+}
+_xl_read() {   # <agent> <body>...: mark those messages read
+  local agent="$1" body id; shift
+  for body in "$@"; do
+    id=$(storage_history demo | jq -r --arg b "$body" --arg a "$agent" 'select(.to==$a and .body==$b)|.id')
+    [ -n "$id" ]
+    storage_read_cursor_consume demo "$agent" "$(storage_watch_tip "demo:$agent")" "$id" >/dev/null
+  done
+}
+_xl_prepare() {   # <current_seq>
+  jq -nc --arg cur "$1" --arg b "$_xl_bob" --arg c "$_xl_carol" '
+    {type:"sync_read_context",min_available_seq:"0",current_seq:$cur,
+     local_agents:["bob","carol"],
+     members:[{member_id:$b,name:"bob"},{member_id:$c,name:"carol"}]}' |
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1
+}
+_xl_block() {   # <member> <limit>
+  jq -nc --arg m "$1" --argjson l "$2" \
+    '{type:"sync_read_block",member_id:$m,reason:"read-state-limit-exceeded",limit:$l}' |
+    storage_sync_block_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+}
+_xl_blocked() { printf '%s\n' "$1" | jq -r 'select(.type=="sync_read_blocked")|.member_id' | LC_ALL=C sort | paste -sd, -; }
+_xl_frontier() { printf '%s\n' "$1" | jq -r --arg m "$2" 'select(.type=="sync_read_frontier" and .member_id==$m)|.server_seq'; }
+
+@test "exact limit: a refused member is sent again by itself once it reads the message that held it back (#2467)" {
+  local prepared db
+  _xl_pull 6
+  _xl_read bob m2 m3 m4 m5 m6
+  prepared=$(_xl_prepare 6)
+  [ "$(_xl_frontier "$prepared" "$_xl_bob")" = 0 ]
+  _xl_block "$_xl_bob" 3
+  db=$(agmsg_db_path demo)
+  [ "$(agmsg_sqlite "$db" "SELECT blocked_frontier||' '||blocked_limit FROM sync_read_members WHERE member_id='$_xl_bob';" | tr -d '\r')" = "0 3" ]
+  prepared=$(_xl_prepare 6)
+  [ "$(_xl_blocked "$prepared")" = "$_xl_bob" ]
+  [ -z "$(_xl_frontier "$prepared" "$_xl_bob")" ]
+  # No command is run: reading the held message is all it takes.
+  _xl_read bob m1
+  prepared=$(_xl_prepare 6)
+  [ -z "$(_xl_blocked "$prepared")" ]
+  [ "$(_xl_frontier "$prepared" "$_xl_bob")" = 6 ]
+  [ "$(agmsg_sqlite "$db" "SELECT COALESCE(blocked_reason,'-')||COALESCE(blocked_frontier,'-') FROM sync_read_members WHERE member_id='$_xl_bob';" | tr -d '\r')" = "--" ]
+}
+
+@test "exact limit: refused again it stays out until its frontier moves again, and a move that leaves it over the limit does not let it through (#2467)" {
+  local prepared
+  _xl_pull 8
+  _xl_read bob m3 m4 m5 m6 m7 m8
+  _xl_prepare 8 >/dev/null
+  _xl_block "$_xl_bob" 3
+  # m1 read: the frontier moves to 1, but six exact reads above it are still over the limit of 3.
+  _xl_read bob m1
+  prepared=$(_xl_prepare 8)
+  [ "$(_xl_blocked "$prepared")" = "$_xl_bob" ]
+  # m2 read: under the limit, sent again; the server refuses again (another member's reads, say).
+  _xl_read bob m2
+  prepared=$(_xl_prepare 8)
+  [ "$(_xl_frontier "$prepared" "$_xl_bob")" = 8 ]
+  _xl_block "$_xl_bob" 3
+  # Nothing moved since that refusal: every later cycle leaves it out, so it is not refused again
+  # and again.
+  prepared=$(_xl_prepare 8)
+  [ "$(_xl_blocked "$prepared")" = "$_xl_bob" ]
+  prepared=$(_xl_prepare 8)
+  [ "$(_xl_blocked "$prepared")" = "$_xl_bob" ]
+  [ -z "$(_xl_frontier "$prepared" "$_xl_bob")" ]
+}
+
+@test "exact limit: exactly as many exact reads as the limit is accepted, so the member is sent again (#2467)" {
+  local prepared
+  _xl_pull 7
+  _xl_read bob m2 m3 m5 m6 m7
+  _xl_prepare 7 >/dev/null
+  _xl_block "$_xl_bob" 3
+  # m1 read: the frontier moves to 3 (held at m4), leaving m5, m6, m7: three exact reads, which
+  # the server accepts for a limit of 3.
+  _xl_read bob m1
+  prepared=$(_xl_prepare 7)
+  [ -z "$(_xl_blocked "$prepared")" ]
+  [ "$(_xl_frontier "$prepared" "$_xl_bob")" = 3 ]
+  [ "$(printf '%s\n' "$prepared" | jq -s '[.[]|select(.type=="sync_read_exact")]|length')" -eq 3 ]
+}
+
+@test "exact limit: two refused members recover each on its own read (#2467)" {
+  local prepared
+  # bob gets the even messages, carol the odd ones; each leaves its first one unread.
+  _xl_pull 12 alternate
+  _xl_read bob m4 m6 m8 m10 m12
+  _xl_read carol m3 m5 m7 m9 m11
+  _xl_prepare 12 >/dev/null
+  _xl_block "$_xl_bob" 3
+  _xl_block "$_xl_carol" 3
+  prepared=$(_xl_prepare 12)
+  [ "$(_xl_blocked "$prepared")" = "$_xl_bob,$_xl_carol" ]
+  _xl_read bob m2
+  prepared=$(_xl_prepare 12)
+  [ "$(_xl_blocked "$prepared")" = "$_xl_carol" ]
+  [ -n "$(_xl_frontier "$prepared" "$_xl_bob")" ]
+  _xl_read carol m1
+  prepared=$(_xl_prepare 12)
+  [ -z "$(_xl_blocked "$prepared")" ]
+  [ "$(_xl_frontier "$prepared" "$_xl_carol")" = 12 ]
+}
+
+@test "exact limit: a member refused under a build without the new columns recovers on the first cycle after the update (#2467)" {
+  local prepared db
+  _xl_pull 6
+  _xl_read bob m2 m3 m4 m5 m6
+  _xl_prepare 6 >/dev/null
+  # The older build's refusal, then the member read the held message, and the stored answer was
+  # worked out again (still refused, under that build) and is current: the next cycle would reuse it.
+  db=$(agmsg_db_path demo)
+  agmsg_sqlite "$db" "UPDATE sync_read_members SET blocked_reason='read-state-limit-exceeded' WHERE member_id='$_xl_bob';" >/dev/null
+  _xl_read bob m1
+  _xl_prepare 6 >/dev/null
+  agmsg_sqlite "$db" "UPDATE sync_read_members SET blocked_reason='read-state-limit-exceeded' WHERE member_id='$_xl_bob';
+    ALTER TABLE sync_read_members DROP COLUMN blocked_frontier;
+    ALTER TABLE sync_read_members DROP COLUMN blocked_limit;
+    UPDATE sync_read_mark SET n=(SELECT n FROM sync_read_dirty WHERE local_team='demo'),
+      n_low=(SELECT n_low FROM sync_read_dirty WHERE local_team='demo');" >/dev/null
+  # The update: the next cycle adds the columns, sets the stored answer aside, and sends the member.
+  prepared=$(_xl_prepare 6)
+  [ -z "$(_xl_blocked "$prepared")" ]
+  [ "$(_xl_frontier "$prepared" "$_xl_bob")" = 6 ]
+  [ "$(agmsg_sqlite "$db" "SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name IN ('blocked_frontier','blocked_limit');" | tr -d '\r')" = 2 ]
+}
+
+@test "exact limit: a block request with a malformed limit is refused and writes nothing (#2467)" {
+  local db
+  _xl_pull 2
+  _xl_prepare 2 >/dev/null
+  local bad rc
+  for bad in '"4096; DROP"' 0 -1 4096.5 1000000000; do
+    rc=0
+    jq -nc --arg m "$_xl_bob" --argjson l "$bad" \
+      '{type:"sync_read_block",member_id:$m,reason:"read-state-limit-exceeded",limit:$l}' |
+      storage_sync_block_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 13 ]
+  done
+  db=$(agmsg_db_path demo)
+  [ "$(agmsg_sqlite "$db" "SELECT COALESCE(blocked_reason,'-') FROM sync_read_members WHERE member_id='$_xl_bob';" | tr -d '\r')" = "-" ]
 }
 
 # A store that predates the event log keeps its history in the legacy `messages`
