@@ -9,7 +9,7 @@
 // that agmsgd (pid, start time), so a new agmsgd can end only the engine its own previous
 // run started, and never an engine that is not its own.
 
-import { linkSync, mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
@@ -115,7 +115,7 @@ export function liveHolder(record, team, { isAlive = defaultIsAlive, cmdlineOf =
 // Takes the lock or says who holds it. A record whose engine is gone (killed, a crash, a
 // hard kill with no cleanup) is stale and is replaced; two contenders replacing it at once
 // are serialised by a short-lived directory, so only one of them wins.
-export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = defaultIsAlive, cmdlineOf = defaultCmdline, now = Date.now, pid = process.pid, beforeUnlink = null }) {
+export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = defaultIsAlive, cmdlineOf = defaultCmdline, now = Date.now, pid = process.pid, beforeUnlink = null, afterCheck = null, afterMove = null }) {
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const path = engineLockPath(runDir, team);
   const token = randomBytes(12).toString("hex");
@@ -153,9 +153,19 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
       if (error?.code !== "EEXIST") throw error;
       let age = 0;
       try { age = now() - statSync(mutex).mtimeMs; } catch { /* gone */ }
-      if (age > TAKEOVER_STALE_MS) { try { rmdirSync(mutex); } catch { /* another contender did */ } }
+      if (age > TAKEOVER_STALE_MS) {
+        // The holder may only be slow, so its claim is withdrawn first: it checks the claim is
+        // still its own right before it replaces anything (below), and finds it gone.
+        try { unlinkSync(`${mutex}/owner`); } catch { /* none, or gone */ }
+        try { rmdirSync(mutex); } catch { /* another contender did */ }
+      }
       continue;
     }
+    // The directory is claimed with this contender's token, so a stalled holder can tell
+    // afterwards whether the claim was taken from it.
+    try { writeFileSync(`${mutex}/owner`, token, { mode: 0o600 }); }
+    catch { try { rmdirSync(mutex); } catch { /* gone */ } continue; }
+    const stillMine = () => { try { return readFileSync(`${mutex}/owner`, "utf8") === token; } catch { return false; } };
     try {
       const again = readRecord(path);
       let same = false;
@@ -166,8 +176,31 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
         try { const now_ = statSync(path); same = now_.ino === unreadable.ino && now_.mtimeMs === unreadable.mtimeMs && now_.size === unreadable.size; } catch { same = false; }
       }
       if (beforeUnlink) beforeUnlink();
-      if (same) { try { unlinkSync(path); } catch { /* gone */ } }
-    } finally { try { rmdirSync(mutex); } catch { /* gone */ } }
+      // A holder that stalled past the limit may have been taken over: what it judged is then
+      // old news, and the lock at the path may be a newer contender's. Replace only while the
+      // claim is still its own.
+      if (same && stillMine()) {
+        if (afterCheck) afterCheck();
+        // Take the lock out of the way in one step and look at what was taken, so that a lock
+        // that is not the one judged stale is never deleted unseen.
+        const aside = `${path}.reap.${pid}.${token}`;
+        let moved = false;
+        try { renameSync(path, aside); moved = true; } catch { /* gone */ }
+        if (moved) {
+          if (afterMove) afterMove();
+          const taken = readRecord(aside);
+          let judged = false;
+          if (record) judged = Boolean(taken) && taken.token === record.token;
+          else if (taken === null) { try { judged = statSync(aside).ino === unreadable.ino; } catch { judged = false; } }
+          // Not the one judged: put it back. link(2) never overwrites, so a lock published at
+          // the path in the meantime stays.
+          if (!judged) { try { linkSync(aside, path); } catch { /* the path is taken again */ } }
+          try { unlinkSync(aside); } catch { /* gone */ }
+        }
+      }
+    } finally {
+      if (stillMine()) { try { unlinkSync(`${mutex}/owner`); } catch { /* gone */ } try { rmdirSync(mutex); } catch { /* gone */ } }
+    }
   }
   return { held: false, holder: readRecord(path), busy: true };
 }
