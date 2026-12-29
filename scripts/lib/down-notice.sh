@@ -27,7 +27,8 @@
 #   source          none; one shell fork to find the install root
 #   set             `date` + `mv`, and `mkdir` the first time
 #   clear           `rm`
-#   list / print    none (records are read with `$(<file)`)
+#   list / print    none (records are read with `$(<file)`, its stderr dropped: a NUL byte in a record is
+#                   ignored by the shell, with a warning on newer bash that is not shown)
 #   print_once      none
 #   key             none (the hash is shell arithmetic)
 # No locking: one writer per key by construction.
@@ -183,7 +184,7 @@ down_notice_key() {   # <prefix> <free text> -> prefix.slug-<8 hex>
 # looks at the status only to decide whether to try again later, and a caller that
 # remembers "already written" remembers it only on 0.
 down_notice_set() {   # <component> <down|degraded> <reason> <recovery>
-  local key="${1-}" state="${2-}" dir f tmp since="" old="" now line
+  local key="${1-}" state="${2-}" dir f tmp since="" old="" back="" now line
   _down_notice_key_ok "$key" || return 2
   case "$state" in down|degraded) ;; *) return 2 ;; esac
   dir="$(_down_notice_dir)" || { echo "agmsg: could not record that $key is $state (no install root)" >&2; return 1; }
@@ -195,7 +196,7 @@ down_notice_set() {   # <component> <down|degraded> <reason> <recovery>
   tmp="$dir/.$key.json.$$"
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [ -f "$f" ]; then
-    old="$(<"$f")" 2>/dev/null || old=""
+    { old="$(<"$f")"; } 2>/dev/null || old=""
     # "since" is when it first went into THIS state; a change of state restarts it.
     if [ "$(_down_notice_field "$old" state)" = "$state" ]; then since="$(_down_notice_field "$old" since)"; fi
   fi
@@ -216,7 +217,8 @@ down_notice_set() {   # <component> <down|degraded> <reason> <recovery>
     return 1
   fi
   # Verified, not assumed: the record is there with the content just written.
-  if [ ! -f "$f" ] || [ "$(<"$f")" != "$line" ] 2>/dev/null; then
+  { back="$(<"$f")"; } 2>/dev/null || back=""
+  if [ ! -f "$f" ] || [ "$back" != "$line" ]; then
     echo "agmsg: could not record that $key is $state (the record did not read back)" >&2
     return 1
   fi
@@ -251,7 +253,10 @@ down_notice_list() {
   dir="$(_down_notice_dir)" || return 0
   for f in "$dir"/*.json; do
     [ -f "$f" ] || continue
-    json="$(<"$f")" 2>/dev/null || continue
+    { json="$(<"$f")"; } 2>/dev/null || continue
+    # A record that is empty after its NUL bytes were dropped (a file the OS zero-filled) has
+    # nothing to show.
+    [ -n "$json" ] || continue
     _down_notice_row "$json"
   done
   return 0
@@ -284,14 +289,14 @@ down_notice_print() {
 # record is set again), so a record that changed is shown again and one that did
 # not is not.
 down_notice_print_once() {
-  local dir f json row
+  local dir f json row shown
   dir="$(_down_notice_dir)" || return 0
   for f in "$dir"/*.json; do
     [ -f "$f" ] || continue
-    json="$(<"$f")" 2>/dev/null || continue
+    { json="$(<"$f")"; } 2>/dev/null || continue
     [ -n "$json" ] || continue
     row="$(_down_notice_row "$json")"
-    if [ -f "$f.shown" ] && [ "$(<"$f.shown")" = "$row" ] 2>/dev/null; then continue; fi
+    if [ -f "$f.shown" ] && { shown="$(<"$f.shown")"; } 2>/dev/null && [ "$shown" = "$row" ]; then continue; fi
     printf '%s\n' "$row" | _down_notice_text
     printf '%s\n' "$row" >"$f.shown" 2>/dev/null || true
   done
@@ -324,7 +329,7 @@ down_notice_print_seats() {
     key="$(down_notice_key agmsgd.seat "$team/$agent")"
     f="$dir/$key.json"
     [ -f "$f" ] || continue
-    json="$(<"$f")" 2>/dev/null || continue
+    { json="$(<"$f")"; } 2>/dev/null || continue
     [ -n "$json" ] || continue
     reason="$(_down_notice_field "$json" reason)" || reason=""
     recovery="$(_down_notice_field "$json" recovery)" || recovery=""
