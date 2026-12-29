@@ -2511,3 +2511,86 @@ _keyfile_path() { printf '%s' "$BATS_TEST_TMPDIR/keys/agmsg-keys.json"; }
   [ "$(device_state | jq -r '.codes')" = 0 ]
   [ "$(cat "$AGMSG_KEY_FILE")" = '{not json' ]
 }
+
+# --- an approval asked for a bound team says what that team's binding says it is ----------------
+
+_kind_team() {   # <own|default|unrecorded> [extra mock settings]: a connected team whose approval was removed
+  local kind="$1"; shift
+  start_mock MOCK_FEATURES=device-approval,e2ee-team-flag MOCK_DEVICE_ID_PER_APPROVAL=1 "$@"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  case "$kind" in
+    own|default) jq --arg k "$kind" '.remote_binding.team_mode = $k' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg" ;;
+    unrecorded) jq 'del(.remote_binding.team_mode)' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg" ;;
+  esac
+  curl -sS "$ENDPOINT/_test/revoke-device" >/dev/null
+}
+
+_sent_form() { device_state | jq -r '.last_code_body | if has("e2ee_team_ids") then (if (.e2ee_team_ids | length) > 0 and .e2ee_team_ids[0] == .team_ids[0] then "listed" else "empty" end) else "absent" end'; }
+
+@test "device reapprove: a team recorded as own lists itself in e2ee_team_ids" {
+  _kind_team own
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(_sent_form)" = listed ]
+}
+
+@test "device reapprove: a team recorded as default sends an empty e2ee_team_ids, as before" {
+  _kind_team default
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(_sent_form)" = empty ]
+}
+
+@test "device reapprove: a team with no recorded kind sends no e2ee_team_ids field, and still gets approved" {
+  _kind_team unrecorded
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "approved again on"
+  [ "$(_sent_form)" = absent ]
+  # the team is still named for the grant, so the approval reaches it as it did before
+  [ "$(last_code_field '.team_ids | length')" = 1 ]
+}
+
+@test "device reapprove --all: each team sends the form its own binding says" {
+  _kind_team own
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --all --machine-name kind-machine
+  [ "$status" -eq 0 ]
+  [ "$(_sent_form)" = listed ]
+}
+
+@test "device reapprove --link-only: the request that is opened carries the binding's kind, and the finishing run polls it" {
+  _kind_team own
+  curl -sS "$ENDPOINT/_test/device-pending" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  [ "$(_sent_form)" = listed ]
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+@test "device reapprove: a request an older version saved for a team recorded as own is not polled; a new one is asked for with the list" {
+  _kind_team own
+  curl -sS "$ENDPOINT/_test/device-pending" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  local rec
+  rec="$(ls "$TEST_SKILL_DIR"/run/remote-credentials/device-grant.* | head -1)"
+  head -8 "$rec" > "$rec.old" && mv "$rec.old" "$rec"
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 3 ]
+  [ "$(_sent_form)" = listed ]
+}
+
+@test "device reapprove: the request rebuilt after a rate limit keeps the binding's kind" {
+  _kind_team own MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_FIRST=1
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(_sent_form)" = listed ]
+}
