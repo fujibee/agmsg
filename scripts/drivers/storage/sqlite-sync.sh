@@ -597,14 +597,49 @@ _sqlite_sync_read_dirty_schema() {
   fi
 }
 
+# Bumped whenever the sync schema below changes (tests/test_sqlite_sync_schema_rev.bats holds a
+# checksum of the functions that make it, so a change without a bump fails there). A store whose
+# storage revision and sync revision are both current, and which has a generation, skips the whole
+# step with one read; anything else (no stamp, another number, a failed read) runs it as before.
+# The stamp is written only after every statement of the step has succeeded, so a store never
+# carries the current number over an older schema.
+_SQLITE_SYNC_SCHEMA_REV=1
+# Set by the step in this process, so later calls in the same driver process cost nothing, and the
+# generation it read is reused by _sqlite_sync_generation. Only inside a driver process, which is one
+# operation (_AGMSG_PARTITION_PROCESS_CACHE=1, set by storage-sync-driver.sh): any longer-lived shell
+# looks at the store again on every call.
+_SQLITE_SYNC_SCHEMA_DB=
+_SQLITE_SYNC_GENERATION=
+
 _sqlite_sync_schema() {
   command -v jq >/dev/null 2>&1 || {
     echo "agmsg: Stage-1 sync requires jq" >&2
     return 10
   }
-  storage_init "$1" >/dev/null || { _sqlite_sync_why; return 13; }
-  local db generation members_cols
+  local db fast
   db="$(_sqlite_db "$1")"
+  if [ "${_AGMSG_PARTITION_PROCESS_CACHE:-0}" = 1 ] && [ "$_SQLITE_SYNC_SCHEMA_DB" = "$db" ]; then
+    return 0
+  fi
+  if [ -f "$db" ]; then
+    fast="$(agmsg_sqlite "$db" "SELECT (SELECT user_version FROM pragma_user_version)||' '||
+      COALESCE((SELECT value FROM storage_metadata WHERE key='sync_schema_rev'),'-')||' '||
+      COALESCE((SELECT generation FROM sync_store_metadata WHERE singleton=1),'');" 2>/dev/null)" || fast=""
+    fast="${fast//$'\r'/}"
+    case "$fast" in
+      "$_AGMSG_STORAGE_SCHEMA_REV $_SQLITE_SYNC_SCHEMA_REV "?*)
+        _SQLITE_SYNC_GENERATION="${fast#"$_AGMSG_STORAGE_SCHEMA_REV $_SQLITE_SYNC_SCHEMA_REV "}"
+        _SQLITE_SYNC_SCHEMA_DB="$db"
+        return 0 ;;
+    esac
+  fi
+  _sqlite_sync_schema_apply "$1" "$db"
+}
+
+# The full schema step: run when the store's stamp does not match (see _SQLITE_SYNC_SCHEMA_REV).
+_sqlite_sync_schema_apply() {
+  storage_init "$1" >/dev/null || { _sqlite_sync_why; return 13; }
+  local db="$2" generation members_cols
   members_cols="$(agmsg_sqlite "$db" "
     CREATE TABLE IF NOT EXISTS sync_store_metadata (
       singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -825,7 +860,14 @@ _sqlite_sync_schema() {
     generation=$(_sqlite_sync_uuid4) || { _sqlite_sync_why; return 13; }
     agmsg_sqlite "$db" "INSERT OR IGNORE INTO sync_store_metadata(singleton,generation)
       VALUES(1,'$(_sqlite_lit "$generation")');" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
+    generation=$(agmsg_sqlite "$db" \
+      "SELECT generation FROM sync_store_metadata WHERE singleton=1;" 2>/dev/null | LC_ALL=C tr -d '\r')
+    [ -n "$generation" ] || { _sqlite_sync_why; return 13; }
   fi
+  agmsg_sqlite "$db" "INSERT OR REPLACE INTO storage_metadata(key,value)
+    VALUES('sync_schema_rev','$_SQLITE_SYNC_SCHEMA_REV');" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
+  _SQLITE_SYNC_GENERATION="$generation"
+  _SQLITE_SYNC_SCHEMA_DB="$db"
 }
 
 # Read-only cursor/audit lookup for explicit retention-gap recovery. This
@@ -933,7 +975,13 @@ storage_sync_resync() {
 
 # <team> is the storage selector, threaded from the contract that called us.
 _sqlite_sync_generation() {
-  agmsg_sqlite "$(_sqlite_db "$1")" \
+  local db; db="$(_sqlite_db "$1")"
+  if [ "${_AGMSG_PARTITION_PROCESS_CACHE:-0}" = 1 ] && [ -n "$_SQLITE_SYNC_GENERATION" ] &&
+     [ "$_SQLITE_SYNC_SCHEMA_DB" = "$db" ]; then
+    printf '%s\n' "$_SQLITE_SYNC_GENERATION"
+    return 0
+  fi
+  agmsg_sqlite "$db" \
     "SELECT generation FROM sync_store_metadata WHERE singleton=1;" | LC_ALL=C tr -d '\r'
 }
 
