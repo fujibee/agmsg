@@ -749,6 +749,22 @@ _sqlite_sync_schema() {
                   protocol_version,driver_generation,agent,local_id),
       UNIQUE(server_instance_id,remote_team_id,protocol_version,agent,wire_id)
     );
+    -- Remote read state as covered ranges of server_seq (feature read-state-ranges): the union of
+    -- every range the server confirmed for a member, coalesced. A covered sequence makes the
+    -- message read for that member when it is addressed to the member.
+    CREATE TABLE IF NOT EXISTS sync_read_ranges (
+      local_team TEXT NOT NULL,
+      server_instance_id TEXT NOT NULL,
+      remote_team_id TEXT NOT NULL,
+      protocol_version INTEGER NOT NULL,
+      driver_generation TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      lo INTEGER NOT NULL CHECK(lo>=0),
+      hi INTEGER NOT NULL,
+      PRIMARY KEY(local_team,server_instance_id,remote_team_id,
+                  protocol_version,driver_generation,member_id,lo),
+      CHECK(hi>=lo)
+    );
     CREATE TABLE IF NOT EXISTS sync_read_prepared (
       local_team TEXT NOT NULL,
       server_instance_id TEXT NOT NULL,
@@ -3190,4 +3206,294 @@ storage_sync_apply_read_state() {
       MAX(min_available_seq),'member_count',COUNT(*)) FROM sync_read_members
     WHERE local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
       AND protocol_version=$protocol AND driver_generation='$generation' AND active=1;"
+}
+
+# READ STATE AS COVERED RANGES (feature read-state-ranges).
+#
+# read-ranges-prepare works out, for each member the engine names, the ranges of server_seq this
+# store can vouch for: every sequence in a range has a known outcome here (imported, reconciled, or a
+# roster event) and is either not addressed to the member or read by the member. Everything at or
+# below the floor is covered. It is the frontier's own rule, applied above each hole too, so the
+# answer grows with the member's unread messages, not with the reads.
+#
+# One sqlite3 call. The work is done in a read transaction (sends and pulls go on meanwhile) into
+# temp tables; only the member rows are written, in a short write after it. Nothing here can mark a
+# message read: the answer only goes to the server, and what comes back is applied by
+# read-ranges-apply.
+#
+# Output, one JSON line per member: {"type":"sync_read_ranges","member_id","ranges":[[lo,hi],...],
+# "clipped_above"} with lo and hi as decimal strings, the floor range first, at most 4,096 ranges
+# above it ("clipped_above" is the last sequence sent when more were held back, else null); or
+# {"type":"sync_read_blocked","member_id","reason":"member-name-mismatch"} for a member whose name
+# does not match a local agent, which is sent nothing.
+_SQLITE_SYNC_RANGES_ABOVE_FLOOR=4096
+storage_sync_prepare_read_ranges() {
+  local team="$1" server="$2" remote="$3" protocol="$4"
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  _sqlite_sync_require_jq_binary || { _sqlite_sync_why; return 13; }
+  _sqlite_sync_schema "$team" || return $?
+  local generation db tl context floor current limit=$((_SQLITE_SYNC_RANGES_ABOVE_FLOOR + 1))
+  generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  _sqlite_sync_ensure_binding "$team" "$server" "$remote" "$protocol" "$generation" || { _sqlite_sync_why; return 13; }
+  context=$(cat)
+  _sqlite_sync_parse_read_context "$context" || return $?
+  floor="$_RC_FLOOR"; current="$_RC_CURRENT"
+  local b="local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
+       AND protocol_version=$protocol AND driver_generation='$generation'"
+  _sqlite_exec_stdin "$db" "BEGIN;
+    CREATE TEMP TABLE incoming_read_members(member_id TEXT UNIQUE,agent TEXT UNIQUE);
+    CREATE TEMP TABLE local_read_agents(agent TEXT PRIMARY KEY);
+    CREATE TEMP TABLE roster_read_seqs(server_seq INTEGER PRIMARY KEY);
+    $_RC_INSERT_MEMBERS
+    $_RC_INSERT_LOCAL_AGENTS
+    $_RC_INSERT_ROSTER_SEQS
+    -- Each member as it stands: the name it keeps and whether it still matches a local agent.
+    CREATE TEMP TABLE rr_members AS
+      SELECT i.member_id AS member_id, COALESCE(rm.agent,i.agent) AS agent, i.agent AS remote_agent,
+             CASE WHEN rm.member_id IS NOT NULL AND rm.agent<>i.agent THEN 1
+                  WHEN EXISTS(SELECT 1 FROM local_read_agents l WHERE l.agent=i.agent) THEN 0
+                  ELSE 1 END AS name_mismatch
+        FROM incoming_read_members i LEFT JOIN sync_read_members rm
+          ON rm.${b// AND / AND rm.} AND rm.member_id=i.member_id;
+    -- The highest sequence this store can speak for: what it has pulled up to, and never past the
+    -- server's current sequence.
+    CREATE TEMP TABLE rr_top AS SELECT MIN(CAST(transport_cursor AS INTEGER),$current) AS v
+      FROM sync_bindings WHERE $b;
+    DELETE FROM roster_read_seqs WHERE server_seq<=$floor OR server_seq>(SELECT v FROM rr_top);
+    -- Every held sequence above the floor once, with its recipient and position: the same
+    -- classification the frontier step uses (a quarantine row, a roster sequence, or a mapping
+    -- whose quarantine row the cleanup removed).
+    CREATE TEMP TABLE rr_held(seq INTEGER NOT NULL,viol INTEGER NOT NULL,
+      to_agent TEXT,local_position INTEGER,msg_id TEXT);
+    INSERT INTO rr_held
+    WITH held AS (
+      SELECT CAST(q.server_seq AS INTEGER) AS seq,q.status,q.wire_id,
+             EXISTS(SELECT 1 FROM roster_read_seqs r
+                     WHERE r.server_seq=CAST(q.server_seq AS INTEGER)) AS roster
+        FROM sync_quarantine q
+       WHERE q.${b// AND / AND q.}
+         AND CAST(q.server_seq AS INTEGER)>$floor
+         AND CAST(q.server_seq AS INTEGER)<=(SELECT v FROM rr_top)
+      UNION ALL
+      SELECT r.server_seq,'imported',NULL,1 FROM roster_read_seqs r
+       WHERE NOT EXISTS(SELECT 1 FROM sync_quarantine q
+                         WHERE q.${b// AND / AND q.}
+                           AND q.server_seq=CAST(r.server_seq AS TEXT))
+      UNION ALL
+      SELECT CAST(m.server_seq AS INTEGER),
+             CASE WHEN m.direction='pull' THEN 'imported' ELSE 'reconciled' END,m.wire_id,
+             EXISTS(SELECT 1 FROM roster_read_seqs r
+                     WHERE r.server_seq=CAST(m.server_seq AS INTEGER))
+        FROM sync_messages m
+       WHERE m.${b// AND / AND m.} AND m.server_seq IS NOT NULL
+         AND CAST(m.server_seq AS INTEGER)>$floor
+         AND CAST(m.server_seq AS INTEGER)<=(SELECT v FROM rr_top)
+         AND NOT EXISTS(SELECT 1 FROM sync_quarantine q
+                         WHERE q.${b// AND / AND q.}
+                           AND q.server_seq=m.server_seq)
+    )
+    SELECT h.seq,
+           CASE WHEN h.status NOT IN ('imported','reconciled')
+                  OR (m.local_position IS NULL AND h.roster=0) THEN 1 ELSE 0 END,
+           e.to_agent,m.local_position,e.id
+      FROM held h
+      LEFT JOIN sync_messages m ON m.server_instance_id='$server' AND m.remote_team_id='$remote'
+       AND m.protocol_version=$protocol AND m.wire_id=h.wire_id
+      LEFT JOIN events e ON e.seq=m.local_position;
+    -- Known sequences: held once, with a known outcome. A sequence held twice is not vouched for.
+    CREATE TEMP TABLE rr_known(seq INTEGER PRIMARY KEY);
+    INSERT INTO rr_known SELECT seq FROM rr_held GROUP BY seq HAVING MAX(viol)=0 AND COUNT(*)=1;
+    -- Runs of consecutive known sequences.
+    CREATE TEMP TABLE rr_islands AS SELECT MIN(seq) AS lo,MAX(seq) AS hi
+      FROM (SELECT seq,seq-ROW_NUMBER() OVER (ORDER BY seq) AS g FROM rr_known) GROUP BY g;
+    -- Each member's own unread messages among the known sequences: the holes that split a run.
+    CREATE TEMP TABLE rr_unread AS
+      SELECT cm.member_id AS member_id,h.seq AS seq FROM rr_members cm
+        JOIN rr_held h ON h.to_agent=cm.agent
+       WHERE cm.name_mismatch=0
+         AND EXISTS(SELECT 1 FROM rr_known k WHERE k.seq=h.seq)
+         AND h.local_position>COALESCE((SELECT c.local_position FROM read_cursors c
+               WHERE c.team='$tl' AND c.agent=cm.agent),0)
+         AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+               AND r.team='$tl' AND r.agent=cm.agent AND r.msg_id=h.msg_id);
+    -- Cut points per member and run: just below and above the run, and each hole in it. A piece is
+    -- what lies strictly between two neighbouring cut points.
+    CREATE TEMP TABLE rr_pieces AS
+      WITH cuts AS (
+        SELECT cm.member_id AS member_id,i.lo AS run,i.lo-1 AS p FROM rr_members cm, rr_islands i
+         WHERE cm.name_mismatch=0
+        UNION ALL
+        SELECT cm.member_id,i.lo,i.hi+1 FROM rr_members cm, rr_islands i WHERE cm.name_mismatch=0
+        UNION ALL
+        SELECT u.member_id,i.lo,u.seq FROM rr_unread u JOIN rr_islands i ON u.seq BETWEEN i.lo AND i.hi
+      ), spans AS (
+        SELECT member_id,p+1 AS lo,LEAD(p) OVER (PARTITION BY member_id,run ORDER BY p)-1 AS hi FROM cuts
+      )
+      SELECT member_id,lo,hi FROM spans WHERE hi IS NOT NULL AND hi>=lo
+      UNION ALL
+      SELECT member_id,0,$floor FROM rr_members WHERE name_mismatch=0;
+    -- Coalesce touching pieces (only the floor range can touch the run above it), then number them.
+    CREATE TEMP TABLE rr_ranges AS
+      WITH flagged AS (
+        SELECT member_id,lo,hi,CASE WHEN lo<=COALESCE(MAX(hi) OVER (PARTITION BY member_id ORDER BY lo,hi
+               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),-2)+1 THEN 0 ELSE 1 END AS start
+          FROM rr_pieces
+      ), grouped AS (
+        SELECT member_id,lo,hi,SUM(start) OVER (PARTITION BY member_id ORDER BY lo,hi
+               ROWS UNBOUNDED PRECEDING) AS g FROM flagged
+      ), merged AS (SELECT member_id,MIN(lo) AS lo,MAX(hi) AS hi FROM grouped GROUP BY member_id,g)
+      SELECT member_id,lo,hi,ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY lo) AS n FROM merged;
+    COMMIT;
+    -- The short write: the member rows the apply step and the agent names hang on.
+    BEGIN IMMEDIATE;
+    UPDATE sync_read_members SET active=0 WHERE $b AND active=1
+      AND member_id NOT IN (SELECT member_id FROM incoming_read_members);
+    INSERT INTO sync_read_members
+      (local_team,server_instance_id,remote_team_id,protocol_version,
+       driver_generation,member_id,agent,remote_agent,active,name_mismatch,
+       remote_server_seq,min_available_seq)
+    SELECT '$tl','$server','$remote',$protocol,'$generation',member_id,agent,remote_agent,1,
+           name_mismatch,'$floor','$floor' FROM rr_members WHERE true
+    ON CONFLICT(local_team,server_instance_id,remote_team_id,protocol_version,
+                driver_generation,member_id) DO UPDATE SET
+      remote_agent=excluded.remote_agent,active=1,name_mismatch=excluded.name_mismatch
+     WHERE sync_read_members.active<>1 OR sync_read_members.remote_agent<>excluded.remote_agent
+        OR sync_read_members.name_mismatch<>excluded.name_mismatch;
+    COMMIT;
+    SELECT json_object('type','sync_read_ranges','member_id',cm.member_id,
+      'ranges',json((SELECT json_group_array(json_array(CAST(r.lo AS TEXT),CAST(r.hi AS TEXT)))
+        FROM (SELECT lo,hi FROM rr_ranges r WHERE r.member_id=cm.member_id AND r.n<=$limit
+              ORDER BY lo) r)),
+      'clipped_above',(SELECT CAST(r.hi AS TEXT) FROM rr_ranges r
+        WHERE r.member_id=cm.member_id AND r.n=$limit
+          AND EXISTS(SELECT 1 FROM rr_ranges x WHERE x.member_id=cm.member_id AND x.n>$limit)))
+      FROM rr_members cm WHERE cm.name_mismatch=0 ORDER BY cm.member_id;
+    SELECT json_object('type','sync_read_blocked','member_id',member_id,'reason','member-name-mismatch')
+      FROM rr_members WHERE name_mismatch=1 ORDER BY member_id;" || { _sqlite_sync_why; return 13; }
+}
+
+# read-ranges-apply takes one page of the server's answer, a single JSON line
+# {"type":"sync_read_ranges_page","min_available_seq","current_seq","items":[{"member_id","lo","hi"}]},
+# and in one transaction: checks every field (a page that fails any check changes nothing, exit 13),
+# unions the items and the floor range into each active member's stored ranges and coalesces them,
+# then marks read every message addressed to a member that a stored range covers and that has a
+# known outcome here, and moves the read cursors past what is now read. Pages are only transport
+# chunks: each one is a union, so any prefix of the pages applied leaves a state the server
+# confirmed. A message imported later under a covered range is marked read by the next apply.
+# The page is read by SQLite itself (json_each), so the cost does not include a process per item.
+storage_sync_apply_read_ranges() {
+  local team="$1" server="$2" remote="$3" protocol="$4"
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  _sqlite_sync_schema "$team" || return $?
+  local generation db tl page lit h8 h4 h3 h12 uuid7 dec
+  generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  page=$(cat)
+  case "$page" in *$'\n'*) _sqlite_sync_why; return 13 ;; esac
+  _sqlite_sync_lit_into "$page"; lit="$_SQLITE_SYNC_LIT"
+  h4='[0-9a-f][0-9a-f][0-9a-f][0-9a-f]'; h3='[0-9a-f][0-9a-f][0-9a-f]'; h8="$h4$h4"; h12="$h4$h4$h4"
+  uuid7="$h8-$h4-7$h3-[89ab]$h3-$h12"
+  # A canonical sequence: a JSON string of digits only, no leading zero, within the signed 64-bit
+  # bound. Built with printf -v: no subshell.
+  local d_f d_c d_lo d_hi hw dfmt
+  dfmt="(%s='text' AND %s<>'' AND %s NOT GLOB '*[^0-9]*' AND (%s='0' OR %s NOT GLOB '0*')
+    AND (length(%s)<19 OR (length(%s)=19 AND %s<='9223372036854775807')))"
+  # shellcheck disable=SC2059
+  printf -v d_f "$dfmt" ft f f f f f f f
+  # shellcheck disable=SC2059
+  printf -v d_c "$dfmt" ct c c c c c c c
+  # shellcheck disable=SC2059
+  printf -v d_lo "$dfmt" lot lo lo lo lo lo lo lo
+  # shellcheck disable=SC2059
+  printf -v d_hi "$dfmt" hit hi hi hi hi hi hi hi
+  hw="COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'),0)"
+  local b="local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
+       AND protocol_version=$protocol AND driver_generation='$generation'"
+  _sqlite_exec_stdin "$db" "BEGIN IMMEDIATE;
+    CREATE TEMP TABLE rr_assert(ok INTEGER CHECK(ok=1));
+    INSERT INTO rr_assert SELECT CASE WHEN json_valid('$lit')
+      AND json_extract('$lit','\$.type')='sync_read_ranges_page'
+      AND json_type('$lit','\$.items')='array' THEN 1 ELSE 0 END;
+    CREATE TEMP TABLE rr_page AS SELECT json_extract('$lit','\$.min_available_seq') AS f,
+      json_extract('$lit','\$.current_seq') AS c,
+      json_type('$lit','\$.min_available_seq') AS ft,json_type('$lit','\$.current_seq') AS ct;
+    INSERT INTO rr_assert SELECT CASE WHEN $d_f AND $d_c
+      AND CAST(f AS INTEGER)<=CAST(c AS INTEGER) THEN 1 ELSE 0 END FROM rr_page;
+    CREATE TEMP TABLE rr_in AS SELECT json_extract(value,'\$.member_id') AS m,
+      json_extract(value,'\$.lo') AS lo,json_extract(value,'\$.hi') AS hi,
+      json_type(value,'\$.member_id') AS mt,json_type(value,'\$.lo') AS lot,
+      json_type(value,'\$.hi') AS hit,json_type(value) AS t
+      FROM json_each('$lit','\$.items');
+    INSERT INTO rr_assert SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM rr_in WHERE NOT(
+        t='object' AND mt='text' AND m GLOB '$uuid7' AND length(m)=36
+        AND $d_lo AND $d_hi
+        AND CAST(lo AS INTEGER)<=CAST(hi AS INTEGER)
+        AND CAST(hi AS INTEGER)<=(SELECT CAST(c AS INTEGER) FROM rr_page)
+        AND EXISTS(SELECT 1 FROM sync_read_members rm WHERE rm.${b// AND / AND rm.}
+          AND rm.member_id=rr_in.m AND rm.active=1))) THEN 1 ELSE 0 END;
+    -- The union: what is stored, what came, and the floor range for every active member.
+    CREATE TEMP TABLE rr_union AS
+      SELECT member_id,lo,hi FROM sync_read_ranges WHERE $b AND member_id IN (
+        SELECT member_id FROM sync_read_members WHERE $b AND active=1)
+      UNION ALL SELECT m,CAST(lo AS INTEGER),CAST(hi AS INTEGER) FROM rr_in
+      UNION ALL SELECT member_id,0,(SELECT CAST(f AS INTEGER) FROM rr_page)
+        FROM sync_read_members WHERE $b AND active=1;
+    CREATE TEMP TABLE rr_merged AS
+      WITH flagged AS (
+        SELECT member_id,lo,hi,CASE WHEN lo<=COALESCE(MAX(hi) OVER (PARTITION BY member_id ORDER BY lo,hi
+               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),-2)+1 THEN 0 ELSE 1 END AS start
+          FROM rr_union
+      ), grouped AS (
+        SELECT member_id,lo,hi,SUM(start) OVER (PARTITION BY member_id ORDER BY lo,hi
+               ROWS UNBOUNDED PRECEDING) AS g FROM flagged
+      )
+      SELECT member_id,MIN(lo) AS lo,MAX(hi) AS hi FROM grouped GROUP BY member_id,g;
+    -- Write only what changed.
+    DELETE FROM sync_read_ranges WHERE $b AND member_id IN (SELECT DISTINCT member_id FROM rr_merged)
+      AND NOT EXISTS(SELECT 1 FROM rr_merged x WHERE x.member_id=sync_read_ranges.member_id
+        AND x.lo=sync_read_ranges.lo AND x.hi=sync_read_ranges.hi);
+    INSERT INTO sync_read_ranges(local_team,server_instance_id,remote_team_id,protocol_version,
+        driver_generation,member_id,lo,hi)
+      SELECT '$tl','$server','$remote',$protocol,'$generation',x.member_id,x.lo,x.hi FROM rr_merged x
+       WHERE NOT EXISTS(SELECT 1 FROM sync_read_ranges r WHERE r.${b// AND / AND r.}
+         AND r.member_id=x.member_id AND r.lo=x.lo AND r.hi=x.hi);
+    -- Read for each member: its unread messages (above its cursor) that a stored range covers and
+    -- whose outcome here is known.
+    INSERT INTO events(type,id,team,agent,msg_id,at)
+    SELECT 'message_read',lower(hex(randomblob(4)))||'-'||lower(hex(randomblob(2)))||
+           '-7'||substr(lower(hex(randomblob(2))),2)||'-8'||substr(lower(hex(randomblob(2))),2)||
+           '-'||lower(hex(randomblob(6))),e.team,rm.agent,e.id,
+           strftime('%Y-%m-%dT%H:%M:%SZ','now')
+      FROM sync_read_members rm
+      JOIN events e ON e.type='message_sent' AND e.team='$tl' AND e.to_agent=rm.agent
+       AND e.seq>COALESCE((SELECT c.local_position FROM read_cursors c
+             WHERE c.team='$tl' AND c.agent=rm.agent),0)
+      JOIN sync_messages m ON m.${b// AND / AND m.} AND m.local_position=e.seq
+       AND m.server_seq IS NOT NULL
+      LEFT JOIN sync_quarantine q ON q.server_instance_id=m.server_instance_id
+       AND q.remote_team_id=m.remote_team_id AND q.protocol_version=m.protocol_version
+       AND q.wire_id=m.wire_id
+     WHERE rm.${b// AND / AND rm.} AND rm.active=1
+       AND (m.direction='push' OR q.status IN ('imported','reconciled') OR q.wire_id IS NULL)
+       AND COALESCE((SELECT r.hi FROM sync_read_ranges r WHERE r.${b// AND / AND r.}
+             AND r.member_id=rm.member_id AND r.lo<=CAST(m.server_seq AS INTEGER)
+             ORDER BY r.lo DESC LIMIT 1),-1)>=CAST(m.server_seq AS INTEGER)
+       AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+         AND r.team=e.team AND r.agent=rm.agent AND r.msg_id=e.id);
+    INSERT OR IGNORE INTO read_cursors(team,agent,local_position)
+      SELECT '$tl',agent,0 FROM sync_read_members WHERE $b AND active=1;
+    UPDATE read_cursors SET local_position=MAX(local_position,COALESCE((
+      SELECT MIN(e.seq)-1 FROM events e WHERE e.type='message_sent' AND e.team='$tl'
+       AND e.to_agent=read_cursors.agent AND e.seq>read_cursors.local_position
+       AND NOT EXISTS(SELECT 1 FROM events r WHERE r.type='message_read'
+         AND r.team=e.team AND r.agent=read_cursors.agent AND r.msg_id=e.id)
+    ),$hw)) WHERE team='$tl' AND agent IN (
+      SELECT agent FROM sync_read_members WHERE $b AND active=1);
+    COMMIT;
+    SELECT json_object('type','sync_read_ranges_apply_result',
+      'min_available_seq',(SELECT f FROM rr_page),
+      'member_count',(SELECT COUNT(*) FROM sync_read_members WHERE $b AND active=1),
+      'range_count',(SELECT COUNT(*) FROM sync_read_ranges WHERE $b));" 2>/dev/null ||
+    { _sqlite_sync_why; return 13; }
 }
