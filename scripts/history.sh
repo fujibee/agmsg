@@ -97,11 +97,15 @@ _history_unread_ids() {
     local unread
     unread=$(storage_list_unread "$1" "$2") || return
     [ -n "$unread" ] || return 0
+    local sql rc=0
+    sql=$(mktemp "${TMPDIR:-/tmp}/agmsg-history-unread.XXXXXX") || return
     {
       printf "SELECT json_extract(value,'\$.id') FROM json_each('"
       _history_sql_array <<< "$unread"
       printf "');\n"
-    } | agmsg_sqlite -batch ':memory:'
+    } > "$sql" && agmsg_sqlite -batch ':memory:' < "$sql" || rc=$?
+    rm -f "$sql"
+    return "$rc"
   fi
 }
 
