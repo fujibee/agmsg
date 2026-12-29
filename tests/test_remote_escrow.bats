@@ -133,8 +133,8 @@ recorded_endpoint() {
 
 
 # These tests drive the real age tool (the fixture seals the key bundle with it,
-# and the client makes keys with it). A machine without it skips them; the CI job
-# that installs age runs them (it picks up every file that calls skip_if_no_age).
+# and the client makes keys with it). A machine without it skips them; the ubuntu CI shards
+# install a pinned age and set AGMSG_REQUIRE_AGE=1, so there a missing age fails them.
 skip_if_no_age() {
   command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
     agmsg_age_unavailable "age/age-keygen not installed"

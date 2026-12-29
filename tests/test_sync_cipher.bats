@@ -11,10 +11,23 @@ teardown() { teardown_test_env; }
 
 require_age() {
   if [ -n "${AGMSG_AGE_BIN:-}" ]; then
-    [ -x "$AGMSG_AGE_BIN" ] || skip "AGMSG_AGE_BIN is not executable"
+    [ -x "$AGMSG_AGE_BIN" ] || agmsg_age_unavailable "AGMSG_AGE_BIN is not executable"
   elif ! command -v age >/dev/null 2>&1; then
     agmsg_age_unavailable "standard age CLI is not installed"
   fi
+}
+
+# A path given in AGMSG_AGE_BIN that is not executable is the same missing program as no age at
+# all: it fails where age is required and skips elsewhere. `skip` is replaced here so the
+# outcome can be read from the status.
+@test "a missing explicit AGMSG_AGE_BIN fails where age is required and skips elsewhere" {
+  skip() { printf 'SKIPPED'; }
+  AGMSG_AGE_BIN=/nonexistent/age AGMSG_REQUIRE_AGE=1 run require_age
+  [ "$status" -ne 0 ]
+  [ "${output#*SKIPPED}" = "$output" ]
+  AGMSG_AGE_BIN=/nonexistent/age AGMSG_REQUIRE_AGE= run require_age
+  [ "$status" -eq 0 ]
+  [ "$output" = SKIPPED ]
 }
 
 @test "age-v1 shared contract vectors" {

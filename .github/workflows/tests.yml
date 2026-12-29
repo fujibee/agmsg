@@ -428,9 +428,8 @@ jobs:
           # DERIVED rather than named (#706 recurred once already from a hand
           # exception, and a hand exception is what this replaces): the four
           # explicit entry points those two jobs invoke below, plus whichever
-          # bats files currently gate on age -- computed the exact same way
-          # age-v1-contract discovers its own age-gated files further down in
-          # this file (`grep -rl 'skip_if_no_age'`), so a file gaining or
+          # bats files currently gate on age -- discovered from the tree
+          # (`grep -rl 'skip_if_no_age'`), so a file gaining or
           # losing that marker is picked up here without anyone touching this
           # workflow. `tests/test_remote*.bats` alone matches six files by
           # name and only one of them (test_remote.bats) is in this set; the
