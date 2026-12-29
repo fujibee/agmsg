@@ -2208,3 +2208,56 @@ repair_body_for_recorded_kind() {   # <mode, or "none"> -> runs the repair, leav
   repair_body_for_recorded_kind default
   [ "$(device_state | jq -c '.last_code_body.e2ee_team_ids')" = "[]" ]
 }
+
+
+@test "stale recovery key: pull fetches the newer epoch with the existing approval before asking again" {
+  skip_if_no_age
+  local tid old_key approvals
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  old_key="$(jq -r '.remote_key.current.key_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  # Model only the old key that a recovery backup imports, without running a
+  # recovery command or touching any platform secure store.
+  bash "$SCRIPTS/join.sh" cloned restored claude-code /tmp/restored-project >/dev/null
+  grep '^AGE-SECRET-KEY-' "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys/$old_key.key" |
+    bash "$SCRIPTS/key.sh" import cloned --key-id "$old_key" --identity-stdin >/dev/null
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote-sync.sh" once --team testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 2 ]
+  approvals="$(device_state | jq -r '.codes')"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
+  [ "$(ls "$TEST_SKILL_DIR/run/remote-credentials/cloned/keys" | wc -l | tr -d ' ')" = 2 ]
+  [ "$(device_state | jq -r '.codes')" = "$approvals" ]
+  lacks "$output" "Asking for an approval"
+  has "$output" "this machine holds the key for its current epoch"
+}
+
+@test "stale key status survives a stopped engine and says the one approval command in text and JSON" {
+  # No engine or network is needed to show its last persisted key state.
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq '.remote_binding={endpoint:"https://sync.example.test", connected_at:"2026-12-29T00:00:00Z", disconnected_at:null, cipher_profile:"age-v1"} | .remote_key.current={key_id:"old", recipient:"age1test"}' "$cfg" > "$cfg.new"
+  mv "$cfg.new" "$cfg"
+  printf '%s\n' '{"type":"sync_refusal","status":null,"code":"key-approval-required","key_route":"approval","at":"2026-12-29T09:00:00Z","endpoint_host":"sync.example.test"}' > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  has "$output" "Messages sent since then cannot be read"
+  has "$output" "escrow-install 'testteam'"
+  lacks "$output" "encryption: age-v1, key present"
+  # Another status invocation is another process: no in-memory engine state is
+  # available. JSON must preserve the same actionable public state.
+  run bash "$SCRIPTS/remote.sh" status testteam --json
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r '.key_status.state')" = approval_required ]
+  [ "$(printf '%s' "$output" | jq -r '.key_status.command')" != null ]
+  has "$output" "escrow-install"
+}

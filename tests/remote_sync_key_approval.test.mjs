@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { KEY_IMPORT_REQUIRED, ESCROW_SYNC_INSTALLED, ESCROW_SYNC_OWN_KEY,
+  loadConfigFetchingNewerKey, runLoop } from "../scripts/internal/remote-sync.mjs";
+
+// A distinct result from the existing escrow child: the server answered that
+// this device cannot receive the key. A transport failure remains result 1.
+const APPROVAL_REQUIRED = 16;
+const missing = () => Object.assign(new Error("rotation requires its confirmed snapshot"), { code: KEY_IMPORT_REQUIRED });
+const stop = () => Object.assign(new Error("fixture stops here"), { retryable: false });
+
+async function waitingLoop(status) {
+  const records = [];
+  const order = [];
+  await assert.rejects(runLoop({ local_team: "demo", endpoint: "https://sync.example.test" }, {}, {
+    scriptsRoot: "/fixture/scripts",
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => { order.push("cycle"); throw missing(); },
+    escrowSyncCall: async (_team, fetch) => { assert.equal(fetch, true); order.push("fetch"); return status; },
+    recordRefusalCall: async (team, fact) => { order.push("record"); records.push({ team, ...fact }); },
+    eventCall: async () => {},
+    sleepCall: async () => { order.push("wait"); throw stop(); },
+  }), /fixture stops here/);
+  return { records, order };
+}
+
+test("a rotated default team first fetches with its existing approval, then records an explicit denial before waiting", async () => {
+  const { records, order } = await waitingLoop(APPROVAL_REQUIRED);
+  assert.deepEqual(order, ["cycle", "fetch", "record", "wait"]);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].code, "key-approval-required");
+});
+
+test("an unreachable key server does not turn into an approval request or an own-key handoff", async () => {
+  const { records, order } = await waitingLoop(1);
+  assert.deepEqual(order, ["cycle", "fetch", "wait"]);
+  assert.deepEqual(records, []);
+});
+
+test("an own-key team records the handoff state immediately instead of requesting another server approval", async () => {
+  const { records, order } = await waitingLoop(ESCROW_SYNC_OWN_KEY);
+  assert.deepEqual(order, ["cycle", "fetch", "record", "wait"]);
+  assert.equal(records[0].code, "key-import-required");
+  assert.equal(records[0].key_route, "own");
+});
+
+test("after the approval makes the key available, the same engine reloads it and resumes without another command", async () => {
+  const config = { local_team: "demo", marker: "old" };
+  const seen = [];
+  let fetches = 0;
+  await assert.rejects(runLoop(config, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async (current) => {
+      seen.push(current.marker);
+      if (current.marker === "old") throw missing();
+      throw stop();
+    },
+    escrowSyncCall: async () => { fetches += 1; return ESCROW_SYNC_INSTALLED; },
+    loadConfigCall: async () => ({ local_team: "demo", marker: "new" }),
+    sleepCall: async () => { throw new Error("must not wait after installing the key"); },
+    isRetryableCall: () => false,
+    isRefusalCall: () => false,
+    eventCall: async () => {},
+  }), /fixture stops here/);
+  assert.deepEqual(seen, ["old", "new"]);
+  assert.equal(fetches, 1);
+});
+
+test("startup denial is persisted for status after the engine has exited", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-key-approval-"));
+  await mkdir(join(root, "run"));
+  const previous = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = root;
+  try {
+    await assert.rejects(loadConfigFetchingNewerKey("demo", "/fixture/scripts", {
+      loadConfigCall: async () => { throw missing(); },
+      escrowSyncCall: async () => APPROVAL_REQUIRED,
+      sleepCall: async () => { throw stop(); },
+    }), /fixture stops here/);
+    // A fresh read, with no in-memory record from the engine, is what status
+    // uses after that engine has exited. Only public state is stored here.
+    const record = JSON.parse(await readFile(join(root, "run", "remote-sync.demo.refusal.json"), "utf8"));
+    assert.equal(record.code, "key-approval-required");
+    assert.equal(record.key_route, "approval");
+    assert.doesNotMatch(JSON.stringify(record), /AGE-SECRET|Bearer|access_token/);
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;
+  }
+});
