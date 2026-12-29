@@ -4908,6 +4908,36 @@ pushed_with() {
   [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover" ]
 }
 
+@test "remote fetch: a mkdir that reports success for an existing directory does not let a second taker through the take-over" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run" "$BATS_TEST_TMPDIR/lying-bin"
+  printf '{"format":1,"team":"testteam","pid":999999,"token":"old","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  # another taker is inside the take-over: its directory and its marker
+  mkdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
+  : > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover/.owner"
+  # a mkdir that says yes to a directory that is already there (uutils, racing callers)
+  printf '#!/bin/bash\nexec %q -p "$@"\n' "$(command -v mkdir)" > "$BATS_TEST_TMPDIR/lying-bin/mkdir"
+  chmod +x "$BATS_TEST_TMPDIR/lying-bin/mkdir"
+  PATH="$BATS_TEST_TMPDIR/lying-bin:$PATH" run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 75 ]
+  grep -qF "is being started by another command" <<<"$output"
+  grep -qF '"token":"old"' "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+}
+
+@test "remote fetch: a take-over directory left without its marker is cleared once it is old, and the stale lock is then replaced" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf '{"format":1,"team":"testteam","pid":999999,"token":"old","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  mkdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
+  : > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover/.owner"
+  touch -t 202601010000 "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover" ]
+}
+
 @test "remote fetch: when agmsgd's own background fetch holds the team, wait for it and report what it received" {
   fetch_team
   mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"

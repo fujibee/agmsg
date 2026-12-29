@@ -449,3 +449,59 @@ _host_of() {
   echo "$output" | grep -q -- "--encrypted-only"
   [ "$(_gens)" -eq 0 ]
 }
+
+# mkdir(1) can report success for an existing directory when two callers race (uutils coreutils,
+# the default on newer Ubuntu). A stand-in that always reports success models that on any host, and
+# a slow tar keeps the first taker inside the lock long enough for a second to arrive.
+_lying_mkdir_and_slow_tar() {
+  LYING="$BATS_TEST_TMPDIR/lying-bin"
+  mkdir -p "$LYING"
+  local real_mkdir real_tar
+  real_mkdir="$(command -v mkdir)"; real_tar="$(command -v tar)"
+  printf '#!/bin/bash\nexec %q -p "$@"\n' "$real_mkdir" > "$LYING/mkdir"
+  printf '#!/bin/bash\nsleep 1\nexec %q "$@"\n' "$real_tar" > "$LYING/tar"
+  chmod +x "$LYING/mkdir" "$LYING/tar"
+}
+_wait_for_file() { local i; for i in $(seq 1 200); do [ -e "$1" ] && return 0; sleep 0.05; done; return 1; }
+
+@test "backup lock: a mkdir that reports success for an existing directory does not let a second taker in" {
+  _on_duet
+  _lying_mkdir_and_slow_tar
+  PATH="$LYING:$PATH" bash "$AB" backup >"$BATS_TEST_TMPDIR/b1.out" 2>&1 &
+  local p1=$!
+  _wait_for_file "$ROOT/lock.d/owner"
+  PATH="$LYING:$PATH" bash "$AB" backup >"$BATS_TEST_TMPDIR/b2.out" 2>&1 &
+  local p2=$!
+  local r1=0 r2=0
+  wait "$p1" || r1=$?
+  wait "$p2" || r2=$?
+  [ "$r1" -eq 0 ]
+  [ "$r2" -eq 0 ]
+  # one at a time: two generations, never two takers building the same one
+  [ -f "$ROOT/g1.manifest" ]
+  [ -f "$ROOT/g2.manifest" ]
+  [ ! -e "$ROOT/lock.d" ]
+}
+
+@test "backup lock: the take-over directory is held through the same marker, so a second stale-lock taker waits" {
+  _on_duet
+  _lying_mkdir_and_slow_tar
+  mkdir -p "$ROOT/lock.d" "$ROOT/lock.d.takeover"
+  printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$ROOT/lock.d/owner"
+  : > "$ROOT/lock.d/.owner"            # a lock as the current code makes it: directory, marker, token
+  : > "$ROOT/lock.d.takeover/.owner"   # another taker is inside the take-over
+  PATH="$LYING:$PATH" AGMSG_DUET_LOCK_WAIT=2 run bash "$AB" backup
+  [ "$status" -eq 1 ]
+  [ -f "$ROOT/lock.d/owner" ]            # the stale lock was not taken from under the other taker
+}
+
+@test "backup lock: a holder that died after the marker and before its token leaves a lock that is taken over once a minute old" {
+  _on_duet
+  mkdir -p "$ROOT/lock.d"
+  : > "$ROOT/lock.d/.owner"
+  touch -t 202001010000 "$ROOT/lock.d"
+  AGMSG_DUET_LOCK_WAIT=5 run bash "$AB" backup
+  [ "$status" -eq 0 ]
+  [ -f "$ROOT/g1.manifest" ]
+  [ ! -e "$ROOT/lock.d" ]
+}

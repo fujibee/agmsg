@@ -6956,12 +6956,14 @@ _remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (_REMOTE_FETCH_
     return 1
   fi
   stale_token="$(_remote_fetch_lock_token_of "$lock")"
-  # Stale. One taker at a time; a takeover directory older than 30 s is itself stale.
-  if ! mkdir "$takeover" 2>/dev/null; then
+  # Stale. One taker at a time; a takeover directory older than 30 s is itself stale. The directory
+  # is the namespace and the owner marker inside it decides who has it (mkdir can report success to
+  # both of two racing callers).
+  if ! _agmsg_dir_take "$takeover" 2>/dev/null; then
     age="$(( $(date +%s) - $(stat -c %Y "$takeover" 2>/dev/null || stat -f %m "$takeover" 2>/dev/null || echo 0) ))"
     if [ "$age" -gt 30 ]; then
-      rmdir "$takeover" 2>/dev/null || true
-      mkdir "$takeover" 2>/dev/null || { _REMOTE_FETCH_BUSY=starting; return 1; }
+      _agmsg_dir_drop "$takeover" 2>/dev/null || true
+      _agmsg_dir_take "$takeover" 2>/dev/null || { _REMOTE_FETCH_BUSY=starting; return 1; }
     else
       _REMOTE_FETCH_BUSY=starting
       return 1
@@ -6970,13 +6972,13 @@ _remote_fetch_lock_take() {   # <team> <lock> -> 0 taken; 1 busy (_REMOTE_FETCH_
   # Alone now: the lock has to still be the stale one we judged (same token) and
   # still stale. A different token means someone replaced it first.
   if [ "$(_remote_fetch_lock_token_of "$lock")" != "$stale_token" ] || _remote_fetch_lock_held "$lock" "$team"; then
-    rmdir "$takeover" 2>/dev/null || true
+    _agmsg_dir_drop "$takeover" 2>/dev/null || true
     _REMOTE_FETCH_BUSY=running
     return 1
   fi
   rm -f "$lock"
-  if _remote_fetch_lock_write "$lock" "$team"; then rmdir "$takeover" 2>/dev/null || true; return 0; fi
-  rmdir "$takeover" 2>/dev/null || true
+  if _remote_fetch_lock_write "$lock" "$team"; then _agmsg_dir_drop "$takeover" 2>/dev/null || true; return 0; fi
+  _agmsg_dir_drop "$takeover" 2>/dev/null || true
   _REMOTE_FETCH_BUSY=running
   return 1
 }

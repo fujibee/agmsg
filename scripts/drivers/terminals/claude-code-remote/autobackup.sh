@@ -25,6 +25,8 @@ export SKILL_DIR
 source "$SKILL_DIR/scripts/lib/duet-backup.sh"
 # shellcheck source=../../../lib/instance-id.sh
 source "$SKILL_DIR/scripts/lib/instance-id.sh"
+# shellcheck source=../../../lib/registry-lock.sh
+source "$SKILL_DIR/scripts/lib/registry-lock.sh"
 
 STAGE=""
 LOCK_ROOT=""
@@ -36,7 +38,7 @@ _cleanup() {
     local cur=""; { IFS= read -r cur < "$LOCK_ROOT/lock.d/owner"; } 2>/dev/null || true
     if [ "$cur" = "$MY_TOKEN" ]; then
       rm -f "$LOCK_ROOT/lock.d/owner" 2>/dev/null
-      rmdir "$LOCK_ROOT/lock.d" 2>/dev/null
+      _agmsg_dir_drop "$LOCK_ROOT/lock.d" 2>/dev/null
     fi
     LOCK_ROOT=""
   fi
@@ -82,7 +84,7 @@ _lock_take() {   # <root>
   local tok host pid nonce epoch now judged again tn
   MY_TOKEN="$(_host_id) $$ $RANDOM$RANDOM $(date +%s)"
   while [ "$tries" -lt "$max" ]; do
-    if mkdir "$root/lock.d" 2>/dev/null; then
+    if _agmsg_dir_take "$root/lock.d" 2>/dev/null; then
       printf '%s\n' "$MY_TOKEN" > "$root/lock.d/owner" 2>/dev/null
       LOCK_ROOT="$root"
       return 0
@@ -103,19 +105,19 @@ _lock_take() {   # <root>
         case "$epoch" in ''|*[!0-9]*) ;; *) [ $((now - epoch)) -gt "$stale" ] && judged=1 ;; esac
       fi
     fi
-    if [ "$judged" -eq 1 ] && mkdir "$root/lock.d.takeover" 2>/dev/null; then
+    if [ "$judged" -eq 1 ] && _agmsg_dir_take "$root/lock.d.takeover" 2>/dev/null; then
       again=""; { IFS= read -r again < "$root/lock.d/owner"; } 2>/dev/null || true
       if [ "$again" = "$tok" ]; then
         rm -f "$root/lock.d/owner" 2>/dev/null
-        rmdir "$root/lock.d" 2>/dev/null
+        _agmsg_dir_drop "$root/lock.d" 2>/dev/null
       fi
-      rmdir "$root/lock.d.takeover" 2>/dev/null
+      _agmsg_dir_drop "$root/lock.d.takeover" 2>/dev/null
       continue
     fi
     # a takeover directory left by a process that died is cleared after a minute
     if [ -d "$root/lock.d.takeover" ]; then
       tn="$(find "$root/lock.d.takeover" -maxdepth 0 -mmin +1 2>/dev/null)"
-      [ -z "$tn" ] || rmdir "$root/lock.d.takeover" 2>/dev/null
+      [ -z "$tn" ] || _agmsg_dir_drop "$root/lock.d.takeover" 2>/dev/null
     fi
     tries=$((tries + 1))
     sleep 1

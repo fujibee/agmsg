@@ -1003,3 +1003,52 @@ _listed() { local g; for g in "$@"; do printf 'agmsg-state-%s-g%s-%08x.tgz\n' "$
   grep -q 'agmsg-state-.*-g3-deadbeef.tgz' "$A/run/dots/resend_todo"
   grep -q 'parallel change' <<<"$output"
 }
+
+# mkdir(1) can report success for an existing directory when two callers race (uutils coreutils, the
+# default on newer Ubuntu). A stand-in that always reports success models that on any host; a slow tar
+# keeps the first check inside the lock long enough for a second to arrive.
+_lying_mkdir_and_slow_tar() {
+  LYING="$BATS_TEST_TMPDIR/lying-bin"
+  mkdir -p "$LYING"
+  local real_mkdir real_tar
+  real_mkdir="$(command -v mkdir)"; real_tar="$(command -v tar)"
+  printf '#!/bin/bash\nexec %q -p "$@"\n' "$real_mkdir" > "$LYING/mkdir"
+  printf '#!/bin/bash\nsleep 1\nexec %q "$@"\n' "$real_tar" > "$LYING/tar"
+  chmod +x "$LYING/mkdir" "$LYING/tar"
+}
+
+@test "the lock: a mkdir that reports success for an existing directory does not let a second check in" {
+  _lying_mkdir_and_slow_tar
+  PATH="$LYING:$PATH" wake > "$BATS_TEST_TMPDIR/first.out" 2>&1 &
+  local p1=$!
+  local i
+  for i in $(seq 1 200); do [ -e "$A/run/dots-wake.lock/owner" ] && break; sleep 0.05; done
+  [ -e "$A/run/dots-wake.lock/owner" ]
+  PATH="$LYING:$PATH" run wake
+  grep -q 'another check is running' <<<"$output"
+  wait "$p1"
+  [ ! -e "$A/run/dots-wake.lock" ]
+}
+
+@test "the lock: the take-over directory is held through the same marker, so a second stale-lock taker waits" {
+  _lying_mkdir_and_slow_tar
+  mkdir -p "$A/run/dots-wake.lock" "$A/run/dots-wake.lock.takeover"
+  printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
+  : > "$A/run/dots-wake.lock/.owner"
+  : > "$A/run/dots-wake.lock.takeover/.owner"   # another taker is inside the take-over
+  PATH="$LYING:$PATH" run wake
+  grep -q 'another check is running' <<<"$output"
+  [ -f "$A/run/dots-wake.lock/owner" ]
+}
+
+@test "the lock: a holder that died after the marker and before its token leaves a lock taken over once a minute old" {
+  _first_start
+  mkdir -p "$A/run/dots-wake.lock"
+  : > "$A/run/dots-wake.lock/.owner"
+  run wake
+  grep -q 'another check is running' <<<"$output"
+  touch -t 200001010000 "$A/run/dots-wake.lock"
+  run wake
+  [ "$output" = ready ]
+  [ ! -e "$A/run/dots-wake.lock" ]
+}
