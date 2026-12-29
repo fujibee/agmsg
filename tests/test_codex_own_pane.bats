@@ -46,7 +46,7 @@ EOF
 echo "pgrep $*" >> "$PSDIR/calls"
 [ -f "$PSDIR/pgrep_fail" ] && exit "$(cat "$PSDIR/pgrep_fail")"
 if [ "$1" = -P ]; then awk -v pp="$2" '$2 == pp { print $1 }' "$PSDIR/list"
-else awk -v pat="$2" '{ c = $4; for (i = 5; i <= NF; i++) c = c " " $i; if (index(c, pat)) print $1 }' "$PSDIR/list"; fi
+else awk -v pat="$2" '{ c = $4; for (i = 5; i <= NF; i++) c = c " " $i; if (c ~ pat) print $1 }' "$PSDIR/list"; fi
 EOF
   cat > "$FAKEBIN/lsof" <<'EOF'
 #!/usr/bin/env bash
@@ -677,4 +677,152 @@ _role_moves_to() {   # <hook file> <thread>: a script that moves the seat's role
   refute test -e "$FAKEBIN/on_rename"
   [ "$(cat "$rec")" = "$(printf 'herdr:%s:w1:pC\t/new/project\tcodex' "$HERDR_SOCKET_PATH")" ]
   grep -qx 'session=t-new' "$SKILL_DIR/run/role-session.seatteam__alice"
+}
+
+# --- argv shapes: the codex binary is read by words, flags allowed anywhere ----
+
+_pane_is() {   # <pane>: the seat's pane is the one named
+  run agmsg_terminal_self_env
+  [ "$status" -eq 0 ]
+  case "$output" in "herdr"$'\t'"$HERDR_SOCKET_PATH:$1"$'\t'*) ;; *) echo "$output"; return 1 ;; esac
+}
+_unknown_is() { run agmsg_terminal_self_env; [ "$output" = "unknown:codex:shared_daemon_pane_unproven:$1" ]; }
+
+@test "argv shape: flags between codex and resume, with the thread id" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol resume t-old
+  _seat t-old
+  _pane_is w1:p9
+}
+
+@test "argv shape: --yolo before resume and a flag after the thread id" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --yolo resume t-old --no-alt-screen
+  _seat t-old
+  _pane_is w1:p9
+}
+
+@test "argv shape: -c k=v, --profile p, -p p and --flag=value around resume" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 -c model_reasoning_effort=low --profile fast -p other --model=x resume t-old
+  _seat t-old
+  _pane_is w1:p9
+}
+
+@test "argv shape: a node launcher with flags and its TUI are still one pane" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  printf '92000 1 03:00 node /n/bin/codex --yolo resume t-old\n' >> "$PSDIR/list"
+  _tui 92001 03:00 /work/a w1:p9 --yolo resume t-old
+  # the launcher is the TUI's parent
+  sed -i.bak 's/^92001 1 /92001 92000 /' "$PSDIR/list"
+  _seat t-old
+  _pane_is w1:p9
+}
+
+@test "argv shape: resume with no id is proved only by the start time and cwd rule" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --dangerously-bypass-approvals-and-sandbox resume
+  _seat t-new
+  _pane_is w1:p9
+}
+
+@test "argv shape: resume with no id started long after the thread: not proved, nothing named" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --dangerously-bypass-approvals-and-sandbox resume
+  _seat t-old
+  _unknown_is no_codex_tui_holds_this_thread
+}
+
+@test "argv shape: resume --last follows the same time and cwd rule" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --yolo resume --last
+  _seat t-new
+  _pane_is w1:p9
+  _thread t-old /work/a 90000
+  _seat t-old
+  _unknown_is no_codex_tui_holds_this_thread
+}
+
+@test "argv shape: the bare TUI with flags is proved by the start time and cwd rule" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --yolo -m gpt-6.1-sol
+  _seat t-new
+  _pane_is w1:p9
+}
+
+@test "argv shape: two flagged TUIs that fit the thread stay several_codex_tuis_may_hold_this_thread" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --yolo
+  _tui 92002 10:00 /work/a w1:p8 resume
+  _seat t-new
+  _unknown_is several_codex_tuis_may_hold_this_thread
+}
+
+@test "argv shape: a resume with an id and a flagged TUI that fits the thread are two candidates" {
+  _under_daemon
+  _thread t-new /work/a 600
+  _tui 92001 10:00 /work/a w1:p9 --yolo resume t-new
+  _tui 92002 10:00 /work/a w1:p8 --yolo
+  _seat t-new
+  _unknown_is several_codex_tuis_may_hold_this_thread
+}
+
+@test "argv shape: a flag value that equals the thread id is not the thread" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --profile t-old resume other-thread
+  _tui 92002 03:00 /work/a w1:p8 -m t-old
+  _seat t-old
+  _unknown_is no_codex_tui_holds_this_thread
+}
+
+@test "argv shape: resume as a flag value is not the subcommand" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 -m resume t-old
+  _seat t-old
+  _unknown_is no_codex_process_listed
+}
+
+@test "argv shape: other subcommands never count (exec resume, app-server)" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _thread t-new /work/a 600
+  _tui 92001 03:00 /work/a w1:p9 exec resume t-old
+  _tui 92002 10:00 /work/a w1:p8 app-server --listen unix:// --managed-daemon
+  _tui 92003 10:00 /work/a w1:p7 app-server resume t-new
+  _seat t-old
+  _unknown_is no_codex_process_listed
+  _seat t-new
+  _unknown_is no_codex_process_listed
+}
+
+@test "argv shape: a flagged second resume of the remembered thread invalidates the remembered pane" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 resume t-old
+  _seat t-old
+  _pane_is w1:p9
+  _tui 92002 01:00 /work/a w1:p8 --yolo -m x resume t-old
+  _pane_is w1:p9 && return 1
+  _unknown_is several_codex_tuis_may_hold_this_thread
+}
+
+@test "argv shape: one ps pass and no other process per proof" {
+  _under_daemon
+  _thread t-old /work/a 90000
+  _tui 92001 03:00 /work/a w1:p9 --yolo -m x resume t-old
+  _seat t-old
+  : > "$PSDIR/calls"
+  _pane_is w1:p9
+  [ "$(grep -c '^LIST' "$PSDIR/calls")" -eq 1 ]
 }

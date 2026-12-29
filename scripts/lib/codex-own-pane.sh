@@ -12,8 +12,8 @@
 #
 #   1. CODEX_THREAD_ID (set by the daemon per thread) names this seat's thread.
 #   2. thread -> TUI. Two kinds of evidence, both collected:
-#        a. a process whose argv is `codex resume <thread>` (the launcher and
-#           the TUI it starts are one);
+#        a. a process whose argv is the codex binary with `resume <thread>`
+#           (flags allowed around it; the launcher and the TUI it starts are one);
 #        b. the `codex` TUIs (the binary run with no subcommand) whose cwd is
 #           the thread's cwd and whose start time is within
 #           AGMSG_CODEX_START_SKEW seconds of the thread's created_at in
@@ -142,8 +142,17 @@ _agmsg_cop_remember() {
 }
 
 # One pass over the process table. Prints only numbers:
-#   R <pid> <ppid>      argv is `codex resume <thread>`
-#   T <pid> <seconds>   the codex binary run with no subcommand, running <seconds>
+#   R <pid> <ppid>      argv is the codex binary, then `resume <thread>`
+#   T <pid> <seconds>   the codex TUI run with no thread named (no subcommand,
+#                       or `resume` with no id or `resume --last`), running <seconds>
+# The argv is read by words, not by position. argv[0] is the binary (for R a
+# `node .../codex` launcher counts too, so its launcher/TUI pair is still dropped
+# later; for T only the binary itself counts, as before). After it come flags and the first non-flag word, which
+# is the subcommand: `resume`, or none. A flag that takes a value (-m X, -c k=v,
+# --profile p, -p p, ...) takes the next word with it, so a value that reads
+# `resume` or equals a thread id is never taken for the subcommand or the id.
+# `--flag=value` is one word. Any other subcommand (app-server, exec, ...) or a
+# prompt word counts for nothing. Flags are allowed before, between and after.
 _agmsg_cop_scan() {   # <thread>
   ps -axo pid=,ppid=,etime=,command= 2>/dev/null | awk -v t="$1" '
     function secs(e,   d, a, k, p, i, s) {
@@ -152,10 +161,24 @@ _agmsg_cop_scan() {   # <thread>
       k = split(e, p, ":"); s = 0
       for (i = 1; i <= k; i++) s = s * 60 + p[i]
       return d * 86400 + s }
+    BEGIN {
+      k = split("-m --model -c --config -p --profile -C --cd -s --sandbox -a --ask-for-approval -i --image --add-dir --local-provider --enable --disable", vf, " ")
+      for (i = 1; i <= k; i++) valflag[vf[i]] = 1 }
     { cmd = $4; for (i = 5; i <= NF; i++) cmd = cmd " " $i
       n = split(cmd, w, " ")
-      if (n >= 3 && w[n] == t && w[n-1] == "resume" && w[n-2] ~ /(^|\/)codex$/) print "R", $1, $2
-      else if (NF == 4 && $4 ~ /(^|\/)codex$/) print "T", $1, secs($3) }'
+      j = 0
+      if (w[1] ~ /(^|\/)codex$/) j = 1
+      else if (w[1] ~ /(^|\/)node(js)?$/ && w[2] ~ /(^|\/)codex$/) j = 2
+      if (j == 0) next
+      p1 = ""; p2 = ""; np = 0
+      for (i = j + 1; i <= n && np < 2; i++) {
+        if (w[i] ~ /^-/) { if (w[i] !~ /=/ && (w[i] in valflag)) i++; continue }
+        np++; if (np == 1) p1 = w[i]; else p2 = w[i]
+      }
+      if (np == 0) { if (j == 1) print "T", $1, secs($3) }
+      else if (p1 == "resume") {
+        if (np == 1) { if (j == 1) print "T", $1, secs($3) }
+        else if (p2 == t) print "R", $1, $2 } }'
 }
 
 # A remembered pane must not outlive the "exactly one candidate" rule: another
@@ -172,7 +195,7 @@ _agmsg_cop_scan() {   # <thread>
 _agmsg_cop_no_other_resume() {   # <thread> <remembered pid>
   local out rc=0 others="" p parent kids
   command -v pgrep >/dev/null 2>&1 || return 1
-  out="$(pgrep -f "codex resume $1" 2>/dev/null)" || rc=$?
+  out="$(pgrep -f "codex.* resume $1" 2>/dev/null)" || rc=$?
   [ "$rc" -le 1 ] || return 2
   for p in $out; do [ "$p" = "$2" ] || others="$others $p"; done
   [ -n "$others" ] || return 0
