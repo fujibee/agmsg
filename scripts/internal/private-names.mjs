@@ -184,6 +184,26 @@ export function readInjectedNames(environment, readFile) {
  * Findings in one file's text. `line` is 1-indexed; `text` is the whole line, so
  * the report can be read without opening the file.
  */
+/**
+ * Public names that have the seat shape, each allowed in exactly one place.
+ *
+ * One entry, one exact name, one directory. A guide article has to quote a public
+ * repository by its real name, and that name happens to end in a role. The name
+ * is assembled here for the reason the tests assemble theirs: written out, this
+ * file would report itself. Only the shape detector is relaxed, only for that
+ * exact string, and only under the guides directory: a seat name in the same
+ * article, the same name anywhere else, or a longer name built on it is still
+ * reported. Adding an entry loosens a published-name check and is decided by the
+ * owner, not by an author whose push it blocks.
+ */
+export const PUBLIC_SHAPED_NAMES = Object.freeze([
+  Object.freeze({ name: ["codex", "plugin", "cc"].join("-"), under: "site/src/content/guides/" }),
+]);
+
+const allowedPublic = (kind, name, source) =>
+  kind === "shape" &&
+  PUBLIC_SHAPED_NAMES.some((entry) => entry.name === name && source.startsWith(entry.under));
+
 export function scan(text, source, patterns) {
   const found = [];
   text.split("\n").forEach((line, index) => {
@@ -191,6 +211,7 @@ export function scan(text, source, patterns) {
       if (!pattern) continue;
       pattern.lastIndex = 0;
       for (const match of line.matchAll(pattern)) {
+        if (allowedPublic(kind, match[0], source)) continue;
         found.push({ source, line: index + 1, kind, name: match[0], text: line.trim() });
       }
     }

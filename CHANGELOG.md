@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.1] - 2026-12-29
+
+### Fixed
+- sync: sending no longer stalls on a team with a long history. In 1.10.0 the sync engine's read-state step slowed down as a team's history grew, whenever a member had an unread message of its own: about 5 s per cycle at 2,000 messages, and with tens of thousands of messages a cycle could run for minutes, during which nothing was sent (8 to 11 minutes on Windows and 4 minutes on a Mac at 48,500 messages). No message was lost; each one went out once the cycle finished. That step now takes about a second at 48,500 messages (#2457)
+- install: an update no longer pauses for minutes on Windows. Before overwriting its scripts, the installer backed up each changed file by comparing every shipped file one at a time; on Windows those few hundred process starts took 559 of the 604 seconds of a measured update, with agmsg stopped. It now finds and copies the changed files in a handful of steps (about 10 s down to under half a second for that step on a Windows runner), and backs up the same files. The new installer runs this step, so the update to 1.10.1 itself is already fast (#2461)
+- sync: fewer process starts in the read-state step of a cycle that has something to do (#2450)
+- sync: a "sync is down" notice left by an engine that was stood down is cleared by the next cycle that completes, instead of staying until a restart (#2416)
+
 ## [1.10.0] - 2026-12-27
 
 ### Upgrade notes
@@ -24,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - sync: a legacy message that cannot be sent no longer stops later pushes for its team from the second cycle on (#2399)
 - sync: when jq is missing, `remote.sh pull` refuses up front and names jq with the install line, and `connect` and `sync start` say the engine cannot sync without it (#2400)
 
+[1.10.1]: https://github.com/fujibee/agmsg/compare/v1.10.0...v1.10.1
 [1.10.0]: https://github.com/fujibee/agmsg/compare/v1.9.6...v1.10.0
 
 ## [1.9.6] - 2026-12-24

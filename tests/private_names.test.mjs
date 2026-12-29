@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SEAT_SHAPE, format, injectedPattern, readInjectedNames, scan }
+import { PUBLIC_SHAPED_NAMES, SEAT_SHAPE, format, injectedPattern, readInjectedNames, scan }
   from "../scripts/internal/private-names.mjs";
 
 // Every fixture is assembled at run time. Written out, a test for a shape
@@ -206,4 +206,22 @@ test("a finding carries the line it is on, so the report reads without the file"
   assert.ok(!redacted.join("\n").includes(A), "the name reached the default output");
   assert.deepEqual(format(found, { reveal: true }),
     [`scripts/x.sh:2: [shape] "${seat(A, "cc", "1")}" in: two ${seat(A, "cc", "1")} three`]);
+});
+
+test("one public name is allowed in guide articles only, and a seat beside it is still caught", () => {
+  const plugin = ["codex", "plugin", "cc"].join("-");
+  const guide = "site/src/content/guides/en/an-article.md";
+  const line = `npx skills add https://github.com/openai/${plugin} and ask ${seat(A, "cc", "1")}`;
+  // In a guide: the public name passes, the seat on the same line does not.
+  assert.deepEqual(scan(line, guide, shapeOnly()).map((f) => f.name), [seat(A, "cc", "1")]);
+  // The same name anywhere else is still a finding.
+  assert.deepEqual(scan(line, "README.md", shapeOnly()).map((f) => f.name), [plugin, seat(A, "cc", "1")]);
+  assert.deepEqual(scan(line, "site/src/pages/index.astro", shapeOnly()).map((f) => f.name), [plugin, seat(A, "cc", "1")]);
+  // Exact name only: a longer name built on it is a finding even in a guide.
+  assert.deepEqual(scan(`see ${plugin}2 and my-${plugin}`, guide, shapeOnly()).map((f) => f.name), [`${plugin}2`, `my-${plugin}`]);
+  // A listed name is never relaxed by this, even when it is the same string.
+  assert.deepEqual(scan(`see ${plugin}`, guide, [["name", injectedPattern([plugin])]]).map((f) => f.name), [plugin]);
+  // One entry, and it is frozen, so a caller cannot widen it at run time.
+  assert.equal(PUBLIC_SHAPED_NAMES.length, 1);
+  assert.ok(Object.isFrozen(PUBLIC_SHAPED_NAMES) && Object.isFrozen(PUBLIC_SHAPED_NAMES[0]));
 });
