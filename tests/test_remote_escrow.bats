@@ -2208,3 +2208,39 @@ repair_body_for_recorded_kind() {   # <mode, or "none"> -> runs the repair, leav
   repair_body_for_recorded_kind default
   [ "$(device_state | jq -c '.last_code_body.e2ee_team_ids')" = "[]" ]
 }
+
+@test "escrow pull after a rotation: a computer that started above the change counts messages sealed with the older key, from the epochs the pull itself kept" {
+  skip_if_no_age
+  local tid cloned_cfg server remote row waited=0
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json" 2>/dev/null || true)"
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES" MOCK_PULL_TEAM_ID="$tid" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  while [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" != 2 ] && [ "$waited" -lt 60 ]; do
+    waited=$((waited + 1))
+    bash "$SCRIPTS/remote.sh" escrow-sync testteam >/dev/null 2>&1 || true
+    read -r -t 1 < /dev/zero 2>/dev/null || true
+  done
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 2 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  [ "$status" -eq 0 ]
+  stop_engine cloned
+  cloned_cfg="$TEST_SKILL_DIR/teams/cloned/config.json"
+  server=$(jq -r '.remote_binding.server_instance_id' "$cloned_cfg")
+  remote=$(jq -r '.remote_binding.remote_team_id' "$cloned_cfg")
+  # This computer started above the change: model the journal that has no key_rotated line.
+  if [ -f "$TEST_SKILL_DIR/teams/cloned/roster.jsonl" ]; then
+    grep -v '"key_rotated"' "$TEST_SKILL_DIR/teams/cloned/roster.jsonl" > "$BATS_TEST_TMPDIR/roster.keep" || true
+    cp "$BATS_TEST_TMPDIR/roster.keep" "$TEST_SKILL_DIR/teams/cloned/roster.jsonl"
+  fi
+  row=$(jq -nc '{type:"sync_pull_message",server_seq:"91",id:"550e8400-e29b-41d4-a716-4466554400f1",
+    server_received_at:"2026-07-20T13:05:00.000000Z",envelope:{v:1,cipher:"age-v1",key_id:"epoch-1",blob:"YWdl"},
+    status:"policy_violation",reason:"key-older-than-in-force",policy_revision:"0",local_security_revision:"0"}')
+  printf '%s\n%s\n' "$row" '{"type":"sync_pull_cursor","next_after":"91"}' |
+    bash "$SCRIPTS/internal/storage-sync-driver.sh" apply cloned "$server" "$remote" 1 >/dev/null
+  [ "$(bash "$SCRIPTS/remote.sh" status cloned --json | jq -r '.messages_sealed_with_older_key')" = 1 ]
+}

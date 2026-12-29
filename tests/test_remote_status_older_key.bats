@@ -197,3 +197,17 @@ skip_if_no_age() {
   printf '%s\n' '{"age_v1":{"epoch_snapshots":[{"history":[{"epoch_revision":"0","key_id":"epoch-1"},{"epoch_revision":"1","key_id":"epoch-2"}]}]}}' > "$dir/remote-sync/testteam.json"
   [ "$(final_count)" = 1 ]
 }
+
+@test "the sync config path: an ordinary name is built without a process and equals the long way; other names still go the long way" {
+  local dir name want got
+  dir="$(bash -c '. "$1/lib/storage.sh"; agmsg_storage_dir' _ "$SCRIPTS")"
+  for name in testteam team-1 a.b_c; do
+    want="$dir/remote-sync/$(python3 -c "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=\"-_.!~*'()\"))" "$name").json"
+    got="$(bash -c '. "$1/remote.sh" 2>/dev/null; _remote_sync_config_file "$2"' _ "$SCRIPTS" "$name")"
+    [ "$got" = "$want" ]
+  done
+  got="$(bash -c '. "$1/remote.sh" 2>/dev/null; _remote_sync_config_file "$2"' _ "$SCRIPTS" "my team")"
+  [ "$got" = "$dir/remote-sync/my%20team.json" ]
+  got="$(bash -c '. "$1/remote.sh" 2>/dev/null; _remote_sync_config_file "$2"' _ "$SCRIPTS" "チーム")"
+  [ "$got" = "$dir/remote-sync/%E3%83%81%E3%83%BC%E3%83%A0.json" ]
+}

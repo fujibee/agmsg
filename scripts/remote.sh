@@ -129,6 +129,12 @@ _remote_local_roster_count() {
 _remote_team_config() { printf '%s' "$TEAMS_DIR/$1/config.json"; }
 _remote_sync_config_file() {
   local encoded
+  # A name made only of A-Z a-z 0-9 . _ - encodes to itself: no process for it. Any other
+  # name goes the long way below.
+  case "$1" in
+    ''|*[!A-Za-z0-9._-]*) ;;
+    *) printf '%s/remote-sync/%s.json' "$(agmsg_storage_dir)" "$1"; return 0 ;;
+  esac
   encoded="$(python3 -c \
     "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=\"-_.!~*'()\"))" \
     "$1")"
@@ -6182,10 +6188,7 @@ _remote_quarantine_final_count() {
     # A computer that started above a change (unlock or escrow) holds its epochs in the
     # sync configuration kept with the store, not in the team config.
     local _kc_sync
-    case "$team" in
-      *[!A-Za-z0-9._-]*) _kc_sync="$(_remote_sync_config_file "$team")" ;;
-      *) _kc_sync="$(agmsg_storage_dir)/remote-sync/$team.json" ;;
-    esac
+    _kc_sync="$(_remote_sync_config_file "$team")"
     if [ -f "$_kc_sync" ]; then
       IFS= read -r -d '' _kc_text < "$_kc_sync" || true
       [[ "$_kc_text" =~ $_kc_re ]] && _kc_known=1
