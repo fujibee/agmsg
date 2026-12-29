@@ -1935,7 +1935,7 @@ start_escrow_daemon() {
   [ "$status" -eq 0 ]
 }
 
-@test "account key: first import wakes a real agmsgd waiting for its key, and a stopped equal import wakes it again" {
+@test "account key: user imports wake waiting, running and stopped engines under real agmsgd" {
   skip_if_no_age
   export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
   account_after_rotation 0 1
@@ -1955,8 +1955,24 @@ start_escrow_daemon() {
   sleep 12
   [ "$(jq -r '.pid' "$view")" = "$pid" ]
   [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 2 ]
-  # A previous process could die between installing a key and requesting a
-  # wake. Stopping a keyed team models that persisted, equal-material state.
+  # A previous import could have stored its key and died before asking for a
+  # restart, leaving an engine with old in-memory keys. A person's equal import
+  # must still replace a live engine rather than silently trusting its PID.
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  local live_replacement=""
+  for i in $(seq 1 100); do
+    live_replacement="$(jq -r '.pid // empty' "$view")"
+    if [ -n "$live_replacement" ] && [ "$live_replacement" != "$pid" ]; then break; fi
+    sleep 0.2
+  done
+  [ -n "$live_replacement" ]
+  [ "$live_replacement" != "$pid" ]
+  sleep 12
+  [ "$(jq -r '.pid' "$view")" = "$live_replacement" ]
+  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 3 ]
+  pid="$live_replacement"
+  # The same command also wakes a stopped keyed team.
   run bash "$SCRIPTS/remote.sh" sync stop pulled-team
   [ "$status" -eq 0 ]
   run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
@@ -1966,7 +1982,7 @@ start_escrow_daemon() {
   [ "$before" != "$pid" ]
   sleep 12
   [ "$(jq -r '.pid' "$view")" = "$before" ]
-  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 3 ]
+  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 4 ]
 }
 
 @test "account key: a real agmsgd keeps the same engine after a two-epoch pull and repeated own-bundle refreshes" {
@@ -2005,7 +2021,7 @@ start_escrow_daemon() {
     fi
   done
   grep -q '"event":"escrow.sync".*"status":0' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log"
-  run bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
+  run env AGMSG_ESCROW_ENGINE_CONFIRMATION=1 bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
   [ "$status" -eq 0 ]
   sleep 6
   [ "$(jq -r '.pid' "$view")" = "$pid" ]
@@ -2043,7 +2059,7 @@ start_escrow_daemon() {
     [ "$(jq -r '.pid' "$view")" = "$replacement" ]
     [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 2 ]
   done
-  run bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
+  run env AGMSG_ESCROW_ENGINE_CONFIRMATION=1 bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
   [ "$status" -eq 0 ]
   run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
   [ "$output" = '{"engines":1,"escrow":0}' ]

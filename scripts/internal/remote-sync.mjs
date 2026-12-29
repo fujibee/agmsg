@@ -1667,8 +1667,9 @@ export async function verifyAgeSnapshot(args) {
         validateConfiguredAgeIdentities(previous);
         keyMaterialChanged = false;
       }
-    } catch (error) {
-      if (error?.code !== "ENOENT" && error?.state !== "pending_key") throw error;
+    } catch {
+      // This is a restart hint, never an extra condition on importing a key.
+      // The normal verification/configure path still decides what can be installed.
     }
   }
   const result = {
@@ -5198,6 +5199,7 @@ export const KEY_IMPORT_REQUIRED = "key-import-required";
 export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn, report = {}) {
   return new Promise((resolveStatus) => {
     const childEnvironment = { ...process.env };
+    childEnvironment.AGMSG_ESCROW_ENGINE_CONFIRMATION = fetchNewer ? "0" : "1";
     for (const key of Object.keys(childEnvironment)) {
       if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY|AGMSG_SYNC_TOKEN)/u.test(key)) delete childEnvironment[key];
     }

@@ -275,9 +275,19 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     try {
       const restored = await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths });
       assert.equal(restored.key_material_changed, true);
+      await writeFile(heldIdentity, "damaged identity\n", { mode: 0o600 });
+      assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+      const { jsGenerateIdentity } = await import("../scripts/internal/age-lib.mjs");
+      await writeFile(heldIdentity, `${(await jsGenerateIdentity()).identity}\n`, { mode: 0o600 });
+      assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
     } finally {
+      await rm(heldIdentity, { force: true });
       await rename(`${heldIdentity}.held`, heldIdentity);
     }
+    const storedPath = join(root, "store", "remote-sync", "demo.json");
+    await writeFile(storedPath, "damaged configuration");
+    assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+    await writeFile(storedPath, JSON.stringify(stored));
     const confirmedStored = structuredClone(stored);
     const rolledBack = structuredClone(confirmedStored);
     rolledBack.age_v1.epoch_snapshots = [initial];

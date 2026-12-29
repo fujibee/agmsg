@@ -1755,7 +1755,8 @@ _remote_escrow_install_bundle() {
   if ! _remote_escrow_open_bundle "$1" "$2" "$3" "$4" "$opened_dir/bundle"; then
     rm -rf "$opened_dir"; return 1
   fi
-  AGMSG_UNLOCK_KEY_KIND=service-key bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
+  AGMSG_UNLOCK_KEY_KIND=service-key AGMSG_UNLOCK_BACKGROUND_CONFIRMATION="${_REMOTE_ESCROW_CONFIRMATION:-0}" \
+    bash "$SCRIPT_DIR/remote.sh" unlock "$team" --authenticated-bundle-stdin < "$opened_dir/bundle" || rc=$?
   rm -rf "$opened_dir"
   return "$rc"
 }
@@ -3470,6 +3471,7 @@ cmd_escrow_sync() {
 
 _remote_cmd_escrow_sync() {
   local _REMOTE_ESCROW_BACKGROUND=1
+  local _REMOTE_ESCROW_CONFIRMATION=0
   local team="" fetch=0 cfg endpoint remote_team_id snap_file snap local_epoch server_epoch
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -3480,6 +3482,9 @@ _remote_cmd_escrow_sync() {
     esac
   done
   [ -n "$team" ] || { echo "Usage: remote.sh escrow-sync <team> [--fetch]" >&2; return 1; }
+  if [ "$fetch" -eq 0 ] && [ "${AGMSG_ESCROW_ENGINE_CONFIRMATION:-0}" = 1 ]; then
+    _REMOTE_ESCROW_CONFIRMATION=1
+  fi
   agmsg_validate_team_name "$team" || return 1
   cfg="$(_remote_team_config "$team")" || return 1
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; return 1; }
@@ -3735,7 +3740,8 @@ EOF
   epoch_revision="$(_remote_json_field "$metadata" '$.epoch_revision')"
   key_id="$(_remote_json_field "$metadata" '$.key_id')"
   recipient="$(_remote_json_field "$metadata" '$.recipient')"
-  if [ "$(_remote_json_field "$metadata" '$.key_material_changed')" = 0 ]; then
+  if [ "${AGMSG_UNLOCK_BACKGROUND_CONFIRMATION:-0}" = 1 ] &&
+      [ "$(_remote_json_field "$metadata" '$.key_material_changed')" = 0 ]; then
     restart_flag=--if-not-running
   fi
   echo "Snapshot SHA-256: $digest"
