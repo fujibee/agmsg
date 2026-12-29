@@ -50,13 +50,7 @@ if [ -z "$HIST_JSONL" ]; then
 fi
 
 # Parse to "from \x1f to \x1f body \x1f at \x1f id" rows (no jq; cf. lib/hooks-json.sh).
-# Escape the SQL literal incrementally in the byte locale, without Bash's
-# multibyte substitution on a potentially very large history window.
-_history_sql_array() {
-  printf '['
-  LC_ALL=C sed "s/'/''/g" | LC_ALL=C paste -sd, - | LC_ALL=C tr -d '\n' || return
-  printf ']'
-}
+_AGMSG_SQ="'"
 
 # #777: same argv-length exposure on the display path. Capping --limit does not bound this
 # one either, because a single long body can carry it past the ceiling on its own.
@@ -69,7 +63,13 @@ trap 'rm -f "$_agmsg_rows_sql"' EXIT HUP INT TERM
   printf "%s\n" "       json_extract(value,'\$.at') || char(31) ||"
   printf "%s\n" "       json_extract(value,'\$.id')"
   printf "FROM json_each('"
-  _history_sql_array <<< "$HIST_JSONL"
+  (
+    # Bash 3.2's multibyte replacement can be slow on large inputs.
+    # Quoting only touches ASCII bytes. Keep the locale change in this subshell.
+    export LC_ALL=C
+    v=$(paste -sd, - <<< "$HIST_JSONL") || exit
+    printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+  ) || exit 13
   printf "');\n"
 } > "$_agmsg_rows_sql"
 # Windows sqlite3.exe may treat redirected stdin as interactive input unless
@@ -101,8 +101,11 @@ _history_unread_ids() {
     sql=$(mktemp "${TMPDIR:-/tmp}/agmsg-history-unread.XXXXXX") || return
     {
       printf "SELECT json_extract(value,'\$.id') FROM json_each('"
-      _history_sql_array <<< "$unread"
-      printf "');\n"
+      (
+        export LC_ALL=C
+        v=$(paste -sd, - <<< "$unread") || exit
+        printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+      ) && printf "');\n"
     } > "$sql" && agmsg_sqlite -batch ':memory:' < "$sql" || rc=$?
     rm -f "$sql"
     return "$rc"
