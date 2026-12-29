@@ -233,6 +233,12 @@ jobs:
       # true on the release pull request and the daily run: everything runs,
       # macOS shards included.
       full: ${{ steps.detect.outputs.full }}
+      # true where the macOS shards run: the daily run, the release pull request, and a pull
+      # request labelled `macos` (for a change to macOS-only behaviour; the label must be on
+      # before the push, since a rerun keeps the labels of the event it reruns). false on every
+      # other pull request. Anything but an exact 'false' runs them (fail open). The label does not
+      # override a docs-only diff: no shard runs a suite there, macOS included.
+      macos: ${{ steps.detect.outputs.macos }}
       # "|leg|leg|" — the Windows legs with nothing to run; they report from an
       # ubuntu runner instead of waiting for a Windows one.
       windows_idle_legs: ${{ steps.detect.outputs.windows_idle_legs }}
@@ -253,6 +259,7 @@ jobs:
           PR_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -271,6 +278,7 @@ jobs:
             echo "skill_only=false" >> "$GITHUB_OUTPUT"
             echo "guides_only=false" >> "$GITHUB_OUTPUT"
             echo "full=true" >> "$GITHUB_OUTPUT"
+            echo "macos=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$EVENT" != "pull_request" ]; then
@@ -282,6 +290,7 @@ jobs:
             echo "contracts_needed=false" >> "$GITHUB_OUTPUT"
             echo "skill_only=false" >> "$GITHUB_OUTPUT"
             echo "guides_only=false" >> "$GITHUB_OUTPUT"
+            echo "macos=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$ACTION" = "closed" ]; then
@@ -323,6 +332,7 @@ jobs:
             echo "skill_only=false" >> "$GITHUB_OUTPUT"
             echo "guides_only=false" >> "$GITHUB_OUTPUT"
             echo "full=true" >> "$GITHUB_OUTPUT"
+            echo "macos=true" >> "$GITHUB_OUTPUT"
             echo "bats_skip=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -349,6 +359,10 @@ jobs:
             inc_changed=""
             if [ "${PR_HEAD_REPO_ID:-}" != "${GITHUB_REPOSITORY_ID:-}" ]; then
               inc_reason="pull request from another repository"
+            elif case ",${PR_LABELS:-}," in *,macos,*) true ;; *) false ;; esac; then
+              # An earlier green head may have run without macOS (the label came later), so it
+              # is not a base for a macOS run: the whole diff runs there.
+              inc_reason="labelled macos"
             elif ! runs="$(curl -fsS --max-time 20 -H "Authorization: Bearer $GH_TOKEN" \
                 -H "Accept: application/vnd.github+json" \
                 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=pull_request&status=success&per_page=50&branch=$(jq -rn --arg b "$PR_HEAD_REF" '$b|@uri')")"; then
@@ -539,6 +553,11 @@ jobs:
           echo "contracts_needed=$contracts_needed" >> "$GITHUB_OUTPUT"
           echo "skill_only=$skill_only" >> "$GITHUB_OUTPUT"
           echo "full=false" >> "$GITHUB_OUTPUT"
+          case ",${PR_LABELS:-}," in
+            *,macos,*) echo "Labelled macos: the macOS shards run on this pull request."
+                       echo "macos=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "macos=false" >> "$GITHUB_OUTPUT" ;;
+          esac
           # Guides only: every file is a guide article or one of its images.
           # The check is one script (tested on its own) over the same list
           # the loop above read. docs_only must agree, and a list that is
@@ -642,8 +661,11 @@ jobs:
     if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
     # A macOS shard with nothing to run (an ordinary pull request, or a
     # docs-only diff) reports from an ubuntu runner instead of waiting for a
-    # macOS one. Shard 5 stays on macOS when the jsonl contract runs there.
-    runs-on: ${{ (matrix.os == 'macos-latest' && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.full == 'false') && !(matrix.shard == 5 && needs.changes.outputs.contracts_needed != 'false')) && 'ubuntu-latest' || matrix.os }}
+    # macOS one. The macOS runners are few and shared with the release pull
+    # request, so an ordinary pull request takes none: its macOS shards, and the
+    # jsonl contract that rides on shard 5, run daily, on the release pull
+    # request, and on a pull request labelled `macos`.
+    runs-on: ${{ (matrix.os == 'macos-latest' && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.macos == 'false')) && 'ubuntu-latest' || matrix.os }}
     # `actions: read` lets a rerun find the earlier attempt's results record (below).
     permissions:
       contents: read
@@ -704,15 +726,15 @@ jobs:
         id: gate
         env:
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          FULL: ${{ needs.changes.outputs.full }}
+          MACOS: ${{ needs.changes.outputs.macos }}
           MATRIX_OS: ${{ matrix.os }}
         run: |
           run=true
           if [ "$DOCS_ONLY" = true ]; then
             run=false
-          elif [ "$MATRIX_OS" = macos-latest ] && [ "$FULL" = false ]; then
+          elif [ "$MATRIX_OS" = macos-latest ] && [ "$MACOS" = false ]; then
             run=false
-            echo "macOS shard on an ordinary pull request: skipped; macOS runs on the release pull request and daily."
+            echo "macOS shard on an ordinary pull request: skipped; macOS runs daily, on the release pull request, and on a pull request labelled macos."
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
@@ -795,7 +817,7 @@ jobs:
       # `npm i -g` under /usr/local and the macOS SIP block on /usr/lib that the
       # bats-core action's default install paths hit.
       - name: Install bats
-        if: (steps.gate.outputs.run == 'true' && steps.plan.outputs.all_skip != 'true') || (matrix.os == 'macos-latest' && matrix.shard == 5 && needs.changes.outputs.contracts_needed != 'false')
+        if: (steps.gate.outputs.run == 'true' && steps.plan.outputs.all_skip != 'true') || (matrix.os == 'macos-latest' && matrix.shard == 5 && needs.changes.outputs.macos != 'false' && needs.changes.outputs.contracts_needed != 'false')
         run: |
           npm config set prefix "$HOME/.npm-global"
           npm install -g bats
@@ -876,13 +898,14 @@ jobs:
 
       # The jsonl storage contract on macOS (BSD userlands), formerly its own
       # job. Runs after the shard's files so a failure there is reported on its
-      # own step, and only on shard 5 so it runs once. Gated exactly as the job
-      # it replaced was: on contracts_needed alone, not on the shard's own gate,
-      # so a pull request that touches the contract's inputs runs it even though
-      # the macOS shard skips its suite. bats itself is installed for this step
-      # even when the suite is skipped (below).
+      # own step, and only on shard 5 so it runs once. It runs wherever the macOS
+      # shards run (daily, the release pull request, a pull request labelled
+      # macos) when the diff touches the contract's inputs, on the shard's macOS
+      # runner; an ordinary pull request has no macOS runner and leaves it to
+      # those runs. bats itself is installed for this step even when the suite
+      # is skipped (below).
       - name: Storage contract against the jsonl driver (macOS)
-        if: matrix.os == 'macos-latest' && matrix.shard == 5 && needs.changes.outputs.contracts_needed != 'false' && !cancelled()
+        if: matrix.os == 'macos-latest' && matrix.shard == 5 && needs.changes.outputs.macos != 'false' && needs.changes.outputs.contracts_needed != 'false' && !cancelled()
         env:
           AGMSG_STORAGE_DRIVER: jsonl
         run: |
@@ -972,8 +995,45 @@ jobs:
     if: ${{ !cancelled() && github.event.action != 'closed' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # `actions: read` lets the macOS check below list this run's jobs.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
+
+      # Where the macOS shards are meant to run (daily, the release pull request, a pull request
+      # labelled macos), each of the six must have run on a macOS runner and passed. The matrix
+      # result alone does not say that: a shard reported from an ubuntu runner, or a matrix
+      # edited down to fewer macOS legs, also reads as success. An ordinary pull request leaves
+      # the macOS shards out on purpose and skips this check. Read from the latest attempt of
+      # each job, so a `gh run rerun --failed` that fixed a shard counts.
+      - name: Check that every macOS shard ran on macOS and passed
+        if: needs.changes.outputs.macos != 'false' && needs.changes.outputs.docs_only != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          jobs="$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | [.name, (.conclusion // .status), ((.labels // []) | join(","))] | @tsv')"
+          bad=0
+          for shard in 1 2 3 4 5 6; do
+            row="$(printf '%s\n' "$jobs" | awk -F '\t' -v n="bats (macos-latest $shard/6)" 'index($1, n) == 1' | head -n 1)"
+            if [ -z "$row" ]; then
+              echo "::error::macOS shard $shard/6 is missing from this run"; bad=1; continue
+            fi
+            conclusion="$(printf '%s' "$row" | cut -f2)"
+            labels="$(printf '%s' "$row" | cut -f3)"
+            case ",$labels," in
+              *,macos-latest,*) ;;
+              *) echo "::error::macOS shard $shard/6 did not run on a macOS runner (labels: $labels)"; bad=1; continue ;;
+            esac
+            [ "$conclusion" = success ] || { echo "::error::macOS shard $shard/6 ended $conclusion"; bad=1; }
+          done
+          [ "$bad" -eq 0 ] || exit 1
+          echo "All six macOS shards ran on macOS and passed."
 
       - name: Check shard results
         env:
@@ -1035,7 +1095,7 @@ jobs:
           AGMSG_BATS_SKIP: ${{ needs.changes.outputs.bats_skip }}
           # Linux total, macOS total: the `total` values of the bats-shard matrix.
           SHARD_TOTALS: '10 6'
-          FULL: ${{ needs.changes.outputs.full }}
+          MACOS: ${{ needs.changes.outputs.macos }}
         run: |
           set -euo pipefail
           expected="$(find tests -maxdepth 1 -name '*.bats' | LC_ALL=C sort)"
@@ -1059,9 +1119,9 @@ jobs:
           # grep -c exits 1 on a count of 0, which a diff that skips every file
           # legitimately produces; that is a result, not a failure.
           count="$(printf '%s\n' "$expected" | grep -c . || true)"
-          # What ran: macOS shards run only on a full run (release pull request,
-          # daily); an ordinary pull request runs the ubuntu shards alone.
-          if [ "$FULL" = true ]; then ran="the ubuntu (10) and macOS (6) shards"; else ran="the ubuntu shards only (macOS runs on the release pull request and daily)"; fi
+          # What ran: macOS shards run daily, on the release pull request and on a
+          # pull request labelled macos; any other pull request runs the ubuntu shards alone.
+          if [ "$MACOS" != false ]; then ran="the ubuntu (10) and macOS (6) shards"; else ran="the ubuntu shards only (macOS runs daily, on the release pull request, and with the macos label)"; fi
           if [ -n "$AGMSG_BATS_SKIP" ]; then
             skipped="$(printf '%s' "$AGMSG_BATS_SKIP" | tr ',' '\n' | grep -c . || true)"
             printf '%s\n' "## bats: suite ran, $skipped file(s) skipped" "" "$count test files ran on $ran, and every shard that ran passed. $skipped more file(s) were not run because nothing they read was changed by this diff; the release pull request and the daily run cover them." >> "$GITHUB_STEP_SUMMARY"
@@ -1790,7 +1850,11 @@ jobs:
     timeout-minutes: 5
     permissions:
       issues: write
+      actions: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Open or update the daily-failure issue
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1798,7 +1862,17 @@ jobs:
         run: |
           set -euo pipefail
           title="Daily full CI run failed"
-          body="The daily full run on main failed: $RUN_URL (commit $GITHUB_SHA). Find the pull request that caused it and fix it there; close this issue when the daily run is green again."
+          # The suspects: what landed on main since the last green daily run. Best effort; a
+          # failed lookup says so instead of failing the notice.
+          last_green="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=schedule&branch=main&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)"
+          if [ -n "$last_green" ] && merged="$(git log --format='- %s (%h)' "$last_green..$GITHUB_SHA" 2>/dev/null)"; then
+            [ -n "$merged" ] || merged="- (nothing; the same commit was green before)"
+            since="Merged since the last green daily run ($last_green):"$'\n'"$merged"
+          else
+            since="The last green daily run could not be found, so the list of changes since it is missing."
+          fi
+          body="The daily full run on main failed: $RUN_URL (commit $GITHUB_SHA). Find the pull request that caused it and fix it there; close this issue when the daily run is green again."$'\n\n'"$since"
           num="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title \
             --jq "[.[] | select(.title == \"$title\")][0].number // empty")"
           if [ -n "$num" ]; then
