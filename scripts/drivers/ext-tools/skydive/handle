@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# handle -- hand one agmsg message to the Skydive desktop agent through the
+# separate, unofficial `skydive` CLI (pinned version, see _lib.sh), and reply
+# with the outcome. See USAGE.md for what a sender may ask and SETUP.md for
+# joining.
+#
+# Rules this file keeps (each is covered by tests/test_ext_tool_skydive_handle.bats):
+#  - One message is never submitted twice, also after a crash: a ledger row
+#    keyed by message_id is written (temp + rename) BEFORE the CLI is asked to
+#    submit, and the ticket ID is added the moment it is known. A row with no
+#    ticket is looked up in the CLI's own ticket directory by recomputing the
+#    request hash; only a certain match is used, otherwise the reply is
+#    "unknown". Nothing is ever resubmitted.
+#  - Every message gets an answer or a stated unknown.
+#  - The adapter's own wait limit (wait_limit, default 100 s) is below
+#    tool.conf's timeout, so the dispatcher never kills it mid-reply.
+#  - Only allowed_senders may ask. One task at a time: an own lock, plus the
+#    CLI's own busy/draft check; busy is an immediate reply, never a queue.
+#  - Skydive's own prompts are never answered by this adapter.
+
+_src="${BASH_SOURCE[0]}"
+case "$_src" in */*) SCRIPT_DIR="${_src%/*}" ;; *) SCRIPT_DIR="." ;; esac
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/_lib.sh"
+
+fail() { printf '%s\n' "$(_sd_one_line "skydive: $*")" >&2; exit 1; }
+say() { printf '%s\n' "$1"; exit 0; }
+
+IFS= read -r -d '' input || true
+US=$'\037'
+fields="$(jq -j '
+  (.config_path // "") + "\u001f" + (.from // "") + "\u001f" + (.message_id // "") + "\u001f"
+  + ((.body // "") | if type == "string" then . else tojson end)' <<<"$input" 2>/dev/null)" ||
+  fail "request is not valid JSON"
+config_path="${fields%%"$US"*}"; rest="${fields#*"$US"}"
+from="${rest%%"$US"*}"; rest="${rest#*"$US"}"
+message_id="${rest%%"$US"*}"; body="${rest#*"$US"}"
+
+[ -n "$config_path" ] || fail "request carries no config_path"
+[ -f "$config_path" ] || fail "member config not found"
+
+allowed="$(_sd_conf_get "$config_path" allowed_senders)"
+bin="$(_sd_conf_get "$config_path" skydive_bin)"; [ -n "$bin" ] || bin="skydive"
+ticket_dir="$(_sd_conf_get "$config_path" ticket_dir)"
+[ -n "$ticket_dir" ] || ticket_dir="$HOME/Library/Application Support/SkydiveAXCLI/tickets-v1"
+wait_limit="$(_sd_conf_get "$config_path" wait_limit)"
+case "$wait_limit" in ''|*[!0-9]*) wait_limit=100 ;; esac
+[ "$wait_limit" -le 120 ] || wait_limit=120   # tool.conf timeout is 150
+
+# 4. allowed senders only.
+ok_sender=0
+for s in $allowed; do [ "$s" = "$from" ] && ok_sender=1; done
+[ "$ok_sender" = 1 ] ||
+  say "skydive: refused. '$from' is not an allowed sender for this member; nothing was sent to Skydive."
+
+deadline=$((SECONDS + wait_limit))
+remaining() { local r=$((deadline - SECONDS)); [ "$r" -ge 1 ] || r=1; printf '%s' "$r"; }
+
+umask 077
+state_dir="${config_path%.conf}.skydive"
+ledger="$state_dir/ledger"
+mkdir -p "$ledger" || fail "cannot create $state_dir"
+out="$(mktemp "${TMPDIR:-/tmp}/agmsg-skydive.XXXXXX")" || fail "cannot create a temp file"
+lock_held=0
+cleanup() {
+  rm -f "$out"
+  if [ "$lock_held" = 1 ]; then rm -f "$state_dir/lock/pid"; rmdir "$state_dir/lock" 2>/dev/null; fi
+}
+trap cleanup EXIT
+
+# Turn one CLI answer (file $out, exit code $1, ticket $2) into the reply.
+render() {
+  local rc="$1" ticket="$2" f st id text err
+  if [ "$rc" = 124 ]; then
+    [ -n "$ticket" ] && say "skydive: still running. Ticket $ticket. Send the body 'result $ticket' later to fetch the answer. Nothing is resent."
+    say "skydive: unknown. The CLI did not answer in time and left no ticket for this message. Check Skydive on the Mac; it is not resubmitted."
+  fi
+  f="$(jq -j '(.state // "") + "\u001f" + (.id // "") + "\u001f" + (.text // "") + "\u001f" + (.error // "")' "$out" 2>/dev/null)" || f=""
+  if [ -z "$f" ]; then
+    text="$(head -c 300 "$out" | tr '\000-\037\177' ' ')"
+    if [ -n "$ticket" ]; then
+      say "skydive: unknown (the CLI output was not JSON; shown as text). Ticket $ticket. Output: $text"
+    fi
+    say "skydive: unknown (the CLI output was not JSON; shown as text). Output: $text"
+  fi
+  st="${f%%"$US"*}"; f="${f#*"$US"}"
+  id="${f%%"$US"*}"; f="${f#*"$US"}"
+  text="${f%%"$US"*}"; err="${f#*"$US"}"
+  [ -n "$id" ] || id="$ticket"
+  text="$(_sd_one_line "$text")"; err="$(_sd_one_line "$err")"
+  case "$st" in
+    result)
+      say "skydive result ($id): $text
+(The model's own claim, read from the task title Skydive set. Check anything important at the source.)" ;;
+    failed)
+      say "skydive: failed ($id)${text:+: $text}" ;;
+    pending|submitted|timeout)
+      say "skydive: still running. Ticket $id. Send the body 'result $id' later to fetch the answer. Nothing is resent." ;;
+    paused|unconfirmed|unverified|controls_unavailable|access_denied)
+      say "skydive: needs a person (state: $st). Ticket $id. Look at Skydive on the Mac and deal with its prompt yourself; this adapter never answers it. Then send 'result $id'. Nothing is resent." ;;
+    *)
+      if [ -n "$err" ]; then say "skydive: unknown. CLI said: $err${id:+ Ticket $id.}"; fi
+      say "skydive: unknown (state '$st')${id:+. Ticket $id}" ;;
+  esac
+}
+
+# The CLI's own ticket for <task>, found for certain: a ticket created after
+# the ledger row, not claimed by any other row, whose requestHash equals the
+# hash of the request text this CLI version builds from OUR task text and the
+# ticket's tag. Exactly one such ticket, else nothing.
+find_ticket() {   # <row_file> <task> -> sets found_ticket
+  local row="$1" task="$2" claimed cand line id tag hash url n=0 want
+  found_ticket=""
+  [ -d "$ticket_dir" ] || return 0
+  claimed="$(cat "$ledger"/* 2>/dev/null | grep '^ticket=' || true)"
+  cand="$(find "$ticket_dir" -maxdepth 1 -name 'ZK[0-9][0-9][0-9][0-9][0-9][0-9].json' -newer "$row" 2>/dev/null)"
+  [ -n "$cand" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    id="${line%% *}"; line="${line#* }"
+    tag="${line%% *}"; line="${line#* }"
+    hash="${line%% *}"; url="${line#* }"
+    case "$claimed" in *"ticket=$id"*) continue ;; esac
+    [ "$url" = "true" ] && url=1 || url=0
+    want="$(_sd_hash "$(_sd_request_text "$task" "$tag" "$url")")"
+    if [ "$hash" = "$want" ]; then n=$((n + 1)); found_ticket="$id"; fi
+  done < <(printf '%s\n' "$cand" | tr '\n' '\0' | xargs -0 jq -r '[.id, .tag, .requestHash, (.url | tostring)] | join(" ")' 2>/dev/null)
+  [ "$n" = 1 ] || found_ticket=""
+}
+
+write_row() {   # state ticket reason  (task/url come from globals)
+  _sd_write_atomic "$row" "state=$1
+ticket=$2
+url=$url
+reason=$3
+task=$task"
+}
+
+# Wait on a known ticket and reply.
+wait_and_render() {   # <ticket>
+  _sd_run_limited "$(remaining)" "$out" "$bin" wait "$1"
+  render $? "$1"
+}
+
+# ---- what is being asked -------------------------------------------------
+body="${body#"${body%%[![:space:]]*}"}"; body="${body%"${body##*[![:space:]]}"}"
+case "$body" in
+  result\ ZK[0-9][0-9][0-9][0-9][0-9][0-9])
+    t="${body#result }"
+    _sd_run_limited "$(remaining)" "$out" "$bin" result "$t"
+    render $? "$t" ;;
+esac
+
+url=0; task="$body"
+case "$body" in
+  "{"*)
+    j="$(jq -j '(.task // "") + "\u001f" + (.reply // "text")' <<<"$body" 2>/dev/null)" ||
+      say "skydive: refused. The body starts with { but is not valid JSON; nothing was sent to Skydive."
+    task="${j%%"$US"*}"; r="${j#*"$US"}"
+    task="${task#"${task%%[![:space:]]*}"}"; task="${task%"${task##*[![:space:]]}"}"
+    case "$r" in url) url=1 ;; text|"") : ;; *) say "skydive: refused. reply must be text or url; nothing was sent to Skydive." ;; esac ;;
+esac
+[ -n "$task" ] || say "skydive: refused. The task is empty; nothing was sent to Skydive."
+case "$task" in
+  *$'\n'*|*$'\r'*) say "skydive: refused. A task must be one line; nothing was sent to Skydive." ;;
+  --*) say "skydive: refused. A task cannot start with --; nothing was sent to Skydive." ;;
+esac
+[ "${#task}" -le 800 ] || say "skydive: refused. A task is at most 800 characters; nothing was sent to Skydive."
+[ -n "$message_id" ] || fail "request carries no message_id, so a double submit could not be ruled out"
+mid="$(printf '%s' "$message_id" | tr -c 'A-Za-z0-9._-' '_')"
+row="$ledger/$mid"
+
+# ---- this message was seen before: never submit again ----------------------
+if [ -f "$row" ]; then
+  st="$(_sd_row_get "$row" state)"; ticket="$(_sd_row_get "$row" ticket)"
+  task="$(_sd_row_get "$row" task)"; url="$(_sd_row_get "$row" url)"
+  if [ -n "$ticket" ]; then wait_and_render "$ticket"; fi
+  case "$st" in
+    refused) say "skydive: not submitted. $(_sd_row_get "$row" reason)" ;;
+    unknown) say "skydive: unknown. An earlier run of this message may or may not have reached Skydive and left no ticket that can be matched. It is not resubmitted. Check Skydive on the Mac." ;;
+  esac
+  find_ticket "$row" "$task"
+  if [ -n "$found_ticket" ]; then
+    write_row submitted "$found_ticket" ""
+    wait_and_render "$found_ticket"
+  fi
+  write_row unknown "" "no ticket matched"
+  say "skydive: unknown. An earlier run of this message may or may not have reached Skydive and left no ticket that can be matched. It is not resubmitted. Check Skydive on the Mac."
+fi
+
+# ---- a new message: one task at a time ------------------------------------
+if ! mkdir "$state_dir/lock" 2>/dev/null; then
+  holder="$(cat "$state_dir/lock/pid" 2>/dev/null || true)"
+  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+    say "skydive: busy. Another task is being handled; nothing was sent to Skydive. Send it again when that one is done."
+  fi
+  rm -f "$state_dir/lock/pid"; rmdir "$state_dir/lock" 2>/dev/null
+  mkdir "$state_dir/lock" 2>/dev/null ||
+    say "skydive: busy. Another task is being handled; nothing was sent to Skydive. Send it again when that one is done."
+fi
+lock_held=1
+printf '%s\n' "$$" > "$state_dir/lock/pid"
+
+command -v "$bin" >/dev/null 2>&1 || [ -x "$bin" ] || fail "the skydive CLI was not found (see SETUP.md)"
+
+_sd_run_limited "$(remaining)" "$out" "$bin" status
+src=$?
+sf="$(jq -j '(.state // "") + "\u001f" + ((.ready // false) | tostring) + "\u001f" + ((.draft // false) | tostring) + "\u001f" + ((.result_store // false) | tostring)' "$out" 2>/dev/null)" ||
+  sf=""
+if [ -z "$sf" ] || [ "$src" != 0 ]; then
+  say "skydive: not ready. 'skydive status' gave no usable answer; nothing was sent to Skydive."
+fi
+s_state="${sf%%"$US"*}"; sf="${sf#*"$US"}"
+s_ready="${sf%%"$US"*}"; sf="${sf#*"$US"}"
+s_draft="${sf%%"$US"*}"; s_store="${sf#*"$US"}"
+if [ "$s_ready" != true ]; then
+  if [ "$s_draft" = true ]; then
+    say "skydive: not ready. A draft is sitting in Skydive's input box; it is left alone and nothing was sent."
+  fi
+  case "$s_state" in
+    closed|unknown) say "skydive: not ready. Skydive is closed, or the CLI cannot see it (Accessibility not allowed?); nothing was sent." ;;
+    working|active) say "skydive: busy. Skydive is working on something; nothing was sent. Send it again when it is done." ;;
+  esac
+  [ "$s_store" = true ] || say "skydive: not ready. The CLI cannot read Skydive's task store; nothing was sent."
+  say "skydive: not ready (state '$s_state'); nothing was sent."
+fi
+
+# Written durably BEFORE the CLI is asked to submit.
+write_row submitting "" ""
+
+if [ "$url" = 1 ]; then
+  _sd_run_limited "$(remaining)" "$out" "$bin" send --url "$task"
+else
+  _sd_run_limited "$(remaining)" "$out" "$bin" send "$task"
+fi
+rc=$?
+id="$(jq -r '.id // empty' "$out" 2>/dev/null || true)"
+case "$id" in
+  ZK[0-9][0-9][0-9][0-9][0-9][0-9]) : ;;
+  *) id="" ;;
+esac
+if [ -n "$id" ]; then
+  write_row submitted "$id" ""
+  case "$(jq -r '.state // empty' "$out" 2>/dev/null)" in
+    result|failed) render "$rc" "$id" ;;
+  esac
+  wait_and_render "$id"
+fi
+# No ticket in the answer.
+err="$(jq -r '.error // empty' "$out" 2>/dev/null || true)"
+if [ "$rc" = 1 ] && [ -n "$err" ]; then
+  # Exit 1 is "bad arguments or an unmet prerequisite": nothing was typed.
+  err="$(_sd_one_line "$err")"
+  write_row refused "" "$err"
+  say "skydive: not submitted. The CLI refused: $err"
+fi
+find_ticket "$row" "$task"
+if [ -n "$found_ticket" ]; then
+  write_row submitted "$found_ticket" ""
+  wait_and_render "$found_ticket"
+fi
+write_row unknown "" "no ticket matched"
+say "skydive: unknown. The CLI gave no ticket for this message and none could be matched. It may or may not have reached Skydive; it is not resubmitted. Check Skydive on the Mac."

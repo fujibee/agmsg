@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# setup -- non-conversational setup commands for the skydive ext-tool, driven
+# by the seat that reads SETUP.md. Nothing here installs anything: it only
+# checks that the `skydive` CLI is on PATH at the pinned version and says what
+# is missing.
+#
+#   setup status <config_path>
+#   setup check cli [skydive_bin]
+#   setup save <config_path> <sender> [more_senders...]
+#   setup test <config_path>        # runs `skydive status` only; submits no task
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/_lib.sh"
+
+die() { echo "setup: $*" >&2; exit 1; }
+
+cmd="${1:?Usage: setup status|check|save|test ...}"
+shift
+
+cmd_status() {
+  local config_path="${1:?Usage: setup status <config_path>}" items="" sep="" key
+  for key in allowed_senders; do
+    if [ -z "$(_sd_conf_get "$config_path" "$key")" ]; then
+      items="${items}${sep}\"$key\""; sep=","
+    fi
+  done
+  jq -cn --argjson missing "[$items]" --arg pinned "$SKYDIVE_PINNED_VERSION" '{missing: $missing, pinned_cli_version: $pinned}'
+}
+
+cmd_check_cli() {
+  local bin="${1:-skydive}" out v
+  if ! command -v "$bin" >/dev/null 2>&1 && [ ! -x "$bin" ]; then
+    jq -cn --arg pinned "$SKYDIVE_PINNED_VERSION" '{ok: false, error: "skydive CLI not found on PATH", install_version: $pinned}'
+    return 1
+  fi
+  out="$("$bin" --version 2>/dev/null </dev/null)" || out=""
+  v="$(jq -r '.version // empty' <<<"$out" 2>/dev/null || true)"
+  if [ "$v" != "$SKYDIVE_PINNED_VERSION" ]; then
+    jq -cn --arg found "$v" --arg pinned "$SKYDIVE_PINNED_VERSION" \
+      '{ok: false, error: ("skydive CLI version is " + (if $found == "" then "unreadable" else $found end) + ", this adapter is written for " + $pinned), install_version: $pinned}'
+    return 1
+  fi
+  jq -cn --arg v "$v" '{ok: true, version: $v}'
+}
+
+cmd_save() {
+  local config_path="${1:?Usage: setup save <config_path> <sender> [more_senders...]}"
+  shift
+  [ "$#" -ge 1 ] || die "at least one allowed sender is required"
+  local s senders=""
+  for s in "$@"; do
+    case "$s" in ''|*[!A-Za-z0-9._-]*) die "not a member name: $s" ;; esac
+    senders="${senders:+$senders }$s"
+  done
+  mkdir -p "$(dirname "$config_path")"
+  umask 077
+  printf 'allowed_senders=%s\n' "$senders" > "$config_path"
+  chmod 600 "$config_path"
+  jq -cn --arg p "$config_path" '{ok: true, config_path: $p}'
+}
+
+# Runs `skydive status` once. It submits no task and does not touch Skydive's
+# window; it reports whether Skydive is open, idle, and readable.
+cmd_test() {
+  local config_path="${1:?Usage: setup test <config_path>}" bin out
+  bin="$(_sd_conf_get "$config_path" skydive_bin)"; [ -n "$bin" ] || bin="skydive"
+  if ! command -v "$bin" >/dev/null 2>&1 && [ ! -x "$bin" ]; then
+    jq -cn '{ok: false, error: "skydive CLI not found on PATH"}'; return 1
+  fi
+  out="$("$bin" status 2>/dev/null </dev/null)" || out=""
+  jq -e . <<<"$out" >/dev/null 2>&1 || { jq -cn '{ok: false, error: "skydive status gave no JSON"}'; return 1; }
+  jq -c '{ok: ((.ready // false) == true and (.result_store // false) == true), state, ready, accessibility, result_store, draft}' <<<"$out"
+}
+
+case "$cmd" in
+  status) cmd_status "$@" ;;
+  check)
+    sub="${1:?Usage: setup check cli [skydive_bin]}"; shift
+    case "$sub" in cli) cmd_check_cli "$@" ;; *) die "unknown check: $sub (expected cli)" ;; esac ;;
+  save) cmd_save "$@" ;;
+  test) cmd_test "$@" ;;
+  *) die "unknown command: $cmd (expected status, check, save, or test)" ;;
+esac
