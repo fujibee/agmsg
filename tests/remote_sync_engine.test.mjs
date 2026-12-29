@@ -4450,8 +4450,7 @@ test("cycle: an empty, eligible prepare arms with the fingerprint taken BEFORE i
         return idleDrivers().driverCall(operation, ...rest);
       } },
     }));
-  // The second prepare is the cursor probe of a first cycle; the fingerprint was taken before both.
-  assert.deepEqual(calls, ["fingerprint", "prepare", "prepare"]);
+  assert.deepEqual(calls, ["fingerprint", "prepare"]);
   assert.deepEqual(result.checkpoint, { paths: rosterPaths, fingerprint: `fp:${rosterPaths.join("|")}`,
     eligible: true, cursor: "9", armedAt: 1000 });
 });
@@ -6513,8 +6512,7 @@ test("cycle: while a key rotation is announced but not in force, the storage dri
         [{ type: "roster_sync_state", transport_cursor: "0" }] : [],
       logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
     });
-    // The first prepare is the cursor probe of a first cycle (allow_new false), the second the real one.
-    assert.deepEqual(seen, [false, false]);
+    assert.deepEqual(seen, [false]);
   } finally {
     if (saved === undefined) delete process.env.SKILL_DIR; else process.env.SKILL_DIR = saved;
   }
@@ -7794,8 +7792,6 @@ test("a roster state file the driver set aside is reported in the engine log, no
 const skipDrivers = (log, { reported }) => ({
   driverCall: async (operation, _config, input) => {
     if (operation !== "prepare") return [{ type: "sync_apply_result", transport_cursor: "9", corrupt_count: 0 }];
-    // The cursor probe of a first cycle (allow_new false) only reports the store's state.
-    if (input[0].allow_new === false) return [{ type: "sync_state", driver_generation: "g", transport_cursor: "9", db_path: "/db/messages.db" }];
     log.inputs.push(input[0].skip_positions ?? null);
     log.rechecks = [...(log.rechecks ?? []), input[0].recheck_positions ?? null];
     const left = input[0].skip_positions ?? [];

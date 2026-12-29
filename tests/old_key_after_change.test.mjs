@@ -69,6 +69,7 @@ async function twoEpochs({ inForce }) {
 
 test("a: a computer that is behind the server reads before it seals and posts", async () => {
   const { config } = await twoEpochs({ inForce: true });
+  let storeCursor = "0";
   const calls = [];
   const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
   process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
@@ -85,14 +86,17 @@ test("a: a computer that is behind the server reads before it seals and posts", 
       if (path.startsWith("/v1/messages?after=")) { calls.push("GET"); return { messages: [], next_after: "0", has_more: false }; }
       throw new Error(`unexpected request ${path}`);
     },
-    driverCall: async (operation) => {
+    driverCall: async (operation, _config, input) => {
       // This computer's cursor is 0; the server says it is at 9.
-      if (operation === "prepare") return [
-        { type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
-        { type: "sync_push_candidate", local_position: "1", id: wire,
-          envelope: { v: 1, cipher: "age-v1", key_id: "key-b", blob: "e30=" } }];
+      // Like the real drivers: told the server's sequence, a store behind it seals nothing.
+      if (operation === "prepare") {
+        const behind = input[0].server_current_seq !== undefined && BigInt(storeCursor) < BigInt(input[0].server_current_seq);
+        return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: storeCursor, behind },
+          ...(behind ? [] : [{ type: "sync_push_candidate", local_position: "1", id: wire,
+            envelope: { v: 1, cipher: "age-v1", key_id: input[0].key_id, blob: "e30=" } }])];
+      }
       if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
-      if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "9", corrupt_count: 0 }];
+      if (operation === "apply") { storeCursor = "9"; return [{ type: "sync_apply_result", transport_cursor: "9", corrupt_count: 0 }]; }
       throw new Error(`unexpected driver op ${operation}`);
     },
     rosterDriverCall: async () => [],
@@ -122,59 +126,6 @@ test("refusal reasons: older than in force is final; not in force here yet is a 
   const newer = await evaluatePull(notYet.config, capabilitiesFor(notYet.config), message("7", notYet.sealB()));
   assert.equal(newer.status, "policy_violation");
   assert.equal(newer.reason, "epoch-not-in-force");
-});
-
-test("a: a store cursor behind the remembered one ends that cycle before any post; the next cycle goes on by itself and it does not repeat", async () => {
-  const base = (await twoEpochs({ inForce: true })).config;
-  const config = { ...base, local_team: "demo-cursor-moved" };
-  const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
-  process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
-  const wire = "550e8400-e29b-41d4-a716-446655440002";
-  let posts = 0;
-  let storeCursor = "7";
-  const deps = {
-    healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
-    requestCall: async (_config, path, init) => {
-      if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "7", boundary: "8" });
-      if (path === "/v1/messages" && init?.method === "POST") {
-        posts += 1;
-        const body = JSON.parse(init.body);
-        return { acks: body.messages.map((message) => ({ id: message.id, server_seq: "8", disposition: "stored" })) };
-      }
-      if (path.startsWith("/v1/messages?after=")) return { messages: [], next_after: path.match(/after=(\d+)/)[1], has_more: false };
-      throw new Error(`unexpected request ${path}`);
-    },
-    driverCall: async (operation) => {
-      if (operation === "prepare") return [
-        { type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: storeCursor },
-        { type: "sync_push_candidate", local_position: "1", id: wire,
-          envelope: { v: 1, cipher: "age-v1", key_id: "key-b", blob: "e30=" } }];
-      if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
-      if (operation === "apply") { storeCursor = "7"; return [{ type: "sync_apply_result", transport_cursor: "7", corrupt_count: 0 }]; }
-      throw new Error(`unexpected driver op ${operation}`);
-    },
-    rosterDriverCall: async () => [],
-    evaluateCall: async () => ({ status: "imported" }),
-    activateKeyRotationsCall: async () => {},
-    logApplyCall: async () => {},
-    eventCall: async () => {},
-    readStateCycleCall: async () => {},
-  };
-  const run = () => cycle(config, { pushLimit: 100, pullLimit: 1000 }, deps);
-  try {
-    await run();                       // first cycle: reads to 7, posts once, remembers 7
-    assert.equal(posts, 1);
-    storeCursor = "3";                 // a resync put the store behind what is remembered
-    await assert.rejects(run(), (error) => error.retryable === true);
-    assert.equal(posts, 1, "a post went out although the store was behind the remembered cursor");
-    await run();                       // the very next cycle reads first and goes on
-    assert.equal(posts, 2);
-    await run();                       // and the guard does not trip again with nothing moved
-    assert.equal(posts, 3);
-  } finally {
-    if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
-    else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
-  }
 });
 
 test("the older-key mark is given only when the newer epoch IS in force here; a missing epoch in between never gets it", async () => {
@@ -231,9 +182,10 @@ for (const kind of ["a new always-on host", "a locked computer that has just bee
         },
         driverCall: async (operation, _config, input) => {
           if (operation === "prepare") {
-            if (input[0].allow_new) preparedKeys.push(input[0].key_id);
-            return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: cursor },
-              ...(input[0].allow_new ? [{ type: "sync_push_candidate", local_position: "1",
+            const behind = input[0].server_current_seq !== undefined && BigInt(cursor) < BigInt(input[0].server_current_seq);
+            if (input[0].allow_new && !behind) preparedKeys.push(input[0].key_id);
+            return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: cursor, behind },
+              ...(input[0].allow_new && !behind ? [{ type: "sync_push_candidate", local_position: "1",
                 id: "550e8400-e29b-41d4-a716-446655440006",
                 envelope: { v: 1, cipher: "age-v1", key_id: input[0].key_id, blob: "e30=" } }] : [])];
           }
@@ -259,3 +211,54 @@ for (const kind of ["a new always-on host", "a locked computer that has just bee
     assert.ok(events.includes("POST"));
   });
 }
+
+test("a read before sealing that fails on a later page goes on from the last page taken in, not from where it began", async () => {
+  const { config } = await twoEpochs({ inForce: true });
+  const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
+  const message = (n) => ({ id: `550e8400-e29b-41d4-a716-4466554402${String(n).padStart(2, "0")}`, server_seq: String(n),
+    server_received_at: "2026-07-20T13:05:00.000000Z", envelope: { v: 1, cipher: "age-v1", key_id: "key-b", blob: "e30=" } });
+  let stored = "0";
+  let failPage = true;
+  const gets = [];
+  const run = () => cycle(config, { pushLimit: 100, pullLimit: 2 }, {
+    healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+    requestCall: async (_config, path) => {
+      if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "6", boundary: "7" });
+      if (path.startsWith("/v1/messages?after=")) {
+        const after = Number(path.match(/after=(\d+)/)[1]);
+        gets.push(after);
+        if (after === 2 && failPage) { failPage = false; const error = new Error("503"); error.status = 503; throw error; }
+        const page = [after + 1, after + 2].filter((n) => n <= 6).map(message);
+        return { messages: page, next_after: page.length ? page.at(-1).server_seq : String(after), has_more: after + 2 < 6 };
+      }
+      throw new Error(`unexpected request ${path}`);
+    },
+    driverCall: async (operation, _config, input) => {
+      if (operation === "prepare") {
+        const behind = input[0].server_current_seq !== undefined && BigInt(stored) < BigInt(input[0].server_current_seq);
+        return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: stored, behind }];
+      }
+      if (operation === "apply") {
+        const cursorRecord = input.find((record) => record.type === "sync_pull_cursor");
+        if (cursorRecord) stored = cursorRecord.next_after;
+        return [{ type: "sync_apply_result", transport_cursor: stored, corrupt_count: 0 }];
+      }
+      throw new Error(`unexpected driver op ${operation}`);
+    },
+    rosterDriverCall: async () => [],
+    evaluateCall: async () => ({ status: "imported" }),
+    activateKeyRotationsCall: async () => {}, logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+  });
+  try {
+    await assert.rejects(run(), (error) => error.status === 503);
+    assert.equal(stored, "2", "the first page was applied before the second failed");
+    gets.length = 0;
+    await run();
+    assert.equal(gets[0], 2, `the retry began at ${gets[0]}, not at the last page taken in`);
+    assert.equal(stored, "6");
+  } finally {
+    if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
+  }
+});

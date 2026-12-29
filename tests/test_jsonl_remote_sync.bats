@@ -827,3 +827,20 @@ _two_plain_lines() {
     jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')
   [ "$count" -eq 0 ]
 }
+
+@test "jsonl prepare seals and reserves nothing while the store is behind the server, and seals with the key it is given once it has read" {
+  local plain behind_out ready_out
+  plain=$(jq -nc '{type:"sync_prepare",envelope_v:1,cipher:"none",key_id:null,
+     recipients:[],max_blob_bytes:1048576,allow_new:true,server_current_seq:"3"}')
+  storage_send demo alice bob waiting >/dev/null
+  behind_out=$(printf '%s\n' "$plain" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)
+  [ "$(printf '%s\n' "$behind_out" | jq -s '.[0].behind')" = true ]
+  [ "$(printf '%s\n' "$behind_out" | jq -s '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 0 ]
+  # Nothing was reserved by that call: reading up to the server's place and asking again
+  # with a DIFFERENT key (the one now in force) seals with that key, and only that key.
+  printf '%s\n%s\n' '{"type":"sync_pull_cursor","next_after":"3"}' '' | grep -v '^$' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  ready_out=$(printf '%s\n' "$plain" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)
+  [ "$(printf '%s\n' "$ready_out" | jq -s '.[0].behind')" = false ]
+  [ "$(printf '%s\n' "$ready_out" | jq -s '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 1 ]
+}

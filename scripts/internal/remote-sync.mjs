@@ -4715,17 +4715,6 @@ async function postCandidates(config, candidates, requestCall, eventCall) {
 // again only by a real `prepare`, so one runs at least this often.
 export const IDLE_SAFETY_NET_MS = 60000;
 
-// The cursor each team reached at the end of its last cycle, for the read before
-// sealing. In memory only: a process that starts knows nothing and asks the store.
-// Memory is only ever a shortcut: it can make the read before sealing happen, never
-// make it skip a read the store needs. It carries the driver generation, and the
-// prepare that follows checks both it and the cursor against what the store says
-// (see "the store moved" below).
-// Held per `dependencies` object, which runLoop hands to every cycle of one engine
-// unchanged. A caller that passes none (a one-shot fetch round, a single call) gets a
-// fresh object, so it has no memory and asks the store once.
-const cursorMemory = new WeakMap();
-
 export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = null, watchPaths = null,
   skips = newSkipState() }, dependencies = {}) {
   const healthCall = dependencies.healthCall ?? health;
@@ -4874,37 +4863,17 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   let state = null;
   let candidates = [];
   let reportedPaths = null;
-  // Read before sealing. A message is sealed when it is prepared, with the key in
-  // force HERE, which comes only from the key changes this computer has read. A
-  // computer that is behind the server may not have read a change yet; sealing
-  // first sent the waiting message under the old key at a place after the change,
-  // and every computer that knows the change refuses it. So when the server is
-  // ahead of this computer's cursor, read up to the server's place first, and
-  // choose the key afterwards. Nothing extra is asked of a computer that is up to
-  // date: the capabilities are already in hand and the cursor is remembered from
-  // the last cycle (the first cycle of a process asks the store for it once).
+  // Read before sealing. A message is sealed when the driver prepares it, with the key in
+  // force HERE, which comes only from the key changes this computer has read. A computer
+  // that is behind the server may not have read a change yet; sealing first sent the
+  // waiting message under the old key at a place after the change, and every computer
+  // that knows the change refuses it. So the storage driver is told the server's current
+  // sequence with the prepare, compares it with its own cursor in the same statement
+  // that selects the rows, and when it is behind it seals and reserves NOTHING and says
+  // so. The cycle then reads up to the server's place, chooses the key again and asks a
+  // second time. An up-to-date computer pays nothing for this: no extra process, no
+  // memory kept between cycles, and a resync or another store cannot fool it.
   let prePulled = null;
-  let prepareRemembered = null;
-  if (!skipPrepare) {
-    const remembered = cursorMemory.get(dependencies) ?? null;
-    prepareRemembered = remembered;
-    let known = idleCheckpoint?.cursor ?? remembered?.cursor ?? null;
-    if (known === null) {
-      // Nothing is sealed or reserved by this call: new rows are not allowed. It is the one
-      // extra storage-driver process of a process's FIRST cycle; later cycles remember.
-      const probe = await driverCall("prepare", config, [{ type: "sync_prepare", envelope_v: 1,
-        cipher: writeProfile.profile, key_id: writeProfile.key_id ?? null,
-        recipients: writeProfile.recipients ?? [], max_blob_bytes: Number(capabilities.max_blob_bytes),
-        allow_new: false }], ["1"]);
-      const probed = probe.find((record) => record.type === "sync_state");
-      if (probed) known = sequence(probed.transport_cursor, "transport_cursor");
-    }
-    if (known !== null && BigInt(capabilities.current_seq) > BigInt(known)) {
-      prePulled = await pullPages(known, capabilities);
-      await eventCall("pull.before-seal", { from: known, to: prePulled.cursor });
-      writeProfile = selectWriteProfile(config, prePulled.pullCapabilities);
-    }
-  }
   if (skipPrepare) {
     if (idleCheckpoint.cursor === null) throw new Error("cycle: an idle checkpoint must carry a cursor");
     await eventCall("push.skipped", { reason: "idle-no-local-change" });
@@ -4916,16 +4885,39 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // Only the storage driver is told what to leave out, and only when there is
     // something: its input is otherwise byte-for-byte what it always was.
     const plan = skipPlan(skips);
-    const rotationPending = writeProfile.eligible && await keyRotationPending(config);
+    let rotationPending = writeProfile.eligible && await keyRotationPending(config);
     const storageBase = rotationPending ? [{ ...prepareInput[0], allow_new: false }] : prepareInput;
-    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? storageBase :
+    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? [...storageBase] :
       [{ ...storageBase[0],
         ...(plan.positions.length > 0 ? { skip_positions: plan.positions } : {}),
         ...(plan.recheck.length > 0 ? { recheck_positions: plan.recheck } : {}) }];
-    const [prepared, rosterPrepared] = await Promise.all([
-      driverCall("prepare", config, storageInput, [String(pushLimit)]),
-      rosterDriverCall("prepare", config, prepareInput, [String(pushLimit)]),
-    ]);
+    // The storage driver goes first: only when it is not behind does the roster driver,
+    // which also seals (joins, renames), get to prepare with sends allowed.
+    const prepareRound = async (checkSeq) => {
+      const input = checkSeq === null ? storageInput :
+        [{ ...storageInput[0], server_current_seq: String(checkSeq) }];
+      const storage = await driverCall("prepare", config, input, [String(pushLimit)]);
+      const behindNow = storage.find((record) => record.type === "sync_state")?.behind === true;
+      const roster = behindNow ? [] :
+        await rosterDriverCall("prepare", config, prepareInput, [String(pushLimit)]);
+      return { storage, roster, behindNow };
+    };
+    let round = await prepareRound(capabilities.current_seq);
+    if (round.behindNow) {
+      const behindState = round.storage.find((record) => record.type === "sync_state");
+      prePulled = await pullPages(sequence(behindState.transport_cursor, "transport_cursor"), capabilities);
+      await eventCall("pull.before-seal", { from: behindState.transport_cursor, to: prePulled.cursor });
+      writeProfile = selectWriteProfile(config, prePulled.pullCapabilities);
+      rotationPending = writeProfile.eligible && await keyRotationPending(config);
+      prepareInput[0] = { ...prepareInput[0], cipher: writeProfile.profile,
+        key_id: writeProfile.key_id ?? null, recipients: writeProfile.recipients ?? [],
+        allow_new: writeProfile.eligible };
+      storageInput[0] = { ...storageInput[0], ...prepareInput[0],
+        allow_new: rotationPending && writeProfile.eligible ? false : writeProfile.eligible };
+      round = await prepareRound(null);
+    }
+    const prepared = round.storage;
+    const rosterPrepared = round.roster;
     const skipChange = noteSkips(skips, plan,
       prepared.filter((record) => record.type === "sync_skipped"),
       prepared.filter((record) => record.type === "sync_resolved").map((record) => record.local_position));
@@ -4939,18 +4931,6 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     }
     if (skips.dirty) await (dependencies.recordSkipsCall ?? recordSkips)(config.local_team, skips);
     state = prepared.find((record) => record.type === "sync_state");
-    // The store moved: a resync or another store under the same engine puts the
-    // cursor behind what this process remembered. The remembered cursor was what
-    // said "up to date", so the read before sealing may have been skipped. Forget
-    // it and end the cycle before anything is posted; the next cycle asks the store.
-    if (!skipPrepare && prepareRemembered && state &&
-        (BigInt(state.transport_cursor) < BigInt(prepareRemembered.storeSeen) ||
-         (prepareRemembered.generation && state.driver_generation !== prepareRemembered.generation))) {
-      cursorMemory.delete(dependencies);
-      const error = new Error("the store's cursor moved back; the next cycle reads before it seals");
-      error.retryable = true;
-      throw error;
-    }
     const rosterState = rosterPrepared.find((record) => record.type === "roster_sync_state");
     // Registry mutations lead the page. They establish the identity needed to
     // interpret every following message, and UUIDv7 values minted in the same
@@ -5139,9 +5119,6 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       fingerprintPaths.every((path, index) => path === reportedPaths[index])) {
     checkpoint = { paths: reportedPaths, fingerprint: currentFingerprint, eligible: true, cursor, armedAt: clockCall() };
   }
-  cursorMemory.set(dependencies,
-    { cursor, storeSeen: state?.transport_cursor ?? prepareRemembered?.storeSeen ?? cursor,
-      generation: state?.driver_generation ?? prepareRemembered?.generation ?? null });
   return { pushSaturated, cursor, hadActivity: !pushEmpty || pulledCount > 0, checkpoint,
     watchPaths: skipPrepare ? idleCheckpoint.paths : reportedPaths };
 }

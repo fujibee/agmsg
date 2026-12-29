@@ -6154,22 +6154,21 @@ _remote_quarantine_has_malformed() {
 # Count of this team's stored rows refused because they were sealed with a key OLDER
 # than the one in force at their place. They are final (no key makes them readable
 # here, so they never block), and status says how many. Rows waiting for a missing
-# key are never counted here. SQLite store only; anything unreadable prints nothing.
+# key are never counted here. The storage driver answers it (every driver, whichever
+# store file or partition the team uses): one driver process per call, read only. A
+# driver without the operation, or any failure, prints nothing, and status goes on.
 _remote_quarantine_final_count() {
-  local team="$1" store_path="" count="" team_lit
-  [ "$(agmsg_storage_driver 2>/dev/null)" = sqlite ] || return 0
-  store_path="$(agmsg_storage_dir 2>/dev/null)" || return 0
-  store_path="$store_path/teams/$team/messages.db"
-  [ -f "$store_path" ] && [ -r "$store_path" ] || return 0
-  count="$(agmsg_sqlite "$store_path" \
-    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sync_quarantine';" \
-    2>/dev/null | LC_ALL=C tr -d '\r')" || return 0
-  [ "$count" = 1 ] || return 0
-  team_lit="'$(printf '%s' "$team" | LC_ALL=C sed "s/'/''/g")'"
-  count="$(agmsg_sqlite "$store_path" \
-    "SELECT COUNT(*) FROM sync_quarantine WHERE local_team=$team_lit AND status='policy_violation' AND reason='key-older-than-in-force';" \
-    2>/dev/null | LC_ALL=C tr -d '\r')" || return 0
-  case "$count" in ''|*[!0-9]*|0) return 0 ;; esac
+  local team="$1" cfg server remote protocol out count
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || return 0
+  server="$(_remote_read_config_field "$cfg" '$.remote_binding.server_instance_id')"
+  remote="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  protocol="$(_remote_read_config_field "$cfg" '$.remote_binding.protocol_version')"
+  [ -n "$server" ] && [ -n "$remote" ] && [ -n "$protocol" ] || return 0
+  out="$(bash "$SCRIPT_DIR/internal/storage-sync-driver.sh" final-count \
+    "$team" "$server" "$remote" "$protocol" </dev/null 2>/dev/null)" || return 0
+  count="$(printf '%s' "$out" | sed -n 's/.*"count":\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+  case "$count" in ''|0) return 0 ;; esac
   printf '%s' "$count"
 }
 

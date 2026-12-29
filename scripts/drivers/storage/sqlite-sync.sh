@@ -1173,6 +1173,31 @@ storage_sync_queued_count() {
   esac
 }
 
+# How many stored rows were refused because their key is OLDER than the one in force at
+# their place (status `key-older-than-in-force`, final: never blocking). Read only: it
+# creates nothing and answers 0 for a store that has no such table yet. The count is
+# bound to this team, this server, this remote team and the store's current generation.
+storage_sync_final_count() {
+  local team="$1" server="$2" remote="$3" protocol="$4" db tl generation tables count
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  if [ ! -f "$db" ]; then printf '%s\n' '{"type":"sync_final_count","count":0}'; return 0; fi
+  tables=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+    AND name IN ('sync_store_metadata','sync_quarantine');" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  if [ "$tables" != 2 ]; then printf '%s\n' '{"type":"sync_final_count","count":0}'; return 0; fi
+  generation=$(agmsg_sqlite "$db" "SELECT generation FROM sync_store_metadata WHERE singleton=1;" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  [ -n "$generation" ] || { printf '%s\n' '{"type":"sync_final_count","count":0}'; return 0; }
+  count=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_quarantine
+    WHERE local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
+      AND protocol_version=$protocol AND driver_generation='$(_sqlite_lit "$generation")'
+      AND status='policy_violation' AND reason='key-older-than-in-force';" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  case "$count" in ''|*[!0-9]*) _sqlite_sync_why; return 13 ;; esac
+  printf '{"type":"sync_final_count","count":%s}\n' "$count"
+}
+
 # Whether one local message has been acknowledged by the server: prints "yes" when a
 # pushed row of it carries a server sequence, "no" otherwise. Read only. send.sh asks
 # this after a round trip that did not finish cleanly, so a message the server did take
@@ -1310,15 +1335,23 @@ storage_sync_prepare_push() {
     | (.envelope_v|tostring), .cipher, (.key_id // ""), ($r|tojson), (.max_blob_bytes|tostring),
       ([(if .allow_new then 1 else 0 end),
         ((.skip_positions // []) | map(tostring) | join(",")),
-        ((.recheck_positions // []) | map(tostring) | join(","))] | join("|"))' 2>/dev/null) || true
+        ((.recheck_positions // []) | map(tostring) | join(",")),
+        ((.server_current_seq // "") | tostring)] | join("|"))' 2>/dev/null) || true
   [ -n "$fields" ] || { _sqlite_sync_why; return 13; }
   { IFS= read -r version; IFS= read -r cipher; IFS= read -r key_id; IFS= read -r recipients
     IFS= read -r max_blob; IFS= read -r allow_new; } <<EOF
 $fields
 EOF
   if [ -n "$key_id" ]; then key_json="\"$key_id\""; else key_json=null; fi
+  # The last field is the server's current sequence when the caller says it (empty
+  # otherwise). A store whose cursor is behind it seals and reserves NOTHING in this
+  # call and answers behind=true: the caller reads first and asks again. Deciding it
+  # here, in the one statement that selects the rows, leaves no gap between the check
+  # and the seal.
+  server_current_seq="${allow_new##*|}"; allow_new="${allow_new%|*}"
   recheck_positions="${allow_new##*|}"; allow_new="${allow_new%|*}"
   skip_positions="${allow_new#*|}"; allow_new="${allow_new%%|*}"
+  case "$server_current_seq" in ''|0) ;; *[!0-9]*) _sqlite_sync_why; return 13 ;; esac
   # Both lists are interpolated into SQL below, so each element stays a whitelisted
   # integer. A local position may be negative: projected legacy history sits under
   # the live space, and an unsendable legacy row comes back here as a skip or
@@ -1348,6 +1381,12 @@ EOF
   _sqlite_sync_rewind_to_legacy "$team" || { _sqlite_sync_why; return 13; }
   db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
   [ -z "$skip_positions" ] || skip_filter="AND e.seq NOT IN ($skip_positions)"
+  local behind_cond="1=1"
+  if [ -n "$server_current_seq" ] && [ "$server_current_seq" != 0 ]; then
+    behind_cond="CAST((SELECT transport_cursor FROM sync_bindings WHERE local_team='$tl'
+      AND server_instance_id='$server' AND remote_team_id='$remote' AND protocol_version=$protocol
+      AND driver_generation='$generation') AS INTEGER) >= $server_current_seq"
+  fi
 
   local rows uuids
   local pos local_id wire idx status blob q cipher_lit chunk_sql="" chunk_count=0
@@ -1373,7 +1412,7 @@ EOF
        AND m.driver_generation=b.driver_generation AND m.local_position=e.seq
      WHERE e.type='message_sent' AND e.team='$tl' AND e.seq>b.push_cursor
        AND m.server_seq IS NULL
-       AND ($allow_new=1 OR m.wire_id IS NOT NULL)"
+       AND ($allow_new=1 OR m.wire_id IS NOT NULL) AND $behind_cond"
   # The position lists grow with the number of bad rows, so a query that carries
   # one goes over stdin (no command-line limit, #882); one that carries none keeps
   # the command-line form it always had.
@@ -1549,7 +1588,8 @@ EOF
   # interpolated into this SQL text that was not already escaped at
   # assignment.
   _sqlite_data "$team" "SELECT json_object('type','sync_state','driver_generation',
-      '$generation','transport_cursor',transport_cursor,'db_path','$(_sqlite_lit "$db")')
+      '$generation','transport_cursor',transport_cursor,'db_path','$(_sqlite_lit "$db")',
+      'behind',CASE WHEN $behind_cond THEN json('false') ELSE json('true') END)
     FROM sync_bindings WHERE local_team='$tl' AND server_instance_id='$server'
       AND remote_team_id='$remote' AND protocol_version=$protocol
       AND driver_generation='$generation';
@@ -1564,7 +1604,7 @@ EOF
     WHERE m.local_team='$tl' AND m.server_instance_id='$server'
       AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
       AND m.driver_generation='$generation' AND m.local_position>b.push_cursor
-      AND m.server_seq IS NULL ORDER BY m.local_position LIMIT $limit;" || return $?
+      AND m.server_seq IS NULL AND $behind_cond ORDER BY m.local_position LIMIT $limit;" || return $?
   # One record per row left out, from ONE jq however many there are. No body: the
   # position, the local id and the helper's own (fixed-text) reason.
   # A position the engine asked to look at again is RESOLVED when this call

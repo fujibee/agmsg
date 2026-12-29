@@ -207,6 +207,12 @@ storage_sync_reprocess() {
   _jsonl_with_lock _jsonl_sync_exec_locked reprocess "$@"
 }
 
+storage_sync_final_count() {
+  _JSONL_TEAM="$1"
+  _jsonl_init_file || return 13
+  _jsonl_with_lock _jsonl_sync_exec_locked final-count "$@"
+}
+
 # --- contract: messages -----------------------------------------------------
 
 storage_send() {
