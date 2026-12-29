@@ -253,27 +253,36 @@ const pagesOf = (items, size) => {
 const member = (n) => `018f3f7e-0000-7000-8000-${String(n).padStart(12, "0")}`;
 const full = (memberId, count) => Array.from({ length: count }, (_, i) => ({ member_id: memberId, lo: String(i * 2), hi: String(i * 2) }));
 
-test("the page bound counts the members the server returns, unlisted ones included, not only the local ones", async () => {
-  // four members unknown here, each at the limit, sort ahead of both local members; one item a page
+test("a stream longer than one cycle's budget carries on from the next key in the next cycle, so a later local member is reached", async () => {
+  // four members unknown here, each at the limit, sort ahead of both local members; one item a page:
+  // 16,390 pages against a budget of 12,295 a cycle (two local members)
   const items = [...[1, 2, 3, 4].flatMap((n) => full(member(n), 4097)),
     { member_id: A, lo: "0", hi: "3" }, { member_id: B, lo: "0", hi: "9" }];
   const h = harness({ prepared: [ranges(A, [["0", "3"]]), ranges(B, [["0", "9"]])],
     pages: pagesOf(items, 1).map((p) => ({ ...p, current_seq: "9000" })) });
+  const appliedItems = () => h.log.driver.filter(([operation]) => operation === "read-ranges-apply")
+    .flatMap(([, input]) => input[0].items);
   await readStateCycle(config, 1, h.deps);
-  const applied = h.log.driver.filter(([operation]) => operation === "read-ranges-apply").flatMap(([, input]) => input[0].items);
-  assert.deepEqual(applied, [{ member_id: A, lo: "0", hi: "3" }, { member_id: B, lo: "0", hi: "9" }]);
+  const continued = h.log.events.filter(([name]) => name === "read-state.continued");
+  assert.equal(continued.length, 1);
+  assert.equal(continued[0][1].pages, 12295);
+  assert.deepEqual(appliedItems(), []);
+  const requestsBefore = h.log.requests.length;
+  await readStateCycle(config, 1, h.deps);
+  // the next cycle starts where the last one stopped, not from the beginning
+  assert.deepEqual(h.log.requests[requestsBefore][1].page_after, continued[0][1].next_page_after);
+  assert.deepEqual(appliedItems(), [{ member_id: A, lo: "0", hi: "3" }, { member_id: B, lo: "0", hi: "9" }]);
+  assert.equal(h.log.events.filter(([name]) => name === "read-state.continued").length, 1);
 });
 
-test("a stream past the server's own limits is refused before the next page is asked for", async () => {
-  // one member with one range more than the server keeps
-  const over = pagesOf(full(A, 4098), 1000).map((p) => ({ ...p, current_seq: "9000" }));
-  const h = harness({ prepared: [ranges(A, [["0", "3"]]), ranges(B, [["0", "9"]])], pages: over });
-  await assert.rejects(readStateCycle(config, 1000, h.deps), /bounded stream size/u);
-  assert.equal(h.log.requests.length, 5);
-  assert.equal(h.log.driver.filter(([operation]) => operation === "read-ranges-apply").length, 4);
-  // more members than a roster holds
-  const many = pagesOf(Array.from({ length: 1001 }, (_, i) => ({ member_id: member(i + 100), lo: "0", hi: "0" })), 1000);
-  const m = harness({ prepared: [ranges(A, [["0", "3"]]), ranges(B, [["0", "9"]])], pages: many });
-  await assert.rejects(readStateCycle(config, 1000, m.deps), /bounded stream size/u);
-  assert.equal(m.log.driver.filter(([operation]) => operation === "read-ranges-apply").length, 1);
+test("members the server keeps but no longer lists, and a member over the limit after a rollback, are read through, not refused", async () => {
+  const items = [...Array.from({ length: 1001 }, (_, i) => ({ member_id: member(i + 100), lo: "0", hi: "0" })),
+    ...full(member(5000), 4098), { member_id: A, lo: "0", hi: "3" }, { member_id: B, lo: "0", hi: "9" }]
+    .sort((left, right) => (left.member_id < right.member_id ? -1 : left.member_id > right.member_id ? 1 : 0));
+  const h = harness({ prepared: [ranges(A, [["0", "3"]]), ranges(B, [["0", "9"]])],
+    pages: pagesOf(items, 1000).map((p) => ({ ...p, current_seq: "9000" })) });
+  await readStateCycle(config, 1000, h.deps);
+  assert.deepEqual(h.log.driver.filter(([operation]) => operation === "read-ranges-apply").flatMap(([, input]) => input[0].items),
+    [{ member_id: A, lo: "0", hi: "3" }, { member_id: B, lo: "0", hi: "9" }]);
+  assert.equal(h.log.events.filter(([name]) => name === "read-state.continued").length, 0);
 });

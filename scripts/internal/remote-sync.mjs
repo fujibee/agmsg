@@ -3633,8 +3633,6 @@ export function readStateUpdateBatches(members, records) {
 // is stored to clear, and both go out by themselves once the member reads the messages between.
 const READ_RANGES_BYTE_BUDGET = 1024 * 1024;
 const READ_RANGES_PER_MEMBER = 4097;
-// The most members a team roster holds on the server (connect and provision both cap it).
-const READ_RANGES_MAX_MEMBERS = 1000;
 const readRangesMemo = new Map();
 
 export function readRangesUpdates(members, records) {
@@ -3736,7 +3734,8 @@ async function readRangesExchange(config, context) {
   // skipped while its page is the one applied before and the store has not moved since that apply.
   const memoMap = dependencies.readRangesMemo ?? readRangesMemo;
   const memoKey = `${config.local_team}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`;
-  const memo = memoMap.get(memoKey) ?? { prepKey: null, prepared: null, applyFingerprint: null, pages: [] };
+  const memo = memoMap.get(memoKey) ?? { prepKey: null, prepared: null, applyFingerprint: null,
+    pages: new Map(), passPages: new Map(), resume: null };
   memoMap.set(memoKey, memo);
   const fingerprintRecord = (await driverCall("read-ranges-fingerprint", config, []))[0];
   const fingerprint = JSON.stringify(fingerprintRecord?.fingerprint ?? null);
@@ -3764,47 +3763,54 @@ async function readRangesExchange(config, context) {
   let page = null;
   for (const [index, batch] of batches.entries()) {
     // Only the last request's answer is read in full; the earlier ones ask for one item.
-    const size = index === batches.length - 1 ? pageLimit : 1;
-    page = validateReadRangesPage(config, await post(body(batch, null, size)), size);
+    const last = index === batches.length - 1;
+    const size = last ? pageLimit : 1;
+    const start = last ? memo.resume : null;
+    page = validateReadRangesPage(config, await post(body(batch, start, size)), size, start);
     for (const entry of page.deferred) {
       if (readMemberIds.has(entry.member_id)) deferred.set(entry.member_id, entry);
     }
   }
-  // Every page is a union, so stopping between pages leaves confirmed state only. The stream is
-  // bounded by what the server can hold: at most READ_RANGES_PER_MEMBER ranges for each member of a
-  // roster of at most READ_RANGES_MAX_MEMBERS, unlisted members included (the server returns them
-  // too). Each page is checked against that before the next one is asked for.
-  const memberBound = Math.max(READ_RANGES_MAX_MEMBERS, readMembers.length);
-  const seen = new Map();
-  let pageAfter = null;
+  // Every page is a union, so stopping between pages leaves confirmed state only. The server keeps
+  // ranges for members it no longer lists, and may keep more than the limit for one after a
+  // rollback, so the stream has no fixed size. A cycle reads at most a budget of pages, enough for
+  // every local member at the limit; past it, the next cycle carries on from the next key, and a
+  // pass that reaches the end starts again from the beginning. Keys only move forward (checked
+  // page by page), so every member is reached within a bounded number of cycles.
+  const budget = Math.ceil(((readMembers.length + 1) * (READ_RANGES_PER_MEMBER + 1)) / pageLimit) + 1;
+  if (memo.resume === null) memo.passPages = new Map();
+  let pageAfter = memo.resume;
   for (let pageCount = 1; ; pageCount += 1) {
-    if (pageAfter !== null) page = validateReadRangesPage(config, await post(body([], pageAfter, pageLimit)), pageLimit, pageAfter);
-    for (const item of page.items) {
-      const count = (seen.get(item.member_id) ?? 0) + 1;
-      seen.set(item.member_id, count);
-      if (count > READ_RANGES_PER_MEMBER || seen.size > memberBound) {
-        throw new Error("read-ranges pagination exceeded the bounded stream size");
-      }
-    }
+    if (pageCount > 1) page = validateReadRangesPage(config, await post(body([], pageAfter, pageLimit)), pageLimit, pageAfter);
     const items = page.items.filter((item) => readMemberIds.has(item.member_id))
       .map(({ member_id, lo, hi }) => ({ member_id, lo, hi }));
     const record = { type: "sync_read_ranges_page",
       min_available_seq: page.min_available_seq, current_seq: page.current_seq, items };
     const pageKey = JSON.stringify(record);
+    const startKey = JSON.stringify(pageAfter);
     const storeNow = memo.applyFingerprint === null ? null : fingerprint;
-    if (storeNow !== null && storeNow === memo.applyFingerprint && memo.pages[pageCount - 1] === pageKey) {
+    if (storeNow !== null && storeNow === memo.applyFingerprint && memo.pages.get(startKey) === pageKey) {
       await eventCall("read-state.applied", { page: pageCount, item_count: page.items.length,
         result: null, unchanged: true });
     } else {
       memo.applyFingerprint = null;
       const applied = await driverCall("read-ranges-apply", config, [record]);
-      memo.pages[pageCount - 1] = pageKey;
       memo.applyFingerprint = applied[0]?.fingerprint ? JSON.stringify(applied[0].fingerprint) : null;
       await eventCall("read-state.applied", { page: pageCount, item_count: page.items.length,
         result: applied[0] ?? null });
     }
-    if (!page.has_more) { memo.pages.length = pageCount; break; }
+    memo.passPages.set(startKey, pageKey);
+    if (!page.has_more) {
+      memo.resume = null;
+      memo.pages = memo.passPages;
+      break;
+    }
     pageAfter = page.next_page_after;
+    if (pageCount >= budget) {
+      memo.resume = pageAfter;
+      await eventCall("read-state.continued", { pages: pageCount, next_page_after: pageAfter });
+      break;
+    }
   }
   // Said where `status` looks, and in the log once per change.
   const names = new Map(readMembers.map((member) => [member.member_id, member.name]));
