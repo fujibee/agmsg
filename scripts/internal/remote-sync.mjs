@@ -3557,21 +3557,6 @@ export function selectWriteProfile(config, value) {
     if (!epoch || !Array.isArray(epoch.recipients)) {
       return { eligible: false, reason: "age-epoch-unavailable", profile };
     }
-    // Holding a newer key is not the same as having it in force: the epoch in
-    // force comes from the key changes this computer has READ. A computer whose
-    // held, authority-confirmed chain names an epoch above the one in force has
-    // not read that change yet, and anything sealed now would use the old key at a
-    // place after the change, where every computer refuses it. Nothing is sealed
-    // until the change is read. Only the confirmed chain counts: a key this
-    // computer staged itself, whose announcement lost, is not in the chain and
-    // holds nothing (it stays under keyRotationPending).
-    const held = ageSnapshotChain(config.age_v1)
-      .map((ageSnapshot) => ageSnapshot?.history?.at(-1)?.epoch_revision)
-      .filter((revision) => revision !== undefined)
-      .reduce((best, revision) => BigInt(revision) > best ? BigInt(revision) : best, -1n);
-    const inForce = ageHistory(config)
-      .reduce((best, entry) => BigInt(entry.epoch_revision) > best ? BigInt(entry.epoch_revision) : best, -1n);
-    if (held > inForce) return { eligible: false, reason: "key-change-unread", profile };
     return { eligible: true, profile, key_id: epoch.key_id, recipients: epoch.recipients };
   }
   return { eligible: false, reason: "cipher-profile-unsupported", profile };

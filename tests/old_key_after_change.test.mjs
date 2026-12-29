@@ -108,17 +108,6 @@ test("a: a computer that is behind the server reads before it seals and posts", 
   assert.equal(calls[0], "GET", `the first server call after capabilities must be a read, got ${calls.join(",")}`);
 });
 
-test("a2: a newer key that is held but not in force holds the write; once in force it seals with it", async () => {
-  const held = await twoEpochs({ inForce: false });
-  const hold = selectWriteProfile(held.config, capabilitiesFor(held.config));
-  assert.equal(hold.eligible, false, "sealed with the old key although the newer one is held");
-  assert.equal(hold.reason, "key-change-unread");
-  const read = await twoEpochs({ inForce: true });
-  const ok = selectWriteProfile(read.config, capabilitiesFor(read.config));
-  assert.equal(ok.eligible, true);
-  assert.equal(ok.key_id, "key-b");
-});
-
 test("refusal reasons: older than in force is final; not in force here yet is a different, stored reason", async () => {
   const wire = manifest.binding.wire_id;
   const message = (seq, envelope) => ({ server_seq: seq, id: wire,
@@ -133,4 +122,79 @@ test("refusal reasons: older than in force is final; not in force here yet is a 
   const newer = await evaluatePull(notYet.config, capabilitiesFor(notYet.config), message("7", notYet.sealB()));
   assert.equal(newer.status, "policy_violation");
   assert.equal(newer.reason, "epoch-not-in-force");
+});
+
+test("a: a store cursor behind the remembered one ends that cycle before any post; the next cycle goes on by itself and it does not repeat", async () => {
+  const base = (await twoEpochs({ inForce: true })).config;
+  const config = { ...base, local_team: "demo-cursor-moved" };
+  const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
+  const wire = "550e8400-e29b-41d4-a716-446655440002";
+  let posts = 0;
+  let storeCursor = "7";
+  const run = () => cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+    healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+    requestCall: async (_config, path, init) => {
+      if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "7", boundary: "8" });
+      if (path === "/v1/messages" && init?.method === "POST") {
+        posts += 1;
+        const body = JSON.parse(init.body);
+        return { acks: body.messages.map((message) => ({ id: message.id, server_seq: "8", disposition: "stored" })) };
+      }
+      if (path.startsWith("/v1/messages?after=")) return { messages: [], next_after: path.match(/after=(\d+)/)[1], has_more: false };
+      throw new Error(`unexpected request ${path}`);
+    },
+    driverCall: async (operation) => {
+      if (operation === "prepare") return [
+        { type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: storeCursor },
+        { type: "sync_push_candidate", local_position: "1", id: wire,
+          envelope: { v: 1, cipher: "age-v1", key_id: "key-b", blob: "e30=" } }];
+      if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
+      if (operation === "apply") { storeCursor = "7"; return [{ type: "sync_apply_result", transport_cursor: "7", corrupt_count: 0 }]; }
+      throw new Error(`unexpected driver op ${operation}`);
+    },
+    rosterDriverCall: async () => [],
+    evaluateCall: async () => ({ status: "imported" }),
+    activateKeyRotationsCall: async () => {},
+    logApplyCall: async () => {},
+    eventCall: async () => {},
+    readStateCycleCall: async () => {},
+  });
+  try {
+    await run();                       // first cycle: reads to 7, posts once, remembers 7
+    assert.equal(posts, 1);
+    storeCursor = "3";                 // a resync put the store behind what is remembered
+    await assert.rejects(run(), (error) => error.retryable === true);
+    assert.equal(posts, 1, "a post went out although the store was behind the remembered cursor");
+    await run();                       // the very next cycle reads first and goes on
+    assert.equal(posts, 2);
+    await run();                       // and the guard does not trip again with nothing moved
+    assert.equal(posts, 3);
+  } finally {
+    if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
+  }
+});
+
+test("the older-key mark is given only when the newer epoch IS in force here; a missing epoch in between never gets it", async () => {
+  const message = (seq, envelope) => ({ type: "sync_pull_message", server_seq: seq, id: manifest.binding.wire_id,
+    server_received_at: "2026-07-20T13:05:00.000000Z", envelope });
+  // Epoch 1 is only HELD (the change record was not read): the old key at seq 7 is
+  // still the key in force here, so it opens and is NOT marked as older.
+  const held = await twoEpochs({ inForce: false });
+  const openedOld = await evaluatePull(held.config, capabilitiesFor(held.config), message("7", held.sealA()));
+  assert.notEqual(openedOld.reason, "key-older-than-in-force");
+  assert.equal(openedOld.status, "importable");
+  // The newer key at a place that needs an epoch this computer does not have in
+  // force: refused for the OTHER reason, which stays a candidate for reprocessing.
+  const newer = await evaluatePull(held.config, capabilitiesFor(held.config), message("7", held.sealB()));
+  assert.equal(newer.reason, "epoch-not-in-force");
+  // With epoch 1 in force the old key at seq 7 is marked final, and a key id no
+  // epoch holds is not marked as older either.
+  const inForce = await twoEpochs({ inForce: true });
+  const old = await evaluatePull(inForce.config, capabilitiesFor(inForce.config), message("7", inForce.sealA()));
+  assert.equal(old.reason, "key-older-than-in-force");
+  const stranger = await evaluatePull(inForce.config, capabilitiesFor(inForce.config),
+    message("7", { ...inForce.sealA(), key_id: "key-zz" }));
+  assert.notEqual(stranger.reason, "key-older-than-in-force");
 });

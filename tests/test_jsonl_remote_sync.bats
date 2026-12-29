@@ -783,3 +783,25 @@ _two_plain_lines() {
   [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 |
     jq -sc '[.[]|select(.type=="sync_reprocess_candidate")|.server_seq]')" = '["4","5"]' ]
 }
+
+@test "jsonl a row marked as older-key can be undone by a new pull of the team that opens it" {
+  local wire=550e8400-e29b-41d4-a716-4466554400c1 marked reopened
+  marked=$(jq -nc --arg id "$wire" '
+    {type:"sync_pull_message",server_seq:"1",id:$id,
+     server_received_at:"2026-07-20T13:05:00.000000Z",
+     envelope:{v:1,cipher:"age-v1",key_id:"epoch-1",blob:"YWdl"},
+     status:"policy_violation",reason:"key-older-than-in-force",
+     policy_revision:"0",local_security_revision:"0"}')
+  printf '%s\n%s\n' "$marked" '{"type":"sync_pull_cursor","next_after":"1"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 </dev/null |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')" -eq 0 ]
+  # The same wire id read again and now openable: the mark gives way.
+  reopened=$(printf '%s\n' "$marked" | jq -c '
+    .status="importable" | .reason="" |
+    .projection={body:"opened by a new pull",
+      created_at:"2026-07-20T13:05:00.000000Z",from_agent:"alice",to_agent:"bob"}')
+  printf '%s\n%s\n' "$reopened" '{"type":"sync_pull_cursor","next_after":"1"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(storage_history demo | jq -s '[.[]|select(.body=="opened by a new pull")]|length')" -eq 1 ]
+}
