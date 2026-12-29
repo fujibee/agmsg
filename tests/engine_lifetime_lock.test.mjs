@@ -248,6 +248,30 @@ test('replacing an unreadable lock: a contender that finds the path gone does no
   assert.equal(readEngineLock(runDir, 'alpha').pid, 100);
 });
 
+// A contender that stalls inside the take-over for longer than the limit (a stopped process, a
+// starved machine) has its take-over directory removed by the next contender, which then replaces
+// the stale record and publishes its own. When the first one wakes it must not unlink that.
+test('replacing a stale record: a contender that stalled past the take-over limit does not unlink the lock published meanwhile', (t) => {
+  const runDir = runDirIn(t);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(engineLockPath(runDir, 'alpha'), `${JSON.stringify({ pid: 99, token: 'old', team: 'alpha' })}\n`);
+  const live = new Set([200, 300]);
+  let b = null;
+  const a = acquireEngineLock({
+    runDir, team: 'alpha', pid: 200, isAlive: alive(live), cmdlineOf: engineCmd('alpha'),
+    // A has judged the record stale and holds the take-over directory; here it stalls, and a
+    // second contender, an hour later by its own clock, finds that directory stale ...
+    beforeUnlink: () => {
+      if (b) return;
+      b = acquireEngineLock({ runDir, team: 'alpha', pid: 300, isAlive: alive(live), cmdlineOf: engineCmd('alpha'), now: () => Date.now() + 3_600_000 });
+    },
+  });
+  assert.equal(b.held, true, 'the second contender replaces the stale record and holds the team');
+  assert.equal(a.held, false, 'the stalled contender must not also hold the lock');
+  assert.equal(readEngineLock(runDir, 'alpha').pid, 300, 'the second contender\'s lock is still there');
+  assert.equal(existsSync(`${engineLockPath(runDir, 'alpha')}.takeover`), false, 'no take-over directory is left behind');
+});
+
 test('replacing a stale record: a contender that read it before another replaced it leaves the new lock alone', (t) => {
   const runDir = runDirIn(t);
   mkdirSync(runDir, { recursive: true });
