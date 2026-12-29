@@ -266,15 +266,16 @@ test("a read before sealing that fails on a later page goes on from the last pag
   }
 });
 
-test("a busy team that keeps adding messages during the read cannot keep a computer from sending", async () => {
+test("a busy team that adds a full page during every page read cannot keep a computer from sending: the read before the post stops at the sequence read at the start", async () => {
   const { config } = await twoEpochs({ inForce: true });
   const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
   process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
   let serverSeq = 4;
   let stored = "0";
+  let gets = 0;
+  let getsAtPost = null;
   let posts = 0;
-  let prepares = 0;
-  const message = (n) => ({ id: `550e8400-e29b-41d4-a716-4466554403${String(n).padStart(2, "0")}`, server_seq: String(n),
+  const message = (n) => ({ id: `550e8400-e29b-41d4-a716-4466554403${String(n).padStart(3, "0")}`.slice(0, 36), server_seq: String(n),
     server_received_at: "2026-07-20T13:05:00.000000Z", envelope: { v: 1, cipher: "age-v1", key_id: "key-b", blob: "e30=" } });
   try {
     await cycle(config, { pushLimit: 100, pullLimit: 2 }, {
@@ -282,17 +283,17 @@ test("a busy team that keeps adding messages during the read cannot keep a compu
       requestCall: async (_config, path, init) => {
         if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: String(serverSeq), boundary: String(serverSeq + 1) });
         if (path === "/v1/messages" && init?.method === "POST") {
-          posts += 1;
+          posts += 1; getsAtPost = gets;
           return { acks: JSON.parse(init.body).messages.map((m) => ({ id: m.id, server_seq: String(serverSeq + 1), disposition: "stored" })) };
         }
         const after = Number(path.match(/after=(\d+)/)[1]);
+        gets += 1;
         const page = [after + 1, after + 2].filter((n) => n <= serverSeq).map(message);
-        serverSeq += 1; // someone else posts while this computer reads: it never catches up fully
-        return { messages: page, next_after: page.length ? page.at(-1).server_seq : String(after), has_more: after + 2 < serverSeq - 1 };
+        if (gets <= 6) serverSeq += 2; // a full page more arrives while each page is read (then it calms down)
+        return { messages: page, next_after: page.length ? page.at(-1).server_seq : String(after), has_more: after + 2 < serverSeq };
       },
       driverCall: async (operation, _config, input) => {
         if (operation === "prepare") {
-          prepares += 1;
           const behind = input[0].server_current_seq !== undefined && BigInt(stored) < BigInt(input[0].server_current_seq);
           return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: stored, behind },
             ...(behind ? [] : [{ type: "sync_push_candidate", local_position: "1", id: "550e8400-e29b-41d4-a716-446655440399",
@@ -314,8 +315,98 @@ test("a busy team that keeps adding messages during the read cannot keep a compu
     if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
     else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
   }
-  assert.equal(posts, 1, "the waiting message did not go out");
-  assert.equal(prepares, 2, "exactly one behind answer, then one prepare that is not measured again");
+  assert.equal(posts, 1, "the waiting message did not go out exactly once");
+  // Cursor 0, server at 4, pages of 2: the read before the post is two pages, however much arrived meanwhile.
+  assert.ok(getsAtPost <= 2, `${getsAtPost} page reads before the post`);
+});
+
+test("a team without encryption keeps today's order: it posts first and reads after, and its driver is never asked to check the place", async () => {
+  const base = (await twoEpochs({ inForce: true })).config;
+  const config = { ...base, cipher_profile: "none", age_v1: undefined,
+    local_security_history: [{ local_security_revision: "0", effective_from_seq: "1", minimum_security_mode: "plaintext-allowed" }] };
+  const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
+  const calls = [];
+  const asked = [];
+  try {
+    await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+      healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+      requestCall: async (_c, path, init) => {
+        if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "9", boundary: "10", ciphers: ["none"] });
+        if (path === "/v1/messages" && init?.method === "POST") {
+          calls.push("POST");
+          return { acks: JSON.parse(init.body).messages.map((m) => ({ id: m.id, server_seq: "10", disposition: "stored" })) };
+        }
+        calls.push("GET");
+        return { messages: [], next_after: "0", has_more: false };
+      },
+      driverCall: async (operation, _c, input) => {
+        if (operation === "prepare") {
+          asked.push(input[0].server_current_seq);
+          return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
+            { type: "sync_push_candidate", local_position: "1", id: "550e8400-e29b-41d4-a716-446655440398",
+              envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" } }];
+        }
+        if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
+        if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0", corrupt_count: 0 }];
+        throw new Error(`unexpected driver op ${operation}`);
+      },
+      rosterDriverCall: async () => [], evaluateCall: async () => ({ status: "imported" }),
+      activateKeyRotationsCall: async () => {}, logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    });
+  } finally {
+    if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
+  }
+  assert.deepEqual(calls.slice(0, 2), ["POST", "GET"]);
+  assert.deepEqual(asked, [undefined]);
+});
+
+test("normal state: all read, plain messages only, three cycles cost one storage prepare, one roster prepare and one page request each", async () => {
+  const { config } = await twoEpochs({ inForce: true });
+  const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
+  const calls = { storage: 0, roster: 0, gets: 0 };
+  const rosterOwnPlace = "0"; // moves only with roster records: five plain messages never move it
+  try {
+    for (let n = 0; n < 3; n += 1) {
+      await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+        healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+        requestCall: async (_c, path) => {
+          if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "5", boundary: "6" });
+          calls.gets += 1;
+          return { messages: [], next_after: "5", has_more: false };
+        },
+        driverCall: async (operation, _c, input) => {
+          if (operation === "prepare") {
+            calls.storage += 1;
+            const behind = input[0].server_current_seq !== undefined && 5n < BigInt(input[0].server_current_seq);
+            return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "5", behind }];
+          }
+          if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
+          if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "5", corrupt_count: 0 }];
+          throw new Error(`unexpected driver op ${operation}`);
+        },
+        rosterDriverCall: async (operation, _c, input) => {
+          if (operation !== "prepare") return [];
+          calls.roster += 1;
+          const request = input[0];
+          // The real contract: the place handed in is compared; its own place (rosterOwnPlace) is not.
+          const behind = request.server_current_seq !== undefined &&
+            BigInt(request.confirmed_cursor ?? rosterOwnPlace) < BigInt(request.server_current_seq);
+          return [{ type: "roster_sync_state", transport_cursor: rosterOwnPlace, behind }];
+        },
+        evaluateCall: async () => ({ status: "imported" }),
+        activateKeyRotationsCall: async () => {}, logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+      });
+    }
+  } finally {
+    if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
+  }
+  assert.equal(calls.storage, 3, "more than one storage prepare per cycle");
+  assert.equal(calls.roster, 3, "more than one roster prepare per cycle");
+  assert.equal(calls.gets, 3, "more than one page request per cycle");
 });
 
 test("a2: a newer key that is held but not in force holds the write; once in force it seals with it", async () => {

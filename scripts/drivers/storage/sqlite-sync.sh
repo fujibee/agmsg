@@ -1514,14 +1514,19 @@ EOF
       _sqlite_sync_lit_into "${seal_local[$idx]}"; local_id="$_SQLITE_SYNC_LIT"
       _sqlite_sync_lit_into "$blob"; blob="$_SQLITE_SYNC_LIT"
       # INSERT OR IGNORE makes concurrent prepare calls converge on one winner;
-      # the final SELECT below always emits the committed winner's bytes.
+      # the final SELECT below always emits the committed winner's bytes. The row is
+      # written only while the store's cursor is still at or above the server sequence
+      # the caller named (WHERE below): the check and the write are one statement inside
+      # the BEGIN IMMEDIATE of the commit, so a cursor put back after the row SELECT
+      # leaves no reservation. The sealed bytes are then simply dropped.
       chunk_sql="$chunk_sql
         INSERT OR IGNORE INTO sync_messages
           (local_team,server_instance_id,remote_team_id,protocol_version,
            driver_generation,local_position,local_id,wire_id,envelope_v,cipher,
            key_id,blob,direction)
-        VALUES('$tl','$server','$remote',$protocol,'$generation',$pos,
-               '$local_id','$wire',1,'$cipher_lit',$q,'$blob','push');
+        SELECT '$tl','$server','$remote',$protocol,'$generation',$pos,
+               '$local_id','$wire',1,'$cipher_lit',$q,'$blob','push'
+         WHERE $behind_cond;
         INSERT OR IGNORE INTO sync_read_aliases
           (local_team,server_instance_id,remote_team_id,protocol_version,
            driver_generation,agent,local_id,wire_id,server_seq)

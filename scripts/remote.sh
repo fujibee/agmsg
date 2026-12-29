@@ -6161,9 +6161,30 @@ _remote_quarantine_final_count() {
   local team="$1" cfg server remote protocol out count
   cfg="$(_remote_team_config "$team")"
   [ -f "$cfg" ] || return 0
-  server="$(_remote_read_config_field "$cfg" '$.remote_binding.server_instance_id')"
-  remote="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
-  protocol="$(_remote_read_config_field "$cfg" '$.remote_binding.protocol_version')"
+  # A row can only be "older than the key in force" where a key change is known here:
+  # a key_rotated line in the roster journal, or more than one epoch in the held key
+  # chain (a computer that started above the change has two epochs and may have no
+  # line). Anywhere else the answer is 0 without a process. Read with builtins only.
+  local _kc_text _kc_rest _kc_known=0
+  if [ -f "$(dirname "$cfg")/roster.jsonl" ]; then
+    _kc_text="$(<"$(dirname "$cfg")/roster.jsonl")"
+    case "$_kc_text" in *'"key_rotated"'*) _kc_known=1 ;; esac
+  fi
+  if [ "$_kc_known" = 0 ]; then
+    _kc_text="$(<"$cfg")"
+    _kc_rest="${_kc_text#*\"epoch_revision\"}"
+    case "$_kc_rest" in *'"epoch_revision"'*) _kc_known=1 ;; esac
+  fi
+  [ "$_kc_known" = 1 ] || return 0
+  # The three binding fields in ONE read (one sqlite process, not three).
+  local ids
+  ids="$(_remote_sql "SELECT json_extract(j,'\$.remote_binding.server_instance_id') || ' ' ||
+    json_extract(j,'\$.remote_binding.remote_team_id') || ' ' ||
+    json_extract(j,'\$.remote_binding.protocol_version')
+    FROM (SELECT CAST(readfile('$(agmsg_sql_readfile_path "$cfg")') AS TEXT) AS j);" 2>/dev/null)" || return 0
+  # shellcheck disable=SC2086
+  set -- $ids
+  server="${1:-}"; remote="${2:-}"; protocol="${3:-}"
   [ -n "$server" ] && [ -n "$remote" ] && [ -n "$protocol" ] || return 0
   out="$(bash "$SCRIPT_DIR/internal/storage-sync-driver.sh" final-count \
     "$team" "$server" "$remote" "$protocol" </dev/null 2>/dev/null)" || return 0

@@ -207,9 +207,13 @@ storage_sync_reprocess() {
   _jsonl_with_lock _jsonl_sync_exec_locked reprocess "$@"
 }
 
+# Read only, like a look at status must be: it never creates the log or the read-cursor
+# file and never runs the read-cursor migration (those belong to a writer). No log is a
+# count of 0.
 storage_sync_final_count() {
   _JSONL_TEAM="$1"
-  _jsonl_init_file || return 13
+  local log; log="$(_jsonl_log)" || return 13
+  if [ ! -f "$log" ]; then printf '%s\n' '{"type":"sync_final_count","count":0}'; return 0; fi
   _jsonl_with_lock _jsonl_sync_exec_locked final-count "$@"
 }
 

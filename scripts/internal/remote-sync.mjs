@@ -4820,7 +4820,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // computer is behind the server) and after the push. It applies page by page and
   // moves the stored cursor with each page, so a page that fails leaves the next
   // run to continue from the last page taken in, never from zero.
-  const pullPages = async (startCursor, startCapabilities) => {
+  const pullPages = async (startCursor, startCapabilities, stopAt = null) => {
     let cursor = startCursor;
     let pulledCount = 0;
     let pullCapabilities = startCapabilities;
@@ -4887,7 +4887,10 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         ...(nothingPulled ? { skipped: "nothing pulled" } : {}),
       });
       cursor = page.next_after;
-      if (!page.has_more) break;
+      // The read BEFORE the post stops as soon as the store's place has reached the
+      // sequence this cycle read at its start (the page that passes it is applied whole);
+      // a team that grows faster than it is read cannot keep a computer from sending.
+      if (!page.has_more || (stopAt !== null && BigInt(page.next_after) >= stopAt)) break;
     }
     return { cursor, pulledCount, pullCapabilities };
   };
@@ -4982,14 +4985,23 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         [{ ...storageInput[0], server_current_seq: String(checkSeq) }];
       const storage = await driverCall("prepare", config, input, [String(pushLimit)]);
       const behindNow = storage.find((record) => record.type === "sync_state")?.behind === true;
+      // The roster driver's own read position moves only with roster records, so it is no
+      // sign of being behind (plain messages never move it). It is handed the place the
+      // storage prepare has just confirmed instead, and compares that with the server's.
+      const confirmed = storage.find((record) => record.type === "sync_state")?.transport_cursor;
+      const rosterInput = checkSeq === null || confirmed === undefined ? prepareInput :
+        [{ ...prepareInput[0], server_current_seq: String(checkSeq), confirmed_cursor: String(confirmed) }];
       const roster = behindNow ? [] :
-        await rosterDriverCall("prepare", config, prepareInput, [String(pushLimit)]);
+        await rosterDriverCall("prepare", config, rosterInput, [String(pushLimit)]);
       return { storage, roster, behindNow };
     };
-    let round = await prepareRound(capabilities.current_seq);
+    // A team without encryption has no key to get wrong, so it keeps the order it always
+    // had: post first, then read. Only an age-v1 team asks the driver to check the place.
+    let round = await prepareRound(writeProfile.profile === "age-v1" ? capabilities.current_seq : null);
     if (round.behindNow) {
       const behindState = round.storage.find((record) => record.type === "sync_state");
-      prePulled = await pullPages(sequence(behindState.transport_cursor, "transport_cursor"), capabilities);
+      prePulled = await pullPages(sequence(behindState.transport_cursor, "transport_cursor"), capabilities,
+        BigInt(capabilities.current_seq));
       await eventCall("pull.before-seal", { from: behindState.transport_cursor, to: prePulled.cursor });
       writeProfile = selectWriteProfile(config, prePulled.pullCapabilities);
       rotationPending = writeProfile.eligible && await keyRotationPending(config);
