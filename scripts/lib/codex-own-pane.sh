@@ -153,6 +153,8 @@ _agmsg_cop_remember() {
 # `resume` or equals a thread id is never taken for the subcommand or the id.
 # `--flag=value` is one word. Any other subcommand (app-server, exec, ...) or a
 # prompt word counts for nothing. Flags are allowed before, between and after.
+# The list of value flags below has to follow Codex's CLI; a value flag missing
+# from it only costs a miss (no proof), never a wrong proof.
 _agmsg_cop_scan() {   # <thread>
   ps -axo pid=,ppid=,etime=,command= 2>/dev/null | awk -v t="$1" '
     function secs(e,   d, a, k, p, i, s) {
@@ -194,6 +196,8 @@ _agmsg_cop_scan() {   # <thread>
 # is not, and is never read as "no match".
 _agmsg_cop_no_other_resume() {   # <thread> <remembered pid>
   local out rc=0 others="" p parent kids
+  # The pattern also matches `codex exec resume <thread>`, which the scan ignores.
+  # That can only drop a remembered pane (conservative), never keep a wrong one.
   command -v pgrep >/dev/null 2>&1 || return 1
   out="$(pgrep -f "codex.* resume( .*)? $1( |$)" 2>/dev/null)" || rc=$?
   [ "$rc" -le 1 ] || return 2
