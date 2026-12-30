@@ -76,7 +76,7 @@ if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
     # is the sender's concern and not a reason to say the server was unreachable.
     if [ "$_agmsg_fetch_rc" -ne 0 ] && [ "$_agmsg_fetch_rc" -ne 3 ]; then
       if [ "$_agmsg_fetch_rc" -eq 4 ]; then
-        _agmsg_fetch_note="still reading older messages of team \"$TEAM\": about ${AGMSG_FETCH_BEHIND:-many} to go; run this command again; showing what this machine had at $_agmsg_fetch_started"
+        _agmsg_fetch_note="Still reading older messages of team \"$TEAM\": about ${AGMSG_FETCH_BEHIND:-many} to go. Run this command again to read on. (showing what this machine had at $_agmsg_fetch_started)"
       else
         _agmsg_fetch_note="could not reach the server (${AGMSG_FETCH_REASON:-}); showing what this machine had at $_agmsg_fetch_started"
       fi
@@ -175,7 +175,12 @@ _agmsg_wait_for_message() {
 
 _agmsg_say_none() {
   if [ -n "$_agmsg_fetch_note" ]; then
-    echo "agmsg: I could not check for new messages: $_agmsg_fetch_note (nothing was waiting on this machine)"
+    case "$_agmsg_fetch_note" in
+      "Still reading older messages of team"*)
+        # The server was reached; the messages are being read page by page (not an unreachable server).
+        echo "agmsg: $_agmsg_fetch_note" ;;
+      *) echo "agmsg: I could not check for new messages: $_agmsg_fetch_note (nothing was waiting on this machine)" ;;
+    esac
   else
     echo "No new messages."
   fi
