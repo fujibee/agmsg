@@ -1127,9 +1127,10 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   // A server that lists one-team-kind takes one kind of team. The same ids then travel as own_key_team_ids,
   // meaning "this computer already holds this team's key" and not "make it an --e2ee team"; the server
   // decides the route at approval. Never both fields in one request: e2ee_team_ids is kept exactly as above
-  // for every server that does not list the name.
+  // for every server that does not list the name. A team whose kind is not recorded (--e2ee-unset: the
+  // owner's older own-key teams) says nothing here either: an empty list would say "this is an ordinary team".
   if (has("one-team-kind")) {
-    if (body.team_ids?.length) body.own_key_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
+    if (body.team_ids?.length && opts.e2eeUnset !== true) body.own_key_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
   } else if (has("e2ee-team-flag") && body.team_ids?.length && opts.e2eeUnset !== true) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);

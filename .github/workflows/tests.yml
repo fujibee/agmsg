@@ -162,21 +162,12 @@ env:
   # Number of parallel bats shards per OS. The matrix and the shard helper must
   # stay in lockstep; the stable summary job below verifies that they do.
   #
-  # 4 -> 5 (#1107). The suite outgrew a 4-shard partition and a 4-shard macOS
-  # leg was reaching the 30-min cap while still passing tests (a slow shard,
-  # not a hang). Five, not six, because the account runs at most FIVE macOS
-  # jobs at once (the concurrency header): a sixth would queue behind the
-  # other five of its own run, inflating the wall clock past what a lighter
-  # shard buys.
-  #
-  # 5 -> 6 (2026-11-03). Re-measured, the suite's macOS total is about 6900 s
-  # of slow-runner time: about 1380 s per shard at 5, and a real 5-shard run
-  # on that partition (41594877205) had a 1527 s shard -- under the cap, but
-  # with little margin. At 6 the plan is about 1150 s per shard. The sixth
-  # macOS bats job still waits for a slot, but the other macOS job in a run
-  # (the jsonl storage contract) takes about 2 minutes, so the wait is short
-  # and the run as a whole finishes sooner than at 5 when it is the only run
-  # holding macOS slots.
+  # Nine macOS shards (2026-12-30). Refreshed weights total 12097 s. Reserving
+  # the storage contract's extra 79 s in shard 5 puts each job near 1383 s,
+  # including 30 s common setup, below the unchanged 1800 s cap. At five
+  # concurrent macOS runners, both eight and nine shards need two waves;
+  # nine's shorter jobs reduce ideal wall time by about 338 s. Shared runner
+  # queues and speed variance can still change the actual completion time.
   #
   # shard-tests.sh weights every file (pinned or not) by its own real measured
   # macOS seconds from .github/scripts/bats-file-seconds.tsv (#1243) rather
@@ -697,19 +688,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        # macOS runs 6 shards, Linux 10. Five shards gave macOS shards of 1527-1692 s
-        # on real runners (cap 1800 s, #1107), so macOS stays at 6. GitHub runs at
-        # most 5 macOS jobs at once for this account, so a sixth shard can wait for
-        # a slot; folding the macOS storage contract into shard 5 (instead of a job
-        # of its own) keeps a run at 6 macOS bats jobs, not 7.
+        # macOS runs 9 shards, Linux 10. The December 30 measured weights put
+        # the release suite above 12000 macOS seconds: even perfect packing
+        # into eight shards exceeds 1500 s each. Nine restores headroom under
+        # the unchanged 1800 s cap. Shard 5 reserves 79 extra seconds for the
+        # storage contract, above the setup time common to all shards.
+        # Existing daily/release/label gates decide when macOS runs; integration
+        # pushes do not gain macOS jobs from this larger matrix.
         exclude:
-          - { os: macos-latest, shard: 7 }
-          - { os: macos-latest, shard: 8 }
-          - { os: macos-latest, shard: 9 }
           - { os: macos-latest, shard: 10 }
         include:
           - { os: ubuntu-latest, total: 10 }
-          - { os: macos-latest, total: 6 }
+          - { os: macos-latest, total: 9 }
     env:
       SHARD_TOTAL: ${{ matrix.total }}
       # A single bats test that hangs used to hold a shard until its 30-minute
@@ -751,6 +741,8 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           AGMSG_BATS_SKIP: ${{ needs.changes.outputs.bats_skip }}
+          SHARD_TESTS_OVERHEAD_SHARD: ${{ matrix.os == 'macos-latest' && '5' || '0' }}
+          SHARD_TESTS_OVERHEAD_SECONDS: '79'
         run: |
           set -euo pipefail
           if [ "$SHARD" -gt "$SHARD_TOTAL" ]; then
@@ -1023,7 +1015,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # Where the macOS shards are meant to run (daily, the release pull request, a pull request
-      # labelled macos), each of the six must have run on a macOS runner and passed. The matrix
+      # labelled macos), each of the nine must have run on a macOS runner and passed. The matrix
       # result alone does not say that: a shard reported from an ubuntu runner, or a matrix
       # edited down to fewer macOS legs, also reads as success. An ordinary pull request leaves
       # the macOS shards out on purpose and skips this check. Read from the latest attempt of
@@ -1039,21 +1031,21 @@ jobs:
           jobs="$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
             --jq '.jobs[] | [.name, (.conclusion // .status), ((.labels // []) | join(","))] | @tsv')"
           bad=0
-          for shard in 1 2 3 4 5 6; do
-            row="$(printf '%s\n' "$jobs" | awk -F '\t' -v n="bats (macos-latest $shard/6)" 'index($1, n) == 1' | head -n 1)"
+          for shard in 1 2 3 4 5 6 7 8 9; do
+            row="$(printf '%s\n' "$jobs" | awk -F '\t' -v n="bats (macos-latest $shard/9)" 'index($1, n) == 1' | head -n 1)"
             if [ -z "$row" ]; then
-              echo "::error::macOS shard $shard/6 is missing from this run"; bad=1; continue
+              echo "::error::macOS shard $shard/9 is missing from this run"; bad=1; continue
             fi
             conclusion="$(printf '%s' "$row" | cut -f2)"
             labels="$(printf '%s' "$row" | cut -f3)"
             case ",$labels," in
               *,macos-latest,*) ;;
-              *) echo "::error::macOS shard $shard/6 did not run on a macOS runner (labels: $labels)"; bad=1; continue ;;
+              *) echo "::error::macOS shard $shard/9 did not run on a macOS runner (labels: $labels)"; bad=1; continue ;;
             esac
-            [ "$conclusion" = success ] || { echo "::error::macOS shard $shard/6 ended $conclusion"; bad=1; }
+            [ "$conclusion" = success ] || { echo "::error::macOS shard $shard/9 ended $conclusion"; bad=1; }
           done
           [ "$bad" -eq 0 ] || exit 1
-          echo "All six macOS shards ran on macOS and passed."
+          echo "All nine macOS shards ran on macOS and passed."
 
       - name: Check shard results
         env:
@@ -1119,14 +1111,14 @@ jobs:
         # manifests/bats-manifest-macos-latest-*/shard-files.txt: No such
         # file`), so a --failed rerun went red here even when every shard
         # had actually passed. shard-tests.sh's partition is a pure function
-        # of the tree and $SHARD_TOTAL -- no OS parameter, see its own
-        # header -- so recomputing it here needs nothing any shard produced,
+        # of the tree, $SHARD_TOTAL and the optional contract reservation;
+        # recomputing it here needs nothing any shard produced,
         # and is the same union on every run regardless of which shards (if
         # any) were actually re-executed.
         env:
           AGMSG_BATS_SKIP: ${{ needs.changes.outputs.bats_skip }}
           # Linux total, macOS total: the `total` values of the bats-shard matrix.
-          SHARD_TOTALS: '10 6'
+          SHARD_TOTALS: '10 9'
           MACOS: ${{ needs.changes.outputs.macos }}
         run: |
           set -euo pipefail
@@ -1136,6 +1128,8 @@ jobs:
             expected="$(printf '%s\n' "$expected" | grep -vxF -f <(printf '%s' "$AGMSG_BATS_SKIP" | tr ',' '\n') || true)"
           fi
           for SHARD_TOTAL in $SHARD_TOTALS; do
+            export SHARD_TESTS_OVERHEAD_SHARD=0 SHARD_TESTS_OVERHEAD_SECONDS=79
+            if [ "$SHARD_TOTAL" -eq 9 ]; then SHARD_TESTS_OVERHEAD_SHARD=5; fi
             actual="$(
               for shard in $(seq 1 "$SHARD_TOTAL"); do
                 .github/scripts/shard-tests.sh "$shard" "$SHARD_TOTAL"
@@ -1153,7 +1147,7 @@ jobs:
           count="$(printf '%s\n' "$expected" | grep -c . || true)"
           # What ran: macOS shards run daily, on the release pull request and on a
           # pull request labelled macos; any other pull request runs the ubuntu shards alone.
-          if [ "$MACOS" != false ]; then ran="the ubuntu (10) and macOS (6) shards"; else ran="the ubuntu shards only (macOS runs daily, on the release pull request, and with the macos label)"; fi
+          if [ "$MACOS" != false ]; then ran="the ubuntu (10) and macOS (9) shards"; else ran="the ubuntu shards only (macOS runs daily, on the release pull request, and with the macos label)"; fi
           if [ -n "$AGMSG_BATS_SKIP" ]; then
             skipped="$(printf '%s' "$AGMSG_BATS_SKIP" | tr ',' '\n' | grep -c . || true)"
             printf '%s\n' "## bats: suite ran, $skipped file(s) skipped" "" "$count test files ran on $ran, and every shard that ran passed. $skipped more file(s) were not run because nothing they read was changed by this diff; the release pull request and the daily run cover them." >> "$GITHUB_STEP_SUMMARY"
@@ -1282,8 +1276,8 @@ jobs:
       fail-fast: false
       matrix:
         # The macOS leg runs as the last step of macOS bats shard 5 (see the
-        # bats-shard job): a macOS job of its own would be a sixth, and only 5
-        # run at once.
+        # bats-shard job), with its extra time reserved in that shard's load.
+        # This keeps the contract from taking a tenth macOS runner slot.
         os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4

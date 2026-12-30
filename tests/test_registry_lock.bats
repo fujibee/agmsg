@@ -227,12 +227,16 @@ acquire() {  # runs the acquire in its own shell, with a short spin budget
   run env LOCKLIB="$LOCKLIB" TEAM_DIR="$TEAM_DIR" bash -c '
     . "$LOCKLIB"
     agmsg_lock_acquire "$TEAM_DIR" || exit 1
-    rm -f "$TEAM_DIR/.config.lock.holder"; rmdir "$TEAM_DIR/.config.lock"
-    mkdir "$TEAM_DIR/.config.lock"
+    rm -f "$TEAM_DIR/.config.lock.holder" "$TEAM_DIR/.config.lock/.owner" || exit 11
+    # the directory really is gone, and a REAL successor made its own, with its own marker and copy
+    rmdir "$TEAM_DIR/.config.lock" || exit 12
+    mkdir "$TEAM_DIR/.config.lock" || exit 13
+    printf "token successor-owns-this\n" > "$TEAM_DIR/.config.lock/.owner"
     printf "token successor-owns-this\n" > "$TEAM_DIR/.config.lock.holder"
     agmsg_lock_release
     [ -d "$TEAM_DIR/.config.lock" ] || exit 2
     grep -q "successor-owns-this" "$TEAM_DIR/.config.lock.holder" || exit 3
+    grep -q "successor-owns-this" "$TEAM_DIR/.config.lock/.owner" || exit 4
   '
   [ "$status" -eq 0 ]
 }
@@ -419,6 +423,11 @@ acquire() {  # runs the acquire in its own shell, with a short spin budget
 # has just taken. This test does not cover that order: the wrong order only
 # shows up as a lost exclusion under one particular interleaving, which needs
 # the two processes held at specific points to reproduce.
+# A time <n> seconds ago in touch -t form (BSD and GNU). Relative on purpose: a
+# record-less directory over 10 minutes old is now broken by the staleness rule,
+# so the old fixed date would no longer mean "a minute or so old".
+_ago() { date -v-"$1"S +%Y%m%d%H%M.%S 2>/dev/null || date -d "-$1 sec" +%Y%m%d%H%M.%S; }
+
 @test "lock: a dead holder's lock is broken; a live holder's, another machine's record and a record-less lock are kept (#865)" {
   local gone live lock="$TEAM_DIR/.config.lock" me
   me="$(uname -n)"
@@ -459,7 +468,9 @@ acquire() {  # runs the acquire in its own shell, with a short spin budget
   [ "$status" -ne 0 ]
   refute grep -qF "broke a registry lock" <<<"$output"
   grep -qF "records no holder" <<<"$output"
-  grep -qF "rmdir" <<<"$output"
+  grep -qF "this command did not do its work" <<<"$output"
+  grep -qF "agmsg clears it by itself once it is 10 minutes old" <<<"$output"
+  grep -qF "mv -- " <<<"$output"
   [ -d "$lock" ]
 
   # A record whose pid is not a usable number (zero, text, past the ceiling) on
@@ -494,24 +505,24 @@ acquire() {  # runs the acquire in its own shell, with a short spin budget
   # wrote it), keep the lock.
   mkdir "$lock"
   printf 'token t\npid %s\ncommand t\nhost %s\n' "$live" "$me" > "$lock.holder.releasing.$live"
-  touch -t 202601010000 "$lock"
-  touch -t 202601010001 "$lock.holder.releasing.$live"
+  touch -t "$(_ago 300)" "$lock"
+  touch -t "$(_ago 240)" "$lock.holder.releasing.$live"
   acquire
   [ "$status" -ne 0 ]
   refute grep -qF "broke a registry lock" <<<"$output"
   rm -f "$lock.holder.releasing.$live"
   : > "$lock.holder.releasing.$gone"
-  touch -t 202601010001 "$lock.holder.releasing.$gone"
+  touch -t "$(_ago 240)" "$lock.holder.releasing.$gone"
   acquire
   [ "$status" -ne 0 ]
   refute grep -qF "broke a registry lock" <<<"$output"
   grep -qF "a release was interrupted" <<<"$output"
   [ -d "$lock" ]
   printf 'token t\npid %s\ncommand t\nhost %s\n' "$gone" "$me" > "$lock.holder.releasing.$gone"
-  touch -t 202601010001 "$lock.holder.releasing.$gone"
+  touch -t "$(_ago 240)" "$lock.holder.releasing.$gone"
   # Two staged copies are ambiguous (two breakers could claim one each): kept.
   printf 'token t\npid %s\ncommand t\nhost %s\n' "$((gone + 1))" "$me" > "$lock.holder.releasing.$((gone + 1))"
-  touch -t 202601010001 "$lock.holder.releasing.$((gone + 1))"
+  touch -t "$(_ago 240)" "$lock.holder.releasing.$((gone + 1))"
   acquire
   [ "$status" -ne 0 ]
   refute grep -qF "broke a registry lock" <<<"$output"
