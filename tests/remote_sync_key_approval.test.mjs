@@ -18,7 +18,7 @@ const stop = () => Object.assign(new Error("fixture stops here"), { retryable: f
 async function waitingLoop(status) {
   const records = [];
   const order = [];
-  await assert.rejects(runLoop({ local_team: "demo", endpoint: "https://sync.example.test" }, {}, {
+  await assert.rejects(runLoop({ local_team: "demo", server_url: "https://sync.example.test" }, {}, {
     scriptsRoot: "/fixture/scripts",
     collectInstallBaselineCall: async () => null,
     cycleCall: async () => { order.push("cycle"); throw missing(); },
@@ -166,7 +166,7 @@ test("a wait that ends on a successful cycle logs its end without a child instal
   process.env.AGMSG_SYNC_CONNECTION_DIR = root;
   let cycles = 0;
   try {
-    await assert.rejects(runLoop({ local_team: "demo", endpoint: "https://sync.example.test" }, {}, {
+    await assert.rejects(runLoop({ local_team: "demo", server_url: "https://sync.example.test" }, {}, {
       collectInstallBaselineCall: async () => null,
       cycleCall: async () => {
         cycles += 1;

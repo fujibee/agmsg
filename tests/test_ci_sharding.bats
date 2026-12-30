@@ -190,7 +190,7 @@ union_of_shards() {
   # Checked across several totals: an off-by-one in the greedy loop can easily
   # be invisible at one shard count and drop a file at another.
   local total
-  for total in 1 2 3 4 5 8; do
+  for total in 1 2 3 4 5 9; do
     run union_of_shards "$total"
     [ "$status" -eq 0 ]
     [ "$output" = "$(all_test_files)" ] || {
@@ -267,7 +267,7 @@ union_of_shards() {
   local pin1="test_remote_engine_start_refusal.bats"
   local pin2="test_remote_status_liveness.bats"
   local total i shard_files together
-  for total in 2 3 4 5 8; do
+  for total in 2 3 4 5 9; do
     together=0
     for ((i = 1; i <= total; i++)); do
       shard_files="$(cd "$REPO_ROOT" && bash "$SHARD" "$i" "$total")"
@@ -306,6 +306,30 @@ union_of_shards() {
   [ -n "$shard1" ]
   [ -n "$shard2" ]
   [ "$shard1" != "$shard2" ]
+}
+
+@test "a reserved contract gives its shard less work without losing files" {
+  local dir="$BATS_TEST_TMPDIR/reserved" table="$BATS_TEST_TMPDIR/seconds.tsv" name i
+  mkdir -p "$dir"
+  for name in a b c d e f; do
+    touch "$dir/$name.bats"
+    printf '%s.bats\t10\n' "$name" >> "$table"
+  done
+  run env SHARD_TESTS_SECONDS_TABLE="$table" SHARD_TESTS_OVERHEAD_SHARD=2 SHARD_TESTS_OVERHEAD_SECONDS=15 bash "$SHARD" 2 3 "$dir"
+  [ "$status" -eq 0 ]
+  [ "${#lines[@]}" -eq 1 ]
+  local actual=""
+  for i in 1 2 3; do
+    actual+="$(env SHARD_TESTS_SECONDS_TABLE="$table" SHARD_TESTS_OVERHEAD_SHARD=2 SHARD_TESTS_OVERHEAD_SECONDS=15 bash "$SHARD" "$i" 3 "$dir")"$'\n'
+  done
+  [ "$(printf '%s' "$actual" | sed '/^$/d' | LC_ALL=C sort)" = "$(printf '%s\n' "$dir"/*.bats | LC_ALL=C sort)" ]
+}
+
+@test "an invalid contract reservation is refused" {
+  run env SHARD_TESTS_OVERHEAD_SHARD=4 SHARD_TESTS_OVERHEAD_SECONDS=79 bash "$SHARD" 1 3
+  [ "$status" -eq 2 ]
+  run env SHARD_TESTS_OVERHEAD_SHARD=2 SHARD_TESTS_OVERHEAD_SECONDS=bad bash "$SHARD" 1 3
+  [ "$status" -eq 2 ]
 }
 
 @test "shard-tests.sh rejects out-of-range and non-numeric arguments" {
@@ -347,8 +371,8 @@ union_of_shards() {
   # Linux runs every listed shard; macOS runs the listed ones less the excluded.
   [ "$listed" -eq "$linux" ]
   [ "$((listed - excluded))" -eq "$mac" ]
-  # macOS is held at 6: five shards ran 1527-1692 s against the 1800 s job cap.
-  [ "$mac" -eq 6 ]
+  # Nine shards restore margin for runner-speed variance on release day.
+  [ "$mac" -eq 9 ]
   totals="$(sed -n "s/^ *SHARD_TOTALS: '\(.*\)'$/\1/p" "$wf")"
   [ "$totals" = "$linux $mac" ]
   # ...and the shard job's display name must name the same totals.

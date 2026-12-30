@@ -33,7 +33,7 @@ setup() {
   mkdir -p "$TEST_SKILL_DIR/run"
 }
 
-teardown() { teardown_test_env; }
+teardown() { kill_fake_engine; teardown_test_env; }
 
 # What the engine writes when the server refuses. Written here rather than by
 # running the engine: this file is about what READS it.
@@ -276,6 +276,89 @@ write_engine_start() {
 write_rate_limit() {
   printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":429,\"code\":\"rate_limited\",\"at\":\"2026-12-05T00:00:00.000Z\",${1-\"retry_at\":\"2026-12-05T00:00:30.000Z\",}\"endpoint_host\":\"sync.example.test\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+}
+
+# Not a refusal either: the engine records this beside a SUCCESSFUL cycle
+# (runLoop writes it after recordCycleCall, not through isRefusal), so queued
+# messages still go out, pulling and read-state still ran this round.
+write_storage_full() {
+  local digest
+  digest="$(printf '%s' "https://sync.example.test" | shasum -a 256 | cut -d' ' -f1)"
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"endpoint_host\":\"sync.example.test\",\"endpoint_sha256\":\"$digest\",\"team_id\":\"testteam\",\"remote_team_id\":\"018f0000-0000-7000-8000-000000000002\",\"server_instance_id\":\"018f0000-0000-7000-8000-000000000001\",\"detail\":\"${1-The team holds 100 of 100 messages.}\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+}
+
+# A still-alive pid in the engine's own pidfile, with a command line the
+# engine-status reader accepts as this team's real engine: it matches by
+# substring on the path to remote-sync.mjs AND the cmdline ENDING in
+# "run --team testteam" (see _remote_sync_engine_status), so a bare `sleep`
+# is read as "stale -- foreign process" and `sleep 100`'s own trailing "100"
+# would break the end-match too. `exec -a` sets argv[0] to the fake name;
+# `cat` with no arguments of its own (blocked forever on its own unread
+# stdin pipe) leaves nothing trailing after it.
+write_running_engine() {
+  exec -a "fake-engine $SCRIPTS/internal/remote-sync.mjs run --team testteam" \
+    yes >/dev/null &
+  FAKE_ENGINE_PID=$!
+  printf '%s' "$FAKE_ENGINE_PID" > "$TEST_SKILL_DIR/run/remote-sync.testteam.pid"
+}
+kill_fake_engine() {
+  [ -z "${FAKE_ENGINE_PID:-}" ] || kill "$FAKE_ENGINE_PID" 2>/dev/null || true
+}
+
+@test "status: over_capacity says storage is full with the server's own sentence, not that the server refused" {
+  write_storage_full
+  write_running_engine
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'storage is full: The team holds 100 of 100 messages.$'
+  refute grep -q 'refused: the server answered 413' <<<"$output"
+}
+
+@test "status: over_capacity is not shown once the engine has stopped -- the record must not outlive the fault" {
+  write_storage_full
+  # No pidfile: engine_state reads as stopped.
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -q 'storage is full' <<<"$output"
+  refute grep -q 'refused: the server answered 413' <<<"$output"
+}
+
+@test "status: over_capacity is not shown once the team has moved to a different server -- the record must not outlive the fault" {
+  write_storage_full
+  write_running_engine
+  # Re-bind the same team to a different host without updating the refusal
+  # record -- the engine would write a fresh one (or none) against the NEW
+  # server on its very next cycle, but status must not say "full" about a
+  # server this team no longer asks.
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "SELECT json_set('$escaped', '\$.remote_binding.endpoint', 'https://sync.other.test');")"
+  printf '%s\n' "$updated" > "$cfg"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -q 'storage is full' <<<"$output"
+  refute grep -q 'refused: the server answered 413' <<<"$output"
+}
+
+@test "status: over_capacity is not shown once the team rebinds to a new server instance at the SAME host -- the host check alone would miss this" {
+  write_storage_full
+  write_running_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "SELECT json_set('$escaped', '\$.remote_binding.server_instance_id', '018f0000-0000-7000-8000-000000000099');")"
+  printf '%s\n' "$updated" > "$cfg"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -q 'storage is full' <<<"$output"
+}
+
+@test "status: over_capacity with no detail still says storage is full" {
+  write_storage_full ""
+  write_running_engine
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'storage is full$'
 }
 
 @test "status: a 429 says rate limited and when the engine asks again, not that the server refused" {

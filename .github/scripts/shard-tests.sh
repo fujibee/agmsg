@@ -4,6 +4,8 @@
 # files belonging to one of them (one path per line).
 #
 #   .github/scripts/shard-tests.sh <index> <total> [tests-dir]
+#   SHARD_TESTS_OVERHEAD_SHARD=5 SHARD_TESTS_OVERHEAD_SECONDS=79 reserves
+#   the macOS storage contract's extra time before balancing the bats files.
 #
 # The partition is computed from the tree itself, not from a list someone has
 # to remember to update. That is the point: with a hand-maintained matrix, a
@@ -181,6 +183,19 @@ while [ "$i" -lt "$total" ]; do
   load[i]=0
   i=$((i + 1))
 done
+
+# The macOS storage contract rides on one bats job. Reserve its extra wall
+# time before assigning files, so that job gets less bats work. Linux leaves
+# the reservation unset. It changes balance, never coverage or the fixed pins.
+overhead_shard="${SHARD_TESTS_OVERHEAD_SHARD:-0}"
+overhead_seconds="${SHARD_TESTS_OVERHEAD_SECONDS:-0}"
+for number in "$overhead_shard" "$overhead_seconds"; do
+  case "$number" in ''|*[!0-9]*) usage ;; esac
+done
+[ "$overhead_shard" -le "$total" ] || usage
+if [ "$overhead_shard" -gt 0 ]; then
+  load[$((overhead_shard - 1))]="$overhead_seconds"
+fi
 
 pinned_paths=" "
 slot=0

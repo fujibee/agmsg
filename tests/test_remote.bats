@@ -16,6 +16,10 @@ setup() {
   MOCK_TEAM_CIPHER_PROFILE=age-v1
   MOCK_CONNECT_STATUS=""
   export MOCK_CONNECT_STATUS
+  MOCK_CONNECT_MESSAGE=""
+  export MOCK_CONNECT_MESSAGE
+  MOCK_CONNECT_CODE=""
+  export MOCK_CONNECT_CODE
   MOCK_PULL_MIN_AVAILABLE_SEQ=""
   export PEER_SKILL_DIR=""
   # Some cases deliberately remove python3 from PATH to verify the control-plane
@@ -33,6 +37,8 @@ setup() {
   MOCK_CONNECT_NO_AGE="${MOCK_CONNECT_NO_AGE:-}" \
   MOCK_CONNECT_TEAM_NAME="${MOCK_CONNECT_TEAM_NAME:-}" \
   MOCK_CONNECT_STATUS="${MOCK_CONNECT_STATUS:-}" \
+  MOCK_CONNECT_MESSAGE="${MOCK_CONNECT_MESSAGE:-}" \
+  MOCK_CONNECT_CODE="${MOCK_CONNECT_CODE:-}" \
   MOCK_TEAM_CIPHER_PROFILE="${MOCK_TEAM_CIPHER_PROFILE-age-v1}" \
   MOCK_TEAM_FEATURES="${MOCK_TEAM_FEATURES:-}" \
   MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="${MOCK_ROSTER_SNAPSHOT_WRITE_STATUS:-}" \
@@ -363,6 +369,73 @@ skip_if_no_age() {
   [ "$status" -ne 0 ]
   refute grep -qF 'must be https://' <<<"$output"
   grep -qF 'agmsg: connect failed' <<<"$output"
+}
+
+@test "connect: a 403 carrying the server's own sentence (over_teams_cap) shows it, not just the bare status" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="Free allows one team; upgrade to connect a second one."
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'agmsg: Free allows one team; upgrade to connect a second one.' <<<"$output"
+  grep -qF 'agmsg: connect failed' <<<"$output"
+  # Nothing half-connected: the refused connect never wrote a binding.
+  [ -z "$(_binding_field testteam remote_team_id)" ] || [ "$(_binding_field testteam remote_team_id)" = "null" ]
+}
+
+@test "connect: a 403 with no server sentence shows only the bare status, as today" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'agmsg: connect failed' <<<"$output"
+  refute grep -qF 'upgrade' <<<"$output"
+}
+
+@test "connect: the server's sentence is cut at 400 characters, never mid-word" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="$(python3 -c 'print("word " * 100)')"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  local shown
+  shown="$(grep -oE 'agmsg: (word ){1,}word?' <<<"$output" | head -1)"
+  [ -n "$shown" ]
+  [ "${#shown}" -le 407 ] # "agmsg: " prefix (7) + 400
+  [[ "$shown" != *"wor agmsg"* ]] # never cut a word in half
+}
+
+# A real ESC or C1 byte cannot be pinned through the full connect round trip:
+# _remote_json_field's sqlite3 extraction (shared by every reader of a server
+# body, not something this change touches) already rewrites a raw control
+# byte as a literal two-character "^X" caret notation before anything sees
+# it, in its own list-mode output -- a separate, pre-existing issue, not
+# refusalDetail's or this test's to fix. What DOES survive that extraction
+# intact, and so is pinned here, is a multi-byte sequence: U+2028 (the one
+# refusalDetail strips that the old bash tr never touched at all), plus
+# quotes and a backslash kept as ordinary text.
+@test "connect: the server's sentence strips U+2028 and keeps quotes/backslash as text -- the same rule refusalDetail uses, not a looser bash copy" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="$(python3 -c 'print("free plan\u2028 limit reached \"quoted\" and a \\backslash\\")')"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'agmsg: free plan limit reached "quoted" and a \backslash\' <<<"$output"
+  refute grep -qP '\xe2\x80\xa8' <<<"$output"
+}
+
+@test "connect: a sentence of exactly 400 characters is shown whole, not cut one short" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="$(python3 -c 'print("a" * 400)')"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF "agmsg: $(python3 -c 'print("a" * 400)')" <<<"$output"
 }
 
 # --- #143: a connect that already registered must not dead-end -------------
@@ -4916,6 +4989,36 @@ pushed_with() {
   # Nothing is left behind: no lock file, no engine.
   [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote fetch: a real 413 over_capacity from the server records the refusal (not a hand-written record) and the next round clears it" {
+  fetch_team
+  # Arms the next 3 POST /v1/messages (no restart, no re-registration: the
+  # same live server, so this is the real client round trip against a real
+  # refusal, not a fixture that hand-writes the client's own refusal file).
+  curl -sS "$ENDPOINT/_test/push-fail-next?count=3&status=413&code=over_capacity&message=$(
+    node -e 'process.stdout.write(encodeURIComponent("Free allows 100 messages; delete some or upgrade."))'
+  )" >/dev/null
+  # send.sh's OWN bounded round trip (a fetch-mode team never waits on an
+  # engine) is what hits the refusal here, not a separate `fetch` call --
+  # the same real `once` path send/inbox already run in the ordinary case.
+  run bash "$SCRIPTS/send.sh" testteam alice bob "queued before the fetch" --force
+  [ "$status" -eq 0 ]
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
+  local refusal="$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+  [ -f "$refusal" ]
+  grep -qF '"code":"over_capacity"' "$refusal"
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' "$refusal"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "another message, still queued"
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
+  # Space frees: 3 refusals were armed and the send/send/inbox rounds above
+  # spent all 3 (each is its own real round trip on a fetch-mode team), so
+  # this 4th round is the one that lands.
+  run bash "$SCRIPTS/send.sh" testteam alice bob "sent normally now" --json
+  grep -qF '"on_server":true' <<<"$output"
+  [ ! -f "$refusal" ]
 }
 
 @test "remote fetch: on a server that lists roster-snapshot the round trip checks the snapshot and says nothing when it is current" {
