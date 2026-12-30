@@ -693,7 +693,7 @@ class Handler(BaseHTTPRequestHandler):
         # Python requires the declaration to precede the first mention anywhere
         # in the function — including the read in the /v1/health branch below.
         global HEALTH_TEAM_ID, CONNECT_SERVER_ID, DROP_NEXT_CONNECT, FAIL_NEXT, LAST_CLIENT_VERSION
-        global DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY, DATA_STATUS_TOKENS
+        global SYNC_HEALTH_FAIL_FIRST, DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY, DATA_STATUS_TOKENS
         bearer = self.headers.get("Authorization", "")
         if DATA_STATUS and (self.via_capability or bearer.startswith("Bearer ")) and (
                 DATA_STATUS_TOKENS is None or bearer[len("Bearer "):] in DATA_STATUS_TOKENS):
@@ -931,6 +931,12 @@ class Handler(BaseHTTPRequestHandler):
             global RESPONSE_DELAY
             RESPONSE_DELAY = float(self.path.partition("?value=")[2] or 0)
             self._send_json(200, {"delay": RESPONSE_DELAY})
+            return
+        if self.path.startswith("/_test/sync-health-fail"):
+            # The next n health answers to the sync engine fail (503); the shell's own probes are not touched.
+            n = int(self.path.partition("count=")[2] or 1)
+            SYNC_HEALTH_FAIL_FIRST = ESCROW.get("sync_health_gets", 0) + n
+            self._send_json(200, {"ok": True})
             return
         if self.path.startswith("/_test/features"):
             FEATURES = [f for f in self.path.partition("?value=")[2].split(",") if f]

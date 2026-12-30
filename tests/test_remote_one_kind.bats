@@ -692,13 +692,37 @@ unfinished_connect_record() {
   lacks "$output" "AGE-SECRET-KEY"
 }
 
-@test "readable body: after a key change, the next publication to a server that lists the name sends no readable body" {
+@test "readable body: an account with no key and a health the engine cannot read builds none, with text 2, and the same command can be run again" {
   skip_if_no_age
   connected_to_escrow_server
+  unfinished_connect_record
+  # The account read answers (no key); only the engine's health read fails, once.
+  curl -sS "$ENDPOINT/_test/sync-health-fail?count=1" >/dev/null
+  run bash "$SCRIPTS/remote-sync.sh" escrow-epoch-body --team testteam --epoch 1 --team-id "$RID"
+  [ "$status" -ne 0 ]
+  has "$output" "Could not check with the server how team 'testteam' keeps its key, so none of its keys were sent. Run the same command again."
+  lacks "$output" '"identity"'
+  # the same command, run again, reads the health and (a server that does not list the name) builds today's body
+  run bash "$SCRIPTS/remote-sync.sh" escrow-epoch-body --team testteam --epoch 1 --team-id "$RID"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r 'has("identity")')" = true ]
+}
+
+@test "readable body: after a key change a connect on record publishes the new epoch to a server that lists the name, and no readable body arrives" {
+  skip_if_no_age
+  connected_to_escrow_server
+  unfinished_connect_record
   curl -sS "$ENDPOINT/_test/features?value=$LISTING_ESCROW_FEATURES" >/dev/null
-  local before; before="$(readable_posts)"
+  local before_posts before_readable
+  before_posts="$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')"
+  before_readable="$(readable_posts)"
   bash "$SCRIPTS/key.sh" rotate testteam >/dev/null 2>&1
   bash "$SCRIPTS/remote-sync.sh" once --team testteam >/dev/null 2>&1 || true
   stop_engine testteam
-  [ "$(readable_posts)" = "$before" ]
+  [ "$(bash "$SCRIPTS/remote-sync.sh" check-epoch-keys --team testteam | jq -r '.epochs')" = 2 ]
+  run bash "$SCRIPTS/remote-sync.sh" escrow-epoch-body --team testteam --epoch 2 --team-id "$RID"
+  [ "$status" -ne 0 ]
+  has "$output" "Your account has no key yet, so no key of team 'testteam' was sent."
+  [ "$(readable_posts)" = "$before_readable" ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_posts')" = "$before_posts" ]
 }
