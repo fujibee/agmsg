@@ -227,9 +227,10 @@ acquire() {  # runs the acquire in its own shell, with a short spin budget
   run env LOCKLIB="$LOCKLIB" TEAM_DIR="$TEAM_DIR" bash -c '
     . "$LOCKLIB"
     agmsg_lock_acquire "$TEAM_DIR" || exit 1
-    rm -f "$TEAM_DIR/.config.lock.holder" "$TEAM_DIR/.config.lock/.owner"; rmdir "$TEAM_DIR/.config.lock"
-    # a REAL successor: its own directory with its own marker and copy
-    mkdir "$TEAM_DIR/.config.lock"
+    rm -f "$TEAM_DIR/.config.lock.holder" "$TEAM_DIR/.config.lock/.owner" || exit 11
+    # the directory really is gone, and a REAL successor made its own, with its own marker and copy
+    rmdir "$TEAM_DIR/.config.lock" || exit 12
+    mkdir "$TEAM_DIR/.config.lock" || exit 13
     printf "token successor-owns-this\n" > "$TEAM_DIR/.config.lock/.owner"
     printf "token successor-owns-this\n" > "$TEAM_DIR/.config.lock.holder"
     agmsg_lock_release
