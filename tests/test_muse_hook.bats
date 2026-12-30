@@ -47,6 +47,58 @@ teardown() { teardown_test_env; }
   [ "$output" = 'HATCH_HOOK_RESULT:{"decision":"silent"}' ]
 }
 
+@test "muse-hook: successful helper warnings stay on stderr without changing members or counts" {
+  bats_require_minimum_version 1.5.0
+  bash "$SCRIPTS/muse-hook.sh" install
+  cat > "$SCRIPTS/muse-hook.sh" <<'EOF'
+#!/usr/bin/env bash
+echo 'member warning' >&2
+printf 'muse1\n'
+EOF
+  cat > "$SCRIPTS/unread-count.sh" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = testteam ] && [ "$2" = muse1 ] || exit 9
+echo 'count warning' >&2
+printf '%s\n' "$HOOK_TEST_COUNT"
+EOF
+  HOOK_TEST_COUNT=1 run --separate-stderr bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"1 unread agmsg message(s) for muse1@testteam"}' ]
+  [ "$stderr" = $'member warning\ncount warning' ]
+  HOOK_TEST_COUNT=0 run --separate-stderr bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'HATCH_HOOK_RESULT:{"decision":"silent"}' ]
+  [ "$stderr" = $'member warning\ncount warning' ]
+}
+
+@test "muse-hook: failed member reads keep their stderr and produce no result" {
+  bats_require_minimum_version 1.5.0
+  bash "$SCRIPTS/muse-hook.sh" install
+  cat > "$SCRIPTS/muse-hook.sh" <<'EOF'
+#!/usr/bin/env bash
+echo 'member read failed' >&2
+exit 7
+EOF
+  run --separate-stderr bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$status" -ne 0 ]
+  [ -z "$output" ]
+  case "$stderr" in *'member read failed'*'could not read unread counts:'*'members:testteam'*) ;; *) return 1 ;; esac
+}
+
+@test "muse-hook: failed count reads keep their stderr and produce no result" {
+  bats_require_minimum_version 1.5.0
+  bash "$SCRIPTS/muse-hook.sh" install
+  cat > "$SCRIPTS/unread-count.sh" <<'EOF'
+#!/usr/bin/env bash
+echo 'count read failed' >&2
+exit 7
+EOF
+  run --separate-stderr bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$status" -ne 0 ]
+  [ -z "$output" ]
+  case "$stderr" in *'count read failed'*'could not read unread counts:'*'unread:muse1@testteam'*) ;; *) return 1 ;; esac
+}
+
 @test "muse-hook: a file that is not agmsg's is never overwritten or removed" {
   mkdir -p "$AGMSG_MUSE_HOOKS_DIR/scripts"
   echo "mine" > "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
