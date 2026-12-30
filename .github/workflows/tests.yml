@@ -1011,7 +1011,7 @@ jobs:
   # Keep the required check name stable even if the shard count changes.
   bats:
     name: bats
-    needs: [changes, bats-shard]
+    needs: [changes, bats-shard, node-unit]
     if: ${{ !cancelled() && github.event.action != 'closed' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1077,6 +1077,18 @@ jobs:
               ;;
             *) echo "::error::the bats shards did not all pass (result: $RESULT)"; exit 1 ;;
           esac
+
+      - name: Check Node test results
+        env:
+          RESULT: ${{ needs.node-unit.result }}
+          GUIDES_ONLY: ${{ needs.changes.outputs.guides_only }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          set -euo pipefail
+          if [ "$RESULT" = success ]; then exit 0; fi
+          if [ "$RESULT" = skipped ] && [ "$GUIDES_ONLY" = true ] && [ "$CHANGES_RESULT" = success ]; then exit 0; fi
+          echo "::error::Node tests did not pass (result: $RESULT)"
+          exit 1
 
       - name: Guides-only change — no suite to report on
         if: needs.changes.outputs.guides_only == 'true' && needs.changes.result == 'success'
@@ -1148,6 +1160,57 @@ jobs:
           else
             printf '%s\n' "## bats: suite ran" "" "$count test files ran on $ran, and every shard that ran passed." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  # Run the complete glob independently of the Bats wrappers. Duplicated
+  # execution is intentional: new files cannot fall through an owner list.
+  node-unit:
+    name: Node tests
+    needs: changes
+    if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          node-version: 22
+
+      - name: Docs-only change — skipping Node execution
+        if: needs.changes.outputs.docs_only == 'true'
+        run: echo "Documentation-only diff; the Node tests did not run."
+
+      - uses: actions/setup-go@v5
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          go-version: '1.25.x'
+
+      - name: Ensure SQLite and jq are available
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          sqlite3 --version >/dev/null 2>&1 && jq --version >/dev/null 2>&1 || {
+            sudo apt-get update
+            sudo apt-get install -y sqlite3 jq
+          }
+
+      - name: Install pinned age implementation
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          go install filippo.io/age/cmd/age@v1.3.1
+          go install filippo.io/age/cmd/age-keygen@v1.3.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run all top-level Node tests
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(tests/*.test.mjs)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::tests/*.test.mjs matched no files"
+            exit 1
+          fi
+          node --test --test-concurrency=2 "${files[@]}"
 
   # The age-v1 vectors are shared normative fixtures. Exercise them with the
   # pinned standard age implementation instead of accepting only mock crypto
@@ -1864,7 +1927,7 @@ jobs:
   # runs report on themselves as before.
   notify-daily-red:
     name: daily full run result
-    needs: [changes, bats-shard, bats, age-v1-contract, storage-jsonl, bats-windows, app-check, server-check, app-test-windows, enforced-assertions, errexit-status-reads, unguarded-env-reads, private-names]
+    needs: [changes, bats-shard, bats, node-unit, age-v1-contract, storage-jsonl, bats-windows, app-check, server-check, app-test-windows, enforced-assertions, errexit-status-reads, unguarded-env-reads, private-names]
     if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

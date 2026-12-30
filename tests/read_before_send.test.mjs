@@ -85,6 +85,7 @@ async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", 
       throw new Error("unexpected request " + path);
     },
     driverCall: async (op, _cfg, input, extra) => {
+      if (op === "capabilities") return [{ type: "sync_driver_capabilities", capabilities: [] }];
       if (op === "prepare") {
         prepared++;
         return [{ type: "sync_state", driver_generation: "g", transport_cursor: String(cursor),

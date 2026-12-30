@@ -1,5 +1,51 @@
 #!/usr/bin/env bats
 
+node_job_script() {
+  awk '
+    /^      - name: Run all top-level Node tests$/ { step = 1; next }
+    step && /^        run: \|$/ { body = 1; next }
+    body && /^          / { sub(/^          /, ""); print; next }
+    body { exit }
+  ' "$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
+}
+
+@test "Node CI rejects an empty glob instead of reporting a passing empty suite" {
+  local tree="$BATS_TEST_TMPDIR/empty" script="$BATS_TEST_TMPDIR/node-job.sh"
+  mkdir -p "$tree/tests"
+  node_job_script > "$script"
+  [ -s "$script" ]
+  cd "$tree"
+  run bash "$script"
+  [ "$status" -eq 1 ]
+  grep -Fq 'tests/*.test.mjs matched no files' <<<"$output"
+}
+
+@test "Node CI runs a new file through the glob and keeps the required summary wired" {
+  local tree="$BATS_TEST_TMPDIR/tree" script="$BATS_TEST_TMPDIR/node-job.sh" node_bin="$BATS_TEST_TMPDIR/bin"
+  mkdir -p "$tree/tests" "$node_bin"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@"\n' > "$node_bin/node"
+  chmod +x "$node_bin/node"
+  touch "$tree/tests/first.test.mjs"
+  node_job_script > "$script"
+  [ -s "$script" ]
+  cd "$tree"
+  PATH="$node_bin:$PATH" run bash "$script"
+  [ "$status" -eq 0 ]
+  grep -Fxq -- '--test-concurrency=2' <<<"$output"
+  grep -Fxq tests/first.test.mjs <<<"$output"
+  touch "$tree/tests/new.test.mjs"
+  PATH="$node_bin:$PATH" run bash "$script"
+  [ "$status" -eq 0 ]
+  grep -Fxq tests/new.test.mjs <<<"$output"
+  local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
+  grep -Fq 'needs: [changes, bats-shard, node-unit]' "$workflow"
+  grep -Fq 'RESULT: ${{ needs.node-unit.result }}' "$workflow"
+  local job
+  job="$(sed -n '/^  node-unit:/,/^  # The age-v1 vectors/p' "$workflow")"
+  grep -Fq "if: needs.changes.outputs.docs_only != 'true'" <<<"$job"
+  if grep -Fq 'sync_changed' <<<"$job"; then return 1; fi
+}
+
 @test "remote CI watches the data plane and its sync contracts" {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
 
@@ -160,14 +206,14 @@
   # that the old, unguarded form is gone everywhere -- a partial fix (some
   # jobs updated, one missed) would otherwise still pass a "present somewhere"
   # check.
-  # Eight heavy jobs carry the guard: six also skip on a guides-only diff
+  # Nine heavy jobs carry the guard: seven also skip on a guides-only diff
   # (.github/scripts/guides-only.sh), two never do (the required reporters).
   run bash -c "grep -c 'if: \${{ !cancelled() && github.event.action != .closed. }}' '$workflow'"
   [ "$status" -eq 0 ]
   [ "$output" -eq 2 ]
   run bash -c "grep -c 'if: \${{ !cancelled() && github.event.action != .closed. && (needs.changes.result != .success. || needs.changes.outputs.guides_only != .true.) }}' '$workflow'"
   [ "$status" -eq 0 ]
-  [ "$output" -eq 6 ]
+  [ "$output" -eq 7 ]
   # grep -c exits 1 on a zero count, which is the expected/wanted outcome
   # here, so only $output (not $status) is asserted on this one.
   run bash -c "grep -c 'if: \${{ !cancelled() }}\$' '$workflow'"
