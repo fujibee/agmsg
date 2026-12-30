@@ -15,6 +15,9 @@
 # skip interval p75 from 68 cases). These are estimates, not macOS passes.
 # Round estimates up; zero-second measured rows use 1 s for planning.
 # Filtered retries and reused/skipped files never become zero-cost weights.
+# Rows added from Linux-only run 52779445059, head 8cd43149: lock_stale
+# measured 56 s (40 passes), storage_full_notice 26 s (20 passes). Apply the
+# same 1.6552149763 ratio and round up: 93 s and 44 s, both macOS estimates.
 # No test files are excluded. Estimated rows:
 #   test_agent_ready.bats
 #   test_agmsgd_duet_backup.bats
@@ -30,6 +33,7 @@
 #   test_history_before_driver.bats
 #   test_host_identify.bats
 #   test_host_setup.bats
+#   test_lock_stale.bats
 #   test_message_address.bats
 #   test_muse_hook.bats
 #   test_muse_life_support.bats
@@ -48,6 +52,7 @@
 #   test_send_json.bats
 #   test_sqlite_readonly.bats
 #   test_sqlite_sync_schema_rev.bats
+#   test_storage_full_notice.bats
 #   test_sync_read_ranges.bats
 #   test_team_list_counts.bats
 #   test_terminal_claude_code_remote.bats
@@ -172,6 +177,7 @@ test_legacy_mirror.bats	9
 test_local_quoting.bats	2
 test_local_team_ids.bats	16
 test_locator.bats	5
+test_lock_stale.bats	93
 test_message_address.bats	2
 test_messaging.bats	54
 test_migrate_team_store.bats	109
@@ -258,6 +264,7 @@ test_sqlite_sync_schema_rev.bats	7
 test_state_root.bats	593
 test_storage.bats	36
 test_storage_contract.bats	52
+test_storage_full_notice.bats	44
 test_sweep_enumeration.bats	12
 test_sync_autostart.bats	44
 test_sync_cipher.bats	8
