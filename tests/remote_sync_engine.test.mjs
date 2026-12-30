@@ -45,6 +45,7 @@ import {
   storageDriverExitGraceMs,
   exportAgeHandoff,
   exportAgeSnapshot,
+  heldAgeState,
   isRetryable,
   initialAgeSnapshot,
   isRefusal,
@@ -235,6 +236,18 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     ].join("\n"));
     await writeFile(join(keyDir, `${oldKeyId}.key`), `${identity}\n`, { mode: 0o600 });
     await writeFile(join(keyDir, `${newKeyId}.key`), `${identity}\n`, { mode: 0o600 });
+    // A pull has the imported key files before configure persists the chain.
+    const importing = JSON.parse(await readFile(join(teamDir, "config.json"), "utf8"));
+    importing.remote_key.current = importing.remote_key.epochs[0];
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(importing), authorityFileOptions);
+    assert.deepEqual(await heldAgeState("demo"), {
+      epoch: 2, snapshot_sha256: null, source: "keys",
+    });
+    await unlink(join(keyDir, `${newKeyId}.key`));
+    assert.equal((await heldAgeState("demo")).epoch, 1);
+    await writeFile(join(keyDir, `${newKeyId}.key`), `${identity}\n`, { mode: 0o600 });
+    importing.remote_key.current = localEpoch;
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(importing), authorityFileOptions);
     const snapshot = nextLocalAgeSnapshot(rotationConfig, teamConfig, rotation);
     assert.equal(snapshot.epoch_revision, "1");
     assert.equal(snapshot.writer_generation, "1");
@@ -252,11 +265,30 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     assert.equal(stored.age_v1.epoch_snapshots.length, 2);
     assert.equal(stored.age_v1.epoch_snapshots.at(-1).epoch_revision, "1");
     assert.equal(stored.age_v1.checkpoint.snapshot_sha256, ageSnapshotDigest(snapshot));
+    assert.deepEqual(await heldAgeState("demo"), {
+      epoch: 2, snapshot_sha256: ageSnapshotDigest(snapshot), source: "chain",
+    });
     const exportedPath = join(root, "exported-age-snapshot.json");
     await exportAgeSnapshot({ team: "demo", out: exportedPath });
     const exported = JSON.parse(await readFile(exportedPath, "utf8"));
     assert.equal(exported.epoch_revision, "1");
     assert.equal(exported.history.length, 2);
+    const stagedTeamConfig = JSON.parse(await readFile(join(teamDir, "config.json"), "utf8"));
+    stagedTeamConfig.remote_key.epochs.push(laterEpoch);
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(stagedTeamConfig), authorityFileOptions);
+    // A staged or announced rotation must be stated without exporting its unconfirmed identity.
+    await writeFile(join(teamDir, "roster.jsonl"), JSON.stringify({ type: "key_rotated", epoch: "2" }) + "\n", { flag: "a" });
+    const warnings = [];
+    const stderrWrite = process.stderr.write;
+    const pendingHandoffPath = join(root, "pending-age-handoff.json");
+    try {
+      process.stderr.write = chunk => { warnings.push(String(chunk)); return true; };
+      await exportAgeHandoff({ team: "demo", out: pendingHandoffPath });
+    } finally { process.stderr.write = stderrWrite; }
+    assert.match(warnings.join(""), /key change.*not finished.*older keys only/su);
+    const pendingHandoff = JSON.parse(await readFile(pendingHandoffPath, "utf8"));
+    assert.deepEqual(pendingHandoff.snapshots, stored.age_v1.epoch_snapshots);
+    assert.deepEqual(pendingHandoff.identities.map(entry => entry.key_id), [oldKeyId, newKeyId]);
     const handoffPath = join(root, "age-handoff.json");
     await exportAgeHandoff({ team: "demo", out: handoffPath });
     const handoff = JSON.parse(await readFile(handoffPath, "utf8"));

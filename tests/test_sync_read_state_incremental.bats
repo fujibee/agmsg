@@ -616,7 +616,8 @@ SELECT count(*) FROM read_held;
   local db
   db=$(agmsg_db_path demo)
   _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
-  # the exact table the landed build created: no roster column, and a row written under its algorithm tag
+  # the exact table the landed build created: no roster column, and a row written under its algorithm
+  # tag; that build stamped no sync schema revision
   sqlite3 "$db" "DROP TABLE sync_read_mark;
     CREATE TABLE sync_read_mark (
       local_team TEXT NOT NULL, server_instance_id TEXT NOT NULL, remote_team_id TEXT NOT NULL,
@@ -626,7 +627,8 @@ SELECT count(*) FROM read_held;
       PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation));
     DROP TABLE sync_read_pin;
     INSERT INTO sync_read_mark SELECT '"demo"','$SERVER_ID','$TEAM_ID',1,
-      (SELECT generation FROM sync_store_metadata),'read-v2',0,0,'x','x',5;"
+      (SELECT generation FROM sync_store_metadata),'read-v2',0,0,'x','x',5;
+    DELETE FROM storage_metadata WHERE key='sync_schema_rev';"
   local out
   out=$(_context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 | _records)
   [ "$(printf '%s\n' "$out" | _frontier "$M_BOB")" = 1 ]
@@ -704,7 +706,8 @@ _old_members_table() {
       agent TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
       remote_server_seq TEXT NOT NULL DEFAULT '0', min_available_seq TEXT NOT NULL DEFAULT '0',
       PRIMARY KEY(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,member_id),
-      UNIQUE(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,agent));"
+      UNIQUE(local_team,server_instance_id,remote_team_id,protocol_version,driver_generation,agent));
+    DELETE FROM storage_metadata WHERE key='sync_schema_rev';"
 }
 
 # A sqlite3 stand-in on PATH for the ALTER races: a call whose SQL adds <column> does what another
