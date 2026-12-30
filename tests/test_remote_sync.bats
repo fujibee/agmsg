@@ -475,7 +475,7 @@ prepare_push() {
   [ "$status" -eq 1 ]
   [ -z "$output" ]
 
-  local corrupt_dir="$BATS_TEST_TMPDIR/corrupt-store/teams/corruptteam"
+  local corrupt_dir="$BATS_TEST_TMPDIR/corrupt-store"
   mkdir -p "$corrupt_dir"
   printf 'not a sqlite database' > "$corrupt_dir/messages.db"
   run bash -c 'source "$1/remote.sh"; AGMSG_STORAGE_PATH="$2" _remote_quarantine_has_malformed corruptteam' \
@@ -2780,4 +2780,12 @@ store_file_stats() {
   count="$(agmsg_sqlite "$db" "SELECT count(*) FROM sync_messages WHERE local_team='demo' AND direction='push';")"
   [ "$count" = 0 ]
   [ "$(printf '%s\n' "$out" | jq -s '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 0 ]
+}
+
+@test "the start check reads the team's own store file: a malformed row in a default-layout store is found" {
+  local d="$BATS_TEST_TMPDIR/default-layout"
+  mkdir -p "$d"
+  sqlite3 "$d/messages.db" "CREATE TABLE sync_quarantine (local_team TEXT, status TEXT); INSERT INTO sync_quarantine VALUES ('demo','malformed');"
+  run bash -c 'source "$1/remote.sh"; AGMSG_STORAGE_PATH="$2" _remote_quarantine_has_malformed demo; echo "rc=$?"' _ "$SCRIPTS" "$d"
+  [ "$output" = "rc=0" ]
 }

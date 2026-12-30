@@ -6452,12 +6452,12 @@ _remote_quarantine_has_malformed() {
     echo "agmsg: local quarantine pre-check does not support storage driver '$driver' for '$team'; $fix_hint" >&2
     return 2
   fi
-  store_path="$(agmsg_storage_dir 2>/dev/null)" || store_path=""
+  # The team's own store file, wherever its partition keeps it (db/messages.db on a default install).
+  store_path="$(agmsg_db_path "$team" 2>/dev/null)" || store_path=""
   if [ -z "$store_path" ]; then
     echo "agmsg: cannot resolve the local store directory for '$team'; $fix_hint" >&2
     return 2
   fi
-  store_path="$store_path/teams/$team/messages.db"
   # Nothing AT ALL there is a fact, not an unreadable one: a team with no
   # local store has no rows of any kind, quarantine included, so "nothing
   # pending" is simply true here, the same as a store whose sync_quarantine
