@@ -331,14 +331,16 @@ test("escrow publish: a failure that stays is never given up; the wait doubles t
   const gaps = calls.slice(1).map((c, i) => c[0] - calls[i][0]);
   assert.ok(gaps.every((g) => g <= 15 * 60_000 + 10_000), "never waits past the cap");
   assert.ok(gaps.at(-1) >= 15 * 60_000, "settled at the cap");
-  assert.equal(pending.length, calls.length, "every failed try refreshes the status record");
-  assert.ok(pending.every((f) => f && typeof f.retry_at === "string"));
+  assert.equal(pending.length, calls.length + 1, "startup clears the old record, then every failed try refreshes it");
+  assert.equal(pending[0], null);
+  assert.ok(pending.slice(1).every((f) => f && typeof f.retry_at === "string"));
 });
 
 test("escrow publish: the status record is removed when the publish lands", async () => {
   const { pending } = await escrowRun([1, 0], { cycles: 40, advanceMs: 10_000 });
   assert.equal(pending.at(-1), null);
-  assert.ok(pending.slice(0, -1).every((f) => f !== null));
+  assert.equal(pending[0], null, "startup clears a predecessor record");
+  assert.ok(pending.slice(1, -1).every((f) => f !== null));
 });
 
 test("escrow publish: an installed newer key counts as done", async () => {
@@ -410,6 +412,23 @@ test("runEscrowSync reports the wait from the retry-after line on stdout", async
   child.emit("close", 1);
   assert.equal(await run, 1);
   assert.equal(report.retryAfterS, 600);
+});
+
+test("only the engine's confirmation carries the conditional-wake marker; key fetch keeps the normal wake", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { runEscrowSync } = await import("../scripts/internal/remote-sync.mjs");
+  for (const fetchNewer of [false, true]) {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    let environment;
+    const pending = runEscrowSync("demo", "/skill/scripts", fetchNewer, (command, args, options) => {
+      environment = options.env;
+      return child;
+    });
+    child.emit("close", 0);
+    assert.equal(await pending, 0);
+    assert.equal(environment.AGMSG_ESCROW_ENGINE_CONFIRMATION, fetchNewer ? "0" : "1");
+  }
 });
 
 test("key import wait: a --fetch that is told to wait 600 s is not asked again for 600 s", async () => {

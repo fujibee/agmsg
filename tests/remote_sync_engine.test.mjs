@@ -45,6 +45,7 @@ import {
   storageDriverExitGraceMs,
   exportAgeHandoff,
   exportAgeSnapshot,
+  heldAgeState,
   isRetryable,
   initialAgeSnapshot,
   isRefusal,
@@ -235,6 +236,18 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     ].join("\n"));
     await writeFile(join(keyDir, `${oldKeyId}.key`), `${identity}\n`, { mode: 0o600 });
     await writeFile(join(keyDir, `${newKeyId}.key`), `${identity}\n`, { mode: 0o600 });
+    // A pull has the imported key files before configure persists the chain.
+    const importing = JSON.parse(await readFile(join(teamDir, "config.json"), "utf8"));
+    importing.remote_key.current = importing.remote_key.epochs[0];
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(importing), authorityFileOptions);
+    assert.deepEqual(await heldAgeState("demo"), {
+      epoch: 2, snapshot_sha256: null, source: "keys",
+    });
+    await unlink(join(keyDir, `${newKeyId}.key`));
+    assert.equal((await heldAgeState("demo")).epoch, 1);
+    await writeFile(join(keyDir, `${newKeyId}.key`), `${identity}\n`, { mode: 0o600 });
+    importing.remote_key.current = localEpoch;
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(importing), authorityFileOptions);
     const snapshot = nextLocalAgeSnapshot(rotationConfig, teamConfig, rotation);
     assert.equal(snapshot.epoch_revision, "1");
     assert.equal(snapshot.writer_generation, "1");
@@ -252,11 +265,30 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     assert.equal(stored.age_v1.epoch_snapshots.length, 2);
     assert.equal(stored.age_v1.epoch_snapshots.at(-1).epoch_revision, "1");
     assert.equal(stored.age_v1.checkpoint.snapshot_sha256, ageSnapshotDigest(snapshot));
+    assert.deepEqual(await heldAgeState("demo"), {
+      epoch: 2, snapshot_sha256: ageSnapshotDigest(snapshot), source: "chain",
+    });
     const exportedPath = join(root, "exported-age-snapshot.json");
     await exportAgeSnapshot({ team: "demo", out: exportedPath });
     const exported = JSON.parse(await readFile(exportedPath, "utf8"));
     assert.equal(exported.epoch_revision, "1");
     assert.equal(exported.history.length, 2);
+    const stagedTeamConfig = JSON.parse(await readFile(join(teamDir, "config.json"), "utf8"));
+    stagedTeamConfig.remote_key.epochs.push(laterEpoch);
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(stagedTeamConfig), authorityFileOptions);
+    // A staged or announced rotation must be stated without exporting its unconfirmed identity.
+    await writeFile(join(teamDir, "roster.jsonl"), JSON.stringify({ type: "key_rotated", epoch: "2" }) + "\n", { flag: "a" });
+    const warnings = [];
+    const stderrWrite = process.stderr.write;
+    const pendingHandoffPath = join(root, "pending-age-handoff.json");
+    try {
+      process.stderr.write = chunk => { warnings.push(String(chunk)); return true; };
+      await exportAgeHandoff({ team: "demo", out: pendingHandoffPath });
+    } finally { process.stderr.write = stderrWrite; }
+    assert.match(warnings.join(""), /key change.*not finished.*older keys only/su);
+    const pendingHandoff = JSON.parse(await readFile(pendingHandoffPath, "utf8"));
+    assert.deepEqual(pendingHandoff.snapshots, stored.age_v1.epoch_snapshots);
+    assert.deepEqual(pendingHandoff.identities.map(entry => entry.key_id), [oldKeyId, newKeyId]);
     const handoffPath = join(root, "age-handoff.json");
     await exportAgeHandoff({ team: "demo", out: handoffPath });
     const handoff = JSON.parse(await readFile(handoffPath, "utf8"));
@@ -268,6 +300,26 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     assert.equal(extracted.snapshot_sha256, ageSnapshotDigest(snapshot));
     assert.equal(extracted.snapshot_paths.length, 2);
     assert.equal(extracted.identities.length, 2);
+    const unchanged = await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths });
+    assert.equal(unchanged.key_material_changed, false);
+    const heldIdentity = stored.age_v1.identity_files[oldKeyId];
+    await rename(heldIdentity, `${heldIdentity}.held`);
+    try {
+      const restored = await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths });
+      assert.equal(restored.key_material_changed, true);
+      await writeFile(heldIdentity, "damaged identity\n", { mode: 0o600 });
+      assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+      const { jsGenerateIdentity } = await import("../scripts/internal/age-lib.mjs");
+      await writeFile(heldIdentity, `${(await jsGenerateIdentity()).identity}\n`, { mode: 0o600 });
+      assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+    } finally {
+      await rm(heldIdentity, { force: true });
+      await rename(`${heldIdentity}.held`, heldIdentity);
+    }
+    const storedPath = join(root, "store", "remote-sync", "demo.json");
+    await writeFile(storedPath, "damaged configuration");
+    assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+    await writeFile(storedPath, JSON.stringify(stored));
     const confirmedStored = structuredClone(stored);
     const rolledBack = structuredClone(confirmedStored);
     rolledBack.age_v1.epoch_snapshots = [initial];
@@ -1145,6 +1197,7 @@ test("unlock snapshot verification is canonical and bound to the pulled team", a
     assert.equal(result.snapshot_sha256, ageSnapshotDigest(snapshot));
     assert.equal(result.key_id, "epoch-initial");
     assert.equal(result.recipient, snapshot.history[0].recipients[0]);
+    assert.equal(result.key_material_changed, true);
     await writeFile(path, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
     await assert.rejects(verifyAgeSnapshot({
       team: "demo",
@@ -1161,6 +1214,7 @@ test("unlock snapshot verification is canonical and bound to the pulled team", a
       "age-snapshot": [path, nextPath] });
     assert.equal(rotated.epoch_revision, "1");
     assert.equal(rotated.snapshot_sha256, ageSnapshotDigest(next));
+    assert.equal(rotated.key_material_changed, true);
     await assert.rejects(verifyAgeSnapshot({ team: "demo",
       "age-snapshot": [nextPath, path] }), /missing revision/u);
   });
@@ -6167,6 +6221,7 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
   const serverId = "018f3f7e-0000-7000-8000-000000000002";
   const originalWrite = process.stderr.write;
   let warned = "";
+  const events = [];
   process.stderr.write = (chunk) => { warned += chunk; return true; };
   try {
     const result = await pullBootstrap(
@@ -6183,7 +6238,7 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
         },
         rosterDriverCall: async () => { throw new Error("must not seed when the read failed"); },
         driverCall: async () => [{ type: "sync_apply_result" }],
-        eventCall: async () => {},
+        eventCall: async (name, fields) => { events.push([name, fields]); },
       },
     );
     assert.equal(result.imported, 0);
@@ -6192,6 +6247,54 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
   }
   assert.match(warned, /roster snapshot could not be read or verified/u);
   assert.match(warned, /full roster history is still on the server/u);
+  // The log keeps its record too, and makes no claim about a key: the field is left out.
+  const unread = events.find(([name]) => name === "pull.bootstrap.roster_snapshot_unread");
+  assert.ok(unread, "the unreadable snapshot is recorded in the log");
+  assert.equal("key_here" in unread[1], false);
+  assert.equal(unread[1].reason, "HTTP 503 unavailable");
+  assert.equal(unread[1].replaying_history, true);
+});
+
+test("pull bootstrap prints nothing about the roster snapshot when this computer simply has no key yet, and still records it and replays the history", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  // A sealed snapshot this install has no identity for: openAge reports `pending_key` with
+  // "age identity is not installed" before it touches the ciphertext. The key arrives with the
+  // approval this pull is about to ask for, so this is the ordinary first pull, not a fault.
+  const envelope = { v: 1, cipher: "age-v1", key_id: "team-key-1", blob: "unused" };
+  const blob = Buffer.from(JSON.stringify(envelope), "utf8").toString("base64");
+  const originalWrite = process.stderr.write;
+  let written = "";
+  const events = [];
+  process.stderr.write = (chunk) => { written += chunk; return true; };
+  let result;
+  try {
+    result = await pullBootstrap(
+      { team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+        publicSnapshotCall: async () => ({
+          server_instance_id: serverId, team_id: teamId, team_name: "source",
+          min_available_seq: "0", features: ["roster-snapshot"],
+        }),
+        requestPublicCall: async (_config, path) => {
+          if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+          return { messages: [], next_after: "0", has_more: false };
+        },
+        rosterDriverCall: async () => { throw new Error("the roster must not be written without the key"); },
+        driverCall: async () => [{ type: "sync_apply_result" }],
+        eventCall: async (name, fields) => { events.push([name, fields]); },
+      },
+    );
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.equal(result.imported, 0);
+  assert.doesNotMatch(written, /roster snapshot/u);
+  assert.doesNotMatch(written, /age identity/u);
+  const unread = events.find(([name]) => name === "pull.bootstrap.roster_snapshot_unread");
+  assert.ok(unread, "the log keeps its record");
+  assert.equal(unread[1].key_here, false);
+  assert.equal(unread[1].reason, "age identity is not installed");
+  assert.equal(unread[1].replaying_history, true);
 });
 
 test("pull bootstrap stops, not warns, when min_available_seq is 1 -- the row at sequence 1 is already gone, not merely a floor", async () => {

@@ -2485,7 +2485,7 @@ _keyfile_path() { printf '%s' "$BATS_TEST_TMPDIR/keys/agmsg-keys.json"; }
   [ "$status" -eq 0 ]
   stop_engine
   before="$(cat "$AGMSG_KEY_FILE")"
-  mtime_before="$(stat -f %m "$AGMSG_KEY_FILE" 2>/dev/null || stat -c %Y "$AGMSG_KEY_FILE")"
+  mtime_before="$(stat -c %Y "$AGMSG_KEY_FILE" 2>/dev/null || stat -f %m "$AGMSG_KEY_FILE")"
   sleep 1
   run bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b
   out="$output"
@@ -2494,7 +2494,7 @@ _keyfile_path() { printf '%s' "$BATS_TEST_TMPDIR/keys/agmsg-keys.json"; }
   run bash "$SCRIPTS/inbox.sh" testteam bob
   out="$out$output"
   [ "$(cat "$AGMSG_KEY_FILE")" = "$before" ]
-  [ "$(stat -f %m "$AGMSG_KEY_FILE" 2>/dev/null || stat -c %Y "$AGMSG_KEY_FILE")" = "$mtime_before" ]
+  [ "$(stat -c %Y "$AGMSG_KEY_FILE" 2>/dev/null || stat -f %m "$AGMSG_KEY_FILE")" = "$mtime_before" ]
   lacks "$out" "$(jq -r '.device.age_secret' "$AGMSG_KEY_FILE")"
   lacks "$out" "PRIVATE KEY"
 }
@@ -2610,4 +2610,123 @@ _sent_form() { device_state | jq -r '.last_code_body | if has("e2ee_team_ids") t
   AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
   [ "$status" -eq 0 ]
   [ "$(device_state | jq -r '.codes')" = 2 ]
+}
+
+# The by-id pull lines the core prints. Behind agmsg cloud's api/sync split a bare
+# `--endpoint <sync address>` opens its approval at the sync host, which does not serve it, so
+# every line that names the next pull carries the control address too, and each is run here
+# exactly as printed (only the placeholder replaced).
+
+printed_pull_line() { printf '%s\n' "$1" | grep -F -- "remote.sh' pull " | head -1; }
+
+@test "device pull: a server with no name lookup behind the api/sync split prints a by-id line with both addresses, and it runs as printed" {
+  start_two_origin_mock MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=not_found
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$API_ENDPOINT" cloned
+  [ "$status" -ne 0 ]
+  has "$output" "cannot find teams by name"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  has "$line" "$SYNC_ENDPOINT"
+  has "$line" "--device-endpoint"
+  has "$line" "$API_ENDPOINT"
+  [ ! -d "$TEST_SKILL_DIR/teams/cloned" ]
+  line="${line//<team-id>/$PULL_TEAM_ID}"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  [ "$(jq -r '.remote_binding.endpoint // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" = "$SYNC_ENDPOINT" ]
+  [ "$(recorded_device_endpoint cloned)" = "$API_ENDPOINT" ]
+  stop_engine_of cloned
+}
+
+@test "device pull: a server with no name lookup and one address keeps the by-id line as it was, with no second address" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=not_found
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
+  [ "$status" -ne 0 ]
+  has "$output" "cannot find teams by name"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  lacks "$line" "--device-endpoint"
+  line="${line//<team-id>/$PULL_TEAM_ID}"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  stop_engine_of cloned
+}
+
+@test "device pull: a local team of the same name behind the api/sync split prints the free-name route with both addresses, and it runs as printed" {
+  start_two_origin_mock MOCK_TEAM_CIPHER_PROFILE=none
+  bash "$SCRIPTS/join.sh" clash alice claude-code /tmp/project-clash >/dev/null
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$API_ENDPOINT" --team-id "$PULL_TEAM_ID" clash
+  [ "$status" -ne 0 ]
+  has "$output" "Two ways forward"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  has "$line" "$SYNC_ENDPOINT"
+  has "$line" "--device-endpoint"
+  has "$line" "$API_ENDPOINT"
+  # The placeholder is for the reader; a shell would read it as a redirection.
+  line="${line//<a-free-local-name>/clash-free}"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  [ -f "$TEST_SKILL_DIR/teams/clash-free/config.json" ]
+  stop_engine_of clash-free
+}
+
+@test "device pull: a local team of the same name on a single-address server keeps the free-name route with the one address" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  bash "$SCRIPTS/join.sh" clash alice claude-code /tmp/project-clash >/dev/null
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" clash
+  [ "$status" -ne 0 ]
+  has "$output" "Two ways forward"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  lacks "$line" "--device-endpoint"
+  line="${line//<a-free-local-name>/clash-free}"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  stop_engine_of clash-free
+}
+
+@test "device grant-add: a team this machine does not hold, no approved device, a server that takes approvals: the fact, then a pull line that runs as printed" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  run bash "$SCRIPTS/remote.sh" grant-add --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" ghost
+  [ "$status" -ne 0 ]
+  has "$output" "this computer is not approved at that server yet, so nothing was changed."
+  has "$output" "Pull the team on this computer first; the pull asks for the approval:"
+  lacks "$output" "approval address"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  has "$line" "--endpoint"
+  has "$line" "--team-id"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  [ -f "$TEST_SKILL_DIR/teams/ghost/config.json" ]
+  stop_engine_of ghost
+}
+
+@test "device grant-add: a server that does not say it takes approvals gets the fact and the step, with no command and no address" {
+  start_mock
+  run bash "$SCRIPTS/remote.sh" grant-add --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" ghost
+  [ "$status" -ne 0 ]
+  has "$output" "this computer is not approved at that server yet, so nothing was changed."
+  has "$output" "Pull the team on this computer first; the pull asks for the approval."
+  lacks "$output" "approval address"
+  lacks "$output" "pull --endpoint"
+  lacks "$output" "approval:"
+}
+
+@test "device grant-add: an address whose health cannot be read counts as not saying it takes approvals" {
+  run bash "$SCRIPTS/remote.sh" grant-add --endpoint "http://127.0.0.1:9" --team-id "$PULL_TEAM_ID" ghost
+  [ "$status" -ne 0 ]
+  has "$output" "this computer is not approved at that server yet, so nothing was changed."
+  has "$output" "Pull the team on this computer first; the pull asks for the approval."
+  lacks "$output" "pull --endpoint"
 }

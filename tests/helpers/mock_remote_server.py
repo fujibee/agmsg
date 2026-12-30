@@ -334,7 +334,15 @@ REGISTERED_TEAMS = {}
 # grants are org-wide and never set this (every team this device's org owns is
 # already granted).
 PER_TEAM_GRANTS = os.environ.get("MOCK_PER_TEAM_GRANTS") == "1"
+# MOCK_KEYS_REQUIRE_GRANT=1: agmsg cloud's rule for a device with an account key. /v1/keys/bundle
+# answers 404 not_found for a team the device's approval did not NAME (its team_ids at approval);
+# every other route answers as before. An approval that names no team grants none.
+KEYS_REQUIRE_GRANT = os.environ.get("MOCK_KEYS_REQUIRE_GRANT") == "1"
 GRANTED_TEAM_IDS = set()
+# The grants of each device key set. An approval sent with the same keys keeps the device and its
+# grants (the server reuses the row); one sent with new keys is a new device with none of them.
+DEVICE_GRANTS = {}
+KEYS_REFUSAL = {"code": "not_found", "status": 0}
 # Armed by GET /_test/drop-next-connect, consumed by the next /v1/connect:
 # commit the registration, answer nothing. Armed through a route rather than an
 # env var because the registration has to SURVIVE into the retry, and a restart
@@ -808,12 +816,30 @@ class Handler(BaseHTTPRequestHandler):
                 "epoch_count": len(ESCROW["epochs"]),
                 "first_epoch": ESCROW["epochs"][0] if ESCROW["epochs"] else None})
             return
+        if self.path == "/_test/newer-key-then-denied":
+            KEYS_REFUSAL["newer_then_denied_gets"] = 0
+            self._send_json(200, {"ok": True})
+            return
+        if self.path == "/v1/keys/bundle" and "newer_then_denied_gets" in KEYS_REFUSAL:
+            KEYS_REFUSAL["newer_then_denied_gets"] += 1
+            if KEYS_REFUSAL["newer_then_denied_gets"] == 1:
+                self._send_json(200, {"epochs": [1, 2], "snapshot_sha256": "a" * 64})
+            else:
+                self._send_json(404, {"error": {"code": "not_found"}})
+            return
+        if self.path == "/v1/keys/bundle" and KEYS_REFUSAL["status"]:
+            self._send_json(KEYS_REFUSAL["status"], {"error": {"code": "temporary_failure"}})
+            return
         if self.path == "/v1/keys/bundle" and ACCOUNT["bundle_fail"]:
             # the two epoch-count reads of a sync pass; the own-bundle fetch after them fails
             ACCOUNT["bundle_gets"] = ACCOUNT.get("bundle_gets", 0) + 1
-            if ACCOUNT["bundle_gets"] > 2:
+            if ACCOUNT["bundle_gets"] > ACCOUNT.get("bundle_fail_after", 2):
                 self._send_json(500, {"error": {"code": "internal_error"}})
                 return
+        if self.path == "/v1/keys/bundle" and KEYS_REQUIRE_GRANT and self.headers.get("Agmsg-Team-ID", "") not in GRANTED_TEAM_IDS:
+            ESCROW["bundle_refused"] = ESCROW.get("bundle_refused", 0) + 1
+            self._send_json(404, {"error": {"code": KEYS_REFUSAL["code"]}})
+            return
         if self.path == "/v1/keys/bundle":
             ESCROW["bundle_gets"] += 1
             if not ESCROW["device_pubkey"]:
@@ -920,6 +946,35 @@ class Handler(BaseHTTPRequestHandler):
             sync_shared_device()
             DATA_STATUS_TOKENS = set(AUTHZ["tokens"]) if tokens == "current" and value else None
             self._send_json(200, {"status": DATA_STATUS})
+            return
+        if self.path.startswith("/_test/grant?"):
+            GRANTED_TEAM_IDS.update([t for t in self.path.partition("ids=")[2].split(",") if t])
+            DEVICE_GRANTS.setdefault(AUTHZ.get("grants_sign_key", ""), set()).update(GRANTED_TEAM_IDS)
+            sync_shared_device()
+            self._send_json(200, {"granted": sorted(GRANTED_TEAM_IDS)})
+            return
+        if self.path.startswith("/_test/key-bundle-status?"):
+            value = self.path.partition("value=")[2]
+            if value not in ("0", "500", "503"):
+                self._send_json(400, {"error": "invalid fixture status"})
+                return
+            KEYS_REFUSAL["status"] = int(value)
+            self._send_json(200, {"status": KEYS_REFUSAL["status"]})
+            return
+        if self.path.startswith("/_test/refusal-code?"):
+            KEYS_REFUSAL["code"] = self.path.partition("value=")[2]
+            self._send_json(200, {"code": KEYS_REFUSAL["code"]})
+            return
+        if self.path == "/_test/granted":
+            self._send_json(200, {"granted": sorted(GRANTED_TEAM_IDS)})
+            return
+        if self.path == "/_test/clear-grants":
+            # The device keeps its approval; the teams that approval named are forgotten, as for a
+            # computer approved earlier for other teams only.
+            GRANTED_TEAM_IDS.clear()
+            DEVICE_GRANTS.clear()
+            sync_shared_device()
+            self._send_json(200, {"granted": 0})
             return
         if self.path.startswith("/_test/activate-status"):
             DEVICE_ACTIVATE_STATUS = self.path.partition("?value=")[2]
@@ -1289,7 +1344,7 @@ class Handler(BaseHTTPRequestHandler):
             ACCOUNT.update({"set": True, "account_pub": cfg["account_pub"], "version": cfg.get("version", 1),
                             "devices": cfg["devices"], "change_after": cfg.get("change_after", 0),
                             "devices_next": cfg.get("devices_next", []), "posts": [], "refuse": cfg.get("refuse", ""),
-                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0), "bundle_fail": bool(cfg.get("bundle_fail"))})
+                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0), "bundle_fail": bool(cfg.get("bundle_fail")), "bundle_fail_after": cfg.get("bundle_fail_after", 2)})
             self._send_json(200, {"ok": True})
             return
         if self.path == "/v1/device/code":
@@ -1417,7 +1472,13 @@ class Handler(BaseHTTPRequestHandler):
                 ESCROW["registrations"] += 1
                 # The home team(s) sent with this approval are granted by the approval itself,
                 # same as any real device's team_grants at creation.
+                _sk = last.get("device_sign_key") or ""
+                _kept = DEVICE_GRANTS.get(_sk, set())
+                GRANTED_TEAM_IDS.clear()
+                GRANTED_TEAM_IDS.update(_kept)
                 GRANTED_TEAM_IDS.update(last.get("team_ids") or [])
+                DEVICE_GRANTS[_sk] = set(GRANTED_TEAM_IDS)
+                AUTHZ["grants_sign_key"] = _sk
             nonce = "mocknonce" + secrets.token_hex(16)
             AUTHZ["nonces"][nonce] = time.time() + 60
             answer = {"device_id": AUTHZ["device_id"], "nonce": nonce}
@@ -1612,6 +1673,11 @@ class Handler(BaseHTTPRequestHandler):
                 if AUTHZ["approved"] and not ed25519_verify(AUTHZ["sign_key"], signed, body.get("sig", "")):
                     self._send_json(403, {"error": {"code": "signature_invalid"}})
                     return
+                for existing in ESCROW["epochs"]:
+                    if existing["epoch"] == body["epoch"]:
+                        self._send_json(200, {"status": "exists", "epoch": existing["epoch"],
+                                              "key_id": existing["key_id"], "recipient": existing["recipient"]})
+                        return
                 ESCROW["epochs"].append({"epoch": body["epoch"], "key_id": body["key_id"], "recipient": body["recipient"]})
                 self._send_json(201, {"status": "registered", "epoch": body["epoch"]})
                 return

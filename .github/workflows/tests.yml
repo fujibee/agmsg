@@ -428,9 +428,8 @@ jobs:
           # DERIVED rather than named (#706 recurred once already from a hand
           # exception, and a hand exception is what this replaces): the four
           # explicit entry points those two jobs invoke below, plus whichever
-          # bats files currently gate on age -- computed the exact same way
-          # age-v1-contract discovers its own age-gated files further down in
-          # this file (`grep -rl 'skip_if_no_age'`), so a file gaining or
+          # bats files currently gate on age -- discovered from the tree
+          # (`grep -rl 'skip_if_no_age'`), so a file gaining or
           # losing that marker is picked up here without anyone touching this
           # workflow. `tests/test_remote*.bats` alone matches six files by
           # name and only one of them (test_remote.bats) is in this set; the
@@ -717,6 +716,9 @@ jobs:
       # cap (test_remote #54, then a rerun on top of it). No test legitimately
       # runs this long; the offender is named in the log and fails alone.
       BATS_TEST_TIMEOUT: 180
+      # The Linux shards install a pinned age (below), so a missing age is a failure there, not a skip.
+      # A user's own machine, and the macOS shards, still skip the tests that need it.
+      AGMSG_REQUIRE_AGE: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -823,12 +825,30 @@ jobs:
           npm install -g bats
           echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
 
+      # The standard age implementation, the same pinned release the age-v1 contract job uses, from its
+      # release tarball and checked against a digest written here, so it costs seconds and needs no Go
+      # toolchain or cache. Linux only: AGMSG_REQUIRE_AGE makes a missing age fail the tests that need it.
+      - name: Install pinned age (Linux)
+        if: runner.os == 'Linux' && steps.gate.outputs.run == 'true' && steps.plan.outputs.all_skip != 'true'
+        env:
+          AGE_VERSION: v1.3.1
+          AGE_SHA256: bdc69c09cbdd6cf8b1f333d372a1f58247b3a33146406333e30c0f26e8f51377
+        run: |
+          set -euo pipefail
+          tgz="$RUNNER_TEMP/age.tar.gz"
+          curl -fsSL --retry 3 -o "$tgz" "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-amd64.tar.gz"
+          echo "${AGE_SHA256}  ${tgz}" | sha256sum -c -
+          mkdir -p "$HOME/.local/age-bin"
+          tar -xzf "$tgz" -C "$HOME/.local/age-bin" --strip-components=1 age/age age/age-keygen
+          echo "$HOME/.local/age-bin" >> "$GITHUB_PATH"
+
       - name: Show tool versions
         if: steps.gate.outputs.run == 'true' && steps.plan.outputs.all_skip != 'true'
         run: |
           bash --version | head -1
           sqlite3 --version
           bats --version
+          if [ "$RUNNER_OS" = Linux ]; then age --version; age-keygen --version; fi
 
       # Diagnostics for the shards that report every test ok and then sit
       # silent until the job's cap. The sampler writes to a file and never to
@@ -1137,11 +1157,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
     runs-on: ubuntu-latest
-    # Was 10, sized for the vectors and one filtered test. This job now runs
-    # every age-gated test -- about a hundred, across two files -- on top of a
-    # go install, so the old cap would have turned a slow runner into a
-    # cancellation rather than a result.
-    timeout-minutes: 25
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -1181,25 +1197,10 @@ jobs:
           AGMSG_AGE_BIN="$age_bin" bats --print-output-on-failure tests/test_jsonl_remote_sync.bats
           AGE_BIN="$age_bin" node docs/spec/vectors/verify-age-v1-vectors.mjs
 
-      # Every test that gates itself on age, discovered from the tree rather than
-      # listed here. A list is how #567 happened on the Windows side: a file the
-      # list did not name ran in no job at all, and CI went on reporting green
-      # while never executing it. The same hole was open here -- 31 tests gate on
-      # age, the shards skip them for want of the binary, and this job named one
-      # of them, so 30 were executed nowhere. Two of those were already red.
-      - name: Run every age-gated test
-        if: needs.changes.outputs.contracts_needed != 'false'
-        run: |
-          command -v age >/dev/null
-          command -v age-keygen >/dev/null
-          files="$(grep -rl 'skip_if_no_age' tests/*.bats | sort | tr '\n' ' ')"
-          echo "age-gated files: $files"
-          # A discovery that finds nothing must fail loudly. Silently running no
-          # tests is indistinguishable from running them all successfully, which
-          # is the failure this step exists to end.
-          [ -n "$files" ] || { echo "::error::no age-gated test files found; the discovery is broken"; exit 1; }
-          # shellcheck disable=SC2086
-          bats --print-output-on-failure $files
+      # The tests that gate themselves on age are not run here any more: the
+      # ubuntu shards of the bats job install the same pinned age release and
+      # fail, instead of skipping, when it is missing (AGMSG_REQUIRE_AGE), so
+      # each of them runs once, in the shard that owns its file.
 
   # Continuously verify that the storage contract is backend-portable: run the
   # SAME driver-agnostic contract suite against the jsonl driver (the sqlite run

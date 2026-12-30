@@ -311,6 +311,7 @@ A server that lists `key-escrow` in its `features` keeps a wrapped copy of a tea
 - `pull` of an encrypted team asks the server for the key bundle, which comes sealed to this machine's device key. The machine opens it and imports it through the same check as `unlock --authenticated-bundle-stdin`: the snapshot chain, each identity against its key id, and the digest recomputed from the snapshots (the server's own digest is only compared). Nothing is installed unless every check passes. If it fails, `remote.sh escrow-install <team>` tries again.
 - If the key could not be sent after `connect`, `remote.sh escrow-publish <team>` sends it and starts syncing. Both commands are safe to repeat. A team recorded as keeping its own key never publishes one, regardless of the server's answer. For an older connection with no recorded kind, publishing requires either that connection's matching unfinished-connect record or a server snapshot matching this computer's confirmed history; otherwise nothing is sent.
 - Rotating the key is always your own command: `key.sh rotate <team>`. Nothing in agmsg rotates a key on its own, and removing a device does not rotate it. Once the rotation is confirmed, the sync engine sends the new epoch's key and snapshot to the server (`remote.sh escrow-sync <team>` does the same by hand and is safe to repeat). A machine whose engine finds that another machine rotated the key, and that does not hold the new key yet, fetches it from the server the same way `pull` does, loads it, and goes on; messages waiting to be sent are kept meanwhile. If it cannot get the key after a few tries it says so and names `remote.sh escrow-install <team>` and `remote.sh sync start <team>`. A team connected with its own key sends nothing to the server, and `key.sh rotate` then still prints the command that shows the new key to carry by hand.
+- If the engine cannot confirm the server's copy after a known key change, status says `could not confirm that the server has this machine's newest team key` and names its next retry time. A failed confirmation is not proof that the server lacks the key; queued messages are kept. A successful confirmation removes the entry, a new engine discards its predecessor's entry, and stopped engines or entries more than five minutes past their retry time show no line. `status --json` includes a current `escrow_publish_pending` entry with a bounded reason and, when available, HTTP status/error code; response bodies and credentials are never stored in it.
 
 
 If anything fails after you approved and before the binding is recorded, the
@@ -405,6 +406,8 @@ On a host with the muse wake hook, the hook only wakes members registered with t
 
 Either way, do not start a sync engine by hand on such a host; an on-demand team needs none.
 
+When an older recovery copy has a team key, `pull` asks whether the server holds a newer confirmed copy. A newer copy is first fetched with this computer's existing device approval. If the server cannot be checked, an existing usable key and engine are kept; no approval page opens just because the server could not be reached. When the engine finds that it needs a newer key, text and JSON `remote.sh status` keep that state after it exits. Only an explicit key refusal asks for another approval. Run this installation's `remote.sh escrow-install <team>`: it asks once if needed, installs the authenticated bundle and reprocesses retained messages. Continuous sync resumes; an on-demand team keeps its next-fetch workflow. Existing keys and messages are kept.
+
 ## Extra: end-to-end encryption
 
 The remote team's encryption choice is fixed by its first connect and cannot
@@ -424,6 +427,8 @@ snapshot chain and every epoch identity:
 ```sh
 bash ~/.agents/skills/agmsg/scripts/key.sh handoff <team> --out <bundle-file>
 ```
+
+If a key rotation is still pending on machine A, handoff warns that the file carries the earlier confirmed key history. It does not include the pending key. Wait until the rotation is confirmed on that computer and export a new handoff before trying to read messages that use the newer key.
 
 Transfer that bundle to machine B through a separate trusted channel. The
 message server never distributes key material. Compare the displayed snapshot
@@ -481,6 +486,11 @@ either of its forms), or `required, no local key`. Read the line itself
 rather than assuming a two-way encrypted / not-encrypted split. A
 disconnected team's status has no `encryption:` line at all; reconnect
 first.
+
+
+When an encrypted team's engine is more than one pull page behind and messages are waiting to be sent, status shows its progress, for example: `reading earlier messages before sending: 12,000 of 30,000 read, 1 message waiting to be sent`. With no known total it says `12,000 read so far`. These entry counts start where this read began; entries also count joins and key changes. They are progress indicators, not a count of readable messages. The waiting count is only messages. A queued send shows the same reason while that engine is reading, without a completion-time promise.
+
+`status --json` includes `read_before_send` with decimal-string `entries_read`, decimal-string or null `entries_total`, and integer `messages_waiting`. The engine updates its existing cycle stamp once per applied page and removes the progress before sending. No line is shown with zero waiting, for a one-page-or-smaller gap, for a plain team, for a stopped or replaced engine, or when the progress stamp is over five minutes old. Storage drivers without an exact queued count (currently JSONL) omit the progress rather than estimate it.
 
 ## Reference
 

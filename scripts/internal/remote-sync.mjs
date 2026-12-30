@@ -227,6 +227,24 @@ function cycleStampPath(team) {
   return join(connectionRoot, "run", `remote-sync.${team}.cycles.json`);
 }
 
+// Progress shares the cycle stamp; it never claims a completed cycle. Only the
+// read-before-seal branch calls this, in the existing Node process.
+export async function recordReadBeforeSend(config, progress) {
+  try {
+    const path = cycleStampPath(config.local_team);
+    let stamp = {};
+    try { stamp = JSON.parse(await readFile(path, "utf8")); } catch { /* first read */ }
+    const next = { ...stamp };
+    if (progress === null) delete next.read_before_send;
+    else next.read_before_send = { ...progress, pid: process.pid,
+      server_instance_id: config.server_instance_id, remote_team_id: config.remote_team_id,
+      at: new Date().toISOString() };
+    const temporary = `${path}.${process.pid}.tmp`;
+    await writeFile(temporary, `${JSON.stringify(next)}\n`, { mode: 0o600 });
+    await rename(temporary, path);
+  } catch { /* progress is best-effort, never a reason to stop reading */ }
+}
+
 // Written after a cycle returns, which is the only place a cycle is known to
 // have completed. Best-effort on purpose: an unwritable run directory must not
 // take down syncing, which is the thing that is working. The cost of failing to
@@ -484,7 +502,10 @@ const readPausedLogged = new Map();
 
 export async function recordReadPaused(team, paused, memo = readPausedLogged,
   eventCall = async () => {}, writeFileCall = writeFile, rmCall = rm) {
-  const key = JSON.stringify(paused.map((member) => member.member_id));
+  // The reason and the sequence are part of the key: a member that moves from clipped to deferred,
+  // or whose clipped tail moves, is written again.
+  const key = JSON.stringify(paused.map((member) =>
+    [member.member_id, member.reason ?? null, member.above ?? null]));
   const last = memo.get(team);
   if (last?.key === key) return;
   for (const member of last?.paused ?? []) {
@@ -519,7 +540,7 @@ export function isRefusal(error) {
 function escrowPendingPath(team) {
   return refusalPath(team).replace(/\.refusal\.json$/u, ".escrow-pending.json");
 }
-async function setEscrowPending(team, fact) {
+export async function setEscrowPending(team, fact) {
   try {
     if (fact === null) await rm(escrowPendingPath(team), { force: true });
     else await writeFile(escrowPendingPath(team), `${JSON.stringify({ type: "escrow_publish_pending", ...fact })}\n`);
@@ -531,6 +552,70 @@ async function recordRefusal(team, fact, writeFileCall = writeFile) {
     await writeFileCall(refusalPath(team), `${JSON.stringify({
       type: "sync_refusal", ...fact,
     })}\n`);
+  } catch { /* best-effort */ }
+}
+
+async function readKeyWait(team) {
+  try {
+    const fact = JSON.parse(await readFile(refusalPath(team), "utf8"));
+    if (fact.status !== null || ![KEY_IMPORT_REQUIRED, "key-approval-required"].includes(fact.code)) return null;
+    try {
+      const cycle = JSON.parse(await readFile(cycleStampPath(team), "utf8"));
+      if (cycle.last_success_at > fact.at) return null;
+    } catch { /* no successful cycle recorded */ }
+    return fact;
+  } catch { return null; }
+}
+
+async function logKeyWait(team, line) {
+  try {
+    const path = refusalPath(team).replace(/\.refusal\.json$/u, ".log");
+    await mkdir(dirname(path), { recursive: true });
+    await appendFile(path, `${line}\n`, { mode: 0o600 });
+  } catch { process.stderr.write(`${line}\n`); }
+}
+
+function keyWaitLine(team, scriptsRoot, route) {
+  return route === "approval"
+    ? `agmsg: this computer needs the newer key of team '${team}' and has to be approved once more to get it. Messages sent since the key was changed cannot be read here until then; messages you send are kept and go out after that. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(team)}`
+    : route === "own"
+      ? `agmsg: another machine rotated the team key, and the server holds no copy of it; queued messages are kept and it will keep asking once a minute. If this team keeps its own key (it was connected with --e2ee), the new one comes by hand. ${keyImportRoute(team, scriptsRoot, true)}`
+      : `agmsg: the key of team '${team}' was changed on another computer and the new one could not be fetched yet. Messages you send are kept and go out later; it is tried again automatically.`;
+}
+
+async function recordKeyWait(team, route, scriptsRoot, dependencies = {}) {
+  const previous = await (dependencies.readKeyWaitCall ?? readKeyWait)(team);
+  const alreadySaid = previous?.key_route === route && previous?.notice_said === true;
+  let heldEpoch = Number.isSafeInteger(previous?.held_epoch) && previous.held_epoch >= 0
+    ? previous.held_epoch : null;
+  if (heldEpoch === null) {
+    try { heldEpoch = await (dependencies.waitHeldEpochCall ?? heldKeyEpochForNotice)(team, true); }
+    catch { /* An unreadable baseline cannot prove a later key advance. */ }
+  }
+  if (!Number.isSafeInteger(heldEpoch) || heldEpoch < 0) heldEpoch = null;
+  await (dependencies.recordRefusalCall ?? recordRefusal)(team, {
+    status: null, code: route === "approval" ? "key-approval-required" : KEY_IMPORT_REQUIRED,
+    key_route: route, held_epoch: heldEpoch, notice_said: true,
+    at: (dependencies.nowCall ?? (() => new Date().toISOString()))(),
+    ...(dependencies.endpoint ? { endpoint_host: hostOf(dependencies.endpoint) } : {}),
+  });
+  if (!alreadySaid) await (dependencies.keyWaitLogCall ?? logKeyWait)(team, keyWaitLine(team, scriptsRoot, route));
+}
+
+async function clearKeyWait(team, dependencies = {}) {
+  const fact = await readKeyWait(team);
+  if (!fact) return;
+  // A successful load/reprocess with the old key is not a key acquisition.
+  // Older markers without a baseline stay until there is evidence to replace them.
+  if (!Number.isSafeInteger(fact.held_epoch) || fact.held_epoch < 0) return;
+  let heldEpoch;
+  try { heldEpoch = await (dependencies.confirmedHeldEpochCall ?? heldKeyEpochForNotice)(team, false); }
+  catch { return; }
+  if (!Number.isSafeInteger(heldEpoch) || heldEpoch <= fact.held_epoch) return;
+  try {
+    await rm(refusalPath(team), { force: true });
+    if (fact.notice_said) await logKeyWait(team,
+      `agmsg: this computer now holds the newer key of team '${team}'. Messages kept here are sent now.`);
   } catch { /* best-effort */ }
 }
 
@@ -1418,6 +1503,81 @@ async function localSnapshotChain(team) {
   }
 }
 
+// A public counter for refresh questions, never authority to seal or publish.
+// During authenticated import the team already holds every key before the
+// sync configuration is written; do not invent a single-epoch snapshot then.
+export async function heldAgeState(team) {
+  team = requireName(team, "team");
+  let stored;
+  try { stored = await readStoredSyncConfig(team); }
+  catch (error) { if (error?.code !== "ENOENT") throw error; }
+  if (stored) {
+    validateAgeConfiguration(stored);
+    await validateRetainedAgeCheckpoint(stored);
+    const latest = ageSnapshotChain(stored.age_v1).at(-1);
+    return { epoch: Number(latest.epoch_revision) + 1, snapshot_sha256: ageSnapshotDigest(latest), source: "chain" };
+  }
+  const config = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+    await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false)));
+  const current = config.remote_key?.current;
+  if (!Number.isSafeInteger(current?.epoch_revision) || current.epoch_revision < 0 ||
+      !config.remote_key?.epochs?.some(epoch => epoch.key_id === current.key_id && epoch.epoch_revision === current.epoch_revision)) {
+    throw new Error("this computer's held key epoch could not be read");
+  }
+  // Before configure has written the confirmed chain, an authenticated import
+  // can already hold several identities while current still names the first.
+  // This counter is only for display/freshness; it grants no signing authority.
+  let heldRevision = -1;
+  for (const epoch of config.remote_key.epochs) {
+    if (!Number.isSafeInteger(epoch?.epoch_revision) || epoch.epoch_revision <= heldRevision ||
+        typeof epoch.key_id !== "string" || !/^[A-Za-z0-9_-]+$/u.test(epoch.key_id)) continue;
+    const identity = await lstat(replacementIdentityPath(team, epoch.key_id)).catch(error => {
+      if (error?.code === "ENOENT") return null;
+      throw error;
+    });
+    if (identity?.isFile() && !identity.isSymbolicLink()) heldRevision = epoch.epoch_revision;
+  }
+  if (heldRevision < 0) throw new Error("this computer's held key epoch could not be read");
+  const initial = heldRevision === 0 && config.remote_key.epochs.length === 1
+    ? initialAgeSnapshot(config, team) : null;
+  return { epoch: heldRevision + 1, snapshot_sha256: initial ? ageSnapshotDigest(initial) : null, source: "keys" };
+}
+
+// Notice resolution needs the actual private identity, not just the public
+// freshness counter. It never changes the authority used to seal or publish.
+async function heldKeyEpochForNotice(team, allowUnconfigured) {
+  let stored;
+  try { stored = await readStoredSyncConfig(team); }
+  catch (error) {
+    if (!allowUnconfigured || error?.code !== "ENOENT") throw error;
+    let local;
+    try { local = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+      await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false))); }
+    catch (missing) { if (missing?.code === "ENOENT") return 0; throw missing; }
+    if (!local.remote_key?.current && (!local.remote_key?.epochs || local.remote_key.epochs.length === 0)) return 0;
+    return (await heldAgeState(team)).epoch;
+  }
+  validateAgeConfiguration(stored);
+  await validateRetainedAgeCheckpoint(stored);
+  const latest = ageSnapshotChain(stored.age_v1).at(-1);
+  let heldEpoch = 0;
+  for (const epoch of latest.history) {
+    const path = stored.age_v1.identity_files?.[epoch.key_id];
+    if (!path) continue;
+    const present = await lstat(path).catch(error => { if (error?.code === "ENOENT") return null; throw error; });
+    if (!present) continue;
+    let identity;
+    try { identity = readNativeAgeIdentity(path); }
+    catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+    if (!epoch.recipients.includes(identity.recipient)) throw new Error("held key does not match its confirmed recipient");
+    heldEpoch = Math.max(heldEpoch, Number(epoch.epoch_revision) + 1);
+  }
+  if (!allowUnconfigured && heldEpoch !== Number(latest.epoch_revision) + 1) {
+    throw new Error("this computer does not hold the latest confirmed key");
+  }
+  return heldEpoch;
+}
+
 export async function exportAgeSnapshot(args) {
   const team = requireName(args.team, "team");
   const snapshot = (await localSnapshotChain(team)).at(-1);
@@ -1460,6 +1620,14 @@ export async function exportAgeHandoff(args) {
   validateConfiguredAgeIdentities(config);
   const snapshots = ageSnapshotChain(config.age_v1);
   const latest = snapshots.at(-1);
+  const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+    await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false)));
+  const staged = (teamConfig.remote_key?.epochs ?? []).some(epoch =>
+    /^(0|[1-9][0-9]*)$/u.test(String(epoch?.epoch_revision)) &&
+    BigInt(epoch.epoch_revision) > BigInt(latest.epoch_revision));
+  if (staged || await keyRotationPending(config)) {
+    process.stderr.write(`agmsg: a key change of team '${team}' is not finished on this computer. This handoff holds the older keys only and cannot open messages written with the new one. When the change is finished, make a new handoff.\n`);
+  }
   const identities = [];
   const seen = new Set();
   for (const epoch of latest.history) {
@@ -1668,8 +1836,27 @@ export async function verifyAgeSnapshot(args) {
   if (epoch.recipients.length !== 1) {
     throw new Error("unlock requires an epoch with exactly one handed recipient");
   }
+  // Compare before unlock writes anything. Confirmation timestamps and file
+  // mtimes are not new key material; a missing identity or a new snapshot is.
+  let keyMaterialChanged = true;
+  if (process.env.AGMSG_SYNC_STORAGE_DIR) {
+    try {
+      const previous = await readStoredSyncConfig(team);
+      if (previous.cipher_profile === "age-v1" &&
+          ageSnapshotDigest(ageSnapshotChain(previous.age_v1).at(-1)) === digest &&
+          snapshot.history.every(entry => previous.age_v1.identity_files?.[entry.key_id])) {
+        validateAgeConfiguration(previous);
+        validateConfiguredAgeIdentities(previous);
+        keyMaterialChanged = false;
+      }
+    } catch {
+      // This is a restart hint, never an extra condition on importing a key.
+      // The normal verification/configure path still decides what can be installed.
+    }
+  }
   const result = {
     type: "age_snapshot_verified",
+    key_material_changed: keyMaterialChanged,
     epoch_revision: snapshot.epoch_revision,
     snapshot_sha256: digest,
     key_id: epoch.key_id,
@@ -2869,18 +3056,45 @@ export function storageDriverExitGraceMs(busyTimeoutEnv = process.env.AGMSG_BUSY
   return usable + 5000;
 }
 
+// The environment every child the engine starts for the drivers gets: the engine's own, without the
+// sync token, the connection and trust directories, or any age identity. Those never cross to a child.
+export function driverBaseEnvironment(source = process.env) {
+  const environment = { ...source };
+  delete environment.AGMSG_SYNC_TOKEN;
+  delete environment.AGMSG_SYNC_CONNECTION_DIR;
+  delete environment.AGMSG_SYNC_TRUST_DIR;
+  for (const key of Object.keys(environment)) {
+    if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY)/u.test(key)) {
+      delete environment[key];
+    }
+  }
+  return environment;
+}
+
+// Whether the sqlite3 the drivers run accepts `-escape off` (storage.sh `_agmsg_escape_flag`). Asked
+// once per engine process, through bash with the drivers' own stripped environment so it finds the
+// same sqlite3 and sees no secret, and handed to every driver so none of them probes again. A probe
+// that cannot run leaves it unset, and each driver probes for itself as before.
+let sqliteEscapeHint;
+export function sqliteEscapeAnswer(spawnSyncCall = spawnSync, environment = driverBaseEnvironment()) {
+  const given = environment.AGMSG_INTERNAL_SQLITE_ESCAPE;
+  if (given === "on" || given === "off") return given;
+  const probe = spawnSyncCall("bash", ["-c", 'sqlite3 -escape off :memory: "SELECT 1;"'],
+    { stdio: "ignore", env: environment, windowsHide: true, timeout: 10_000 });
+  if (probe.error || probe.signal) return null;
+  return probe.status === 0 ? "on" : "off";
+}
+
 export function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
   holdsRegistryLock = false, onNotice = null }) {
   return new Promise((resolve, reject) => {
-    const childEnvironment = { ...process.env };
-    delete childEnvironment.AGMSG_SYNC_TOKEN;
-    delete childEnvironment.AGMSG_SYNC_CONNECTION_DIR;
-    delete childEnvironment.AGMSG_SYNC_TRUST_DIR;
-    for (const key of Object.keys(childEnvironment)) {
-      if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY)/u.test(key)) {
-        delete childEnvironment[key];
-      }
+    // Set in this process's own environment, once, so the copy below carries it: nothing is added to
+    // the child's environment after the strip but the roster file.
+    if (sqliteEscapeHint === undefined) {
+      sqliteEscapeHint = sqliteEscapeAnswer();
+      if (sqliteEscapeHint !== null) process.env.AGMSG_INTERNAL_SQLITE_ESCAPE = sqliteEscapeHint;
     }
+    const childEnvironment = driverBaseEnvironment();
     // One named value may be set after the strip, and only this one: the roster
     // file the caller resolved. A general "extra environment" parameter would
     // make this boundary re-openable — any caller could put TOKEN, TRUST_DIR or
@@ -3381,6 +3595,14 @@ function currentAgeEpoch(config, serverSeq) {
     BigInt(entry.epoch_revision) > BigInt(best.epoch_revision) ? entry : best);
 }
 
+// Two different refusals share the status `policy_violation` and used to share
+// one text. They are not the same: a message sealed with a key OLDER than the one
+// in force at its place is final (nothing will make it readable here), while one
+// whose epoch is NOT IN FORCE here yet can still open once the key change is read.
+// The reason is stored with the row, and the reprocess query tells them apart.
+export const REFUSAL_KEY_OLDER_THAN_IN_FORCE = "key-older-than-in-force";
+export const REFUSAL_EPOCH_NOT_IN_FORCE = "epoch-not-in-force";
+
 export async function evaluatePull(config, capabilities, message) {
   sequence(message.server_seq, "message server_seq");
   if (!UUID_V4.test(message.id) || !TIMESTAMP.test(message.server_received_at) || typeof message.envelope !== "object") {
@@ -3411,7 +3633,7 @@ export async function evaluatePull(config, capabilities, message) {
     }
     effectiveEpoch = currentAgeEpoch(config, message.server_seq);
     if (!effectiveEpoch) {
-      return { status: "policy_violation", reason: "envelope key_id violates effective epoch",
+      return { status: "policy_violation", reason: REFUSAL_EPOCH_NOT_IN_FORCE,
         policy_revision: serverPolicy.policy_revision,
         local_security_revision: localPolicy.local_security_revision };
     }
@@ -3420,7 +3642,7 @@ export async function evaluatePull(config, capabilities, message) {
       BigInt(sequence(entry.effective_from_seq, "age epoch effective_from_seq")) <=
         BigInt(message.server_seq));
     if (!openedEpoch) {
-      return { status: "policy_violation", reason: "envelope key_id violates effective epoch",
+      return { status: "policy_violation", reason: REFUSAL_EPOCH_NOT_IN_FORCE,
         policy_revision: serverPolicy.policy_revision,
         local_security_revision: localPolicy.local_security_revision };
     }
@@ -3441,7 +3663,7 @@ export async function evaluatePull(config, capabilities, message) {
         BigInt(openedEpoch.epoch_revision) + 1n ===
           BigInt(effectiveEpoch.epoch_revision);
       if (!announced) {
-        return { status: "policy_violation", reason: "envelope key_id violates effective epoch",
+        return { status: "policy_violation", reason: REFUSAL_KEY_OLDER_THAN_IN_FORCE,
           policy_revision: serverPolicy.policy_revision,
           local_security_revision: localPolicy.local_security_revision };
       }
@@ -3637,6 +3859,212 @@ export function readStateUpdateBatches(members, records) {
   }
   if (batch.length > 0) batches.push(batch);
   return batches.length > 0 ? batches : [[]];
+}
+
+// READ STATE AS COVERED RANGES (feature read-state-ranges; docs/spec/ref/read-state-synchronization.md,
+// "Covered ranges"). The driver works out every member's ranges in one call; they are sent whole,
+// members filled into requests by bytes; the server's answer is applied page by page, each page a
+// union, so a cycle cut off anywhere leaves only state the server confirmed. A member the server
+// defers (over its range limit) and a member whose ranges were clipped are said in `status`; nothing
+// is stored to clear, and both go out by themselves once the member reads the messages between.
+const READ_RANGES_BYTE_BUDGET = 1024 * 1024;
+const READ_RANGES_PER_MEMBER = 4097;
+const readRangesMemo = new Map();
+
+export function readRangesUpdates(members, records) {
+  const memberIds = new Set(members.map((member) => member.member_id));
+  const seen = new Set();
+  const updates = [];
+  const clipped = [];
+  for (const record of records) {
+    if (!memberIds.has(record?.member_id)) throw new Error("driver emitted an unknown read member");
+    if (seen.has(record.member_id)) throw new Error("driver emitted a read member twice");
+    seen.add(record.member_id);
+    if (record.type === "sync_read_blocked") {
+      if (record.reason !== "member-name-mismatch") throw new Error("driver emitted an invalid blocked read member");
+      continue;
+    }
+    if (record.type !== "sync_read_ranges" || !Array.isArray(record.ranges) ||
+        record.ranges.length === 0 || record.ranges.length > READ_RANGES_PER_MEMBER) {
+      throw new Error("driver emitted an invalid read-ranges record");
+    }
+    let previous = null;
+    for (const range of record.ranges) {
+      if (!Array.isArray(range) || range.length !== 2) throw new Error("driver emitted an invalid read range");
+      const lo = BigInt(sequence(range[0], "read range"));
+      const hi = BigInt(sequence(range[1], "read range"));
+      if (hi < lo || (previous !== null && lo <= previous + 1n) || (previous === null && lo !== 0n)) {
+        throw new Error("driver emitted read ranges out of order");
+      }
+      previous = hi;
+    }
+    if (record.clipped_above !== null && record.clipped_above !== undefined) {
+      clipped.push({ member_id: record.member_id, above: sequence(record.clipped_above, "clipped read range") });
+    }
+    updates.push({ member_id: record.member_id, ranges: record.ranges });
+  }
+  if (seen.size !== memberIds.size) throw new Error("driver omitted a read member");
+  return { updates, clipped };
+}
+
+// Whole members, at most 1,000 to a request and filled by serialized bytes up to the budget; a
+// member at the limit always fits alone.
+export function readRangesBatches(updates, byteBudget = READ_RANGES_BYTE_BUDGET) {
+  const batches = [];
+  let batch = []; let bytes = 0;
+  for (const update of updates) {
+    const size = Buffer.byteLength(JSON.stringify(update), "utf8") + 1;
+    if (batch.length > 0 && (batch.length >= 1000 || bytes + size > byteBudget)) {
+      batches.push(batch); batch = []; bytes = 0;
+    }
+    batch.push(update); bytes += size;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches.length > 0 ? batches : [[]];
+}
+
+export function validateReadRangesPage(config, value, pageLimit, pageAfter = null) {
+  validateBinding(config, value);
+  const floor = BigInt(sequence(value.min_available_seq, "read-state floor"));
+  const current = BigInt(sequence(value.current_seq, "read-state current_seq"));
+  if (floor > current || !Array.isArray(value.items) || value.items.length > pageLimit ||
+      !Array.isArray(value.deferred) || typeof value.has_more !== "boolean" ||
+      (value.has_more === true && value.items.length === 0)) {
+    throw new Error("read-ranges response is invalid");
+  }
+  let prior = pageAfter === null ? null : [pageAfter.member_id, BigInt(pageAfter.lo)];
+  for (const item of value.items) {
+    if (Object.keys(item ?? {}).sort().join(",") !== "hi,lo,member_id" || !UUID_V7.test(item.member_id)) {
+      throw new Error("read-ranges item is invalid");
+    }
+    const lo = BigInt(sequence(item.lo, "read range"));
+    const hi = BigInt(sequence(item.hi, "read range"));
+    if (hi < lo || hi > current) throw new Error("read-ranges item is invalid");
+    if (prior && (item.member_id < prior[0] || (item.member_id === prior[0] && lo <= prior[1]))) {
+      throw new Error("read-ranges page order is not canonical");
+    }
+    prior = [item.member_id, lo];
+  }
+  for (const entry of value.deferred) {
+    if (!UUID_V7.test(entry?.member_id ?? "") || typeof entry.reason !== "string") {
+      throw new Error("read-ranges deferred entry is invalid");
+    }
+  }
+  const last = value.items.at(-1);
+  const next = value.next_page_after;
+  if (value.has_more
+    ? !(next && Object.keys(next).sort().join(",") === "lo,member_id" &&
+        next.member_id === last.member_id && next.lo === last.lo)
+    : next !== null) {
+    throw new Error("read-ranges next page key is inconsistent");
+  }
+  return value;
+}
+
+async function readRangesExchange(config, context) {
+  const { capabilities, readMembers, readMemberIds, askUnlisted, localAgents, rosterSeqs,
+    limit, driverCall, requestCall, eventCall, dependencies } = context;
+  // The idle-cycle skip, kept in memory only (a restarted engine computes once). The compute is
+  // skipped while the store fingerprint and the context are what they were for the stored answer;
+  // the request still goes out, since other machines' reads arrive only through it. An apply is
+  // skipped while its page is the one applied before and the store has not moved since that apply.
+  const memoMap = dependencies.readRangesMemo ?? readRangesMemo;
+  const memoKey = `${config.local_team}\u0000${config.server_instance_id}\u0000${config.remote_team_id}`;
+  const memo = memoMap.get(memoKey) ?? { prepKey: null, prepared: null, applyFingerprint: null,
+    pages: new Map(), passPages: new Map(), resume: null };
+  memoMap.set(memoKey, memo);
+  const fingerprintRecord = (await driverCall("read-ranges-fingerprint", config, []))[0];
+  const fingerprint = JSON.stringify(fingerprintRecord?.fingerprint ?? null);
+  const readContext = { type: "sync_read_context",
+    min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
+    members: readMembers, local_agents: localAgents, roster_seqs: rosterSeqs };
+  const prepKey = fingerprintRecord?.fingerprint ? JSON.stringify([fingerprint, readContext]) : null;
+  let prepared;
+  if (prepKey !== null && memo.prepKey === prepKey) {
+    prepared = memo.prepared;
+  } else {
+    prepared = await driverCall("read-ranges-prepare", config, [readContext]);
+    memo.prepKey = null;
+  }
+  const { updates, clipped } = readRangesUpdates(readMembers, prepared);
+  memo.prepKey = prepKey; memo.prepared = prepared;
+  const pageLimit = Math.min(limit, 1000);
+  const body = (batch, pageAfter, pageSize) => JSON.stringify(askUnlisted
+    ? { updates: batch, page_after: pageAfter, page_limit: pageSize, include_unlisted_members: true }
+    : { updates: batch, page_after: pageAfter, page_limit: pageSize });
+  const post = (payload) => requestCall(config, "/v1/read-state/ranges", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: payload });
+  const batches = readRangesBatches(updates);
+  const deferred = new Map();
+  let page = null;
+  for (const [index, batch] of batches.entries()) {
+    // Only the last request's answer is read in full; the earlier ones ask for one item.
+    const last = index === batches.length - 1;
+    const size = last ? pageLimit : 1;
+    const start = last ? memo.resume : null;
+    page = validateReadRangesPage(config, await post(body(batch, start, size)), size, start);
+    for (const entry of page.deferred) {
+      if (readMemberIds.has(entry.member_id)) deferred.set(entry.member_id, entry);
+    }
+  }
+  // Every page is a union, so stopping between pages leaves confirmed state only. The server keeps
+  // ranges for members it no longer lists, and may keep more than the limit for one after a
+  // rollback, so the stream has no fixed size. A cycle reads at most a budget of pages, enough for
+  // every local member at the limit; past it, the next cycle carries on from the next key, and a
+  // pass that reaches the end starts again from the beginning. Keys only move forward (checked
+  // page by page), so every member is reached within a bounded number of cycles.
+  const budget = Math.ceil(((readMembers.length + 1) * (READ_RANGES_PER_MEMBER + 1)) / pageLimit) + 1;
+  if (memo.resume === null) memo.passPages = new Map();
+  let pageAfter = memo.resume;
+  for (let pageCount = 1; ; pageCount += 1) {
+    if (pageCount > 1) page = validateReadRangesPage(config, await post(body([], pageAfter, pageLimit)), pageLimit, pageAfter);
+    const items = page.items.filter((item) => readMemberIds.has(item.member_id))
+      .map(({ member_id, lo, hi }) => ({ member_id, lo, hi }));
+    const record = { type: "sync_read_ranges_page",
+      min_available_seq: page.min_available_seq, current_seq: page.current_seq, items };
+    const pageKey = JSON.stringify(record);
+    const startKey = JSON.stringify(pageAfter);
+    const storeNow = memo.applyFingerprint === null ? null : fingerprint;
+    if (storeNow !== null && storeNow === memo.applyFingerprint && memo.pages.get(startKey) === pageKey) {
+      await eventCall("read-state.applied", { page: pageCount, item_count: page.items.length,
+        result: null, unchanged: true });
+    } else {
+      memo.applyFingerprint = null;
+      const applied = await driverCall("read-ranges-apply", config, [record]);
+      memo.applyFingerprint = applied[0]?.fingerprint ? JSON.stringify(applied[0].fingerprint) : null;
+      await eventCall("read-state.applied", { page: pageCount, item_count: page.items.length,
+        result: applied[0] ?? null });
+    }
+    memo.passPages.set(startKey, pageKey);
+    if (!page.has_more) {
+      memo.resume = null;
+      memo.pages = memo.passPages;
+      break;
+    }
+    pageAfter = page.next_page_after;
+    if (pageCount >= budget) {
+      memo.resume = pageAfter;
+      await eventCall("read-state.continued", { pages: pageCount, next_page_after: pageAfter });
+      break;
+    }
+  }
+  // Said where `status` looks, and in the log once per change.
+  const names = new Map(readMembers.map((member) => [member.member_id, member.name]));
+  const waiting = [
+    ...[...deferred.values()].map((entry) => ({ member_id: entry.member_id, agent: names.get(entry.member_id),
+      reason: "deferred", ...(Number.isSafeInteger(entry.limit) ? { limit: entry.limit } : {}) })),
+    ...clipped.filter((entry) => !deferred.has(entry.member_id))
+      .map((entry) => ({ member_id: entry.member_id, agent: names.get(entry.member_id),
+        reason: "clipped", above: entry.above })),
+  ].sort((left, right) => (left.member_id < right.member_id ? -1 : 1));
+  const pausedMemo = dependencies.readPausedMemo ?? readPausedLogged;
+  const before = new Set((pausedMemo.get(config.local_team)?.paused ?? []).map((entry) => `${entry.member_id}:${entry.reason}`));
+  for (const entry of waiting) {
+    if (!before.has(`${entry.member_id}:${entry.reason}`)) {
+      await eventCall(entry.reason === "deferred" ? "read-state.deferred" : "read-state.clipped", entry);
+    }
+  }
+  await (dependencies.recordReadPausedCall ?? recordReadPaused)(config.local_team, waiting, pausedMemo, eventCall);
 }
 
 export function stage2ReadStateSupported(records) {
@@ -4230,6 +4658,14 @@ export async function readStateCycle(config, limit, dependencies = {}, roundCapa
     ? { updates, page_after: pageAfter, page_limit: pageLimit, include_unlisted_members: true }
     : { updates, page_after: pageAfter, page_limit: pageLimit });
   const rosterSeqs = await rosterSequencesCall(config, dependencies);
+  // A server that keeps read state as covered ranges, and a driver that can work them out: the
+  // ranges exchange replaces the frontier one. Anything else keeps the frontier exchange below.
+  if (Array.isArray(capabilities?.features) && capabilities.features.includes("read-state-ranges") &&
+      driverCapabilities?.[0]?.capabilities?.includes?.("read-ranges")) {
+    await readRangesExchange(config, { capabilities, readMembers, readMemberIds, askUnlisted,
+      localAgents, rosterSeqs, limit, driverCall, requestCall, eventCall, dependencies });
+    return;
+  }
   const prepared = await driverCall("read-prepare", config, [{ type: "sync_read_context",
     min_available_seq: capabilities.min_available_seq, current_seq: capabilities.current_seq,
     members: readMembers, local_agents: localAgents, roster_seqs: rosterSeqs }]);
@@ -4511,6 +4947,97 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // string, for its unrelated logging timestamps) when both read from the
   // SAME `dependencies` object runLoop forwards to this function unchanged.
   const clockCall = dependencies.clockCall ?? Date.now;
+  const readProgressCall = dependencies.readProgressCall ?? recordReadBeforeSend;
+
+  // The pull loop, usable twice per cycle: before anything is sealed (when this
+  // computer is behind the server) and after the push. It applies page by page and
+  // moves the stored cursor with each page, so a page that fails leaves the next
+  // run to continue from the last page taken in, never from zero.
+  const pullPages = async (startCursor, startCapabilities, stopAt = null, progress = null) => {
+    let cursor = startCursor;
+    let pulledCount = 0;
+    let pullCapabilities = startCapabilities;
+    for (;;) {
+      // Trap 1: the request param AND this validation must both use pullLimit —
+      // fixing only one makes a legitimate full page throw "pull page is invalid".
+      const page = await requestCall(config, `/v1/messages?after=${encodeURIComponent(cursor)}&limit=${pullLimit}`);
+      sequence(page.next_after, "next_after");
+      if (!Array.isArray(page.messages) || page.messages.length > pullLimit || typeof page.has_more !== "boolean") {
+        throw new Error("pull page is invalid");
+      }
+      let expected = BigInt(cursor) + 1n;
+      for (const message of page.messages) {
+        sequence(message.server_seq, "message server_seq");
+        if (BigInt(message.server_seq) !== expected) throw new Error("pull page sequence is not contiguous");
+        expected += 1n;
+      }
+      const expectedNext = page.messages.at(-1)?.server_seq ?? cursor;
+      if (page.next_after !== expectedNext || (page.has_more && page.messages.length === 0)) {
+        throw new Error("pull page cursor/has_more is inconsistent");
+      }
+      if (BigInt(page.next_after) > BigInt(pullCapabilities.current_seq)) {
+        pullCapabilities = await requestCall(config, "/v1/capabilities");
+        validateCapabilities(config, pullCapabilities);
+        if (BigInt(page.next_after) > BigInt(pullCapabilities.current_seq)) {
+          throw new Error("capability history does not cover the pull page");
+        }
+      }
+      const records = [];
+      for (const message of page.messages) {
+        const evaluated = await evaluateCall(config, pullCapabilities, message);
+        const record = { type: "sync_pull_message", ...message, ...evaluated };
+        if (record.status === "importable" && record.projection?.kind === "key_rotated") {
+          await rosterDriverCall("apply", config, [record]);
+          await activateKeyRotationsCall(config);
+        } else {
+          records.push(record);
+        }
+      }
+      records.push({ type: "sync_pull_cursor", next_after: page.next_after });
+      pulledCount += page.messages.length;
+      await eventCall("pull.received", { after: cursor, next_after: page.next_after,
+        messages: page.messages.map((message) => ({ id: message.id, server_seq: message.server_seq })) });
+      const cursorRecord = records.at(-1);
+      const rosterRecords = records.filter((record) =>
+        record.type === "sync_pull_message" && record.status === "importable" &&
+        STORAGE_ROSTER_KINDS.includes(record.projection?.kind));
+      const messageRecords = records.filter((record) =>
+        record.type !== "sync_pull_message" || !record.projection?.kind);
+      const rosterApplied = rosterRecords.length > 0 ?
+        await rosterDriverCall("apply", config, [...rosterRecords, cursorRecord]) : [];
+      // The storage cursor is the transport checkpoint. Apply the idempotent
+      // roster side first so a registry failure cannot advance past an event it
+      // did not durably record; a later storage failure simply replays roster.
+      // A page that brought nothing and did not move the cursor changes nothing in the store, so the
+      // idle cycle does not start a driver process to say so; the event is still written.
+      const nothingPulled = page.messages.length === 0 && page.next_after === cursor &&
+        messageRecords.length === 1 && messageRecords[0] === cursorRecord && rosterRecords.length === 0;
+      const applied = nothingPulled ? [] : await driverCall("apply", config, messageRecords,
+        progress === null ? [] : ["report-queued"]);
+      if (!nothingPulled) await logApplyCall(config, messageRecords, applied);
+      await eventCall("pull.applied", {
+        result: applied[0] ?? null,
+        roster_result: rosterApplied[0] ?? null,
+        ...(nothingPulled ? { skipped: "nothing pulled" } : {}),
+      });
+      cursor = page.next_after;
+      if (progress !== null) {
+        const waiting = applied[0]?.queued_messages;
+        if (!Number.isSafeInteger(waiting) || waiting < 1) {
+          await readProgressCall(config, null);
+          progress = null;
+        } else {
+          await readProgressCall(config, { ...progress, messages_waiting: waiting,
+            entries_read: String((stopAt !== null && BigInt(cursor) > stopAt ? stopAt : BigInt(cursor)) - BigInt(startCursor)) });
+        }
+      }
+      // The read BEFORE the post stops as soon as the store's place has reached the
+      // sequence this cycle read at its start (the page that passes it is applied whole);
+      // a team that grows faster than it is read cannot keep a computer from sending.
+      if (!page.has_more || (stopAt !== null && BigInt(page.next_after) >= stopAt)) break;
+    }
+    return { cursor, pulledCount, pullCapabilities };
+  };
 
   const ready = await healthCall(config.server_url, config.remote_team_id);
   if (ready.server_instance_id !== config.server_instance_id) throw new Error("health server instance changed");
@@ -4530,7 +5057,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // rotation) can change with the local store's own fingerprint never
   // moving at all (#1836 review point 3), so the skip decision below checks
   // both, not the fingerprint alone.
-  const writeProfile = selectWriteProfile(config, capabilities);
+  let writeProfile = selectWriteProfile(config, capabilities);
 
   // idle skip (#1836): the push `prepare` (on the order of 90 process
   // starts between the storage and roster drivers) is skipped when the
@@ -4563,6 +5090,17 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   let state = null;
   let candidates = [];
   let reportedPaths = null;
+  // Read before sealing. A message is sealed when the driver prepares it, with the key in
+  // force HERE, which comes only from the key changes this computer has read. A computer
+  // that is behind the server may not have read a change yet; sealing first sent the
+  // waiting message under the old key at a place after the change, and every computer
+  // that knows the change refuses it. So the storage driver is told the server's current
+  // sequence with the prepare, compares it with its own cursor in the same statement
+  // that selects the rows, and when it is behind it seals and reserves NOTHING and says
+  // so. The cycle then reads up to the server's place, chooses the key again and asks a
+  // second time. An up-to-date computer pays nothing for this: no extra process, no
+  // memory kept between cycles, and a resync or another store cannot fool it.
+  let prePulled = null;
   if (skipPrepare) {
     if (idleCheckpoint.cursor === null) throw new Error("cycle: an idle checkpoint must carry a cursor");
     await eventCall("push.skipped", { reason: "idle-no-local-change" });
@@ -4574,16 +5112,59 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // Only the storage driver is told what to leave out, and only when there is
     // something: its input is otherwise byte-for-byte what it always was.
     const plan = skipPlan(skips);
-    const rotationPending = writeProfile.eligible && await keyRotationPending(config);
+    let rotationPending = writeProfile.eligible && await keyRotationPending(config);
     const storageBase = rotationPending ? [{ ...prepareInput[0], allow_new: false }] : prepareInput;
-    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? storageBase :
+    const storageInput = plan.positions.length === 0 && plan.recheck.length === 0 ? [...storageBase] :
       [{ ...storageBase[0],
         ...(plan.positions.length > 0 ? { skip_positions: plan.positions } : {}),
         ...(plan.recheck.length > 0 ? { recheck_positions: plan.recheck } : {}) }];
-    const [prepared, rosterPrepared] = await Promise.all([
-      driverCall("prepare", config, storageInput, [String(pushLimit)]),
-      rosterDriverCall("prepare", config, prepareInput, [String(pushLimit)]),
-    ]);
+    // The storage driver goes first: only when it is not behind does the roster driver,
+    // which also seals (joins, renames), get to prepare with sends allowed.
+    const prepareRound = async (checkSeq) => {
+      const input = checkSeq === null ? storageInput :
+        [{ ...storageInput[0], server_current_seq: String(checkSeq) }];
+      const storage = await driverCall("prepare", config, input, [String(pushLimit)]);
+      const behindNow = storage.find((record) => record.type === "sync_state")?.behind === true;
+      // The roster driver's own read position moves only with roster records, so it is no
+      // sign of being behind (plain messages never move it). It is handed the place the
+      // storage prepare has just confirmed instead, and compares that with the server's.
+      const confirmed = storage.find((record) => record.type === "sync_state")?.transport_cursor;
+      const rosterInput = checkSeq === null || confirmed === undefined ? prepareInput :
+        [{ ...prepareInput[0], server_current_seq: String(checkSeq), confirmed_cursor: String(confirmed) }];
+      const roster = behindNow ? [] :
+        await rosterDriverCall("prepare", config, rosterInput, [String(pushLimit)]);
+      return { storage, roster, behindNow };
+    };
+    // A team without encryption has no key to get wrong, so it keeps the order it always
+    // had: post first, then read. Only an age-v1 team asks the driver to check the place.
+    let round = await prepareRound(writeProfile.profile === "age-v1" ? capabilities.current_seq : null);
+    if (round.behindNow) {
+      const behindState = round.storage.find((record) => record.type === "sync_state");
+      const start = sequence(behindState.transport_cursor, "transport_cursor");
+      const distance = BigInt(capabilities.current_seq) - BigInt(start);
+      const waiting = behindState.queued_messages;
+      // Small reads finish within a page. Unknown waiting is not a claim that
+      // someone has mail queued; roster records are never counted as waiting.
+      const progress = distance > BigInt(pullLimit) && Number.isSafeInteger(waiting) && waiting > 0
+        ? { entries_read: "0", entries_total: String(distance), messages_waiting: waiting } : null;
+      if (progress !== null) await readProgressCall(config, progress);
+      try {
+        prePulled = await pullPages(start, capabilities, BigInt(capabilities.current_seq), progress);
+      } finally {
+        if (progress !== null) await readProgressCall(config, null);
+      }
+      await eventCall("pull.before-seal", { from: behindState.transport_cursor, to: prePulled.cursor });
+      writeProfile = selectWriteProfile(config, prePulled.pullCapabilities);
+      rotationPending = writeProfile.eligible && await keyRotationPending(config);
+      prepareInput[0] = { ...prepareInput[0], cipher: writeProfile.profile,
+        key_id: writeProfile.key_id ?? null, recipients: writeProfile.recipients ?? [],
+        allow_new: writeProfile.eligible };
+      storageInput[0] = { ...storageInput[0], ...prepareInput[0],
+        allow_new: rotationPending && writeProfile.eligible ? false : writeProfile.eligible };
+      round = await prepareRound(null);
+    }
+    const prepared = round.storage;
+    const rosterPrepared = round.roster;
     const skipChange = noteSkips(skips, plan,
       prepared.filter((record) => record.type === "sync_skipped"),
       prepared.filter((record) => record.type === "sync_resolved").map((record) => record.local_position));
@@ -4743,73 +5324,15 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   const pushSaturated = !skipPrepare && writeProfile.eligible && candidates.length === pushLimit;
 
   let cursor = skipPrepare ? idleCheckpoint.cursor : state.transport_cursor;
-  let pulledCount = 0;
-  let pullCapabilities = capabilities;
-  for (;;) {
-    // Trap 1: the request param AND this validation must both use pullLimit —
-    // fixing only one makes a legitimate full page throw "pull page is invalid".
-    const page = await requestCall(config, `/v1/messages?after=${encodeURIComponent(cursor)}&limit=${pullLimit}`);
-    sequence(page.next_after, "next_after");
-    if (!Array.isArray(page.messages) || page.messages.length > pullLimit || typeof page.has_more !== "boolean") {
-      throw new Error("pull page is invalid");
-    }
-    let expected = BigInt(cursor) + 1n;
-    for (const message of page.messages) {
-      sequence(message.server_seq, "message server_seq");
-      if (BigInt(message.server_seq) !== expected) throw new Error("pull page sequence is not contiguous");
-      expected += 1n;
-    }
-    const expectedNext = page.messages.at(-1)?.server_seq ?? cursor;
-    if (page.next_after !== expectedNext || (page.has_more && page.messages.length === 0)) {
-      throw new Error("pull page cursor/has_more is inconsistent");
-    }
-    if (BigInt(page.next_after) > BigInt(pullCapabilities.current_seq)) {
-      pullCapabilities = await requestCall(config, "/v1/capabilities");
-      validateCapabilities(config, pullCapabilities);
-      if (BigInt(page.next_after) > BigInt(pullCapabilities.current_seq)) {
-        throw new Error("capability history does not cover the pull page");
-      }
-    }
-    const records = [];
-    for (const message of page.messages) {
-      const evaluated = await evaluateCall(config, pullCapabilities, message);
-      const record = { type: "sync_pull_message", ...message, ...evaluated };
-      if (record.status === "importable" && record.projection?.kind === "key_rotated") {
-        await rosterDriverCall("apply", config, [record]);
-        await activateKeyRotationsCall(config);
-      } else {
-        records.push(record);
-      }
-    }
-    records.push({ type: "sync_pull_cursor", next_after: page.next_after });
-    pulledCount += page.messages.length;
-    await eventCall("pull.received", { after: cursor, next_after: page.next_after,
-      messages: page.messages.map((message) => ({ id: message.id, server_seq: message.server_seq })) });
-    const cursorRecord = records.at(-1);
-    const rosterRecords = records.filter((record) =>
-      record.type === "sync_pull_message" && record.status === "importable" &&
-      STORAGE_ROSTER_KINDS.includes(record.projection?.kind));
-    const messageRecords = records.filter((record) =>
-      record.type !== "sync_pull_message" || !record.projection?.kind);
-    const rosterApplied = rosterRecords.length > 0 ?
-      await rosterDriverCall("apply", config, [...rosterRecords, cursorRecord]) : [];
-    // The storage cursor is the transport checkpoint. Apply the idempotent
-    // roster side first so a registry failure cannot advance past an event it
-    // did not durably record; a later storage failure simply replays roster.
-    // A page that brought nothing and did not move the cursor changes nothing in the store, so the
-    // idle cycle does not start a driver process to say so; the event is still written.
-    const nothingPulled = page.messages.length === 0 && page.next_after === cursor &&
-      messageRecords.length === 1 && messageRecords[0] === cursorRecord && rosterRecords.length === 0;
-    const applied = nothingPulled ? [] : await driverCall("apply", config, messageRecords);
-    if (!nothingPulled) await logApplyCall(config, messageRecords, applied);
-    await eventCall("pull.applied", {
-      result: applied[0] ?? null,
-      roster_result: rosterApplied[0] ?? null,
-      ...(nothingPulled ? { skipped: "nothing pulled" } : {}),
-    });
-    cursor = page.next_after;
-    if (!page.has_more) break;
-  }
+  let pulledCount = prePulled ? prePulled.pulledCount : 0;
+  let pullCapabilities = prePulled ? prePulled.pullCapabilities : capabilities;
+  // Nothing was pushed and the read before sealing already reached the place the
+  // capabilities named: the second read would ask for nothing new.
+  const pullAgain = !(prePulled && candidates.length === 0 &&
+    BigInt(cursor) >= BigInt(pullCapabilities.current_seq));
+  let pulledNow = 0;
+  if (pullAgain) ({ cursor, pulledCount: pulledNow, pullCapabilities } = await pullPages(cursor, pullCapabilities));
+  pulledCount += pulledNow;
   // The read-state round and the roster-snapshot check that follows it use what
   // this round trip already read, not a second and third GET /v1/capabilities.
   // The one re-read that guards against the server changing mid-round stays: the
@@ -4949,9 +5472,11 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
 // could not be started.
 export const ESCROW_SYNC_INSTALLED = 10;
 // remote.sh escrow-sync --fetch exits with this when the server holds no key for the
-// team at all: the team keeps its own key (connected with --e2ee), so a newer key can
-// only come by hand from the machine that rotated it.
+// team because its local binding explicitly keeps its own key (connected with --e2ee).
+// A newer key comes by hand from a computer that has it.
 export const ESCROW_SYNC_OWN_KEY = 11;
+// The key endpoint explicitly refused this approved device (not a network failure).
+export const ESCROW_SYNC_APPROVAL_REQUIRED = 16;
 
 // What to run when this machine does not hold the team's current key. A team that
 // keeps its own key (connected with --e2ee) gets it by hand from the machine that
@@ -4977,9 +5502,20 @@ export const KEY_IMPORT_REQUIRED = "key-import-required";
 
 // `report` (optional) receives `retryAfterS` when escrow-sync printed a 'retry-after <s>' line: the wait
 // the server asked for after a 429, which the caller's retry schedule must not undercut.
-export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn, report = {}) {
+// One process may serve several teams. A timed-out offer still owns its slot
+// until all inherited output handles close; no replacement races its import.
+const escrowInFlight = new Map();
+export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn, report = {}, dependencies = {}) {
+  const key = `${scriptsRoot}\0${team}`;
+  const earlier = escrowInFlight.get(key);
+  if (earlier) {
+    report.reason = "timed_out";
+    report.inFlight = true;
+    return Promise.resolve(1);
+  }
   return new Promise((resolveStatus) => {
     const childEnvironment = { ...process.env };
+    childEnvironment.AGMSG_ESCROW_ENGINE_CONFIRMATION = fetchNewer ? "0" : "1";
     for (const key of Object.keys(childEnvironment)) {
       if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY|AGMSG_SYNC_TOKEN)/u.test(key)) delete childEnvironment[key];
     }
@@ -4988,16 +5524,40 @@ export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall =
     let child;
     try {
       child = spawnCall("bash", args, { stdio: ["ignore", "pipe", "inherit"], env: childEnvironment, windowsHide: true });
-    } catch { resolveStatus(1); return; }
-    let said = "";
+    } catch { report.reason = "could_not_start"; resolveStatus(1); return; }
+    const offer = {};
+    escrowInFlight.set(key, offer);
+    let said = "", timedOut = false;
     child.stdout?.on?.("data", (chunk) => { if (said.length < 4096) said += String(chunk); });
     child.stdout?.on?.("error", () => {});
     child.on?.("close", () => {
+      if (escrowInFlight.get(key) === offer) escrowInFlight.delete(key);
+      if (timedOut) return;
       const match = /^retry-after (\d{1,4})$/mu.exec(said);
       if (match) report.retryAfterS = Number(match[1]);
+      const failures = [...said.matchAll(/^escrow-result ([1-5][0-9]{2}) ([a-z0-9_-]{1,80}|-)$/gmu)];
+      const failure = failures.at(-1);
+      if (failure) {
+        report.httpStatus = Number(failure[1]);
+        if (failure[2] !== "-") report.errorCode = failure[2];
+        report.reason = "server_confirmation_failed";
+      }
     });
-    const timer = setTimeout(() => { try { child.kill?.(); } catch { /* gone */ } }, 120000);
-    child.on?.("error", () => { clearTimeout(timer); resolveStatus(1); });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      report.reason = "timed_out";
+      // Stop waiting, not the writer. Keep draining the pipe and listening for
+      // close, including grandchildren that inherited it, without keeping the
+      // engine alive on their behalf. No signal can interrupt an import.
+      child.stdout?.unref?.();
+      child.unref?.();
+      resolveStatus(1);
+    }, dependencies.timeoutMs ?? 120000);
+    child.on?.("error", () => {
+      if (escrowInFlight.get(key) === offer) escrowInFlight.delete(key);
+      if (!timedOut) report.reason = "could_not_start";
+      clearTimeout(timer); resolveStatus(1);
+    });
     child.on?.("close", (code) => { clearTimeout(timer); resolveStatus(code ?? 1); });
   });
 }
@@ -5009,7 +5569,9 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
   let ownKey = false;
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await load(team);
+      const loaded = await load(team);
+      await clearKeyWait(team, dependencies);
+      return loaded;
     } catch (error) {
       if (error?.code !== KEY_IMPORT_REQUIRED) throw error;
       if (attempt > 10) {
@@ -5021,6 +5583,10 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
       const asked = {};
       const status = await sync(team, true, asked);
       ownKey = status === ESCROW_SYNC_OWN_KEY;
+      if (status !== ESCROW_SYNC_INSTALLED) {
+        await recordKeyWait(team,
+          ownKey ? "own" : status === ESCROW_SYNC_APPROVAL_REQUIRED ? "approval" : "checking", scriptsRoot, dependencies);
+      }
       if (status !== ESCROW_SYNC_INSTALLED) {
         const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, 15 * 60_000) : 0;
         await sleep(Math.max(3000, askedMs));
@@ -5050,6 +5616,7 @@ export async function runLoop(config, options, dependencies = {}) {
   const KEY_FETCH_LIMIT = 40;
   const KEY_FETCH_WAIT_MS = 3000;
   let keyFetchAttempts = 0;
+  let keyWaitRoute = null;
   let escrowEpochsSeen = null;
   // The post-rotation publish of the newest key epoch can fail (the server limiting this machine, a
   // network fault). It is offered again at a spaced cadence, not every cycle: each attempt runs a
@@ -5059,6 +5626,10 @@ export async function runLoop(config, options, dependencies = {}) {
   const ESCROW_RETRY_CAP_MS = 15 * 60_000;
   const escrowPendingCall = dependencies.escrowPendingCall ?? setEscrowPending;
   let escrowRetry = null;
+  let escrowWaitLogged = false;
+  // A previous engine's retry is not evidence about this run. Discard it once,
+  // before the first cycle; the next refused confirmation writes a fresh fact.
+  try { await escrowPendingCall(config.local_team, null); } catch { /* best-effort startup cleanup */ }
   // A 429 never waits less than this, whatever the exponential step says: an edge that limits a
   // client and sends no Retry-After must not be asked again a second later.
   const RATE_LIMIT_FLOOR_MS = 5000;
@@ -5126,8 +5697,10 @@ export async function runLoop(config, options, dependencies = {}) {
       const cycleBeganMs = clockMsCall();
       const result = await cycleCall(config,
         { pushLimit, pullLimit, idleCheckpoint, watchPaths, skips }, dependencies);
+      if (keyWaitRoute !== null) await clearKeyWait(config.local_team, dependencies);
       consecutiveFailures = 0;
       keyFetchAttempts = 0;
+      keyWaitRoute = null;
       {
         // A key rotation became effective (pulled and activated), or the engine
         // just started on a team that has rotated: send the newest epoch to the
@@ -5137,10 +5710,18 @@ export async function runLoop(config, options, dependencies = {}) {
         if (pending && (escrowRetry === null || clockMsCall() >= escrowRetry.notBefore)) {
           const asked = {};
           const status = await escrowSyncCall(config.local_team, false, asked);
-          try { await eventCall("escrow.sync", { status }); } catch { /* best-effort */ }
+          if (asked.inFlight) {
+            if (!escrowWaitLogged) {
+              try { await eventCall("escrow.sync.waiting", { reason: "previous_confirmation_still_running" }); } catch { /* best-effort */ }
+              escrowWaitLogged = true;
+            }
+          } else {
+            escrowWaitLogged = false;
+            try { await eventCall("escrow.sync", { status }); } catch { /* best-effort */ }
+          }
           if (status === 0 || status === ESCROW_SYNC_INSTALLED) {
             escrowEpochsSeen = seen;
-            if (escrowRetry !== null) await escrowPendingCall(config.local_team, null);
+            await escrowPendingCall(config.local_team, null);
             escrowRetry = null;
           } else {
             // Never given up: other machines need this key to read new messages, so the next cycle
@@ -5152,7 +5733,14 @@ export async function runLoop(config, options, dependencies = {}) {
               Math.max(ESCROW_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 20), askedMs));
             escrowRetry = { attempts, notBefore: clockMsCall() + waitMs };
             await escrowPendingCall(config.local_team, {
-              attempts, at: nowCall(), retry_at: new Date(clockMsCall() + waitMs).toISOString(),
+              attempts, pid: process.pid, at: nowCall(), retry_at: new Date(clockMsCall() + waitMs).toISOString(),
+              reason: ["could_not_start", "timed_out", "server_confirmation_failed"].includes(asked.reason)
+                ? asked.reason : "confirmation_failed",
+              exit_status: Number.isInteger(status) ? status : null,
+              ...(Number.isInteger(asked.httpStatus) && asked.httpStatus >= 100 && asked.httpStatus <= 599
+                ? { http_status: asked.httpStatus } : {}),
+              ...(typeof asked.errorCode === "string" && /^[a-z0-9_-]{1,80}$/u.test(asked.errorCode)
+                ? { error_code: asked.errorCode } : {}),
             });
           }
         } else if (!pending) {
@@ -5231,6 +5819,8 @@ export async function runLoop(config, options, dependencies = {}) {
             Object.assign(config, fresh);
             escrowEpochsSeen = config.age_v1_runtime_history?.length ?? 0;
             keyFetchAttempts = 0;
+            keyWaitRoute = null;
+            await clearKeyWait(config.local_team, dependencies);
           } catch (reloadError) {
             process.stderr.write(`agmsg: the new team key was installed but could not be loaded (${reloadError.message}); queued messages are kept. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
           }
@@ -5239,18 +5829,12 @@ export async function runLoop(config, options, dependencies = {}) {
         // A team that keeps its own key never gets one from the server, so asking
         // KEY_FETCH_LIMIT times first only delays the instruction: say it now.
         const ownKey = status === ESCROW_SYNC_OWN_KEY;
-        if (ownKey && keyFetchAttempts < KEY_FETCH_LIMIT) keyFetchAttempts = KEY_FETCH_LIMIT;
-        if (keyFetchAttempts === KEY_FETCH_LIMIT) {
-          // `remote.sh status` shows a refusal record, so the waiting is visible
-          // there too; the next good cycle clears it.
-          try {
-            await recordRefusalCall(config.local_team, {
-              status: null, code: KEY_IMPORT_REQUIRED, at: nowCall(), endpoint_host: hostOf(config.endpoint),
-            });
-          } catch { /* best-effort */ }
-          process.stderr.write(ownKey
-            ? `agmsg: another machine rotated the team key, and the server holds no copy of it; queued messages are kept and it will keep asking once a minute. If this team keeps its own key (it was connected with --e2ee), the new one comes by hand. ${keyImportRoute(config.local_team, scriptsRoot, true)}\n`
-            : `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. ${keyImportRoute(config.local_team, scriptsRoot, false)}\n`);
+        const approvalRequired = status === ESCROW_SYNC_APPROVAL_REQUIRED;
+        if ((ownKey || approvalRequired) && keyFetchAttempts < KEY_FETCH_LIMIT) keyFetchAttempts = KEY_FETCH_LIMIT;
+        const route = ownKey ? "own" : approvalRequired ? "approval" : "checking";
+        if (route !== keyWaitRoute) {
+          await recordKeyWait(config.local_team, route, scriptsRoot, { ...dependencies, endpoint: config.endpoint });
+          keyWaitRoute = route;
         }
         // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.
         const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, ESCROW_RETRY_CAP_MS) : 0;
@@ -6274,9 +6858,23 @@ export async function pullBootstrap(args, dependencies = {}) {
             `retention has already cut the roster history this would otherwise replay; nothing ` +
             `was written. Rerun: ${pullRerunCommand(args, serverUrl)}`);
         }
-        process.stderr.write(
-          `agmsg: the server's roster snapshot could not be read or verified (${error.message}); ` +
-          "the full roster history is still on the server, so it will be replayed instead.\n");
+        // A computer that simply has no key yet is not a fault: the snapshot
+        // is sealed, the key arrives with the approval this pull is about to
+        // ask for, and the replay below is the expected road, so nothing is
+        // printed for it. Any other reason (a network error before the key was
+        // looked at, a snapshot that does not open although the key is here)
+        // keeps its line. Both are recorded; the record says key_here: false only
+        // when the reason is exactly the missing key, and makes no claim about
+        // a key otherwise.
+        const noKeyYet = error?.state === "pending_key" && error.message === "age identity is not installed";
+        await eventCall("pull.bootstrap.roster_snapshot_unread", {
+          reason: error.message, replaying_history: true, ...(noKeyYet ? { key_here: false } : {}),
+        });
+        if (!noKeyYet) {
+          process.stderr.write(
+            `agmsg: the server's roster snapshot could not be read or verified (${error.message}); ` +
+            "the full roster history is still on the server, so it will be replayed instead.\n");
+        }
       }
     }
     if (opened) {
@@ -7399,13 +7997,18 @@ export async function checkEpochKeys(args) {
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
-  if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
+  if (!["configure", "held-age-state", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
         "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check", "check-epoch-keys", "export-age-chain"].includes(command)) {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
+  if (command === "held-age-state") {
+    const state = args["for-key-wait"] === undefined ? await heldAgeState(args.team)
+      : { epoch: await heldKeyEpochForNotice(requireName(args.team, "team"), true) };
+    process.stdout.write(`${canonicalJson(state)}\n`); return;
+  }
   if (command === "export-age-snapshot") { await exportAgeSnapshot(args); return; }
   if (command === "export-age-chain") { await exportAgeChain(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
@@ -7463,7 +8066,8 @@ async function main() {
     if (args.scope !== undefined && args.scope !== "malformed") {
       throw new Error("scope must be 'malformed' when given");
     }
-    await reprocessCycle(config, limit, {}, args.scope ?? "");
+    const result = await reprocessCycle(config, limit, {}, args.scope ?? "");
+    if (!args.scope && result.blocking_remaining === false) await clearKeyWait(team);
     return;
   }
   if (command === "unlock-catch-up") {

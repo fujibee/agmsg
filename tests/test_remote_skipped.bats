@@ -73,6 +73,17 @@ write_skipped() {
   grep -qF 'read marks for carol are paused' <<<"$output"
 }
 
+# Read state as covered ranges: a member the server deferred, and a member whose ranges were clipped.
+@test "status says a deferred member waits and a clipped member's tail is not synced yet, both by themselves" {
+  printf '%s\n' '{"type":"sync_read_paused","updated_at":"2026-12-29T00:00:00Z","reason":"read-state-limit-exceeded","members":[{"member_id":"018f3f7e-0000-7000-8000-000000000010","agent":"bob","reason":"deferred","limit":4096},{"member_id":"018f3f7e-0000-7000-8000-000000000020","agent":"carol","reason":"clipped","above":"8192"},{"member_id":"018f3f7e-0000-7000-8000-000000000030","agent":"dave"}]}' \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.read-paused.json"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  grep -qF 'read marks for bob are waiting: they are split into more runs than the server keeps. They go out by themselves once the unread messages between them are read.' <<<"$output"
+  grep -qF 'read marks for carol above 8192 are not synced yet: they go out by themselves once the unread messages below them are read.' <<<"$output"
+  grep -qF 'read marks for dave are paused: too many reads after an unread message.' <<<"$output"
+}
+
 @test "no paused record, or an unreadable one, prints no paused line" {
   run bash "$SCRIPTS/remote.sh" status testteam
   [ "$status" -eq 0 ]

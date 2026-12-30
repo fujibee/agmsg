@@ -334,8 +334,11 @@ function pushCursor(messages, state) {
 function validatePrepare(records) {
   if (records.length !== 1) fail("prepare requires exactly one record");
   const input = records[0];
-  const keys = Object.keys(input).sort().join(",");
+  // server_current_seq is optional: the server's sequence as the caller read it. A store
+  // whose cursor is behind it seals and reserves nothing in this call (see prepare).
+  const keys = Object.keys(input).filter((key) => key !== "server_current_seq").sort().join(",");
   if (keys !== "allow_new,cipher,envelope_v,key_id,max_blob_bytes,recipients,type" ||
+      (input.server_current_seq !== undefined && !/^(0|[1-9][0-9]*)$/.test(String(input.server_current_seq))) ||
       input.type !== "sync_prepare" || input.envelope_v !== 1 ||
       !["none", "age-v1"].includes(input.cipher) || typeof input.allow_new !== "boolean" ||
       !Number.isInteger(input.max_blob_bytes) || input.max_blob_bytes < 1 ||
@@ -373,7 +376,10 @@ function prepare(path, target, limit, inputText) {
     if (!observedDigests.has(message.local_id)) observedDigests.set(message.local_id, digest);
   }
   const newlyConflictedIds = new Set(newConflicts.map((conflict) => conflict.local_id));
-  for (const message of messages) {
+  // Behind the server: nothing is sealed, reserved or republished; the caller reads first.
+  const behind = input.server_current_seq !== undefined &&
+    BigInt(state.transportCursor) < BigInt(input.server_current_seq);
+  for (const message of behind ? [] : messages) {
     if (pending.length >= limit) break;
     if (state.conflictsByLocalId.has(message.local_id) || newlyConflictedIds.has(message.local_id)) {
       continue;
@@ -410,7 +416,7 @@ function prepare(path, target, limit, inputText) {
       committed_at: new Date().toISOString() });
   }
   process.stdout.write(`${JSON.stringify({ type: "sync_state", driver_generation: generation,
-    transport_cursor: state.transportCursor })}\n`);
+    transport_cursor: state.transportCursor, behind })}\n`);
   for (const reservation of pending) {
     process.stdout.write(`${JSON.stringify({ type: "sync_push_candidate",
       local_position: reservation.local_position, local_id: reservation.local_id,
@@ -636,8 +642,13 @@ function reprocess(path, target, limit, afterText, scope) {
   const state = fold(records, target);
   process.stdout.write(`${JSON.stringify({ type: "sync_state", driver_generation: generation,
     transport_cursor: state.transportCursor })}\n`);
+  // Final rows (refused because the key is OLDER than the one in force at the
+  // place) are not candidates and do not block; see the sqlite driver. Only the
+  // default scope: it is the one that decides whether a start may go on.
+  const isFinal = (message) => (scope ?? "") === "" && message.status === "policy_violation" &&
+    message.reason === "key-older-than-in-force";
   const eligible = [...state.quarantineByWire.values()]
-    .filter((message) => statuses.includes(message.status))
+    .filter((message) => statuses.includes(message.status) && !isFinal(message))
     .sort((left, right) => BigInt(left.server_seq) < BigInt(right.server_seq) ? -1 :
       BigInt(left.server_seq) > BigInt(right.server_seq) ? 1 : left.id.localeCompare(right.id))
     .filter((message) => afterReprocessToken(message, after));
@@ -682,6 +693,15 @@ async function main() {
     reconcile(path, target, input);
   } else if (operation === "apply") {
     apply(path, target, input);
+  } else if (operation === "final-count") {
+    // Rows refused because their key is older than the one in force at their place.
+    const records = readRecords(path);
+    const state = fold(records, target);
+    let count = 0;
+    for (const message of state.quarantineByWire.values()) {
+      if (message.status === "policy_violation" && message.reason === "key-older-than-in-force") count += 1;
+    }
+    process.stdout.write(`${JSON.stringify({ type: "sync_final_count", count })}\n`);
   } else if (operation === "reprocess") {
     const limit = Number(extra);
     if (input.trim() !== "" || !Number.isInteger(limit) || limit < 1 || limit > 1000) {
