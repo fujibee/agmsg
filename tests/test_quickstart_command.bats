@@ -60,13 +60,32 @@ _first_command() {
     "exec '$REAL_GIT' \"\$@\"" > "$stub/git"
   chmod +x "$stub/curl" "$stub/git"
 
+  # The installer starts agmsgd for a hand-over; this stand-in records the
+  # start instead, so nothing keeps running after the test.
+  printf '%s\n' '#!/usr/bin/env bash' "echo \"\$*\" >> '$BATS_TEST_TMPDIR/daemon-start'" > "$stub/daemon-start"
+  chmod +x "$stub/daemon-start"
+
+  # The real Codex profile of whoever runs the suite must not change.
+  local real_codex="" before=""
+  if [ -n "${CODEX_HOME:-}" ] && [ -f "$CODEX_HOME/config.toml" ]; then
+    real_codex="$CODEX_HOME/config.toml"
+    before="$(cksum < "$real_codex")"
+  fi
+
   local args="${cmd#npx agmsg}"
+  # A clean environment: nothing from the caller's shell (CODEX_HOME,
+  # XDG_CONFIG_HOME, any AGMSG_* override) reaches the installer.
   # shellcheck disable=SC2086 # the readme's words, split as a shell would
-  run env -u AGMSG_CMD -u AGMSG_HOME -u AGMSG_INSTALL_HOME -u AGMSG_STORAGE_PATH \
-    HOME="$home" USERPROFILE="$home" PATH="$stub:$PATH" \
+  run env -i HOME="$home" USERPROFILE="$home" CODEX_HOME="$home/.codex" \
+    PATH="$stub:$PATH" TMPDIR="$BATS_TEST_TMPDIR" LANG=C.UTF-8 \
+    AGMSG_TEST_DAEMON_START="$stub/daemon-start" \
     node "$work/package/bin/agmsg.js" $args </dev/null
   echo "$output"
   [ "$status" -eq 0 ]
   [ -f "$home/.agents/skills/agmsg/scripts/agmsg" ]
   [ -f "$home/.claude/commands/agmsg.md" ]
+  if [ -n "$real_codex" ]; then
+    [ "$(cksum < "$real_codex")" = "$before" ]
+  fi
+  ! pgrep -f "$home/" >/dev/null
 }

@@ -120,16 +120,18 @@ function checkInstall(dir, label) {
 // own runtime or send.sh). Anything else is 'present', and the entry prints
 // help instead of installing, so an existing or damaged install is never
 // replaced without being asked for by name.
+// Only a confirmed absence counts: an unreadable skills directory, or a
+// default entry that is a dangling link, is 'present' (usage, nothing run).
 function installState(env, skillsDirForTest) {
   if (env.AGMSG_CMD !== undefined && env.AGMSG_CMD !== '') return 'present';
   const root = skillsDirForTest || skillsRoot();
-  if (exists(path.join(root, 'agmsg'))) return 'present';
-  let names = [];
+  let names;
   try {
     names = fs.readdirSync(root);
-  } catch (_) {
-    return 'none';
+  } catch (e) {
+    return e && e.code === 'ENOENT' ? 'none' : 'present';
   }
+  if (names.includes('agmsg')) return 'present';
   const named = names.some((n) =>
     exists(path.join(root, n, 'scripts', 'agmsg')) || exists(path.join(root, n, 'scripts', 'send.sh')));
   return named ? 'present' : 'none';

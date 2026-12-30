@@ -64,6 +64,28 @@ _bare_run() {
   [ ! -e "$BATS_TEST_TMPDIR/stub/.curl-called" ]
 }
 
+@test "bin/agmsg.js: no arguments with a dangling default link is not overwritten" {
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home/.agents/skills"
+  ln -s "$BATS_TEST_TMPDIR/gone" "$home/.agents/skills/agmsg"
+  _bare_run "$home"
+  [ "$status" -eq 2 ]
+  grep -Fq -- "Usage:" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/stub/.curl-called" ]
+}
+
+@test "bin/agmsg.js: no arguments with an unreadable skills directory does not install" {
+  [ "$(id -u)" != 0 ] || skip "root reads any directory"
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home/.agents/skills"
+  chmod 000 "$home/.agents/skills"
+  _bare_run "$home"
+  chmod 755 "$home/.agents/skills"
+  [ "$status" -eq 2 ]
+  grep -Fq -- "Usage:" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/stub/.curl-called" ]
+}
+
 @test "bin/agmsg.js: no arguments with another skill but no agmsg install still installs" {
   local home="$BATS_TEST_TMPDIR/home"
   mkdir -p "$home/.agents/skills/other-skill/scripts"
