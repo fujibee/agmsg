@@ -69,6 +69,15 @@ _shims() {
   PATH="$dir:$PATH"
 }
 
+# How many programs the log names, counted with shell builtins only: counting with wc and tr would start two more
+# shimmed programs, and the shim of tr writes into this same log while wc reads it (a race that made the count
+# 4 or 5, seen on the CI runner).
+_spawned() {
+  local n=0 _line
+  while IFS= read -r _line; do n=$((n + 1)); done < "$BATS_TEST_TMPDIR/spawn.log"
+  printf '%s' "$n"
+}
+
 _unread() { storage_list_unread demo bob | jq -s 'length'; }
 
 @test "read-state apply: the number of programs started does not grow with the number of exact lines" {
@@ -78,11 +87,17 @@ _unread() { storage_list_unread demo bob | jq -s 'length'; }
   _shims
   : > "$BATS_TEST_TMPDIR/spawn.log"
   (storage_sync_apply_read_state demo "$SERVER_ID" "$TEAM_ID" 1 < "$BATS_TEST_TMPDIR/small.json" >/dev/null)
-  small=$(wc -l < "$BATS_TEST_TMPDIR/spawn.log" | tr -d ' ')
+  small=$(_spawned)
   : > "$BATS_TEST_TMPDIR/spawn.log"
   (storage_sync_apply_read_state demo "$SERVER_ID" "$TEAM_ID" 1 < "$BATS_TEST_TMPDIR/large.json" >/dev/null)
-  large=$(wc -l < "$BATS_TEST_TMPDIR/spawn.log" | tr -d ' ')
+  large=$(_spawned)
   printf 'programs: 20 lines -> %s, 60 lines -> %s\n' "$small" "$large" >&2
+  # The names, so a failure says WHICH programs were started (counted from the last run, the large one).
+  printf 'programs started by the large run: %s\n' "$(sort "$BATS_TEST_TMPDIR/spawn.log" | uniq -c | paste -sd, -)" >&2
+  # The count does not grow with the input, and it is the driver call's own four programs: one jq reads the
+  # answer, one probes jq, a store query goes through cat and tr. The count is taken with builtins: a count made
+  # with `wc | tr` starts the shimmed tr, which writes into this same log while wc reads it. The names are printed
+  # above for a failure. The old per-line loop gave 110 and 310.
   [ "$small" -eq "$large" ]
   [ "$large" -le 4 ]
 }
@@ -154,10 +169,10 @@ _unread() { storage_list_unread demo bob | jq -s 'length'; }
   _shims
   : > "$BATS_TEST_TMPDIR/spawn.log"
   (storage_sync_reconcile_push demo "$SERVER_ID" "$TEAM_ID" 1 < "$BATS_TEST_TMPDIR/a20.json" >/dev/null 2>&1) || true
-  small=$(wc -l < "$BATS_TEST_TMPDIR/spawn.log" | tr -d ' ')
+  small=$(_spawned)
   : > "$BATS_TEST_TMPDIR/spawn.log"
   (storage_sync_reconcile_push demo "$SERVER_ID" "$TEAM_ID" 1 < "$BATS_TEST_TMPDIR/a60.json" >/dev/null 2>&1) || true
-  large=$(wc -l < "$BATS_TEST_TMPDIR/spawn.log" | tr -d ' ')
+  large=$(_spawned)
   [ "$small" -eq "$large" ]
   run storage_sync_reconcile_push demo "$SERVER_ID" "$TEAM_ID" 1 <<< '{"type":"sync_push_ack","local_position":1,"id":"550e8400-e29b-41d4-a716-000000000001","server_seq":"x","disposition":"stored"}'
   [ "$status" -eq 13 ]
