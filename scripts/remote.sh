@@ -3439,7 +3439,7 @@ cmd_pull() {
   # a handed bundle (unlock); every check there applies, and nothing is
   # installed unless all of them pass. A manual end-to-end team never takes a
   # key from the server: this runs only for a team pulled by device approval.
-  local escrow_refused=0 fetch_key=0 freshness=0 held_key=0 key_check_unconfirmed=0
+  local escrow_refused=0 fetch_key=0 freshness=0 held_key=0 key_check_unconfirmed=0 key_installed=0
   _remote_holds_current_key "$team" "$cfg" && held_key=1
   if [ "$device_pulled" -eq 1 ] && [ "$binding_cipher" = "age-v1" ] \
       && [ "$(_remote_team_mode_of "$cfg")" != own ] \
@@ -3467,6 +3467,7 @@ cmd_pull() {
     [ "$held_key" -eq 0 ] || ask_for_team=0
     if _REMOTE_ESCROW_NO_KEY_QUIET=1 _remote_escrow_install_asking "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$pulled_id" "$device_origin" "$ask_for_team"; then
       echo "The team key came from the server's escrow."
+      key_installed=1
     else
       if [ "$held_key" -eq 1 ]; then
         # A newer escrow entry need not have an effective change record yet.
@@ -3497,6 +3498,17 @@ cmd_pull() {
         fi
       fi
     fi
+  fi
+
+  # Rows this pull stored sealed while the sync was not yet set up (cipher "not configured") may be
+  # opened by a key this computer already holds, among them the record of a key change. Nothing
+  # else reads them again: the cursor is past them, and the installed-key road (unlock) did not
+  # run. One local reprocess here, only when the pull stored such rows, so the change reaches the
+  # journal before this computer seals anything. A failure is said and does not fail the pull.
+  if [ "$held_key" -eq 1 ] && [ "$key_installed" -eq 0 ] && [ "$binding_cipher" = "age-v1" ] \
+      && [ "${pulled_s:-0}" != 0 ] && [ "${pulled_s:-0}" != -1 ]; then
+    # Nothing to say when it fails: the engine's own catch-up runs before its next seal and tries again.
+    bash "$SCRIPT_DIR/remote-sync.sh" reprocess --team "$team" >/dev/null 2>&1 || true
   fi
 
   # Named for what it HOLDS. It is set when the key is missing, so the name

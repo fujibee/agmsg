@@ -624,6 +624,7 @@ function afterReprocessToken(message, after) {
 const REPROCESS_SCOPES = {
   "": ["unsupported_cipher", "pending_key", "authentication_failed", "malformed", "policy_violation"],
   malformed: ["malformed"],
+  unconfigured: ["unsupported_cipher"],
 };
 
 function reprocess(path, target, limit, afterText, scope) {
@@ -648,7 +649,8 @@ function reprocess(path, target, limit, afterText, scope) {
   const isFinal = (message) => (scope ?? "") === "" && message.status === "policy_violation" &&
     message.reason === "key-older-than-in-force";
   const eligible = [...state.quarantineByWire.values()]
-    .filter((message) => statuses.includes(message.status) && !isFinal(message))
+    .filter((message) => statuses.includes(message.status) && !isFinal(message) &&
+      (scope !== "unconfigured" || message.reason === "age-v1 is not configured"))
     .sort((left, right) => BigInt(left.server_seq) < BigInt(right.server_seq) ? -1 :
       BigInt(left.server_seq) > BigInt(right.server_seq) ? 1 : left.id.localeCompare(right.id))
     .filter((message) => afterReprocessToken(message, after));

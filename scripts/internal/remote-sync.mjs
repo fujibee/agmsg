@@ -753,9 +753,166 @@ export async function keyRotationPending(config) {
   });
 }
 
+// A computer that holds the key chain up to a newer epoch must also have that epoch's
+// change record in its journal, or the epoch is not in force here and nothing may be
+// sealed (see selectWriteProfile). Normally the record arrives with a pull. A computer
+// that STARTED above it (a host, or a snapshot written after the change) never pulls it,
+// so the place is taken from the held chain (effective_from_seq - 1) and CHECKED against
+// the stream: the one message at that place is fetched, opened and compared with the
+// held epoch (number, key id, key fingerprint), then journaled like any pulled record.
+//   - the record does not match the held epoch: this computer goes on with the chain it holds,
+//     as it always did for a record it never pulled; one engine-log event names the two key ids.
+//     (A record that was PULLED and does not fit still stops in activateKeyRotations, as before.)
+//   - the place is below the server's retention floor, or the record cannot be opened
+//     here: the held chain alone puts the epoch in force, said in the engine log only;
+//   - the request fails: the error goes up and the next cycle asks again.
+export async function confirmKeyChanges(config, capabilities, dependencies = {}) {
+  if (config.cipher_profile !== "age-v1" || !config.age_v1) return;
+  const chain = ageSnapshotChain(config.age_v1);
+  if (chain.length < 2) return;
+  const requestCall = dependencies.requestCall ?? request;
+  const evaluateCall = dependencies.evaluateCall ?? evaluatePull;
+  const rosterDriverCall = dependencies.rosterDriverCall ?? rosterDriver;
+  const eventCall = dependencies.eventCall ?? event;
+  const activateCall = dependencies.activateKeyRotationsCall ?? activateKeyRotations;
+  const floor = BigInt(capabilities.min_available_seq);
+  const current = BigInt(capabilities.current_seq);
+  let journaledNow = false;
+  for (let index = 1; index < chain.length; index += 1) {
+    const epoch = chain[index].history?.at(-1);
+    if (!epoch) continue;
+    const revision = String(epoch.epoch_revision);
+    // Already in force here (journaled, or taken from the chain before): nothing to look up.
+    if (ageHistory(config).some((entry) => String(entry.epoch_revision) === revision)) continue;
+    const known = (await journalKeyRotations(config)).some((rotation) => String(rotation.epoch) === revision);
+    if (known || (await readChainOnly(config)).has(revision)) continue;
+    const place = BigInt(epoch.effective_from_seq) - 1n;
+    const chainOnly = async (why) => {
+      await recordChainOnly(config, revision);
+      await activateCall(config);
+      journaledNow = true;
+      await note(eventCall, "key-change.chain-only", { epoch: revision, server_seq: String(place), why });
+    };
+    if (place < 1n || place < floor || place > current) { await chainOnly("record-not-on-server"); continue; }
+    const page = await requestCall(config, `/v1/messages?after=${place - 1n}&limit=1`);
+    const message = page?.messages?.[0];
+    if (!message || BigInt(message.server_seq) !== place) { await chainOnly("record-not-on-server"); continue; }
+    const evaluated = await evaluateCall(config, capabilities, message);
+    if (evaluated.status !== "importable") { await chainOnly(`cannot-open:${evaluated.status}`); continue; }
+    const projection = evaluated.projection;
+    const fingerprint = epoch.recipients?.length === 1 ?
+      createHash("sha256").update(epoch.recipients[0], "utf8").digest("hex") : null;
+    if (projection?.kind !== "key_rotated" || String(projection.epoch) !== revision ||
+        projection.key_id !== epoch.key_id || projection.fingerprint !== fingerprint) {
+      // Not a new stop: a computer that never pulled this record does what it always did and
+      // trusts the key chain it holds. One event with the two key ids (ids only), once per start.
+      await note(eventCall, "key-change.mismatch", { epoch: revision, server_seq: String(place),
+        held_key_id: epoch.key_id, record_key_id: projection?.key_id ?? null });
+      await recordChainOnly(config, revision);
+      await activateCall(config);
+      journaledNow = true;
+      continue;
+    }
+    await rosterDriverCall("apply", config, [{ type: "sync_pull_message", ...message, ...evaluated }]);
+    await activateCall(config);
+    journaledNow = true;
+  }
+  return journaledNow;
+}
+
+// Epochs of the HELD, authority-confirmed chain whose change record could not be checked
+// against the stream (gone below the server's retention floor, or not openable here, or not
+// matching: see confirmKeyChanges). Kept in memory only, on the configuration of this engine
+// start, and worked out again at every start from the held chain, the journal and this
+// server's own answer: nothing durable, so nothing can outlive the binding it was decided for.
+// They take part in the ONE ordered walk in activateKeyRotations, between the journaled changes.
+async function readChainOnly(config) {
+  return new Set((config.age_v1_chain_only ?? []).map(String));
+}
+async function recordChainOnly(config, revision) {
+  config.age_v1_chain_only = [...await readChainOnly(config), String(revision)]
+    .filter((value, index, list) => list.indexOf(value) === index);
+}
+
+async function registerHeldIdentity(config, epoch, where) {
+  const identityPath = replacementIdentityPath(config.local_team, epoch.key_id);
+  try {
+    await lstat(identityPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      const missing = new Error(
+        `key rotation ${where} selected epoch ${epoch.epoch_revision} with key_id=${epoch.key_id}; ` +
+        "import that key out of band before sync can continue");
+      missing.code = KEY_IMPORT_REQUIRED;
+      throw missing;
+    }
+    throw error;
+  }
+  const identity = readNativeAgeIdentity(identityPath);
+  if (identity.recipient !== epoch.recipients[0]) {
+    throw new Error(
+      `replacement key ${epoch.key_id} for epoch ${epoch.epoch_revision} does not match ` +
+      "the authority-confirmed recipient manifest");
+  }
+  config.age_v1.identity_files[epoch.key_id] = identityPath;
+}
+
+// Rows a pull stored while the sync was not yet set up ("age-v1 is not configured") may be
+// opened by a key held here, among them the record of a key change. Nothing else reads them
+// again (the cursor is past them), and a message sealed before they are read would use the
+// old key. So this runs BEFORE the first seal of an engine's life (and of every fetch round):
+// one local look at the store; only when such rows exist, the reprocess, then the key history is
+// built again. A failure is returned, not thrown: the cycle goes on receiving, seals nothing, and
+// asks again next cycle.
+export async function catchUpStoredRows(config, dependencies = {}) {
+  if (config.cipher_profile !== "age-v1" || !config.age_v1 || config.age_v1_catch_up_done === true) {
+    return { ok: true };
+  }
+  const driverCall = dependencies.driverCall ?? driver;
+  const eventCall = dependencies.eventCall ?? event;
+  const reprocessCall = dependencies.reprocessCall ?? reprocessCycle;
+  const activateCall = dependencies.activateKeyRotationsCall ?? activateKeyRotations;
+  try {
+    // A driver that does not state the scope among its capabilities (an outside driver written
+    // before it) cannot tell: go on as before, said once. A driver that states it and then fails
+    // is a real failure and holds the sealing (below). Told apart by the stated capability, never
+    // by the text of an error.
+    const stated = dependencies.driverCall ? await driverCall("capabilities", config, [])
+      : await driverCapabilitiesOnce(config, driverCall);
+    if (!Array.isArray(stated?.[0]?.capabilities) || !stated[0].capabilities.includes("reprocess-unconfigured")) {
+      await eventCall("catch-up.unavailable", { reason: "driver-does-not-state-the-scope" });
+      config.age_v1_catch_up_done = true;
+      return { ok: true };
+    }
+    const probe = await driverCall("reprocess", config, [], ["1", "", "unconfigured"]);
+    const { candidates } = validateReprocessDriverPage(probe, 1, null);
+    if (candidates.length > 0) {
+      await eventCall("catch-up.started", {});
+      const result = await reprocessCall(config, 100, {}, "unconfigured");
+      await activateCall(config);
+      // Rows that arrived while it ran, or that it could not finish, are still owed: not done,
+      // nothing sealed this cycle, asked again next cycle. A row no held key opens leaves this
+      // state (its reason changes), so it never waits for ever.
+      if (result?.blocking_remaining === true) {
+        await eventCall("catch-up.pending", {});
+        return { ok: false };
+      }
+    }
+    config.age_v1_catch_up_done = true;
+    return { ok: true };
+  } catch (error) {
+    // A key that has to be imported is the usual stop, and says so itself; anything else is
+    // tried again next cycle.
+    if (error?.code === KEY_IMPORT_REQUIRED) throw error;
+    await eventCall("catch-up.failed", { message: String(error?.message ?? error).slice(0, 160) });
+    return { ok: false };
+  }
+}
+
 export async function activateKeyRotations(config) {
   const rotations = await journalKeyRotations(config);
-  if (rotations.length === 0) {
+  const chainOnly = await readChainOnly(config);
+  if (rotations.length === 0 && chainOnly.size === 0) {
     config.age_v1_runtime_history = [];
     return;
   }
@@ -780,8 +937,25 @@ export async function activateKeyRotations(config) {
     winners.push(rotation);
   }
   const runtime = [];
+  // A checked chain-only epoch that comes next is taken from the held chain alone.
+  const takeChainOnly = async () => {
+    while (chainOnly.has(String(revision + 1n)) && !winners.some((entry) => entry.epoch === String(revision + 1n))) {
+      const held = ageSnapshots[Number(revision + 1n)]?.history?.at(-1);
+      if (!held || String(held.epoch_revision) !== String(revision + 1n) || held.recipients?.length !== 1) break;
+      await registerHeldIdentity(config, held, `of the held chain at epoch ${held.epoch_revision}`);
+      runtime.push(held);
+      revision += 1n;
+    }
+  };
   for (const rotation of winners) {
+    await takeChainOnly();
     const expectedRevision = revision + 1n;
+    if (BigInt(rotation.epoch) !== expectedRevision && ageSnapshots[Number(expectedRevision)]) {
+      // The held chain names the epoch in between and nothing has confirmed it yet (a restart
+      // forgets what was worked out): the walk stops here, the later journaled changes wait, and
+      // the cycle's check of the held chain (confirmKeyChanges) decides, then walks again.
+      break;
+    }
     if (BigInt(rotation.epoch) !== expectedRevision) {
       throw new Error(
         `key rotation epoch ${rotation.epoch} is not the next epoch ${expectedRevision}`);
@@ -837,6 +1011,7 @@ export async function activateKeyRotations(config) {
     config.age_v1.identity_files[rotation.key_id] = identityPath;
     runtime.push(epoch);
   }
+  await takeChainOnly();
   config.age_v1_runtime_history = runtime;
 }
 
@@ -3562,10 +3737,27 @@ function currentLocalPolicy(config, serverSeq) {
 
 function ageHistory(config) {
   const initial = ageSnapshotChain(config.age_v1)[0]?.history ?? [];
-  return [
-    ...initial,
-    ...(config.age_v1_runtime_history ?? []),
-  ];
+  // Journaled changes and checked chain-only epochs, in order, as activateKeyRotations built them.
+  const runtime = config.age_v1_runtime_history ?? [];
+  return [...initial, ...runtime]
+    .sort((left, right) => BigInt(left.epoch_revision) < BigInt(right.epoch_revision) ? -1 :
+      BigInt(left.epoch_revision) > BigInt(right.epoch_revision) ? 1 : 0);
+}
+
+export function ageHistoryFor(config) { return ageHistory(config); }
+
+// The epoch entry of a key id among every key this computer holds: the history of the latest
+// confirmed snapshot (it carries all epochs up to it), the first snapshot's, and the journaled
+// runtime epochs. First match from the newest.
+export function heldEpoch(config, keyId) {
+  const chain = ageSnapshotChain(config.age_v1);
+  const lists = [...chain].reverse().map((snapshot) => snapshot.history ?? []);
+  lists.push(config.age_v1_runtime_history ?? []);
+  for (const list of lists) {
+    const entry = [...list].reverse().find((candidate) => candidate.key_id === keyId);
+    if (entry) return entry;
+  }
+  return null;
 }
 
 // The epoch a roster snapshot AT `sequence` is sealed under: the one
@@ -3768,6 +3960,21 @@ export function selectWriteProfile(config, value) {
     if (!epoch || !Array.isArray(epoch.recipients)) {
       return { eligible: false, reason: "age-epoch-unavailable", profile };
     }
+    // Holding a newer key is not the same as having it in force: the epoch in
+    // force comes from the key changes this computer has READ. A computer whose
+    // held, authority-confirmed chain names an epoch above the one in force has
+    // not read that change yet, and anything sealed now would use the old key at a
+    // place after the change, where every computer refuses it. Nothing is sealed
+    // until the change is read. Only the confirmed chain counts: a key this
+    // computer staged itself, whose announcement lost, is not in the chain and
+    // holds nothing (it stays under keyRotationPending).
+    const held = ageSnapshotChain(config.age_v1)
+      .map((ageSnapshot) => ageSnapshot?.history?.at(-1)?.epoch_revision)
+      .filter((revision) => revision !== undefined)
+      .reduce((best, revision) => BigInt(revision) > best ? BigInt(revision) : best, -1n);
+    const inForce = ageHistory(config)
+      .reduce((best, entry) => BigInt(entry.epoch_revision) > best ? BigInt(entry.epoch_revision) : best, -1n);
+    if (held > inForce) return { eligible: false, reason: "key-change-unread", profile };
     return { eligible: true, profile, key_id: epoch.key_id, recipients: epoch.recipients };
   }
   return { eligible: false, reason: "cipher-profile-unsupported", profile };
@@ -5056,7 +5263,18 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // rotation) can change with the local store's own fingerprint never
   // moving at all (#1836 review point 3), so the skip decision below checks
   // both, not the fingerprint alone.
-  let writeProfile = selectWriteProfile(config, capabilities);
+  // A held key chain that is ahead of the journal is checked against the stream and
+  // journaled before the write key is chosen (see confirmKeyChanges).
+  const caughtUp = await (dependencies.catchUpStoredRowsCall ?? catchUpStoredRows)(config,
+    { driverCall, eventCall, activateKeyRotationsCall, reprocessCall: dependencies.reprocessCall });
+  await (dependencies.confirmKeyChangesCall ?? confirmKeyChanges)(config, capabilities,
+    { requestCall, evaluateCall, rosterDriverCall, eventCall, activateKeyRotationsCall });
+  // Not read yet: receiving goes on, nothing is sealed this cycle.
+  const chooseProfile = (value) => {
+    const chosen = selectWriteProfile(config, value);
+    return caughtUp.ok ? chosen : { ...chosen, eligible: false, reason: "catch-up-pending" };
+  };
+  let writeProfile = chooseProfile(capabilities);
 
   // idle skip (#1836): the push `prepare` (on the order of 90 process
   // starts between the storage and roster drivers) is skipped when the
@@ -5153,7 +5371,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         if (progress !== null) await readProgressCall(config, null);
       }
       await eventCall("pull.before-seal", { from: behindState.transport_cursor, to: prePulled.cursor });
-      writeProfile = selectWriteProfile(config, prePulled.pullCapabilities);
+      writeProfile = chooseProfile(prePulled.pullCapabilities);
       rotationPending = writeProfile.eligible && await keyRotationPending(config);
       prepareInput[0] = { ...prepareInput[0], cipher: writeProfile.profile,
         key_id: writeProfile.key_id ?? null, recipients: writeProfile.recipients ?? [],
@@ -7083,8 +7301,10 @@ export async function unlockCatchUp(config, dependencies = {}) {
   } catch {
     throw new Error("the roster snapshot blob is not a sealed envelope");
   }
-  const epochEntry = typeof keyId === "string" ?
-    ageHistory(config).find((entry) => entry.key_id === keyId) : null;
+  // The keys this computer HOLDS (the latest confirmed snapshot chain), not only the ones
+  // in force from its journal: a computer that holds the newer key but has not yet taken in
+  // the change record would otherwise say its key is "not installed" and stay locked.
+  const epochEntry = typeof keyId === "string" ? heldEpoch(config, keyId) : null;
   const identityFile = epochEntry ? config.age_v1?.identity_files?.[keyId] : null;
   if (!identityFile) {
     throw new Error("this team's key is still not installed for the roster snapshot's key_id");
