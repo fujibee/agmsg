@@ -202,10 +202,10 @@ test("a gate that never says stop changes nothing: the read finishes and the mes
 // pages (the clock gate), over as many rounds as it takes. Every server sequence is applied once
 // and in order, no round posts the waiting message while older messages are unread, the message
 // goes out exactly once in the round that reaches the end, and the behind-by count falls.
-async function runBacklogRounds({ behind = 1000, pageSize = 100, pagesPerRound = 3, keyChangeAt = 0 } = {}) {
+async function runBacklogRounds({ behind = 1000, pageSize = 100, pagesPerRound = 3, keyChangeAt = 0, rosterAt = [] } = {}) {
   const start = 10, end = start + behind;
-  const applied = [], postedIds = [], roundCounts = [], refusals = [];
-  let cursor = start, prepared = 0, keyImported = false;
+  const applied = [], postedIds = [], roundCounts = [], refusals = [], rosterApplied = [], readStateRounds = [];
+  let cursor = start, prepared = 0, keyImported = false, currentRound = 0;
   const caps = { protocol_version: 1, server_instance_id: binding.server_instance_id,
     team_id: binding.remote_team_id, team_name: "demo", min_available_seq: "0",
     current_seq: String(end), next_sequence_boundary: String(end + 1),
@@ -256,12 +256,23 @@ async function runBacklogRounds({ behind = 1000, pageSize = 100, pagesPerRound =
       if (op === "reconcile") return [];
       throw new Error("unexpected driver operation " + op);
     },
-    evaluateCall: async () => ({ status: "importable", projection: { from_agent: "alice", to_agent: "bob", body: "hi" } }),
-    logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    // A roster record (a member joining) is applied by the roster driver, before the page's own storage apply and
+    // with the page's cursor record, as the engine does; the storage driver never sees it.
+    evaluateCall: async (_cfg, _caps, message) => rosterAt.includes(Number(message.server_seq))
+      ? { status: "importable", projection: { kind: "member_joined", member_id: "m" + message.server_seq } }
+      : { status: "importable", projection: { from_agent: "alice", to_agent: "bob", body: "hi" } },
+    rosterDriverCall: async (op, _cfg, input) => {
+      if (op === "prepare") return [{ type: "roster_sync_state", transport_cursor: String(cursor) }];
+      if (op === "apply") for (const record of input) if (record.type === "sync_pull_message") rosterApplied.push(Number(record.server_seq));
+      return [];
+    },
+    logApplyCall: async () => {}, eventCall: async () => {},
+    readStateCycleCall: async () => { readStateRounds.push(currentRound); },
     readProgressCall: async () => {},
     pageGateCall: gate,
   });
   for (let round = 1; round <= 40; round += 1) {
+    currentRound = round;
     let pages = 0;
     let result;
     try {
@@ -276,7 +287,7 @@ async function runBacklogRounds({ behind = 1000, pageSize = 100, pagesPerRound =
     roundCounts.push({ round, catchingUp: result.catchingUp, cursor, posted: postedIds.length });
     if (result.catchingUp === undefined) break;
   }
-  return { applied, postedIds, roundCounts, refusals, cursorNow: cursor, end };
+  return { applied, postedIds, roundCounts, refusals, rosterApplied, readStateRounds, cursorNow: cursor, end };
 }
 
 test("a 1000-message backlog is read over several bounded rounds: each message once and in order, the waiting message posted once at the end", async () => {
@@ -308,4 +319,24 @@ test("a key change in the middle of the backlog: the batch that meets it is refu
   assert.equal(cursorNow, end);
   assert.equal(postedIds.length, 1, "the waiting message goes out exactly once, after the end");
   assert.equal(roundCounts.at(-1).catchingUp, undefined);
+});
+
+test("read marks wait for the first round that reaches the end: no stopped round runs the read-state round, the last one runs it once", async () => {
+  const { roundCounts, readStateRounds } = await runBacklogRounds();
+  assert.deepEqual(readStateRounds, [roundCounts.at(-1).round], "the read-state round ran once, in the round that reached the end");
+});
+
+test("a roster record at a page end or at a page start is applied once, in order, whichever page the stop falls on, with the place right", async () => {
+  // pages of 2 over seq 11..18; a stop after every page: seq 12 closes page 1, 13 opens page 2, 16 closes page 3.
+  for (const rosterAt of [[12], [13], [12, 13], [16], [11, 18], []]) {
+    const { applied, rosterApplied, roundCounts, cursorNow, end } = await runBacklogRounds({ behind: 8, pageSize: 2, pagesPerRound: 1, rosterAt });
+    const label = JSON.stringify(rosterAt);
+    assert.deepEqual(rosterApplied, rosterAt, `each roster record applied once, in order: ${label}`);
+    assert.deepEqual(applied.filter(seq => !rosterAt.includes(seq)), applied, `the storage driver never sees a roster record: ${label}`);
+    assert.deepEqual([...applied, ...rosterApplied].sort((a, b) => a - b), Array.from({ length: 8 }, (_, i) => 11 + i), `every sequence applied exactly once: ${label}`);
+    assert.equal(cursorNow, end, label);
+    const places = roundCounts.map(row => row.cursor);
+    assert.deepEqual(places, [...places].sort((a, b) => a - b), `the place only moves forward: ${label}`);
+    assert.equal(roundCounts.length, 4, `one page per round: ${label}`);
+  }
 });
