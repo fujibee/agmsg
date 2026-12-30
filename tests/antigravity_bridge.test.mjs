@@ -17,6 +17,13 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
 // so 15 seconds can misjudge a normal NEEDS_ATTENTION arrival as a timeout.
 // Raise the limit to 60 seconds.
 async function waitFor(fn){for(let i=0;i<600;i++){if(fn())return;await delay(100);}throw Error('wait timeout');}
+const childEnded=child=>child.exitCode!==null||child.signalCode!==null;
+async function waitForChildEnd(child,output,timeout=60000){
+  const deadline=Date.now()+timeout;
+  while(!childEnded(child)&&Date.now()<deadline)await delay(100);
+  if(!childEnded(child))throw Error(`child end timeout: exitCode=${child.exitCode} signalCode=${child.signalCode}\n${output()}`);
+  return {exitCode:child.exitCode,signalCode:child.signalCode};
+}
 function fixture(driver='sqlite',mode='success',extra={}) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agmsg-agy-test-'));
   const install=path.join(dir,'install'),project=path.join(dir,'project');
@@ -36,8 +43,13 @@ function fixture(driver='sqlite',mode='success',extra={}) {
   const state=()=>{const f=fs.readdirSync(path.join(install,'run')).find(f=>f.endsWith('.state.json'));return JSON.parse(fs.readFileSync(path.join(install,'run',f),'utf8'));};
   return {dir,install,project,env,sh,child,state,unread,output:()=>output,track(c){children.push(c);},async close(){
     for(const c of children){
-      if(c.exitCode===null){try{process.kill(-c.pid,'SIGTERM');}catch{} await Promise.race([once(c,'close'),delay(5000)]);}
-      if(c.exitCode===null&&c.signalCode===null)c.kill('SIGKILL');
+      if(!childEnded(c)){
+        try{process.kill(-c.pid,'SIGTERM');}catch{}
+        try{await waitForChildEnd(c,()=>output,5000);}catch{
+          if(!childEnded(c))c.kill('SIGKILL');
+          await waitForChildEnd(c,()=>output,5000);
+        }
+      }
     }
   }};
 }
@@ -112,7 +124,7 @@ test('stopping peek while idle does not transition to NEEDS_ATTENTION and releas
     await waitFor(()=>f.output().includes('ready')&&fs.existsSync(`${barrier}.reached`));
     f.child.kill('SIGTERM');
     fs.writeFileSync(`${barrier}.release`,'');
-    await waitFor(()=>f.child.exitCode!==null);
+    await waitForChildEnd(f.child,f.output);
     assert.doesNotMatch(f.output(),/NEEDS_ATTENTION/);
     assert.match(f.output(),/stopped/);
     assert.equal(f.state().batch,null);
@@ -124,12 +136,21 @@ test('stopping peek while idle does not transition to NEEDS_ATTENTION and releas
 test('a group stop after peek exits non-zero while idle is treated as a normal stop',async()=>{
   const failure=path.join(os.tmpdir(),`agmsg-peek-failure-${process.pid}-${Date.now()}`);
   const f=fixture('sqlite','success',{AGMSG_TEST_PEEK_FAILURE:failure});
+  const forcedOrder=process.env.AGMSG_TEST_STOP_AFTER_STOPPED==='1';
+  let forcedSignalSent=false;
+  if(forcedOrder)f.child.stdout.on('data',()=>{
+    if(!forcedSignalSent&&f.output().includes('stopped')){
+      forcedSignalSent=true;
+      try{process.kill(-f.child.pid,'SIGTERM');}catch{}
+    }
+  });
   try {
     await waitFor(()=>f.output().includes('ready'));
     await waitFor(()=>fs.existsSync(`${failure}.reached`));
     assert.equal(fs.existsSync(`${failure}.reached`),true);
-    try { process.kill(-f.child.pid,'SIGTERM'); } catch {}
-    await waitFor(()=>f.child.exitCode!==null);
+    if(!forcedOrder)try { process.kill(-f.child.pid,'SIGTERM'); } catch {}
+    const ended=await waitForChildEnd(f.child,f.output);
+    if(forcedOrder||process.env.AGMSG_TEST_STOP_ORDER_PROBE==='1')console.log('stop order',JSON.stringify(ended),f.output());
     assert.doesNotMatch(f.output(),/NEEDS_ATTENTION/);
     assert.match(f.output(),/stopped/);
     assert.equal(f.state().batch,null);
@@ -143,7 +164,7 @@ test('a SIGTERM exit of the peek subprocess while idle is treated as a normal st
   const f=fixture('sqlite','success',{AGMSG_TEST_PEEK_SIGNAL:signal});
   try {
     await waitFor(()=>fs.existsSync(`${signal}.reached`));
-    await waitFor(()=>f.child.exitCode!==null);
+    await waitForChildEnd(f.child,f.output);
     assert.doesNotMatch(f.output(),/NEEDS_ATTENTION/);
     assert.match(f.output(),/stopped/);
     assert.equal(f.state().batch,null);
@@ -169,7 +190,7 @@ test('a SIGTERM exit of verify while idle is treated as a normal stop',async()=>
   try {
     await waitFor(()=>f.output().includes('ready'));
     fs.writeFileSync(`${signal}.arm`,'');
-    await waitFor(()=>f.child.exitCode!==null);
+    await waitForChildEnd(f.child,f.output);
     assert.doesNotMatch(f.output(),/NEEDS_ATTENTION/);
     assert.match(f.output(),/stopped/);
     assert.equal(f.state().batch,null);
