@@ -27,6 +27,7 @@ set -euo pipefail
 #   api.sh get teams
 #   api.sh get teams <team> members
 #   api.sh get teams <team> messages [--agent <name>] [--limit N] [--before-id <id>]
+#   api.sh get teams <team> messages <id>   (one message, plus "on_server": true|false|null)
 #
 # Output is always JSONL — one JSON object per line, UTF-8, no
 # pretty-printing — for every resource, including `teams` (a uniform
@@ -124,9 +125,64 @@ get_members() {
   "
 }
 
+# The two sources a message can be in (the event log, and the legacy table minus the rows the event
+# log already carries), as one CTE named `combined`. Shared by the list and the single-message form.
+_messages_combined_cte() {
+  cat <<'SQL'
+WITH combined AS (
+      SELECT id, team, from_agent, to_agent, body, at AS created_at, seq AS ord
+      FROM events WHERE type='message_sent'
+      UNION ALL
+      SELECT CAST(id AS TEXT) AS id, team, from_agent, to_agent, body, created_at, id AS ord
+      FROM messages
+      -- Skip the copy the event log already carries. Every message is written
+      -- to both tables so external readers of the legacy one keep working
+      -- (#689); without this every message is returned twice, once under its
+      -- event id and once under the legacy rowid.
+      WHERE NOT EXISTS (SELECT 1 FROM events e2 WHERE e2.legacy_id = messages.id)
+    )
+SQL
+}
+
+# One message by id: the list's fields plus "on_server": true when the server acknowledged this
+# message (a pushed row of it carries a server sequence), false when it is queued or not yet
+# acknowledged, null when this team is not synced or the record could not be read. An unknown id
+# prints nothing and exits 0, as the list does. Read only; the same answer in engine and fetch mode.
+# Ids are opaque (a legacy integer id is a decimal string); the same characters the sync lookup accepts.
+get_message_by_id() {
+  local team="$1" id="$2"
+  case "$id" in ''|*[!0-9A-Fa-f-]*) return 0 ;; esac
+  local db; db="$(agmsg_db_path "$team")"
+  [ -f "$db" ] || return 0
+  storage_init "$team" >/dev/null
+  local team_sql id_sql tables combined_cte row
+  team_sql="$(_agmsg_sqlesc "$team")"; id_sql="$(_agmsg_sqlesc "$id")"
+  combined_cte="$(_messages_combined_cte)"
+  tables="$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+    AND name IN ('sync_bindings','sync_messages');" 2>/dev/null | LC_ALL=C tr -d '\r')" || tables=0
+  local on_server="json('null')"
+  if [ "$tables" = 2 ]; then
+    on_server="CASE WHEN NOT EXISTS (SELECT 1 FROM sync_bindings WHERE local_team='$team_sql') THEN json('null')
+      WHEN EXISTS (SELECT 1 FROM sync_messages WHERE local_team='$team_sql' AND local_id=combined.id
+        AND direction='push' AND server_seq IS NOT NULL) THEN json('true') ELSE json('false') END"
+  fi
+  local query_for
+  query_for() {
+    printf '%s' "$combined_cte
+    SELECT json_object('type','message_sent','id',id,'team',team,'from',from_agent,'to',to_agent,
+      'body',body,'at',created_at,'on_server',$1)
+    FROM combined WHERE team='$team_sql' AND id='$id_sql' LIMIT 1;"
+  }
+  row="$(agmsg_sqlite "$db" "$(query_for "$on_server")" 2>/dev/null)" ||
+    row="$(agmsg_sqlite "$db" "$(query_for "json('null')")")"
+  [ -n "$row" ] && printf '%s\n' "$row"
+  return 0
+}
+
 get_messages() {
   local team="$1"
   shift
+  case "${1:-}" in ''|-*) ;; *) get_message_by_id "$team" "$1"; return ;; esac
   local agent="" limit=30 before_id=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -183,19 +239,9 @@ get_messages() {
   # as opaque — a legacy sqlite integer id is a decimal STRING (not a JSON
   # number), same as an event-log UUID, so a consumer parsing id as a string
   # today needs no change as drivers evolve.
+  local combined_cte; combined_cte="$(_messages_combined_cte)"
   agmsg_sqlite "$db" "
-    WITH combined AS (
-      SELECT id, team, from_agent, to_agent, body, at AS created_at, seq AS ord
-      FROM events WHERE type='message_sent'
-      UNION ALL
-      SELECT CAST(id AS TEXT) AS id, team, from_agent, to_agent, body, created_at, id AS ord
-      FROM messages
-      -- Skip the copy the event log already carries. Every message is written
-      -- to both tables so external readers of the legacy one keep working
-      -- (#689); without this every message is returned twice, once under its
-      -- event id and once under the legacy rowid.
-      WHERE NOT EXISTS (SELECT 1 FROM events e2 WHERE e2.legacy_id = messages.id)
-    )
+    $combined_cte
     SELECT json_object(
       'type', 'message_sent',
       'id', id,

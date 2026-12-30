@@ -177,6 +177,87 @@ json_valid_line() {
 
 # --- routing / error paths ---
 
+# --- get teams <team> messages <id> (one message, plus on_server) ---
+
+# A store that is bound to a server: the sync tables exist, one binding row, and the
+# push rows the test names. Test stores only.
+make_bound() {
+  local db; db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; agmsg_db_path testteam' _ "$SCRIPTS")"
+  # prepare is what creates the sync tables, the binding row and one push row per local message.
+  SKILL_DIR="$TEST_SKILL_DIR" bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load
+    printf "%s\n" "{\"type\":\"sync_prepare\",\"envelope_v\":1,\"cipher\":\"none\",\"key_id\":null,\"max_blob_bytes\":1048576,\"allow_new\":true}" |
+      storage_sync_prepare_push testteam 018f3f7e-0000-7000-8000-000000000000 018f3f7e-0000-7000-8000-000000000001 1 100 >/dev/null' _ "$SCRIPTS"
+  BOUND_DB="$db"
+}
+
+push_row() {   # <local id> <server seq, or NULL for still queued>
+  sqlite3 "$BOUND_DB" "UPDATE sync_messages SET server_seq=$2 WHERE local_team='testteam' AND local_id='$1' AND direction='push';"
+  [ "$(sqlite3 "$BOUND_DB" "SELECT COUNT(*) FROM sync_messages WHERE local_team='testteam' AND local_id='$1' AND direction='push';")" -eq 1 ]
+}
+
+@test "api: the list form is as before: no on_server field" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "one"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages --agent alice
+  [ "$status" -eq 0 ]
+  [ "$(json_field "$output" on_server)" = "" ]
+  [[ "$output" != *on_server* ]]
+}
+
+@test "api: messages <id> of a team that is not synced gives the list's fields and on_server null" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "hello"
+  local row id
+  row="$(bash "$SCRIPTS/api.sh" get teams testteam messages --limit 1)"
+  id="$(json_field "$row" id)"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  [ "$(json_field "$output" body)" = hello ]
+  [ "$(json_field "$output" from)" = alice ]
+  [ "$(json_field "$output" id)" = "$id" ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = null ]
+}
+
+@test "api: messages <id> says true once the server has it and false while it is queued" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "taken"
+  bash "$SCRIPTS/send.sh" testteam alice bob "queued"
+  local ids taken queued
+  ids="$(bash "$SCRIPTS/api.sh" get teams testteam messages)"
+  taken="$(json_field "$(echo "$ids" | sed -n 1p)" id)"
+  queued="$(json_field "$(echo "$ids" | sed -n 2p)" id)"
+  make_bound
+  push_row "$taken" "'7'"
+  push_row "$queued" NULL
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$taken"
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = true ]
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$queued"
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = false ]
+}
+
+@test "api: messages <id> of an id nobody has prints nothing and exits 0, as the list does" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "one"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages 550e8400-e29b-41d4-a716-446655440000
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "x';drop table messages;--"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "api: messages <id> of a legacy integer id is a decimal string and works the same" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "seed"
+  local db; db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; agmsg_db_path testteam' _ "$SCRIPTS")"
+  sqlite3 "$db" "INSERT INTO messages (id,team,from_agent,to_agent,body) VALUES (9001,'testteam','alice','bob','legacy');"
+  make_bound
+  push_row 9001 "'12'"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages 9001
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.id');")" = text ]
+  [ "$(json_field "$output" body)" = legacy ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = true ]
+}
+
 @test "api: unknown verb fails" {
   run bash "$SCRIPTS/api.sh" post teams
   [ "$status" -ne 0 ]
