@@ -144,12 +144,13 @@ agmsg_host_identify() {   # [write]
   # A host whose marker is the record itself (env-markers.conf kind "record", a Dot) shows no
   # live signal: its detect only reads run/install-terminal, so it is the record's answer below,
   # never a "detected" one here.
-  # A marker id that ALSO has a live check (a dir or env line, like muse) is not record-only: its
-  # record line is one more way to name it, and its live signal still counts.
+  # A host is record-only when its marker id has a record line and no dir or env line, in any order
+  # (both sets are collected first, decided after the loop); a host with both, like muse, keeps its live
+  # detection and its record line is one more way to name it.
   local livemk=" " recpairs="" pair
   while read -r mid mkind marg _; do
     case "$mid" in ''|'#'*) continue ;; esac
-    if [ "$mkind" = record ]; then recpairs="$recpairs $mid=$marg"; else livemk="$livemk$mid "; fi
+    case "$mkind" in record) recpairs="$recpairs $mid=$marg" ;; dir|env) livemk="$livemk$mid " ;; esac
   done < "$(_agmsg_driver_root)/scripts/drivers/env-markers.conf" 2>/dev/null || true
   for pair in $recpairs; do
     case "$livemk" in *" ${pair%%=*} "*) ;; *) recordonly="$recordonly ${pair#*=} " ;; esac

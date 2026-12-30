@@ -209,3 +209,48 @@ isolate_cli_detection() {
   grep -Fq 'SKILL_DIR="$CONNECTION_ROOT" bash "$SCRIPT_DIR/terminal-record.sh" identify --write' <<<"$out"
   grep -Fq 'export AGMSG_HOST_RECONCILED="$CONNECTION_ROOT"' <<<"$out"
 }
+
+# Muse is named by a dir line and a record line in env-markers.conf; a host is record-only only when
+# its id has a record line and no dir/env line, whatever the order of the lines. The directory itself
+# (/opt/muse/skills) cannot be made in a test; the live signal stands for the live side.
+_muse_answers() {   # the five answers of a Muse that has a live signal and a record line
+  JARVIS_HATCHLING_ID=hatch-1 run identify --write
+  [ "$status" -eq 0 ]
+  grep -q "^host: muse (detected, recorded now)" <<<"$output"
+  [ "$(record)" = muse ]
+  # a detected record, another host live (no Muse signal): the record is corrected to the live one
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  [ "$status" -eq 0 ]
+  grep -q "^host: claude-code-remote (detected; was recorded as muse, record updated)" <<<"$output"
+  [ "$(record)" = claude-code-remote ]
+  # a record named with --terminal muse stays, the live host is named as also matched
+  bash "$SCRIPTS/terminal-record.sh" set muse
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  [ "$status" -eq 0 ]
+  grep -q "^host: muse (named with --terminal, kept), also matched: claude-code-remote" <<<"$output"
+  [ "$(record)" = muse ]
+  # a Dot is still record-only: named, it stays against a live signal
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  [ "$status" -eq 0 ]
+  [ "$(record)" = dots ]
+}
+
+@test "muse record line: a live Muse is detected, a detected record is corrected, a named one is kept, a Dot stays record-only" {
+  grep -qxF "muse record muse" "$SCRIPTS/drivers/env-markers.conf"
+  _muse_answers
+}
+
+@test "muse record line: the same answers with the two muse lines in the other order" {
+  local conf="$SCRIPTS/drivers/env-markers.conf" line
+  while IFS= read -r line; do
+    case "$line" in
+      "muse dir "*) ;;
+      "muse record muse") printf 'muse record muse\n%s\n' "muse dir /opt/muse/skills" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done < "$conf" > "$conf.tmp"
+  mv "$conf.tmp" "$conf"
+  [ "$(grep -n "^muse " "$conf" | head -1 | cut -d: -f2)" = "muse record muse" ]
+  _muse_answers
+}
