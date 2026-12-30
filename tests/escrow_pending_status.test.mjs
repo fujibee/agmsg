@@ -128,7 +128,13 @@ test("a grandchild holding stdout cannot stop cycles or start overlapping confir
   const events = [];
   const spawnCall = () => {
     starts++;
-    if (starts > 1) return spawn(process.execPath, ["-e", "process.exit(0)"]);
+    // Only the first child runs into the real timeout below. A later one is a stub that ends by itself (no
+    // process start, so no machine delay can make it late): the test has one real limit, not two.
+    if (starts > 1) {
+      const stub = new EventEmitter(); stub.stdout = new EventEmitter();
+      setTimeout(() => stub.emit("close", 0), Number(process.env.STUB_CLOSE_DELAY_MS ?? 0));
+      return stub;
+    }
     // The parent exits, but this grandchild keeps its inherited stdout until
     // the fixture releases it. Only the release file ends it; no signal does.
     first = spawn(process.execPath, ["-e", `
@@ -152,7 +158,7 @@ test("a grandchild holding stdout cannot stop cycles or start overlapping confir
         if (cycles === 6) throw new Error("test finished");
         return {};
       },
-      escrowSyncCall: (team, fetch, report) => runEscrowSync(team, root, fetch, spawnCall, report, { timeoutMs: 200 }),
+      escrowSyncCall: (team, fetch, report) => runEscrowSync(team, root, fetch, spawnCall, report, starts === 0 ? { timeoutMs: 200 } : {}),
       clockMsCall: () => clock, nowCall: () => new Date(clock).toISOString(),
       escrowPendingCall: async () => {}, recordCycleCall: async () => {}, clearRefusalCall: async () => {},
       clearDownCall: () => {}, eventCall: async (name) => events.push(name),
