@@ -25,7 +25,10 @@ them is free to change.
 ~/.agents/skills/<cmd>/scripts/api.sh get teams <team> members
 ~/.agents/skills/<cmd>/scripts/api.sh get teams <team> store
 ~/.agents/skills/<cmd>/scripts/api.sh get teams <team> messages [--agent <name>] [--limit N] [--before-id <id>]
+~/.agents/skills/<cmd>/scripts/api.sh get teams <team> messages <id>
 ```
+
+`messages <id>` returns that one message with the same fields plus `"on_server"`: `true` when the server has acknowledged it, `false` while it is queued or not yet acknowledged, `null` when the team is not synced or the record could not be read. An unknown id prints nothing and exits 0, as the list does. It reads the local store only, so it answers the same in engine and fetch mode. An older core has no such form (it lists instead, or fails), so treat anything but a `true` as not confirmed.
 
 JSON out — plain lines for `teams`, JSONL (one record per line) for
 `members`/`messages`, and a single JSON object (`driver`, `path`, `exists`, …) for `store`. `messages` returns oldest-first, capped by `--limit`
