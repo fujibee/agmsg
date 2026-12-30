@@ -283,6 +283,57 @@ prepare_push() {
   [ "$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_conflicts;" | tr -d '\r')" -eq 1 ]
 }
 
+# The acknowledgement of a push can be lost (the reply cut by the bound, the engine stopped after the server
+# stored the message). The row then has no server_seq, and the cursor must not pass the message's own sequence
+# without writing it: the echo of the message in a LATER page is what writes it.
+_echo_page() {  # <server_seq> <candidate json> <status>
+  local page_envelope
+  page_envelope=$(printf '%s\n' "$2" | jq -c '.envelope')
+  jq -nc --argjson envelope "$page_envelope" --arg id "$(printf '%s\n' "$2" | jq -r '.id')" --arg s "$1" --arg st "$3" '
+    {type:"sync_pull_message",server_seq:$s,id:$id,
+     server_received_at:"2026-07-20T13:00:00.000000Z",envelope:$envelope,
+     status:$st,policy_revision:"0",local_security_revision:"0"}
+    + (if $st=="importable" then {projection:{body:"outgoing",created_at:"2026-07-20T13:00:00.000000Z",
+                 from_agent:"alice",to_agent:"bob"}} else {reason:"fixture"} end)'
+}
+
+@test "sync contract: a message pushed without its acknowledgement gets its server_seq from its own echo in a later page" {
+  storage_send demo alice bob "ack lost" >/dev/null
+  local prepared candidate other echo page db
+  prepared=$(prepare_push)
+  candidate=$(printf '%s\n' "$prepared" | jq -c 'select(.type=="sync_push_candidate")')
+  db=$(agmsg_db_path demo)
+  # No acknowledgement. The server stored the message at sequence 5; the first page ends at 4.
+  other=$(jq -nc '
+    {type:"sync_pull_message",server_seq:"4",id:"550e8400-e29b-41d4-a716-446655440077",
+     server_received_at:"2026-07-20T13:00:01.000000Z",
+     envelope:{v:1,cipher:"none",key_id:null,blob:({body:"incoming",created_at:"2026-07-20T13:00:01.000000Z",
+       from_agent:"carol",to_agent:"bob"}|tojson|@base64)},
+     status:"importable",policy_revision:"0",local_security_revision:"0",
+     projection:{body:"incoming",created_at:"2026-07-20T13:00:01.000000Z",from_agent:"carol",to_agent:"bob"}}')
+  printf '%s\n%s\n' "$other" '{"type":"sync_pull_cursor","next_after":"4"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ -z "$(agmsg_sqlite "$db" "SELECT COALESCE(server_seq,'') FROM sync_messages WHERE direction='push';" | tr -d '\r')" ]
+  echo=$(_echo_page 5 "$candidate" importable)
+  printf '%s\n%s\n' "$echo" '{"type":"sync_pull_cursor","next_after":"5"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(agmsg_sqlite "$db" "SELECT server_seq FROM sync_messages WHERE direction='push';" | tr -d '\r')" = 5 ]
+  [ "$(storage_history demo | jq -s '[.[]|select(.body=="ack lost")]|length')" -eq 1 ]
+}
+
+@test "sync contract: an echo that is refused leaves the pushed row without a server_seq, as a quarantine row at that sequence" {
+  storage_send demo alice bob "echo refused" >/dev/null
+  local prepared candidate echo db
+  prepared=$(prepare_push)
+  candidate=$(printf '%s\n' "$prepared" | jq -c 'select(.type=="sync_push_candidate")')
+  db=$(agmsg_db_path demo)
+  echo=$(_echo_page 5 "$candidate" policy_violation)
+  printf '%s\n%s\n' "$echo" '{"type":"sync_pull_cursor","next_after":"5"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_quarantine WHERE server_seq='5';" | tr -d '\r')" -eq 1 ]
+  [ -z "$(agmsg_sqlite "$db" "SELECT COALESCE(server_seq,'') FROM sync_messages WHERE direction='push';" | tr -d '\r')" ]
+}
+
 @test "sync contract: pull conflicts with an acked mapping before its echo arrives" {
   storage_send demo alice bob "acked without echo" >/dev/null
   local prepared candidate ack remote page result db
