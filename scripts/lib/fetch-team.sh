@@ -63,16 +63,28 @@ agmsg_fetch_round() {
       out="$(bash "$remote" fetch "$team" --bound "$left" --no-keys 2>"$err_file")" || rc=$?
     fi
   fi
-  # 15: the engine says a newer team key is needed. This round trip left the key step out for speed,
+  # 18: the one-shot engine says a newer team key is needed. This round trip left the key step out for speed,
   # so run it once, here, and repeat the round trip once, both inside what is left of the bound. It
   # runs only on that stated status, so an ordinary round trip pays nothing for it. No approval page
   # is opened from here (escrow-sync --fetch never asks for one). When the key step fails, its own
   # reason is what the person reads.
   local key_reason="" key_err="" key_rc=0
-  if [ "$rc" -eq 15 ]; then
+  if [ "$rc" -eq 18 ]; then
     left=$((seconds - (SECONDS - started)))
     if [ "$left" -ge 2 ] && key_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-key.XXXXXX")"; then
-      bash "$remote" escrow-sync "$team" --fetch >/dev/null 2>"$key_err" || key_rc=$?
+      # The key step gets the time that is left, no more: it runs in the background and is stopped
+      # at the bound (its own network calls end by their own limits afterwards).
+      bash "$remote" escrow-sync "$team" --fetch >/dev/null 2>"$key_err" &
+      local key_pid=$!
+      while kill -0 "$key_pid" 2>/dev/null && [ $((SECONDS - started)) -lt "$seconds" ]; do sleep 0.2; done
+      if kill -0 "$key_pid" 2>/dev/null; then
+        kill "$key_pid" 2>/dev/null || true
+        wait "$key_pid" 2>/dev/null || true
+        key_rc=124
+        echo "the key step did not finish within the bound (${seconds} s)" >> "$key_err"
+      else
+        wait "$key_pid" || key_rc=$?
+      fi
       while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || key_reason="$line"; done < "$key_err"
       rm -f "$key_err"
       key_reason="${key_reason#agmsg: }"
@@ -103,7 +115,7 @@ agmsg_fetch_round() {
       return 1 ;;
     75) AGMSG_FETCH_REASON="another fetch of this team is running" ;;
     14) AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
-    15) [ -z "$key_reason" ] || AGMSG_FETCH_REASON="a newer team key is needed and could not be fetched: $key_reason" ;;
+    18) [ -z "$key_reason" ] || AGMSG_FETCH_REASON="a newer team key is needed and could not be fetched: $key_reason" ;;
     *) [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip failed (exit $rc)" ;;
   esac
   return "$rc"
