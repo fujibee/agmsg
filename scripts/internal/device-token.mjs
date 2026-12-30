@@ -573,7 +573,12 @@ function accountService(endpoint, installDir, opts) {
   if (!protects) return { protected: false, uncertain: hasHeld && damaged, readOnly: bindings.length > 0 };
   const api = normalize(opts.apiOrigin) ?? bindings.find((b) => b.data === origin && b.api !== b.data)?.api
     ?? pairs.find(([, data]) => data === origin)?.[0] ?? origin;
-  return { protected: true, readOnly: true, held, bindings, pairs, service, api };
+  // A new approval can associate itself with this service, but cannot reclassify
+  // an existing cloud connection by supplying its own health response.
+  const healthOrigin = bindings.find((b) => service.has(b.data) && b.api !== b.data)?.api
+    ?? pairs.find(([, data]) => service.has(data))?.[0]
+    ?? [...service].find((address) => held[address]) ?? origin;
+  return { protected: true, readOnly: true, held, bindings, pairs, service, api, healthOrigin };
 }
 
 async function listDevicesForAccount(api, token, fetchImpl) {
@@ -599,9 +604,9 @@ async function checkAccountAdoption(endpoint, installDir, candidateId, opts) {
   const context = accountService(endpoint, installDir, opts);
   if (context.uncertain) return accountCheckUnavailable();
   if (!context.protected) return null;
-  const { held, service, bindings, pairs, api } = context;
+  const { held, service, bindings, pairs, api, healthOrigin } = context;
   const fetchImpl = opts.fetch ?? globalThis.fetch;
-  const features = await serverFeatures(api, fetchImpl);
+  const features = await serverFeatures(healthOrigin, fetchImpl);
   if (!Array.isArray(features)) return accountCheckUnavailable();
   if (!features.includes("machine-anchor")) return null;
   const dataOrigins = new Set(bindings.map((b) => b.data));

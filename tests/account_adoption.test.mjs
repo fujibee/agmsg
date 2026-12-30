@@ -229,6 +229,55 @@ test("a new approval API hint cannot receive the old account bearer", async () =
   assert.deepEqual(mock.tokenIds, ["old"]);
 }));
 
+test("a new approval health response cannot reclassify an existing cloud service", async () => fixture(async (dir) => {
+  const before = snapshot(dir), mock = server([row("old", "org-a")]);
+  const fetch = async (url, request) => {
+    if (new URL(url).origin === "https://new-approval.test" && new URL(url).pathname === "/v1/health") {
+      return json({ features: [] });
+    }
+    return mock.fetch(url, request);
+  };
+  const result = await adopt("https://new-approval.test", dir, "new", "candidate", {
+    fetch, apiOrigin: "https://new-approval.test", dataOrigin: sync,
+  });
+  assert.equal(result.status, "account_mismatch");
+  assert.deepEqual(snapshot(dir), before);
+  assert.deepEqual(mock.tokenIds, ["old"]);
+  assert.equal(mock.urls.find((url) => url.endsWith("/v1/health")), `${api}/v1/health`);
+}));
+
+test("a new cloud health hint cannot reclassify the recorded OSS service", async () => fixture(async (dir) => {
+  const mock = server([row("old", "org-a")], { features: [] });
+  const fetch = async (url, request) => {
+    if (new URL(url).origin === "https://new-approval.test" && new URL(url).pathname === "/v1/health") {
+      return json({ features: ["machine-anchor"] });
+    }
+    return mock.fetch(url, request);
+  };
+  const result = await adopt("https://new-approval.test", dir, "new", "candidate", {
+    fetch, apiOrigin: "https://new-approval.test", dataOrigin: sync,
+  });
+  assert.equal(result.status, "ok");
+  assert.deepEqual(mock.tokenIds, ["new"]);
+  assert.equal(mock.urls.find((url) => url.endsWith("/v1/health")), `${api}/v1/health`);
+}));
+
+test("an unreadable recorded health never falls back to the new approval health", async () => fixture(async (dir) => {
+  const before = snapshot(dir), mock = server([], { failure: "health" });
+  const fetch = async (url, request) => {
+    if (new URL(url).origin === "https://new-approval.test" && new URL(url).pathname === "/v1/health") {
+      return json({ features: [] });
+    }
+    return mock.fetch(url, request);
+  };
+  const result = await adopt("https://new-approval.test", dir, "new", "candidate", {
+    fetch, apiOrigin: "https://new-approval.test", dataOrigin: sync,
+  });
+  assert.equal(result.status, "account_check_unavailable");
+  assert.deepEqual(snapshot(dir), before);
+  assert.deepEqual(mock.tokenIds, []);
+}));
+
 for (const label of ["old device row gone"]) {
   test(`${label}: two fresh unauthenticated exchanges permit replacement`, async () => fixture(async (dir) => {
     const mock = server([row("new", "org-b")], { failure: "old_unauthenticated" });
