@@ -1,236 +1,294 @@
-# Per-file real macOS bats wall time (seconds), used by shard-tests.sh to
-# weight the CI partition by measured cost instead of @test count (#1243).
-# @test count is a loose, occasionally blind proxy for a file's real cost:
-# a file whose time is almost entirely waiting (background processes, poll
-# loops) can carry a tiny count while dominating its shard's wall clock, and
-# a file that is merely large in @test count is not necessarily slow. This
-# table sidesteps the proxy by using each file's own measured time directly.
+# Per-file macOS bats wall seconds for shard-tests.sh (refreshed 2026-12-30).
+# Target: 1.11.0-rc.13, a32dbb73 (test tree 892ae4db).
+# Measured: tests.yml run 52729244201, head 724745bd, macOS shards 1..6.
+# Use whole-file timing:end rows, not a rerun's filtered-test duration:
+# shard 4's 29 passing files come from attempt 1 (job 163195430277).
+# Its daemon file reran only one failed case in 24 s, so that is NOT a full
+# file measurement. test_agmsgd_daemon_sh keeps the previous complete daily
+# run 52392965748 whole-file measurement (547 s).
 #
-# MEASURED AGAINST: the macOS bats-timings artifacts of the six shards of tests.yml run
-# 51743093246 (2026-12-25, head 765ed6e0, the 1.10.0 release pull request; shards 1 and 6 from
-# its second attempt, the others from the first), pinned by artifact id:
-#   17835922722 17834854469 17833608203 17833404492 17832834282 17832427740
-# Each row is that run's elapsed time for the file (file_end rows, status 0, macOS). Shard 6
-# reached the 30-minute cap before its last 17 files, all of them under 30 s; those keep their
-# earlier row. One estimate: test_sync_read_state_incremental.bats measured 904 s there with all
-# seven random-history tests; macOS now runs two of them (the other seeds run on Linux only), so
-# its row is 350 (the file's other tests about 117 s, plus the two kept tests at the measured rate).
-# Regenerate: download each artifact (gh api
-# repos/fujibee/agmsg/actions/artifacts/<id>/zip), then
-#   awk -F'\t' '$1==1 && $2=="file_end" && $6=="macOS" && $13==0 {
-#     n=$9; sub(/.*\//,"",n); if (!(n in m) || $12+0 > m[n]+0) m[n]=$12 }
-#     END { for (k in m) print k "\t" m[k] }' */bats-timings.tsv | LC_ALL=C sort
+# Files never measured on macOS use Linux run 52744495921, head 892ae4db:
+# weighted Mac/Linux ratio 1.6552149763 from 96 paired whole files >=5 Linux
+# seconds without macOS age skips. macOS does not install age, unlike Linux.
+# For age-gated files, subtract Linux case intervals gated by skip_if_no_age,
+# scale the remaining work, then add 1.430444 s per skipped case (the macOS
+# skip interval p75 from 68 cases). These are estimates, not macOS passes.
+# Round estimates up; zero-second measured rows use 1 s for planning.
+# Filtered retries and reused/skipped files never become zero-cost weights.
+# No test files are excluded. Estimated rows:
+#   test_agent_ready.bats
+#   test_agmsgd_duet_backup.bats
+#   test_always_on_skill.bats
+#   test_dots_wake.bats
+#   test_duet_backup.bats
+#   test_duet_life.bats
+#   test_entry.bats
+#   test_escrow_pending_status.bats
+#   test_fetch_key_step.bats
+#   test_fingerprint_calls.bats
+#   test_history_before.bats
+#   test_history_before_driver.bats
+#   test_host_identify.bats
+#   test_host_setup.bats
+#   test_message_address.bats
+#   test_muse_hook.bats
+#   test_muse_life_support.bats
+#   test_no_escrow_e2e_claim.bats
+#   test_own_key_escrow_guard.bats
+#   test_read_before_send.bats
+#   test_remote_account_guard.bats
+#   test_remote_account_new_lock.bats
+#   test_remote_device.bats
+#   test_remote_escrow.bats
+#   test_remote_fetch_status.bats
+#   test_remote_key_chain.bats
+#   test_remote_key_start.bats
+#   test_remote_one_kind.bats
+#   test_remote_status_older_key.bats
+#   test_send_json.bats
+#   test_sqlite_readonly.bats
+#   test_sqlite_sync_schema_rev.bats
+#   test_sync_read_ranges.bats
+#   test_team_list_counts.bats
+#   test_terminal_claude_code_remote.bats
+#   test_terminal_delivery_modes.bats
+#   test_terminal_grokbot.bats
+#   test_terminal_muse.bats
+#   test_unread_count.bats
+#   test_update_command.bats
 #
-# WHY THIS REFRESH (2026-12-01): the previous table summed to 6515 s and missed
-# 13 files added since; this run measured 8139 s. Planned from the old table,
-# the six shards cost 1175-1628 s by this run's own numbers, and the 1628 s
-# shard (4/6) hit the 30-minute cap on the 2026-12-01 daily run (46547400528)
-# while still passing tests. Re-planned from this run, each shard was about
-# 1357 s. (Superseded by the 2026-12-25 rows, see the MEASURED AGAINST note
-# above.)
-# ROWS ADDED 2026-12-29: test_remote_device.bats and test_remote_escrow.bats had no row, so the
-# plan estimated each at the table average (48 s). Their real cost is the largest of any file after
-# test_remote.bats: 396 s and 571 s, measured as wall time on the ubuntu shards of tests.yml run
-# 52539149797 (head f9ecd141, Linux, not macOS), where every age-gated test now runs.
-#
-# ROWS SET 2026-12-30: ten files whose real cost was far above their row, or that had none. Wall time on
-# the ubuntu shards of tests.yml runs 52697796246 and 52700092544 (Linux, not macOS), the slower of the
-# two. test_remote_escrow.bats had doubled since its row was added (571 -> 1222 s) and shared a shard
-# with a new 340 s file that had no row: that shard hit the 30-minute cap while still passing tests.
-#
-test_actas_integration.bats	73
-test_actas_lock.bats	35
+# Total planning weight and actual grouping are checked with shard-tests.sh.
+# Refresh from whole-file logs when the next full macOS release run completes.
+test_actas_integration.bats	81
+test_actas_lock.bats	36
+test_agent_ready.bats	4
 test_agmsg_command.bats	4
 test_agmsgd_claude_code_queue.bats	1
 test_agmsgd_codex_pane_fill.bats	1
-test_agmsgd_codex_queue.bats	3
+test_agmsgd_codex_queue.bats	4
 test_agmsgd_control.bats	1
-test_agmsgd_daemon_sh.bats	614
-test_agmsgd_db.bats	0
-test_agmsgd_entrypoint.bats	75
+test_agmsgd_daemon_sh.bats	547
+test_agmsgd_db.bats	1
+test_agmsgd_duet_backup.bats	2
+test_agmsgd_entrypoint.bats	74
 test_agmsgd_executor.bats	1
 test_agmsgd_launch.bats	5
 test_agmsgd_lifecycle.bats	1
-test_agmsgd_log.bats	0
+test_agmsgd_log.bats	1
 test_agmsgd_main.bats	9
 test_agmsgd_owner.bats	1
-test_agmsgd_status.bats	33
-test_agmsgd_switch.bats	48
-test_agmsgd_sync_supervisor.bats	0
-test_agmsgd_sync_views.bats	151
+test_agmsgd_status.bats	30
+test_agmsgd_switch.bats	49
+test_agmsgd_sync_supervisor.bats	1
+test_agmsgd_sync_views.bats	153
+test_always_on_skill.bats	25
 test_antigravity_input_box.bats	2
-test_antigravity_placeholder_style.bats	2
-test_antigravity_resume.bats	0
-test_antigravity_transport.bats	16
+test_antigravity_placeholder_style.bats	3
+test_antigravity_resume.bats	1
+test_antigravity_transport.bats	18
 test_api.bats	33
 test_app_release_signing.bats	1
 test_apply_fail_stderr.bats	1
 test_bats_timeout_watchdog.bats	2
-test_bin_agmsg.bats	1
-test_binding_mode.bats	4
+test_bin_agmsg.bats	2
+test_binding_mode.bats	7
 test_boot_command.bats	4
 test_bump_app_version.bats	1
-test_capability_docs.bats	3
+test_capability_docs.bats	2
 test_changelog_section.bats	1
 test_ci_daily_rerun.bats	1
-test_ci_forensics.bats	0
-test_ci_incremental.bats	9
-test_ci_rerun_failed.bats	6
-test_ci_select_bats.bats	23
-test_ci_sharding.bats	168
-test_ci_skill_set.bats	3
-test_ci_workflow.bats	0
-test_claude_template.bats	0
+test_ci_forensics.bats	1
+test_ci_guides_only.bats	2
+test_ci_incremental.bats	12
+test_ci_rerun_failed.bats	9
+test_ci_select_bats.bats	21
+test_ci_sharding.bats	188
+test_ci_skill_set.bats	2
+test_ci_workflow.bats	2
+test_claude_template.bats	1
 test_close_fds.bats	1
-test_cmdline_path_match.bats	3
-test_codex_bridge.bats	145
-test_codex_bridge_launcher.bats	409
+test_cmdline_path_match.bats	4
+test_codex_bridge.bats	151
+test_codex_bridge_launcher.bats	406
 test_codex_monitor.bats	15
-test_codex_own_pane.bats	34
-test_codex_resume.bats	26
-test_codex_shim.bats	30
-test_codex_shim_sync.bats	5
+test_codex_own_pane.bats	60
+test_codex_resume.bats	27
+test_codex_shim.bats	27
+test_codex_shim_sync.bats	8
 test_compat.bats	2
-test_compat_posix.bats	3
+test_compat_posix.bats	2
 test_compat_uuid7_bulk.bats	3
 test_config.bats	3
-test_cut_release.bats	2
+test_cut_release.bats	4
 test_daemon_offer.bats	6
-test_delivery.bats	335
-test_delivery_choice_screen.bats	2
-test_delivery_cli.bats	30
-test_despawn.bats	103
-test_dispatch.bats	37
-test_doctor.bats	68
-test_down_notice.bats	33
-test_endpoint_scheme.bats	0
+test_delivery.bats	398
+test_delivery_choice_screen.bats	3
+test_delivery_cli.bats	32
+test_despawn.bats	85
+test_dispatch.bats	38
+test_doctor.bats	98
+test_dots_wake.bats	100
+test_down_notice.bats	41
+test_duet_backup.bats	67
+test_duet_life.bats	29
+test_endpoint_scheme.bats	2
 test_endpoint_table_node.bats	1
-test_enforced_assertions.bats	1
+test_enforced_assertions.bats	2
 test_engine_inherited_fds.bats	1
-test_engine_lifetime_lock.bats	1
-test_export.bats	26
-test_ext_tool.bats	40
-test_ext_tool_jev_handle.bats	10
+test_engine_lifetime_lock.bats	9
+test_entry.bats	55
+test_escrow_pending_status.bats	32
+test_export.bats	25
+test_ext_tool.bats	45
+test_ext_tool_jev_handle.bats	9
 test_ext_tool_slack_handle.bats	6
+test_ext_tool_usage_pointer.bats	26
+test_fetch_key_step.bats	20
+test_fingerprint_calls.bats	17
+test_fix_codex_own_pane.bats	17
 test_fixture_env.bats	1
-test_grok_config.bats	6
-test_grok_own_pane.bats	6
-test_grok_session_witness.bats	126
+test_grok_config.bats	5
+test_grok_own_pane.bats	5
+test_grok_session_witness.bats	157
 test_harness_self_name_off.bats	3
-test_hash.bats	7
+test_hash.bats	11
 test_helper_stop_pid.bats	19
-test_herdr_cli_routing.bats	4
-test_identity_path_forms.bats	4
-test_inbox.bats	100
-test_input_box_labeled_rule.bats	3
-test_install.bats	874
-test_install_op_lock.bats	3
-test_install_update_reasons.bats	55
-test_instance_id.bats	39
-test_invalid_utf8_paths.bats	11
-test_jsonl_remote_sync.bats	64
-test_key.bats	51
-test_legacy_mirror.bats	11
-test_local_quoting.bats	1
-test_local_team_ids.bats	12
-test_locator.bats	6
-test_messaging.bats	61
-test_migrate_team_store.bats	104
-test_muse_life_support.bats	114
-test_negative_position_skip.bats	11
+test_herdr_cli_routing.bats	6
+test_history_before.bats	19
+test_history_before_driver.bats	14
+test_host_identify.bats	10
+test_host_setup.bats	7
+test_identity_path_forms.bats	6
+test_inbox.bats	111
+test_input_box_labeled_rule.bats	2
+test_install.bats	885
+test_install_op_lock.bats	4
+test_install_update_reasons.bats	52
+test_instance_id.bats	41
+test_invalid_utf8_paths.bats	16
+test_jsonl_remote_sync.bats	81
+test_key.bats	55
+test_legacy_mirror.bats	9
+test_local_quoting.bats	2
+test_local_team_ids.bats	16
+test_locator.bats	5
+test_message_address.bats	2
+test_messaging.bats	54
+test_migrate_team_store.bats	109
+test_muse_hook.bats	42
+test_muse_life_support.bats	178
+test_negative_position_skip.bats	9
+test_no_escrow_e2e_claim.bats	1
 test_no_printf_grep_q_pipe.bats	1
-test_node_resolve.bats	0
-test_nul_body.bats	35
-test_peek_poke.bats	70
-test_perf_harness.bats	15
+test_node_resolve.bats	1
+test_nul_body.bats	36
+test_own_key_escrow_guard.bats	70
+test_peek_poke.bats	95
+test_perf_harness.bats	13
 test_placement_actual_location.bats	2
-test_placement_collisions.bats	25
-test_plugin_install.bats	69
-test_plugin_registry.bats	10
-test_plugin_shadow.bats	13
-test_printed_command_paths.bats	10
+test_placement_collisions.bats	24
+test_plugin_install.bats	74
+test_plugin_registry.bats	12
+test_plugin_shadow.bats	9
+test_printed_command_paths.bats	7
+test_read_before_send.bats	45
 test_real_state_guard.bats	1
 test_refute.bats	1
-test_registry_lock.bats	15
+test_registry_lock.bats	16
 test_release_ci_skip.bats	1
 test_release_dist_tag.bats	1
-test_remote.bats	467
-test_remote_concurrent_cycles.bats	20
-test_remote_curl_config_paths.bats	4
-test_remote_curl_stderr.bats	5
+test_remote.bats	459
+test_remote_account_guard.bats	101
+test_remote_account_new_lock.bats	17
+test_remote_concurrent_cycles.bats	22
+test_remote_curl_config_paths.bats	5
+test_remote_curl_stderr.bats	3
 test_remote_curl_stderr_get.bats	4
-test_remote_device.bats	577
-test_remote_engine_start_refusal.bats	53
-test_remote_escrow.bats	1222
-test_remote_forget.bats	14
-test_remote_header_sink.bats	3
-test_remote_key_chain.bats	65
-test_remote_key_start.bats	340
-test_remote_refusal.bats	18
-test_remote_setup_doc.bats	10
-test_remote_skipped.bats	5
-test_remote_status_liveness.bats	126
-test_remote_sync.bats	384
-test_remote_sync_apply_blob.bats	8
+test_remote_device.bats	846
+test_remote_engine_start_refusal.bats	50
+test_remote_escrow.bats	521
+test_remote_fetch_status.bats	20
+test_remote_forget.bats	11
+test_remote_header_sink.bats	4
+test_remote_key_chain.bats	12
+test_remote_key_start.bats	5
+test_remote_one_kind.bats	68
+test_remote_refusal.bats	21
+test_remote_setup_doc.bats	14
+test_remote_skipped.bats	9
+test_remote_status_liveness.bats	118
+test_remote_status_older_key.bats	18
+test_remote_sync.bats	411
+test_remote_sync_apply_blob.bats	9
 test_remote_sync_ca_bundle.bats	2
 test_remote_sync_driver_input.bats	1
-test_remote_sync_engine.bats	36
+test_remote_sync_engine.bats	38
 test_remote_sync_reject_envelope.bats	7
-test_require_jq.bats	69
-test_require_python3.bats	5
-test_reset_role_session.bats	11
-test_resolve_project.bats	41
-test_resume_seat_guard.bats	18
-test_resurrect_panes.bats	6
-test_role_session.bats	19
+test_require_jq.bats	31
+test_require_python3.bats	4
+test_reset_role_session.bats	10
+test_resolve_project.bats	50
+test_resume_seat_guard.bats	16
+test_resurrect_panes.bats	11
+test_role_session.bats	24
 test_roster_journal.bats	93
-test_safe_poke_draft.bats	4
-test_seat_destination.bats	28
-test_seat_reminder.bats	23
-test_self_fix.bats	28
-test_self_identity.bats	23
-test_self_name.bats	241
-test_self_proof.bats	62
-test_self_rename.bats	55
-test_self_write.bats	60
-test_self_write_lock.bats	19
-test_send_down_notice.bats	12
-test_session_start_claude_code_native_channel.bats	71
-test_session_start_terminal_line.bats	8
+test_safe_poke_draft.bats	5
+test_seat_destination.bats	34
+test_seat_reminder.bats	20
+test_self_fix.bats	36
+test_self_identity.bats	36
+test_self_name.bats	247
+test_self_proof.bats	72
+test_self_rename.bats	57
+test_self_write.bats	84
+test_self_write_lock.bats	18
+test_send_down_notice.bats	16
+test_send_json.bats	17
+test_session_start_claude_code_native_channel.bats	65
+test_session_start_terminal_line.bats	6
 test_setup.bats	2
 test_shquote.bats	1
-test_spawn.bats	414
-test_spawn_fd_guard.bats	0
+test_spawn.bats	405
+test_spawn_fd_guard.bats	1
 test_spawn_options.bats	3
-test_sqlite_crlf.bats	18
-test_sqlite_sync_jq_binary.bats	11
-test_state_root.bats	583
-test_storage.bats	38
-test_storage_contract.bats	45
-test_sweep_enumeration.bats	13
+test_sqlite_crlf.bats	16
+test_sqlite_readonly.bats	2
+test_sqlite_sync_jq_binary.bats	10
+test_sqlite_sync_schema_rev.bats	7
+test_state_root.bats	593
+test_storage.bats	36
+test_storage_contract.bats	52
+test_sweep_enumeration.bats	12
 test_sync_autostart.bats	44
-test_sync_cipher.bats	44
-test_sync_read_ranges.bats	66
-test_sync_read_state_incremental.bats	424
+test_sync_cipher.bats	8
+test_sync_read_ranges.bats	113
+test_sync_read_state_incremental.bats	301
 test_team.bats	113
 test_team_guidance_usage.bats	1
-test_team_list.bats	30
-test_team_status.bats	17
+test_team_list.bats	28
+test_team_list_counts.bats	39
+test_team_status.bats	18
 test_teardown_reap.bats	3
-test_terminal_context_line.bats	3
+test_terminal_claude_code_remote.bats	20
+test_terminal_context_line.bats	2
+test_terminal_delivery_modes.bats	10
+test_terminal_grokbot.bats	17
+test_terminal_muse.bats	4
 test_terminal_nudge.bats	22
-test_terminal_nudge_discovery.bats	21
-test_terminal_registry.bats	289
+test_terminal_nudge_discovery.bats	20
+test_terminal_registry.bats	256
 test_token_locate.bats	10
-test_transcript_exists.bats	3
-test_type_registry.bats	37
-test_unguarded_env_reads.bats	3
+test_transcript_exists.bats	2
+test_type_registry.bats	41
+test_unguarded_env_reads.bats	5
+test_unread_count.bats	9
+test_update_command.bats	2
 test_update_notice.bats	1
-test_wait_helpers.bats	39
-test_watch.bats	259
-test_watch_agmsgd_note.bats	44
+test_wait_helpers.bats	40
+test_watch.bats	307
+test_watch_agmsgd_note.bats	41
 test_watch_install_changed.bats	82
-test_watch_once.bats	39
-test_watch_process_count.bats	18
+test_watch_once.bats	51
+test_watch_process_count.bats	19
 test_watch_stuck_map.bats	4
-test_where.bats	3
+test_where.bats	4
