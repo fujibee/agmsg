@@ -5112,6 +5112,26 @@ pushed_with() {
   refute grep -qF "(on the server)" <<<"$output"
 }
 
+@test "send --json on a fetch team: true when the server took it, false when queued, null when the record cannot be read" {
+  fetch_team
+  run bash -c 'bash "$1/send.sh" testteam alice bob "json to the server" --json 2>"$2"' _ "$SCRIPTS" "$BATS_TEST_TMPDIR/e1"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  [ "$(printf '%s' "$output" | jq -c .on_server)" = true ]
+  [ "$(printf '%s' "$output" | jq -r .id)" = "$(bash "$SCRIPTS/api.sh" get teams testteam messages --limit 1 | jq -r .id)" ]
+  grep -qF "Sent to bob in team testteam (on the server)" "$BATS_TEST_TMPDIR/e1"
+  # The answer a later lookup gives is the same.
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$(printf '%s' "$output" | jq -r .id)" | jq -c .on_server)" = true ]
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash -c 'bash "$1/send.sh" testteam alice bob "json ack unreadable" --json 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -c .on_server)" = null ]
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash -c 'bash "$1/send.sh" testteam alice bob "json while the server is down" --json 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -c .on_server)" = false ]
+}
+
 _dot_backup_fixture() {
   mkdir -p "$TEST_SKILL_DIR/run"
   printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
