@@ -2364,6 +2364,8 @@ function endpoint(base, path) {
 // little after its bound but never leaves a driver (and its locks) behind.
 const roundTrip = { controller: null, expired: false, reason: "", timer: null, deadlineAt: null };
 export function roundTripExpired() { return roundTrip.expired; }
+// Milliseconds left of a bounded round trip, or null when it has no bound.
+export function roundTripMsLeft() { return roundTrip.deadlineAt === null ? null : roundTrip.deadlineAt - Date.now(); }
 export function startRoundTripDeadline(seconds) {
   roundTrip.controller = new AbortController();
   roundTrip.expired = false; roundTrip.reason = "";
@@ -5305,6 +5307,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     let pulledCount = 0;
     let pullCapabilities = startCapabilities;
     for (;;) {
+      const pageStartedAt = clockCall();
       // Trap 1: the request param AND this validation must both use pullLimit —
       // fixing only one makes a legitimate full page throw "pull page is invalid".
       const page = await requestCall(config, `/v1/messages?after=${encodeURIComponent(cursor)}&limit=${pullLimit}`);
@@ -5382,8 +5385,14 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       // sequence this cycle read at its start (the page that passes it is applied whole);
       // a team that grows faster than it is read cannot keep a computer from sending.
       if (!page.has_more || (stopAt !== null && BigInt(page.next_after) >= stopAt)) break;
+      // A bounded round trip (`once --max-seconds`) stops cleanly between pages when the next page would
+      // not fit: what came in is saved (the cursor moved with each page), and the caller says it is still
+      // catching up.
+      if (dependencies.pageGateCall && dependencies.pageGateCall(clockCall() - pageStartedAt)) {
+        return { cursor, pulledCount, pullCapabilities, stoppedEarly: true };
+      }
     }
-    return { cursor, pulledCount, pullCapabilities };
+    return { cursor, pulledCount, pullCapabilities, stoppedEarly: false };
   };
 
   const ready = await healthCall(config.server_url, config.remote_team_id);
@@ -5512,6 +5521,13 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         if (progress !== null) await readProgressCall(config, null);
       }
       await eventCall("pull.before-seal", { from: behindState.transport_cursor, to: prePulled.cursor });
+      // Stopped between pages by a bounded round trip: nothing is sealed or pushed yet (a key change may be
+      // among the messages still to read), so the round ends here and says how far behind it still is.
+      if (prePulled.stoppedEarly) {
+        return { pushSaturated: false, cursor: prePulled.cursor, hadActivity: prePulled.pulledCount > 0,
+          checkpoint: null, watchPaths: reportedPaths,
+          catchingUp: String(BigInt(prePulled.pullCapabilities.current_seq) - BigInt(prePulled.cursor)) };
+      }
       writeProfile = chooseProfile(prePulled.pullCapabilities);
       rotationPending = writeProfile.eligible && await keyRotationPending(config);
       prepareInput[0] = { ...prepareInput[0], cipher: writeProfile.profile,
@@ -5689,7 +5705,8 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   const pullAgain = !(prePulled && candidates.length === 0 &&
     BigInt(cursor) >= BigInt(pullCapabilities.current_seq));
   let pulledNow = 0;
-  if (pullAgain) ({ cursor, pulledCount: pulledNow, pullCapabilities } = await pullPages(cursor, pullCapabilities));
+  let stoppedEarly = false;
+  if (pullAgain) ({ cursor, pulledCount: pulledNow, pullCapabilities, stoppedEarly } = await pullPages(cursor, pullCapabilities));
   pulledCount += pulledNow;
   // The read-state round and the roster-snapshot check that follows it use what
   // this round trip already read, not a second and third GET /v1/capabilities.
@@ -5740,7 +5757,8 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     checkpoint = { paths: reportedPaths, fingerprint: currentFingerprint, eligible: true, cursor, armedAt: clockCall() };
   }
   return { pushSaturated, cursor, hadActivity: !pushEmpty || pulledCount > 0, checkpoint,
-    watchPaths: skipPrepare ? idleCheckpoint.paths : reportedPaths };
+    watchPaths: skipPrepare ? idleCheckpoint.paths : reportedPaths,
+    ...(stoppedEarly ? { catchingUp: String(BigInt(pullCapabilities.current_seq) - BigInt(cursor)) } : {}) };
 }
 
 // Adaptive catch-up loop (adaptive-sync-catchup design). Steady state is
@@ -8551,12 +8569,22 @@ async function main() {
     };
     try {
       const roundCapabilities = { value: null };
-      const result = await cycle(config, { pushLimit: explicitCeiling ?? 100, pullLimit: explicitCeiling ?? 1000 }, { eventCall: tallyEvent, roundCapabilities });
+      // A bounded round trip reads in pages of 100 (a page of 1000 may not finish inside the bound, and
+      // every call would then begin it again); an unbounded one, and the engine, keep 1000. Between pages it
+      // stops cleanly when the next page would not fit in what is left of the bound.
+      const result = await cycle(config, { pushLimit: explicitCeiling ?? 100,
+        pullLimit: explicitCeiling ?? (seconds === null ? 1000 : 100) },
+      { eventCall: tallyEvent, roundCapabilities,
+        pageGateCall: seconds === null ? undefined : (lastPageMs) => {
+          const left = roundTripMsLeft();
+          return left !== null && left < lastPageMs * 2 + 300;
+        } });
       const unsent = await unsentCount(config.local_team);
       // `more_waiting`: the push filled its batch, so messages beyond it were not
       // part of this round trip.
       await event("fetch.summary", { sent: tally.sent, queued: unsent.queued, pulled: tally.pulled,
-        blocked: tally.blocked, more_waiting: result?.pushSaturated === true });
+        blocked: tally.blocked, more_waiting: result?.pushSaturated === true,
+        ...(result?.catchingUp !== undefined ? { catching_up: result.catchingUp } : {}) });
       // The same bookkeeping the engine keeps, so `status` and the supervisor
       // can say when the last round trip succeeded and what a server refused.
       await recordCycleSuccess(config.local_team, new Date().toISOString(), undefined, Date.now() - roundTripStartedAt);

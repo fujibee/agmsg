@@ -390,7 +390,7 @@ _warm_fetch() {
     if [ "$fetch_rc" -ne 0 ]; then
       reason=""
       while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || reason="$line"; done < "$err"
-      if [ "$fetch_rc" -eq 13 ]; then
+      if [ "$fetch_rc" -eq 13 ] || [ "$fetch_rc" -eq 4 ]; then
         # The round trip itself finished (delivered whatever was new); only a
         # roster/read-position gap owed since unlock is still open. Not the
         # same claim as a fetch that did not run at all -- say that, not

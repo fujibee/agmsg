@@ -55,7 +55,7 @@ const config = { ...binding, local_team: "demo", protocol_version: 1,
   age_v1: { epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
     key_id: "k0", recipients: ["age1" + "q".repeat(58)] }] }] } };
 
-async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", fail = false, waitingAfter = waiting, post = false } = {}) {
+async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", fail = false, waitingAfter = waiting, post = false, gate = undefined } = {}) {
   const observed = [], requests = [], extras = [];
   let cursor = 10, prepared = 0, posted = false;
   const caps = { protocol_version: 1, server_instance_id: binding.server_instance_id,
@@ -100,16 +100,20 @@ async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", 
         return [{ type: "sync_apply_result", transport_cursor: String(cursor), queued_messages: waitingAfter }];
       }
       if (op === "reconcile") return [];
+      // A driver that states no capabilities (an outside one): the engine goes on as before.
+      if (op === "capabilities") return [];
       throw new Error("unexpected driver operation " + op);
     },
     evaluateCall: async () => ({ status: "importable", projection: { from_agent: "alice", to_agent: "bob", body: "hi" } }),
     logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
     readProgressCall: async (_cfg, p) => { observed.push(p); },
+    ...(gate ? { pageGateCall: gate } : {}),
   };
+  let result;
   if (fail) await assert.rejects(cycle({ ...config, cipher_profile: cipher },
     { pushLimit: 2, pullLimit: 2 }, deps), /read failed/u);
-  else await cycle({ ...config, cipher_profile: cipher }, { pushLimit: 2, pullLimit: 2 }, deps);
-  return { observed, requests, extras, posted };
+  else result = await cycle({ ...config, cipher_profile: cipher }, { pushLimit: 2, pullLimit: 2 }, deps);
+  return { observed, requests, extras, posted, result, cursorNow: cursor };
 }
 test("a large encrypted backlog records relative page progress with exact refreshed message counts then clears before sealing", async () => {
   const { observed, extras } = await runProgressCycle({ waiting: 2, waitingAfter: 3 });
@@ -166,3 +170,19 @@ test("the existing cycle stamp preserves completed-cycle facts during reading an
     else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;
   }
 });
+
+test("a bounded round trip stops between pages when the next would not fit: the place is saved, nothing is posted, and it says how far behind it still is", async () => {
+  let gates = 0;
+  const { result, posted, cursorNow, requests, observed } = await runProgressCycle({ post: true, gate: () => { gates += 1; return gates === 2; } });
+  assert.equal(result.catchingUp, "1", "10 + 5 = 15 on the server; the place after two pages of 2 is 14");
+  assert.equal(cursorNow, 14);
+  assert.equal(posted, false, "a message waiting to go out is not sealed or posted while older messages are still unread");
+  assert.equal(requests.filter((path) => path.startsWith("/v1/messages?after=")).length, 2);
+  assert.equal(observed.at(-1), null, "the reading line is cleared");
+});
+test("a gate that never says stop changes nothing: the read finishes and the message goes out", async () => {
+  const { result, posted } = await runProgressCycle({ post: true, gate: () => false });
+  assert.equal(result.catchingUp, undefined);
+  assert.equal(posted, true);
+});
+
