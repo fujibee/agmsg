@@ -432,6 +432,39 @@ mode_question_fails() {
   [ "$status" -eq 0 ]
   stop_engine testteam
   [ "$(account_posts | jq '.posts | length')" -eq 0 ]
+  # and the team is connected as an ENCRYPTED team (its own key, age profile), not as a plain one
+  [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
+  [ "$(jq -r '.remote_binding.remote_team_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "$rid" ]
+}
+
+@test "one kind: a request an older version saved with e2ee_team_ids is picked up by this version, and the mode question after the approval decides" {
+  skip_if_no_age
+  three_epoch_team
+  # The older client's request: a server that does not list the name, the team named in e2ee_team_ids, cut off while it waits.
+  start_mock MOCK_FEATURES="device-approval,key-escrow,e2ee-team-flag" MOCK_DEVICE_PENDING=1000000 MOCK_DEVICE_INTERVAL=1
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam > "$BATS_TEST_TMPDIR/first.out" 2>&1 &
+  local pid=$! waited=0
+  until [ "$(device_state | jq -r '.polls')" -ge 1 ]; do
+    sleep 1; waited=$((waited + 1))
+    [ "$waited" -lt 30 ]
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  [ "$(device_state | jq -r '.last_code_body.e2ee_team_ids | length')" = 1 ]
+  # The server now lists one-team-kind, the account has a key, the owner approved: this version finishes the SAME request.
+  curl -sS "$ENDPOINT/_test/features?value=$LISTING_ESCROW_FEATURES" >/dev/null
+  set_account_key
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  echo "$output" >&3
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  has "$output" "the request an earlier run opened"
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  # the mode question was asked after the approval, and it decided: the team went in the ordinary mode with every epoch sent
+  [ "$(requests_made | grep -c '^GET /v1/teams/.*/mode$')" -eq 1 ]
+  [ "$(account_posts | jq -c '[.posts[].epoch]')" = "[1,2,3]" ]
+  lacks "$(account_posts)" "AGE-SECRET-KEY"
 }
 
 @test "one kind: a 429 rebuild keeps the same own-key team ids and signs a fresh approval request" {
@@ -604,4 +637,68 @@ PUBLIC_KEYS
   [ "$(curl -fsS "$ENDPOINT/_test/escrow-state" | jq '.epoch_count')" -eq 3 ]
   [ "$(curl -fsS "$ENDPOINT/_test/escrow-state" | jq -c '.first_epoch')" = "$first" ]
   [ "$(jq -r '.remote_key.current.key_id' "$ONE_KIND_B_ROOT/teams/testteam/config.json")" = "$local_key" ]
+}
+
+# ---- the readable-key body: the engine asks the server itself, whoever calls --------------------------------
+
+readable_posts() { curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.readable_posts // 0'; }
+
+# connected_to_escrow_server: testteam (its own key, one epoch) connected to a plain escrow server (the v1 world).
+connected_to_escrow_server() {
+  start_mock MOCK_FEATURES="device-approval,key-escrow,e2ee-team-flag"
+  bash "$SCRIPTS/key.sh" generate testteam >/dev/null 2>&1
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  RID="$(jq -r '.remote_binding.remote_team_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  [ -n "$RID" ]
+}
+
+# an unfinished connect of testteam on record (what the engine needs before it publishes a key outside a connect run)
+unfinished_connect_record() {
+  ( umask 077; printf 'escrow-pending-v1\n%s\n%s\nall\n' "$ENDPOINT" "$ENDPOINT" > "$TEST_SKILL_DIR/run/remote-credentials/escrow-pending.testteam" )
+}
+
+@test "readable body: a server that does not list one-team-kind gets today's body, built by the engine" {
+  skip_if_no_age
+  connected_to_escrow_server
+  unfinished_connect_record
+  run bash "$SCRIPTS/remote-sync.sh" escrow-epoch-body --team testteam --epoch 1 --team-id "$RID"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r 'has("identity")')" = true ]
+}
+
+@test "readable body: a server that lists one-team-kind and an account with no key: the engine builds none, with text 3" {
+  skip_if_no_age
+  connected_to_escrow_server
+  unfinished_connect_record
+  curl -sS "$ENDPOINT/_test/features?value=$LISTING_ESCROW_FEATURES" >/dev/null
+  run bash "$SCRIPTS/remote-sync.sh" escrow-epoch-body --team testteam --epoch 1 --team-id "$RID"
+  [ "$status" -ne 0 ]
+  has "$output" "Your account has no key yet, so no key of team 'testteam' was sent."
+  lacks "$output" "AGE-SECRET-KEY"
+  lacks "$output" '"identity"'
+}
+
+@test "readable body: a server that cannot be reached builds none, and the same command can be run again" {
+  skip_if_no_age
+  connected_to_escrow_server
+  unfinished_connect_record
+  ours_mock "$MOCK_PID"; MOCK_PID=""
+  run bash "$SCRIPTS/remote-sync.sh" escrow-epoch-body --team testteam --epoch 1 --team-id "$RID"
+  [ "$status" -ne 0 ]
+  # The account read itself fails first when the server cannot be reached at all: a stop either way, nothing built.
+  lacks "$output" '"identity"'
+  lacks "$output" "AGE-SECRET-KEY"
+}
+
+@test "readable body: after a key change, the next publication to a server that lists the name sends no readable body" {
+  skip_if_no_age
+  connected_to_escrow_server
+  curl -sS "$ENDPOINT/_test/features?value=$LISTING_ESCROW_FEATURES" >/dev/null
+  local before; before="$(readable_posts)"
+  bash "$SCRIPTS/key.sh" rotate testteam >/dev/null 2>&1
+  bash "$SCRIPTS/remote-sync.sh" once --team testteam >/dev/null 2>&1 || true
+  stop_engine testteam
+  [ "$(readable_posts)" = "$before" ]
 }

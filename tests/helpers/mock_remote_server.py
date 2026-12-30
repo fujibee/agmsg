@@ -1669,6 +1669,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "bad_request"}})
                 return
             ESCROW["last_epoch_body_keys"] = sorted(body)
+            # A body that carries a readable private key (v1): counted, so a test can say none arrived.
+            if body.get("v") != 2 and "identity" in body:
+                ESCROW["readable_posts"] = ESCROW.get("readable_posts", 0) + 1
             if body.get("v") == 2:
                 if "identity" in body or ACCOUNT["refuse"] == "update_agmsg":
                     self._send_json(409 if ACCOUNT["refuse"] == "update_agmsg" else 400,

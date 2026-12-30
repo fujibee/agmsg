@@ -5547,12 +5547,14 @@ cmd_connect() {
         exit 1
       fi
     fi
-    if [ "$_REMOTE_ONE_KIND_MODE" != "own" ]; then
+    if [ "$_REMOTE_ONE_KIND_MODE" = "own" ]; then
+      # The server keeps this team under its own key (the request named it as such): it connects with that key,
+      # as an encrypted team, however the options were typed. Never as a plain one with the key left unused.
+      e2ee=1
+    else
       REMOTE_DEVICE_E2EE=0
       escrow=1
       _REMOTE_ONE_KIND_FROM_FIRST_EPOCH=1
-      # From here no body that carries a readable key goes to this server: the body builder stops instead.
-      export AGMSG_ONE_KIND_NO_V1=1
     fi
   fi
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then

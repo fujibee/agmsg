@@ -7852,13 +7852,7 @@ async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
   const binding = { server_url: origin.origin, remote_team_id: stored.remote_team_id,
     server_instance_id: stored.server_instance_id };
   const account = await readAccountKey(binding, undefined, { splitHost: origin.split });
-  if (account === null) {
-    // On a server that takes one kind of team only, a body that carries a readable key is never sent.
-    if (process.env.AGMSG_ONE_KIND_NO_V1 === "1") {
-      throw new Error("your account has no key on this server, so no key of this team was sent");
-    }
-    return null;
-  }
+  if (account === null) return null;
   if (probe) return "v2";
   const devices = await readTeamDevices(binding);
   const chain = await localSnapshotChain(team);
@@ -7876,6 +7870,28 @@ async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
     signText: (signed) => signEpochText(installDir, signed),
   });
   return text;
+}
+
+// A body that carries a readable key (v1) is built only for a server that does not take one kind of team only. The engine
+// asks the server itself, at the moment before the body is built, so the caller, the process and a resumed or repeated
+// run do not matter. One health read, and only on this path (the account has no key). A server that lists
+// one-team-kind: never built. One that does not list it: as today. A health that cannot be read: not built, and the
+// run can be repeated.
+async function assertReadableBodyAllowed(team) {
+  const stored = await readConnectedBinding(team);
+  const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installRoot) throw new Error("sync connection root is unavailable");
+  const origin = apiOriginOf(installRoot, stored.endpoint);
+  const binding = { server_url: origin.origin, remote_team_id: stored.remote_team_id,
+    server_instance_id: stored.server_instance_id };
+  let health;
+  try { health = await requestUnbound(binding, "/v1/health", { method: "GET" }); } catch { health = undefined; }
+  if (health === null || typeof health !== "object" || Array.isArray(health)) {
+    throw new Error(`Could not check with the server how team '${team}' keeps its key, so none of its keys were sent. Run the same command again.`);
+  }
+  if (Array.isArray(health.features) && health.features.includes("one-team-kind")) {
+    throw new Error(`Your account has no key yet, so no key of team '${team}' was sent. Open the approval page again and finish setting up the key there, then run the same command again.`);
+  }
 }
 
 // The body of POST <address>/v1/keys/epochs. It carries the epoch's private
@@ -7928,6 +7944,8 @@ export async function escrowEpochBody(args) {
     if (probing) { process.stdout.write(`${v2 === null ? "v1" : "v2"}\n`); return; }
     if (v2 !== null) { process.stdout.write(`${v2}\n`); return; }
   }
+  // Here a readable-key body is about to be built: the server is asked first, whoever called and whatever came before.
+  if (args.team !== undefined) await assertReadableBodyAllowed(requireName(args.team, "team"));
   const identityLines = (await readFile(resolve(identityPath), "utf8")).split("\n")
     .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
   if (identityLines.length !== 1) throw new Error("the key file does not hold exactly one age identity");
