@@ -4630,6 +4630,26 @@ test("cycle: a bound that runs out before the end of the mail was read still ret
   }
 });
 
+test("cycle: an expired bound does not hide a decision: an HTTP answer, a binding or a validation error still fail the round", async () => {
+  const failures = [
+    Object.assign(new Error("HTTP 503 unavailable"), { status: 503, tries: 1 }),
+    Object.assign(new Error("HTTP 403 forbidden"), { status: 403, tries: 1 }),
+    new Error("read-state page's server_instance_id does not match this binding"),
+    new Error("the storage driver said no"),
+  ];
+  for (const failure of failures) {
+    startRoundTripDeadline(1);
+    try {
+      expireRoundTrip("test bound");
+      await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+        idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { throw failure; } } })),
+      (error) => error === failure, failure.message);
+    } finally {
+      resetExpiredBound();
+    }
+  }
+});
+
 test("cycle: a bound that runs out in the read-state round after the end of the mail is a success; the read mark is owed to the next round", async () => {
   const events = [];
   let readStateRounds = 0;

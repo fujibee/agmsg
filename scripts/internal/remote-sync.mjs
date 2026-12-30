@@ -2790,6 +2790,14 @@ function connectionLevelFailure(error) {
   return code === "ECONNRESET" || code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "EPIPE";
 }
 
+// True for an error that the round's own bound produced: the bound has expired, the server gave no
+// answer (no HTTP status), and the error is either the deadline's own or a request that was cut
+// (a request error carries its try count; a binding, validation or storage error does not).
+function cutByTheBound(error) {
+  return roundTrip.expired && error?.status === undefined && error?.httpStatus === undefined &&
+    (error?.code === "round-trip-deadline" || error?.tries !== undefined);
+}
+
 // `roundTripExpired()` alone reads stale once a round has stopped (`stopRoundTripDeadline` clears
 // the controller, not the flag, since production always starts a new round before its next
 // `send()`) -- this also requires a round to be live right now, so it never reads a finished
@@ -5841,8 +5849,13 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
       // (a stop between pages never reaches this point, and a bound that ran out earlier ended the pull
       // with its own error above). Only this machine's read mark is owed; it goes out with the next
       // round. That is not a failure of the round, so it does not end as one.
-      if (!roundTripExpired() && !connectionLevelFailure(error)) throw error;
-      await eventCall("read-state.incomplete", { reason: roundTripExpired() ? "round-trip-bound" : failureText(error) });
+      // Only what the bound itself cut: a request aborted or refused for time (no answer from the server,
+      // and the error carries the request's try count or the deadline's own code). An answer the server
+      // gave (any status), a binding, validation or storage error is a decision and is thrown on exactly
+      // as before, whether or not the bound has also run out by then.
+      if (!connectionLevelFailure(error) && !cutByTheBound(error)) throw error;
+      await eventCall("read-state.incomplete", { reason: connectionLevelFailure(error) && !roundTripExpired()
+        ? failureText(error) : "round-trip-bound" });
     }
   }
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what
