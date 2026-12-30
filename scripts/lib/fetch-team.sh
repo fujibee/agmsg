@@ -67,8 +67,12 @@ agmsg_fetch_round() {
   local team="$1" seconds="$2" remote="$_AGMSG_FETCH_TEAM_DIR/../remote.sh" out="" err_file rc=0 line=""
   local root="${AGMSG_SYNC_CONNECTION_DIR:-$_AGMSG_FETCH_TEAM_DIR/../..}" started="$SECONDS" left
   AGMSG_FETCH_REASON=""
+  AGMSG_FETCH_MARKS_OWED=0
   [ -f "$remote" ] || { AGMSG_FETCH_REASON="remote.sh is not installed here"; return 1; }
   err_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-round.XXXXXX")" || { AGMSG_FETCH_REASON="no temporary file could be made"; return 1; }
+  local flags_file
+  flags_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-flags.XXXXXX")" || flags_file=""
+  export AGMSG_FETCH_FLAGS_FILE="$flags_file"
   out="$(bash "$remote" fetch "$team" --bound "$seconds" --no-keys 2>"$err_file")" || rc=$?
   # Another fetch of this team (agmsgd's tick, another seat) holds the team's
   # fetch lock: wait, within this call's own bound, for it to finish, then run
@@ -122,6 +126,17 @@ agmsg_fetch_round() {
   while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || AGMSG_FETCH_REASON="$line"; done < "$err_file"
   rm -f "$err_file"
   AGMSG_FETCH_REASON="${AGMSG_FETCH_REASON#agmsg: }"
+  # The mail was read to the end but the bound ran out while this machine's read marks were on their way:
+  # they go with the next round trip, and a caller does not start another bounded step for them. Read for
+  # the two successful endings (0, and 3 with outgoing mail still queued).
+  if [ -n "$flags_file" ]; then
+    if [ -s "$flags_file" ] && { [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; }; then
+      AGMSG_FETCH_MARKS_OWED=1
+      AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)"
+    fi
+    rm -f "$flags_file"
+  fi
+  unset AGMSG_FETCH_FLAGS_FILE
   case "$rc" in
     0)
       case "$out" in
@@ -130,6 +145,11 @@ agmsg_fetch_round() {
       AGMSG_FETCH_REASON="the round trip finished but did not confirm that nothing is left unsent"
       return 1 ;;
     75) AGMSG_FETCH_REASON="another fetch of this team is running" ;;
+    # 4: the server was reached; this computer is still reading older messages (a long backlog, read a page at a
+    # time inside the bound). AGMSG_FETCH_BEHIND is the number still to read.
+    4) AGMSG_FETCH_BEHIND=""
+       [[ "$AGMSG_FETCH_REASON" =~ about\ ([0-9]+)\ to\ go ]] && AGMSG_FETCH_BEHIND="${BASH_REMATCH[1]}"
+       AGMSG_FETCH_REASON="this computer first reads what it missed (about ${AGMSG_FETCH_BEHIND:-many} messages to go)" ;;
     14) AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
     18) [ -z "$key_reason" ] || AGMSG_FETCH_REASON="a newer team key is needed and could not be fetched: $key_reason" ;;
     *) [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip failed (exit $rc)" ;;

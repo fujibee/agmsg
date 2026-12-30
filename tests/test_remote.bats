@@ -5574,6 +5574,48 @@ STUB
   refute grep -qF "No new messages." <<<"$output"
 }
 
+# A slow read-state answer: the bound ends the round and nothing more is asked of the server in that
+# round. Wall time and the number of read-state requests are both counted.
+read_state_posts() { curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | length'; }
+
+@test "inbox on a fetch team with a slow read-state answer ends near its bound and asks the server only a few times" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "already here" >/dev/null
+  curl -sS "$ENDPOINT/_test/read-state-delay?seconds=30" >/dev/null
+  before="$(read_state_posts)"
+  SECONDS=0
+  AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
+  took=$SECONDS
+  [ "$status" -eq 0 ]
+  [ "$(( $(read_state_posts) - before ))" -le 1 ]
+  grep -qF "already here" <<<"$output"
+  # One bounded step, not two: the read mark was put off by the round, so no read-flush follows.
+  [ "$took" -lt 5 ]
+  grep -qF "read here, not confirmed to the sender yet (timed out after 3 s (bound 3 s))" <<<"$output"
+  # An idle round after it: nothing new, the same bound.
+  before="$(read_state_posts)"
+  SECONDS=0
+  AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
+  took=$SECONDS
+  [ "$status" -eq 0 ]
+  [ "$(( $(read_state_posts) - before ))" -le 1 ]
+  [ "$took" -lt 5 ]
+}
+
+@test "inbox on a fetch team with mail still queued and a slow read-state answer also ends near its bound" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/push-fail-next?count=20&status=413&code=over_capacity&message=full" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice bob "stays queued" --force >/dev/null || true
+  bash "$SCRIPTS/send.sh" testteam bob alice "already here" >/dev/null
+  curl -sS "$ENDPOINT/_test/read-state-delay?seconds=30" >/dev/null
+  SECONDS=0
+  AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
+  took=$SECONDS
+  [ "$status" -eq 0 ]
+  grep -qF "already here" <<<"$output"
+  [ "$took" -lt 5 ]
+}
+
 @test "inbox on a fetch team whose check finished and found nothing still says no new messages" {
   fetch_team
   run bash "$SCRIPTS/inbox.sh" testteam alice

@@ -286,7 +286,17 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     . "$SCRIPT_DIR/lib/read-before-send.sh"
     _agmsg_reading="$(agmsg_read_before_send "$TEAM" text)"
     [ -z "$_agmsg_reading" ] || AGMSG_FETCH_REASON="$_agmsg_reading"
-    echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON" >&"$_O"
+    if [ "$_agmsg_round_ok" -eq 4 ]; then
+      # The round trip reached the server and is reading the messages this computer missed; the message is
+      # saved here and goes out after that. It goes out by itself only where something keeps syncing (an
+      # unattended host); elsewhere the next send or inbox check carries it (not this command again: that would
+      # store the same text twice).
+      if agmsg_unattended_host; then _agmsg_after="It goes out by itself after that."
+      else _agmsg_after="It goes out with your next send or inbox check."; fi
+      echo "Saved on this computer, not sent yet: it first reads the messages it missed in team \"$TEAM\" (about ${AGMSG_FETCH_BEHIND:-many} to go). $_agmsg_after" >&"$_O"
+    else
+      echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON" >&"$_O"
+    fi
     _agmsg_json_on=false
     _agmsg_local_only=1
     fi

@@ -2405,6 +2405,8 @@ function endpoint(base, path) {
 // little after its bound but never leaves a driver (and its locks) behind.
 const roundTrip = { controller: null, expired: false, reason: "", timer: null, deadlineAt: null };
 export function roundTripExpired() { return roundTrip.expired; }
+// Milliseconds left of a bounded round trip, or null when it has no bound.
+export function roundTripMsLeft() { return roundTrip.deadlineAt === null ? null : roundTrip.deadlineAt - Date.now(); }
 export function startRoundTripDeadline(seconds) {
   roundTrip.controller = new AbortController();
   roundTrip.expired = false; roundTrip.reason = "";
@@ -2786,6 +2788,15 @@ function connectionLevelFailure(error) {
   // a cut.
   if (code === "ERR_PROXY_TUNNEL") return error.proxyStatus === undefined;
   return code === "ECONNRESET" || code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "EPIPE";
+}
+
+// True for an error that the round's own bound produced: the bound has expired, the server gave no
+// answer (no HTTP status), and the error is the deadline's own (the code a request refuses to start
+// with, or the very error the bound aborted the request with). A proxy that answered, a refused
+// certificate, a binding, validation or storage error is none of these: it is a decision.
+function cutByTheBound(error) {
+  return roundTrip.expired && error?.status === undefined && error?.httpStatus === undefined &&
+    (error?.code === "round-trip-deadline" || (roundTrip.reason !== "" && error?.message === roundTrip.reason));
 }
 
 // `roundTripExpired()` alone reads stale once a round has stopped (`stopRoundTripDeadline` clears
@@ -5353,7 +5364,7 @@ async function postCandidates(config, candidates, requestCall, eventCall) {
 // again only by a real `prepare`, so one runs at least this often.
 export const IDLE_SAFETY_NET_MS = 60000;
 
-export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = null, watchPaths = null,
+export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pullLimit, idleCheckpoint = null, watchPaths = null,
   skips = newSkipState() }, dependencies = {}) {
   const healthCall = dependencies.healthCall ?? health;
   const requestCall = dependencies.requestCall ?? request;
@@ -5384,6 +5395,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     let pulledCount = 0;
     let pullCapabilities = startCapabilities;
     for (;;) {
+      const pageStartedAt = clockCall();
       // Trap 1: the request param AND this validation must both use pullLimit —
       // fixing only one makes a legitimate full page throw "pull page is invalid".
       const page = await requestCall(config, `/v1/messages?after=${encodeURIComponent(cursor)}&limit=${pullLimit}`);
@@ -5461,8 +5473,14 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       // sequence this cycle read at its start (the page that passes it is applied whole);
       // a team that grows faster than it is read cannot keep a computer from sending.
       if (!page.has_more || (stopAt !== null && BigInt(page.next_after) >= stopAt)) break;
+      // A bounded round trip (`once --max-seconds`) stops cleanly between pages when the next page would
+      // not fit: what came in is saved (the cursor moved with each page), and the caller says it is still
+      // catching up.
+      if (dependencies.pageGateCall && dependencies.pageGateCall(clockCall() - pageStartedAt)) {
+        return { cursor, pulledCount, pullCapabilities, stoppedEarly: true };
+      }
     }
-    return { cursor, pulledCount, pullCapabilities };
+    return { cursor, pulledCount, pullCapabilities, stoppedEarly: false };
   };
 
   const ready = await healthCall(config.server_url, config.remote_team_id);
@@ -5591,6 +5609,13 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         if (progress !== null) await readProgressCall(config, null);
       }
       await eventCall("pull.before-seal", { from: behindState.transport_cursor, to: prePulled.cursor });
+      // Stopped between pages by a bounded round trip: nothing is sealed or pushed yet (a key change may be
+      // among the messages still to read), so the round ends here and says how far behind it still is.
+      if (prePulled.stoppedEarly) {
+        return { pushSaturated: false, cursor: prePulled.cursor, hadActivity: prePulled.pulledCount > 0,
+          checkpoint: null, watchPaths: reportedPaths,
+          catchingUp: String(BigInt(prePulled.pullCapabilities.current_seq) - BigInt(prePulled.cursor)) };
+      }
       writeProfile = chooseProfile(prePulled.pullCapabilities);
       rotationPending = writeProfile.eligible && await keyRotationPending(config);
       prepareInput[0] = { ...prepareInput[0], cipher: writeProfile.profile,
@@ -5787,7 +5812,8 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   const pullAgain = !(prePulled && candidates.length === 0 &&
     BigInt(cursor) >= BigInt(pullCapabilities.current_seq));
   let pulledNow = 0;
-  if (pullAgain) ({ cursor, pulledCount: pulledNow, pullCapabilities } = await pullPages(cursor, pullCapabilities));
+  let stoppedEarly = false;
+  if (pullAgain) ({ cursor, pulledCount: pulledNow, pullCapabilities, stoppedEarly } = await pullPages(cursor, pullCapabilities));
   pulledCount += pulledNow;
   // The read-state round and the roster-snapshot check that follows it use what
   // this round trip already read, not a second and third GET /v1/capabilities.
@@ -5803,21 +5829,37 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // the freshness of the fetch tick it replaces. Every other engine runs it every cycle, as before.
   const idleReadState = (dependencies.readStateIdle ?? (Number(process.env.AGMSG_SYNC_READ_STATE_IDLE_MS) > 0)) &&
     skipPrepare && pulledCount === 0;
-  if (idleReadState) await eventCall("read-state.skipped", { reason: "idle-wait-engine" });
+  // A read that stopped between pages has spent the bound on purpose: the read-state round (driver
+  // processes and requests of its own) waits for the next round; read marks are a monotonic union
+  // server-side, so the delay costs nothing but the delay.
+  let readStateOwed = false;
+  if (stoppedEarly) await eventCall("read-state.skipped", { reason: "stopped-between-pages" });
+  else if (idleReadState) await eventCall("read-state.skipped", { reason: "idle-wait-engine" });
   else {
     // A read mark cut on every try must not fail the whole round: the push already sealed and the
     // pull already landed are real, independent of whether this machine's own read position made
     // it out this time. Left here, it goes out with the next cycle -- read marks are a monotonic
     // union server-side, so a cycle's worth of delay costs nothing but that delay.
     try {
-      await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
+      await readStateCycleCall(config, readStateLimit, dependencies, pullCapabilities);
     } catch (error) {
       // Only a cut connection with no answer at all, exhausted on every retry, is swallowed here.
       // Any answer the server actually gave (401/403/404/409/429/5xx, carrying `error.status`) and
       // any validation, binding or storage error is thrown on exactly as before -- those are
       // decisions, not a dropped connection, and must not be read as "try again next cycle".
-      if (roundTripExpired() || !connectionLevelFailure(error)) throw error;
-      await eventCall("read-state.incomplete", { reason: failureText(error) });
+      // A bounded round whose time runs out HERE has already pulled to the end of the mail and stored it
+      // (a stop between pages never reaches this point, and a bound that ran out earlier ended the pull
+      // with its own error above). Only this machine's read mark is owed; it goes out with the next
+      // round. That is not a failure of the round, so it does not end as one.
+      // Only what the bound itself cut: a request aborted or refused for time (the deadline's own error).
+      // An answer the server gave (any status), a binding, validation or storage error is a decision and is thrown on exactly
+      // as before, whether or not the bound has also run out by then.
+      if (!connectionLevelFailure(error) && !cutByTheBound(error)) throw error;
+      await eventCall("read-state.incomplete", { reason: connectionLevelFailure(error) && !roundTripExpired()
+        ? failureText(error) : "round-trip-bound" });
+      // Only the bound's own cut says "owed": the caller turns it into "timed out after N s", which is
+      // true only then. Any other cut connection leaves the next step of the caller as it was.
+      if (roundTripExpired()) readStateOwed = true;
     }
   }
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what
@@ -5843,7 +5885,9 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   }
   return { pushSaturated, cursor, hadActivity: (!pushEmpty && !storageFull) || pulledCount > 0, checkpoint,
     storageFull, storageFullDetail,
-    watchPaths: skipPrepare ? idleCheckpoint.paths : reportedPaths };
+    watchPaths: skipPrepare ? idleCheckpoint.paths : reportedPaths,
+    ...(stoppedEarly ? { catchingUp: String(BigInt(pullCapabilities.current_seq) - BigInt(cursor)) } : {}),
+    ...(readStateOwed ? { readStateOwed: true } : {}) };
 }
 
 // Adaptive catch-up loop (adaptive-sync-catchup design). Steady state is
@@ -8704,12 +8748,25 @@ async function main() {
     };
     try {
       const roundCapabilities = { value: null };
-      const result = await cycle(config, { pushLimit: explicitCeiling ?? 100, pullLimit: explicitCeiling ?? 1000 }, { eventCall: tallyEvent, roundCapabilities });
+      // A bounded round trip reads in pages of 100 (a page of 1000 may not finish inside the bound, and
+      // every call would then begin it again); an unbounded one, and the engine, keep 1000. Between pages it
+      // stops cleanly when the next page would not fit in what is left of the bound.
+      // The read-state round keeps its own page size (1000, as before): a bound that lowers the message
+      // pages to 100 must not also split the read-state answer into more requests.
+      const result = await cycle(config, { pushLimit: explicitCeiling ?? 100,
+        pullLimit: explicitCeiling ?? (seconds === null ? 1000 : 100), readStateLimit: explicitCeiling ?? 1000 },
+      { eventCall: tallyEvent, roundCapabilities,
+        pageGateCall: seconds === null ? undefined : (lastPageMs) => {
+          const left = roundTripMsLeft();
+          return left !== null && left < lastPageMs * 2 + 300;
+        } });
       const unsent = await unsentCount(config.local_team);
       // `more_waiting`: the push filled its batch, so messages beyond it were not
       // part of this round trip.
       await event("fetch.summary", { sent: tally.sent, queued: unsent.queued, pulled: tally.pulled,
-        blocked: tally.blocked, more_waiting: result?.pushSaturated === true });
+        blocked: tally.blocked, more_waiting: result?.pushSaturated === true,
+        ...(result?.catchingUp !== undefined ? { catching_up: result.catchingUp } : {}),
+        ...(result?.readStateOwed === true ? { read_state_owed: true } : {}) });
       // The same bookkeeping the engine keeps (finishRound, shared with
       // runLoop above), so `status`, send and inbox can say when the last
       // round trip succeeded and what a server refused -- a fetch host has
@@ -8717,8 +8774,10 @@ async function main() {
       // ever write or clear that record for it.
       await finishRound(config.local_team, config, result,
         { at: new Date().toISOString(), durationMs: Date.now() - roundTripStartedAt });
-      // A member's round trip also mends a roster snapshot that has fallen behind.
-      try {
+      // A member's round trip also mends a roster snapshot that has fallen behind. A round that stopped
+      // between pages has spent the bound on purpose: the repair (a request of its own) waits for the
+      // next round, so the stop ends with its own status and not with the timeout.
+      if (result?.catchingUp === undefined) try {
         const repair = await repairRosterSnapshot(config, { capabilities: roundCapabilities.value ?? undefined });
         if (repair.repaired) await event("roster-snapshot.repaired", repair);
       } catch (repairError) {
