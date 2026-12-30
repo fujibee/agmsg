@@ -5,6 +5,10 @@ set -euo pipefail
 #   send.sh <team> <from> <to> <message> [--force]              # body as ONE quoted arg
 #   send.sh <team> <from> <to> --body-file <path> [--force]     # body read from a file
 #   send.sh <team> <from> <to> --body - [--force]               # body read from stdin
+#   ... [--json]      last argument (or before a last --force): stdout is ONE JSON line
+#                     (a body file literally named --json or --force is given as ./--json)
+#                     {"schema_version":1,"id":..,"team":..,"to":..,"on_server":true|false|null};
+#                     everything meant for people goes to stderr. Without --json every byte is as before.
 #
 # --body-file matches poke.sh, for the same reason (#507) AND to close #1101: a caller
 # who learned --body-file from poke used to have send take the literal string
@@ -25,11 +29,24 @@ shift 3
 
 # --force is historically the trailing flag AFTER the body; recognize it only as the
 # last argument, so a --body-file body whose text happens to be "--force" is unaffected.
-FORCE=0
+FORCE=0 JSON=0
+# --json: the last argument, or the one before a last --force (either order is read). A core that
+# does not know it refuses the extra argument below before anything is written.
+if [ "$#" -gt 0 ] && [ "${!#}" = "--json" ]; then
+  JSON=1
+  set -- "${@:1:$#-1}"
+fi
 if [ "$#" -gt 0 ] && [ "${!#}" = "--force" ]; then
   FORCE=1
   set -- "${@:1:$#-1}"
 fi
+if [ "$JSON" -eq 0 ] && [ "$#" -gt 0 ] && [ "${!#}" = "--json" ]; then
+  JSON=1
+  set -- "${@:1:$#-1}"
+fi
+# Where lines meant for people go: stdout as ever, stderr under --json (stdout is then the one JSON line).
+_O=1
+[ "$JSON" -eq 0 ] || _O=2
 
 # Read a body from stdin as bytes. A shell variable cannot hold a NUL, so a body
 # that has one is kept in a file (BODY_NUL_FILE) and the store reads it from
@@ -78,7 +95,7 @@ esac
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
 # shellcheck source=lib/duet-life.sh
-. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}"
+. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}" >&"$_O"
 source "$SCRIPT_DIR/lib/storage.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/validate.sh"
@@ -97,13 +114,13 @@ agmsg_validate_team_name "$TEAM" || exit 1
 # the send; the common case is one file read.
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/self-name.sh"
-agmsg_self_name_on_action "$TEAM" "$FROM"
+agmsg_self_name_on_action "$TEAM" "$FROM" >&"$_O"
 # And, once and early, fix its own CLI session name by typing /rename into its own
 # pane (self-rename.sh, #1081). Best-effort, never fails the send; opt out with
 # AGMSG_SELF_RENAME=off (or the whole family with AGMSG_SELF_NAME=off).
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/self-rename.sh"
-agmsg_self_rename_on_action "$TEAM" "$FROM"
+agmsg_self_rename_on_action "$TEAM" "$FROM" >&"$_O"
 
 agmsg_storage_load
 DB="$(agmsg_db_path "$TEAM")"
@@ -211,7 +228,7 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     if [ "$_agmsg_pre" = yes ]; then
       :   # agmsgd took it before its answer was lost: no second round trip
     elif [ "$_agmsg_left" -ge 1 ]; then
-      agmsg_fetch_round "$TEAM" "$_agmsg_left" || _agmsg_round_ok=$?
+      agmsg_fetch_round "$TEAM" "$_agmsg_left" >&"$_O" || _agmsg_round_ok=$?
     else
       AGMSG_FETCH_REASON="agmsgd did not answer in time"; _agmsg_round_ok=1
     fi
@@ -232,9 +249,11 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     case "$_agmsg_acked" in yes|no) ;; *) _agmsg_acked=failed ;; esac
   fi
   if [ "$_agmsg_acked" = yes ] || { [ "$_agmsg_acked" = none ] && [ "$_agmsg_round_ok" -eq 0 ]; }; then
-    echo "Sent to $TO in team $TEAM (on the server)"
+    echo "Sent to $TO in team $TEAM (on the server)" >&"$_O"
+    _agmsg_json_on=true
   elif [ "$_agmsg_acked" = failed ]; then
-    echo "Stored for $TO in team $TEAM: whether the server has it is unknown (this machine's record of it could not be read). Check history before sending it again."
+    echo "Stored for $TO in team $TEAM: whether the server has it is unknown (this machine's record of it could not be read). Check history before sending it again." >&"$_O"
+    _agmsg_json_on=null
     _agmsg_local_only=1
   else
     [ "$_agmsg_round_ok" -ne 0 ] || AGMSG_FETCH_REASON="the round trip that ran did not carry this message"
@@ -244,7 +263,8 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     . "$SCRIPT_DIR/lib/read-before-send.sh"
     _agmsg_reading="$(agmsg_read_before_send "$TEAM" text)"
     [ -z "$_agmsg_reading" ] || AGMSG_FETCH_REASON="$_agmsg_reading"
-    echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON"
+    echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON" >&"$_O"
+    _agmsg_json_on=false
     _agmsg_local_only=1
   fi
   # On a Dot a message that may be only here is lost with the container until the next
@@ -252,10 +272,10 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
   if [ "${_agmsg_local_only:-0}" = 1 ] && [ -r "$SCRIPT_DIR/lib/duet-backup.sh" ]; then
     # shellcheck source=lib/duet-backup.sh
     . "$SCRIPT_DIR/lib/duet-backup.sh"
-    agmsg_dots_terminal_active "$SCRIPT_DIR/.." && agmsg_duet_backup_after "$SCRIPT_DIR/.."
+    agmsg_dots_terminal_active "$SCRIPT_DIR/.." && agmsg_duet_backup_after "$SCRIPT_DIR/.." >&"$_O"
   fi
 else
-  echo "Sent to $TO in team $TEAM"
+  echo "Sent to $TO in team $TEAM" >&"$_O"
 fi
 
 # agmsgd could not reach this recipient's live session for a while (a record in
@@ -269,14 +289,14 @@ if [ -r "$SCRIPT_DIR/lib/down-notice.sh" ]; then
     if [ "$_dn_component" = agmsgd ]; then
       # agmsgd itself is down (a start that failed, or one that never came back): one line with the
       # command that starts it. Same loop, no new process.
-      echo "Note: agmsgd has been down since $_dn_since ($_dn_reason), so notices and sync wait for it. Start it: $_dn_recovery"
+      echo "Note: agmsgd has been down since $_dn_since ($_dn_reason), so notices and sync wait for it. Start it: $_dn_recovery" >&"$_O"
       continue
     fi
     [ "$_dn_component" = "$_agmsg_seat_key" ] || continue
     # The record's reason already says "messages are stored but not delivered"
     # for doctor and session start; this line says it once, in its own words.
     _dn_reason="${_dn_reason%; messages are stored but not delivered}"
-    echo "Note: $TO is not reachable by agmsgd since $_dn_since, so this message is stored but not delivered yet ($_dn_reason)."
+    echo "Note: $TO is not reachable by agmsgd since $_dn_since, so this message is stored but not delivered yet ($_dn_reason)." >&"$_O"
   done < <(down_notice_list)
 fi
 
@@ -337,10 +357,27 @@ if [ -n "${MSG_ID:-}" ] && [ -f "$TEAM_CONFIG" ]; then
           # is "a failure never turns a successful send into a failed one,
           # and the caller decides how this ends" -- shielding the call is
           # what keeps that true regardless of what happens inside the hook.
-          agmsg_type_on_message "$TEAM" "$FROM" "$TO" "$MSG_ID" "$_AGMSG_MSG_BODY_FILE" || true
+          agmsg_type_on_message "$TEAM" "$FROM" "$TO" "$MSG_ID" "$_AGMSG_MSG_BODY_FILE" >&"$_O" || true
           [ "$_AGMSG_MSG_BODY_FILE" = "$BODY_NUL_FILE" ] || rm -f "$_AGMSG_MSG_BODY_FILE"
         fi
       fi
     done
   fi
+fi
+
+# --json: the one line on stdout. on_server is what the "(on the server)" line says (true), stored here
+# and not there yet (false), or unknown (null); a team that is not on demand (an engine carries it) is
+# asked of api.sh, the same answer a later `api.sh get teams TEAM messages ID` gives, null for a team
+# that is not synced. A failed send never gets here, so it prints no JSON.
+if [ "$JSON" -eq 1 ]; then
+  if [ -z "${_agmsg_json_on:-}" ]; then
+    _agmsg_json_row="$(bash "$SCRIPT_DIR/api.sh" get teams "$TEAM" messages "$MSG_ID" 2>/dev/null || true)"
+    _agmsg_json_on=null _q="'"
+    if [ -n "$_agmsg_json_row" ]; then
+      _agmsg_json_on="$(agmsg_sqlite_mem "SELECT COALESCE(json_type('${_agmsg_json_row//$_q/$_q$_q}', '\$.on_server'), 'null');" 2>/dev/null)" || _agmsg_json_on=null
+      case "$_agmsg_json_on" in true|false|null) ;; *) _agmsg_json_on=null ;; esac
+    fi
+  fi
+  _q="'"
+  agmsg_sqlite_mem "SELECT json_object('schema_version', 1, 'id', '${MSG_ID//$_q/$_q$_q}', 'team', '${TEAM//$_q/$_q$_q}', 'to', '${TO//$_q/$_q$_q}', 'on_server', json('$_agmsg_json_on'));"
 fi

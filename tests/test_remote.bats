@@ -689,6 +689,36 @@ _binding_field() {  # $1 = team, $2 = json path under remote_binding
   [ "$(_binding_field testteam endpoint)" = "$ENDPOINT" ]
 }
 
+@test "api messages <id>: on_server follows the CURRENT binding through a real disconnect and a connect to another server" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/send.sh" testteam alice alice "api binding probe" >/dev/null
+  local id server remote db
+  id="$(bash "$SCRIPTS/api.sh" get teams testteam messages --agent alice --limit 1 | jq -r .id)"
+  server="$(_binding_field testteam server_instance_id)"
+  remote="$(_binding_field testteam remote_team_id)"
+  db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; agmsg_db_path testteam' _ "$SCRIPTS")"
+  # Queued: connected, nothing acknowledged yet.
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = false ]
+  # The server acknowledges it (the row the real prepare reserved, now carrying a server sequence).
+  SKILL_DIR="$TEST_SKILL_DIR" bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load
+    printf "%s\n" "{\"type\":\"sync_prepare\",\"envelope_v\":1,\"cipher\":\"none\",\"key_id\":null,\"max_blob_bytes\":1048576,\"allow_new\":true}" |
+      storage_sync_prepare_push testteam "$2" "$3" 1 100 >/dev/null' _ "$SCRIPTS" "$server" "$remote"
+  sqlite3 "$db" "UPDATE sync_messages SET server_seq='9' WHERE local_id='$id' AND direction='push';"
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = true ]
+  # Disconnected: not synced, whatever the old rows say.
+  run bash "$SCRIPTS/remote.sh" disconnect testteam
+  [ "$status" -eq 0 ]
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = null ]
+  # Connected again, to another server at the same address: the old acknowledgement is about the old server.
+  run curl -sS "$ENDPOINT/_test/rotate-server-id"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(_binding_field testteam server_instance_id)" != "$server" ]
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = false ]
+}
+
 @test "set-endpoint: a legacy binding without a revision still cannot overwrite a concurrent disconnect (#739)" {
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
@@ -2733,6 +2763,48 @@ PY_BIND
     "Open your agent and invoke its installed '$cmd_name' command, then join with a new agent name."
   refute grep -qF -- "No members are known here yet." <<<"$output"
   refute grep -qF -- "not yet usable for joining" <<<"$output"
+}
+
+@test "remote pull: a stream that carried the roster prints no next-step line when the caller has taken the guidance on" {
+  # The positive control for the warning asserted in "clones a team". Without a
+  # pull that DOES materialise a roster, a warning printed on every pull and one
+  # printed on the right pulls look identical.
+  #
+  # Both knobs are needed and neither is incidental: MIXED supplies the roster
+  # events, and the plain profile keeps this out of the locked branch, which
+  # prints neither message. (Setting only MIXED lands in that branch -- which is
+  # how this control was found to be measuring nothing.)
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_CIPHER_PROFILE=none
+  restart_mock_server
+
+  AGMSG_OPERATOR_GUIDANCE=caller run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" named
+  [ "$status" -eq 0 ]
+  local cfg
+  cfg="$TEST_SKILL_DIR/teams/named/config.json"
+  # The premise of the control, asserted rather than assumed: this machine can
+  # name members. If the fixture ever stops carrying them, this fails here
+  # instead of silently turning the rest into a test of the empty case.
+  [ "$(sqlite_mem "SELECT COUNT(*) FROM json_each(
+      json_extract(readfile('$(rf "$cfg")'), '\$.agents'));")" -eq 7 ]
+
+  local cmd_name
+  cmd_name="$(basename "$TEST_SKILL_DIR")"
+  printf '%s\n' "$output" | grep -q -F -- "This team is now local and ready for normal use."
+  refute grep -qF -- "Open your agent and invoke its installed" <<<"$output"
+  refute grep -qF -- "No members are known here yet." <<<"$output"
+  refute grep -qF -- "not yet usable for joining" <<<"$output"
+}
+
+@test "remote pull: an empty roster under caller-owned guidance keeps the facts and prints no re-run or join advice" {
+  MOCK_TEAM_CIPHER_PROFILE=none
+  restart_mock_server
+  AGMSG_OPERATOR_GUIDANCE=caller run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" emptycaller
+  [ "$status" -eq 0 ]
+  grep -qF 'No members are known here yet.' <<<"$output"
+  grep -qF 'not yet usable for joining' <<<"$output"
+  refute grep -qF 'Re-run:' <<<"$output"
+  refute grep -qF 'and join once it lists the members you expect.' <<<"$output"
 }
 
 @test "remote pull: an encrypted team with NO messages is still recorded as encrypted" {
@@ -5080,6 +5152,26 @@ pushed_with() {
   [ "$(pushed_with "ack unreadable")" -eq 1 ]
   grep -qF "whether the server has it is unknown" <<<"$output"
   refute grep -qF "(on the server)" <<<"$output"
+}
+
+@test "send --json on a fetch team: true when the server took it, false when queued, null when the record cannot be read" {
+  fetch_team
+  run bash -c 'bash "$1/send.sh" testteam alice bob "json to the server" --json 2>"$2"' _ "$SCRIPTS" "$BATS_TEST_TMPDIR/e1"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  [ "$(printf '%s' "$output" | jq -c .on_server)" = true ]
+  [ "$(printf '%s' "$output" | jq -r .id)" = "$(bash "$SCRIPTS/api.sh" get teams testteam messages --limit 1 | jq -r .id)" ]
+  grep -qF "Sent to bob in team testteam (on the server)" "$BATS_TEST_TMPDIR/e1"
+  # The answer a later lookup gives is the same.
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$(printf '%s' "$output" | jq -r .id)" | jq -c .on_server)" = true ]
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash -c 'bash "$1/send.sh" testteam alice bob "json ack unreadable" --json 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -c .on_server)" = null ]
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash -c 'bash "$1/send.sh" testteam alice bob "json while the server is down" --json 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -c .on_server)" = false ]
 }
 
 _dot_backup_fixture() {

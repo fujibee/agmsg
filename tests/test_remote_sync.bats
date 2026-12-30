@@ -2781,3 +2781,39 @@ store_file_stats() {
   [ "$count" = 0 ]
   [ "$(printf '%s\n' "$out" | jq -s '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 0 ]
 }
+
+@test "sync contract: reprocess scope=unconfigured offers only rows stored while the sync was not set up, and a row no key opens leaves it once evaluated" {
+  local owed=550e8400-e29b-41d4-a716-446655440040
+  local other=550e8400-e29b-41d4-a716-446655440041
+  local waiting=550e8400-e29b-41d4-a716-446655440042
+  local row page
+  row() { # <seq> <id> <status> <reason>
+    jq -nc --arg seq "$1" --arg id "$2" --arg status "$3" --arg reason "$4" \
+      '{type:"sync_pull_message",server_seq:$seq,id:$id,
+        server_received_at:"2026-07-20T13:05:00.000000Z",
+        envelope:{v:1,cipher:"age-v1",key_id:"epoch-nobody-holds",blob:"YWdl"},
+        status:$status,reason:$reason,policy_revision:"0",local_security_revision:"0"}'
+  }
+  page=$(printf '%s\n%s\n%s\n%s\n' \
+    "$(row 1 "$owed" unsupported_cipher 'age-v1 is not configured')" \
+    "$(row 2 "$other" unsupported_cipher 'some other reason')" \
+    "$(row 3 "$waiting" pending_key 'no key')" \
+    '{"type":"sync_pull_cursor","next_after":"3"}')
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+
+  # Only the row stored while the sync was not set up is owed.
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 "" unconfigured |
+    jq -sc '[.[]|select(.type=="sync_reprocess_candidate")|.id]')" = "$(jq -nc --arg id "$owed" '[$id]')" ]
+
+  # Evaluated with the sync set up, a row no held key opens is waiting for a key (pending_key),
+  # not "not configured": it leaves the owed scope, so it cannot keep sending waiting.
+  printf '%s\n%s\n' "$(row 1 "$owed" pending_key 'no key')" '{"type":"sync_pull_cursor","next_after":"3"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 "" unconfigured |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')" -eq 0 ]
+  # It is still a candidate of the key-material scope (unlock), unchanged.
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')" -eq 3 ]
+  # The driver states the scope among its capabilities.
+  [[ "$(storage_describe)" == *reprocess-unconfigured* ]]
+}
