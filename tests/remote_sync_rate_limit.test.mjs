@@ -412,6 +412,23 @@ test("runEscrowSync reports the wait from the retry-after line on stdout", async
   assert.equal(report.retryAfterS, 600);
 });
 
+test("only the engine's confirmation carries the conditional-wake marker; key fetch keeps the normal wake", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { runEscrowSync } = await import("../scripts/internal/remote-sync.mjs");
+  for (const fetchNewer of [false, true]) {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    let environment;
+    const pending = runEscrowSync("demo", "/skill/scripts", fetchNewer, (command, args, options) => {
+      environment = options.env;
+      return child;
+    });
+    child.emit("close", 0);
+    assert.equal(await pending, 0);
+    assert.equal(environment.AGMSG_ESCROW_ENGINE_CONFIRMATION, fetchNewer ? "0" : "1");
+  }
+});
+
 test("key import wait: a --fetch that is told to wait 600 s is not asked again for 600 s", async () => {
   const sleeps = [];
   let cycles = 0;

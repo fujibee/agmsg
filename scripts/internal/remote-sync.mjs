@@ -1817,8 +1817,27 @@ export async function verifyAgeSnapshot(args) {
   if (epoch.recipients.length !== 1) {
     throw new Error("unlock requires an epoch with exactly one handed recipient");
   }
+  // Compare before unlock writes anything. Confirmation timestamps and file
+  // mtimes are not new key material; a missing identity or a new snapshot is.
+  let keyMaterialChanged = true;
+  if (process.env.AGMSG_SYNC_STORAGE_DIR) {
+    try {
+      const previous = await readStoredSyncConfig(team);
+      if (previous.cipher_profile === "age-v1" &&
+          ageSnapshotDigest(ageSnapshotChain(previous.age_v1).at(-1)) === digest &&
+          snapshot.history.every(entry => previous.age_v1.identity_files?.[entry.key_id])) {
+        validateAgeConfiguration(previous);
+        validateConfiguredAgeIdentities(previous);
+        keyMaterialChanged = false;
+      }
+    } catch {
+      // This is a restart hint, never an extra condition on importing a key.
+      // The normal verification/configure path still decides what can be installed.
+    }
+  }
   const result = {
     type: "age_snapshot_verified",
+    key_material_changed: keyMaterialChanged,
     epoch_revision: snapshot.epoch_revision,
     snapshot_sha256: digest,
     key_id: epoch.key_id,
@@ -5345,6 +5364,7 @@ export const KEY_IMPORT_REQUIRED = "key-import-required";
 export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn, report = {}) {
   return new Promise((resolveStatus) => {
     const childEnvironment = { ...process.env };
+    childEnvironment.AGMSG_ESCROW_ENGINE_CONFIRMATION = fetchNewer ? "0" : "1";
     for (const key of Object.keys(childEnvironment)) {
       if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY|AGMSG_SYNC_TOKEN)/u.test(key)) delete childEnvironment[key];
     }

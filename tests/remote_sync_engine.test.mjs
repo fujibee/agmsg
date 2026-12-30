@@ -300,6 +300,26 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     assert.equal(extracted.snapshot_sha256, ageSnapshotDigest(snapshot));
     assert.equal(extracted.snapshot_paths.length, 2);
     assert.equal(extracted.identities.length, 2);
+    const unchanged = await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths });
+    assert.equal(unchanged.key_material_changed, false);
+    const heldIdentity = stored.age_v1.identity_files[oldKeyId];
+    await rename(heldIdentity, `${heldIdentity}.held`);
+    try {
+      const restored = await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths });
+      assert.equal(restored.key_material_changed, true);
+      await writeFile(heldIdentity, "damaged identity\n", { mode: 0o600 });
+      assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+      const { jsGenerateIdentity } = await import("../scripts/internal/age-lib.mjs");
+      await writeFile(heldIdentity, `${(await jsGenerateIdentity()).identity}\n`, { mode: 0o600 });
+      assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+    } finally {
+      await rm(heldIdentity, { force: true });
+      await rename(`${heldIdentity}.held`, heldIdentity);
+    }
+    const storedPath = join(root, "store", "remote-sync", "demo.json");
+    await writeFile(storedPath, "damaged configuration");
+    assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+    await writeFile(storedPath, JSON.stringify(stored));
     const confirmedStored = structuredClone(stored);
     const rolledBack = structuredClone(confirmedStored);
     rolledBack.age_v1.epoch_snapshots = [initial];
@@ -1177,6 +1197,7 @@ test("unlock snapshot verification is canonical and bound to the pulled team", a
     assert.equal(result.snapshot_sha256, ageSnapshotDigest(snapshot));
     assert.equal(result.key_id, "epoch-initial");
     assert.equal(result.recipient, snapshot.history[0].recipients[0]);
+    assert.equal(result.key_material_changed, true);
     await writeFile(path, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
     await assert.rejects(verifyAgeSnapshot({
       team: "demo",
@@ -1193,6 +1214,7 @@ test("unlock snapshot verification is canonical and bound to the pulled team", a
       "age-snapshot": [path, nextPath] });
     assert.equal(rotated.epoch_revision, "1");
     assert.equal(rotated.snapshot_sha256, ageSnapshotDigest(next));
+    assert.equal(rotated.key_material_changed, true);
     await assert.rejects(verifyAgeSnapshot({ team: "demo",
       "age-snapshot": [nextPath, path] }), /missing revision/u);
   });
