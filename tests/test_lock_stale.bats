@@ -313,3 +313,42 @@ host h
 " J' _ "$LOCK"
   [ "$status" -eq 0 ]
 }
+
+@test "a release whose marker is empty or unreadable removes nothing (shell)" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; : > "$1/.config.lock/.owner"; agmsg_lock_release; [ -d "$1/.config.lock" ] && [ -f "$1/.config.lock.holder" ] && [ -f "$1/.config.lock/.owner" ] && echo KEPT' _ "$TEAM_DIR"
+  grep -qF "KEPT" <<<"$output"
+}
+
+@test "a release whose marker is empty removes nothing (Node)" {
+  run env M="$SKILL_DIR/scripts/internal/remote-sync.mjs" L="$LOCK" node -e '
+    import(process.env.M).then(async (m) => {
+      const fs = await import("node:fs");
+      await m.withTeamConfigLock("lockteam", async () => { fs.writeFileSync(process.env.L + "/.owner", ""); });
+      console.log(fs.existsSync(process.env.L) && fs.existsSync(process.env.L + ".holder") ? "KEPT" : "REMOVED");
+    }).catch((e) => { console.log("FAILED " + e.message); process.exit(1); });
+  '
+  grep -qF "KEPT" <<<"$output"
+}
+
+@test "a directory with no marker, a dead record beside it and a claim at work is not taken" {
+  mkdir "$LOCK"
+  printf 'token T\npid 4242\ncommand t\nhost %s\n' "$(hostname)" > "$LOCK.holder"
+  : > "$LOCK/.freeing.1.1"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
+  [ "$status" -ne 0 ]
+  [ -d "$LOCK" ]
+}
+
+@test "a directory with no marker and a dead record is taken only when it is old enough" {
+  mkdir "$LOCK"
+  printf 'token T\npid 4242\ncommand t\nhost %s\n' "$(hostname)" > "$LOCK.holder"
+  touch -t "$(ago 30)" "$LOCK.holder"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
+  [ "$status" -ne 0 ]
+  touch -t "$(ago 700)" "$LOCK"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
+  [ "$status" -eq 0 ]
+}

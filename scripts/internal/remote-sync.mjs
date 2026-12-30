@@ -7548,8 +7548,8 @@ function releaseTeamConfigLockSync(held) {
   }
   let marked;
   try { marked = /^token (.+)$/m.exec(readFileSync(mine, "utf8"))?.[1]; } catch { marked = undefined; }
-  if (marked !== undefined && marked !== held.token) {
-    // not ours: put it back without overwriting one that has appeared
+  if (marked !== held.token) {
+    // not provably ours (another's, empty, unreadable): put it back without overwriting one that has appeared
     try { linkSync(mine, ownerPath); } catch { /* a marker is there already */ }
     try { unlinkSync(mine); } catch { /* gone */ }
     return;

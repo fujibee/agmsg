@@ -311,7 +311,7 @@ _agmsg_lock_discard() {
 #     looks for it, and a marker whose token has such a mark counts as gone.
 # When this returns 0 the marker holds THIS process's record: the lock is its own.
 _agmsg_lock_break_stale() {
-  local lock="$1" rec="$2" token="$3" judging recfile agefile reason tok f staged count=0 spid shost staged_reason=""
+  local lock="$1" rec="$2" token="$3" judging recfile agefile reason tok f staged count=0 spid shost staged_reason="" claiming=0
   _AGMSG_LOCK_BREAK_REASON=""
   [ -d "$lock" ] || return 1
   _agmsg_lock_load_liveness || return 1
@@ -350,9 +350,20 @@ _agmsg_lock_break_stale() {
   # No marker. Age: the oldest moved-aside marker a dead judge left, else the directory.
   agefile="$lock"
   for f in "$lock"/.judging.*; do [ -e "$f" ] && { agefile="$f"; break; }; done
+  # A claim at work (a release or a free holding the marker under its own name)
+  # is not a lock without a marker: such a directory is judged by the age of the
+  # claimed file alone, never by the dead record beside it.
+  claiming=0
+  for f in "$lock"/.freeing.* "$lock".owner.releasing.*; do
+    [ -e "$f" ] && { claiming=1; agefile="$f"; break; }
+  done
   recfile=""
-  if [ -s "$lock.holder" ]; then
-    recfile="$lock.holder"
+  if [ "$claiming" = 1 ]; then
+    recfile=""
+  elif [ -s "$lock.holder" ]; then
+    # A record with no marker: taken over only when the directory is also old
+    # enough (10 minutes), so a claim between two steps is never mistaken for a lock nobody holds.
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then recfile="$lock.holder"; else recfile="-"; fi
   else
     # An interrupted release leaves one staged copy of the record: it counts
     # when it names a process that is gone and the directory is over a minute old.
@@ -377,7 +388,7 @@ _agmsg_lock_break_stale() {
     if [ -n "$tok" ] && [ -e "$lock/.released.$tok" ]; then reason="its holder finished while a judge had the marker aside"; fi
   fi
   [ -n "$reason" ] || reason="$staged_reason"
-  [ -n "$reason" ] || reason="$(_agmsg_lock_judge_gone "$recfile" "$agefile")" || reason=""
+  [ -n "$reason" ] || [ "$recfile" = "-" ] || reason="$(_agmsg_lock_judge_gone "$recfile" "$agefile")" || reason=""
   if [ -n "$reason" ]; then
     _agmsg_lock_discard "$lock.holder" "$lock".holder.releasing.*
     if [ ! -e "$lock.holder" ] && _agmsg_lock_claim_owner "$lock" "$rec" "$token"; then
@@ -399,7 +410,10 @@ _agmsg_lock_free() {
   mv "$lock/.owner" "$held" 2>/dev/null || return 1
   got="$(_agmsg_lock_file_token "$held")"
   if [ -n "$expect" ] && [ "$got" = "$expect" ]; then
-    _agmsg_lock_discard "$lock.holder" "$held" "$lock"/.released.* "$lock"/.judging.* "$lock"/.freeing.*
+    # Only what this process holds, and the mark of the token it freed. Any
+    # other claim in the directory is somebody else's; the directory then
+    # stays and the rmdir fails.
+    _agmsg_lock_discard "$lock.holder" "$held" "$lock/.released.$expect"
     rmdir "$lock" 2>/dev/null || true
     return 0
   fi
@@ -691,7 +705,9 @@ _agmsg_lock_drop() {
       _agmsg_lock_discard "$l/.released.$mine"
     fi
     marker="$(_agmsg_lock_file_token "$held")"
-    if [ -n "$marker" ] && [ "$marker" != "$mine" ]; then
+    if [ "$marker" != "$mine" ]; then
+      # Another owner's, or one that cannot be read: nothing is removed on a
+      # marker that is not provably this process's own.
       mv -n "$held" "$l/.owner" 2>/dev/null || true
       [ -e "$held" ] && _agmsg_lock_discard "$held"
       echo "agmsg: not releasing $l — it is held by another process now" >&2
