@@ -45,6 +45,11 @@ _jsonl_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 # Unset is a loud failure, not a silent wrong store: agmsg_db_path rejects an
 # empty selector.
 _JSONL_TEAM=""
+
+# One read-only scan per selected log, including imported local events.
+storage_team_counts() {
+  python3 "$_JSONL_DRIVER_DIR/team-counts.py" jsonl "$(agmsg_storage_dir)"
+}
 _jsonl_log() { printf '%s\n' "$(dirname "$(agmsg_db_path "$_JSONL_TEAM")")/events.jsonl"; }
 _jsonl_read_cursors() {
   local log; log="$(_jsonl_log)"

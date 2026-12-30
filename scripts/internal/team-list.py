@@ -132,6 +132,40 @@ def _team_row(name, cfg, variants):
     }
 
 
+def _add_counts(rows, configs):
+    # Storage SQL and log layout belong to the driver, not this list reader.
+    # Import and launch the facade only when counts were explicitly requested.
+    import subprocess
+    from pathlib import Path
+
+    requests = []
+    for row in rows:
+        cfg = configs[row["name"]]
+        agents = cfg.get("agents")
+        row["member_count"] = len(agents) if isinstance(agents, dict) else None
+        row["message_count"] = None
+        drivers = cfg.get("drivers")
+        partition = drivers.get("partition") if isinstance(drivers, dict) else None
+        requests.append({"name": row["name"], "partition": partition or "shared"})
+    if not requests:
+        return
+    try:
+        result = subprocess.run(
+            ["bash", str(Path(__file__).with_name("team-counts.sh"))],
+            input=json.dumps(requests), stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, check=True,
+        )
+        counts = _strict_loads(result.stdout)
+        if not isinstance(counts, dict):
+            return
+        for row in rows:
+            count = counts.get(row["name"])
+            if type(count) is int and count >= 0:
+                row["message_count"] = count
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # Unknown is null, never an invented empty history.
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--entries", required=True)
@@ -142,12 +176,14 @@ def main():
     parser.add_argument("--truncated", action="store_true",
                          help="the caller's own team-count bound was hit; "
                               "the entries file is itself incomplete")
+    parser.add_argument("--counts", action="store_true")
     args = parser.parse_args()
 
     with open(args.variants, encoding="utf-8") as f:
         variants = {line.rstrip("\n") for line in f if line.rstrip("\n")}
 
     rows = []
+    count_configs = {}
     with open(args.entries, encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\n")
@@ -174,6 +210,8 @@ def main():
                 _warn_skip(name, "config is not a JSON object")
                 continue
             rows.append(_team_row(name, cfg, variants))
+            if args.counts:
+                count_configs[name] = cfg
 
     if args.scope == "project":
         rows = [r for r in rows if r["scope"] == "project"]
@@ -182,6 +220,8 @@ def main():
     rows.sort(key=lambda r: (r["name"], r["remote_team_id"] or ""))
 
     incomplete = _SKIPPED > 0 or args.truncated
+    if args.counts and (args.format != "json" or not incomplete):
+        _add_counts(rows, count_configs)
 
     if args.format == "json":
         if incomplete:
@@ -204,7 +244,12 @@ def main():
         else:
             for r in rows:
                 remote_team_id_disp = r["remote_team_id"] or "-"
-                print(f"{r['name']}\t{remote_team_id_disp}\t{r['scope']}\t{r['binding_state']}")
+                line = f"{r['name']}\t{remote_team_id_disp}\t{r['scope']}\t{r['binding_state']}"
+                if args.counts:
+                    line += "\t" + "\t".join(
+                        str(r[field]) if r[field] is not None else "-"
+                        for field in ("message_count", "member_count"))
+                print(line)
         if incomplete:
             print(
                 "agmsg: warning: this list is incomplete (some teams were skipped or "
