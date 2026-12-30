@@ -536,6 +536,70 @@ async function recordRefusal(team, fact, writeFileCall = writeFile) {
   } catch { /* best-effort */ }
 }
 
+async function readKeyWait(team) {
+  try {
+    const fact = JSON.parse(await readFile(refusalPath(team), "utf8"));
+    if (fact.status !== null || ![KEY_IMPORT_REQUIRED, "key-approval-required"].includes(fact.code)) return null;
+    try {
+      const cycle = JSON.parse(await readFile(cycleStampPath(team), "utf8"));
+      if (cycle.last_success_at > fact.at) return null;
+    } catch { /* no successful cycle recorded */ }
+    return fact;
+  } catch { return null; }
+}
+
+async function logKeyWait(team, line) {
+  try {
+    const path = refusalPath(team).replace(/\.refusal\.json$/u, ".log");
+    await mkdir(dirname(path), { recursive: true });
+    await appendFile(path, `${line}\n`, { mode: 0o600 });
+  } catch { process.stderr.write(`${line}\n`); }
+}
+
+function keyWaitLine(team, scriptsRoot, route) {
+  return route === "approval"
+    ? `agmsg: this computer needs the newer key of team '${team}' and has to be approved once more to get it. Messages sent since the key was changed cannot be read here until then; messages you send are kept and go out after that. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} escrow-install ${shellQuote(team)}`
+    : route === "own"
+      ? `agmsg: another machine rotated the team key, and the server holds no copy of it; queued messages are kept and it will keep asking once a minute. If this team keeps its own key (it was connected with --e2ee), the new one comes by hand. ${keyImportRoute(team, scriptsRoot, true)}`
+      : `agmsg: the key of team '${team}' was changed on another computer and the new one could not be fetched yet. Messages you send are kept and go out later; it is tried again automatically.`;
+}
+
+async function recordKeyWait(team, route, scriptsRoot, dependencies = {}) {
+  const previous = await (dependencies.readKeyWaitCall ?? readKeyWait)(team);
+  const alreadySaid = previous?.key_route === route && previous?.notice_said === true;
+  let heldEpoch = Number.isSafeInteger(previous?.held_epoch) && previous.held_epoch >= 0
+    ? previous.held_epoch : null;
+  if (heldEpoch === null) {
+    try { heldEpoch = await (dependencies.waitHeldEpochCall ?? heldKeyEpochForNotice)(team, true); }
+    catch { /* An unreadable baseline cannot prove a later key advance. */ }
+  }
+  if (!Number.isSafeInteger(heldEpoch) || heldEpoch < 0) heldEpoch = null;
+  await (dependencies.recordRefusalCall ?? recordRefusal)(team, {
+    status: null, code: route === "approval" ? "key-approval-required" : KEY_IMPORT_REQUIRED,
+    key_route: route, held_epoch: heldEpoch, notice_said: true,
+    at: (dependencies.nowCall ?? (() => new Date().toISOString()))(),
+    ...(dependencies.endpoint ? { endpoint_host: hostOf(dependencies.endpoint) } : {}),
+  });
+  if (!alreadySaid) await (dependencies.keyWaitLogCall ?? logKeyWait)(team, keyWaitLine(team, scriptsRoot, route));
+}
+
+async function clearKeyWait(team, dependencies = {}) {
+  const fact = await readKeyWait(team);
+  if (!fact) return;
+  // A successful load/reprocess with the old key is not a key acquisition.
+  // Older markers without a baseline stay until there is evidence to replace them.
+  if (!Number.isSafeInteger(fact.held_epoch) || fact.held_epoch < 0) return;
+  let heldEpoch;
+  try { heldEpoch = await (dependencies.confirmedHeldEpochCall ?? heldKeyEpochForNotice)(team, false); }
+  catch { return; }
+  if (!Number.isSafeInteger(heldEpoch) || heldEpoch <= fact.held_epoch) return;
+  try {
+    await rm(refusalPath(team), { force: true });
+    if (fact.notice_said) await logKeyWait(team,
+      `agmsg: this computer now holds the newer key of team '${team}'. Messages kept here are sent now.`);
+  } catch { /* best-effort */ }
+}
+
 /**
  * Forget it, because a cycle has since succeeded.
  *
@@ -1420,6 +1484,81 @@ async function localSnapshotChain(team) {
   }
 }
 
+// A public counter for refresh questions, never authority to seal or publish.
+// During authenticated import the team already holds every key before the
+// sync configuration is written; do not invent a single-epoch snapshot then.
+export async function heldAgeState(team) {
+  team = requireName(team, "team");
+  let stored;
+  try { stored = await readStoredSyncConfig(team); }
+  catch (error) { if (error?.code !== "ENOENT") throw error; }
+  if (stored) {
+    validateAgeConfiguration(stored);
+    await validateRetainedAgeCheckpoint(stored);
+    const latest = ageSnapshotChain(stored.age_v1).at(-1);
+    return { epoch: Number(latest.epoch_revision) + 1, snapshot_sha256: ageSnapshotDigest(latest), source: "chain" };
+  }
+  const config = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+    await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false)));
+  const current = config.remote_key?.current;
+  if (!Number.isSafeInteger(current?.epoch_revision) || current.epoch_revision < 0 ||
+      !config.remote_key?.epochs?.some(epoch => epoch.key_id === current.key_id && epoch.epoch_revision === current.epoch_revision)) {
+    throw new Error("this computer's held key epoch could not be read");
+  }
+  // Before configure has written the confirmed chain, an authenticated import
+  // can already hold several identities while current still names the first.
+  // This counter is only for display/freshness; it grants no signing authority.
+  let heldRevision = -1;
+  for (const epoch of config.remote_key.epochs) {
+    if (!Number.isSafeInteger(epoch?.epoch_revision) || epoch.epoch_revision <= heldRevision ||
+        typeof epoch.key_id !== "string" || !/^[A-Za-z0-9_-]+$/u.test(epoch.key_id)) continue;
+    const identity = await lstat(replacementIdentityPath(team, epoch.key_id)).catch(error => {
+      if (error?.code === "ENOENT") return null;
+      throw error;
+    });
+    if (identity?.isFile() && !identity.isSymbolicLink()) heldRevision = epoch.epoch_revision;
+  }
+  if (heldRevision < 0) throw new Error("this computer's held key epoch could not be read");
+  const initial = heldRevision === 0 && config.remote_key.epochs.length === 1
+    ? initialAgeSnapshot(config, team) : null;
+  return { epoch: heldRevision + 1, snapshot_sha256: initial ? ageSnapshotDigest(initial) : null, source: "keys" };
+}
+
+// Notice resolution needs the actual private identity, not just the public
+// freshness counter. It never changes the authority used to seal or publish.
+async function heldKeyEpochForNotice(team, allowUnconfigured) {
+  let stored;
+  try { stored = await readStoredSyncConfig(team); }
+  catch (error) {
+    if (!allowUnconfigured || error?.code !== "ENOENT") throw error;
+    let local;
+    try { local = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+      await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false))); }
+    catch (missing) { if (missing?.code === "ENOENT") return 0; throw missing; }
+    if (!local.remote_key?.current && (!local.remote_key?.epochs || local.remote_key.epochs.length === 0)) return 0;
+    return (await heldAgeState(team)).epoch;
+  }
+  validateAgeConfiguration(stored);
+  await validateRetainedAgeCheckpoint(stored);
+  const latest = ageSnapshotChain(stored.age_v1).at(-1);
+  let heldEpoch = 0;
+  for (const epoch of latest.history) {
+    const path = stored.age_v1.identity_files?.[epoch.key_id];
+    if (!path) continue;
+    const present = await lstat(path).catch(error => { if (error?.code === "ENOENT") return null; throw error; });
+    if (!present) continue;
+    let identity;
+    try { identity = readNativeAgeIdentity(path); }
+    catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+    if (!epoch.recipients.includes(identity.recipient)) throw new Error("held key does not match its confirmed recipient");
+    heldEpoch = Math.max(heldEpoch, Number(epoch.epoch_revision) + 1);
+  }
+  if (!allowUnconfigured && heldEpoch !== Number(latest.epoch_revision) + 1) {
+    throw new Error("this computer does not hold the latest confirmed key");
+  }
+  return heldEpoch;
+}
+
 export async function exportAgeSnapshot(args) {
   const team = requireName(args.team, "team");
   const snapshot = (await localSnapshotChain(team)).at(-1);
@@ -1462,6 +1601,14 @@ export async function exportAgeHandoff(args) {
   validateConfiguredAgeIdentities(config);
   const snapshots = ageSnapshotChain(config.age_v1);
   const latest = snapshots.at(-1);
+  const teamConfig = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(
+    await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false)));
+  const staged = (teamConfig.remote_key?.epochs ?? []).some(epoch =>
+    /^(0|[1-9][0-9]*)$/u.test(String(epoch?.epoch_revision)) &&
+    BigInt(epoch.epoch_revision) > BigInt(latest.epoch_revision));
+  if (staged || await keyRotationPending(config)) {
+    process.stderr.write(`agmsg: a key change of team '${team}' is not finished on this computer. This handoff holds the older keys only and cannot open messages written with the new one. When the change is finished, make a new handoff.\n`);
+  }
   const identities = [];
   const seen = new Set();
   for (const epoch of latest.history) {
@@ -5283,9 +5430,11 @@ export function restartAfterStandDown(team, scriptsRoot, { spawnCall = spawn, en
 // could not be started.
 export const ESCROW_SYNC_INSTALLED = 10;
 // remote.sh escrow-sync --fetch exits with this when the server holds no key for the
-// team at all: the team keeps its own key (connected with --e2ee), so a newer key can
-// only come by hand from the machine that rotated it.
+// team because its local binding explicitly keeps its own key (connected with --e2ee).
+// A newer key comes by hand from a computer that has it.
 export const ESCROW_SYNC_OWN_KEY = 11;
+// The key endpoint explicitly refused this approved device (not a network failure).
+export const ESCROW_SYNC_APPROVAL_REQUIRED = 16;
 
 // What to run when this machine does not hold the team's current key. A team that
 // keeps its own key (connected with --e2ee) gets it by hand from the machine that
@@ -5344,7 +5493,9 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
   let ownKey = false;
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await load(team);
+      const loaded = await load(team);
+      await clearKeyWait(team, dependencies);
+      return loaded;
     } catch (error) {
       if (error?.code !== KEY_IMPORT_REQUIRED) throw error;
       if (attempt > 10) {
@@ -5356,6 +5507,10 @@ export async function loadConfigFetchingNewerKey(team, scriptsRoot, dependencies
       const asked = {};
       const status = await sync(team, true, asked);
       ownKey = status === ESCROW_SYNC_OWN_KEY;
+      if (status !== ESCROW_SYNC_INSTALLED) {
+        await recordKeyWait(team,
+          ownKey ? "own" : status === ESCROW_SYNC_APPROVAL_REQUIRED ? "approval" : "checking", scriptsRoot, dependencies);
+      }
       if (status !== ESCROW_SYNC_INSTALLED) {
         const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, 15 * 60_000) : 0;
         await sleep(Math.max(3000, askedMs));
@@ -5385,6 +5540,7 @@ export async function runLoop(config, options, dependencies = {}) {
   const KEY_FETCH_LIMIT = 40;
   const KEY_FETCH_WAIT_MS = 3000;
   let keyFetchAttempts = 0;
+  let keyWaitRoute = null;
   let escrowEpochsSeen = null;
   // The post-rotation publish of the newest key epoch can fail (the server limiting this machine, a
   // network fault). It is offered again at a spaced cadence, not every cycle: each attempt runs a
@@ -5461,8 +5617,10 @@ export async function runLoop(config, options, dependencies = {}) {
       const cycleBeganMs = clockMsCall();
       const result = await cycleCall(config,
         { pushLimit, pullLimit, idleCheckpoint, watchPaths, skips }, dependencies);
+      if (keyWaitRoute !== null) await clearKeyWait(config.local_team, dependencies);
       consecutiveFailures = 0;
       keyFetchAttempts = 0;
+      keyWaitRoute = null;
       {
         // A key rotation became effective (pulled and activated), or the engine
         // just started on a team that has rotated: send the newest epoch to the
@@ -5566,6 +5724,8 @@ export async function runLoop(config, options, dependencies = {}) {
             Object.assign(config, fresh);
             escrowEpochsSeen = config.age_v1_runtime_history?.length ?? 0;
             keyFetchAttempts = 0;
+            keyWaitRoute = null;
+            await clearKeyWait(config.local_team, dependencies);
           } catch (reloadError) {
             process.stderr.write(`agmsg: the new team key was installed but could not be loaded (${reloadError.message}); queued messages are kept. Run: bash ${shellQuote(join(scriptsRoot, "remote.sh"))} sync start ${shellQuote(config.local_team)}\n`);
           }
@@ -5574,18 +5734,12 @@ export async function runLoop(config, options, dependencies = {}) {
         // A team that keeps its own key never gets one from the server, so asking
         // KEY_FETCH_LIMIT times first only delays the instruction: say it now.
         const ownKey = status === ESCROW_SYNC_OWN_KEY;
-        if (ownKey && keyFetchAttempts < KEY_FETCH_LIMIT) keyFetchAttempts = KEY_FETCH_LIMIT;
-        if (keyFetchAttempts === KEY_FETCH_LIMIT) {
-          // `remote.sh status` shows a refusal record, so the waiting is visible
-          // there too; the next good cycle clears it.
-          try {
-            await recordRefusalCall(config.local_team, {
-              status: null, code: KEY_IMPORT_REQUIRED, at: nowCall(), endpoint_host: hostOf(config.endpoint),
-            });
-          } catch { /* best-effort */ }
-          process.stderr.write(ownKey
-            ? `agmsg: another machine rotated the team key, and the server holds no copy of it; queued messages are kept and it will keep asking once a minute. If this team keeps its own key (it was connected with --e2ee), the new one comes by hand. ${keyImportRoute(config.local_team, scriptsRoot, true)}\n`
-            : `agmsg: another machine rotated the team key and this one could not get the new key; queued messages are kept and it will keep asking once a minute. ${keyImportRoute(config.local_team, scriptsRoot, false)}\n`);
+        const approvalRequired = status === ESCROW_SYNC_APPROVAL_REQUIRED;
+        if ((ownKey || approvalRequired) && keyFetchAttempts < KEY_FETCH_LIMIT) keyFetchAttempts = KEY_FETCH_LIMIT;
+        const route = ownKey ? "own" : approvalRequired ? "approval" : "checking";
+        if (route !== keyWaitRoute) {
+          await recordKeyWait(config.local_team, route, scriptsRoot, { ...dependencies, endpoint: config.endpoint });
+          keyWaitRoute = route;
         }
         // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.
         const askedMs = Number.isFinite(asked.retryAfterS) ? Math.min(asked.retryAfterS * 1000, ESCROW_RETRY_CAP_MS) : 0;
@@ -7706,13 +7860,18 @@ async function historyCommand(team, args) {
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
-  if (!["configure", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
+  if (!["configure", "held-age-state", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
         "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check", "export-age-chain"].includes(command)) {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
+  if (command === "held-age-state") {
+    const state = args["for-key-wait"] === undefined ? await heldAgeState(args.team)
+      : { epoch: await heldKeyEpochForNotice(requireName(args.team, "team"), true) };
+    process.stdout.write(`${canonicalJson(state)}\n`); return;
+  }
   if (command === "export-age-snapshot") { await exportAgeSnapshot(args); return; }
   if (command === "export-age-chain") { await exportAgeChain(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
@@ -7769,7 +7928,8 @@ async function main() {
     if (args.scope !== undefined && args.scope !== "malformed") {
       throw new Error("scope must be 'malformed' when given");
     }
-    await reprocessCycle(config, limit, {}, args.scope ?? "");
+    const result = await reprocessCycle(config, limit, {}, args.scope ?? "");
+    if (!args.scope && result.blocking_remaining === false) await clearKeyWait(team);
     return;
   }
   if (command === "unlock-catch-up") {

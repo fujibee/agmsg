@@ -1382,17 +1382,113 @@ _remote_escrow_error() {
   echo "agmsg: $what (HTTP $status${code:+, $code})." >&2
 }
 
-# _remote_escrow_local_epoch <team> -> prints the newest epoch number this machine holds
+# The held epoch comes from the confirmed chain, or from the team's key list
+# and identity files while an authenticated import is writing its sync config.
+# This is a refresh counter only: body builders still require a confirmed chain.
+_remote_escrow_local_state() {
+  local doc
+  doc="$(bash "$SCRIPT_DIR/remote-sync.sh" held-age-state --team "$1")" || return 1
+  _REMOTE_ESCROW_LOCAL_EPOCH="$(_remote_device_field "$doc" '$.epoch')"
+  _REMOTE_ESCROW_LOCAL_SHA="$(_remote_device_field "$doc" '$.snapshot_sha256')"
+  case "$_REMOTE_ESCROW_LOCAL_EPOCH" in ''|*[!0-9]*) return 1 ;; esac
+}
+
 _remote_escrow_local_epoch() {
-  local snapshot_file snap epoch
-  snapshot_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")"
-  rm -f "$snapshot_file"
-  bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$1" --out "$snapshot_file" >/dev/null 2>&1 || {
-    rm -f "$snapshot_file"; echo "agmsg: could not export the team's key snapshot; nothing was sent to the server." >&2; return 1; }
-  snap="$(cat "$snapshot_file" 2>/dev/null || true)"; rm -f "$snapshot_file"
-  epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
-  case "$epoch" in ''|*[!0-9]*) echo "agmsg: the team's key snapshot has no usable epoch; nothing was sent." >&2; return 1 ;; esac
-  echo $((epoch + 1))
+  _remote_escrow_local_state "$1" || return 1
+  printf '%s\n' "$_REMOTE_ESCROW_LOCAL_EPOCH"
+}
+
+# Compare a locally held confirmed key with the server before calling it current.
+# 0: held current/newer history or no server copy; 1: server is newer; 2: could not check.
+# Own-key teams never ask the server for a copy.
+_remote_escrow_key_current() { # <team> <cfg> <endpoint> <team-id>
+  local team="$1" cfg="$2" endpoint="$3" team_id="$4" epoch digest
+  [ "$(_remote_team_mode_of "$cfg")" != own ] || return 0
+  _remote_escrow_local_state "$team" || return 3
+  epoch="$_REMOTE_ESCROW_LOCAL_EPOCH"
+  digest="$_REMOTE_ESCROW_LOCAL_SHA"
+  _remote_escrow_query_epoch "$endpoint" "$team_id" "$(_remote_team_mode_of "$cfg")" || {
+    return 2
+  }
+  [ "$_REMOTE_ESCROW_EPOCH" -gt 0 ] || return 0
+  # A malformed count is an unchecked answer, never a reason to stop a working engine.
+  [[ "$_REMOTE_ESCROW_EPOCH" =~ ^[1-9][0-9]{0,2}$|^1000$ ]] || return 2
+  [ "$epoch" -ge "$_REMOTE_ESCROW_EPOCH" ] || return 1
+  # A computer already ahead must never replace its retained chain with an older copy.
+  [ "$epoch" -le "$_REMOTE_ESCROW_EPOCH" ] || return 0
+  # A valid multi-key import can be between its key write and sync setup.
+  # It already holds this epoch; no newer-key or network notice is warranted.
+  [ -n "$digest" ] && [ "$digest" != null ] || return 0
+  case "$_REMOTE_ESCROW_SNAPSHOT_SHA" in ''|*[!0-9a-f]*) return 2 ;; esac
+  [ "${#_REMOTE_ESCROW_SNAPSHOT_SHA}" -eq 64 ] || return 2
+  [ "$digest" = "$_REMOTE_ESCROW_SNAPSHOT_SHA" ] || return 2
+}
+
+
+# Public pending-key state, shared with the engine's existing refusal record.
+_remote_key_wait_record() { # <team> <approval|checking|own> [notice-said]
+  local team="$1" route="$2" said="${3:-0}" code=key-import-required doc old held_epoch state
+  [ "$route" != approval ] || code=key-approval-required
+  old="$(_remote_sync_engine_refusal_current "$team")"
+  held_epoch="$(_remote_device_field "$old" '$.held_epoch')"
+  case "$held_epoch" in ''|null|*[!0-9]*)
+    held_epoch=null
+    if state="$(bash "$SCRIPT_DIR/remote-sync.sh" held-age-state --team "$team" --for-key-wait 1 2>/dev/null)"; then
+      held_epoch="$(_remote_device_field "$state" '$.epoch')"
+      case "$held_epoch" in ''|*[!0-9]*) held_epoch=null ;; esac
+    fi ;;
+  esac
+  if [ "$(_remote_device_field "$old" '$.key_route')" = "$route" ] &&
+      [ "$(_remote_device_field "$old" '$.notice_said')" = 1 ]; then said=1; fi
+  [ "$said" != 1 ] || said=true
+  [ "$said" = true ] || said=false
+  doc="$(_remote_sql "SELECT json_object('type','sync_refusal','status',null,'code','$code','key_route','$route','held_epoch',$held_epoch,'notice_said',json('$said'),'at','$(date -u +%Y-%m-%dT%H:%M:%SZ)');")" || return 1
+  agmsg_write_atomic "$(_remote_sync_engine_refusal "$team")" "$doc"
+}
+
+# A typed fetch states the one approval command once; background retries only
+# record the state. The durable marker also prevents another engine start log.
+_remote_key_wait_fetch_denied() {
+  local team="$1" line old
+  line="agmsg: this computer needs the newer key of team '$team' and has to be approved once more to get it. Messages sent since the key was changed cannot be read here until then; messages you send are kept and go out after that. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")"
+  old="$(_remote_sync_engine_refusal_current "$team")"
+  if [ "$(_remote_device_field "$old" '$.key_route')" != approval ] ||
+      [ "$(_remote_device_field "$old" '$.notice_said')" != 1 ]; then
+    printf '%s\n' "$line" >> "$(_remote_sync_engine_log "$team")" || true
+  fi
+  _remote_key_wait_record "$team" approval 1 || true
+  printf '%s\n' "$line" >&2
+}
+
+_remote_key_wait_say_status() { # <team> <config> <route> <engine-state>
+  local team="$1" cfg="$2" key_wait_route="$3" engine_state="$4"
+  if [ "$key_wait_route" = approval ]; then
+    echo "\t\tkey: this computer needs the newer key of this team and has to be approved once more to get it. Messages sent since the key was changed cannot be read here until then; messages you send are kept and go out after that."
+    echo "\t\trun: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")"
+  elif [ "$key_wait_route" = checking ]; then
+    local checking_retry="run the same command again later"
+    if [ "$engine_state" = running ] || { [ "$engine_state" = agmsgd ] &&
+        [ "$(_remote_json_field "$(_remote_agmsgd_view "$team" json)" '$.engine_state')" = running ]; }; then
+      checking_retry="it will be tried again"
+    fi
+    echo "\t\tkey: could not check with the server for a newer key; $checking_retry. Messages you send are kept and go out later."
+  elif [ "$key_wait_route" = own ]; then
+    if [ "$(_remote_team_mode_of "$cfg")" = own ]; then
+      echo "\t\tkey: this team keeps its own key, so the newer key has to come from a computer that has it."
+    else
+      echo "\t\tkey: If this team keeps its own key (it was connected with --e2ee), the new one comes by hand."
+    fi
+    _remote_own_key_route "$team" "$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  fi
+}
+
+_remote_key_wait_route() {
+  local raw code route
+  raw="$(_remote_sync_engine_refusal_current "$1")"
+  code="$(_remote_device_field "$raw" '$.code')"
+  case "$code" in key-import-required|key-approval-required) ;; *) return 0 ;; esac
+  route="$(_remote_device_field "$raw" '$.key_route')"
+  case "$route" in approval|checking|own) printf '%s' "$route" ;; esac
 }
 
 # _remote_escrow_publish_epoch <team> <cfg> <origin> <address> <remote-team-id>
@@ -1597,25 +1693,22 @@ _remote_escrow_note_wait() {
   _REMOTE_ESCROW_RETRY_AFTER="$wait"
 }
 
-# _remote_escrow_server_epoch <address> <remote-team-id> [team-mode]
-# Prints how many epochs the server holds for the team (0 when none).
-# Returns 1 when the server could not be asked.
-_remote_escrow_server_epoch() {
-  _remote_escrow_query_epoch "$@" || return 1
-  printf '%s\n' "$_REMOTE_ESCROW_EPOCH"
-}
-
 # The same question with its answer in _REMOTE_ESCROW_EPOCH instead of on stdout, so a caller that
 # must keep what the query learned (the server's wait after a 429) can run it in its own shell.
 _REMOTE_ESCROW_EPOCH=""
+_REMOTE_ESCROW_SNAPSHOT_SHA=""
 _remote_escrow_query_epoch() {
   local resp code last team_mode="${3:-}" cache_key="${1%/} $2 ${3:-}"
   _REMOTE_ESCROW_EPOCH=""
+  _REMOTE_ESCROW_SNAPSHOT_SHA=""
+  _REMOTE_ESCROW_NOT_FOUND=0
   if [ "${_REMOTE_ESCROW_QUERY_CACHE_KEY:-}" = "$cache_key" ] && [ -s "${AGMSG_ESCROW_SERVER_RESPONSE:-}" ]; then
     if grep -q 'no_team_key' "$AGMSG_ESCROW_SERVER_RESPONSE"; then _REMOTE_ESCROW_EPOCH=0; return 0; fi
     last="$(_remote_device_field "$(cat "$AGMSG_ESCROW_SERVER_RESPONSE")" '$.epochs[#-1]')"
     case "$last" in ''|*[!0-9]*) return 1 ;; esac
-    _REMOTE_ESCROW_EPOCH="$last"; return 0
+    _REMOTE_ESCROW_EPOCH="$last"
+    _REMOTE_ESCROW_SNAPSHOT_SHA="$(_remote_device_field "$(cat "$AGMSG_ESCROW_SERVER_RESPONSE")" '$.snapshot_sha256')"
+    return 0
   fi
   resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-resp.XXXXXX")"
   code="$(_remote_http_get_json_retrying "${1%/}/v1/keys/bundle" "$2" "$resp" "$team_mode")" || code="000"
@@ -1625,7 +1718,11 @@ _remote_escrow_query_epoch() {
     last="$(_remote_device_field "$(cat "$resp")" '$.epochs[#-1]')"
     case "$last" in ''|*[!0-9]*) rm -f "$resp"; return 1 ;; esac
     _REMOTE_ESCROW_EPOCH="$last"
+    _REMOTE_ESCROW_SNAPSHOT_SHA="$(_remote_device_field "$(cat "$resp")" '$.snapshot_sha256')"
   else
+    if [ "$code" = 404 ] && [ "$(_remote_escrow_error_code "$resp")" = not_found ]; then
+      _REMOTE_ESCROW_NOT_FOUND=1
+    fi
     _remote_escrow_note_wait "$code" "$resp"; rm -f "$resp"; return 1
   fi
   if [ "${_REMOTE_ESCROW_QUERY_CACHE_OWNED:-0}" = 1 ]; then
@@ -3318,28 +3415,62 @@ cmd_pull() {
   # a handed bundle (unlock); every check there applies, and nothing is
   # installed unless all of them pass. A manual end-to-end team never takes a
   # key from the server: this runs only for a team pulled by device approval.
-  local escrow_refused=0
-  if [ "$device_pulled" -eq 1 ] && [ "$binding_cipher" = "age-v1" ] && ! _remote_holds_current_key "$team" "$cfg" \
+  local escrow_refused=0 fetch_key=0 freshness=0 held_key=0 key_check_unconfirmed=0
+  _remote_holds_current_key "$team" "$cfg" && held_key=1
+  if [ "$device_pulled" -eq 1 ] && [ "$binding_cipher" = "age-v1" ] \
+      && [ "$(_remote_team_mode_of "$cfg")" != own ] \
       && _remote_server_lists_feature "$device_origin" key-escrow; then
+    if [ "$held_key" -eq 0 ]; then
+      fetch_key=1
+    else
+      _remote_escrow_key_current "$team" "$cfg" "$endpoint" "$pulled_id" || freshness=$?
+      case "$freshness" in
+        0) ;;
+        1) fetch_key=1 ;;
+        3) : ;; # the local reader already stated its own fault
+        *)
+          key_check_unconfirmed=1
+          echo "agmsg: could not check with the server whether team '$team' has a newer key. Your messages are kept. Run the same command again later." >&2 ;;
+      esac
+    fi
+  fi
+  if [ "$fetch_key" -eq 1 ]; then
     # An approval opened by this very run (a pull by name opens it before the team's id is known, so
     # it names no team) is not followed by a second one here: the run ends with the command that
     # finishes it. An --e2ee team never takes a key from the server.
     local ask_for_team=1
     [ "$REMOTE_DEVICE_APPROVAL_OPENED_NOW" -eq 0 ] && [ "$e2ee" -eq 0 ] || ask_for_team=0
+    [ "$held_key" -eq 0 ] || ask_for_team=0
     if _REMOTE_ESCROW_NO_KEY_QUIET=1 _remote_escrow_install_asking "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$pulled_id" "$device_origin" "$ask_for_team"; then
       echo "The team key came from the server's escrow."
     else
-      escrow_refused=1
-      if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ] && [ "$ask_for_team" -eq 0 ] && [ "$e2ee" -eq 0 ]; then
-        _remote_key_repair_say pulled "$team"
-      elif [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
-        _remote_key_repair_say failed "$team"
-      elif [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ]; then
-        echo "agmsg: the team was pulled; its key is not on this computer yet (the server holds no copy of it), and sync starts once the key is installed." >&2
-        _remote_own_key_route "$team" "$endpoint"
+      if [ "$held_key" -eq 1 ]; then
+        # A newer escrow entry need not have an effective change record yet.
+        # Only the existing engine barrier may hold mail; pull keeps its key path.
+        key_check_unconfirmed=1
+        if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+          echo "agmsg: the server has a newer key for team '$team'. This computer has to be approved once more to get it. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+        else
+          echo "agmsg: could not check with the server whether team '$team' has a newer key. Your messages are kept. Run the same command again later." >&2
+        fi
       else
-        echo "agmsg: the team was pulled but its key could not be installed from the server; the sync engine stays halted." >&2
-        echo "agmsg: to try again: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+        escrow_refused=1
+        if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+          _remote_key_wait_record "$team" approval || true
+        elif [ "$_REMOTE_ESCROW_NO_KEY" -ne 1 ]; then
+          _remote_key_wait_record "$team" checking || true
+        fi
+        if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ] && [ "$ask_for_team" -eq 0 ] && [ "$e2ee" -eq 0 ]; then
+          _remote_key_repair_say pulled "$team"
+        elif [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+          _remote_key_repair_say failed "$team"
+        elif [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ]; then
+          echo "agmsg: the team was pulled; its key is not on this computer yet (the server holds no copy of it), and sync starts once the key is installed." >&2
+          _remote_own_key_route "$team" "$endpoint"
+        else
+          echo "agmsg: the team was pulled but its key could not be installed from the server; the sync engine stays halted." >&2
+          echo "agmsg: to try again: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+        fi
       fi
     fi
   fi
@@ -3349,16 +3480,22 @@ cmd_pull() {
   # opposite writes `[ "$can_read" -eq 1 ] && start_engine` and reopens the
   # hole this decision closed. The value was always right; the label was the
   # dangerous part.
-  local cannot_read=0
+  local cannot_read=0 pull_key_wait_route=""
   if [ "$needs_key" -eq 1 ] && { [ "$escrow_refused" -eq 1 ] || ! _remote_holds_current_key "$team" "$cfg"; }; then
     cannot_read=1
   fi
-  pulled_phrase="$(_remote_count_phrase "$imported" "$pulled_m" "$pulled_r" "$pulled_s" "$(( 1 - cannot_read ))")"
+  local opened_with_key=$((1 - cannot_read))
+  [ "$key_check_unconfirmed" -eq 0 ] || opened_with_key=0
+  pulled_phrase="$(_remote_count_phrase "$imported" "$pulled_m" "$pulled_r" "$pulled_s" "$opened_with_key")"
+  if [ "$key_check_unconfirmed" -eq 1 ]; then
+    pulled_phrase="$(_remote_count_phrase "$imported" -1 -1 "$pulled_s" 0)"
+  fi
   # The binding is recorded, so the saved copy of the approved address has done
   # its job.
   [ "$device_pulled" -eq 0 ] || rm -f "$(_remote_device_pending_file "$device_origin" "$team")"
 
   if [ "$cannot_read" -ne 0 ]; then
+    pull_key_wait_route="$(_remote_key_wait_route "$team")"
     echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase)."
     echo "This team is encrypted and this machine does not hold the key for its current epoch, so its sync engine is halted."
   else
@@ -3376,12 +3513,20 @@ cmd_pull() {
     [ "$engine_started" -eq 1 ] || engine_note=" The sync engine did not start; the reason is on stderr."
     [ -z "${_REMOTE_AGMSGD_NOT_STARTED:-}" ] || engine_note=" It is not syncing yet: agmsgd could not be started (the reason is on stderr)."
     [ -z "$fetch_note" ] || engine_note="$fetch_note"
-    if [ "$needs_key" -eq 1 ]; then
+    pull_key_wait_route="$(_remote_key_wait_route "$team")"
+    if [ "$needs_key" -eq 1 ] && [ -n "$pull_key_wait_route" ]; then
+      cannot_read=1
+      pulled_phrase="$(_remote_count_phrase "$imported" "$pulled_m" "$pulled_r" "$pulled_s" 0)"
+      echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase).$engine_note"
+      local key_engine_state=stopped
+      [ "$engine_started" -ne 1 ] || key_engine_state=running
+      _remote_key_wait_say_status "$team" "$cfg" "$pull_key_wait_route" "$key_engine_state"
+    elif [ "$needs_key" -eq 1 ]; then
       # Says what was checked, and stops there. The identity for the current
       # epoch is here; messages sealed to an earlier key are a different
       # question and this did not ask it.
       echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase).$engine_note"
-      echo "This team is encrypted; this machine holds the key for its current epoch."
+      [ "$key_check_unconfirmed" -ne 0 ] || echo "This team is encrypted; this machine holds the key for its current epoch."
     else
       echo "Pulled '$pulled_name' into local team '$team' ($pulled_phrase).$engine_note"
     fi
@@ -3406,7 +3551,7 @@ cmd_pull() {
     # Off agmsg cloud the own-key route printed above already names this unlock,
     # so it is not repeated. On agmsg cloud that route names the agmsg-cloud
     # steps only, and this is where the handoff-file route still shows.
-    if agmsg_operator_guidance_is_ours && ! { [ "$escrow_refused" -eq 1 ] && [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ] \
+    if [ -z "$pull_key_wait_route" ] && agmsg_operator_guidance_is_ours && ! { [ "$escrow_refused" -eq 1 ] && [ "$_REMOTE_ESCROW_NO_KEY" -eq 1 ] \
         && ! _remote_is_agmsg_cloud "$endpoint"; }; then
       echo "Unlock it with the secret handoff bundle you were given:"
       echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") unlock $(agmsg_shq "$team") --bundle <file> --confirm-digest <sha256>"
@@ -3426,7 +3571,9 @@ cmd_pull() {
     # "ready for normal use" is withheld in that case rather than printed and
     # then qualified. It was the sentence the report quoted: a pull that says
     # ready, followed by a roster that says nobody, reads as a working team.
-    if [ "$(_remote_local_roster_count "$(_remote_team_config "$team")")" -eq 0 ]; then
+    if [ "$key_check_unconfirmed" -eq 1 ]; then
+      : # line 1 already states what is unknown; the engine still runs
+    elif [ "$(_remote_local_roster_count "$(_remote_team_config "$team")")" -eq 0 ]; then
       echo "This team is local, but not yet usable for joining."
       echo "No members are known here yet. The roster travels as messages, so it"
       echo "appears once a connected machine's sync engine has pushed it -- not at"
@@ -3468,9 +3615,9 @@ cmd_escrow_publish() {
 # machine rotated the team key and this one does not hold the new key) it asks
 # the server for its key bundle: when the server holds a newer epoch it is
 # installed and the command exits 10 so the sync engine reloads; when it does
-# not yet it exits 0 and the engine asks again shortly; when the server holds no
-# key for the team at all (the team keeps its own key) it exits 11, and the key has
-# to come by hand. Nothing queued is dropped at any step.
+# not yet it exits 0 and the engine asks again shortly. An explicit own-key
+# binding exits 11 for the handoff route; an explicit key authorization refusal
+# exits 16 for the one approval command. Network failures remain 1. Nothing queued is dropped at any step.
 cmd_escrow_sync() {
   _remote_escrow_with_query_cache _remote_cmd_escrow_sync "$@"
 }
@@ -3503,36 +3650,46 @@ _remote_cmd_escrow_sync() {
     return 0
   fi
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')" || return 1
-  # not a device-approved team: nothing to keep in step (and, asked to fetch, the
-  # team holds its own key, which the server never had)
-  _remote_has_device "$endpoint" || { [ "$fetch" -eq 0 ] || return 11; return 0; }
+  # No device approval is not evidence that the team keeps its own key.
+  # A fetch cannot check its newer key until a credential is available.
+  _remote_has_device "$endpoint" || { [ "$fetch" -eq 0 ] || return 1; return 0; }
   _remote_validate_endpoint "$endpoint" || return 1
   [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ] || return 0
   remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" || return 1
   if [ "$fetch" -eq 1 ]; then
-    snap_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-escrow-snapshot.XXXXXX")" || return 1
-    rm -f "$snap_file" || return 1
-    bash "$SCRIPT_DIR/remote-sync.sh" export-age-snapshot --team "$team" --out "$snap_file" >/dev/null 2>&1 || {
-      rm -f "$snap_file"; echo "agmsg: could not read this machine's key state; the paused messages are kept." >&2; return 1; }
-    snap="$(cat "$snap_file")" || { rm -f "$snap_file"; return 1; }
-    rm -f "$snap_file" || return 1
-    local_epoch="$(_remote_device_field "$snap" '$.history[#-1].epoch_revision')"
-    case "$local_epoch" in ''|*[!0-9]*) echo "agmsg: this machine's key state is not readable; the paused messages are kept." >&2; return 1 ;; esac
-    local_epoch=$((local_epoch + 1))
+    _remote_escrow_local_state "$team" || {
+      echo "agmsg: could not read this machine's key state; the paused messages are kept." >&2; return 1; }
+    local_epoch="$_REMOTE_ESCROW_LOCAL_EPOCH"
     _remote_escrow_query_epoch "$endpoint" "$remote_team_id" "$(_remote_team_mode_of "$cfg")" || {
+      if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+        return 16
+      fi
       _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; return 1; }
     server_epoch="$_REMOTE_ESCROW_EPOCH"
-    # The server was never given a key for this team: it keeps its own key
-    # (connected with --e2ee), so a newer one can only come by hand. Exit 11 says so.
-    [ "$server_epoch" -gt 0 ] || return 11
+    # A recorded default team keeps asking later. For a binding whose kind
+    # was never recorded, preserve the existing conditional handoff route.
+    if [ "$server_epoch" -eq 0 ]; then
+      [ -n "$(_remote_team_mode_of "$cfg")" ] || return 11
+      return 0
+    fi
     if [ "$server_epoch" -gt "$local_epoch" ]; then
       echo "agmsg: another machine rotated the team key; installing the new key. Queued messages are kept and will be sent under it." >&2
       _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" >/dev/null || {
+        if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+          return 16
+        fi
         echo "agmsg: could not install the new team key; the paused messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2; return 1; }
       return 10
     fi
     # The server has no newer key yet (the other machine publishes it right after
     # its rotation is confirmed), so ask again soon.
+    return 0
+  fi
+  # During an authenticated multi-key import the identity files precede the
+  # confirmed sync configuration. There is no configured chain to publish yet.
+  if [ ! -f "$(_remote_sync_config_file "$team")" ] \
+      && [ "$(_remote_read_config_field "$cfg" '$.remote_key.epochs[1].key_id')" != null ] \
+      && [ -n "$(_remote_read_config_field "$cfg" '$.remote_key.epochs[1].key_id')" ]; then
     return 0
   fi
   # A team that holds its own key (the server was never given epoch 1) has no
@@ -3576,6 +3733,13 @@ cmd_escrow_install() {
   fi
   [ "${AGMSG_ESCROW_INSTALL_REASON_ONLY:-0}" != 1 ] || may_ask=0
   _remote_escrow_install_asking "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" "$device_origin" "$may_ask" || {
+    if [ "$(_remote_team_mode_of "$cfg")" = own ]; then
+      _remote_key_wait_record "$team" own || true
+    elif [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+      _remote_key_wait_record "$team" approval || true
+    else
+      _remote_key_wait_record "$team" checking || true
+    fi
     if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ] && [ "$may_ask" -eq 0 ]; then
       _remote_key_repair_say background "$team"
     elif [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
@@ -5658,7 +5822,7 @@ _remote_status_one() {
   # sentence invented here is wrong for some server. What it may add is where
   # the operator of that server would be reached, which is the host the
   # binding already names.
-  local refusal_raw refusal_status refusal_code refusal_at refusal_host refusal_retry_at
+  local refusal_raw refusal_status refusal_code refusal_at refusal_host refusal_retry_at key_wait_route=""
   # Through the currency check, not straight off the file — see the helper.
   refusal_raw="$(_remote_sync_engine_refusal_current "$team")"
   if [ -n "$refusal_raw" ]; then
@@ -5667,7 +5831,14 @@ _remote_status_one() {
     refusal_code="$(_remote_read_config_field "$refusal_file" '$.code')"
     refusal_at="$(_remote_read_config_field "$refusal_file" '$.at')"
     refusal_host="$(_remote_read_config_field "$refusal_file" '$.endpoint_host')"
-    if [ "$refusal_status" = "429" ]; then
+    case "$refusal_code" in
+      key-approval-required|key-import-required)
+        key_wait_route="$(_remote_read_config_field "$refusal_file" '$.key_route')"
+        case "$key_wait_route" in approval|checking|own) ;; *) key_wait_route="" ;; esac ;;
+    esac
+    if [ -n "$key_wait_route" ]; then
+      _remote_key_wait_say_status "$team" "$cfg" "$key_wait_route" "$engine_state"
+    elif [ "$refusal_status" = "429" ]; then
       # Not a refusal: the server asked this machine to slow down. The engine waits and asks again
       # by itself; nothing is dropped. The time is the one the engine wrote.
       refusal_retry_at="$(_remote_read_config_field "$refusal_file" '$.retry_at' 2>/dev/null)"
@@ -5736,7 +5907,9 @@ $(agmsg_sqlite_mem "SELECT json_extract(value,'\$.agent')||char(9)||COALESCE(jso
 EOF
   fi
   if [ "$binding_cipher" = "age-v1" ]; then
-    if [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
+    if [ -n "$key_wait_route" ]; then
+      echo "\t\tencryption: age-v1, but this computer may not hold the newest key"
+    elif [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
       # A key on disk is not a readable team: until the engine has configured
       # this team's sealed sync, it reads nothing.
       if [ -f "$(_remote_escrow_pending_file "$team")" ]; then
@@ -5899,7 +6072,7 @@ _remote_status_json_one() {
   local credential_json
   credential_json="$(_remote_credential_info "$team")"
   printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
-import json, os, re, sys
+import json, os, re, shlex, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
     cfg = json.loads(sys.stdin.read())
@@ -5969,6 +6142,16 @@ status = {
     # null when none, or when the record cannot be read.
     "skipped": skipped,
 }
+if refusal and refusal.get("code") in ("key-approval-required", "key-import-required"):
+    route = refusal.get("key_route")
+    if route in ("approval", "checking", "own"):
+        status["key_status"] = {
+            "state": {"approval": "approval_required", "checking": "checking", "own": "handoff_required"}[route],
+            "command": "bash " + shlex.quote(sys.argv[4]) + " escrow-install " + shlex.quote(team) if route == "approval" else None,
+        }
+        if route == "own" and binding.get("team_mode") != "own":
+            status["key_status"]["state"] = "checking"
+            status["key_status"]["handoff_if_own_key"] = True
 # Messages sealed with a key older than the one in force at their place: final, never
 # blocking. Always present, 0 when none; a missing key is reported elsewhere.
 status["messages_sealed_with_older_key"] = int(os.environ["OLD_KEY_COUNT"]) \
@@ -5992,7 +6175,7 @@ if os.environ.get("FETCH_MODE"):
         # the reader failed or answered nothing readable: say so, never an empty success
         status["fetch_error"] = os.environ.get("FETCH_ERROR") or "the fetch status could not be read"
 print(json.dumps(status, sort_keys=True))
-' "$team" "$engine_state" "$engine_pid"
+' "$team" "$engine_state" "$engine_pid" "$SKILL_DIR/scripts/remote.sh"
 }
 
 cmd_status() {
@@ -7479,7 +7662,13 @@ cmd_fetch() {
     else
       # Failure here is not the end: the round trip below fails the same way when
       # the server cannot be reached, and says so.
-      bash "$SCRIPT_DIR/remote.sh" escrow-sync "$team" --fetch >/dev/null 2>>"$err" || true
+      local key_fetch_status=0
+      bash "$SCRIPT_DIR/remote.sh" escrow-sync "$team" --fetch >/dev/null 2>>"$err" || key_fetch_status=$?
+      case "$key_fetch_status" in
+        16) _remote_key_wait_fetch_denied "$team" ;;
+        0|10|11) : ;; # no newer key, installed, or own-key intent (not a missing key by itself)
+        *) : ;; # the round trip below reports a network/credential failure
+      esac
     fi
   fi
 
@@ -8621,6 +8810,12 @@ _remote_device_adopt() {
     # done either way; a record that cannot be removed is said, with the path to remove by hand.
     local refusal_file
     refusal_file="$(_remote_sync_engine_refusal "$team")"
+    local refusal_code
+    refusal_code="$(_remote_read_config_field "$refusal_file" '$.code' 2>/dev/null)" || refusal_code=""
+    case "$refusal_code" in
+      key-import-required|key-approval-required)
+        case "$(_remote_read_config_field "$refusal_file" '$.status' 2>/dev/null)" in ''|null) return 0 ;; esac ;;
+    esac
     if ! rm -f "$refusal_file" 2>/dev/null; then
       echo "agmsg: the new credential is stored, but the old refusal record for team '$team' could not be removed, so status may still show it until a sync cycle succeeds. Look at $(agmsg_shq "$refusal_file"): if it is the refusal file, fix its permissions and remove it; if it is something else, move it aside and run this command again" >&2
     fi
@@ -9022,8 +9217,13 @@ _remote_reapprove_resume_sync() {
 # _remote_reapprove_clear_refusal <team> -> the refusal the engine recorded under the old credential
 # is removed, as _remote_device_adopt does after a new approval; one that cannot be removed is said.
 _remote_reapprove_clear_refusal() {
-  local team="$1" refusal_file
+  local team="$1" refusal_file refusal_code
   refusal_file="$(_remote_sync_engine_refusal "$team")"
+  refusal_code="$(_remote_read_config_field "$refusal_file" '$.code' 2>/dev/null)" || refusal_code=""
+  case "$refusal_code" in
+      key-import-required|key-approval-required)
+        case "$(_remote_read_config_field "$refusal_file" '$.status' 2>/dev/null)" in ''|null) return 0 ;; esac ;;
+    esac
   if ! rm -f "$refusal_file" 2>/dev/null; then
     echo "agmsg: the old refusal record for team '$team' could not be removed, so status may still show it until a sync cycle succeeds. Look at $(agmsg_shq "$refusal_file"): if it is the refusal file, fix its permissions and remove it; if it is something else, move it aside and run this command again" >&2
   fi

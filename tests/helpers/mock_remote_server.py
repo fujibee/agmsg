@@ -337,7 +337,7 @@ GRANTED_TEAM_IDS = set()
 # The grants of each device key set. An approval sent with the same keys keeps the device and its
 # grants (the server reuses the row); one sent with new keys is a new device with none of them.
 DEVICE_GRANTS = {}
-KEYS_REFUSAL = {"code": "not_found"}
+KEYS_REFUSAL = {"code": "not_found", "status": 0}
 # Armed by GET /_test/drop-next-connect, consumed by the next /v1/connect:
 # commit the registration, answer nothing. Armed through a route rather than an
 # env var because the registration has to SURVIVE into the retry, and a restart
@@ -786,6 +786,20 @@ class Handler(BaseHTTPRequestHandler):
                 "epoch_count": len(ESCROW["epochs"]),
                 "first_epoch": ESCROW["epochs"][0] if ESCROW["epochs"] else None})
             return
+        if self.path == "/_test/newer-key-then-denied":
+            KEYS_REFUSAL["newer_then_denied_gets"] = 0
+            self._send_json(200, {"ok": True})
+            return
+        if self.path == "/v1/keys/bundle" and "newer_then_denied_gets" in KEYS_REFUSAL:
+            KEYS_REFUSAL["newer_then_denied_gets"] += 1
+            if KEYS_REFUSAL["newer_then_denied_gets"] == 1:
+                self._send_json(200, {"epochs": [1, 2], "snapshot_sha256": "a" * 64})
+            else:
+                self._send_json(404, {"error": {"code": "not_found"}})
+            return
+        if self.path == "/v1/keys/bundle" and KEYS_REFUSAL["status"]:
+            self._send_json(KEYS_REFUSAL["status"], {"error": {"code": "temporary_failure"}})
+            return
         if self.path == "/v1/keys/bundle" and ACCOUNT["bundle_fail"]:
             # the two epoch-count reads of a sync pass; the own-bundle fetch after them fails
             ACCOUNT["bundle_gets"] = ACCOUNT.get("bundle_gets", 0) + 1
@@ -908,6 +922,14 @@ class Handler(BaseHTTPRequestHandler):
             DEVICE_GRANTS.setdefault(AUTHZ.get("grants_sign_key", ""), set()).update(GRANTED_TEAM_IDS)
             sync_shared_device()
             self._send_json(200, {"granted": sorted(GRANTED_TEAM_IDS)})
+            return
+        if self.path.startswith("/_test/key-bundle-status?"):
+            value = self.path.partition("value=")[2]
+            if value not in ("0", "500", "503"):
+                self._send_json(400, {"error": "invalid fixture status"})
+                return
+            KEYS_REFUSAL["status"] = int(value)
+            self._send_json(200, {"status": KEYS_REFUSAL["status"]})
             return
         if self.path.startswith("/_test/refusal-code?"):
             KEYS_REFUSAL["code"] = self.path.partition("value=")[2]
