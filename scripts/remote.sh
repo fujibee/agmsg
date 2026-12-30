@@ -4221,7 +4221,7 @@ _remote_sync_engine_skipped() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1
 # A confirmation retry belongs to this live engine only; it expires five minutes
 # after its scheduled retry. File existence is not proof that a key is absent.
 _remote_escrow_pending_current() { # <team> <engine-state> <pid> <text|json>
-  local team="$1" state="$2" pid="$3" mode="$4" file view=""
+  local team="$1" state="$2" pid="$3" mode="$4" file view="" rendered="" command=""
   file="$CONNECTION_ROOT/run/remote-sync.$team.escrow-pending.json"
   [ -f "$file" ] || return 0
   if [ "$state" = agmsgd ] || _remote_mode_is_agmsgd; then
@@ -4229,7 +4229,7 @@ _remote_escrow_pending_current() { # <team> <engine-state> <pid> <text|json>
   elif [ "$state" != running ]; then
     return 0
   fi
-  PENDING_VIEW="$view" python3 - "$file" "$state" "$pid" "$mode" <<'PYREAD'
+  rendered="$(PENDING_VIEW="$view" python3 - "$file" "$state" "$pid" "$mode" <<'PYREAD'
 import datetime, json, os, re, sys
 try:
     file, state, pid, mode = sys.argv[1:]
@@ -4263,6 +4263,7 @@ try:
         safe["error_code"] = fact["error_code"]
     if type(fact.get("exit_status")) is int:
         safe["exit_status"] = fact["exit_status"]
+    print(pid)
     if mode == "json":
         print(json.dumps(safe))
     else:
@@ -4270,6 +4271,19 @@ try:
 except (OSError, ValueError, TypeError, KeyError, AttributeError):
     pass
 PYREAD
+  )"
+  [ -n "$rendered" ] || return 0
+  pid="${rendered%%$'\n'*}"
+  rendered="${rendered#*$'\n'}"
+  # Supervisor freshness and kill -0 cannot distinguish a reused PID from
+  # this install's engine. Use the lifecycle reader's canonical path/team
+  # proof, only after a current pending fact exists. Failure hides the fact.
+  command="$(compat_get_cmdline "$pid" 2>/dev/null || true)"
+  if agmsg_cmdline_names_path "$command" "$SCRIPT_DIR/internal/remote-sync.mjs" &&
+     case "$command" in *" run --team $team") true ;; *) false ;; esac; then
+    printf '%s\n' "$rendered"
+  fi
+  return 0
 }
 
 _remote_sync_engine_read_paused() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.read-paused.json"; }
