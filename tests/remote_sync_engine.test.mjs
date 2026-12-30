@@ -4636,6 +4636,10 @@ test("cycle: an expired bound does not hide a decision: an HTTP answer, a bindin
     Object.assign(new Error("HTTP 403 forbidden"), { status: 403, tries: 1 }),
     new Error("read-state page's server_instance_id does not match this binding"),
     new Error("the storage driver said no"),
+    // a proxy that answered, and a certificate the machine refused: no HTTP status, but a decision
+    Object.assign(new TypeError("fetch failed: the proxy refused to open a tunnel (proxy answered 407)"),
+      { code: "ERR_PROXY_TUNNEL", proxyStatus: 407, tries: 1, stage: "request sent" }),
+    Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("unable to verify the first certificate"), { code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" }), tries: 1 }),
   ];
   for (const failure of failures) {
     startRoundTripDeadline(1);
@@ -4661,7 +4665,7 @@ test("cycle: a bound that runs out in the read-state round after the end of the 
         extra: { ...idleDrivers(), eventCall: async (name, data) => { events.push([name, data]); },
           readStateCycleCall: async () => {
             readStateRounds += 1;
-            throw Object.assign(new Error("fetch failed"), { stage: "request sent", tries: 1 });
+            throw Object.assign(new Error("test bound"), { stage: "request sent", tries: 1 });
           } },
       }));
     assert.ok(result, "the round ended with its result, not an error");

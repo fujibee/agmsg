@@ -2791,11 +2791,12 @@ function connectionLevelFailure(error) {
 }
 
 // True for an error that the round's own bound produced: the bound has expired, the server gave no
-// answer (no HTTP status), and the error is either the deadline's own or a request that was cut
-// (a request error carries its try count; a binding, validation or storage error does not).
+// answer (no HTTP status), and the error is the deadline's own (the code a request refuses to start
+// with, or the very error the bound aborted the request with). A proxy that answered, a refused
+// certificate, a binding, validation or storage error is none of these: it is a decision.
 function cutByTheBound(error) {
   return roundTrip.expired && error?.status === undefined && error?.httpStatus === undefined &&
-    (error?.code === "round-trip-deadline" || error?.tries !== undefined);
+    (error?.code === "round-trip-deadline" || (roundTrip.reason !== "" && error?.message === roundTrip.reason));
 }
 
 // `roundTripExpired()` alone reads stale once a round has stopped (`stopRoundTripDeadline` clears
@@ -5849,9 +5850,8 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
       // (a stop between pages never reaches this point, and a bound that ran out earlier ended the pull
       // with its own error above). Only this machine's read mark is owed; it goes out with the next
       // round. That is not a failure of the round, so it does not end as one.
-      // Only what the bound itself cut: a request aborted or refused for time (no answer from the server,
-      // and the error carries the request's try count or the deadline's own code). An answer the server
-      // gave (any status), a binding, validation or storage error is a decision and is thrown on exactly
+      // Only what the bound itself cut: a request aborted or refused for time (the deadline's own error).
+      // An answer the server gave (any status), a binding, validation or storage error is a decision and is thrown on exactly
       // as before, whether or not the bound has also run out by then.
       if (!connectionLevelFailure(error) && !cutByTheBound(error)) throw error;
       await eventCall("read-state.incomplete", { reason: connectionLevelFailure(error) && !roundTripExpired()
