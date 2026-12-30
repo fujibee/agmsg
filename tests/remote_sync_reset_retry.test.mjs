@@ -11,7 +11,7 @@ import http from "node:http";
 import net from "node:net";
 import test from "node:test";
 import {
-  request, setRetryWaitsForTest,
+  request, setRetryWaitsForTest, failureText,
   startRoundTripDeadline, stopRoundTripDeadline, roundTripExpired,
 } from "../scripts/internal/remote-sync.mjs";
 
@@ -234,4 +234,47 @@ test("the final error names the stage it reached and how many tries it took", as
       return true;
     });
   });
+});
+
+test("failureText prints the stage and the try count, not just the bare message", async () => {
+  await withServer(5, async (config) => {
+    await assert.rejects(request(config, "/v1/messages"), (error) => {
+      assert.equal(failureText(error), "fetch failed (ECONNRESET, request sent, 3 tries)");
+      return true;
+    });
+  });
+});
+
+test("a proxy that answers the CONNECT, then cuts before the handshake with the real target ends, reports TLS, not connecting", async () => {
+  const target = net.createServer((socket) => { socket.on("data", () => {}); }); // accepts TCP, answers no TLS at all
+  await new Promise((r) => target.listen(0, "127.0.0.1", r));
+  const targetPort = target.address().port;
+
+  const proxy = net.createServer((client) => {
+    client.on("data", (chunk) => {
+      if (!chunk.toString("latin1").startsWith("CONNECT")) return;
+      client.write("HTTP/1.1 200 Connection Established\r\n\r\n", () => {
+        // The tunnel is open; the client now starts its TLS handshake against the real target
+        // (which never answers), and this closes the tunnel mid-handshake.
+        setTimeout(() => client.destroy(), 30);
+      });
+    });
+  });
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+  const proxyPort = proxy.address().port;
+
+  process.env.NODE_USE_ENV_PROXY = "1";
+  process.env.HTTPS_PROXY = `http://127.0.0.1:${proxyPort}`;
+  try {
+    const config = { server_url: `https://127.0.0.1:${targetPort}`, remote_team_id: "team-1", server_instance_id: "srv-1" };
+    await assert.rejects(request(config, "/v1/messages"), (error) => {
+      assert.equal(error.stage, "TLS", "the tunnel answered -- this is not 'connecting' or 'proxy tunnel' any more");
+      return true;
+    });
+  } finally {
+    delete process.env.NODE_USE_ENV_PROXY;
+    delete process.env.HTTPS_PROXY;
+    proxy.close();
+    target.close();
+  }
 });

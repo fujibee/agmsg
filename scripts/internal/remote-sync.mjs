@@ -688,8 +688,10 @@ function causeOf(error) {
 }
 
 // Node's undici reports every transport failure as the bare `fetch failed` and keeps the real reason
-// in `cause`. A line a person reads says it: `fetch failed (ECONNRESET)`: the cause's code, or its
-// message when it has no code, with any address cut out. Never a URL, header or body.
+// in `cause`. A line a person reads says it: `fetch failed (ECONNRESET, request sent, 3 tries)`: the
+// cause's code, or its message when it has no code, with any address cut out, then the stage this
+// attempt reached and how many tries it took (requestIdentity/sendOnceRetrying), when known -- so a
+// failure on a resident engine says where it got to, not just that it failed. Never a URL, header or body.
 export function failureText(error) {
   // Our own deadline reads as a timeout, not as a network failure: one request has a limit of 15 s.
   if (error?.name === "TimeoutError") return "a request timed out after 15 s (the limit for one request)";
@@ -707,7 +709,12 @@ export function failureText(error) {
       .replace(/\b(token|secret|password|authorization|bearer|api[_-]?key)\b\s*[:=]?\s*\S+/giu, "$1 <hidden>")
       .slice(0, 80).trim();
   }
-  return why && !message.includes(why) ? `${message} (${why})` : message;
+  const detail = [
+    why,
+    typeof error.stage === "string" ? error.stage : "",
+    typeof error.tries === "number" && error.tries > 0 ? `${error.tries} ${error.tries === 1 ? "try" : "tries"}` : "",
+  ].filter(Boolean).join(", ");
+  return detail && !message.includes(detail) ? `${message} (${detail})` : message;
 }
 
 async function journalKeyRotations(config) {
@@ -2428,7 +2435,15 @@ export function requestIdentity(url, init = {}) {
     });
     request.once("finish", () => { sentToWire = true; });
     request.once("socket", (socket) => {
-      if (proxy !== null) { tcpConnected = true; handshakeDone = true; return; } // the tunnel agent already finished TLS before handing us this socket
+      if (proxy !== null) {
+        // The tunnel is up (tcpConnected), but TunnelAgent hands this socket back right after
+        // calling tls.connect(), not after it finishes -- the handshake with the real target is
+        // still in flight. A cut during it must still read as "TLS", so wait for secureConnect
+        // here too, exactly as the no-proxy https case does below.
+        tcpConnected = true;
+        socket.once("secureConnect", () => { handshakeDone = true; });
+        return;
+      }
       socket.once("connect", () => { tcpConnected = true; });
       if (target.protocol === "https:") socket.once("secureConnect", () => { handshakeDone = true; });
     });
@@ -2546,10 +2561,14 @@ function roundInProgressAndExpired() { return roundTrip.controller !== null && r
 // instead of running the delay out and then failing on the next request anyway.
 function waitForRetry(ms) {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
     const controller = roundTrip.controller;
+    let onAbort = null;
+    const timer = setTimeout(() => {
+      if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
     if (!controller) return;
-    const onAbort = () => { clearTimeout(timer); resolve(); };
+    onAbort = () => { clearTimeout(timer); resolve(); };
     controller.signal.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -2578,19 +2597,24 @@ async function sendOnceRetrying(config, path, rawInit, authHeaders, budget = ret
   }
 }
 
+// One token refresh, never a loop: an expired token carries the nonce for the next one; any
+// other 401 gets one fresh token, and a refusal there is a stop. `TOTAL_TRY_BUDGET` is shared
+// across both halves of one call to `send` -- the 401 answer itself is not counted against it (it
+// is a decision, not a cut), but any connection-level retry spent getting to that 401 is, so an
+// always-on host whose token outlives only a fraction of its sends cannot turn one logical send
+// into six network attempts by hitting a 401 first.
 async function send(config, path, init) {
   const authHeaders = await bearerFor(config.server_url);
+  const totalTryBudget = retryWaitsMs.length + 1;
   try {
-    return await sendOnceRetrying(config, path, init, authHeaders);
+    return await sendOnceRetrying(config, path, init, authHeaders, totalTryBudget);
   } catch (error) {
     if (error.status !== 401 || !authHeaders.Authorization) throw error;
-    // One retry, never a loop: an expired token carries the nonce for the next
-    // one; any other 401 gets one fresh token, and a refusal there is a stop. That one retried
-    // attempt still goes through the same connection-cut handling (fresh connection, safeToRepeat)
-    // as any other -- but with a budget of 1, so a cut on it is not repeated again.
     const nonce = error.code === "token_expired" ? nonceFromRefusal(error.body) : null;
     const fresh = await bearerFor(config.server_url, { force: true, nonce });
-    return sendOnceRetrying(config, path, init, fresh, 1);
+    const spentBeforeThe401 = Math.max(0, (error.tries ?? 1) - 1);
+    const remainingBudget = Math.max(1, totalTryBudget - spentBeforeThe401);
+    return sendOnceRetrying(config, path, init, fresh, remainingBudget);
   }
 }
 

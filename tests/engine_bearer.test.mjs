@@ -72,6 +72,39 @@ test("a data request carries Bearer and the team header, and an expired token is
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("a message push: 401, a fresh token, the first connection with it cut, then stored once on the server", async () => {
+  // The whole point of a shared try budget across the 401 refresh: the connection cut on the
+  // fresh-token attempt still gets a retry, not just the bare single try a naive "budget 1"
+  // would have left it.
+  let issued = 0;
+  let deliveries = 0;
+  const stored = new Set();
+  let dir;
+  await withServer((req, body, res, seen) => {
+    if (req.url === "/v1/token/nonce") return json(res, 200, { nonce: `n${issued}` });
+    if (req.url === "/v1/token") { issued += 1; return json(res, 200, tokenReply(issued)); }
+    seen.push({ auth: req.headers.authorization });
+    if (seen.length === 1) return json(res, 401, { error: { code: "token_expired", details: {} } });
+    deliveries += 1;
+    const { messages } = JSON.parse(body);
+    const isRepeat = messages.every((message) => stored.has(message.id));
+    for (const message of messages) stored.add(message.id);
+    if (!isRepeat && deliveries === 1) { req.socket.destroy(); return; } // the first attempt with the fresh token is cut, before any answer
+    return json(res, 200, { protocol_version: 1, server_instance_id: SERVER_ID, team_id: TEAM_ID, disposition: isRepeat ? "duplicate" : "stored" });
+  }, async (origin, seen) => {
+    dir = approved(origin);
+    await adopt(origin, dir, "dev-1", "n0");
+    const body = JSON.stringify({ messages: [{ id: "msg-1", envelope: { v: 1 } }] });
+    const answer = await request(config(origin), "/v1/messages", {
+      method: "POST", safeToRepeat: true, body, headers: { "content-type": "application/json" },
+    });
+    assert.equal(answer.disposition, "duplicate", "the retry's own answer says the server already has it");
+    assert.equal(stored.size, 1, "the message exists once on the server, not twice");
+    assert.equal(seen.length, 3, "the 401, the cut fresh-token attempt, and its retry");
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("a corrupt signing key stops the request: nothing is sent to the data route", async () => {
   let dir;
   await withServer((req, body, res, seen) => {
