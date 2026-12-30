@@ -1291,6 +1291,10 @@ count_subcommand() { grep -cx "$1" "$BATS_TEST_TMPDIR/subcommands.log" || true; 
   run bash -c 'bash "$1/remote.sh" escrow-sync testteam 2>/dev/null' _ "$SCRIPTS"
   [ "$status" -eq 1 ]
   [ "$output" = "retry-after 600" ]
+  run env AGMSG_ESCROW_ENGINE_CONFIRMATION=1 bash -c 'bash "$1/remote.sh" escrow-sync testteam 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 1 ]
+  has "$output" "escrow-result 429 rate_limited"
+  has "$output" "retry-after 600"
 }
 
 @test "escrow sync: a failure with no wait named prints no wait line" {
@@ -1303,6 +1307,10 @@ count_subcommand() { grep -cx "$1" "$BATS_TEST_TMPDIR/subcommands.log" || true; 
   run bash -c 'bash "$1/remote.sh" escrow-sync testteam 2>/dev/null' _ "$SCRIPTS"
   [ "$status" -eq 1 ]
   [ -z "$output" ]
+  run env AGMSG_ESCROW_ENGINE_CONFIRMATION=1 bash -c 'bash "$1/remote.sh" escrow-sync testteam 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 1 ]
+  has "$output" "escrow-result 429 -"
+  lacks "$output" "retry-after"
 }
 
 @test "escrow sync: a 429 on the epoch query (GET keys/bundle) hands the server's wait to the engine too" {
@@ -1320,6 +1328,10 @@ count_subcommand() { grep -cx "$1" "$BATS_TEST_TMPDIR/subcommands.log" || true; 
   run bash -c 'bash "$1/remote.sh" escrow-sync testteam --fetch 2>/dev/null' _ "$SCRIPTS"
   [ "$status" -eq 1 ]
   [ "$output" = "retry-after 600" ]
+  run env AGMSG_ESCROW_ENGINE_CONFIRMATION=0 bash -c 'bash "$1/remote.sh" escrow-sync testteam --fetch 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 1 ]
+  has "$output" "escrow-result 429 -"
+  has "$output" "retry-after 600"
 }
 
 # --encrypted-only: the team is never registered with cipher none.
@@ -2912,4 +2924,73 @@ empty_pull_two_held_epochs() {
   printf '%s\n%s\n' "$row" '{"type":"sync_pull_cursor","next_after":"91"}' |
     bash "$SCRIPTS/internal/storage-sync-driver.sh" apply cloned "$server" "$remote" 1 >/dev/null
   [ "$(bash "$SCRIPTS/remote.sh" status cloned --json | jq -r '.messages_sealed_with_older_key')" = 1 ]
+}
+
+@test "a returned escrow confirmation failure preserves later message delivery and read marks" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ESCROW_FEATURES"
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote-sync.sh" once --team testteam
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq '.epoch_count')" -eq 2 ]
+  # Only the background confirmation boundary is refused. The engine, stores,
+  # message transport and read-state exchange remain their real implementations.
+  mv "$SCRIPTS/remote.sh" "$SCRIPTS/remote.actual.sh"
+  cat > "$SCRIPTS/remote.sh" <<'WRAPPER'
+#!/usr/bin/env bash
+if [ "${1:-}" = escrow-sync ]; then
+  printf '%s\n' 'escrow-result 503 escrow_not_configured'
+  exit 1
+fi
+exec bash "$(dirname "$0")/remote.actual.sh" "$@"
+WRAPPER
+  chmod +x "$SCRIPTS/remote.sh"
+  run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -eq 0 ]
+  local pending="$TEST_SKILL_DIR/run/remote-sync.testteam.escrow-pending.json"
+  if ! wait_for_file_contains "$pending" 'server_confirmation_failed'; then
+    cat "$TEST_SKILL_DIR/run/remote-sync.testteam.log" >&2
+    [ ! -f "$pending" ] || cat "$pending" >&2
+    return 1
+  fi
+  run bash "$SCRIPTS/remote.sh" status testteam
+  has "$output" "could not confirm that the server has this machine's newest team key"
+  has "$output" "(queued messages are kept)"
+  bash "$SCRIPTS/send.sh" testteam alice bob pending-does-not-hold >/dev/null
+  . "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  local db seq="" deadline bob
+  db="$(agmsg_db_path testteam)"
+  deadline=$((SECONDS + 20))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    seq="$(sqlite3 -cmd '.timeout 5000' "$db" "SELECT m.server_seq FROM sync_messages m JOIN events e ON e.id=m.local_id WHERE e.body='pending-does-not-hold' AND m.server_seq IS NOT NULL LIMIT 1;")"
+    [ -z "$seq" ] || break
+    sleep 0.1
+  done
+  [ -n "$seq" ]
+  [ -f "$pending" ]
+  bob="$(jq -r '.agents.bob.member_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  [ -n "$bob" ]
+  [ "$bob" != null ]
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  has "$output" pending-does-not-hold
+  deadline=$((SECONDS + 20))
+  local marked=0
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    marked="$(curl -sS "$ENDPOINT/_test/read-state-posts" |
+      jq --arg member "$bob" --argjson n "$seq" '[.posts[].updates[]? | select(.member_id==$member and (.server_seq|tonumber)>=$n)]|length')"
+    [ "$marked" -eq 0 ] || break
+    sleep 0.1
+  done
+  [ "$marked" -gt 0 ]
+  [ -f "$pending" ]
+  stop_engine testteam
 }
