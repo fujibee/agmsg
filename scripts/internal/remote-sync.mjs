@@ -3818,7 +3818,8 @@ export async function driver(operation, config, input, extra = [], dependencies 
       // Marked only when the deadline that ran out is the round trip's own bound (not one a caller
       // passed in): nothing was started, nothing is held, so a step that can wait for the next round
       // may read this as "cut by the bound". Every other storage-busy error stays a plain one.
-      if (dependencies.deadlineAt === undefined && deadlineAt === roundTrip.deadlineAt) refusal.roundTripBoundRefusal = true;
+      // Only when this call never started the driver (the first pass): after a busy answer the store really was held.
+      if (attempt === 1 && dependencies.deadlineAt === undefined && deadlineAt === roundTrip.deadlineAt) refusal.roundTripBoundRefusal = true;
       throw refusal;
     }
     try {

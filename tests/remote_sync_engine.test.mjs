@@ -4729,6 +4729,60 @@ test("driver: the same refusal at a deadline a caller passed in carries no mark"
   assert.equal(error.roundTripBoundRefusal, undefined);
 });
 
+test("driver: a store that answered busy once and then ran past the round trip's deadline in the retry sleep is not marked", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-bound-busy-"));
+  const previous = process.env.AGMSG_SYNC_DRIVER;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_DRIVER; else process.env.AGMSG_SYNC_DRIVER = previous;
+    resetExpiredBound();
+    if (!root.startsWith(tmpdir())) throw new Error("unsafe test root");
+    await rm(root, { recursive: true, force: true });
+  });
+  // exits busy (11) on the first call only
+  const script = join(root, "busy-once.sh");
+  await writeFile(script, [
+    "#!/usr/bin/env bash", "cat > /dev/null", `flag="${root}/ran"`,
+    'if [ ! -e "$flag" ]; then : > "$flag"; echo "store is busy" >&2; exit ' + STORAGE_BUSY_EXIT + "; fi",
+    "exit 0", ""].join("\n"));
+  await chmod(script, 0o755);
+  process.env.AGMSG_SYNC_DRIVER = script;
+  startRoundTripDeadline(1.5);
+  const error = await driver("read-apply", { ...config }, [], [], {
+    eventCall: async () => {},
+    // the sleep before the retry takes the clock past the round trip's own deadline, with its timer still unfired
+    sleepCall: async () => { const until = Date.now() + 1600; while (Date.now() < until) { /* hold the loop */ } },
+  }).then(() => null, (e) => e);
+  assert.equal(error?.code, "storage-busy");
+  assert.match(error.message, /did not come free before this command's deadline; nothing was started/u);
+  assert.equal(error.roundTripBoundRefusal, undefined, "the driver did start and answered busy: that is a held store, not the bound");
+});
+
+test("cycle: a marked refusal in the pull step (applying a pulled message) still fails the round", async () => {
+  const refusal = Object.assign(new Error("storage sync apply for team 't': the store did not come free before this command's deadline; nothing was started"),
+    { code: "storage-busy", retryable: true, roundTripBoundRefusal: true });
+  const deps = idleCycleBaseDeps({
+    extra: { ...idleDrivers(), driverCall: async (operation, ...rest) => {
+      if (operation === "apply") throw refusal;
+      return idleDrivers().driverCall(operation, ...rest);
+    } },
+  });
+  const baseRequest = deps.requestCall;
+  deps.requestCall = async (cfg, path, init) => {
+    if (path.startsWith("/v1/messages?after=")) {
+      return { messages: [{ id: "550e8400-e29b-41d4-a716-446655440001", server_seq: "10", envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false };
+    }
+    return baseRequest(cfg, path, init);
+  };
+  deps.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
+  startRoundTripDeadline(5);
+  try {
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, deps),
+      (error) => error === refusal);
+  } finally {
+    resetExpiredBound();
+  }
+});
+
 test("cycle: the read answer's pages are cut by the bound after page 1 -- the round ends well, the rest is owed to the next round", async () => {
   const events = [];
   let pagesApplied = 0;
