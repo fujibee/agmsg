@@ -950,7 +950,13 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   // (no key, no message). The ids are a subset of team_ids, else the server answers 400. A server without the feature
   // gets no field at all (it refuses a key it does not know). Not covered by the key proof, which signs
   // origin, sign key, recipient and issued_at.
-  if (has("e2ee-team-flag") && body.team_ids?.length && opts.e2eeUnset !== true) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
+  // A server that lists one-team-kind takes one kind of team. The same ids then travel as own_key_team_ids,
+  // meaning "this computer already holds this team's key" and not "make it an --e2ee team"; the server
+  // decides the route at approval. Never both fields in one request: e2ee_team_ids is kept exactly as above
+  // for every server that does not list the name.
+  if (has("one-team-kind")) {
+    if (body.team_ids?.length) body.own_key_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
+  } else if (has("e2ee-team-flag") && body.team_ids?.length && opts.e2eeUnset !== true) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);

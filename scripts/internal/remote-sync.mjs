@@ -82,6 +82,7 @@ function usage() {
   remote-sync.sh install-age-handoff-identities --team NAME --bundle FILE
   remote-sync.sh escrow-epoch-body --team NAME --epoch N --team-id UUID
   remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
+  remote-sync.sh check-epoch-keys --team NAME
   remote-sync.sh export-age-chain --team NAME --out-dir DIRECTORY
   remote-sync.sh once --team NAME [--limit N]
   remote-sync.sh history --team NAME [--limit N]
@@ -7876,6 +7877,32 @@ async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
   return text;
 }
 
+// A body that carries a readable key (v1) is built only for a server that does not take one kind of team only. The engine
+// asks the server itself, at the moment before the body is built, so the caller, the process and a resumed or repeated
+// run do not matter. One health read, and only on this path (the account has no key). A server that lists
+// one-team-kind: never built. One that does not list it: as today. A health that cannot be read: not built, and the
+// run can be repeated.
+async function assertReadableBodyAllowed(team) {
+  const stored = await readConnectedBinding(team);
+  const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installRoot) throw new Error("sync connection root is unavailable");
+  const origin = apiOriginOf(installRoot, stored.endpoint);
+  const binding = { server_url: origin.origin, remote_team_id: stored.remote_team_id,
+    server_instance_id: stored.server_instance_id };
+  let health;
+  try { health = await requestUnbound(binding, "/v1/health", { method: "GET" }); } catch { health = undefined; }
+  if (health === null || typeof health !== "object" || Array.isArray(health)) {
+    throw new Error(`Could not check with the server how team '${team}' keeps its key, so none of its keys were sent. Run the same command again.`);
+  }
+  // "features" absent: an older server, as today. Present and not a list: the answer cannot be read.
+  if (health.features !== undefined && !Array.isArray(health.features)) {
+    throw new Error(`Could not check with the server how team '${team}' keeps its key, so none of its keys were sent. Run the same command again.`);
+  }
+  if (Array.isArray(health.features) && health.features.includes("one-team-kind")) {
+    throw new Error(`Your account has no key yet, so no key of team '${team}' was sent. Open the approval page again and finish setting up the key there, then run the same command again.`);
+  }
+}
+
 // The body of POST <address>/v1/keys/epochs. It carries the epoch's private
 // identity, so it goes to stdout for a 0600 file and nowhere else.
 export async function escrowEpochBody(args) {
@@ -7926,6 +7953,8 @@ export async function escrowEpochBody(args) {
     if (probing) { process.stdout.write(`${v2 === null ? "v1" : "v2"}\n`); return; }
     if (v2 !== null) { process.stdout.write(`${v2}\n`); return; }
   }
+  // Here a readable-key body is about to be built: the server is asked first, whoever called and whatever came before.
+  if (args.team !== undefined) await assertReadableBodyAllowed(requireName(args.team, "team"));
   const identityLines = (await readFile(resolve(identityPath), "utf8")).split("\n")
     .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
   if (identityLines.length !== 1) throw new Error("the key file does not hold exactly one age identity");
@@ -8190,13 +8219,41 @@ async function historyCommand(team, args) {
   if (result.outcome === "fetched") process.stdout.write(`range=${result.from}:${result.through}\n`);
 }
 
+// Which epochs of this team's key history have no private key on this computer, read in this one process
+// for every epoch (a connect that moves a team's key history checks it before anything is sent).
+// Prints {"epochs": N, "missing": [epoch, ...]} (the epoch is the 1-based position in the chain).
+export async function checkEpochKeys(args) {
+  const team = requireName(args.team, "team");
+  // The stored chain when this team was connected before; otherwise the epochs its own config lists.
+  let chain;
+  try {
+    chain = await localSnapshotChain(team);
+  } catch (error) {
+    const bytes = await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
+    const epochs = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes))?.remote_key?.epochs;
+    if (!Array.isArray(epochs) || epochs.length < 1) throw error;
+    chain = epochs.map((epoch) => ({ history: [epoch] }));
+  }
+  const missing = [];
+  for (let index = 0; index < chain.length; index += 1) {
+    const entry = chain[index]?.history?.at(-1);
+    let held = false;
+    if (entry && typeof entry.key_id === "string") {
+      const text = await readFile(replacementIdentityPath(team, entry.key_id), "utf8").catch(() => "");
+      held = text.split("\n").map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line)).length === 1;
+    }
+    if (!held) missing.push(index + 1);
+  }
+  process.stdout.write(`${canonicalJson({ epochs: chain.length, missing })}\n`);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
   if (!["configure", "held-age-state", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
-        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check", "export-age-chain"].includes(command)) {
+        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check", "check-epoch-keys", "export-age-chain"].includes(command)) {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
@@ -8209,6 +8266,7 @@ async function main() {
   if (command === "export-age-chain") { await exportAgeChain(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
   if (command === "escrow-epoch-body") { await escrowEpochBody(args); return; }
+  if (command === "check-epoch-keys") { await checkEpochKeys(args); return; }
   if (command === "escrow-publish-check") { await assertEscrowPublishAllowed(requireName(args.team, "team"), { ownOnly: args["own-only"] !== undefined }); return; }
   if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }
   if (command === "export-age-handoff") { await exportAgeHandoff(args); return; }
