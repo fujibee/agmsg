@@ -5493,6 +5493,9 @@ export function keyImportRoute(team, scriptsRoot, ownKey) {
 export const EXIT_SYNC_CONFIG_MISSING = 12;
 export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
 export const EXIT_ONCE_TIMEOUT = 14;
+// A one-shot round trip ends with this status when a newer team key is needed (a key change whose epoch
+// this machine does not hold yet). Callers that can fetch the key read it and run the key step once.
+export const EXIT_KEY_IMPORT_REQUIRED = 15;
 // write-roster-snapshot: the server stores end-to-end encrypted teams only (403 e2ee_required) and
 // refused a plain team's snapshot. Retrying cannot help; the caller names the way out instead.
 export const EXIT_SNAPSHOT_E2EE_REQUIRED = 15;
@@ -8160,6 +8163,7 @@ if (process.argv[1] &&
     if (failureFile && [401, 404, 410].includes(refused)) {
       try { writeFileSync(failureFile, `${refused}\n`); } catch { /* best effort */ }
     }
-    process.exitCode = error.code === SYNC_CONFIG_MISSING ? EXIT_SYNC_CONFIG_MISSING : 1;
+    process.exitCode = error.code === SYNC_CONFIG_MISSING ? EXIT_SYNC_CONFIG_MISSING
+      : error.code === KEY_IMPORT_REQUIRED ? EXIT_KEY_IMPORT_REQUIRED : 1;
   });
 }

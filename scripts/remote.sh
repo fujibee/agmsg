@@ -7843,7 +7843,8 @@ cmd_fetch() {
     case "$reason" in *agsy_*) reason="${reason%%agsy_*}(address withheld)" ;; esac
     echo "agmsg: fetch of team '$team' failed: $reason" >&2
     # 14: past --bound. 12: the team has no sync configuration yet (a supervisor reads that as awaiting_unlock).
-    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ]; then exit "$rc"; fi
+    # 15: a newer team key is needed (the engine's own stated status), so a caller can fetch it.
+    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ] || [ "$rc" -eq 15 ]; then exit "$rc"; fi
     exit 1
   fi
   line=""
