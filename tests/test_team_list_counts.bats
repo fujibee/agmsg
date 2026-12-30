@@ -216,7 +216,7 @@ BULK
   [ "$status" -eq 0 ]
 }
 
-@test "team counts: the reported history equals messages actually posted by a full-history connect" {
+@test "team counts: earlier history equals messages posted by connect --with-history" {
   pair
   bash "$SCRIPTS/send.sh" alpha alice bob outbound >/dev/null
   bash "$SCRIPTS/send.sh" alpha bob alice inbound >/dev/null

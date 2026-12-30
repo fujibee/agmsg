@@ -71,6 +71,8 @@ set -euo pipefail
 # --counts adds message_count and member_count (integer or null) to each JSON
 # row, or two trailing human columns (- for unknown). Messages are local history
 # in both directions, not roster/read/key records or unimported quarantine.
+# Earlier messages stay here on an ordinary approval-page connect; this count
+# is the history that would go to the server with --with-history.
 # Counts are opt-in; the ordinary list starts no additional process or store read.
 #
 # --scope (default: all) — all: every locally known team (this is the
