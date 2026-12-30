@@ -68,7 +68,7 @@ teardown() { teardown_test_env; }
     [ "$status" -eq 1 ]
     [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 1 ]
     grep -Fq "not available under the grokbot terminal" <<<"$output"
-    grep -Fq "the 5-minute routine (agmsg daemon start, then inbox.sh) is what wakes this agent" <<<"$output"
+    grep -Fq "the scheduled routine (agmsg daemon start, then inbox.sh) is what wakes this agent" <<<"$output"
   done
 }
 
@@ -143,7 +143,7 @@ teardown() { teardown_test_env; }
   grep -Fq 'host-setup.sh` in step 5 prints the routine to register' <<<"$s"
   # The routine itself is printed by host-setup.sh.
   local h="$BATS_TEST_DIRNAME/../scripts/host-setup.sh"
-  grep -Fq 'register this as one routine with your own scheduler, every 5 minutes, run by your shell each time' "$h"
+  grep -Fq 'register this as one routine with your own scheduler, every $GROKBOT_ROUTINE_MINUTES minutes, run by your shell each time' "$h"
   grep -Fq 'a saved script can read a message but cannot answer it' "$h"
   grep -Fq 'Check once that it is listed' "$h"
   grep -Fq 'If this host offers no way to register it, say so in one plain line' "$h"

@@ -150,7 +150,7 @@ section_of() {
   grep -Fq 'Claude Code on a claude-code-remote host (Claude Duet): `host-setup.sh` in step 5' "$f"
   if grep -Fq 'claude-code-remote/backup.sh' "$f"; then return 1; fi
   if grep -Fq 'muse-hook.sh install' "$(render_type muse)"; then return 1; fi
-  if grep -Fq 'every 5 minutes, one entry per team' "$(render_type grok-build)"; then return 1; fi
+  if grep -Eq 'every [0-9]+ minutes, one entry per team' "$(render_type grok-build)"; then return 1; fi
 }
 
 @test "always-on: after the first-start steps on a claude-code-remote host, team.sh shows a destination" {
