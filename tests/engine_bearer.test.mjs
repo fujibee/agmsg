@@ -305,3 +305,25 @@ test("health: an expired token is replaced once with the nonce the refusal carri
   });
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("the final try count after a 401 is the total across both halves, not just the fresh-token phase's own count", async () => {
+  let issued = 0;
+  const seen = [];
+  let dir;
+  await withServer((req, body, res, _seen) => {
+    if (req.url === "/v1/token/nonce") return json(res, 200, { nonce: `n${issued}` });
+    if (req.url === "/v1/token") { issued += 1; return json(res, 200, tokenReply(issued)); }
+    seen.push(req.headers.authorization);
+    if (seen.length === 1) { req.socket.destroy(); return; } // connection-level cut, before the 401
+    if (seen.length === 2) return json(res, 401, { error: { code: "token_expired", details: {} } });
+    req.socket.destroy(); // every attempt with the fresh token is cut too, until the budget runs out
+  }, async (origin) => {
+    dir = approved(origin);
+    await adopt(origin, dir, "dev-1", "n0");
+    await assert.rejects(request(config(origin), "/v1/members"), (error) => {
+      assert.equal(error.tries, 3, "1 cut before the 401, plus 2 cuts spent on the fresh-token phase's own budget of 2");
+      return true;
+    });
+  });
+  rmSync(dir, { recursive: true, force: true });
+});

@@ -692,9 +692,20 @@ function causeOf(error) {
 // cause's code, or its message when it has no code, with any address cut out, then the stage this
 // attempt reached and how many tries it took (requestIdentity/sendOnceRetrying), when known -- so a
 // failure on a resident engine says where it got to, not just that it failed. Never a URL, header or body.
+function stageAndTries(error) {
+  return [
+    typeof error?.stage === "string" ? error.stage : "",
+    typeof error?.tries === "number" && error.tries > 0 ? `${error.tries} ${error.tries === 1 ? "try" : "tries"}` : "",
+  ].filter(Boolean).join(", ");
+}
+
 export function failureText(error) {
   // Our own deadline reads as a timeout, not as a network failure: one request has a limit of 15 s.
-  if (error?.name === "TimeoutError") return "a request timed out after 15 s (the limit for one request)";
+  if (error?.name === "TimeoutError") {
+    const message = "a request timed out after 15 s (the limit for one request)";
+    const detail = stageAndTries(error);
+    return detail ? `${message} (${detail})` : message;
+  }
   const message = String(error?.message ?? error);
   if (!/^fetch failed/u.test(message) || !error?.cause) return message;
   const { code, cause } = causeOf(error);
@@ -2441,15 +2452,19 @@ export function requestIdentity(url, init = {}) {
     });
     request.once("finish", () => { sentToWire = true; });
     request.once("socket", (socket) => {
-      if (proxy !== null) {
-        // The tunnel is up (tcpConnected), but TunnelAgent hands this socket back right after
-        // calling tls.connect(), not after it finishes -- the handshake with the real target is
-        // still in flight. A cut during it must still read as "TLS", so wait for secureConnect
-        // here too, exactly as the no-proxy https case does below.
+      if (proxy !== null && target.protocol === "https:") {
+        // A CONNECT tunnel, not a plain forward: by the time TunnelAgent hands this socket back,
+        // the tunnel's own TCP connect and the CONNECT request/response already succeeded -- but
+        // it hands the socket back right after calling tls.connect() against the real target, not
+        // after that handshake finishes. A cut during it must still read as "TLS", so wait for
+        // secureConnect here too, exactly as the no-proxy https case does below.
         tcpConnected = true;
         socket.once("secureConnect", () => { handshakeDone = true; });
         return;
       }
+      // A plain http target through a proxy is a direct forward, not a tunnel: this socket is an
+      // ordinary connection attempt (to the proxy), not yet connected -- a dead proxy must still
+      // read as "never connected", the same as the no-proxy case.
       socket.once("connect", () => { tcpConnected = true; });
       if (target.protocol === "https:") socket.once("secureConnect", () => { handshakeDone = true; });
     });
@@ -2620,7 +2635,14 @@ async function send(config, path, init) {
     const fresh = await bearerFor(config.server_url, { force: true, nonce });
     const spentBeforeThe401 = Math.max(0, (error.tries ?? 1) - 1);
     const remainingBudget = Math.max(1, totalTryBudget - spentBeforeThe401);
-    return sendOnceRetrying(config, path, init, fresh, remainingBudget);
+    try {
+      return await sendOnceRetrying(config, path, init, fresh, remainingBudget);
+    } catch (freshError) {
+      // The final try count is the total across both halves of this send, not just the
+      // fresh-token phase's own count from its own budget of `remainingBudget`.
+      if (typeof freshError.tries === "number") freshError.tries += spentBeforeThe401;
+      throw freshError;
+    }
   }
 }
 
@@ -2665,6 +2687,7 @@ async function sendOnce(config, path, rawInit, authHeaders) {
   try { text = await response.text(); } catch (error) {
     error.retryable = true;
     error.sentBeforeFailure = true; // a response arrived, so the request plainly reached the server
+    error.stage = "answer begun";
     throw error;
   }
   let body;

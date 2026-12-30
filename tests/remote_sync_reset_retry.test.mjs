@@ -296,3 +296,58 @@ test("an unmarked write cut the instant the connection opens, before any byte of
     server.close();
   }
 });
+
+test("an unmarked write through a dead plain-http proxy is never treated as possibly sent, and is retried", async () => {
+  // A plain http target through a proxy is a direct forward, not a CONNECT tunnel: the socket
+  // handed to the request is only an attempted connection to the proxy, same as the no-proxy case.
+  // A refused proxy must read as "never connected", not as "possibly sent".
+  const closedProxyPort = await new Promise((resolve) => {
+    const probe = net.createServer();
+    probe.listen(0, "127.0.0.1", () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
+  });
+  process.env.NODE_USE_ENV_PROXY = "1";
+  process.env.HTTP_PROXY = `http://127.0.0.1:${closedProxyPort}`;
+  try {
+    const config = { server_url: "http://127.0.0.1:1", remote_team_id: "team-1", server_instance_id: "srv-1" };
+    await assert.rejects(request(config, "/v1/messages", { method: "POST", body: "{}", headers: { "content-type": "application/json" } }), (error) => {
+      assert.equal(error.sentBeforeFailure, false, "the proxy itself was never connected, so nothing could have been sent");
+      assert.equal(error.tries, 3, "first try plus two retries, same as any other never-connected write");
+      return true;
+    });
+  } finally {
+    delete process.env.NODE_USE_ENV_PROXY;
+    delete process.env.HTTP_PROXY;
+  }
+});
+
+test("a cut in the middle of the answer body, on every try, names the stage 'answer begun'", async () => {
+  // The headers (and status) arrived -- response.text() is what then throws, on a body cut
+  // partway through. That catch (sendOnce, ~line 2686) must also carry the stage, not just
+  // sentBeforeFailure, or the final printed line drops exactly the part that matters here.
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "content-length": "1000" });
+    res.write("{");
+    setTimeout(() => res.socket.destroy(), 10); // headers are out; the body never finishes
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const config = { server_url: `http://127.0.0.1:${server.address().port}`, remote_team_id: "team-1", server_instance_id: "srv-1" };
+    await assert.rejects(request(config, "/v1/members"), (error) => {
+      assert.equal(error.stage, "answer begun", "headers and a partial body are not 'request sent' or 'connecting'");
+      assert.equal(error.tries, 3, "a GET is retried on every cut, same as any other read");
+      return true;
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test("the 15 s timeout line also names the stage and try count", () => {
+  // requestIdentity attaches stage/tries onto signal.reason (the TimeoutError itself) exactly as
+  // it does for any other error; this is a direct, fast check of failureText's own early return
+  // for that shape, rather than waiting out a real 15 s deadline.
+  const error = Object.assign(new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+    { stage: "connecting", tries: 1 });
+  assert.equal(error.name, "TimeoutError");
+  assert.equal(failureText(error), "a request timed out after 15 s (the limit for one request) (connecting, 1 try)");
+});
