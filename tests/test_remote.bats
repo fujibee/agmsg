@@ -235,13 +235,13 @@ restart_mock_server() {
 
 skip_if_no_age() {
   command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
-    skip "age/age-keygen not installed"
+    agmsg_age_unavailable "age/age-keygen not installed"
 }
 
 # --- doctor ------------------------------------------------------------
 
 @test "remote doctor: passes when age is installed" {
-  command -v age >/dev/null 2>&1 || skip "age not installed"
+  command -v age >/dev/null 2>&1 || agmsg_age_unavailable "age not installed"
   run bash "$SCRIPTS/remote.sh" doctor
   [ "$status" -eq 0 ]
   [[ "$output" == *"age / age-keygen on PATH"* ]]

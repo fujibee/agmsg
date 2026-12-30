@@ -17,6 +17,9 @@ setup() {
 }
 
 teardown() {
+  if [ -f "$TEST_SKILL_DIR/run/install.db" ]; then
+    bash "$SCRIPTS/daemon.sh" stop >/dev/null 2>&1 || true
+  fi
   # Let a stand-in that waits on this file finish, whatever the test did.
   : > "$BATS_TEST_TMPDIR/go" 2>/dev/null || true
   # Only a process whose command line still names what this test started is
@@ -133,11 +136,11 @@ recorded_endpoint() {
 
 
 # These tests drive the real age tool (the fixture seals the key bundle with it,
-# and the client makes keys with it). A machine without it skips them; the CI job
-# that installs age runs them (it picks up every file that calls skip_if_no_age).
+# and the client makes keys with it). A machine without it skips them; the ubuntu CI shards
+# install a pinned age and set AGMSG_REQUIRE_AGE=1, so there a missing age fails them.
 skip_if_no_age() {
   command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
-    skip "age/age-keygen not installed"
+    agmsg_age_unavailable "age/age-keygen not installed"
 }
 
 ESCROW_FEATURES="device-approval,key-escrow"
@@ -859,12 +862,14 @@ path_without_age() {
 
 @test "escrow device key: concurrent first creations end with one key on disk and the same public key for all" {
   skip_if_no_age
-  local i dir="$BATS_TEST_TMPDIR/install"
+  local i pid pids=() dir="$BATS_TEST_TMPDIR/install"
   mkdir -p "$dir"
   for i in 1 2 3 4 5 6 7 8; do
     ( AGMSG_INSTALL_DIR="$dir" node "$SCRIPTS/internal/device-token.mjs" keys > "$BATS_TEST_TMPDIR/r$i" 2>/dev/null ) 3>&- &
+    pids+=("$!")
   done
-  wait
+  # A bare wait also waits for Bats' own per-test timeout watchdog.
+  for pid in "${pids[@]}"; do wait "$pid"; done
   [ "$(cat "$BATS_TEST_TMPDIR"/r? | sort -u | wc -l | tr -d ' ')" = 1 ]
   [ "$(jq -r '.device_recipient' "$BATS_TEST_TMPDIR/r1")" = "$(age-keygen -y "$dir/run/device/age.key")" ]
   [ "$(find "$dir/run/device" -maxdepth 1 -name '*.key' | wc -l | tr -d ' ')" = 2 ]
@@ -1913,12 +1918,237 @@ account_after_rotation() {
     sleep 0.2
   done
   [ "$epoch" = 1 ]
+  if [ "${2:-0}" = 1 ]; then
+    run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+    [ "$status" -eq 0 ]
+  fi
   ids="$(node --input-type=module -e '
     import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
     const a = await jsGenerateIdentity(), d = await jsGenerateIdentity();
     console.log([a.recipient, d.recipient].join(" "));')"
   set -- $ids
-  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":0,\"fail_reads\":$fail_reads}" >/dev/null
+  ACCOUNT_ROTATION_SETUP="{\"account_pub\":\"$1\",\"version\":2,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$2\",\"state\":\"ok\"}],\"covers_less\":0,\"fail_reads\":$fail_reads}"
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$ACCOUNT_ROTATION_SETUP" >/dev/null
+}
+
+start_escrow_daemon() {
+  node "$BATS_TEST_DIRNAME/helpers/seed_daemon_install.mjs" "$TEST_SKILL_DIR"
+  run bash "$SCRIPTS/daemon.sh" start
+  [ "$status" -eq 0 ]
+}
+
+@test "account key: standalone confirmation leaves the same engine running and consumes private markers" {
+  skip_if_no_age
+  export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  # Audit only these two private flags in this fixture's children, never the
+  # child's environment or credentials. All work still uses the real engine.
+  mv "$SCRIPTS/remote-sync.sh" "$SCRIPTS/remote-sync.actual.sh"
+  cat > "$SCRIPTS/remote-sync.sh" <<'SH'
+#!/usr/bin/env bash
+here="$(cd "$(dirname "$0")" && pwd)"
+printf '%s\t%s\t%s\n' "$1" "${AGMSG_ESCROW_ENGINE_CONFIRMATION-unset}" "${AGMSG_UNLOCK_BACKGROUND_CONFIRMATION-unset}" >> "$here/../marker-audit"
+exec bash "$here/remote-sync.actual.sh" "$@"
+SH
+  chmod +x "$SCRIPTS/remote-sync.sh"
+  account_after_rotation 0 1
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 2 ]
+  export AGMSG_SYNC_TRUST_DIR="$TEST_SKILL_DIR/run/pulled-trust"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --sync fetch pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "The team key came from the server's escrow."
+  run bash "$SCRIPTS/remote.sh" sync-mode pulled-team engine
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" sync start pulled-team
+  [ "$status" -eq 0 ]
+  local pid i count logfile="$TEST_SKILL_DIR/run/remote-sync.pulled-team.log"
+  pid="$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")"
+  [ "$pid" -gt 1 ]
+  for i in $(seq 1 45); do
+    sleep 1
+    count="$(grep -c '"event":"engine.start"' "$logfile")"
+    if [ "$count" -ne 1 ] || [ "$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")" != "$pid" ]; then
+      cat "$logfile" >&3
+      return 1
+    fi
+  done
+  grep -q '"event":"escrow.sync".*"status":0' "$logfile"
+  grep -q '^run' "$TEST_SKILL_DIR/marker-audit"
+  awk -F '\t' '$2 != "unset" || $3 != "unset" { bad=1 } END { exit bad }' "$TEST_SKILL_DIR/marker-audit"
+  # Exercise the existing user-unit status road with the real engine's PID;
+  # this fixture does not install or start a systemd service.
+  cat > "$TEST_SKILL_DIR/fake-systemctl" <<'SH'
+#!/usr/bin/env bash
+root="${0%/*}"
+printf '%s\n' "$*" >> "$root/systemctl-audit"
+printf 'LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=%s\n' "$(cat "$root/run/remote-sync.pulled-team.pid")"
+SH
+  chmod +x "$TEST_SKILL_DIR/fake-systemctl"
+  run env AGMSG_SYSTEMCTL="$TEST_SKILL_DIR/fake-systemctl" AGMSG_ESCROW_ENGINE_CONFIRMATION=1 \
+    bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
+  [ "$status" -eq 0 ]
+  grep -q -- '--user show agmsg-remote-sync-pulled-team.service' "$TEST_SKILL_DIR/systemctl-audit"
+  [ "$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")" = "$pid" ]
+  [ "$(grep -c '"event":"engine.start"' "$logfile")" = 1 ]
+  # A person's command still replaces this healthy standalone engine once.
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.pid")" != "$pid" ]
+  sleep 12
+  [ "$(grep -c '"event":"engine.start"' "$logfile")" = 2 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$output" = '{"engines":1,"escrow":0}' ]
+}
+
+@test "account key: user imports wake waiting, running and stopped engines under real agmsgd" {
+  skip_if_no_age
+  export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  account_after_rotation 0 1
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$(printf '%s' "$ACCOUNT_ROTATION_SETUP" | jq '.bundle_fail=true | .bundle_fail_after=0')" >/dev/null
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "local but locked"
+  start_escrow_daemon
+  local view="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json" pid before
+  wait_for_file_contains "$view" '"state":"awaiting_unlock"'
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$ACCOUNT_ROTATION_SETUP" >/dev/null
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  wait_for_file_contains "$view" '"state":"running"'
+  pid="$(jq -r '.pid' "$view")"
+  sleep 12
+  [ "$(jq -r '.pid' "$view")" = "$pid" ]
+  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 2 ]
+  # A previous import could have stored its key and died before asking for a
+  # restart, leaving an engine with old in-memory keys. A person's equal import
+  # must still replace a live engine rather than silently trusting its PID.
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  local live_replacement=""
+  for i in $(seq 1 100); do
+    live_replacement="$(jq -r '.pid // empty' "$view")"
+    if [ -n "$live_replacement" ] && [ "$live_replacement" != "$pid" ]; then break; fi
+    sleep 0.2
+  done
+  [ -n "$live_replacement" ]
+  [ "$live_replacement" != "$pid" ]
+  sleep 12
+  [ "$(jq -r '.pid' "$view")" = "$live_replacement" ]
+  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 3 ]
+  pid="$live_replacement"
+  # The same command also wakes a stopped keyed team.
+  run bash "$SCRIPTS/remote.sh" sync stop pulled-team
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  wait_for_file_contains "$view" '"state":"running"'
+  before="$(jq -r '.pid' "$view")"
+  [ "$before" != "$pid" ]
+  sleep 12
+  [ "$(jq -r '.pid' "$view")" = "$before" ]
+  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 4 ]
+}
+
+prepare_confirming_peer() {
+  skip_if_no_age
+  export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  account_after_rotation 0 1
+  run bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 2 ]
+  # These local aliases stand in for separate computers. Their retained trust
+  # checkpoints must be separate too, or advancing the source looks like a
+  # rollback on the receiving alias before it has imported the new bundle.
+  CONFIRM_SOURCE_TRUST="${AGMSG_SYNC_TRUST_DIR:-$TEST_SKILL_DIR/run/remote-trust}"
+  export AGMSG_SYNC_TRUST_DIR="$TEST_SKILL_DIR/run/pulled-trust"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -eq 0 ]
+  has "$output" "The team key came from the server's escrow."
+  mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
+  : > "$TEST_SKILL_DIR/run/sync-supervisor/testteam.hold"
+  start_escrow_daemon
+  CONFIRM_VIEW="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json"
+  local view="$CONFIRM_VIEW" pid
+  wait_for_file_contains "$view" '"state":"running"'
+  pid="$(jq -r '.pid' "$view")"
+  CONFIRM_PID="$pid"
+  [ "$pid" -gt 1 ]
+  wait_for_file_contains "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" '"event":"escrow.sync".*"status":0'
+}
+
+@test "account key: a real agmsgd keeps the same engine after a two-epoch pull and repeated own-bundle refreshes" {
+  prepare_confirming_peer
+  local view="$CONFIRM_VIEW" pid="$CONFIRM_PID" i starts
+  # Several real engine and supervisor cycles fit below the CI deadline. Fail as
+  # soon as a replacement is observed; a repeating import must never order it.
+  for i in $(seq 1 45); do
+    sleep 1
+    starts="$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" || true)"
+    if [ "$starts" -ne 1 ] || [ "$(jq -r '.pid' "$view")" != "$pid" ]; then
+      cat "$TEST_SKILL_DIR/run/agmsgd.log" >&3
+      cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" >&3
+      return 1
+    fi
+  done
+  grep -q '"event":"escrow.sync".*"status":0' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log"
+  run env AGMSG_ESCROW_ENGINE_CONFIRMATION=1 bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
+  [ "$status" -eq 0 ]
+  sleep 6
+  [ "$(jq -r '.pid' "$view")" = "$pid" ]
+  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 1 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"engines":1,"escrow":0}' ]
+
+  run bash "$SCRIPTS/daemon.sh" stop
+  [ "$status" -eq 0 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$output" = '{"engines":0,"escrow":0}' ]
+}
+
+@test "account key: a new epoch replaces the real agmsgd engine once and subsequent confirmations leave it running" {
+  prepare_confirming_peer
+  local view="$CONFIRM_VIEW" pid="$CONFIRM_PID" source_trust="$CONFIRM_SOURCE_TRUST" i
+  # Publish one more real epoch using the fixture's readable-key form, then
+  # restore its account key. The running peer must wake ONCE for that change.
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$(printf '%s' "$ACCOUNT_ROTATION_SETUP" | jq '.read="absent"')" >/dev/null
+  run env AGMSG_SYNC_TRUST_DIR="$source_trust" bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  AGMSG_SYNC_TRUST_DIR="$source_trust" push_once
+  run env AGMSG_SYNC_TRUST_DIR="$source_trust" bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" = 3 ]
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$ACCOUNT_ROTATION_SETUP" >/dev/null
+  run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
+  [ "$status" -eq 0 ]
+  local replacement=""
+  for i in $(seq 1 150); do
+    replacement="$(jq -r '.pid // empty' "$view")"
+    if [ -n "$replacement" ] && [ "$replacement" != "$pid" ]; then break; fi
+    sleep 0.2
+  done
+  if [ -z "$replacement" ] || [ "$replacement" = "$pid" ]; then
+    cat "$TEST_SKILL_DIR/run/agmsgd.log" >&3
+    cat "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" >&3
+  fi
+  [ -n "$replacement" ]
+  [ "$replacement" != "$pid" ]
+  for i in $(seq 1 45); do
+    sleep 1
+    [ "$(jq -r '.pid' "$view")" = "$replacement" ]
+    [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 2 ]
+  done
+  run env AGMSG_ESCROW_ENGINE_CONFIRMATION=1 bash "$SCRIPTS/remote.sh" escrow-sync pulled-team
+  [ "$status" -eq 0 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$output" = '{"engines":1,"escrow":0}' ]
+  run bash "$SCRIPTS/daemon.sh" stop
+  [ "$status" -eq 0 ]
+  run node "$BATS_TEST_DIRNAME/helpers/escrow_process_counts.mjs" "$TEST_SKILL_DIR" pulled-team
+  [ "$output" = '{"engines":0,"escrow":0}' ]
 }
 
 @test "account key: a rotation whose first account-key read fails sends nothing, and the next run fetches its bundle, then registers v2" {

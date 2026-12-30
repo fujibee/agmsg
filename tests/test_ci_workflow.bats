@@ -15,30 +15,28 @@
   [ "$status" -eq 0 ]
 }
 
-@test "age-v1 CI exercises every age-gated test with pinned tools" {
+@test "age-v1 CI runs every age-gated test in the ubuntu shards with a pinned, digest-checked age" {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
 
   run grep -F 'filippo.io/age/cmd/age-keygen@v1.3.1' "$workflow"
   [ "$status" -eq 0 ]
   run grep -F 'echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"' "$workflow"
   [ "$status" -eq 0 ]
-  run grep -F 'command -v age >/dev/null' "$workflow"
+  # The age-gated tests run in the ubuntu shards, each with its file. What has
+  # to hold is that those shards install the same pinned release, check its
+  # digest, and FAIL rather than skip when it is missing: a skip in a shard
+  # for want of the binary is how 30 tests once ran nowhere. The contract job
+  # no longer runs them a second time.
+  run grep -F 'AGMSG_REQUIRE_AGE: ${{ matrix.os == '"'"'ubuntu-latest'"'"' && '"'"'1'"'"' || '"'"''"'"' }}' "$workflow"
   [ "$status" -eq 0 ]
-  run grep -F 'command -v age-keygen >/dev/null' "$workflow"
+  run grep -F 'Install pinned age (Linux)' "$workflow"
   [ "$status" -eq 0 ]
-
-  # This used to pin a single filtered invocation, which pinned the hole in
-  # place: 31 tests gate on age, the shards skip them for want of the binary,
-  # and naming one file's worth here left 30 running nowhere -- five of them
-  # red. What has to hold is that the set is DISCOVERED, so a new age-gated
-  # file cannot land outside every job.
-  run grep -F "grep -rl 'skip_if_no_age' tests/*.bats" "$workflow"
+  run grep -F 'AGE_SHA256: bdc69c09cbdd6cf8b1f333d372a1f58247b3a33146406333e30c0f26e8f51377' "$workflow"
   [ "$status" -eq 0 ]
-  run grep -F 'bats --print-output-on-failure $files' "$workflow"
+  run grep -F 'sha256sum -c' "$workflow"
   [ "$status" -eq 0 ]
-  # ...and that finding nothing is a failure rather than a quiet pass.
-  run grep -F 'no age-gated test files found' "$workflow"
-  [ "$status" -eq 0 ]
+  run grep -F 'Run every age-gated test' "$workflow"
+  [ "$status" -ne 0 ]
 }
 
 @test "CI: a docs-only skip and a passing suite are not the same green (#798)" {
