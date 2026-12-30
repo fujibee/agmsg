@@ -1725,72 +1725,26 @@ storage_sync_reconcile_push() {
   # subshells inherit `yes` and collapses that to 1.
   _sqlite_sync_require_jq_binary || { _sqlite_sync_why; return 13; }
   _sqlite_sync_schema "$team" || return $?
-  local generation db tl line values="" type pos wire seq disposition jq_ok count=0
+  local generation db tl values="" count=0 parsed
   generation=$(_sqlite_sync_generation "$team"); db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    # One `jq` per line, not one per field -- the same read `storage_sync_apply_pull`
-    # already does (#780), for the same reason. Five field reads plus a `grep` cost
-    # six forks per acknowledgement, and a fork is 6.3 ms on the machine this was
-    # measured on, which is nearly all of the 37.8 ms an acknowledgement took.
-    #
-    # `-s` with a length check, because one LINE is not one JSON value to jq: two
-    # values on a line would otherwise each emit a full set of assignments and the
-    # second would overwrite the first, `jq_ok` included, so a page could hide
-    # anything in the tail of a line (#780).
-    #
-    # `tostring` before `@sh` on every field, which is not decoration. `@sh`
-    # emits one quoted word per element of an ARRAY, and a line carrying several
-    # words is not an assignment to the shell -- it is an assignment PREFIXED TO
-    # A COMMAND. Three things follow at once: the field is not assigned, so the
-    # variable keeps the PREVIOUS line's value, and `$pos` is interpolated into
-    # SQL below; `jq_ok` is on a later line and is still reached, so the line is
-    # ACCEPTED; and the shell resolves and runs a word taken from the input.
-    # This input arrives from the sync server, so all three are server-chosen.
-    #
-    # `tostring` makes an array or object arrive as a single quoted value
-    # carrying its JSON text, which the whitelist below refuses, and leaves
-    # strings and numbers exactly as they were.
-    #
-    # `@sh` is jq's shell-quoting filter, so every value arrives verbatim through
-    # `eval` with nothing for this side to get wrong. `jq_ok` is emitted LAST: a
-    # line jq cannot parse produces no assignments at all, so the sentinel stays 0
-    # and this fails closed rather than proceeding on stale values from the
-    # previous iteration.
-    jq_ok=0
-    eval "$(printf '%s\n' "$line" | _sqlite_sync_jq -r -s '
-      if length != 1 then error("one JSON value per line") else .[0] end
-      | "type=\(.type // "" | tostring | @sh)",
-      "pos=\(.local_position // "" | tostring | @sh)",
-      "wire=\(.id // "" | tostring | @sh)",
-      "seq=\(.server_seq // "" | tostring | @sh)",
-      "disposition=\(.disposition // "" | tostring | @sh)",
-      "jq_ok=1"' 2>/dev/null)"
-    [ "$jq_ok" = 1 ] || { _sqlite_sync_why; return 13; }
-    [ "$type" = sync_push_ack ] || { _sqlite_sync_why; return 13; }
-    # $pos and $seq are interpolated into SQL below, so these stay whitelists.
-    # A local position may be negative (projected legacy history sits under the
-    # live space); a server sequence is assigned by the server and never is.
-    case "$pos" in
-      '' | '-') _sqlite_sync_why; return 13 ;;
-      -*) case "${pos#-}" in
-            '' | *[!0-9]*) _sqlite_sync_why; return 13 ;;
-          esac ;;
-      *[!0-9]*) _sqlite_sync_why; return 13 ;;
-    esac
-    case "$seq" in
-      '' | *[!0-9]*) _sqlite_sync_why; return 13 ;;
-    esac
-    case "$disposition" in stored|duplicate) ;; *) _sqlite_sync_why; return 13 ;; esac
-    # The sixth fork, removed. `case` is a builtin and these two patterns are
-    # exactly `^[0-9a-f-]{36}$`: a length of 36, and not one character outside
-    # the class. Kept as a whitelist because `$wire` is interpolated into SQL.
-    # (`storage_sync_apply_pull` still greps, but its pattern is the strict
-    # UUIDv4 shape, which does not reduce to a glob this cleanly.)
-    case "${#wire}" in 36) ;; *) _sqlite_sync_why; return 13 ;; esac
-    case "$wire" in *[!0-9a-f-]*) _sqlite_sync_why; return 13 ;; esac
-    values="${values}${values:+,}($pos,'$wire','$seq')"; count=$((count + 1))
-  done
+  # The whole answer is read and checked in ONE jq pass, not by a jq and a subshell for every line (a full
+  # catch-up push carries a thousand acknowledgements). Each non-blank line must be ONE JSON value (a line
+  # with two, or with only spaces, is refused, #780): a sync_push_ack whose local_position is a decimal (it
+  # may be negative: projected legacy history sits under the live space), whose id is 36 characters of
+  # [0-9a-f-], whose server_seq is a decimal and whose disposition is stored or duplicate. These values are
+  # interpolated into SQL below, so these stay whitelists. `tostring` first: an array or object arrives as
+  # its JSON text and fails the whitelist. Anything else ends the apply with 13 and nothing written. What
+  # comes out is "<count><TAB><values>" with values as the SQL tuples, already checked.
+  parsed=$(_sqlite_sync_jq -R -n -r '
+    def s($v): ($v // "") | tostring;
+    [inputs | select(. != "") | fromjson
+      | if type != "object" or .type != "sync_push_ack" then error("refused") else . end
+      | s(.local_position) as $pos | s(.id) as $wire | s(.server_seq) as $seq | s(.disposition) as $d
+      | if ($pos | test("^-?[0-9]+\\z")) and ($seq | test("^[0-9]+\\z")) and ($d == "stored" or $d == "duplicate")
+           and ($wire | test("^[0-9a-f-]{36}\\z"))
+        then "(\($pos),\u0027\($wire)\u0027,\u0027\($seq)\u0027)" else error("refused") end]
+    | "\(length)\t\(join(","))"') || { _sqlite_sync_why; return 13; }
+  IFS=$'\t' read -r count values <<< "$parsed"
   [ "$count" -gt 0 ] || { _sqlite_sync_why; return 13; }
 
   # Stdin, for the same reason as the pull outcomes (#882): `$values` gains an
@@ -3207,37 +3161,56 @@ storage_sync_apply_read_state() {
   # subshells inherit `yes` and collapses that to 1.
   _sqlite_sync_require_jq_binary || { _sqlite_sync_why; return 13; }
   _sqlite_sync_schema "$team" || return $?
-  local generation db tl sql_file line type floor="" current="" member seq wire
+  local generation db tl sql_file parsed kind a b floor="" current="" member seq wire
   generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
   db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  # The whole answer is read and checked in ONE jq pass, not by a few programs per line (three jq and two grep
+  # for each exact line cost about 30 ms a line, so a page of 1000 lines took 30 s before SQLite was opened).
+  # Each line must be one JSON object of a known type; one snapshot comes before every other line; floor and
+  # current are decimal strings (the floor not above current, current within int64); a member is a v7 uuid and
+  # a wire id a v4 uuid; a frontier seq is a decimal string not above current. A blank line is skipped, a
+  # line with only spaces is not. Anything else ends the whole apply with 13 and nothing written. What comes
+  # out is one line per record (kind, then its two fields, tab separated), already checked, so the loop below
+  # starts no program at all.
+  parsed=$(_sqlite_sync_jq -R -n -r '
+    def norm: sub("^0+(?=.)"; "");
+    def le($a; $b): ($a | norm) as $x | ($b | norm) as $y
+      | (($x | length) < ($y | length)) or ((($x | length) == ($y | length)) and ($x <= $y));
+    def dec: (if type == "number" then tostring else . end)
+      | if type == "string" and test("^[0-9]+\\z") then . else error("refused") end;
+    def uuid($v): if type == "string"
+        and test("^[0-9a-f]{8}-[0-9a-f]{4}-" + $v + "[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\z")
+      then . else error("refused") end;
+    foreach (inputs | select(. != "") | fromjson) as $r ({snap: null, out: null};
+      .out = null
+      | if ($r | type) != "object" then error("refused")
+        elif $r.type == "sync_read_snapshot" then
+          if .snap != null then error("refused")
+          else ($r.min_available_seq | dec) as $f | ($r.current_seq | dec) as $c
+            | if le($f; $c) and le($c; "9223372036854775807")
+              then .snap = $c | .out = "S\t\($f)\t\($c)" else error("refused") end
+          end
+        elif $r.type == "sync_read_frontier" then
+          if .snap == null then error("refused")
+          else ($r.member_id | uuid("7")) as $m | ($r.server_seq | dec) as $q
+            | if le($q; .snap) then .out = "F\t\($m)\t\($q)" else error("refused") end
+          end
+        elif $r.type == "sync_read_exact" then
+          if .snap == null then error("refused")
+          else .out = "E\t\($r.member_id | uuid("7"))\t\($r.wire_id | uuid("4"))" end
+        else error("refused") end;
+      .out)') || { _sqlite_sync_why; return 13; }
   sql_file=$(mktemp "${TMPDIR:-/tmp}/agmsg-read-sync-sql.XXXXXX") || { _sqlite_sync_why; return 13; }
   _AGMSG_READ_SYNC_SQL_FILE="$sql_file"
   trap 'case "${_AGMSG_READ_SYNC_SQL_FILE:-}" in "${TMPDIR:-/tmp}"/agmsg-read-sync-sql.*) rm -f "$_AGMSG_READ_SYNC_SQL_FILE" ;; esac' EXIT INT TERM HUP
   printf '%s\n' 'BEGIN IMMEDIATE; CREATE TEMP TABLE sync_read_assert(ok INTEGER CHECK(ok=1));' > "$sql_file"
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    type=$(printf '%s\n' "$line" | _sqlite_sync_jq -r '.type // empty')
-    case "$type" in
-      sync_read_snapshot)
-        [ -z "$floor" ] || { rm -f "$sql_file"; _sqlite_sync_why; return 13; }
-        floor=$(printf '%s\n' "$line" | _sqlite_sync_jq -r '.min_available_seq // empty')
-        current=$(printf '%s\n' "$line" | _sqlite_sync_jq -r '.current_seq // empty')
-        case "$floor:$current" in *[!0-9:]*) rm -f "$sql_file"; _sqlite_sync_why; return 13 ;; esac
-        _sqlite_sync_decimal_le "$floor" "$current" &&
-          _sqlite_sync_decimal_le "$current" 9223372036854775807 || {
-            rm -f "$sql_file"; _sqlite_sync_why; return 13;
-          }
-        ;;
-      sync_read_frontier)
-        [ -n "$current" ] || { rm -f "$sql_file"; _sqlite_sync_why; return 13; }
-        member=$(printf '%s\n' "$line" | _sqlite_sync_jq -r '.member_id // empty')
-        seq=$(printf '%s\n' "$line" | _sqlite_sync_jq -r '.server_seq // empty')
-        case "$seq" in ''|*[!0-9]*) rm -f "$sql_file"; _sqlite_sync_why; return 13 ;; esac
-        printf '%s\n' "$member" | grep -Eq \
-          '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' \
-          || { rm -f "$sql_file"; _sqlite_sync_why; return 13; }
-        _sqlite_sync_decimal_le "$seq" "$current" || { rm -f "$sql_file"; _sqlite_sync_why; return 13; }
-        printf "%s\n" "INSERT INTO sync_read_assert SELECT CASE WHEN EXISTS(
+  {
+    while IFS=$'\t' read -r kind a b; do
+      case "$kind" in
+        S) floor="$a"; current="$b" ;;
+        F)
+          member="$a"; seq="$b"
+          printf "%s\n" "INSERT INTO sync_read_assert SELECT CASE WHEN EXISTS(
           SELECT 1 FROM sync_read_members WHERE local_team='$tl'
             AND server_instance_id='$server' AND remote_team_id='$remote'
             AND protocol_version=$protocol AND driver_generation='$generation'
@@ -3249,19 +3222,11 @@ storage_sync_apply_read_state() {
             AND member_id='$member' AND active=1 AND CAST(remote_server_seq AS INTEGER)<$seq;
         -- A base that really moved changes what the frontier step starts from: it can only rise.
         INSERT INTO sync_read_dirty(local_team,n,n_low) SELECT '$tl',1,0 WHERE changes()>0
-          ON CONFLICT(local_team) DO UPDATE SET n=n+1;" >> "$sql_file"
-        ;;
-      sync_read_exact)
-        [ -n "$current" ] || { rm -f "$sql_file"; _sqlite_sync_why; return 13; }
-        member=$(printf '%s\n' "$line" | _sqlite_sync_jq -r '.member_id // empty')
-        wire=$(printf '%s\n' "$line" | _sqlite_sync_jq -r '.wire_id // empty')
-        printf '%s\n' "$member" | grep -Eq \
-          '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' \
-          || { rm -f "$sql_file"; _sqlite_sync_why; return 13; }
-        printf '%s\n' "$wire" | grep -Eq \
-          '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' \
-          || { rm -f "$sql_file"; _sqlite_sync_why; return 13; }
-        printf "%s\n" "INSERT INTO sync_read_assert SELECT CASE WHEN EXISTS(
+          ON CONFLICT(local_team) DO UPDATE SET n=n+1;"
+          ;;
+        E)
+          member="$a"; wire="$b"
+          printf "%s\n" "INSERT INTO sync_read_assert SELECT CASE WHEN EXISTS(
           SELECT 1 FROM sync_read_members WHERE local_team='$tl'
             AND server_instance_id='$server' AND remote_team_id='$remote'
             AND protocol_version=$protocol AND driver_generation='$generation'
@@ -3273,11 +3238,11 @@ storage_sync_apply_read_state() {
            WHERE EXISTS(SELECT 1 FROM sync_read_members rm WHERE rm.local_team='$tl'
              AND rm.server_instance_id='$server' AND rm.remote_team_id='$remote'
              AND rm.protocol_version=$protocol AND rm.driver_generation='$generation'
-             AND rm.member_id='$member' AND rm.active=1);" >> "$sql_file"
-        ;;
-      *) rm -f "$sql_file"; _sqlite_sync_why; return 13 ;;
-    esac
-  done
+             AND rm.member_id='$member' AND rm.active=1);"
+          ;;
+      esac
+    done <<< "$parsed"
+  } >> "$sql_file"
   [ -n "$floor" ] && [ -n "$current" ] || { rm -f "$sql_file"; _sqlite_sync_why; return 13; }
   printf "%s\n" "
     UPDATE sync_read_members SET
