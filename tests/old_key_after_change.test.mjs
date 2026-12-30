@@ -690,3 +690,58 @@ test("catch-up: nothing owed costs one look and no reprocess", async () => {
   assert.equal(result.ok, true);
   assert.equal(reprocessed, 0);
 });
+
+test("catch-up not finished: the cycle goes on reading and posts nothing, then posts when the catch-up has finished", async () => {
+  const { config } = await twoEpochs({ inForce: true });
+  let storeCursor = "0";
+  let catchUpOk = false;
+  const calls = [];
+  const savedRoot = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = await mkdtemp(join(tmpdir(), "agmsg-old-key-root-"));
+  const wire = "550e8400-e29b-41d4-a716-446655440001";
+  const runCycle = async () => {
+    await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+      healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+      requestCall: async (_config, path, init) => {
+        if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "9", boundary: "10" });
+        if (path === "/v1/messages" && init?.method === "POST") {
+          calls.push("POST");
+          const body = JSON.parse(init.body);
+          return { acks: body.messages.map((message) => ({ id: message.id, server_seq: "10", disposition: "stored" })) };
+        }
+        if (path.startsWith("/v1/messages?after=")) { calls.push("GET"); return { messages: [], next_after: "0", has_more: false }; }
+        throw new Error(`unexpected request ${path}`);
+      },
+      driverCall: async (operation, _config, input) => {
+        if (operation === "reprocess") return EMPTY_REPROCESS;
+        // This computer's cursor is 0; the server says it is at 9.
+        // Like the real drivers: told the server's sequence, a store behind it seals nothing.
+        if (operation === "prepare") {
+          const behind = input[0].server_current_seq !== undefined && BigInt(storeCursor) < BigInt(input[0].server_current_seq);
+          return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: storeCursor, behind },
+            ...(behind ? [] : [{ type: "sync_push_candidate", local_position: "1", id: wire,
+              envelope: { v: 1, cipher: "age-v1", key_id: input[0].key_id, blob: "e30=" } }])];
+        }
+        if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
+        if (operation === "apply") { storeCursor = "9"; return [{ type: "sync_apply_result", transport_cursor: "9", corrupt_count: 0 }]; }
+        throw new Error(`unexpected driver op ${operation}`);
+      },
+      rosterDriverCall: async () => [],
+      evaluateCall: async () => ({ status: "imported" }),
+      activateKeyRotationsCall: async () => {},
+      catchUpStoredRowsCall: async () => ({ ok: catchUpOk }),
+      logApplyCall: async () => {},
+      eventCall: async () => {},
+      readStateCycleCall: async () => {},
+    });
+  };
+  await runCycle();
+  assert.equal(calls.includes("POST"), false, "posted while the catch-up was not finished");
+  assert.ok(calls.includes("GET"), "reading stopped too");
+  catchUpOk = true;
+  storeCursor = "0";
+  await runCycle();
+  if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+  else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
+  assert.ok(calls.includes("POST"), "the cycle posted nothing after the catch-up finished");
+});
