@@ -7911,10 +7911,14 @@ export async function withTeamConfigLock(team, fn) {
   // Ownership is the marker (same as registry-lock.sh): created exclusively
   // with the record written into it, then read back. Only a process whose own
   // token is in it owns the lock.
+  const markerIsOurs = () => {
+    try { return Boolean(token) && /^token (.+)$/m.exec(readFileSync(ownerPath, "utf8"))?.[1] === token; }
+    catch { return false; }
+  };
   const claimOwner = () => {
     try {
       writeFileSync(ownerPath, record, { flag: "wx", mode: 0o600 });
-      return /^token (.+)$/m.exec(readFileSync(ownerPath, "utf8"))?.[1] === token;
+      return markerIsOurs();
     } catch { return false; }
   };
   for (let attempt = 0; ; attempt += 1) {
@@ -7926,6 +7930,7 @@ export async function withTeamConfigLock(team, fn) {
     catch (error) {
       if (error?.code !== "EEXIST") throw error;
     }
+    if (markerIsOurs()) break;
     // A lock nobody holds is TAKEN OVER here the same way the shell side does
     // it: ONE judgement (scripts/lib/registry-lock.sh), asked through a helper,
     // only after a second of waiting and then once a second, so the free path
@@ -7937,8 +7942,10 @@ export async function withTeamConfigLock(team, fn) {
         process.stderr.write(`agmsg: broke a registry lock at ${lockDir} that nobody holds (took it over): ${String(judged.stdout).trim()}\n`);
         break;
       }
+      if (markerIsOurs()) break;
     }
     if (attempt >= 1000) {
+      if (markerIsOurs()) break;
       throw new Error(`timed out acquiring the team registry lock at ${lockDir}; ` +
         "if no agmsg command is running against this team, remove that directory and re-run");
     }
