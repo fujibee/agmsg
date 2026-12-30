@@ -432,7 +432,7 @@ function retryAtOf(f, now) {
 // side effect either way: the caller decides whether and when a device id
 // becomes this install's device_id for the audience. Shared by tokenFor
 // (the device id already on file) and resume (a candidate not yet committed).
-async function exchangeToken(audience, installDir, deviceId, opts = {}) {
+async function exchangeToken(audience, installDir, deviceId, opts = {}, readOnly = false) {
   const fetchImpl = opts.fetch ?? globalThis.fetch;
   const now = opts.now ?? Date.now;
   const p = paths(installDir);
@@ -443,7 +443,7 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}) {
       // A refusal of the device itself (revoked, replaced, expired) can come here,
       // before the exchange: record it the same way so status names it.
       const f = failure(res, "bad_response");
-      if (!opts.readOnly && f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+      if (!readOnly && f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
       return f;
     }
     nonce = res.json.nonce;
@@ -452,17 +452,20 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}) {
   const res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
   if (res.status !== 200 || typeof res.json?.access_token !== "string") {
     const f = failure(res, "bad_response");
-    if (!opts.readOnly && f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+    if (!readOnly && f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
     return f;
   }
   const parsed = typeof res.json.expires_at === "string" ? Date.parse(res.json.expires_at) : NaN;
   const expiresAt = Number.isFinite(parsed) ? parsed : now() + (Number(res.json.expires_in) || 0) * 1000;
-  if (!opts.readOnly) {
+  if (!readOnly) {
     writeAtomic(p.tokenFor(audience), JSON.stringify({
       device_id: deviceId, access_token: res.json.access_token, expires_at: expiresAt,
     }));
     recordRefusal(p, audience, "ok");
   }
+  // This private probe result stays in memory inside the account check. Public
+  // tokenFor/adopt callers retain their file-only result and never receive it.
+  if (readOnly) return { status: "ok", expires_at: expiresAt, accessToken: res.json.access_token };
   return { status: "ok", expires_at: expiresAt, file: p.tokenFor(audience) };
 }
 
@@ -570,58 +573,71 @@ function accountService(endpoint, installDir, opts) {
   if (!protects) return { protected: false, uncertain: hasHeld && damaged, readOnly: bindings.length > 0 };
   const api = normalize(opts.apiOrigin) ?? bindings.find((b) => b.data === origin && b.api !== b.data)?.api
     ?? pairs.find(([, data]) => data === origin)?.[0] ?? origin;
-  return { protected: true, readOnly: true, held, bindings, service, closeService, normalize, api };
+  return { protected: true, readOnly: true, held, bindings, pairs, service, api };
 }
 
-// An install has one device per audience, not one per team. A protected check
-// reads the existing keys and compares live rows before any local write.
-async function checkAccountAdoption(endpoint, installDir, candidateId, opts, knownRows = null) {
+async function listDevicesForAccount(api, token, fetchImpl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(`${api}/v1/devices`, {
+      headers: { authorization: `Bearer ${token}`, "agmsg-protocol-version": "1" },
+      signal: controller.signal, redirect: "error",
+    });
+    let json = null;
+    try { json = await response.json(); } catch { /* malformed response */ }
+    return { status: response.status, json };
+  } catch { return { status: 0, json: null }; }
+  finally { clearTimeout(timer); }
+}
+
+// The old device's authenticated org-wide list includes proven AND unproven
+// machines, including an approved candidate that has not bought a token yet.
+async function checkAccountAdoption(endpoint, installDir, candidateId, opts) {
+  const heldHere = readMeta(paths(installDir)).devices?.[audienceOf(endpoint)];
+  if (candidateId && heldHere === candidateId) return null;
   const context = accountService(endpoint, installDir, opts);
   if (context.uncertain) return accountCheckUnavailable();
   if (!context.protected) return null;
-  const { held, service, closeService, normalize, api } = context;
+  const { held, service, bindings, pairs, api } = context;
   const fetchImpl = opts.fetch ?? globalThis.fetch;
-  let answer = knownRows ? { status: "ok", devices: knownRows } : null;
-  if (!answer) {
-    const features = await serverFeatures(api, fetchImpl);
-    if (!Array.isArray(features)) return accountCheckUnavailable();
-    // The cloud gateway advertises machine-anchor, but serves no resume route.
-    // A legacy binding can retain its sync device without remembering the API.
-    // Do not mistake that state for the OSS server, which has neither feature.
-    if (!features.includes("device-resume")) {
-      if (features.includes("machine-anchor")) return accountCheckUnavailable();
-      return null;
-    }
-    try { answer = await resumeDevices(api, installDir, { ...opts, readOnly: true }); }
-    catch { return accountCheckUnavailable(); }
-  }
-  if (answer.status === "not_found") answer = { status: "ok", devices: [] };
-  if (answer.status !== "ok") return accountCheckUnavailable();
-  const candidate = answer.devices.find((row) => row.device_id === candidateId);
-  const candidateData = normalize(candidate?.data_origin);
-  if (candidateData) service.add(candidateData);
-  closeService();
-  const oldIds = new Set([...service].map((address) => held[address]).filter(Boolean));
-  const liveOld = answer.devices.filter((row) => oldIds.has(row.device_id));
-  // Resume lists this key set only. Absence could also mean a changed key file,
-  // so confirm each absent old device's explicit retirement without caching a
-  // token or refusal. A live device or an unclear answer cannot be overwritten.
-  for (const [address, id] of Object.entries(held)) {
-    if (!service.has(address)) continue;
-    if (liveOld.some((row) => row.device_id === id)) continue;
-    let checked = await exchangeToken(address, installDir, id, { ...opts, nonce: null, readOnly: true });
+  const features = await serverFeatures(api, fetchImpl);
+  if (!Array.isArray(features)) return accountCheckUnavailable();
+  if (!features.includes("machine-anchor")) return null;
+  const dataOrigins = new Set(bindings.map((b) => b.data));
+  const entries = Object.entries(held).filter(([address, id]) => service.has(address) && id)
+    .sort(([a], [b]) => Number(dataOrigins.has(b)) - Number(dataOrigins.has(a)));
+  const seen = new Set();
+  for (const [address, id] of entries) {
+    if (id === candidateId || seen.has(id)) continue;
+    seen.add(id);
+    const tokenOrigin = bindings.find((b) => b.api === address)?.data
+      ?? pairs.find(([api]) => api === address)?.[1] ?? address;
+    let checked = await exchangeToken(tokenOrigin, installDir, id, { ...opts, nonce: null }, true);
     if (checked.status === "unauthenticated") {
-      // A missing row or changed key is also unusable, but confirm it with a
-      // second freshly issued nonce rather than trusting one failed exchange.
-      checked = await exchangeToken(address, installDir, id, { ...opts, nonce: null, readOnly: true });
+      checked = await exchangeToken(tokenOrigin, installDir, id, { ...opts, nonce: null }, true);
       if (checked.status === "unauthenticated") continue;
     }
-    if (!["device_revoked", "device_expired", "device_replaced"].includes(checked.status)) return accountCheckUnavailable();
-  }
-  if (!liveOld.length) return null;
-  if (!candidate) return accountCheckUnavailable();
-  if (liveOld.some((row) => row.org_id !== candidate.org_id)) {
-    return { status: "account_mismatch", unchanged: true, message: ACCOUNT_MISMATCH_MESSAGE };
+    if (["device_revoked", "device_expired", "device_replaced"].includes(checked.status)) continue;
+    if (checked.status !== "ok") return accountCheckUnavailable();
+    // Never forward an old bearer to an API known only from a NEW approval's
+    // hint. A prior local binding/mapping or this same origin must establish it.
+    const oldApi = bindings.find((b) => b.data === tokenOrigin && b.api !== b.data)?.api
+      ?? pairs.find(([, data]) => data === tokenOrigin)?.[0]
+      ?? (api === tokenOrigin ? tokenOrigin : null);
+    if (!oldApi) return accountCheckUnavailable();
+    const response = await listDevicesForAccount(oldApi, checked.accessToken, fetchImpl);
+    if (response.status === 404) continue;
+    const rows = response.json?.devices;
+    if (response.status !== 200 || !Array.isArray(rows) || !rows.length ||
+      !rows.every((row) => row && typeof row.id === "string" && row.id &&
+        typeof row.thisMachine === "boolean") ||
+      new Set(rows.map((row) => row.id)).size !== rows.length) return accountCheckUnavailable();
+    const caller = rows.filter((row) => row.thisMachine);
+    if (caller.length !== 1 || caller[0].id !== id) return accountCheckUnavailable();
+    if (!rows.some((row) => row.id === candidateId)) {
+      return { status: "account_mismatch", unchanged: true, message: ACCOUNT_MISMATCH_MESSAGE };
+    }
   }
   return null;
 }
@@ -755,7 +771,7 @@ export async function resume(endpoint, installDir, hint = {}, opts = {}) {
   for (const device of picked.candidates) {
     let refusal;
     try { refusal = await checkAccountAdoption(endpoint, installDir, device.device_id,
-      { ...accountOpts, apiOrigin: opts.apiOrigin ?? endpoint, dataOrigin: accountOpts.dataOrigin ?? device.data_origin }, found.devices); }
+      { ...accountOpts, apiOrigin: opts.apiOrigin ?? endpoint, dataOrigin: accountOpts.dataOrigin ?? device.data_origin }); }
     catch { return accountCheckUnavailable(); }
     if (refusal) return refusal;
     last = await exchangeToken(audience, installDir, device.device_id, { ...opts, nonce: null, force: true });
@@ -1032,7 +1048,7 @@ async function serverFeatures(origin, fetchImpl) {
     }
     if (res.status !== 200) return null;
     const json = await res.json();
-    return Array.isArray(json?.features) ? json.features.filter((f) => typeof f === "string") : [];
+    return Array.isArray(json?.features) ? json.features.filter((f) => typeof f === "string") : null;
   } catch { return null; } finally { clearTimeout(timer); }
 }
 

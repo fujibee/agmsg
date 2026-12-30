@@ -41,12 +41,13 @@ function protectedFiles() {
   return { ...stable, ...snapshot('teams'), ...snapshot('db') };
 }
 const before = protectedFiles();
-const postsBefore = (await (await fetch(`${origin}/_test/authz-state`)).json()).token_posts;
+const postsBefore = (await (await fetch(`${origin}/_test/account-state`)).json()).token_device_posts;
 const adopted = await device.adopt(origin, installDir, issued.device_id, issued.nonce);
 if (adopted.unchanged === true) {
   assert.deepEqual(protectedFiles(), before);
-  const postsAfter = (await (await fetch(`${origin}/_test/authz-state`)).json()).token_posts;
-  assert.equal(postsAfter, postsBefore);
+  const postsAfter = (await (await fetch(`${origin}/_test/account-state`)).json()).token_device_posts;
+  assert.equal(postsAfter[issued.device_id] ?? 0, postsBefore[issued.device_id] ?? 0);
+  assert.ok(postsAfter[old] > (postsBefore[old] ?? 0));
 }
 const retained = await (await fetch(`${origin}/_test/account-state`)).json();
 assert.equal(retained.devices.length, 2);

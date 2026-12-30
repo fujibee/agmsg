@@ -9,6 +9,7 @@ setup() {
   bash "$SCRIPTS/join.sh" testteam alice claude-code /tmp/project-a >/dev/null
   printf 'org-1\n' > "$TEST_SKILL_DIR/approval-org"
   env MOCK_FEATURES=device-approval,device-resume,machine-anchor MOCK_DEVICE_ID_PER_APPROVAL=1 \
+    MOCK_UNPROVEN_DEVICE_IDS=mock-device-1 \
     MOCK_TEAM_CIPHER_PROFILE=none MOCK_APPROVAL_ORG_FILE="$TEST_SKILL_DIR/approval-org" \
     python3 "$BATS_TEST_DIRNAME/helpers/mock_remote_server.py" 0 "$TEST_SKILL_DIR/server.port" \
     </dev/null > "$TEST_SKILL_DIR/server.port" 2> "$TEST_SKILL_DIR/server.log" 3>&- &

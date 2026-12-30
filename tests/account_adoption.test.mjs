@@ -42,14 +42,26 @@ async function fixture(fn) {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-function server(devices, { failure = null, features = ["device-resume"] } = {}) {
-  const calls = [], urls = [];
+function server(devices, { failure = null, features = ["machine-anchor"], list = null } = {}) {
+  const calls = [], urls = [], tokenIds = [];
   let oldTokens = 0;
   const fetch = async (url, request = {}) => {
     const path = new URL(url).pathname;
     calls.push(path);
     urls.push(url);
     if (path === "/v1/health") return failure === "health" ? json({}, 503) : json({ features });
+    if (path === "/v1/devices") {
+      assert.equal(new URL(url).origin, api);
+      assert.equal(request.headers.authorization, "Bearer opaque-test-token");
+      assert.equal(request.redirect, "error");
+      if (failure === "list_missing") return json({}, 404);
+      if (failure === "list_down") return json({}, 503);
+      if (failure === "list_unauthorized") return json({}, 401);
+      if (failure === "list_limited") return json({}, 429);
+      const oldOrg = devices.find((device) => device.device_id === "old")?.org_id ?? "org-a";
+      return json({ devices: list ?? devices.filter((device) => device.org_id === oldOrg).map((device) =>
+        ({ id: device.device_id, thisMachine: device.device_id === "old" })) });
+    }
     if (path === "/v1/device/resume/nonce") return json({ nonce: "resume-nonce" });
     if (path === "/v1/device/resume") {
       if (failure === "resume") return json({}, 503);
@@ -58,6 +70,7 @@ function server(devices, { failure = null, features = ["device-resume"] } = {}) 
     }
     if (path === "/v1/token") {
       const body = JSON.parse(request.body);
+      tokenIds.push(body.device_id);
       if (body.device_id === "old" && ["not_found", "old_revoked"].includes(failure)) {
         return json({ error: "device_revoked" }, 401);
       }
@@ -71,7 +84,7 @@ function server(devices, { failure = null, features = ["device-resume"] } = {}) 
     if (path === "/v1/token/nonce") return json({ nonce: "token-nonce" });
     throw new Error(`unexpected fixture request ${path}`);
   };
-  return { fetch, calls, urls };
+  return { fetch, calls, urls, tokenIds };
 }
 
 test("another-org adoption changes no file and buys no candidate token", async () => fixture(async (dir) => {
@@ -81,7 +94,8 @@ test("another-org adoption changes no file and buys no candidate token", async (
   assert.equal(result.unchanged, true);
   assert.match(result.message, /Nothing was changed/);
   assert.deepEqual(snapshot(dir), before);
-  assert.equal(mock.calls.includes("/v1/token"), false);
+  assert.deepEqual(mock.tokenIds, ["old"]);
+  assert.equal(mock.calls.includes("/v1/device/resume"), false);
 }));
 
 test("an older partial logout cannot bypass the sync-address device", async () => fixture(async (dir) => {
@@ -93,12 +107,20 @@ test("an older partial logout cannot bypass the sync-address device", async () =
   assert.deepEqual(snapshot(dir), before);
 }));
 
+test("an API-only held device still obtains the old sync-audience token", async () => fixture(async (dir) => {
+  forgetDevice(dir, sync);
+  const before = snapshot(dir), mock = server([row("old", "org-a")]);
+  assert.equal((await adopt(api, dir, "new", "candidate", mock)).status, "account_mismatch");
+  assert.deepEqual(snapshot(dir), before);
+  assert.deepEqual(mock.urls.filter((url) => url.endsWith("/v1/token")), [`${sync}/v1/token`]);
+}));
+
 for (const [label, devices, options] of [
   ["same org", [row("old", "org-a"), row("new", "org-a")], {}],
   ["old device is explicitly revoked", [row("new", "org-b")], { failure: "old_revoked" }],
   ["server explicitly says no live device", [], { failure: "not_found" }],
-  ["OSS server without org-resume", [], { features: ["device-approval", "env-markers", "claim-fence"] }],
-  ["server health has no feature list", [], { features: null }],
+  ["OSS 200 thisMachine list without the new id", [row("old", "org-a")], { features: ["device-approval"] }],
+  ["older server without device list", [], { failure: "list_missing" }],
 ]) {
   test(`${label} keeps existing adoption behavior`, async () => fixture(async (dir) => {
     const result = await adopt(api, dir, "new", "candidate", server(devices, options));
@@ -108,10 +130,17 @@ for (const [label, devices, options] of [
 }
 
 for (const [label, devices, options] of [
+  ["device list unavailable", [], { failure: "list_down" }],
   ["health unavailable", [], { failure: "health" }],
-  ["resume unavailable", [], { failure: "resume" }],
-  ["candidate org unknown", [row("old", "org-a")], {}],
-  ["malformed row", [row("old", "org-a"), { device_id: "new" }], {}],
+  ["missing feature list", [], { features: null }],
+  ["device list unauthorized", [], { failure: "list_unauthorized" }],
+  ["device list rate limited", [], { failure: "list_limited" }],
+  ["empty device list", [], {}],
+  ["malformed row", [], { list: [{ id: "old", thisMachine: true }, {}] }],
+  ["row missing caller flag", [], { list: [{ id: "old", thisMachine: true }, { id: "new" }] }],
+  ["duplicate device id", [], { list: [{ id: "old", thisMachine: true }, { id: "old", thisMachine: false }] }],
+  ["multiple caller rows", [], { list: [{ id: "old", thisMachine: true }, { id: "new", thisMachine: true }] }],
+  ["list without authenticated caller", [], { list: [{ id: "new", thisMachine: false }] }],
 ]) {
   test(`${label} refuses without changing files`, async () => fixture(async (dir) => {
     const before = snapshot(dir), mock = server(devices, options);
@@ -119,7 +148,7 @@ for (const [label, devices, options] of [
     assert.equal(result.status, "account_check_unavailable");
     assert.equal(result.unchanged, true);
     assert.deepEqual(snapshot(dir), before);
-    assert.equal(mock.calls.includes("/v1/token"), false);
+    assert.deepEqual(mock.tokenIds, options.failure === "health" || options.features === null ? [] : ["old"]);
   }));
 }
 
@@ -155,23 +184,49 @@ test("explicit resume cannot replace the sync-only held org through a missing AP
   assert.equal(result.status, "account_mismatch");
   assert.equal(result.unchanged, true);
   assert.deepEqual(snapshot(dir), before);
-  assert.deepEqual(mock.calls, ["/v1/device/resume/nonce", "/v1/device/resume"]);
+  assert.deepEqual(mock.calls, ["/v1/device/resume/nonce", "/v1/device/resume", "/v1/health", "/v1/token/nonce", "/v1/token", "/v1/devices"]);
 }));
 
-test("resume of a renewed same-org device reuses its checked rows without extra network calls", async () => fixture(async (dir) => {
+test("resume checks a renewed same-org candidate against the old device list", async () => fixture(async (dir) => {
   const mock = server([row("new", "org-a"), row("old", "org-a")]);
   const result = await resume(api, dir, {}, mock);
   assert.equal(result.status, "ok");
   assert.equal(result.device_id, "new");
-  assert.deepEqual(mock.calls, ["/v1/device/resume/nonce", "/v1/device/resume", "/v1/token/nonce", "/v1/token"]);
+  assert.deepEqual(mock.calls, ["/v1/device/resume/nonce", "/v1/device/resume", "/v1/health", "/v1/token/nonce", "/v1/token", "/v1/devices", "/v1/token/nonce", "/v1/token"]);
 }));
 
-test("absence from this key set's resume list does not mean a still-live old device was revoked", async () => fixture(async (dir) => {
-  const before = snapshot(dir), mock = server([row("new", "org-b")]);
+test("an unproven live old device absent from resume still refuses another account", async () => fixture(async (dir) => {
+  const before = snapshot(dir), mock = server([row("new", "org-b")], { list: [{ id: "old", thisMachine: true }] });
   const result = await adopt(api, dir, "new", "candidate", mock);
-  assert.equal(result.status, "account_check_unavailable");
+  assert.equal(result.status, "account_mismatch");
   assert.equal(result.unchanged, true);
   assert.deepEqual(snapshot(dir), before);
+}));
+
+test("an unproven old device permits a same-account candidate before its first token", async () => fixture(async (dir) => {
+  const mock = server([row("new", "org-a")], { list: [
+    { id: "old", thisMachine: true }, { id: "new", thisMachine: false },
+  ] });
+  assert.equal((await adopt(api, dir, "new", "candidate", mock)).status, "ok");
+  assert.deepEqual(mock.tokenIds, ["old", "new"]);
+  assert.equal(mock.calls.includes("/v1/device/resume"), false);
+}));
+
+test("adopting the already held id makes no account lookup", async () => fixture(async (dir) => {
+  const mock = server([], { failure: "health" });
+  assert.equal((await adopt(api, dir, "old", "candidate", mock)).status, "ok");
+  assert.deepEqual(mock.calls, ["/v1/token"]);
+}));
+
+test("a new approval API hint cannot receive the old account bearer", async () => fixture(async (dir) => {
+  const before = snapshot(dir), mock = server([row("old", "org-a")]);
+  const result = await adopt("https://new-approval.test", dir, "new", "candidate", {
+    ...mock, apiOrigin: "https://new-approval.test", dataOrigin: sync,
+  });
+  assert.equal(result.status, "account_mismatch");
+  assert.deepEqual(snapshot(dir), before);
+  assert.equal(mock.urls.find((url) => url.endsWith("/v1/devices")), `${api}/v1/devices`);
+  assert.deepEqual(mock.tokenIds, ["old"]);
 }));
 
 for (const label of ["old device row gone"]) {
@@ -179,13 +234,13 @@ for (const label of ["old device row gone"]) {
     const mock = server([row("new", "org-b")], { failure: "old_unauthenticated" });
     assert.equal((await adopt(api, dir, "new", "candidate", mock)).status, "ok");
     assert.equal(infoFor(dir, api).device_id, "new");
-    assert.equal(mock.calls.filter((path) => path === "/v1/token/nonce").length, 4);
-    assert.equal(mock.calls.filter((path) => path === "/v1/token").length, 5);
-    assert.deepEqual(new Set(mock.urls.filter((url) => url.endsWith("/v1/token/nonce")).map((url) => new URL(url).origin)), new Set([api, sync]));
+    assert.equal(mock.calls.filter((path) => path === "/v1/token/nonce").length, 2);
+    assert.deepEqual(mock.tokenIds, ["old", "old", "new"]);
+    assert.deepEqual(new Set(mock.urls.filter((url) => url.endsWith("/v1/token/nonce")).map((url) => new URL(url).origin)), new Set([sync]));
   }));
 }
 
-test("a different key file permits renewal only after two fresh unauthenticated checks at each held address", async () => fixture(async (dir) => {
+test("a different key file permits renewal after two fresh unauthenticated checks of the old device", async () => fixture(async (dir) => {
   const before = snapshot(dir), oldPublic = ensureDevice(dir).sign_pub;
   const alternate = join(dir, "alternate-key-file.json");
   createKeyFile(alternate);
@@ -196,7 +251,7 @@ test("a different key file permits renewal only after two fresh unauthenticated 
     const mock = server([row("new", "org-b")], { failure: "old_unauthenticated" });
     const result = await adopt(api, dir, "new", "candidate", mock);
     assert.equal(result.status, "ok");
-    assert.equal(mock.calls.filter((path) => path === "/v1/token/nonce").length, 4);
+    assert.equal(mock.calls.filter((path) => path === "/v1/token/nonce").length, 2);
     const after = snapshot(dir);
     assert.deepEqual(after["run/device/sign.key"], before["run/device/sign.key"]);
     assert.deepEqual(after["run/device/age.key"], before["run/device/age.key"]);
@@ -215,17 +270,18 @@ test("a second old-device check failing during an outage changes nothing", async
   assert.deepEqual(snapshot(dir), before);
 }));
 
-test("a legacy sync-only cloud binding without its API refuses instead of using the OSS path", async () => fixture(async (dir, config) => {
+test("a sync-only legacy binding checks only its own origin when its API is unknown", async () => fixture(async (dir, config) => {
   forgetDevice(dir, api);
   const saved = JSON.parse(readFileSync(config, "utf8"));
   delete saved.remote_binding.device_endpoint;
   writeFileSync(config, JSON.stringify(saved));
-  const before = snapshot(dir), mock = server([], { features: ["device-approval", "machine-anchor"] });
+  const before = snapshot(dir), mock = server([row("old", "org-a")]);
   const result = await adopt(sync, dir, "new", "candidate", mock);
   assert.equal(result.status, "account_check_unavailable");
   assert.equal(result.unchanged, true);
   assert.deepEqual(snapshot(dir), before);
-  assert.deepEqual(mock.calls, ["/v1/health"]);
+  assert.deepEqual(mock.calls, ["/v1/health", "/v1/token/nonce", "/v1/token", "/v1/devices"]);
+  assert.equal(new URL(mock.urls.at(-1)).origin, sync);
 }));
 
 test("an unrelated server with unusable health still adopts using only its token route", async () => fixture(async (dir) => {
@@ -269,7 +325,7 @@ test("approval origins protect a legacy binding with no saved API relationship",
   writeFileSync(config, JSON.stringify(saved));
   const before = snapshot(dir), mock = server([row("old", "org-a"), row("new", "org-b")]);
   const result = await adopt(api, dir, "new", "candidate", { ...mock, apiOrigin: api, dataOrigin: sync });
-  assert.equal(result.status, "account_mismatch");
+  assert.equal(result.status, "account_check_unavailable");
   assert.equal(result.unchanged, true);
   assert.deepEqual(snapshot(dir), before);
 }));
@@ -289,8 +345,8 @@ test("resume uses its verified candidate data origin to protect a wholly legacy 
   writeFileSync(config, JSON.stringify(saved));
   const before = snapshot(dir), mock = server([row("old", "org-a"), row("new", "org-b")]);
   const result = await resume(api, dir, { orgId: "org-b" }, mock);
-  assert.equal(result.status, "account_mismatch");
+  assert.equal(result.status, "account_check_unavailable");
   assert.equal(result.unchanged, true);
   assert.deepEqual(snapshot(dir), before);
-  assert.deepEqual(mock.calls, ["/v1/device/resume/nonce", "/v1/device/resume"]);
+  assert.deepEqual(mock.calls, ["/v1/device/resume/nonce", "/v1/device/resume", "/v1/health", "/v1/token/nonce", "/v1/token"]);
 }));

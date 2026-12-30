@@ -148,6 +148,8 @@ DEVICE_TOKEN_TEAM_NAME = os.environ.get("MOCK_DEVICE_TOKEN_TEAM_NAME", "")
 APPROVAL_ORG_FILE = os.environ.get("MOCK_APPROVAL_ORG_FILE", "")
 ORG_DEVICES = {}
 TOKEN_ORGS = {}
+TOKEN_DEVICES = {}
+TOKEN_DEVICE_POSTS = {}
 TEAM_ORGS = {}
 if APPROVAL_ORG_FILE:
     TEAM_ORGS[os.environ.get("MOCK_PULL_TEAM_ID", "018f3f7e-2222-7000-8000-000000000002")] = "org-2"
@@ -696,7 +698,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"devices": [
                 {"device_id": device_id, "org_id": row["org_id"]}
                 for device_id, row in ORG_DEVICES.items()
-            ], "teams": TEAM_ORGS})
+            ], "teams": TEAM_ORGS, "token_device_posts": TOKEN_DEVICE_POSTS})
             return
         sync_shared_device()
         self._strip_capability_prefix()
@@ -705,6 +707,17 @@ class Handler(BaseHTTPRequestHandler):
         if self._limit_refusal():
             return
         if self._authz_gate():
+            return
+        if self.path == "/v1/devices" and APPROVAL_ORG_FILE:
+            token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            org = TOKEN_ORGS.get(token)
+            if not org:
+                self._send_json(401, {"error": "unauthenticated"})
+                return
+            self._send_json(200, {"devices": [
+                {"id": device_id, "thisMachine": device_id == TOKEN_DEVICES.get(token)}
+                for device_id, row in ORG_DEVICES.items() if row["org_id"] == org
+            ]})
             return
         # Declared for the whole method: /_test/health-team assigns it, and
         # Python requires the declaration to precede the first mention anywhere
@@ -1529,6 +1542,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "bad_request"})
                 return
             AUTHZ["last_token_body"] = {k: v for k, v in body.items() if k != "sig"}
+            if APPROVAL_ORG_FILE:
+                device_id = body.get("device_id", "")
+                TOKEN_DEVICE_POSTS[device_id] = TOKEN_DEVICE_POSTS.get(device_id, 0) + 1
             host = self.headers.get("Host", "127.0.0.1")
             audience = "http://" + host.lower()
             nonce = body.get("nonce", "")
@@ -1555,6 +1571,7 @@ class Handler(BaseHTTPRequestHandler):
             AUTHZ["tokens"][token] = time.time() + 900
             if org_device:
                 TOKEN_ORGS[token] = org_device["org_id"]
+                TOKEN_DEVICES[token] = body.get("device_id")
             AUTHZ["issued"] += 1
             self._send_json(200, {"access_token": token, "expires_in": 900,
                                   "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 900))})
@@ -1643,6 +1660,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"devices": [
                     {"device_id": device_id, "org_id": row["org_id"], "data_origin": data_origin}
                     for device_id, row in ORG_DEVICES.items() if row["sign_key"] == sign_key
+                    and device_id not in os.environ.get("MOCK_UNPROVEN_DEVICE_IDS", "").split(",")
                 ]})
                 return
             device = {"device_id": AUTHZ["device_id"], "org_id": os.environ.get("MOCK_RESUME_ORG_ID", "org-1"),
