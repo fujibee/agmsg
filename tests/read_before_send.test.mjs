@@ -1,0 +1,167 @@
+import { isolateTerminalEnv } from "./fixture-env.mjs";
+isolateTerminalEnv();
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { progressView, progressLine, readProgress } from "../scripts/internal/read-before-send.mjs";
+import { cycle, recordReadBeforeSend, recordCycleSuccess } from "../scripts/internal/remote-sync.mjs";
+
+const fixtureRoot = await mkdtemp(join(tmpdir(), "agmsg-reading-cycle-"));
+process.env.AGMSG_SYNC_CONNECTION_DIR = fixtureRoot;
+
+const binding = { cipher_profile: "age-v1", server_instance_id: "018f3f7e-0000-7000-8000-000000000000",
+  remote_team_id: "018f3f7e-0000-7000-8000-000000000001" };
+const now = Date.now();
+const fact = { ...binding, pid: process.pid, at: new Date(now).toISOString(),
+  entries_read: "12000", entries_total: "30000", messages_waiting: 1 };
+const view = (change = {}, b = binding, pid = process.pid, at = now, living = () => true) =>
+  progressView({ read_before_send: { ...fact, ...change } }, b, pid, at, living);
+
+test("known total uses grouped entries and singular waiting message; JSON preserves all three counts", () => {
+  const p = view();
+  assert.deepEqual(p, { entries_read: "12000", entries_total: "30000", messages_waiting: 1 });
+  assert.equal(progressLine(p), "reading earlier messages before sending: 12,000 of 30,000 read, 1 message waiting to be sent");
+});
+test("unknown total and plural waiting have the approved wording", () => {
+  assert.equal(progressLine(view({ entries_total: null, messages_waiting: 2 })),
+    "reading earlier messages before sending: 12,000 read so far, 2 messages waiting to be sent");
+});
+test("zero/unknown waiting, completed read and malformed counters show nothing", () => {
+  for (const change of [{ messages_waiting: 0 }, { messages_waiting: null },
+    { entries_read: "30000" }, { entries_read: "1e4" }, { entries_total: "-1" }]) assert.equal(view(change), null);
+});
+test("plain, disconnected, stopped, replaced, foreign-binding and stale engines show nothing", () => {
+  assert.equal(view({}, { ...binding, cipher_profile: "none" }), null);
+  assert.equal(view({}, { ...binding, disconnected_at: "today" }), null);
+  assert.equal(view({}, binding, null), null);
+  assert.equal(view({}, binding, process.pid + 1), null);
+  assert.equal(view({}, binding, process.pid, now, () => false), null);
+  assert.equal(view({ remote_team_id: "other" }), null);
+  assert.equal(view({}, binding, process.pid, now + 300_001), null);
+  assert.equal(view({}, binding, process.pid, now - 1), null);
+});
+test("a page taking 36 seconds stays visible, but a five-minute-old stamp expires without sleeping", () => {
+  assert.equal(view({}, binding, process.pid, now + 36_000)?.messages_waiting, 1);
+  assert.equal(view({}, binding, process.pid, now + 300_001), null);
+});
+test("entry grouping preserves values beyond JavaScript's exact integer range", () => {
+  assert.match(progressLine(view({ entries_read: "9007199254740993", entries_total: null })), /9,007,199,254,740,993 read so far/u);
+});
+
+const config = { ...binding, local_team: "demo", protocol_version: 1,
+  local_security_history: [{ local_security_revision: "0", effective_from_seq: "1", minimum_security_mode: "plaintext-allowed" }],
+  age_v1: { epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+    key_id: "k0", recipients: ["age1" + "q".repeat(58)] }] }] } };
+
+async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", fail = false, waitingAfter = waiting, post = false } = {}) {
+  const observed = [], requests = [], extras = [];
+  let cursor = 10, prepared = 0, posted = false;
+  const caps = { protocol_version: 1, server_instance_id: binding.server_instance_id,
+    team_id: binding.remote_team_id, team_name: "demo", min_available_seq: "0",
+    current_seq: String(10 + distance), next_sequence_boundary: String(11 + distance),
+    accepted_envelope_versions: [1], write_allowed_ciphers: [cipher], policy_revision: "0",
+    effective_from_seq: "1", max_blob_bytes: "1048576", policy_history: [{ policy_revision: "0",
+      effective_from_seq: "1", accepted_envelope_versions: [1], write_allowed_ciphers: [cipher] }] };
+  const deps = {
+    healthCall: async () => ({ server_instance_id: binding.server_instance_id, team_id: binding.remote_team_id }),
+    requestCall: async (_cfg, path, init) => {
+      requests.push(path);
+      if (path === "/v1/capabilities") return caps;
+      if (path === "/v1/messages" && init?.method === "POST") {
+        assert.equal(observed.at(-1), null, "reading must stop before this message is posted");
+        posted = true;
+        return { acks: JSON.parse(init.body).messages.map(m => ({
+          id: m.id, server_seq: String(11 + distance), disposition: "stored" })) };
+      }
+      if (path.startsWith("/v1/messages?after=")) {
+        if (fail) throw new Error("read failed");
+        const after = Number(new URL("https://fixture" + path).searchParams.get("after"));
+        const end = Math.min(after + 2, 10 + distance);
+        return { messages: Array.from({ length: end - after }, (_, i) => ({ server_seq: String(after + i + 1) })),
+          next_after: String(end), has_more: end < 10 + distance };
+      }
+      throw new Error("unexpected request " + path);
+    },
+    driverCall: async (op, _cfg, input, extra) => {
+      if (op === "prepare") {
+        prepared++;
+        return [{ type: "sync_state", driver_generation: "g", transport_cursor: String(cursor),
+          behind: cipher === "age-v1" && prepared === 1 && distance > 0, queued_messages: waiting },
+          ...(post && prepared === 2 ? [{ type: "sync_push_candidate", local_position: "1",
+            id: "550e8400-e29b-41d4-a716-446655440001", envelope: {
+              v: 1, cipher: "age-v1", key_id: "k0", blob: "Zml4dHVyZQ==" } }] : [])];
+      }
+      if (op === "apply") {
+        extras.push(extra);
+        cursor = Number(input.at(-1).next_after);
+        return [{ type: "sync_apply_result", transport_cursor: String(cursor), queued_messages: waitingAfter }];
+      }
+      if (op === "reconcile") return [];
+      throw new Error("unexpected driver operation " + op);
+    },
+    evaluateCall: async () => ({ status: "importable", projection: { from_agent: "alice", to_agent: "bob", body: "hi" } }),
+    logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    readProgressCall: async (_cfg, p) => { observed.push(p); },
+  };
+  if (fail) await assert.rejects(cycle({ ...config, cipher_profile: cipher },
+    { pushLimit: 2, pullLimit: 2 }, deps), /read failed/u);
+  else await cycle({ ...config, cipher_profile: cipher }, { pushLimit: 2, pullLimit: 2 }, deps);
+  return { observed, requests, extras, posted };
+}
+test("a large encrypted backlog records relative page progress with exact refreshed message counts then clears before sealing", async () => {
+  const { observed, extras } = await runProgressCycle({ waiting: 2, waitingAfter: 3 });
+  assert.deepEqual(observed.map(p => p?.entries_read ?? null), ["0", "2", "4", "5", null]);
+  assert.equal(observed[0].entries_total, "5");
+  assert.deepEqual(observed.slice(1, -1).map(p => p.messages_waiting), [3, 3, 3]);
+  assert.ok(extras.every(extra => extra[0] === "report-queued"));
+});
+test("the reading line is already gone when the waiting message is posted and remains gone afterwards", async () => {
+  const { posted, observed } = await runProgressCycle({ post: true });
+  assert.equal(posted, true);
+  assert.equal(observed.at(-1), null);
+});
+test("no waiting, missing count, one-page gap and plain team never write progress", async () => {
+  for (const options of [{ waiting: 0 }, { waiting: null }, { distance: 2 }, { cipher: "none" }, { distance: 0 }]) {
+    const { observed, extras } = await runProgressCycle(options);
+    assert.deepEqual(observed, [], JSON.stringify(options));
+    assert.ok(extras.every(extra => extra.length === 0));
+  }
+});
+test("a failed page clears the transient progress rather than leaving old reading numbers", async () => {
+  const { observed } = await runProgressCycle({ fail: true });
+  assert.deepEqual(observed.map(p => p?.entries_read ?? null), ["0", null]);
+});
+test("a page that finds no waiting mail clears progress and stops requesting counts", async () => {
+  const { observed, extras } = await runProgressCycle({ waitingAfter: 0 });
+  assert.deepEqual(observed.map(p => p?.entries_read ?? null), ["0", null, null]);
+  assert.deepEqual(extras.map(e => e.length), [1, 0, 0]);
+});
+test("the existing cycle stamp preserves completed-cycle facts during reading and has no progress after success", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-reading-"));
+  const previous = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = root;
+  try {
+    await mkdir(join(root, "run"));
+    await mkdir(join(root, "teams", "demo"), { recursive: true });
+    await writeFile(join(root, "teams", "demo", "config.json"), JSON.stringify({ remote_binding: binding }));
+    await writeFile(join(root, "run", "remote-sync.demo.pid"), String(process.pid));
+    const path = join(root, "run", "remote-sync.demo.cycles.json");
+    await recordCycleSuccess("demo", "2026-12-29T00:00:00.000Z");
+    await recordReadBeforeSend(config, fact);
+    let stamp = JSON.parse(await readFile(path));
+    assert.equal(stamp.last_success_at, "2026-12-29T00:00:00.000Z");
+    assert.equal(readProgress(root, "demo", process.pid)?.messages_waiting, 1);
+    await recordReadBeforeSend(config, null);
+    assert.equal(readProgress(root, "demo", process.pid), null);
+    await recordReadBeforeSend(config, fact);
+    await recordCycleSuccess("demo", "2026-12-29T01:00:00.000Z");
+    stamp = JSON.parse(await readFile(path));
+    assert.equal(stamp.read_before_send, undefined);
+    assert.equal(stamp.first_success_at, "2026-12-29T00:00:00.000Z");
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;
+  }
+});

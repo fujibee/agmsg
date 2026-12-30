@@ -239,6 +239,11 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
   else
     [ "$_agmsg_round_ok" -ne 0 ] || AGMSG_FETCH_REASON="the round trip that ran did not carry this message"
     [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"
+    # The existing engine may be reading a backlog before it can seal this send.
+    # shellcheck source=scripts/lib/read-before-send.sh
+    . "$SCRIPT_DIR/lib/read-before-send.sh"
+    _agmsg_reading="$(agmsg_read_before_send "$TEAM" text)"
+    [ -z "$_agmsg_reading" ] || AGMSG_FETCH_REASON="$_agmsg_reading"
     echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON"
     _agmsg_local_only=1
   fi

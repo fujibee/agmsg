@@ -4173,6 +4173,9 @@ _remote_sync_engine_pidfile() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1
 # Written by the engine after a cycle completes (#756). Derived here the same way
 # the pidfile is, because it has the same lifetime and the same owner.
 _remote_sync_engine_cycle_stamp() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.cycles.json"; }
+# shellcheck source=scripts/lib/read-before-send.sh
+. "$SCRIPT_DIR/lib/read-before-send.sh"
+
 # Written by the engine when the server REFUSED, and removed by the engine on
 # the next successful cycle (#773). Same directory, same derivation, same
 # lifetime as the two above.
@@ -5753,6 +5756,15 @@ _remote_status_one() {
       fi
       ;;
   esac
+  if [ "$engine_state" = running ] || [ "$engine_state" = agmsgd ]; then
+    local reading_line
+    if [ "$engine_state" = running ]; then
+      reading_line="$(agmsg_read_before_send "$team" text "$engine_pid")"
+    else
+      reading_line="$(agmsg_read_before_send "$team" text)"
+    fi
+    [ -z "$reading_line" ] || echo "\t\t$reading_line"
+  fi
   # Not running, and the server was never asked -- this is the engine's OWN
   # last word on why, read from the run log rather than left silent (#1487).
   if [ "$engine_state" != running ] && [ "$engine_state" != fetch ]; then
@@ -6069,9 +6081,17 @@ _remote_status_json_one() {
       runner=standalone
     fi
   fi
+  local reading_json=""
+  if [ "$engine_state" = running ] || [ "$runner" = agmsgd ]; then
+    if [ "$runner" = agmsgd ]; then
+      reading_json="$(agmsg_read_before_send "$team" json)"
+    else
+      reading_json="$(agmsg_read_before_send "$team" json "$engine_pid")"
+    fi
+  fi
   local credential_json
   credential_json="$(_remote_credential_info "$team")"
-  printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+  printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" READING_JSON="$reading_json" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, re, shlex, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -6152,6 +6172,12 @@ if refusal and refusal.get("code") in ("key-approval-required", "key-import-requ
         if route == "own" and binding.get("team_mode") != "own":
             status["key_status"]["state"] = "checking"
             status["key_status"]["handoff_if_own_key"] = True
+try:
+    reading = json.loads(os.environ.get("READING_JSON") or "null")
+except ValueError:
+    reading = None
+if isinstance(reading, dict) and engine_state == "running":
+    status["read_before_send"] = reading
 # Messages sealed with a key older than the one in force at their place: final, never
 # blocking. Always present, 0 when none; a missing key is reported elsewhere.
 status["messages_sealed_with_older_key"] = int(os.environ["OLD_KEY_COUNT"]) \

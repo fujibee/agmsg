@@ -1642,7 +1642,18 @@ EOF
   # assignment.
   _sqlite_data "$team" "SELECT json_object('type','sync_state','driver_generation',
       '$generation','transport_cursor',transport_cursor,'db_path','$(_sqlite_lit "$db")',
-      'behind',CASE WHEN $behind_cond THEN json('false') ELSE json('true') END)
+      'behind',CASE WHEN $behind_cond THEN json('false') ELSE json('true') END,
+      'queued_messages',CASE WHEN $behind_cond THEN NULL ELSE
+        (SELECT COUNT(*) FROM events e
+          JOIN sync_bindings b ON b.local_team='$tl' AND b.server_instance_id='$server'
+           AND b.remote_team_id='$remote' AND b.protocol_version=$protocol
+           AND b.driver_generation='$generation'
+          LEFT JOIN sync_messages m ON m.local_team=b.local_team
+           AND m.server_instance_id=b.server_instance_id AND m.remote_team_id=b.remote_team_id
+           AND m.protocol_version=b.protocol_version AND m.driver_generation=b.driver_generation
+           AND m.local_position=e.seq
+          WHERE e.type='message_sent' AND e.team='$tl'
+            AND e.seq>b.push_cursor AND m.server_seq IS NULL) END)
     FROM sync_bindings WHERE local_team='$tl' AND server_instance_id='$server'
       AND remote_team_id='$remote' AND protocol_version=$protocol
       AND driver_generation='$generation';
@@ -1853,6 +1864,19 @@ storage_sync_reconcile_push() {
 # advances the transport cursor in the same transaction.
 storage_sync_apply_pull() {
   local team="$1" server="$2" remote="$3" protocol="$4"
+  local queued_column=""
+  if [ "${5:-}" = report-queued ]; then
+    queued_column=",'queued_messages',(SELECT COUNT(*) FROM events e
+      JOIN sync_bindings b ON b.local_team='$(_sqlite_lit "$team")'
+       AND b.server_instance_id='$server' AND b.remote_team_id='$remote'
+       AND b.protocol_version=$protocol AND b.driver_generation=sync_bindings.driver_generation
+      LEFT JOIN sync_messages m ON m.local_team=b.local_team
+       AND m.server_instance_id=b.server_instance_id AND m.remote_team_id=b.remote_team_id
+       AND m.protocol_version=b.protocol_version AND m.driver_generation=b.driver_generation
+       AND m.local_position=e.seq
+      WHERE e.type='message_sent' AND e.team=b.local_team
+       AND e.seq>b.push_cursor AND m.server_seq IS NULL)"
+  fi
   _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
   # Resolve the jq capability ONCE per entry, in this function's own shell.
   # The wrapper caches in `_AGMSG_JQ_BINARY_OK`, but nearly every call site here
@@ -2276,7 +2300,7 @@ storage_sync_apply_pull() {
   # this used to be would pass about 400 messages on Windows and refuse the
   # next one. Nothing else about the query changed.
   _sqlite_data_stdin "$team" "SELECT json_object('type','sync_apply_result','transport_cursor',
-    transport_cursor,'corrupt_count',$corrupt) FROM sync_bindings
+    transport_cursor,'corrupt_count',$corrupt$queued_column) FROM sync_bindings
     WHERE local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
       AND protocol_version=$protocol AND driver_generation='$generation';
     SELECT json_object('type','sync_apply_outcome','id',wire_id,
