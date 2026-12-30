@@ -188,19 +188,20 @@ _agmsg_say_none() {
 _agmsg_say_storage_full() {
   [ "$QUIET" != true ] || return 0
   [ -z "${AGMSG_INBOX_STATUS_FILE:-}" ] || return 0
-  local root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}" record detail
+  local root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}" record json detail
   record="$root/run/remote-sync.$TEAM.refusal.json"
   [ -f "$record" ] || return 0
-  detail="$(storage_full_detail "$TEAM" "$root")" || return 0
+  json="$(storage_full_record "$TEAM" "$root")" || return 0
+  detail="$(storage_full_detail_from "$json")"
   if [ -n "$detail" ]; then
     echo "agmsg: $detail"
   elif declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_demand "$TEAM"; then
-    if storage_full_is_cloud "$TEAM" "$root"; then
+    if storage_full_is_cloud_from "$json"; then
       echo "agmsg: Your agmsg cloud storage is full. Messages you send are saved on this computer, not sent yet. They go out with your next send or inbox check once space is free."
     else
       echo "agmsg: The storage of this account is full. Messages you send are saved on this computer, not sent yet. They go out with your next send or inbox check."
     fi
-  elif storage_full_is_cloud "$TEAM" "$root"; then
+  elif storage_full_is_cloud_from "$json"; then
     echo "agmsg: Your agmsg cloud storage is full. Messages you send are saved on this computer, not sent yet. They go out when space frees up, or right away after an upgrade."
   else
     echo "agmsg: The storage of this account is full. Messages you send are saved on this computer, not sent yet. They go out by themselves when space frees up."

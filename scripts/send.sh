@@ -263,12 +263,13 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     # engine still says WHY in the one case that has its own words for it.
     _agmsg_storage_full_root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}"
     _agmsg_storage_full_record="$_agmsg_storage_full_root/run/remote-sync.$TEAM.refusal.json"
-    _agmsg_storage_full_detail=""
+    _agmsg_storage_full_json=""
     if [ -f "$_agmsg_storage_full_record" ] \
-      && _agmsg_storage_full_detail="$(storage_full_detail "$TEAM" "$_agmsg_storage_full_root")"; then
+      && _agmsg_storage_full_json="$(storage_full_record "$TEAM" "$_agmsg_storage_full_root")"; then
+      _agmsg_storage_full_detail="$(storage_full_detail_from "$_agmsg_storage_full_json")"
       if [ -n "$_agmsg_storage_full_detail" ]; then
         echo "Stored for $TO in team $TEAM: $_agmsg_storage_full_detail" >&"$_O"
-      elif storage_full_is_cloud "$TEAM" "$_agmsg_storage_full_root"; then
+      elif storage_full_is_cloud_from "$_agmsg_storage_full_json"; then
         echo "Stored for $TO in team $TEAM: Your agmsg cloud storage is full. This message is saved on this computer, not sent yet. It goes out with your next send or inbox check once space is free." >&"$_O"
       else
         echo "Stored for $TO in team $TEAM: The storage of this account is full. This message is saved on this computer, not sent yet. It goes out with your next send or inbox check once space is free." >&"$_O"
@@ -301,15 +302,16 @@ else
   # push this call itself attempted.
   _agmsg_storage_full_root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}"
   _agmsg_storage_full_record="$_agmsg_storage_full_root/run/remote-sync.$TEAM.refusal.json"
-  _agmsg_storage_full_detail=""
+  _agmsg_storage_full_json=""
   if [ -f "$_agmsg_storage_full_record" ] \
-    && _agmsg_storage_full_detail="$(storage_full_detail "$TEAM" "$_agmsg_storage_full_root")"; then
+    && _agmsg_storage_full_json="$(storage_full_record "$TEAM" "$_agmsg_storage_full_root")"; then
+    _agmsg_storage_full_detail="$(storage_full_detail_from "$_agmsg_storage_full_json")"
     if [ -n "$_agmsg_storage_full_detail" ]; then
       # The server's own sentence, as it sent it -- never a client guess at
       # cloud vs self-hosted or at which plan this is, and never a client
       # line appended after it (same rule as status's line).
       echo "Stored for $TO in team $TEAM: $_agmsg_storage_full_detail" >&"$_O"
-    elif storage_full_is_cloud "$TEAM" "$_agmsg_storage_full_root"; then
+    elif storage_full_is_cloud_from "$_agmsg_storage_full_json"; then
       echo "Stored for $TO in team $TEAM: Your agmsg cloud storage is full. This message is saved on this computer, not sent yet. It goes out when space frees up, or right away after an upgrade." >&"$_O"
     else
       # No sentence from the server, and either a self-run server or no safe

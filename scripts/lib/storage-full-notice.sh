@@ -26,6 +26,18 @@
 [ -n "${_AGMSG_STORAGE_FULL_NOTICE_SH:-}" ] && return 0
 _AGMSG_STORAGE_FULL_NOTICE_SH=1
 
+_storage_full_within_5m() {
+  local at="${1:-}" at_epoch now_epoch
+  [ -n "$at" ] || return 1
+  case "$(uname -s 2>/dev/null)" in
+    Darwin) at_epoch="$(TZ=UTC date -j -f '%Y-%m-%dT%H:%M:%S' "${at:0:19}" +%s 2>/dev/null)" ;;
+    *) at_epoch="$(date -u -d "$at" +%s 2>/dev/null)" ;;
+  esac
+  [ -n "$at_epoch" ] || return 1
+  now_epoch="$(date -u +%s 2>/dev/null)" || return 1
+  [ $((now_epoch - at_epoch)) -le 300 ]
+}
+
 _AGMSG_STORAGE_FULL_LIB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$_AGMSG_STORAGE_FULL_LIB_DIR/sqlpath.sh"
 source "$_AGMSG_STORAGE_FULL_LIB_DIR/sqlite-crlf.sh"
@@ -83,14 +95,29 @@ _storage_full_numeric_field() {
 # remains, because a cycle that succeeded after it either pushed the queued
 # messages through (the ordinary case) or recorded ITS OWN, newer refusal
 # (which this reads instead, since it is the live file's current content).
+# The validated record itself (one sqlite3 call, only while a record is
+# present at all), for a caller that wants BOTH the detail and the cloud
+# check without re-validating -- and so without a second sqlite3 call. Pass
+# the printed string to storage_full_detail_from / storage_full_is_cloud_from.
+storage_full_record() {
+  _storage_full_current_json "$@"
+}
+
 storage_full_detail() {
   local json
-  json="$(_storage_full_current_json "$@")" || return 1
+  json="$(storage_full_record "$@")" || return 1
+  storage_full_detail_from "$json"
+}
+
+# Pure extraction over an already-validated record (storage_full_record's
+# output) -- no file read, no sqlite3, no subshell cost beyond the one the
+# caller already paid to capture $json.
+storage_full_detail_from() {
   # Print whatever the field decoded to, even "" -- a present-but-empty
   # detail is still over_capacity and current, and the caller tells "no
   # sentence" from "" apart from "not full at all" by THIS function's own
   # return code, not by the printed text.
-  _storage_full_field "$json" detail || true
+  _storage_full_field "$1" detail || true
   return 0
 }
 
@@ -134,6 +161,17 @@ _storage_full_current_json() {
         return 1
       fi
     fi
+  fi
+  # A stopped engine's record must not go on being shown either, and send/
+  # inbox have no cheap way to check engine liveness the way `status` does
+  # (that needs a live-process match, a cost this whole lib exists to avoid).
+  # What is cheap: a live engine rewrites this record on every refused round,
+  # so its `at` stays within one ordinary gap between rounds -- 60s at the
+  # worst backoff (MAX_BACKOFF_MS in remote-sync.mjs's runLoop). 5 minutes is
+  # comfortably longer than that, so a record older than 5 minutes means the
+  # engine stopped writing it, not that it is merely between rounds.
+  if ! _storage_full_within_5m "$refused_at"; then
+    return 1
   fi
   # Whose it is: a rebind, a team moved to another server, or two teams
   # sharing a host, must all show nothing -- the record naming no current
@@ -182,9 +220,16 @@ _storage_full_binding_current() {
 # current record this is unknown, not false (return 2) -- a caller must not
 # take that as "not cloud" and print the cloud-specific wording anyway.
 storage_full_is_cloud() {
-  local json host
-  json="$(_storage_full_current_json "$@")" || return 2
-  host="$(_storage_full_field "$json" endpoint_host)" || host=""
+  local json
+  json="$(storage_full_record "$@")" || return 2
+  storage_full_is_cloud_from "$json"
+}
+
+# Pure extraction, same contract as storage_full_detail_from: takes the
+# already-validated record, re-reads and re-validates nothing.
+storage_full_is_cloud_from() {
+  local host
+  host="$(_storage_full_field "$1" endpoint_host)" || host=""
   host="${host%%:*}"
   case "$host" in agmsg.cloud|*.agmsg.cloud) return 0 ;; esac
   return 1

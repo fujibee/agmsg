@@ -3010,7 +3010,17 @@ export function refusalDetail(body) {
 
 // Shortens to at most `max` characters, never mid-word: the server's own
 // sentence is what a person reads at send/inbox/status, and a truncated word
-// reads as this client's own mistake, not the server's text.
+// reads as this client's own mistake, not the server's text. The slice
+// itself is over `chars` (code points, from the spread above), never over
+// `text` directly, so it cannot land inside a surrogate pair or a multi-byte
+// character either.
+//
+// One word longer than `max`, with no space anywhere in the first `max`
+// characters to cut back to, is cut AT `max` -- not before it, and not left
+// whole past it. That is correct and required, not a shortcoming: the
+// result must never grow past `max`, and the alternative (showing nothing,
+// or showing the whole overlong word) is worse than a clean cut at the
+// boundary. See the pinning test below.
 export function truncateAtWord(text, max) {
   const chars = [...text];
   if (chars.length <= max) return text;
@@ -8504,8 +8514,26 @@ async function main() {
   if (!["configure", "held-age-state", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
-        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check", "check-epoch-keys", "export-age-chain"].includes(command)) {
+        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check", "check-epoch-keys", "export-age-chain",
+        "sanitize-message"].includes(command)) {
     throw new Error(usage());
+  }
+  if (command === "sanitize-message") {
+    // The same rule connect's shell-side display of a server's error.message
+    // uses for over_capacity/over_teams_cap, through the one function that
+    // defines it -- refusalDetail -- rather than a second, looser copy in
+    // bash (tr stripping only C0/DEL, missing C1/U+2028/U+2029/ANSI escapes,
+    // then a byte-wise cut that can split a multi-byte character). stdin is
+    // the raw message text itself, never JSON -- a caller passing arbitrary
+    // server text has no safe way to JSON-encode it in bash, and refusalDetail
+    // only ever reads the one string field anyway. One process on this one
+    // display path, same as the engine itself pays to write the record this
+    // reads the same rule from.
+    let message = "";
+    for await (const chunk of process.stdin) message += chunk;
+    const max = Number(args.max ?? 500);
+    process.stdout.write(truncateAtWord(refusalDetail({ error: { message } }), Number.isInteger(max) && max > 0 ? max : 500));
+    return;
   }
   if (command === "configure") { await configure(args); return; }
   if (command === "held-age-state") {

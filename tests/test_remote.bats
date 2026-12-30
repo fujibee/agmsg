@@ -408,6 +408,36 @@ skip_if_no_age() {
   [[ "$shown" != *"wor agmsg"* ]] # never cut a word in half
 }
 
+# A real ESC or C1 byte cannot be pinned through the full connect round trip:
+# _remote_json_field's sqlite3 extraction (shared by every reader of a server
+# body, not something this change touches) already rewrites a raw control
+# byte as a literal two-character "^X" caret notation before anything sees
+# it, in its own list-mode output -- a separate, pre-existing issue, not
+# refusalDetail's or this test's to fix. What DOES survive that extraction
+# intact, and so is pinned here, is a multi-byte sequence: U+2028 (the one
+# refusalDetail strips that the old bash tr never touched at all), plus
+# quotes and a backslash kept as ordinary text.
+@test "connect: the server's sentence strips U+2028 and keeps quotes/backslash as text -- the same rule refusalDetail uses, not a looser bash copy" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="$(python3 -c 'print("free plan\u2028 limit reached \"quoted\" and a \\backslash\\")')"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'agmsg: free plan limit reached "quoted" and a \backslash\' <<<"$output"
+  refute grep -qP '\xe2\x80\xa8' <<<"$output"
+}
+
+@test "connect: a sentence of exactly 400 characters is shown whole, not cut one short" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="$(python3 -c 'print("a" * 400)')"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF "agmsg: $(python3 -c 'print("a" * 400)')" <<<"$output"
+}
+
 # --- #143: a connect that already registered must not dead-end -------------
 #
 # Registration commits on the server in one transaction, and the binding is

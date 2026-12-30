@@ -90,6 +90,8 @@ import {
   validateResyncStatus,
   verifyAgeSnapshot,
   verifyAgeHandoff,
+  refusalDetail,
+  truncateAtWord,
   EXIT_SYNC_CONFIG_MISSING,
 } from "../scripts/internal/remote-sync.mjs";
 
@@ -8478,4 +8480,34 @@ test("reprocess evaluates again what was started ahead of a key rotation", async
   assert.equal(calls["2"], 1);
   assert.equal(calls["3"], 2);
   assert.equal(calls["4"], 2);
+});
+
+test("truncateAtWord: a single word longer than max is cut exactly at max, never left whole and never past max", () => {
+  const word = "a".repeat(450);
+  const cut = truncateAtWord(word, 400);
+  assert.equal(cut.length, 400);
+  assert.equal(cut, "a".repeat(400));
+});
+
+test("truncateAtWord: the cut never splits a surrogate pair -- lands before the pair, not inside it", () => {
+  // U+1F600 (a surrogate pair in UTF-16, one entry in the [...text] code-point
+  // array) sits exactly on the max boundary: a code-unit-based slice would
+  // split it and produce an unpaired surrogate; truncateAtWord must not.
+  const text = "x".repeat(399) + "\u{1F600}" + "y".repeat(50);
+  const cut = truncateAtWord(text, 400);
+  assert.equal([...cut].length, 400);
+  assert.equal(cut, "x".repeat(399) + "\u{1F600}");
+});
+
+test("refusalDetail: strips ANSI CSI/OSC escapes, C0/C1 controls, and U+2028/U+2029, collapsing to one space", () => {
+  const message = "free\u001b[31m plan\u0085 limit\u2028 reached\u2029 end";
+  const clean = refusalDetail({ error: { message } });
+  assert.equal(clean, "free plan limit reached end");
+});
+
+test("refusalDetail: truncates at 500 code points, never mid-surrogate-pair", () => {
+  const message = "z".repeat(499) + "\u{1F600}" + "more text after the limit";
+  const clean = refusalDetail({ error: { message } });
+  assert.equal([...clean].length, 500);
+  assert.equal(clean, "z".repeat(499) + "\u{1F600}");
 });

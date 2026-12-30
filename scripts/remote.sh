@@ -1371,17 +1371,21 @@ _remote_local_hhmm() {
 # any address-shaped path segment is redacted, and it is cut at max-chars
 # (1000 by default), never mid-word.
 _remote_say_server_message() {
-  local doc="${1:-}" max="${2:-1000}" msg trimmed
+  local doc="${1:-}" max="${2:-1000}" msg
   [ -n "$doc" ] || return 0
   msg="$(_remote_device_field "$doc" '$.error.message')"
   [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.error_description')"
   [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.message')"
-  msg="$(printf '%s' "$msg" | LC_ALL=C tr -d '\000-\037\177' | sed -E 's#/t/[^/[:space:]"]+#/t/<redacted>#g')"
-  if [ "${#msg}" -gt "$max" ]; then
-    msg="${msg:0:$max}"
-    trimmed="${msg% *}"
-    [ -n "$trimmed" ] && [ "$trimmed" != "$msg" ] && msg="$trimmed"
-  fi
+  [ -n "$msg" ] || return 0
+  # One rule for the control/escape-character strip and the truncation --
+  # refusalDetail/truncateAtWord in remote-sync.mjs, the same rule the engine
+  # itself uses for the refusal record -- not a second, looser bash copy. A
+  # bash-side tr stripped only C0/DEL (missing C1, U+2028/U+2029, ANSI CSI/OSC
+  # escapes), and a byte-wise ${msg:0:$max} under LC_ALL=C can split a
+  # multi-byte character; node's [...text] truncation is code-point-safe.
+  # One process on this one display path.
+  msg="$(printf '%s' "$msg" | node "$SCRIPT_DIR/internal/remote-sync.mjs" sanitize-message --max "$max")"
+  msg="$(printf '%s' "$msg" | sed -E 's#/t/[^/[:space:]"]+#/t/<redacted>#g')"
   [ -n "$msg" ] || return 0
   echo "agmsg: $msg" >&2
 }

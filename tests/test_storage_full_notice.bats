@@ -40,9 +40,37 @@ with open(path, "w") as f:
 }
 
 write_storage_full() {
-  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"${1-}\"}" \
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"${1-}\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
   bind_team
+}
+
+# Counting shims: each logs one line and runs the real program by ABSOLUTE
+# path (a shim that looks its own name up on PATH starts itself again).
+make_sqlite_shim() {
+  local dir="$BATS_TEST_TMPDIR/shims" real
+  mkdir -p "$dir"
+  : > "$BATS_TEST_TMPDIR/starts.log"
+  real="$(command -v sqlite3)"
+  printf '#!/bin/bash\necho sqlite3 >> "%s"\nexec "%s" "$@"\n' "$BATS_TEST_TMPDIR/starts.log" "$real" > "$dir/sqlite3"
+  chmod +x "$dir/sqlite3"
+  SHIM_DIR="$dir"
+}
+count_sqlite3() { grep -c '^sqlite3$' "$BATS_TEST_TMPDIR/starts.log" || true; }
+
+@test "storage-full-notice.sh: a present record costs exactly one sqlite3 -- detail and cloud-wording share one validated read, not two" {
+  write_storage_full ""
+  make_sqlite_shim
+  : > "$BATS_TEST_TMPDIR/starts.log"
+  run env PATH="$SHIM_DIR:$PATH" AGMSG_SYNC_CONNECTION_DIR="$TEST_SKILL_DIR" bash -c '
+    source "'"$SCRIPTS"'/lib/storage-full-notice.sh"
+    json="$(storage_full_record team)" || exit 1
+    storage_full_detail_from "$json" >/dev/null
+    storage_full_is_cloud_from "$json" >/dev/null
+    exit 0
+  '
+  [ "$status" -eq 0 ]
+  [ "$(count_sqlite3)" -eq 1 ] || { cat "$BATS_TEST_TMPDIR/starts.log" >&2; return 1; }
 }
 
 @test "send: no refusal record, the usual line, unchanged" {
@@ -75,16 +103,38 @@ write_storage_full() {
   # No bind_team call: the team stays local-only/unconnected, and the record
   # names a binding (rt-1/srv-1) that matches nothing current -- the same
   # "whose is it" gap a stray leftover record on an unconnected team has.
-  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"Free allows 100 messages; delete some or upgrade.\"}" \
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"Free allows 100 messages; delete some or upgrade.\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
   run bash "$SCRIPTS/send.sh" team alice bob "hi"
   [ "$status" -eq 0 ]
   [ "$output" = "Sent to bob in team team" ]
 }
 
+@test "send: a record 6 minutes old (older than the 5-minute freshness window) is not shown -- the stopped-engine case send/inbox cannot check a live process for" {
+  local six_min_ago
+  six_min_ago="$(date -u -v-6M +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -d '6 minutes ago' +%Y-%m-%dT%H:%M:%S.000Z)"
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$six_min_ago\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"Free allows 100 messages; delete some or upgrade.\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
+  bind_team
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Sent to bob in team team" ]
+}
+
+@test "send: a record 4 minutes old (inside the 5-minute freshness window) is still shown" {
+  local four_min_ago
+  four_min_ago="$(date -u -v-4M +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -d '4 minutes ago' +%Y-%m-%dT%H:%M:%S.000Z)"
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$four_min_ago\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"Free allows 100 messages; delete some or upgrade.\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
+  bind_team
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Stored for bob in team team: Free allows 100 messages; delete some or upgrade." ]
+}
+
 @test "send: a stale over_capacity record (older than the last successful cycle) is not shown; the usual line runs" {
   write_storage_full "Free allows 100 messages; delete some or upgrade."
-  printf '%s\n' '{"last_success_at":"2026-12-06T00:00:00.000Z"}' > "$TEST_SKILL_DIR/run/remote-sync.team.cycles.json"
+  printf '%s\n' '{"last_success_at":"2099-01-01T00:00:00.000Z"}' > "$TEST_SKILL_DIR/run/remote-sync.team.cycles.json"
   run bash "$SCRIPTS/send.sh" team alice bob "hi"
   [ "$status" -eq 0 ]
   [ "$output" = "Sent to bob in team team" ]
@@ -155,7 +205,7 @@ setup_fetch_team() {
 }
 
 @test "over_capacity on a cloud server (endpoint_host under agmsg.cloud) names agmsg cloud and an upgrade; a self-run server does not" {
-  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.agmsg.cloud\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"\"}" \
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"endpoint_host\":\"sync.agmsg.cloud\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
   bind_team
   run bash "$SCRIPTS/send.sh" team alice bob "hi"
