@@ -6,6 +6,7 @@ set -euo pipefail
 #   send.sh <team> <from> <to> --body-file <path> [--force]     # body read from a file
 #   send.sh <team> <from> <to> --body - [--force]               # body read from stdin
 #   ... [--json]      last argument (or before a last --force): stdout is ONE JSON line
+#                     (a body file literally named --json or --force is given as ./--json)
 #                     {"schema_version":1,"id":..,"team":..,"to":..,"on_server":true|false|null};
 #                     everything meant for people goes to stderr. Without --json every byte is as before.
 #
