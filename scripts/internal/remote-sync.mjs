@@ -2795,7 +2795,10 @@ function connectionLevelFailure(error) {
 // with, or the very error the bound aborted the request with). A proxy that answered, a refused
 // certificate, a binding, validation or storage error is none of these: it is a decision.
 function cutByTheBound(error) {
-  return roundTrip.expired && error?.status === undefined && error?.httpStatus === undefined &&
+  if (error?.status !== undefined || error?.httpStatus !== undefined) return false;
+  // A driver call refused at the round trip's own deadline (nothing started, no store held).
+  if (error?.roundTripBoundRefusal === true && error?.code === "storage-busy" && roundTrip.controller !== null) return true;
+  return roundTrip.expired &&
     (error?.code === "round-trip-deadline" || (roundTrip.reason !== "" && error?.message === roundTrip.reason));
 }
 
@@ -3811,7 +3814,13 @@ export async function driver(operation, config, input, extra = [], dependencies 
     // already running is waited for.
     if (roundTrip.expired) throw Object.assign(new Error(roundTrip.reason), { code: "round-trip-deadline" });
     if (deadlineAt !== null && Date.now() >= deadlineAt) {
-      throw deadlineError("the store did not come free before this command's deadline; nothing was started");
+      const refusal = deadlineError("the store did not come free before this command's deadline; nothing was started");
+      // Marked only when the deadline that ran out is the round trip's own bound (not one a caller
+      // passed in): nothing was started, nothing is held, so a step that can wait for the next round
+      // may read this as "cut by the bound". Every other storage-busy error stays a plain one.
+      // Only when this call never started the driver (the first pass): after a busy answer the store really was held.
+      if (attempt === 1 && dependencies.deadlineAt === undefined && deadlineAt === roundTrip.deadlineAt) refusal.roundTripBoundRefusal = true;
+      throw refusal;
     }
     try {
       return await run();
@@ -5859,7 +5868,7 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
         ? failureText(error) : "round-trip-bound" });
       // Only the bound's own cut says "owed": the caller turns it into "timed out after N s", which is
       // true only then. Any other cut connection leaves the next step of the caller as it was.
-      if (roundTripExpired()) readStateOwed = true;
+      if (roundTripExpired() || error?.roundTripBoundRefusal === true) readStateOwed = true;
     }
   }
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what

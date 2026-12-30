@@ -4697,6 +4697,144 @@ test("cycle: a bound that runs out in the read-state round after the end of the 
   assert.equal(readStateRounds, 2, "the read-state round runs again on the next round");
 });
 
+// A driver call refused at the round trip's own deadline starts nothing and holds nothing. The
+// timer has not fired yet when the clock check runs (the event loop was busy), so the round trip
+// is not marked expired: the refusal itself carries the mark.
+const refusalAtOwnDeadline = async (callerDeadline) => {
+  startRoundTripDeadline(0.03);
+  const until = Date.now() + 60;
+  while (Date.now() < until) { /* hold the event loop so the round trip's timer cannot run */ }
+  const previous = process.env.AGMSG_SYNC_DRIVER;
+  process.env.AGMSG_SYNC_DRIVER = "/nonexistent/never-started";
+  try {
+    return await driver("read-apply", { ...config }, [], [], {
+      eventCall: async () => {}, ...(callerDeadline === undefined ? {} : { deadlineAt: callerDeadline }),
+    }).then(() => null, (error) => error);
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_DRIVER; else process.env.AGMSG_SYNC_DRIVER = previous;
+    resetExpiredBound();
+  }
+};
+
+test("driver: a call refused at the round trip's own deadline is storage-busy and carries the bound's mark", async () => {
+  const error = await refusalAtOwnDeadline();
+  assert.equal(error?.code, "storage-busy");
+  assert.match(error.message, /did not come free before this command's deadline; nothing was started/u);
+  assert.equal(error.roundTripBoundRefusal, true);
+});
+
+test("driver: the same refusal at a deadline a caller passed in carries no mark", async () => {
+  const error = await refusalAtOwnDeadline(Date.now() - 1);
+  assert.equal(error?.code, "storage-busy");
+  assert.equal(error.roundTripBoundRefusal, undefined);
+});
+
+test("driver: a store that answered busy once and then ran past the round trip's deadline in the retry sleep is not marked", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-bound-busy-"));
+  const previous = process.env.AGMSG_SYNC_DRIVER;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_DRIVER; else process.env.AGMSG_SYNC_DRIVER = previous;
+    resetExpiredBound();
+    if (!root.startsWith(tmpdir())) throw new Error("unsafe test root");
+    await rm(root, { recursive: true, force: true });
+  });
+  // exits busy (11) on the first call only
+  const script = join(root, "busy-once.sh");
+  await writeFile(script, [
+    "#!/usr/bin/env bash", "cat > /dev/null", `flag="${root}/ran"`,
+    'if [ ! -e "$flag" ]; then : > "$flag"; echo "store is busy" >&2; exit ' + STORAGE_BUSY_EXIT + "; fi",
+    "exit 0", ""].join("\n"));
+  await chmod(script, 0o755);
+  process.env.AGMSG_SYNC_DRIVER = script;
+  startRoundTripDeadline(1.5);
+  const error = await driver("read-apply", { ...config }, [], [], {
+    eventCall: async () => {},
+    // the sleep before the retry takes the clock past the round trip's own deadline, with its timer still unfired
+    sleepCall: async () => { const until = Date.now() + 1600; while (Date.now() < until) { /* hold the loop */ } },
+  }).then(() => null, (e) => e);
+  assert.equal(error?.code, "storage-busy");
+  assert.match(error.message, /did not come free before this command's deadline; nothing was started/u);
+  assert.equal(error.roundTripBoundRefusal, undefined, "the driver did start and answered busy: that is a held store, not the bound");
+});
+
+test("cycle: a marked refusal in the pull step (applying a pulled message) still fails the round", async () => {
+  const refusal = Object.assign(new Error("storage sync apply for team 't': the store did not come free before this command's deadline; nothing was started"),
+    { code: "storage-busy", retryable: true, roundTripBoundRefusal: true });
+  const deps = idleCycleBaseDeps({
+    extra: { ...idleDrivers(), driverCall: async (operation, ...rest) => {
+      if (operation === "apply") throw refusal;
+      return idleDrivers().driverCall(operation, ...rest);
+    } },
+  });
+  const baseRequest = deps.requestCall;
+  deps.requestCall = async (cfg, path, init) => {
+    if (path.startsWith("/v1/messages?after=")) {
+      return { messages: [{ id: "550e8400-e29b-41d4-a716-446655440001", server_seq: "10", envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false };
+    }
+    return baseRequest(cfg, path, init);
+  };
+  deps.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
+  startRoundTripDeadline(5);
+  try {
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, deps),
+      (error) => error === refusal);
+  } finally {
+    resetExpiredBound();
+  }
+});
+
+test("cycle: the read answer's pages are cut by the bound after page 1 -- the round ends well, the rest is owed to the next round", async () => {
+  const events = [];
+  let pagesApplied = 0;
+  const pages = 3;
+  const refusal = Object.assign(new Error("storage sync read-apply for team 't': the store did not come free before this command's deadline; nothing was started"),
+    { code: "storage-busy", retryable: true, roundTripBoundRefusal: true });
+  startRoundTripDeadline(5);
+  try {
+    const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({
+        extra: { ...idleDrivers(), eventCall: async (name, data) => { events.push([name, data]); },
+          readStateCycleCall: async () => { pagesApplied += 1; throw refusal; } },
+      }));
+    assert.ok(result, "the round ended with its result, not an error");
+    assert.equal(result.readStateOwed, true);
+    assert.deepEqual(events.filter(([name]) => name === "read-state.incomplete").map(([, data]) => data.reason), ["round-trip-bound"]);
+    assert.equal(events.filter(([name]) => name === "fatal").length, 0);
+  } finally {
+    resetExpiredBound();
+  }
+  // The next round, with time left, applies what is left.
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { pagesApplied += pages; } } }));
+  assert.equal(pagesApplied, 1 + pages);
+});
+
+test("cycle: a storage-busy refusal without the bound's mark (a store really held, or a caller's own deadline) still fails the round", async () => {
+  const held = Object.assign(new Error("storage sync read-apply for team 't': store is busy -- the store did not come free before this command's deadline"),
+    { code: "storage-busy", retryable: true });
+  startRoundTripDeadline(5);
+  try {
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { throw held; } } })),
+    (error) => error === held);
+  } finally {
+    resetExpiredBound();
+  }
+});
+
+test("cycle: a marked refusal outside the read-state step (prepare) still fails the round", async () => {
+  const refusal = Object.assign(new Error("storage sync prepare for team 't': the store did not come free before this command's deadline; nothing was started"),
+    { code: "storage-busy", retryable: true, roundTripBoundRefusal: true });
+  startRoundTripDeadline(5);
+  try {
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({ extra: { ...idleDrivers(), driverCall: async () => { throw refusal; } } })),
+    (error) => error === refusal);
+  } finally {
+    resetExpiredBound();
+  }
+});
+
 test("cycle: the first prepare cannot arm (no paths to fingerprint before it yet) and hands its reported paths on", async () => {
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: null },
     idleCycleBaseDeps({ extra: idleDrivers() }));
