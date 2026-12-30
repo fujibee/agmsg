@@ -3620,12 +3620,19 @@ cmd_pull() {
       echo "appears once a connected machine's sync engine has pushed it -- not at"
       echo "the moment of this pull, and not from this machine's own effort."
       echo "Until then '$cmd_name' cannot tell you which names are taken, and a name"
-      echo "you pick may already answer on the other machine. Re-run:"
-      echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/team.sh") $(agmsg_shq "$team")"
-      echo "and join once it lists the members you expect."
+      # The facts above stay; the next step is the caller's when it has taken the guidance on.
+      if agmsg_operator_guidance_is_ours; then
+        echo "you pick may already answer on the other machine. Re-run:"
+        echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/team.sh") $(agmsg_shq "$team")"
+        echo "and join once it lists the members you expect."
+      else
+        echo "you pick may already answer on the other machine."
+      fi
     else
       echo "This team is now local and ready for normal use."
-      echo "Open your agent and invoke its installed '$cmd_name' command, then join with a new agent name."
+      if agmsg_operator_guidance_is_ours; then
+        echo "Open your agent and invoke its installed '$cmd_name' command, then join with a new agent name."
+      fi
     fi
   fi
 }
