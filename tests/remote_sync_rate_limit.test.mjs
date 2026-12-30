@@ -119,7 +119,7 @@ for (const [name, headers, body] of [
 
 // ---- gap 1 + 3: the loop waits at least that long, and writes it down --------------------------
 
-const loopConfig = { ...binding, endpoint: "https://sync.example.test", age_v1_runtime_history: [] };
+const loopConfig = { ...binding, server_url: "https://sync.example.test", age_v1_runtime_history: [] };
 
 async function loopOver(errors, extra = {}) {
   const sleeps = [];
