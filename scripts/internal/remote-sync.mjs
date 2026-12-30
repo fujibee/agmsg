@@ -5501,7 +5501,17 @@ export const KEY_IMPORT_REQUIRED = "key-import-required";
 
 // `report` (optional) receives `retryAfterS` when escrow-sync printed a 'retry-after <s>' line: the wait
 // the server asked for after a 429, which the caller's retry schedule must not undercut.
-export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn, report = {}) {
+// One process may serve several teams. A timed-out offer still owns its slot
+// until all inherited output handles close; no replacement races its import.
+const escrowInFlight = new Map();
+export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall = spawn, report = {}, dependencies = {}) {
+  const key = `${scriptsRoot}\0${team}`;
+  const earlier = escrowInFlight.get(key);
+  if (earlier) {
+    report.reason = "timed_out";
+    report.inFlight = true;
+    return Promise.resolve(1);
+  }
   return new Promise((resolveStatus) => {
     const childEnvironment = { ...process.env };
     childEnvironment.AGMSG_ESCROW_ENGINE_CONFIRMATION = fetchNewer ? "0" : "1";
@@ -5514,10 +5524,14 @@ export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall =
     try {
       child = spawnCall("bash", args, { stdio: ["ignore", "pipe", "inherit"], env: childEnvironment, windowsHide: true });
     } catch { report.reason = "could_not_start"; resolveStatus(1); return; }
-    let said = "";
+    const offer = {};
+    escrowInFlight.set(key, offer);
+    let said = "", timedOut = false;
     child.stdout?.on?.("data", (chunk) => { if (said.length < 4096) said += String(chunk); });
     child.stdout?.on?.("error", () => {});
     child.on?.("close", () => {
+      if (escrowInFlight.get(key) === offer) escrowInFlight.delete(key);
+      if (timedOut) return;
       const match = /^retry-after (\d{1,4})$/mu.exec(said);
       if (match) report.retryAfterS = Number(match[1]);
       const failures = [...said.matchAll(/^escrow-result ([1-5][0-9]{2}) ([a-z0-9_-]{1,80}|-)$/gmu)];
@@ -5528,8 +5542,21 @@ export function runEscrowSync(team, scriptsRoot, fetchNewer = false, spawnCall =
         report.reason = "server_confirmation_failed";
       }
     });
-    const timer = setTimeout(() => { report.reason = "timed_out"; try { child.kill?.(); } catch { /* gone */ } }, 120000);
-    child.on?.("error", () => { report.reason = "could_not_start"; clearTimeout(timer); resolveStatus(1); });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      report.reason = "timed_out";
+      // Stop waiting, not the writer. Keep draining the pipe and listening for
+      // close, including grandchildren that inherited it, without keeping the
+      // engine alive on their behalf. No signal can interrupt an import.
+      child.stdout?.unref?.();
+      child.unref?.();
+      resolveStatus(1);
+    }, dependencies.timeoutMs ?? 120000);
+    child.on?.("error", () => {
+      if (escrowInFlight.get(key) === offer) escrowInFlight.delete(key);
+      if (!timedOut) report.reason = "could_not_start";
+      clearTimeout(timer); resolveStatus(1);
+    });
     child.on?.("close", (code) => { clearTimeout(timer); resolveStatus(code ?? 1); });
   });
 }
@@ -5598,6 +5625,7 @@ export async function runLoop(config, options, dependencies = {}) {
   const ESCROW_RETRY_CAP_MS = 15 * 60_000;
   const escrowPendingCall = dependencies.escrowPendingCall ?? setEscrowPending;
   let escrowRetry = null;
+  let escrowWaitLogged = false;
   // A previous engine's retry is not evidence about this run. Discard it once,
   // before the first cycle; the next refused confirmation writes a fresh fact.
   try { await escrowPendingCall(config.local_team, null); } catch { /* best-effort startup cleanup */ }
@@ -5681,7 +5709,15 @@ export async function runLoop(config, options, dependencies = {}) {
         if (pending && (escrowRetry === null || clockMsCall() >= escrowRetry.notBefore)) {
           const asked = {};
           const status = await escrowSyncCall(config.local_team, false, asked);
-          try { await eventCall("escrow.sync", { status }); } catch { /* best-effort */ }
+          if (asked.inFlight) {
+            if (!escrowWaitLogged) {
+              try { await eventCall("escrow.sync.waiting", { reason: "previous_confirmation_still_running" }); } catch { /* best-effort */ }
+              escrowWaitLogged = true;
+            }
+          } else {
+            escrowWaitLogged = false;
+            try { await eventCall("escrow.sync", { status }); } catch { /* best-effort */ }
+          }
           if (status === 0 || status === ESCROW_SYNC_INSTALLED) {
             escrowEpochsSeen = seen;
             await escrowPendingCall(config.local_team, null);

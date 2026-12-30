@@ -3,6 +3,7 @@ isolateTerminalEnv();
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, writeFile, access } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -118,4 +119,50 @@ test("spawn failures have a bounded non-secret reason", async () => {
   const report = {};
   assert.equal(await runEscrowSync("demo", "/fixture/scripts", false, () => { throw new Error("private path"); }, report), 1);
   assert.deepEqual(report, { reason: "could_not_start" });
+});
+
+test("a grandchild holding stdout cannot stop cycles or start overlapping confirmations", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-escrow-pipe-"));
+  const release = join(root, "release");
+  let starts = 0, grandchild, first, clock = Date.now(), cycles = 0;
+  const events = [];
+  const spawnCall = () => {
+    starts++;
+    if (starts > 1) return spawn(process.execPath, ["-e", "process.exit(0)"]);
+    // The parent exits, but this grandchild keeps its inherited stdout until
+    // the fixture releases it. Only the release file ends it; no signal does.
+    first = spawn(process.execPath, ["-e", `
+      const {spawn}=require('node:child_process');
+      spawn(process.execPath,['-e',${JSON.stringify("const fs=require('node:fs');const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);process.exit(0)}},10)")},process.argv[1]], {stdio:['ignore',1,'ignore']}).unref();
+    `, release], { stdio: ["ignore", "pipe", "ignore"] });
+    grandchild = new Promise(resolve => first.on("close", resolve));
+    return first;
+  };
+  try {
+    await assert.rejects(runLoop(config, {}, {
+      collectInstallBaselineCall: async () => null,
+      cycleCall: async () => {
+        cycles++;
+        clock += 16 * 60_000;
+        if (cycles === 4) {
+          assert.equal(starts, 1, "no second child while the inherited pipe is held");
+          await writeFile(release, "done");
+          await grandchild;
+        }
+        if (cycles === 6) throw new Error("test finished");
+        return {};
+      },
+      escrowSyncCall: (team, fetch, report) => runEscrowSync(team, root, fetch, spawnCall, report, { timeoutMs: 200 }),
+      clockMsCall: () => clock, nowCall: () => new Date(clock).toISOString(),
+      escrowPendingCall: async () => {}, recordCycleCall: async () => {}, clearRefusalCall: async () => {},
+      clearDownCall: () => {}, eventCall: async (name) => events.push(name),
+      sleepCall: async () => {}, isRetryableCall: () => false,
+    }), /test finished/u);
+    assert.equal(starts, 2, "the next retry runs after close");
+    assert.equal(cycles, 6, "message/read-mark cycles keep running after the timeout");
+    assert.equal(events.filter(name => name === "escrow.sync.waiting").length, 1);
+  } finally {
+    await writeFile(release, "done");
+    if (grandchild) await grandchild;
+  }
 });
