@@ -187,6 +187,7 @@ _agmsg_say_none() {
     echo "No new messages."
   fi
   _agmsg_say_storage_full
+  _agmsg_say_reach
 }
 
 # One line about THIS team's own last refused push (the engine's record, or
@@ -217,6 +218,20 @@ _agmsg_say_storage_full() {
   else
     echo "agmsg: The storage of this account is full. Messages you send are saved on this computer, not sent yet. They go out by themselves when space frees up."
   fi
+}
+
+# One line when this computer has not reached the server for a while
+# (lib/sync-reach.sh, shared with the per-turn hook). Said with the storage-full
+# line, under the same two skips: --quiet, and the entry.sh status relay.
+_agmsg_say_reach() {
+  [ "$QUIET" != true ] || return 0
+  [ -z "${AGMSG_INBOX_STATUS_FILE:-}" ] || return 0
+  [ -r "$SCRIPT_DIR/lib/sync-reach.sh" ] || return 0
+  local line
+  . "$SCRIPT_DIR/lib/sync-reach.sh"
+  line="$(agmsg_sync_reach_line "$TEAM" 2>/dev/null)" || return 0
+  [ -z "$line" ] || echo "agmsg: $line"
+  return 0
 }
 
 # Rule 4 on an always-on host: a plain inbox asks agmsgd's `check` BEFORE it reads the store. A wait
@@ -325,6 +340,7 @@ trap - EXIT HUP INT TERM
 # in its own sentence, from the status written below; the lines are not printed twice.
 [ -z "$_agmsg_fetch_note" ] || [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] || echo "agmsg: $_agmsg_fetch_note"
 _agmsg_say_storage_full
+_agmsg_say_reach
 COUNT=$(printf '%s\n' "$ROWS" | wc -l | tr -d ' ')
 echo "$COUNT new message(s):"
 echo ""
