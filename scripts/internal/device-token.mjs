@@ -514,7 +514,7 @@ export async function adopt(endpoint, installDir, deviceId, nonce, opts = {}) {
 
 export const ACCOUNT_MISMATCH_MESSAGE = "This computer is connected to another agmsg cloud account. Nothing was changed.\n"
   + "To keep that account, approve again with the sign-in you used before.\n"
-  + "To move this computer to the new account, run: agmsg-cloud logout (its teams stop syncing; nothing on this computer is deleted). Then run agmsg-cloud again.";
+  + "To move this computer to the new account, run: agmsg-cloud logout, then run agmsg-cloud again. The teams of the old account stay on this computer with their messages, but no longer sync.";
 
 function accountCheckUnavailable() {
   return { status: "account_check_unavailable", unchanged: true,
