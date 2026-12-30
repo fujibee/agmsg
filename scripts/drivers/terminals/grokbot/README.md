@@ -19,7 +19,7 @@ variable (`scripts/drivers/env-markers.conf`).
   (`/`, `/tmp`) is lost. `/opt` is missing or not writable. Tools therefore live in
   `~/.local/bin`, and the agmsg install (`~/.agents`, `~/.agmsg`) is under `HOME`.
 - node, npx, sqlite3 and age are present.
-- There is no service manager. agmsgd comes back only when the host's 5-minute routine,
+- There is no service manager. agmsgd comes back only when the host's scheduled routine,
   or a session start, runs `agmsg daemon start`.
 - `GROK_BOT_CLAIM_PRINCIPAL` is present in the environment.
 
@@ -31,7 +31,7 @@ the status lines that say "no destination recorded" are only printed for a Claud
 seat on agmsgd, which a Grok Bot seat is not.
 
 The wake is a routine the agent registers itself, as part of the first start (the Grok
-Build type note says so), with whatever scheduler the host offers: every 5 minutes, one
+Build type note says so), with whatever scheduler the host offers: every 30 minutes, one
 entry per team, doing these in order:
 
 ```sh
@@ -49,7 +49,14 @@ Each run checks first with `unread-count.sh <team> <member>` (it marks nothing r
 The agent checks once that the routine is listed and says plainly if the host
 offers no way to register one; then messages are read only when the user opens a session.
 Joining another team later adds a line to the same routine. Delivery promise when the
-routine exists: at the next run (5 minutes at most).
+routine exists: at the next scheduled run. After a restart, agmsgd can remain down until that run or until a session starts it.
+
+The saved instruction memo also starts agmsgd and checks `unread-count.sh` at the
+start of every conversation turn, then reads and answers any waiting messages
+before other work. Setup replaces an earlier agmsg memo line with this one.
+Talking to the agent therefore checks immediately instead of waiting for the
+routine. An empty check runs two short commands; inbox reading is needed only
+when messages are waiting.
 
 ## Lifecycle
 

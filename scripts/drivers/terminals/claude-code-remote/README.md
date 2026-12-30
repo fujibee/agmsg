@@ -136,7 +136,10 @@ scripts below stay as they are.
   Two things run it: the per-turn line in the project's `CLAUDE.md`, which starts
   with `[ -f <scripts>/agmsg ] || bash /mnt/project-files/agmsg-setup.sh --turn`,
   so the first turn after a rebuild brings agmsg back and then reads what arrived
-  while the container was gone; and, if the owner chose it, the environment's
+  without asking the owner again: the saved line records that the owner agreed
+  during setup to run it, including reinstalling agmsg after a rebuild. Setup
+  replaces an earlier agmsg line and tells the owner about this automatic reinstall.
+  The other way, if the owner chose it, is the environment's
   Setup script (Edit cloud environment, Setup script), which does the same before
   the first turn. A restore that fails prints why; with `--turn` it exits 1 and the
   rest of the line does not run, so the agent tells the owner that line. As the

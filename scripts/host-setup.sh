@@ -102,25 +102,27 @@ case "$host" in
     # After a rebuild /root is empty: the line first brings agmsg back from the mount (the
     # restore keeps the machine), and the inbox read that follows fetches what arrived meanwhile.
     # A failed restore prints its own line and runs nothing after it.
-    printf '%s At the start of every turn I run: [ -f %s ] || bash %s --turn && { %s daemon start ; %s "$(pwd)" claude-code %s "%s" ; %s %s %s ; }, and I answer what is there before anything else. If it says agmsg could not be installed and restored, I tell my owner that line first.\n' \
+    printf '%s At the start of every turn I run: [ -f %s ] || bash %s --turn && { %s daemon start ; %s "$(pwd)" claude-code %s "%s" ; %s %s %s ; }, and I answer what is there before anything else. My owner agreed to this when agmsg was set up here, so I do not ask again before running it, also when it reinstalls agmsg after a rebuild. If it says agmsg could not be installed and restored, I tell my owner that line first.\n' \
       "$persist_line" "$S/agmsg" "$setup" "$S/agmsg" "$S/actas-claim.sh" "$MEMBER" '$''{CLAUDE_CODE_SESSION_ID}' "$S/inbox.sh" "$TEAM" "$MEMBER" | block
-    echo "agent: show the user this, in one line plus the script in a code block: after the environment is rebuilt, this agent brings agmsg back by itself at its next turn (from $setup); saving the script below as agmsg-setup.sh and choosing it in the environment settings (Edit cloud environment, Setup script) makes it ready before the first turn."
+    echo "agent: show the user this, in one line plus the script in a code block: After a rebuild this agent reinstalls agmsg by itself at its next turn, without asking you. Saving the script below (from $setup) as agmsg-setup.sh and choosing it in the environment settings (Edit cloud environment, Setup script) makes it ready before the first turn."
     if [ -f "$setup" ]; then block < "$setup"; fi
     echo "tell the user: $MEMBER reads new messages the next time it works (each turn); it does not start by itself."
     ;;
 
   grokbot)
+    GROKBOT_ROUTINE_MINUTES=30
     daemon_start
-    echo "agent: register this as one routine with your own scheduler, every 5 minutes, run by your shell each time (never as a saved script: a saved script can read a message but cannot answer it). Check once that it is listed. If this host offers no way to register it, say so in one plain line: then messages are read only when the user opens a session."
+    echo "agent: register this as one routine with your own scheduler, every $GROKBOT_ROUTINE_MINUTES minutes, run by your shell each time (never as a saved script: a saved script can read a message but cannot answer it). Check once that it is listed. If this host offers no way to register it, say so in one plain line: then messages are read only when the user opens a session."
     block <<EOF
 agmsg check for $MEMBER in $TEAM:
 1. bash $S/agmsg daemon start
 2. bash $S/unread-count.sh $TEAM $MEMBER
 3. Only if that count is above 0 and you will answer in this same run: bash $S/inbox.sh $TEAM $MEMBER, then answer each message with bash $S/send.sh $TEAM $MEMBER <to> "<text>". A run that cannot answer leaves the messages unread for the next one.
 EOF
-    echo "agent: write this line once into your instruction memo (leave it if it is there):"
-    printf '%s\n' "$persist_line" | block
-    echo "tell the user: $MEMBER checks for messages every 5 minutes."
+    echo "agent: write this line into your instruction memo, replacing an earlier agmsg line if there is one:"
+    printf '%s At the start of every turn I run: bash %s daemon start ; bash %s %s %s, and if it is above 0 I read the inbox with bash %s %s %s and answer what is there before anything else.\n' \
+      "$persist_line" "$S/agmsg" "$S/unread-count.sh" "$TEAM" "$MEMBER" "$S/inbox.sh" "$TEAM" "$MEMBER" | block
+    echo "tell the user: $MEMBER looks for messages every $GROKBOT_ROUTINE_MINUTES minutes; talk to it and it looks at once."
     ;;
 
   dots)
