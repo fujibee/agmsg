@@ -191,10 +191,10 @@ test("a gate that never says stop changes nothing: the read finishes and the mes
 // pages (the clock gate), over as many rounds as it takes. Every server sequence is applied once
 // and in order, no round posts the waiting message while older messages are unread, the message
 // goes out exactly once in the round that reaches the end, and the behind-by count falls.
-async function runBacklogRounds({ behind = 1000, pageSize = 100, pagesPerRound = 3 } = {}) {
+async function runBacklogRounds({ behind = 1000, pageSize = 100, pagesPerRound = 3, keyChangeAt = 0 } = {}) {
   const start = 10, end = start + behind;
-  const applied = [], postedIds = [], roundCounts = [];
-  let cursor = start, prepared = 0;
+  const applied = [], postedIds = [], roundCounts = [], refusals = [];
+  let cursor = start, prepared = 0, keyImported = false;
   const caps = { protocol_version: 1, server_instance_id: binding.server_instance_id,
     team_id: binding.remote_team_id, team_name: "demo", min_available_seq: "0",
     current_seq: String(end), next_sequence_boundary: String(end + 1),
@@ -230,7 +230,15 @@ async function runBacklogRounds({ behind = 1000, pageSize = 100, pagesPerRound =
               v: 1, cipher: "age-v1", key_id: "k0", blob: "Zml4dHVyZQ==" } }] : [])];
       }
       if (op === "apply") {
-        for (const record of input) if (record.type === "sync_pull_message") applied.push(Number(record.server_seq));
+        const seqs = input.filter(record => record.type === "sync_pull_message").map(record => Number(record.server_seq));
+        // A key change inside the backlog: the batch holding it is refused whole, once, until the
+        // newer key is imported (what the shell side does between two rounds).
+        if (keyChangeAt > 0 && !keyImported && seqs.some(seq => seq >= keyChangeAt)) {
+          const refusal = new Error(`key rotation at server sequence ${keyChangeAt} selected epoch 1; import its authority-confirmed epoch snapshot before sync can continue`);
+          refusals.push(refusal.message);
+          throw refusal;
+        }
+        applied.push(...seqs);
         cursor = Number(input.at(-1).next_after);
         return [{ type: "sync_apply_result", transport_cursor: String(cursor), queued_messages: 1 }];
       }
@@ -244,12 +252,20 @@ async function runBacklogRounds({ behind = 1000, pageSize = 100, pagesPerRound =
   });
   for (let round = 1; round <= 40; round += 1) {
     let pages = 0;
-    const result = await cycle({ ...config, cipher_profile: "age-v1" }, { pushLimit: 2, pullLimit: pageSize },
-      deps(() => { pages += 1; return pages % pagesPerRound === 0; }));
+    let result;
+    try {
+      result = await cycle({ ...config, cipher_profile: "age-v1" }, { pushLimit: 2, pullLimit: pageSize },
+        deps(() => { pages += 1; return pages % pagesPerRound === 0; }));
+    } catch (error) {
+      assert.match(error.message, /import its authority-confirmed epoch snapshot/u);
+      roundCounts.push({ round, refused: true, cursor, posted: postedIds.length });
+      keyImported = true;
+      continue;
+    }
     roundCounts.push({ round, catchingUp: result.catchingUp, cursor, posted: postedIds.length });
     if (result.catchingUp === undefined) break;
   }
-  return { applied, postedIds, roundCounts, cursorNow: cursor, end };
+  return { applied, postedIds, roundCounts, refusals, cursorNow: cursor, end };
 }
 
 test("a 1000-message backlog is read over several bounded rounds: each message once and in order, the waiting message posted once at the end", async () => {
@@ -267,4 +283,18 @@ test("a 1000-message backlog is read over several bounded rounds: each message o
   const counts = roundCounts.slice(0, -1).map(row => Number(row.catchingUp));
   assert.deepEqual(counts, [...counts].sort((a, b) => b - a), "the behind-by count only falls");
   assert.ok(roundCounts.length >= 3 && roundCounts.length <= 6, `rounds taken: ${roundCounts.length}`);
+});
+
+test("a key change in the middle of the backlog: the batch that meets it is refused whole, the read place stays before it, and after the key is imported nothing is applied twice or skipped", async () => {
+  const { applied, postedIds, roundCounts, refusals, cursorNow, end } = await runBacklogRounds({ keyChangeAt: 560 });
+  assert.equal(refusals.length, 1, "refused once, before the key was imported");
+  const refused = roundCounts.find(row => row.refused);
+  assert.ok(refused, "a round ended with the key-needed refusal");
+  assert.equal(refused.posted, 0, "nothing is posted by the refused round");
+  const before = roundCounts[roundCounts.indexOf(refused) - 1];
+  assert.ok(refused.cursor >= before.cursor && refused.cursor < 560, "the read place stops before the batch holding the key change (pages before it were stored, it was not)");
+  assert.deepEqual(applied, Array.from({ length: 1000 }, (_, i) => 11 + i), "every sequence applied exactly once, in order, none skipped");
+  assert.equal(cursorNow, end);
+  assert.equal(postedIds.length, 1, "the waiting message goes out exactly once, after the end");
+  assert.equal(roundCounts.at(-1).catchingUp, undefined);
 });
