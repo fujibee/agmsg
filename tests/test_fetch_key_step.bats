@@ -27,7 +27,12 @@ case "$1" in
     echo "agmsg: fetch of team 't' failed: key rotation at server sequence 7 selected epoch 2; import its authority-confirmed epoch snapshot before sync can continue" >&2
     exit "$rc" ;;
   escrow-sync)
-    if [ -n "$KEY_IGNORE_TERM" ]; then trap '' TERM; sleep "$KEY_IGNORE_TERM" & wait; exit 0; fi
+    if [ -n "$KEY_IGNORE_TERM" ]; then
+      # Ignores TERM, has a child, and starts one more child when TERM arrives (born during the stop).
+      trap 'sleep 27 & echo $! >> "$T/pids"' TERM
+      sleep "$KEY_IGNORE_TERM" & echo $! >> "$T/pids"
+      while :; do wait; done
+    fi
     [ -z "$KEY_HANG" ] || exec sleep "$KEY_HANG"
     [ -z "$KEY_LINE" ] || echo "$KEY_LINE" >&2
     exit "${KEY_RC:-0}" ;;
@@ -131,6 +136,11 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   [ "$rc" -eq 18 ]
   [ $((SECONDS - t0)) -le 5 ]
   [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
-  [ "$(ps -eo command | grep -c "[s]leep 28$")" -eq 0 ]
+  # every process the fixture recorded (its child and the one born during the stop) is gone: by pid, not by name
+  [ "$(wc -l < "$T/pids" | tr -d ' ')" -ge 2 ]
+  local p
+  for p in $(cat "$T/pids"); do
+    if kill -0 "$p" 2>/dev/null; then echo "still running: $p"; return 1; fi
+  done
   [[ "$AGMSG_FETCH_REASON" == *"the key step did not finish within the bound"* ]]
 }

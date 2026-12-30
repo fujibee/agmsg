@@ -36,30 +36,17 @@ agmsg_fetch_lock_live() {
   _agmsg_pid_alive_local "$pid"
 }
 
-# Stops a process and everything it started (its own children only, found by parent pid): TERM first, up to one
-# second for it to end, then KILL for what is still there. A program that ignores TERM cannot keep the caller
-# past its bound. Nothing outside that tree is touched.
-_agmsg_tree_pids() {
-  local root="$1" all pid ppid out="$1" frontier="$1" next
-  all="$(ps -A -o pid= -o ppid= 2>/dev/null)" || all=""
-  while [ -n "$frontier" ]; do
-    next=""
-    while read -r pid ppid; do
-      case " $frontier " in *" $ppid "*) next="$next $pid"; out="$out $pid" ;; esac
-    done <<EOF_TREE
-$all
-EOF_TREE
-    frontier="${next# }"
-  done
-  printf '%s\n' "$out"
-}
-_agmsg_stop_tree() {
-  local root="$1" pids p i=0
-  pids="$(_agmsg_tree_pids "$root")"
-  for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done
-  while [ "$i" -lt 5 ] && kill -0 "$root" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
-  for p in $pids; do kill -KILL "$p" 2>/dev/null || true; done
-  wait "$root" 2>/dev/null || true
+# The key step runs as its own process group (job control gives a background job its own group, whose id is
+# the job's pid), so what it starts, including a child born while it is being stopped, is in that group and
+# nobody else is. At the bound the group gets TERM, up to one second to end, then KILL. A group id cannot be
+# taken by another process while any member is alive, so the signal goes only to the key step's own tree;
+# when no member is left (kill -0 on the group fails) nothing is signalled.
+_agmsg_stop_group() {
+  local pgid="$1" i=0
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  while [ "$i" -lt 5 ] && kill -0 -- "-$pgid" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+  if kill -0 -- "-$pgid" 2>/dev/null; then kill -KILL -- "-$pgid" 2>/dev/null || true; fi
+  wait "$pgid" 2>/dev/null || true
 }
 
 # agmsg_fetch_round <team> <seconds>
@@ -100,11 +87,13 @@ agmsg_fetch_round() {
     if [ "$left" -ge 2 ] && key_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-key.XXXXXX")"; then
       # The key step gets the time that is left, no more: it runs in the background and is stopped
       # at the bound (its own network calls end by their own limits afterwards).
+      set -m
       bash "$remote" escrow-sync "$team" --fetch >/dev/null 2>"$key_err" &
       local key_pid=$!
+      set +m
       while kill -0 "$key_pid" 2>/dev/null && [ $((SECONDS - started)) -lt "$seconds" ]; do sleep 0.2; done
       if kill -0 "$key_pid" 2>/dev/null; then
-        _agmsg_stop_tree "$key_pid"
+        _agmsg_stop_group "$key_pid"
         key_rc=124
         echo "the key step did not finish within the bound (${seconds} s)" >> "$key_err"
       else
