@@ -1068,6 +1068,7 @@ _xl_frontier() { printf '%s\n' "$1" | jq -r --arg m "$2" 'select(.type=="sync_re
   agmsg_sqlite "$db" "UPDATE sync_read_members SET blocked_reason='read-state-limit-exceeded' WHERE member_id='$_xl_bob';
     ALTER TABLE sync_read_members DROP COLUMN blocked_frontier;
     ALTER TABLE sync_read_members DROP COLUMN blocked_limit;
+    DELETE FROM storage_metadata WHERE key='sync_schema_rev';
     UPDATE sync_read_mark SET n=(SELECT n FROM sync_read_dirty WHERE local_team='demo'),
       n_low=(SELECT n_low FROM sync_read_dirty WHERE local_team='demo');" >/dev/null
   # The update: the next cycle adds the columns, sets the stored answer aside, and sends the member.
@@ -1840,8 +1841,9 @@ _longest_argv() {
     WHERE mx.server_instance_id='s' AND mx.remote_team_id='r'
       AND mx.protocol_version=1 AND mx.server_seq='7' AND mx.wire_id<>'w';" |
     grep -q 'USING INDEX sync_messages_server_seq\|USING COVERING INDEX sync_messages_server_seq'
-  # A store whose sync schema predates the index picks it up on the next call.
-  sqlite3 "$db" "DROP INDEX sync_messages_server_seq;"
+  # A store whose sync schema predates the index picks it up on the next call. Such a store carries
+  # an older sync schema revision, or none.
+  sqlite3 "$db" "DROP INDEX sync_messages_server_seq; DELETE FROM storage_metadata WHERE key='sync_schema_rev';"
   prepare_push >/dev/null
   [ "$(sqlite3 "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='sync_messages_server_seq';" | tr -d '\r')" -eq 1 ]
 }

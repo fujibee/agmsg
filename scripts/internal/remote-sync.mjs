@@ -2890,18 +2890,45 @@ export function storageDriverExitGraceMs(busyTimeoutEnv = process.env.AGMSG_BUSY
   return usable + 5000;
 }
 
+// The environment every child the engine starts for the drivers gets: the engine's own, without the
+// sync token, the connection and trust directories, or any age identity. Those never cross to a child.
+export function driverBaseEnvironment(source = process.env) {
+  const environment = { ...source };
+  delete environment.AGMSG_SYNC_TOKEN;
+  delete environment.AGMSG_SYNC_CONNECTION_DIR;
+  delete environment.AGMSG_SYNC_TRUST_DIR;
+  for (const key of Object.keys(environment)) {
+    if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY)/u.test(key)) {
+      delete environment[key];
+    }
+  }
+  return environment;
+}
+
+// Whether the sqlite3 the drivers run accepts `-escape off` (storage.sh `_agmsg_escape_flag`). Asked
+// once per engine process, through bash with the drivers' own stripped environment so it finds the
+// same sqlite3 and sees no secret, and handed to every driver so none of them probes again. A probe
+// that cannot run leaves it unset, and each driver probes for itself as before.
+let sqliteEscapeHint;
+export function sqliteEscapeAnswer(spawnSyncCall = spawnSync, environment = driverBaseEnvironment()) {
+  const given = environment.AGMSG_INTERNAL_SQLITE_ESCAPE;
+  if (given === "on" || given === "off") return given;
+  const probe = spawnSyncCall("bash", ["-c", 'sqlite3 -escape off :memory: "SELECT 1;"'],
+    { stdio: "ignore", env: environment, windowsHide: true, timeout: 10_000 });
+  if (probe.error || probe.signal) return null;
+  return probe.status === 0 ? "on" : "off";
+}
+
 export function runDriver({ args, label, operation, parse, input, rosterFile, team, bindingPath,
   holdsRegistryLock = false, onNotice = null }) {
   return new Promise((resolve, reject) => {
-    const childEnvironment = { ...process.env };
-    delete childEnvironment.AGMSG_SYNC_TOKEN;
-    delete childEnvironment.AGMSG_SYNC_CONNECTION_DIR;
-    delete childEnvironment.AGMSG_SYNC_TRUST_DIR;
-    for (const key of Object.keys(childEnvironment)) {
-      if (/^(?:AGMSG_AGE_IDENTITY|AGMSG_SYNC_AGE_IDENTITY)/u.test(key)) {
-        delete childEnvironment[key];
-      }
+    // Set in this process's own environment, once, so the copy below carries it: nothing is added to
+    // the child's environment after the strip but the roster file.
+    if (sqliteEscapeHint === undefined) {
+      sqliteEscapeHint = sqliteEscapeAnswer();
+      if (sqliteEscapeHint !== null) process.env.AGMSG_INTERNAL_SQLITE_ESCAPE = sqliteEscapeHint;
     }
+    const childEnvironment = driverBaseEnvironment();
     // One named value may be set after the strip, and only this one: the roster
     // file the caller resolved. A general "extra environment" parameter would
     // make this boundary re-openable — any caller could put TOKEN, TRUST_DIR or
