@@ -278,3 +278,21 @@ test("a proxy that answers the CONNECT, then cuts before the handshake with the 
     target.close();
   }
 });
+
+test("an unmarked write cut the instant the connection opens, before any byte of it could have left, still counts as possibly sent", async () => {
+  // `finish` alone would read this as "never sent" (the body was never flushed), but the
+  // connection itself was ready, and Node gives no ordering guarantee between the two -- when in
+  // doubt, an unmarked write must be treated as possibly sent, not freely retried.
+  const server = net.createServer((socket) => { socket.destroy(); }); // no read, no answer, ever
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const config = { server_url: `http://127.0.0.1:${server.address().port}`, remote_team_id: "team-1", server_instance_id: "srv-1" };
+    await assert.rejects(request(config, "/v1/messages", { method: "POST", body: "{}", headers: { "content-type": "application/json" } }), (error) => {
+      assert.equal(error.sentBeforeFailure, true, "the connection was ready, so it counts as sent even though nothing was ever written to it");
+      assert.equal(error.tries, 1, "an unmarked write past that point is never retried");
+      return true;
+    });
+  } finally {
+    server.close();
+  }
+});

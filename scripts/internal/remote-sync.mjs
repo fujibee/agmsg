@@ -2397,6 +2397,12 @@ export function requestIdentity(url, init = {}) {
       if (tcpConnected && !handshakeDone) return "TLS";
       return "connecting";
     };
+    // `finish` proves the request was handed to the wire, but a cut can in principle be noticed
+    // before `finish` fires even though the connection carried every byte already -- Node gives no
+    // guarantee the two orderings cannot interleave. So an unmarked write is treated as possibly
+    // sent as soon as the connection itself is ready (TLS done for an https target, TCP connected
+    // otherwise), not only once `finish` confirms it: when in doubt, it counts as sent.
+    const possiblySent = () => sentToWire || (tcpConnected && handshakeDone);
     const request = transport.request(destination, options, (response) => {
       answerBegun = true;
       const encoding = response.headers["content-encoding"];
@@ -2455,10 +2461,10 @@ export function requestIdentity(url, init = {}) {
     request.once("error", (error) => rejectResponse(Object.assign(signal.aborted
       ? signal.reason : error?.code === "ERR_PROXY_TUNNEL"
         ? Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${error.proxyStatus ? ` (proxy answered ${error.proxyStatus})` : ""}`, { cause: error }), { code: "ERR_PROXY_TUNNEL", proxyStatus: error.proxyStatus })
-        : new TypeError("fetch failed", { cause: error }), { sentBeforeFailure: sentToWire, stage: stageReached() })));
+        : new TypeError("fetch failed", { cause: error }), { sentBeforeFailure: possiblySent(), stage: stageReached() })));
     try { request.end(init.body); } catch (error) {
       request.destroy();
-      rejectResponse(Object.assign(error, { sentBeforeFailure: sentToWire, stage: stageReached() }));
+      rejectResponse(Object.assign(error, { sentBeforeFailure: possiblySent(), stage: stageReached() }));
     }
   });
 }
@@ -4097,7 +4103,9 @@ async function readRangesExchange(config, context) {
   const body = (batch, pageAfter, pageSize) => JSON.stringify(askUnlisted
     ? { updates: batch, page_after: pageAfter, page_limit: pageSize, include_unlisted_members: true }
     : { updates: batch, page_after: pageAfter, page_limit: pageSize });
-  const post = (payload) => requestCall(config, "/v1/read-state/ranges", { method: "POST",
+  // safeToRepeat: the server unions incoming ranges into the stored set (storage.ts syncReadRanges)
+  // rather than appending a log -- a resend of the same update produces the same final ranges.
+  const post = (payload) => requestCall(config, "/v1/read-state/ranges", { method: "POST", safeToRepeat: true,
     headers: { "Content-Type": "application/json" }, body: payload });
   const batches = readRangesBatches(updates);
   const deferred = new Map();
@@ -4790,7 +4798,9 @@ export async function readStateCycle(config, limit, dependencies = {}, roundCapa
     let remaining = updates.filter((update) => !blockedThisCycle.has(update.member_id));
     for (;;) {
       try {
-        page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
+        // safeToRepeat: syncReadState unions incoming ranges into the stored set, so a resend of
+        // the same updates reaches the same final state.
+        page = await requestCall(config, "/v1/read-state/sync", { method: "POST", safeToRepeat: true,
           headers: { "Content-Type": "application/json" },
           body: pageRequest(remaining, null, pageLimit) });
         break;
@@ -4832,7 +4842,8 @@ export async function readStateCycle(config, limit, dependencies = {}, roundCapa
   const seenFrontiers = new Set();
   for (;;) {
     if (pageAfter !== null) {
-      page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
+      // safeToRepeat: an empty-updates page continuation is a pure read.
+      page = await requestCall(config, "/v1/read-state/sync", { method: "POST", safeToRepeat: true,
         headers: { "Content-Type": "application/json" },
         body: pageRequest([], pageAfter, pageLimit) });
     }
@@ -6403,7 +6414,10 @@ export async function writeRosterSnapshot(args, dependencies = {}) {
     maxBlobBytes: 1_048_576, protocolVersion: config.protocol_version,
     projection: { kind: "roster_snapshot", epoch, sequence: rosterSequence, members },
   });
-  const result = await requestCall(config, "/v1/roster-snapshot", { method: "POST",
+  // safeToRepeat: the server upserts by team_id with this exact sequence/epoch/blob
+  // (storage.ts writeRosterSnapshot), or refuses with roster-snapshot-stale if a newer one
+  // already landed -- a resend of the same content is either a no-op or a real, safe refusal.
+  const result = await requestCall(config, "/v1/roster-snapshot", { method: "POST", safeToRepeat: true,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ sequence: rosterSequence, epoch: Number(epoch), blob }) });
   return { type: "roster_snapshot_written", sequence: result.sequence, epoch: result.epoch };
@@ -6667,7 +6681,8 @@ async function committedReadPosition(config, memberIds, known, seededMemberIds, 
   let pageAfter = null;
   let pageCount = 0;
   for (;;) {
-    const page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
+    // safeToRepeat: an empty-updates page is a pure read.
+    const page = await requestCall(config, "/v1/read-state/sync", { method: "POST", safeToRepeat: true,
       headers: { "Content-Type": "application/json" }, body: pageRequest(pageAfter) });
     validateReadStatePage(config, page, pageLimit, pageAfter);
     // The same stream-integrity checks `readStateCycle` already runs:
