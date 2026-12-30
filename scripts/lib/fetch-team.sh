@@ -74,6 +74,11 @@ agmsg_fetch_round() {
       AGMSG_FETCH_REASON="the round trip finished but did not confirm that nothing is left unsent"
       return 1 ;;
     75) AGMSG_FETCH_REASON="another fetch of this team is running" ;;
+    # 4: the server was reached; this computer is still reading older messages (a long backlog, read a page at a
+    # time inside the bound). AGMSG_FETCH_BEHIND is the number still to read.
+    4) AGMSG_FETCH_BEHIND=""
+       [[ "$AGMSG_FETCH_REASON" =~ about\ ([0-9]+)\ to\ go ]] && AGMSG_FETCH_BEHIND="${BASH_REMATCH[1]}"
+       AGMSG_FETCH_REASON="this computer first reads what it missed (about ${AGMSG_FETCH_BEHIND:-many} messages to go)" ;;
     14) AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
     *) [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip failed (exit $rc)" ;;
   esac

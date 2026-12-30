@@ -1115,11 +1115,12 @@ export function createSyncSupervisor({
     // like 0/3, not a failure; only the "nothing queued" claim it would make at
     // 0 is replaced by naming what is still owed. 75: a send or inbox is
     // fetching right now. None of these is a failure.
-    if (code === 0 || code === 3 || code === 13 || code === 75) {
+    if (code === 0 || code === 3 || code === 4 || code === 13 || code === 75) {
       entry.failures = 0;
       if (code !== 75) entry.lastProgressAt = iso(now());
       entry.state = "waiting";
       entry.reason = code === 3 ? "something is still queued for the next round trip"
+        : code === 4 ? "still reading older messages of the team (a long backlog, read a page at a time)"
         : code === 13 ? "the roster and read position from before unlock are still owed"
         : "";
       persist(entry, true);
