@@ -141,6 +141,7 @@ if (process.argv[2] === 'adopt') {
   console.log(JSON.stringify({ status: 'account_mismatch', unchanged: true, message: ACCOUNT_MISMATCH_MESSAGE }));
   process.exit(1);
 }
+
 const child = spawnSync(process.execPath, [real, ...process.argv.slice(2)], { stdio: 'inherit' });
 process.exit(child.status ?? 1);
 JS
@@ -151,4 +152,42 @@ JS
   [ "${output#*Nothing was changed.}" != "$output" ]
   [ "$(shasum -a 256 "$TEST_SKILL_DIR"/run/device/*)" = "$before" ]
   [ "$(device_id)" = "$FIRST_DEVICE" ]
+}
+
+@test "account adoption: resume recovery preserves its structured refusal message and prevents approval fallback" {
+  connect_first_account
+  local proxy="$TEST_SKILL_DIR/refuse-resume.mjs" before
+  cat > "$proxy" <<'JS'
+import { ACCOUNT_MISMATCH_MESSAGE } from './scripts/internal/device-token.mjs';
+console.log(JSON.stringify({ status: 'account_mismatch', unchanged: true, message: ACCOUNT_MISMATCH_MESSAGE }));
+process.exit(1);
+JS
+  before="$(shasum -a 256 "$TEST_SKILL_DIR"/run/device/*)"
+  AGMSG_DEVICE_TOKEN_MODULE="$proxy" run bash -c '
+    . "$SCRIPTS/remote.sh" 2>/dev/null
+    if _remote_device_recover_by_proof "$1"; then exit 0; fi
+    [ "$REMOTE_DEVICE_RECOVER_FALLBACK" = 0 ] || exit 2
+    exit 1
+  ' _ "$ENDPOINT"
+  [ "$status" -eq 1 ]
+  [ "${output#*This computer is connected to another agmsg cloud account.}" != "$output" ]
+  [ "${output#*To keep that account, approve again with the sign-in you used before.}" != "$output" ]
+  [ "$(shasum -a 256 "$TEST_SKILL_DIR"/run/device/*)" = "$before" ]
+}
+
+@test "account adoption: data-origin refusal does not record a mapping or replace its stated message" {
+  run bash -c '
+    . "$SCRIPTS/remote.sh" 2>/dev/null
+    _remote_device_module() {
+      case "$1" in
+        adopt) printf "%s\n" '\''{"status":"account_mismatch","unchanged":true,"message":"Keep the existing account."}'\''; return 1 ;;
+        record-data-plane) : > "$TEST_SKILL_DIR/mapping-written" ;;
+      esac
+    }
+    REMOTE_DEVICE_ID=candidate
+    _remote_device_data_plane_adopt https://api.example.test https://sync.example.test testteam approved
+  '
+  [ "$status" -ne 0 ]
+  [ "$output" = 'agmsg: Keep the existing account.' ]
+  [ ! -e "$TEST_SKILL_DIR/mapping-written" ]
 }

@@ -1,6 +1,7 @@
 // The cloud CLI's no-team approval followed by its first core adoption. Only
 // state words are printed; neither a nonce, a signature nor a token is logged.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -27,14 +28,14 @@ function snapshot(relative = '') {
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     const file = join(relative, entry.name);
     if (entry.isDirectory()) Object.assign(result, snapshot(file));
-    else result[file] = readFileSync(join(installDir, file)).toString('base64');
+    else result[file] = createHash('sha256').update(readFileSync(join(installDir, file))).digest('hex');
   }
   return result;
 }
 function protectedFiles() {
   const stable = snapshot('run/device');
   if (mode === 'engine') {
-    stable['teams/testteam/config.json'] = readFileSync(join(installDir, 'teams/testteam/config.json')).toString('base64');
+    stable['teams/testteam/config.json'] = createHash('sha256').update(readFileSync(join(installDir, 'teams/testteam/config.json'))).digest('hex');
     return stable;
   }
   return { ...stable, ...snapshot('teams'), ...snapshot('db') };

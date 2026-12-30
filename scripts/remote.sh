@@ -1209,6 +1209,18 @@ _remote_device_pending_write() {
 # _remote_device_field <doc> <json path> -> value or empty
 _remote_device_field() { _remote_json_field "$1" "$2" 2>/dev/null || true; }
 
+# A credential check's explicit non-writing refusal keeps its recovery message
+# through every shell caller, rather than becoming a generic "retry shortly".
+_remote_device_unchanged_refusal() {
+  local doc="$1" message
+  case "$doc" in \{*) ;; *) return 1 ;; esac
+  [ "$(_remote_device_field "$doc" '$.unchanged')" = 1 ] || return 1
+  message="$(_remote_device_field "$doc" '$.message')"
+  [ -n "$message" ] || message="Could not check this approval just now. Nothing was changed. Run the same command again."
+  printf 'agmsg: %s\n' "$message" >&2
+  return 0
+}
+
 # --- key escrow ----------------------------------------------------------------
 #
 # A server that lists `key-escrow` keeps a wrapped copy of a team's key so a
@@ -2187,15 +2199,17 @@ _remote_device_data_plane_adopt() {
   # No node, nothing below can run: stop with node's own error, as before, rather than report an
   # empty answer as a token that could not be stored.
   agmsg_resolve_node >/dev/null || return 1
-  _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
   for delay in 0 ${AGMSG_TEST_DP_RETRY_DELAYS:-2 4}; do
     [ "$delay" = 0 ] || sleep "$delay"
-    if state="$(_remote_device_module adopt "$data_origin" "$REMOTE_DEVICE_ID" "" 2>/dev/null)"; then
+    if state="$(_remote_device_module adopt "$data_origin" "$REMOTE_DEVICE_ID" "" --api-origin "$origin" --data-origin "$data_origin" 2>/dev/null)"; then
+      _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
       return 0
     fi
+    if _remote_device_unchanged_refusal "$state"; then return 1; fi
     state="${state%%$'\n'*}"; state="${state%$'\r'}"
     case "$state" in unreachable|bad_response|'') ;; *) break ;; esac
   done
+  _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
   local next=" The approval is kept: run the command again and it uses this approval without a new one."
   case "$state" in
     unreachable) why="$data_origin could not be reached." ;;
@@ -8794,6 +8808,10 @@ _remote_device_recover_by_proof() {
     [ -z "$org" ] || [ "$org" = null ] || echo "agmsg: this machine was already approved in organization '$org'; using it." >&2
     return 0
   fi
+  if _remote_device_unchanged_refusal "$doc"; then
+    REMOTE_DEVICE_RECOVER_FALLBACK=0
+    return 1
+  fi
   status="$(_remote_device_field "$doc" '$.status')"
   case "$status" in
     ''|not_found) REMOTE_DEVICE_RECOVER_FALLBACK=1 ;;
@@ -8920,8 +8938,10 @@ _remote_device_rebuild_body() {
 # _remote_device_adopt <origin> -> stores the approved device and buys its first token.
 # The module's answer is a state word; a refusal is stated, never retried here.
 _remote_device_adopt() {
-  local origin="$1" team="$2" state
-  if state="$(_remote_device_module adopt "$origin" "$REMOTE_DEVICE_ID" "$REMOTE_DEVICE_NONCE" 2>/dev/null)"; then
+  local origin="$1" team="$2" state args
+  args=(adopt "$origin" "$REMOTE_DEVICE_ID" "$REMOTE_DEVICE_NONCE" --api-origin "$origin")
+  [ -z "${REMOTE_DEVICE_DATA_PLANE_URL:-}" ] || args+=(--data-origin "$REMOTE_DEVICE_DATA_PLANE_URL")
+  if state="$(_remote_device_module "${args[@]}" 2>/dev/null)"; then
     # Keys kept in a key file: the organization the server named is recorded in it now, the one
     # write at approval. A failure is said and does not undo the approval.
     if [ -n "${AGMSG_KEY_FILE:-}" ] && [ -n "$REMOTE_DEVICE_ORG" ] && [ -n "$REMOTE_DEVICE_AGENT_NAME" ]; then
@@ -8946,15 +8966,7 @@ _remote_device_adopt() {
     fi
     return 0
   fi
-  case "$state" in
-    \{*)
-      if [ "$(_remote_device_field "$state" '$.unchanged')" = 1 ]; then
-        local refusal_message
-        refusal_message="$(_remote_device_field "$state" '$.message')"
-        printf 'agmsg: %s\n' "$refusal_message" >&2
-        return 1
-      fi ;;
-  esac
+  if _remote_device_unchanged_refusal "$state"; then return 1; fi
   case "$state" in
     '') echo "agmsg: the approved device could not be stored; run the command again" >&2 ;;
     *) echo "agmsg: $(_remote_credential_say "$state" "$team" "$origin" || echo "the server refused the new credential ($state)")" >&2 ;;

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { adopt, ensureDevice, forgetDevice, infoFor, recordDataPlane, resume } from "../scripts/internal/device-token.mjs";
+import { createKeyFile } from "../scripts/internal/key-file.mjs";
 
 const api = "https://api.example.test", sync = "https://sync.example.test";
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -14,8 +16,11 @@ function snapshot(root, base = "") {
   const files = {};
   for (const entry of readdirSync(join(root, base), { withFileTypes: true })) {
     const path = join(base, entry.name);
-    if (entry.isDirectory()) Object.assign(files, snapshot(root, path));
-    else files[path] = readFileSync(join(root, path)).toString("base64");
+    const mode = statSync(join(root, path)).mode & 0o777;
+    if (entry.isDirectory()) {
+      files[`${path}/`] = { mode };
+      Object.assign(files, snapshot(root, path));
+    } else files[path] = { mode, sha256: createHash("sha256").update(readFileSync(join(root, path))).digest("hex") };
   }
   return files;
 }
@@ -38,10 +43,12 @@ async function fixture(fn) {
 }
 
 function server(devices, { failure = null, features = ["device-resume"] } = {}) {
-  const calls = [];
+  const calls = [], urls = [];
+  let oldTokens = 0;
   const fetch = async (url, request = {}) => {
     const path = new URL(url).pathname;
     calls.push(path);
+    urls.push(url);
     if (path === "/v1/health") return failure === "health" ? json({}, 503) : json({ features });
     if (path === "/v1/device/resume/nonce") return json({ nonce: "resume-nonce" });
     if (path === "/v1/device/resume") {
@@ -54,12 +61,17 @@ function server(devices, { failure = null, features = ["device-resume"] } = {}) 
       if (body.device_id === "old" && ["not_found", "old_revoked"].includes(failure)) {
         return json({ error: "device_revoked" }, 401);
       }
+      if (body.device_id === "old" && ["old_unauthenticated", "old_unauthenticated_then_down"].includes(failure)) {
+        oldTokens++;
+        return failure === "old_unauthenticated_then_down" && oldTokens > 1
+          ? json({}, 503) : json({ error: "unauthenticated" }, 401);
+      }
       return token();
     }
     if (path === "/v1/token/nonce") return json({ nonce: "token-nonce" });
     throw new Error(`unexpected fixture request ${path}`);
   };
-  return { fetch, calls };
+  return { fetch, calls, urls };
 }
 
 test("another-org adoption changes no file and buys no candidate token", async () => fixture(async (dir) => {
@@ -85,7 +97,8 @@ for (const [label, devices, options] of [
   ["same org", [row("old", "org-a"), row("new", "org-a")], {}],
   ["old device is explicitly revoked", [row("new", "org-b")], { failure: "old_revoked" }],
   ["server explicitly says no live device", [], { failure: "not_found" }],
-  ["OSS server without org-resume", [], { features: [] }],
+  ["OSS server without org-resume", [], { features: ["device-approval", "env-markers", "claim-fence"] }],
+  ["server health has no feature list", [], { features: null }],
 ]) {
   test(`${label} keeps existing adoption behavior`, async () => fixture(async (dir) => {
     const result = await adopt(api, dir, "new", "candidate", server(devices, options));
@@ -159,4 +172,125 @@ test("absence from this key set's resume list does not mean a still-live old dev
   assert.equal(result.status, "account_check_unavailable");
   assert.equal(result.unchanged, true);
   assert.deepEqual(snapshot(dir), before);
+}));
+
+for (const label of ["old device row gone"]) {
+  test(`${label}: two fresh unauthenticated exchanges permit replacement`, async () => fixture(async (dir) => {
+    const mock = server([row("new", "org-b")], { failure: "old_unauthenticated" });
+    assert.equal((await adopt(api, dir, "new", "candidate", mock)).status, "ok");
+    assert.equal(infoFor(dir, api).device_id, "new");
+    assert.equal(mock.calls.filter((path) => path === "/v1/token/nonce").length, 4);
+    assert.equal(mock.calls.filter((path) => path === "/v1/token").length, 5);
+    assert.deepEqual(new Set(mock.urls.filter((url) => url.endsWith("/v1/token/nonce")).map((url) => new URL(url).origin)), new Set([api, sync]));
+  }));
+}
+
+test("a different key file permits renewal only after two fresh unauthenticated checks at each held address", async () => fixture(async (dir) => {
+  const before = snapshot(dir), oldPublic = ensureDevice(dir).sign_pub;
+  const alternate = join(dir, "alternate-key-file.json");
+  createKeyFile(alternate);
+  const saved = process.env.AGMSG_KEY_FILE;
+  try {
+    process.env.AGMSG_KEY_FILE = alternate;
+    assert.notEqual(ensureDevice(dir).sign_pub, oldPublic);
+    const mock = server([row("new", "org-b")], { failure: "old_unauthenticated" });
+    const result = await adopt(api, dir, "new", "candidate", mock);
+    assert.equal(result.status, "ok");
+    assert.equal(mock.calls.filter((path) => path === "/v1/token/nonce").length, 4);
+    const after = snapshot(dir);
+    assert.deepEqual(after["run/device/sign.key"], before["run/device/sign.key"]);
+    assert.deepEqual(after["run/device/age.key"], before["run/device/age.key"]);
+  } finally {
+    if (saved === undefined) delete process.env.AGMSG_KEY_FILE;
+    else process.env.AGMSG_KEY_FILE = saved;
+  }
+}));
+
+test("a second old-device check failing during an outage changes nothing", async () => fixture(async (dir) => {
+  const before = snapshot(dir);
+  const mock = server([row("new", "org-b")], { failure: "old_unauthenticated_then_down" });
+  const result = await adopt(api, dir, "new", "candidate", mock);
+  assert.equal(result.status, "account_check_unavailable");
+  assert.equal(result.unchanged, true);
+  assert.deepEqual(snapshot(dir), before);
+}));
+
+test("a legacy sync-only cloud binding without its API refuses instead of using the OSS path", async () => fixture(async (dir, config) => {
+  forgetDevice(dir, api);
+  const saved = JSON.parse(readFileSync(config, "utf8"));
+  delete saved.remote_binding.device_endpoint;
+  writeFileSync(config, JSON.stringify(saved));
+  const before = snapshot(dir), mock = server([], { features: ["device-approval", "machine-anchor"] });
+  const result = await adopt(sync, dir, "new", "candidate", mock);
+  assert.equal(result.status, "account_check_unavailable");
+  assert.equal(result.unchanged, true);
+  assert.deepEqual(snapshot(dir), before);
+  assert.deepEqual(mock.calls, ["/v1/health"]);
+}));
+
+test("an unrelated server with unusable health still adopts using only its token route", async () => fixture(async (dir) => {
+  const mock = server([], { failure: "health" });
+  const result = await adopt("https://other-service.test", dir, "new", "candidate", mock);
+  assert.equal(result.status, "ok");
+  assert.deepEqual(mock.calls, ["/v1/token"]);
+  assert.equal(infoFor(dir, api).device_id, "old");
+}));
+
+test("a damaged unrelated team does not block an independent server", async () => fixture(async (dir, config) => {
+  writeFileSync(config, "{");
+  const mock = server([], { failure: "health" });
+  assert.equal((await adopt("https://other-service.test", dir, "new", "candidate", mock)).status, "ok");
+  assert.deepEqual(mock.calls, ["/v1/token"]);
+}));
+
+test("a damaged unrelated config does not block the valid connected service", async () => fixture(async (dir) => {
+  mkdirSync(join(dir, "teams", "damaged"));
+  writeFileSync(join(dir, "teams", "damaged", "config.json"), "{");
+  const mock = server([row("old", "org-a"), row("new", "org-a")]);
+  assert.equal((await adopt(api, dir, "new", "candidate", mock)).status, "ok");
+}));
+
+test("a protected resume never creates a missing age key or changes directory modes", async () => fixture(async (dir) => {
+  const deviceDir = join(dir, "run", "device");
+  rmSync(join(deviceDir, "age.key"));
+  chmodSync(deviceDir, 0o755);
+  const before = snapshot(dir), mock = server([row("old", "org-a"), row("new", "org-b")]);
+  const result = await resume(api, dir, { orgId: "org-b" }, mock);
+  assert.equal(result.status, "account_check_unavailable");
+  assert.equal(result.unchanged, true);
+  assert.deepEqual(snapshot(dir), before);
+  assert.deepEqual(mock.calls, []);
+}));
+
+test("approval origins protect a legacy binding with no saved API relationship", async () => fixture(async (dir, config) => {
+  forgetDevice(dir, api);
+  const saved = JSON.parse(readFileSync(config, "utf8"));
+  delete saved.remote_binding.device_endpoint;
+  writeFileSync(config, JSON.stringify(saved));
+  const before = snapshot(dir), mock = server([row("old", "org-a"), row("new", "org-b")]);
+  const result = await adopt(api, dir, "new", "candidate", { ...mock, apiOrigin: api, dataOrigin: sync });
+  assert.equal(result.status, "account_mismatch");
+  assert.equal(result.unchanged, true);
+  assert.deepEqual(snapshot(dir), before);
+}));
+
+test("a legacy binding's saved data-plane mapping still finds the real API", async () => fixture(async (dir, config) => {
+  const saved = JSON.parse(readFileSync(config, "utf8"));
+  delete saved.remote_binding.device_endpoint;
+  writeFileSync(config, JSON.stringify(saved));
+  const mock = server([row("old", "org-a"), row("new", "org-b")]);
+  assert.equal((await adopt(sync, dir, "new", "candidate", mock)).status, "account_mismatch");
+}));
+
+test("resume uses its verified candidate data origin to protect a wholly legacy sync-only binding", async () => fixture(async (dir, config) => {
+  forgetDevice(dir, api);
+  const saved = JSON.parse(readFileSync(config, "utf8"));
+  delete saved.remote_binding.device_endpoint;
+  writeFileSync(config, JSON.stringify(saved));
+  const before = snapshot(dir), mock = server([row("old", "org-a"), row("new", "org-b")]);
+  const result = await resume(api, dir, { orgId: "org-b" }, mock);
+  assert.equal(result.status, "account_mismatch");
+  assert.equal(result.unchanged, true);
+  assert.deepEqual(snapshot(dir), before);
+  assert.deepEqual(mock.calls, ["/v1/device/resume/nonce", "/v1/device/resume"]);
 }));

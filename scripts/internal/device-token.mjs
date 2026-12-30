@@ -18,9 +18,11 @@
 //       device_id is null. Exit 0. state: ok|device_revoked|device_expired|
 //       grant_missing|audience_mismatch|rate_limited|device_replaced (the last refusal).
 //   keys                       -> {device_recipient, device_sign_key}; makes the keys. Exit 0.
-//   adopt <endpoint> <device_id> <nonce>
+//   adopt <endpoint> <device_id> <nonce> [--api-origin <url>] [--data-origin <url>]
 //       stores device_id for that server and exchanges the nonce for the first
-//       token. Exit 0, nothing on stdout; exit 1 with the refusal code alone on stdout.
+//       token. Origins are the API/data addresses of the approval already in hand.
+//       Exit 0, nothing on stdout; exit 1 with the refusal code alone on stdout,
+//       or {status, unchanged:true, message} when its account check wrote nothing.
 //   sign-grant <endpoint> <team_id>...
 //       -> {status:"ok", body:{client_id, device_id, nonce, audience, team_ids, sig}} exit 0;
 //          {status:<code>, message} exit 1. Send only the `body` object.
@@ -519,70 +521,101 @@ function accountCheckUnavailable() {
     message: "Could not check this approval just now. Nothing was changed. Run the same command again." };
 }
 
-// An install has one device per audience, not one per team. Compare the server's
-// live key-set rows before replacing any audience's credential. API and sync
-// origins belong to one service, including an older logout that forgot only API.
-async function checkAccountAdoption(endpoint, installDir, candidateId, opts, knownRows = null) {
+// Resolve only local service links before deciding whether a network check is
+// relevant. Explicit origins come from the approval answer already in hand.
+function accountService(endpoint, installDir, opts) {
   const origin = audienceOf(endpoint), p = paths(installDir);
   const meta = readMeta(p), held = meta.devices ?? {};
-  if (!Object.values(held).some(Boolean)) return null;
+  if (!Object.values(held).some(Boolean)) return { protected: false };
   const normalize = (value) => {
     try { return typeof value === "string" && value ? audienceOf(value) : null; } catch { return null; }
   };
-  const bindings = [];
-  let names;
+  const pairs = Object.entries(meta.data_plane ?? {})
+    .map(([api, data]) => [normalize(api), normalize(data)]).filter(([api, data]) => api && data);
+  const bindings = [], service = new Set([origin]);
+  for (const value of [opts.apiOrigin, opts.dataOrigin]) {
+    const address = normalize(value);
+    if (address) service.add(address);
+  }
+  const closeService = () => {
+    let changed;
+    do {
+      changed = false;
+      for (const [a, d] of [...pairs, ...bindings.map((b) => [b.api, b.data])]) {
+        if (!service.has(a) && !service.has(d)) continue;
+        if (!service.has(a) || !service.has(d)) changed = true;
+        service.add(a); service.add(d);
+      }
+    } while (changed);
+  };
+  let names, damaged = false;
   try { names = readdirSync(join(installDir, "teams")); }
-  catch (error) { if (error.code === "ENOENT") return null; return accountCheckUnavailable(); }
+  catch (error) {
+    if (error.code === "ENOENT") return { protected: false };
+    names = []; damaged = true;
+  }
   for (const name of names) {
     let config;
     try { config = JSON.parse(readFileSync(join(installDir, "teams", name, "config.json"), "utf8")); }
-    catch (error) { if (error.code === "ENOENT") continue; return accountCheckUnavailable(); }
+    catch (error) { if (error.code !== "ENOENT") damaged = true; continue; }
     const binding = config?.remote_binding;
     if (!binding || binding.disconnected_at) continue;
     const data = normalize(binding.endpoint);
     const api = normalize(binding.device_endpoint) ?? data;
     if (api && data) bindings.push({ api, data });
   }
-  if (!bindings.some(({ api, data }) => held[api] || held[data])) return null;
-  const pairs = Object.entries(meta.data_plane ?? {})
-    .map(([api, data]) => [normalize(api), normalize(data)]).filter(([api, data]) => api && data);
-  const api = bindings.find((b) => b.data === origin)?.api
+  closeService();
+  const hasHeld = [...service].some((address) => held[address]);
+  const protects = hasHeld && bindings.some((b) => service.has(b.api) || service.has(b.data));
+  if (!protects) return { protected: false, uncertain: hasHeld && damaged, readOnly: bindings.length > 0 };
+  const api = normalize(opts.apiOrigin) ?? bindings.find((b) => b.data === origin && b.api !== b.data)?.api
     ?? pairs.find(([, data]) => data === origin)?.[0] ?? origin;
+  return { protected: true, readOnly: true, held, bindings, service, closeService, normalize, api };
+}
+
+// An install has one device per audience, not one per team. A protected check
+// reads the existing keys and compares live rows before any local write.
+async function checkAccountAdoption(endpoint, installDir, candidateId, opts, knownRows = null) {
+  const context = accountService(endpoint, installDir, opts);
+  if (context.uncertain) return accountCheckUnavailable();
+  if (!context.protected) return null;
+  const { held, service, closeService, normalize, api } = context;
   const fetchImpl = opts.fetch ?? globalThis.fetch;
   let answer = knownRows ? { status: "ok", devices: knownRows } : null;
   if (!answer) {
     const features = await serverFeatures(api, fetchImpl);
     if (!Array.isArray(features)) return accountCheckUnavailable();
-    // The OSS server has no org-resume contract; its adoption stays as it was.
-    if (!features.includes("device-resume")) return null;
+    // The cloud gateway advertises machine-anchor, but serves no resume route.
+    // A legacy binding can retain its sync device without remembering the API.
+    // Do not mistake that state for the OSS server, which has neither feature.
+    if (!features.includes("device-resume")) {
+      if (features.includes("machine-anchor")) return accountCheckUnavailable();
+      return null;
+    }
     try { answer = await resumeDevices(api, installDir, { ...opts, readOnly: true }); }
     catch { return accountCheckUnavailable(); }
   }
   if (answer.status === "not_found") answer = { status: "ok", devices: [] };
   if (answer.status !== "ok") return accountCheckUnavailable();
   const candidate = answer.devices.find((row) => row.device_id === candidateId);
-  const service = new Set([origin, api]);
   const candidateData = normalize(candidate?.data_origin);
   if (candidateData) service.add(candidateData);
-  // Close the service's known API/data links. This does not join unrelated servers.
-  let changed;
-  do {
-    changed = false;
-    for (const [a, d] of [...pairs, ...bindings.map((b) => [b.api, b.data])]) {
-      if (!service.has(a) && !service.has(d)) continue;
-      if (!service.has(a) || !service.has(d)) changed = true;
-      service.add(a); service.add(d);
-    }
-  } while (changed);
-  if (!bindings.some((b) => service.has(b.api) && (held[b.api] || held[b.data]))) return null;
+  closeService();
   const oldIds = new Set([...service].map((address) => held[address]).filter(Boolean));
   const liveOld = answer.devices.filter((row) => oldIds.has(row.device_id));
   // Resume lists this key set only. Absence could also mean a changed key file,
   // so confirm each absent old device's explicit retirement without caching a
   // token or refusal. A live device or an unclear answer cannot be overwritten.
-  for (const id of oldIds) {
+  for (const [address, id] of Object.entries(held)) {
+    if (!service.has(address)) continue;
     if (liveOld.some((row) => row.device_id === id)) continue;
-    const checked = await exchangeToken(api, installDir, id, { ...opts, nonce: null, readOnly: true });
+    let checked = await exchangeToken(address, installDir, id, { ...opts, nonce: null, readOnly: true });
+    if (checked.status === "unauthenticated") {
+      // A missing row or changed key is also unusable, but confirm it with a
+      // second freshly issued nonce rather than trusting one failed exchange.
+      checked = await exchangeToken(address, installDir, id, { ...opts, nonce: null, readOnly: true });
+      if (checked.status === "unauthenticated") continue;
+    }
     if (!["device_revoked", "device_expired", "device_replaced"].includes(checked.status)) return accountCheckUnavailable();
   }
   if (!liveOld.length) return null;
@@ -708,14 +741,21 @@ export function pickResumeCandidates(devices, hint = {}) {
 export async function resume(endpoint, installDir, hint = {}, opts = {}) {
   const audience = audienceOf(endpoint);
   const p = paths(installDir);
-  const found = await resumeDevicesRetrying(endpoint, installDir, opts);
+  const accountOpts = { ...opts, dataOrigin: opts.dataOrigin ?? hint.dataOrigin };
+  let found;
+  try {
+    const context = accountService(endpoint, installDir, accountOpts);
+    if (context.uncertain) return accountCheckUnavailable();
+    found = await resumeDevicesRetrying(endpoint, installDir, { ...opts, readOnly: context.readOnly || opts.readOnly });
+  } catch { return accountCheckUnavailable(); }
   if (found.status !== "ok") return found;
   const picked = pickResumeCandidates(found.devices, hint);
   if (picked.status !== "ok") return picked;
   let last = { status: "not_found" };
   for (const device of picked.candidates) {
     let refusal;
-    try { refusal = await checkAccountAdoption(endpoint, installDir, device.device_id, opts, found.devices); }
+    try { refusal = await checkAccountAdoption(endpoint, installDir, device.device_id,
+      { ...accountOpts, apiOrigin: opts.apiOrigin ?? endpoint, dataOrigin: accountOpts.dataOrigin ?? device.data_origin }, found.devices); }
     catch { return accountCheckUnavailable(); }
     if (refusal) return refusal;
     last = await exchangeToken(audience, installDir, device.device_id, { ...opts, nonce: null, force: true });
@@ -1168,7 +1208,14 @@ async function main(argv) {
     const b = codeBody(need());
     out({ device_recipient: b.device_recipient, device_sign_key: b.device_sign_key });
   } else if (command === "adopt") {
-    const r = await adopt(rest[0], need(), rest[1], rest[2]);
+    const opts = {};
+    for (let index = 3; index < rest.length; index += 2) {
+      if (!rest[index + 1] || !["--api-origin", "--data-origin"].includes(rest[index])) {
+        throw new Error("adopt expects --api-origin <url> or --data-origin <url>");
+      }
+      opts[rest[index] === "--api-origin" ? "apiOrigin" : "dataOrigin"] = rest[index + 1];
+    }
+    const r = await adopt(rest[0], need(), rest[1], rest[2], opts);
     if (r.status === "ok") process.exit(0);
     if (r.unchanged === true) { out(r); process.exit(1); }
     process.stdout.write(`${r.status}\n`);
