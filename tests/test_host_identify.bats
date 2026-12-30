@@ -18,6 +18,86 @@ teardown() { teardown_test_env; }
 identify() { bash "$SCRIPTS/terminal-record.sh" identify "$@"; }
 record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
 
+isolate_cli_detection() {
+  unset CODEX_SANDBOX CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID GEMINI_CLI GEMINI_API_KEY GROK_SESSION_ID
+  # The real runner may itself be a detected CLI; make ancestors deterministic.
+  printf '\ncompat_get_comm() { echo bash; }\ncompat_get_ppid() { echo 1; }\n' >> "$SCRIPTS/lib/compat.sh"
+}
+
+@test "host identify JSON: live host types come from manifests, with no record write" {
+  JARVIS_HATCHLING_ID=hatch-1 CLAUDE_CODE_REMOTE=1 run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"muse","agent_type":"muse"}' ]
+  [ -z "$(record)" ]
+  CLAUDE_CODE_REMOTE=1 run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"claude-code-remote","agent_type":"claude-code"}' ]
+  GROK_BOT_CLAIM_PRINCIPAL=p run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"grokbot","agent_type":"grok-build"}' ]
+}
+
+@test "host identify JSON: write works in either option order and reconciles stale records" {
+  printf 'grokbot\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  CLAUDE_CODE_REMOTE=1 run identify --write --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"claude-code-remote","agent_type":"claude-code"}' ]
+  [ "$(record)" = claude-code-remote ]
+  JARVIS_HATCHLING_ID=hatch-1 run identify --json --write
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"muse","agent_type":"muse"}' ]
+  [ "$(record)" = muse ]
+}
+
+@test "host identify JSON: a named Dot stays Dot with null type despite CLI and live host signals" {
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  CODEX_THREAD_ID=thread CLAUDE_CODE_REMOTE=1 run identify --json --write
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"dots","agent_type":null}' ]
+  [ "$(record)" = dots ]
+}
+
+@test "host identify JSON: recorded hosts retain their manifest type without a live signal" {
+  printf 'grokbot\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"grokbot","agent_type":"grok-build"}' ]
+}
+
+@test "host identify JSON: plain uses actual CLI detection" {
+  isolate_cli_detection
+  CODEX_THREAD_ID=thread run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"plain","agent_type":"codex"}' ]
+  CLAUDE_CODE_SESSION_ID=session run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"plain","agent_type":"claude-code"}' ]
+}
+
+@test "host identify JSON: plain without detected CLI reports null instead of the detector default" {
+  isolate_cli_detection
+  run identify --json --write
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"plain","agent_type":null}' ]
+  [ -z "$(record)" ]
+}
+
+@test "host identify JSON: manifest type is data, escaped without shell execution" {
+  local value=$'type\\name\t"quotes"\r$(exit 3)'
+  printf 'agent_type=%s\n' "$value" >> "$SCRIPTS/drivers/terminals/dots/terminal.conf"
+  printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run identify --json
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .agent_type <<<"$output")" = "$value" ]
+}
+
+@test "host identify JSON: unknown options fail before writing a record" {
+  CLAUDE_CODE_REMOTE=1 run identify --json --write --unknown
+  [ "$status" -eq 2 ]
+  [[ "$output" == *'unknown identify option: --unknown' ]]
+  [ -z "$(record)" ]
+}
+
 @test "host identify: no signal and no record is plain, said as such, and nothing is recorded" {
   run identify --write
   [ "$status" -eq 0 ]
