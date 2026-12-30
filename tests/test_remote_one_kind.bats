@@ -333,6 +333,27 @@ mode_question_fails() {
   mode_question_fails 404
 }
 
+@test "one kind: a health that does not list the name is an older server: today's route, the mode question is not asked" {
+  skip_if_no_age
+  three_epoch_team
+  start_mock MOCK_FEATURES="$NOT_LISTING_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  [ "$(requests_made | grep -c '/mode$')" -eq 0 ]
+}
+
+@test "one kind: a health that cannot be read stops a new connect with the check text, never as an older server" {
+  skip_if_no_age
+  three_epoch_team
+  start_mock MOCK_FEATURES="$ONE_KIND_FEATURES" MOCK_HEALTH_CURL_STATUS=500
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "agmsg: Could not check with the server how team 'testteam' keeps its key, so it was not connected. Run the same command again. None of its keys were sent."
+  [ "$(requests_made | grep -c '^POST /v1/keys')" -eq 0 ]
+  [ "$(requests_made | grep -c '/mode$')" -eq 0 ]
+}
+
 @test "one kind: a team the server keeps under its own key goes today's route and no epoch is sent" {
   skip_if_no_age
   three_epoch_team

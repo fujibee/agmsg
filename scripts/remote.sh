@@ -1502,6 +1502,7 @@ _remote_key_wait_route() {
 # nothing missing it sends the newest epoch once more as a repeat check: the
 # same key already held there is fine; another key is a stop.
 _REMOTE_ONE_KIND_FROM_FIRST_EPOCH=0
+_REMOTE_ONE_KIND_LISTED=0
 # One private, run-scoped copy of the server's public answer. Every body still
 # checks local own-key intent; legacy permission checks reuse this answer.
 # A killed run may leave this private file: it contains public metadata and
@@ -5296,6 +5297,17 @@ cmd_connect() {
      && _remote_server_lists_feature "$endpoint" one-team-kind; then
     _remote_own_key_preflight "$team" || exit 1
   fi
+  # A new connect of a team that holds a key of its own: the server's health decides what the server is. A health
+  # that cannot be read is not known, so the connect stops here rather than treat the server as an older one.
+  if { [ -z "$live_endpoint" ] || [ "$live_endpoint" = "null" ] || { [ -n "$live_disconnected" ] && [ "$live_disconnected" != "null" ]; }; } \
+     && [ -n "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" ] \
+     && [ "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" != "null" ]; then
+    _remote_server_lists_feature "$endpoint" one-team-kind || true
+    if [ "$_REMOTE_HEALTH_OK" -ne 1 ]; then
+      echo "agmsg: Could not check with the server how team '$team' keeps its key, so it was not connected. Run the same command again. None of its keys were sent." >&2
+      exit 1
+    fi
+  fi
   # Key escrow: a server that keeps a wrapped copy of the team key gets a team
   # sealed with a new key (age-v1), so another machine can join without a
   # hand-carried key. This is the default whenever the server offers it and
@@ -5481,8 +5493,16 @@ cmd_connect() {
   # epoch 1 up, is sent under the account's lock.
   if [ "$device_approved" -eq 1 ] && [ "$resume_escrow" -eq 0 ] && [ "$REMOTE_DEVICE_E2EE" -eq 1 ] \
      && [ -n "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" ] \
+     && [ "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" != "null" ]; then
+    # The server's own health decides, not the shape of an answer: a health that lists one-team-kind is asked
+    # the mode question; one that does not list it is an older or open-source server (today's route, no
+    # question); a health that cannot be read is not known, so a new connect stops rather than guess.
+    if _remote_server_lists_feature "$endpoint" one-team-kind; then _REMOTE_ONE_KIND_LISTED=1; else _REMOTE_ONE_KIND_LISTED=0; fi
+  fi
+  if [ "$device_approved" -eq 1 ] && [ "$resume_escrow" -eq 0 ] && [ "$REMOTE_DEVICE_E2EE" -eq 1 ] \
+     && [ -n "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" ] \
      && [ "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" != "null" ] \
-     && _remote_server_lists_feature "$endpoint" one-team-kind; then
+     && [ "$_REMOTE_ONE_KIND_LISTED" -eq 1 ]; then
     _remote_one_kind_ask_mode "$endpoint" "$team" "$team_id" || exit 1
     if [ "$_REMOTE_ONE_KIND_MODE" != "own" ]; then
       REMOTE_DEVICE_E2EE=0
