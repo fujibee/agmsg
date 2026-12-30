@@ -7704,7 +7704,7 @@ function releaseTeamConfigLockSync(held) {
   // once more; still away = leave, the judge that puts it back frees the lock.
   // Nothing is unlinked on a look, and no marker held means nothing removed.
   const ownerPath = join(held.lockDir, ".owner");
-  const mine = join(held.lockDir, `.freeing.${Math.floor(Date.now() / 1000)}.${process.pid}.${randomBytes(2).toString("hex")}`);
+  const mine = join(held.lockDir, `.freeing.${Math.floor(Date.now() / 1000)}.${process.pid}.${hostname().replace(/[^A-Za-z0-9-]/g, "_")}.${randomBytes(2).toString("hex")}`);
   const claim = () => { try { renameSync(ownerPath, mine); return true; } catch { return false; } };
   if (!claim()) {
     try { writeFileSync(join(held.lockDir, `.released.${held.token}`), "", { flag: "wx", mode: 0o600 }); } catch { /* already there, or the directory is gone */ }

@@ -469,3 +469,38 @@ host h
   '
   grep -qF "OWNED" <<<"$output"
 }
+
+# A claim from the future (the clock moved) is taken only when the directory is
+# over 10 minutes old AND the claimant, on this machine, is not running.
+future_claim_case() {   # <dir age s> <claimant pid> <host tag or "mine"> -> status of one _agmsg_lock_break_stale
+  local tag="$3"
+  [ "$tag" = mine ] && tag="$(bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_host_tag')"
+  rm -rf "$LOCK" "$LOCK.holder"
+  mkdir "$LOCK"
+  printf 'token T\npid 4242\ncommand t\nhost %s\n' "$(hostname)" > "$LOCK.holder"
+  : > "$LOCK/.freeing.$(( $(date +%s) + 86400 )).$2.$tag.ab"
+  touch -t "$(ago "$1")" "$LOCK" "$LOCK.holder"
+  bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
+}
+
+@test "a claim from the future: taken only when the directory is over 10 minutes old AND the claimant here is not running; otherwise it waits" {
+  run future_claim_case 700 999999 mine
+  [ "$status" -eq 0 ]
+  run future_claim_case 700 $$ mine
+  [ "$status" -ne 0 ]
+  run future_claim_case 100 999999 mine
+  [ "$status" -ne 0 ]
+  run future_claim_case 700 999999 anotherhost
+  [ "$status" -ne 0 ]
+}
+
+@test "a claim without an epoch (an older agmsg's name) leaves the decision to the directory rule alone" {
+  mkdir "$LOCK"
+  printf 'token T\npid 4242\ncommand t\nhost %s\n' "$(hostname)" > "$LOCK.holder"
+  : > "$LOCK/.freeing.7"
+  touch -t "$(ago 700)" "$LOCK" "$LOCK.holder"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
+  [ "$status" -eq 0 ]
+}

@@ -286,6 +286,13 @@ _agmsg_lock_discard_holder_of() {
   return 0
 }
 
+# This machine's name made safe for a claim's file name (no dots, no slashes).
+_agmsg_lock_host_tag() {
+  local h="${HOSTNAME:-}"
+  [ -n "$h" ] || h="$(hostname 2>/dev/null)"
+  printf '%s' "${h//[^A-Za-z0-9-]/_}"
+}
+
 # Epoch seconds now: bash 5's own variable, else date (bash 3.2).
 _agmsg_lock_now() {
   if [ -n "${EPOCHSECONDS:-}" ]; then printf '%s' "$EPOCHSECONDS"; else date +%s; fi
@@ -298,8 +305,9 @@ _agmsg_lock_now() {
 # counted at work here (the directory rule decides). Returns 0 when a claim at
 # work is in the directory or beside it.
 _agmsg_lock_claim_at_work() {
-  local lock="$1" f rest ep now
+  local lock="$1" f rest ep now r2 cpid ctag mytag
   now="$(_agmsg_lock_now)"
+  mytag="$(_agmsg_lock_host_tag)"
   for f in "$lock"/.freeing.* "$lock"/.judging.* "$lock".owner.releasing.*; do
     [ -e "$f" ] || continue
     case "$f" in
@@ -307,9 +315,24 @@ _agmsg_lock_claim_at_work() {
       *.freeing.*) rest="${f##*/.freeing.}" ;;
       *) rest="${f##*/.judging.}" ;;
     esac
-    ep="${rest%%.*}"
+    ep="${rest%%.*}"; r2="${rest#*.}"; cpid="${r2%%.*}"; ctag="${r2#*.}"; ctag="${ctag%%.*}"
+    # no epoch (older agmsg): the directory rule alone decides
     case "$ep" in ''|*[!0-9]*) continue ;; esac
-    if [ $((now - ep)) -lt 120 ] && [ "$ep" -le $((now + 5)) ]; then return 0; fi
+    if [ "$ep" -gt $((now + 5)) ]; then
+      # A claim from the FUTURE (the clock moved): waiting for ever would block
+      # the registry for good, so it is taken only when BOTH hold: the directory
+      # is over 10 minutes old AND the claimant, on THIS machine (the host tag in
+      # the name), is not running. Alive, another machine, or not to be judged:
+      # wait. The claimant and the original holder are different processes; the
+      # name carries the claimant's own pid and host.
+      if [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ] && [ "$ctag" = "$mytag" ] \
+         && _agmsg_pid_valid "$cpid" 2147483647 2>/dev/null && _agmsg_lock_load_liveness \
+         && ! _agmsg_pid_alive_local "$cpid"; then
+        continue
+      fi
+      return 0
+    fi
+    if [ $((now - ep)) -lt 120 ]; then return 0; fi
   done
   return 1
 }
@@ -358,7 +381,7 @@ _agmsg_lock_break_stale() {
   [ -d "$lock" ] || return 1
   _agmsg_lock_load_liveness || return 1
   if [ -e "$lock/.owner" ]; then
-    judging="$lock/.judging.$(_agmsg_lock_now).$$.${RANDOM:-0}"
+    judging="$lock/.judging.$(_agmsg_lock_now).$$.$(_agmsg_lock_host_tag).${RANDOM:-0}"
     mv "$lock/.owner" "$judging" 2>/dev/null || return 1
     tok="$(_agmsg_lock_file_token "$judging")"
     recfile=""
@@ -394,11 +417,12 @@ _agmsg_lock_break_stale() {
   for f in "$lock"/.judging.*; do [ -e "$f" ] && { agefile="$f"; break; }; done
   # A claim at work (a release or a free holding the marker under its own name)
   # is not a lock without a marker: such a directory is judged by the age of the
-  # claimed file alone, never by the dead record beside it.
+  # DIRECTORY alone (never by the dead record beside it, and never by the claimed
+  # file's own time, which a rename keeps from the old marker).
   claiming=0
   _agmsg_lock_claim_at_work "$lock" && return 1
   for f in "$lock"/.freeing.* "$lock".owner.releasing.*; do
-    [ -e "$f" ] && { claiming=1; agefile="$f"; break; }
+    [ -e "$f" ] && { claiming=1; break; }
   done
   recfile=""
   if [ "$claiming" = 1 ]; then
@@ -449,7 +473,7 @@ _agmsg_lock_break_stale() {
 # back without overwriting. $2 = the token the caller expects.
 _agmsg_lock_free() {
   local lock="$1" expect="$2" held got
-  held="$lock/.freeing.$(_agmsg_lock_now).$$.${RANDOM:-0}"
+  held="$lock/.freeing.$(_agmsg_lock_now).$$.$(_agmsg_lock_host_tag).${RANDOM:-0}"
   mv "$lock/.owner" "$held" 2>/dev/null || return 1
   got="$(_agmsg_lock_file_token "$held")"
   if [ -n "$expect" ] && [ "$got" = "$expect" ]; then
@@ -740,7 +764,7 @@ _agmsg_lock_drop() {
   # back finds the mark and frees the lock by the same rule.
   local held="" marker
   if [ -n "$mine" ] && [ -d "$l" ]; then
-    held="$l.owner.releasing.$(_agmsg_lock_now).$$.${RANDOM:-0}"
+    held="$l.owner.releasing.$(_agmsg_lock_now).$$.$(_agmsg_lock_host_tag).${RANDOM:-0}"
     if ! mv "$l/.owner" "$held" 2>/dev/null; then
       ( umask 077; : > "$l/.released.$mine" ) 2>/dev/null || true
       if ! mv "$l/.owner" "$held" 2>/dev/null; then return 0; fi
