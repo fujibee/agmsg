@@ -129,6 +129,12 @@ _remote_local_roster_count() {
 _remote_team_config() { printf '%s' "$TEAMS_DIR/$1/config.json"; }
 _remote_sync_config_file() {
   local encoded
+  # A name made only of A-Z a-z 0-9 . _ - encodes to itself: no process for it. Any other
+  # name goes the long way below.
+  case "$1" in
+    ''|*[!A-Za-z0-9._-]*) ;;
+    *) printf '%s/remote-sync/%s.json' "$(agmsg_storage_dir)" "$1"; return 0 ;;
+  esac
   encoded="$(python3 -c \
     "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=\"-_.!~*'()\"))" \
     "$1")"
@@ -5915,6 +5921,10 @@ EOF
       else
         echo "		encryption: age-v1, key present"
       fi
+      final_unreadable="$(_remote_quarantine_final_count "$team")"
+      if [ -n "$final_unreadable" ]; then
+        echo "		messages not shown: $final_unreadable (sent with an older key after the key was changed)"
+      fi
     else
       echo "		encryption: age-v1, local key missing"
     fi
@@ -6061,7 +6071,7 @@ _remote_status_json_one() {
   fi
   local credential_json
   credential_json="$(_remote_credential_info "$team")"
-  printf '%s' "$raw" | CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+  printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, re, shlex, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -6142,6 +6152,10 @@ if refusal and refusal.get("code") in ("key-approval-required", "key-import-requ
         if route == "own" and binding.get("team_mode") != "own":
             status["key_status"]["state"] = "checking"
             status["key_status"]["handoff_if_own_key"] = True
+# Messages sealed with a key older than the one in force at their place: final, never
+# blocking. Always present, 0 when none; a missing key is reported elsewhere.
+status["messages_sealed_with_older_key"] = int(os.environ["OLD_KEY_COUNT"]) \
+    if os.environ.get("OLD_KEY_COUNT", "").isdigit() else 0
 if os.environ.get("ENGINE_RUNNER"):
     status["engine_runner"] = os.environ["ENGINE_RUNNER"]
 # The device credential, when this install holds one: the device id, how long the cached token
@@ -6354,6 +6368,61 @@ _remote_quarantine_has_malformed() {
     0) return 1 ;;
     *) return 0 ;;
   esac
+}
+
+# Count of this team's stored rows refused because they were sealed with a key OLDER
+# than the one in force at their place. They are final (no key makes them readable
+# here, so they never block), and status says how many. Rows waiting for a missing
+# key are never counted here. The storage driver answers it (every driver, whichever
+# store file or partition the team uses): one driver process per call, read only. A
+# driver without the operation, or any failure, prints nothing, and status goes on.
+_remote_quarantine_final_count() {
+  local team="$1" cfg server remote protocol out count
+  cfg="$(_remote_team_config "$team")"
+  [ -f "$cfg" ] || return 0
+  # A row can only be "older than the key in force" where a key change is known here:
+  # a key_rotated line in the roster journal, or an epoch revision above the first in the
+  # team config (key.sh gives the first epoch revision 0 and writes it twice, as
+  # remote_key.current and remote_key.epochs[0]; every later epoch has a higher number; a
+  # computer that started above a change holds one and may have no journal line).
+  # Anywhere else the answer is 0 without a process. Read with the shell's own read and
+  # a regular expression: no command substitution, no dirname, and nothing quadratic
+  # (a prefix cut or a replace over the whole text is, in bash 3.2).
+  local _kc_text _kc_known=0 _kc_re='"epoch_revision"[[:space:]]*:[[:space:]]*"?0*[1-9]'
+  if [ -f "${cfg%/*}/roster.jsonl" ]; then
+    IFS= read -r -d '' _kc_text < "${cfg%/*}/roster.jsonl" || true
+    case "$_kc_text" in *'"key_rotated"'*) _kc_known=1 ;; esac
+  fi
+  if [ "$_kc_known" = 0 ]; then
+    IFS= read -r -d '' _kc_text < "$cfg" || true
+    [[ "$_kc_text" =~ $_kc_re ]] && _kc_known=1
+  fi
+  if [ "$_kc_known" = 0 ]; then
+    # A computer that started above a change (unlock or escrow) holds its epochs in the
+    # sync configuration kept with the store, not in the team config.
+    local _kc_sync
+    _kc_sync="$(_remote_sync_config_file "$team")"
+    if [ -f "$_kc_sync" ]; then
+      IFS= read -r -d '' _kc_text < "$_kc_sync" || true
+      [[ "$_kc_text" =~ $_kc_re ]] && _kc_known=1
+    fi
+  fi
+  [ "$_kc_known" = 1 ] || return 0
+  # The three binding fields in ONE read (one sqlite process, not three).
+  local ids
+  ids="$(_remote_sql "SELECT json_extract(j,'\$.remote_binding.server_instance_id') || ' ' ||
+    json_extract(j,'\$.remote_binding.remote_team_id') || ' ' ||
+    json_extract(j,'\$.remote_binding.protocol_version')
+    FROM (SELECT CAST(readfile('$(agmsg_sql_readfile_path "$cfg")') AS TEXT) AS j);" 2>/dev/null)" || return 0
+  # shellcheck disable=SC2086
+  set -- $ids
+  server="${1:-}"; remote="${2:-}"; protocol="${3:-}"
+  [ -n "$server" ] && [ -n "$remote" ] && [ -n "$protocol" ] || return 0
+  out="$(bash "$SCRIPT_DIR/internal/storage-sync-driver.sh" final-count \
+    "$team" "$server" "$remote" "$protocol" </dev/null 2>/dev/null)" || return 0
+  count="$(printf '%s' "$out" | sed -n 's/.*"count":\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+  case "$count" in ''|0) return 0 ;; esac
+  printf '%s' "$count"
 }
 
 # Re-evaluates quarantine rows this client's own earlier parser could not

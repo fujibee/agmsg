@@ -23,6 +23,9 @@ export SKILL_DIR
 # shellcheck disable=SC1091
 . "$SKILL_DIR/scripts/lib/storage.sh"
 agmsg_storage_load
+# Settle the sqlite3 escape probe in this shell before anything runs in a command
+# substitution: a probe made inside one dies with it and runs again on the next.
+agmsg_sqlite_warm
 # One verb is one short process: a team's partition cannot move under it in a
 # way it could act on, so look each team up once (see storage.sh).
 _AGMSG_PARTITION_PROCESS_CACHE=1
@@ -58,6 +61,8 @@ case "$op" in
              storage_sync_apply_pull "$@" ;;
   reprocess) command -v storage_sync_reprocess >/dev/null 2>&1 || exit 14
              storage_sync_reprocess "$@" ;;
+  final-count) command -v storage_sync_final_count >/dev/null 2>&1 || exit 14
+               storage_sync_final_count "$@" ;;
   history-position) command -v storage_sync_history_position >/dev/null 2>&1 || exit 14
                     storage_sync_history_position "$@" ;;
   history-count) command -v storage_sync_history_count >/dev/null 2>&1 || exit 14

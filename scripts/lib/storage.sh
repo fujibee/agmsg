@@ -369,12 +369,21 @@ agmsg_pair_team() {
 # anyway), so probe once and only pass the flag when the build accepts it.
 _AGMSG_ESCAPE_FLAG=
 _AGMSG_ESCAPE_PROBED=
+#
+# AGMSG_INTERNAL_SQLITE_ESCAPE (on|off) is not a user setting: the sync engine
+# runs this same probe once, through bash as here, and hands the answer to the
+# driver processes it starts, so each of them skips it. Any other value, or none,
+# probes as before.
 _agmsg_escape_flag() {
   if [ -z "$_AGMSG_ESCAPE_PROBED" ]; then
     _AGMSG_ESCAPE_PROBED=1
-    if sqlite3 -escape off :memory: "SELECT 1;" >/dev/null 2>&1; then
-      _AGMSG_ESCAPE_FLAG="-escape off"
-    fi
+    case "${AGMSG_INTERNAL_SQLITE_ESCAPE:-}" in
+      on) _AGMSG_ESCAPE_FLAG="-escape off" ;;
+      off) ;;
+      *) if sqlite3 -escape off :memory: "SELECT 1;" >/dev/null 2>&1; then
+           _AGMSG_ESCAPE_FLAG="-escape off"
+         fi ;;
+    esac
   fi
   printf '%s' "$_AGMSG_ESCAPE_FLAG"
 }

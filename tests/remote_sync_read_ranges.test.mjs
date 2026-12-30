@@ -258,8 +258,9 @@ test("a stream longer than one cycle's budget carries on from the next key in th
   // 16,390 pages against a budget of 12,295 a cycle (two local members)
   const items = [...[1, 2, 3, 4].flatMap((n) => full(member(n), 4097)),
     { member_id: A, lo: "0", hi: "3" }, { member_id: B, lo: "0", hi: "9" }];
-  const h = harness({ prepared: [ranges(A, [["0", "3"]]), ranges(B, [["0", "9"]])],
-    pages: pagesOf(items, 1).map((p) => ({ ...p, current_seq: "9000" })) });
+  const stream = () => pagesOf(items, 1).map((p) => ({ ...p, current_seq: "9000" }));
+  const served = stream();
+  const h = harness({ prepared: [ranges(A, [["0", "3"]]), ranges(B, [["0", "9"]])], pages: served });
   const appliedItems = () => h.log.driver.filter(([operation]) => operation === "read-ranges-apply")
     .flatMap(([, input]) => input[0].items);
   await readStateCycle(config, 1, h.deps);
@@ -273,6 +274,11 @@ test("a stream longer than one cycle's budget carries on from the next key in th
   assert.deepEqual(h.log.requests[requestsBefore][1].page_after, continued[0][1].next_page_after);
   assert.deepEqual(appliedItems(), [{ member_id: A, lo: "0", hi: "3" }, { member_id: B, lo: "0", hi: "9" }]);
   assert.equal(h.log.events.filter(([name]) => name === "read-state.continued").length, 1);
+  // the resumed pass reached the end, so the cycle after it starts from the beginning again
+  served.push(...stream());
+  const requestsThird = h.log.requests.length;
+  await readStateCycle(config, 1, h.deps);
+  assert.equal(h.log.requests[requestsThird][1].page_after, null);
 });
 
 test("members the server keeps but no longer lists, and a member over the limit after a rollback, are read through, not refused", async () => {
