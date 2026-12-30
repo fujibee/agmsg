@@ -26,12 +26,13 @@
 # per-turn hook calls this for every team and must not start a process per team. Without it the
 # function uses bash's own EPOCHSECONDS (bash 5) and only else one `date`.
 #
-# Cost per team, counted by tracing a hook call (execve = program started, subshell = a
-# $(...) that forks bash without starting a program):
-#   no binding, held, disconnected or a fresh stamp: 0 programs, 2 to 4 subshells (the root,
-#     the JSON string reads and the stamp's seconds are small functions called through $(...));
-#   a printed line: still 0 programs on bash 4.2 or newer (the local time comes from printf's
-#     own formatter); on bash 3.2 one `date`.
+# Cost per team, counted by tracing a hook call (programs = execve, subshells = forks without one):
+#   agmsg_sync_reach_set (what the per-turn hook calls): no subshell. Programs: none on bash 4.2 or
+#     newer, for a fresh, absent or unbound team and for a printed line alike (the local time comes
+#     from printf's own formatter). On bash 3.2: one `date` for the present time when the caller does
+#     not hand it in, and one more per printed line for its local time.
+#   agmsg_sync_reach_line (what inbox.sh and the host script call): the same, plus the caller's own
+#     $(...) around it, which is one subshell.
 
 # The helpers hand their result back in a variable (_R), never through $(...): a command
 # substitution forks a subshell, and the per-turn hook asks for every team on every turn.
@@ -92,7 +93,7 @@ _agmsg_reach_local_clock() {
 }
 
 # agmsg_sync_reach_set <team> [now] -> AGMSG_REACH_LINE = the line (two lines when the supervisor's
-# own reason follows), or empty. Always returns 0. Starts no process and forks no subshell.
+# own reason follows), or empty. Always returns 0. No subshell; no program on bash 4.2 or newer (see the cost note above).
 agmsg_sync_reach_set() {
   local team="${1:-}" root run config stamp_iso stamp_epoch now="${2:-}" elapsed limit ago clock reason state binding
   local _R=""
