@@ -272,7 +272,8 @@ test_agmsgd_owner.bats	1
 test_agmsgd_status.bats	30
 test_agmsgd_switch.bats	49
 test_agmsgd_sync_supervisor.bats	1
-test_agmsgd_sync_views.bats	153
+test_agmsgd_sync_views.bats	75
+test_agmsgd_sync_views_restart.bats	95
 test_always_on_skill.bats	25
 test_antigravity_input_box.bats	2
 test_antigravity_placeholder_style.bats	3
