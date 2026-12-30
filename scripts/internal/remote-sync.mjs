@@ -8069,8 +8069,6 @@ async function main() {
         process.exitCode = EXIT_ONCE_TIMEOUT;
         return;
       }
-      // Said only by a one-shot round trip, so the status reaches its caller and nothing else changes.
-      if (error?.code === KEY_IMPORT_REQUIRED) error.exitStatus = EXIT_KEY_IMPORT_REQUIRED;
       throw error;
     } finally {
       stopRoundTripDeadline();
@@ -8135,6 +8133,8 @@ async function main() {
           at: new Date().toISOString(), endpoint_host: hostOf(config.endpoint),
         });
       }
+      // Said only by `once` (the one-shot round trip), so the status reaches its caller and nothing else changes.
+      if (error?.code === KEY_IMPORT_REQUIRED) error.exitStatus = EXIT_KEY_IMPORT_REQUIRED;
       throw error;
     } finally {
       stopRoundTripDeadline();
