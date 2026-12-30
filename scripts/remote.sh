@@ -1209,6 +1209,18 @@ _remote_device_pending_write() {
 # _remote_device_field <doc> <json path> -> value or empty
 _remote_device_field() { _remote_json_field "$1" "$2" 2>/dev/null || true; }
 
+# A credential check's explicit non-writing refusal keeps its recovery message
+# through every shell caller, rather than becoming a generic "retry shortly".
+_remote_device_unchanged_refusal() {
+  local doc="$1" message
+  case "$doc" in \{*) ;; *) return 1 ;; esac
+  [ "$(_remote_device_field "$doc" '$.unchanged')" = 1 ] || return 1
+  message="$(_remote_device_field "$doc" '$.message')"
+  [ -n "$message" ] || message="Could not check this approval just now. Nothing was changed. Run the same command again."
+  printf 'agmsg: %s\n' "$message" >&2
+  return 0
+}
+
 # --- key escrow ----------------------------------------------------------------
 #
 # A server that lists `key-escrow` keeps a wrapped copy of a team's key so a
@@ -1501,6 +1513,8 @@ _remote_key_wait_route() {
 # chain. A run that stopped part way is finished by running it again, and with
 # nothing missing it sends the newest epoch once more as a repeat check: the
 # same key already held there is fine; another key is a stop.
+_REMOTE_ONE_KIND_FROM_FIRST_EPOCH=0
+_REMOTE_ONE_KIND_LISTED=0
 # One private, run-scoped copy of the server's public answer. Every body still
 # checks local own-key intent; legacy permission checks reuse this answer.
 # A killed run may leave this private file: it contains public metadata and
@@ -1548,6 +1562,9 @@ _remote_escrow_publish_epoch_run() {
   fi
   next=$((server_epoch + 1))
   if [ "$next" -gt "$local_epoch" ]; then next="$local_epoch"; fi
+  # A team whose own key history moves to a one-kind server: every epoch from 1, each one, in order. An epoch
+  # the server already holds answers with its key id and public half, which _remote_escrow_send_epoch compares.
+  if [ "$_REMOTE_ONE_KIND_FROM_FIRST_EPOCH" -eq 1 ]; then next=1; fi
   # A rotation seals every epoch 1..N. Once per run, before any sealing, an account-key team fetches
   # this machine's own bundle and imports it (it may hold epochs this machine lacks); the body is then
   # refused only if an epoch is still missing, which is stated with its number. The probe must answer
@@ -2187,15 +2204,17 @@ _remote_device_data_plane_adopt() {
   # No node, nothing below can run: stop with node's own error, as before, rather than report an
   # empty answer as a token that could not be stored.
   agmsg_resolve_node >/dev/null || return 1
-  _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
   for delay in 0 ${AGMSG_TEST_DP_RETRY_DELAYS:-2 4}; do
     [ "$delay" = 0 ] || sleep "$delay"
-    if state="$(_remote_device_module adopt "$data_origin" "$REMOTE_DEVICE_ID" "" 2>/dev/null)"; then
+    if state="$(_remote_device_module adopt "$data_origin" "$REMOTE_DEVICE_ID" "" --api-origin "$origin" --data-origin "$data_origin" 2>/dev/null)"; then
+      _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
       return 0
     fi
+    if _remote_device_unchanged_refusal "$state"; then return 1; fi
     state="${state%%$'\n'*}"; state="${state%$'\r'}"
     case "$state" in unreachable|bad_response|'') ;; *) break ;; esac
   done
+  _remote_device_module record-data-plane "$origin" "$data_origin" >/dev/null 2>&1 || true
   local next=" The approval is kept: run the command again and it uses this approval without a new one."
   case "$state" in
     unreachable) why="$data_origin could not be reached." ;;
@@ -5155,6 +5174,78 @@ _remote_encrypted_only_stop() {
 
 _REMOTE_CONNECT_USAGE='remote.sh connect --endpoint <url> [--device-endpoint <url>] [--org <org_id>] [--e2ee|--plain] [--encrypted-only] [--with-history] [--sync fetch|engine] [--machine-name <name>] [--agent-name <name>] <team>'
 
+# _remote_one_kind_ask_mode <endpoint> <team> <team-id> -> asks a listing server, with this computer's own
+# approval, what kind of team this is for the signed-in account: sets _REMOTE_ONE_KIND_MODE (own | default |
+# new), _REMOTE_ONE_KIND_KEY_FORM (old | account | empty) and _REMOTE_ONE_KIND_ACCOUNT_KEY (true | false).
+# Returns 1 with a stated stop, never a guess, when the answer is missing, refused or not one of these words.
+_REMOTE_ONE_KIND_MODE=""
+_REMOTE_ONE_KIND_KEY_FORM=""
+_REMOTE_ONE_KIND_ACCOUNT_KEY=""
+_remote_one_kind_ask_mode() {
+  local endpoint="${1%/}" team="$2" team_id="$3" resp code doc
+  _REMOTE_ONE_KIND_MODE=""; _REMOTE_ONE_KIND_KEY_FORM=""; _REMOTE_ONE_KIND_ACCOUNT_KEY=""
+  resp="$(mktemp "${TMPDIR:-/tmp}/agmsg-kind-resp.XXXXXX")"
+  code="$(_remote_http_get_json_retrying "$endpoint/v1/teams/$team_id/mode" "$team_id" "$resp" "")" || code="000"
+  doc="$(cat "$resp" 2>/dev/null || true)"; rm -f "$resp"
+  if [ "$code" = "200" ]; then
+    _REMOTE_ONE_KIND_MODE="$(_remote_device_field "$doc" '$.mode')"
+    _REMOTE_ONE_KIND_KEY_FORM="$(_remote_device_field "$doc" '$.key_form')"
+    _REMOTE_ONE_KIND_ACCOUNT_KEY="$(_remote_device_field "$doc" '$.account_key')"
+    # sqlite's json reader gives a JSON true as 1: only a true is a key; false, absent or anything else is none.
+    case "$_REMOTE_ONE_KIND_ACCOUNT_KEY" in 1|true) _REMOTE_ONE_KIND_ACCOUNT_KEY=true ;; *) _REMOTE_ONE_KIND_ACCOUNT_KEY=false ;; esac
+    case "$_REMOTE_ONE_KIND_MODE" in own|default|new) return 0 ;; esac
+  fi
+  _REMOTE_ONE_KIND_MODE=""; _REMOTE_ONE_KIND_KEY_FORM=""; _REMOTE_ONE_KIND_ACCOUNT_KEY=""
+  echo "agmsg: Could not check with the server how team '$team' keeps its key, so it was not connected. Run the same command again. None of its keys were sent." >&2
+  return 1
+}
+
+# _remote_one_kind_make_account_key <origin> <team> <team-id>: a fresh approval of this computer that names the
+# team's own key (own_key_team_ids), so the server makes the account's key. Runs the same flow as reapprove
+# (new body, device flow, adopt); never reuses the approval this computer already holds.
+_remote_one_kind_make_account_key() {
+  local origin="$1" team="$2" team_id="$3" machine body flow_rc=0
+  machine="$(_remote_device_machine_label)" || return 1
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")" || return 1
+  REMOTE_DEVICE_E2EE=1
+  _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
+    [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
+    rm -f "$body"; return 1; }
+  _remote_device_flow "$origin" "set up the key of your account for team '$team'" "$body" "$team_id" "$machine" || flow_rc=$?
+  rm -f "$body"
+  [ "$flow_rc" -eq 0 ] || return 1
+  _remote_device_adopt "$origin" "$team" || return 1
+  _remote_device_machine_remember "$machine"
+  return 0
+}
+
+# _remote_own_key_preflight <team> -> 0 when this computer holds the private key of every epoch of the team's
+# key history; 1 with a stated stop, naming every missing epoch in one line, when it does not (or cannot tell).
+_remote_own_key_preflight() {
+  local team="$1" doc missing count list i n
+  doc="$(bash "$SCRIPT_DIR/remote-sync.sh" check-epoch-keys --team "$team" 2>/dev/null)" || {
+    echo "agmsg: Could not read the key history of team '$team' on this computer, so it was not connected. None of its keys were sent." >&2; return 1; }
+  count="$(_remote_device_field "$doc" '$.epochs')"
+  missing="$(_remote_sql "SELECT coalesce(group_concat(value, ' '), '') FROM json_each(json_extract('$(LC_ALL=C printf '%s' "$doc" | sed "s/'/''/g")', '\$.missing'));" 2>/dev/null)" || missing=""
+  [ "$count" != "0" ] || missing="1"
+  [ -n "$missing" ] || return 0
+  set -- $missing
+  n=$#
+  if [ "$n" -eq 1 ]; then
+    list="the key for epoch $1 is missing"
+  else
+    local head="" last="${!n}" idx=0
+    for i in "$@"; do
+      idx=$((idx + 1))
+      [ "$idx" -lt "$n" ] || break
+      head="${head:+$head, }$i"
+    done
+    list="the keys for epochs $head and $last are missing"
+  fi
+  echo "agmsg: This computer does not hold every key of team '$team': $list. Run the same command on a computer that holds them all. The team was not connected, and none of its keys were sent. If no computer holds them, this team cannot be connected; make a new team instead. The messages of this team stay on this computer." >&2
+  return 1
+}
+
 cmd_connect() {
   # Register a team you already own with a remote, then move it to its own
   # store and start syncing. No token, no credential: reaching the server is
@@ -5228,6 +5319,20 @@ cmd_connect() {
       team_id="$(_remote_read_config_field "$cfg" '$.team_id')"
       ;;
   esac
+  # A server that lists one-team-kind takes one kind of team: each computer's own key, sealed under
+  # the account's lock. --e2ee and --plain ask for another kind, so they stop here, before the
+  # approval, before a key is made and before anything is sent. A server that does not list the name
+  # (the open-source server, an older cloud) and a health answer that cannot be read go on as today.
+  if [ "$e2ee" -eq 1 ] || [ "$plain" -eq 1 ]; then
+    if _remote_server_lists_feature "$endpoint" one-team-kind; then
+      if [ "$e2ee" -eq 1 ]; then
+        echo "agmsg: This server does not use --e2ee. Without it, this team's messages are encrypted on your computers, and its key is stored on the server only under the lock of your account. Run the same command without --e2ee. Nothing was changed." >&2
+      else
+        echo "agmsg: This server only takes encrypted messages, so --plain cannot be used here. Run the same command without --plain. Nothing was changed." >&2
+      fi
+      exit 1
+    fi
+  fi
   # Device approval, when the server offers it and this team is not already
   # connected. `endpoint` is then the server's origin; the approval turns it
   # into the data address the rest of this command uses unchanged. A team that
@@ -5236,6 +5341,27 @@ cmd_connect() {
   local device_approved=0 device_origin="" live_endpoint live_disconnected history_pos="" use_device=0
   live_endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
   live_disconnected="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+  # A NEW connect of a team that keeps its own key, on a server that lists one-team-kind: every epoch of the
+  # team's key history must have its private key on this computer, because the whole history goes to the
+  # server in order. Read in one process, before the approval and before anything is sent. A team that is
+  # already connected is not touched by this: it keeps syncing.
+  if { [ -z "$live_endpoint" ] || [ "$live_endpoint" = "null" ] || { [ -n "$live_disconnected" ] && [ "$live_disconnected" != "null" ]; }; } \
+     && [ -n "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" ] \
+     && [ "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" != "null" ] \
+     && _remote_server_lists_feature "$endpoint" one-team-kind; then
+    _remote_own_key_preflight "$team" || exit 1
+  fi
+  # A new connect of a team that holds a key of its own: the server's health decides what the server is. A health
+  # that cannot be read is not known, so the connect stops here rather than treat the server as an older one.
+  if { [ -z "$live_endpoint" ] || [ "$live_endpoint" = "null" ] || { [ -n "$live_disconnected" ] && [ "$live_disconnected" != "null" ]; }; } \
+     && [ -n "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" ] \
+     && [ "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" != "null" ]; then
+    _remote_server_lists_feature "$endpoint" one-team-kind || true
+    if [ "$_REMOTE_HEALTH_OK" -ne 1 ]; then
+      echo "agmsg: Could not check with the server how team '$team' keeps its key, so it was not connected. Run the same command again. None of its keys were sent." >&2
+      exit 1
+    fi
+  fi
   # Key escrow: a server that keeps a wrapped copy of the team key gets a team
   # sealed with a new key (age-v1), so another machine can join without a
   # hand-carried key. This is the default whenever the server offers it and
@@ -5413,6 +5539,43 @@ cmd_connect() {
       _remote_encrypted_only_stop "this server stopped offering to keep a copy of the team key (key escrow) during the connect" \
         "bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") connect --endpoint $(agmsg_shq "$escrow_probe_origin") --e2ee $(agmsg_shq "$team")" \
         "This machine's approval on the server was already completed and is kept, so the command above needs no new approval."
+    fi
+  fi
+  # A listing server, a team that keeps its own key, an approved computer: the server says what kind of team
+  # this is for the account, BEFORE the team is registered. A team it keeps under its own key goes today's
+  # route (nothing is sent). Any other team is registered in the ordinary mode and its whole key history,
+  # epoch 1 up, is sent under the account's lock.
+  if [ "$device_approved" -eq 1 ] && [ "$resume_escrow" -eq 0 ] && [ "$REMOTE_DEVICE_E2EE" -eq 1 ] \
+     && [ -n "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" ] \
+     && [ "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" != "null" ]; then
+    # The server's own health decides, not the shape of an answer: a health that lists one-team-kind is asked
+    # the mode question; one that does not list it is an older or open-source server (today's route, no
+    # question); a health that cannot be read is not known, so a new connect stops rather than guess.
+    if _remote_server_lists_feature "$endpoint" one-team-kind; then _REMOTE_ONE_KIND_LISTED=1; else _REMOTE_ONE_KIND_LISTED=0; fi
+  fi
+  if [ "$device_approved" -eq 1 ] && [ "$resume_escrow" -eq 0 ] && [ "$REMOTE_DEVICE_E2EE" -eq 1 ] \
+     && [ -n "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" ] \
+     && [ "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" != "null" ] \
+     && [ "$_REMOTE_ONE_KIND_LISTED" -eq 1 ]; then
+    _remote_one_kind_ask_mode "$endpoint" "$team" "$team_id" || exit 1
+    if [ "$_REMOTE_ONE_KIND_MODE" != "own" ] && [ "$_REMOTE_ONE_KIND_ACCOUNT_KEY" != "true" ]; then
+      # The account has no key yet: one approval by this run (never a loop) makes it, then the question is asked
+      # again. Without a key after that, the team is not connected and none of its keys are sent.
+      _remote_one_kind_make_account_key "$device_origin" "$team" "$team_id" || exit 1
+      _remote_one_kind_ask_mode "$endpoint" "$team" "$team_id" || exit 1
+      if [ "$_REMOTE_ONE_KIND_MODE" != "own" ] && [ "$_REMOTE_ONE_KIND_ACCOUNT_KEY" != "true" ]; then
+        echo "agmsg: Your account has no key yet, so team '$team' was not connected. Open the approval page again and finish setting up the key there, then run the same command again. None of its keys were sent." >&2
+        exit 1
+      fi
+    fi
+    if [ "$_REMOTE_ONE_KIND_MODE" = "own" ]; then
+      # The server keeps this team under its own key (the request named it as such): it connects with that key,
+      # as an encrypted team, however the options were typed. Never as a plain one with the key left unused.
+      e2ee=1
+    else
+      REMOTE_DEVICE_E2EE=0
+      escrow=1
+      _REMOTE_ONE_KIND_FROM_FIRST_EPOCH=1
     fi
   fi
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then
@@ -7862,7 +8025,8 @@ cmd_fetch() {
     case "$reason" in *agsy_*) reason="${reason%%agsy_*}(address withheld)" ;; esac
     echo "agmsg: fetch of team '$team' failed: $reason" >&2
     # 14: past --bound. 12: the team has no sync configuration yet (a supervisor reads that as awaiting_unlock).
-    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ]; then exit "$rc"; fi
+    # 18: a newer team key is needed (the one-shot engine's own stated status), so a caller can fetch it.
+    if [ "$rc" -eq 14 ] || [ "$rc" -eq 12 ] || [ "$rc" -eq 18 ]; then exit "$rc"; fi
     exit 1
   fi
   line=""
@@ -8813,6 +8977,10 @@ _remote_device_recover_by_proof() {
     [ -z "$org" ] || [ "$org" = null ] || echo "agmsg: this machine was already approved in organization '$org'; using it." >&2
     return 0
   fi
+  if _remote_device_unchanged_refusal "$doc"; then
+    REMOTE_DEVICE_RECOVER_FALLBACK=0
+    return 1
+  fi
   status="$(_remote_device_field "$doc" '$.status')"
   case "$status" in
     ''|not_found) REMOTE_DEVICE_RECOVER_FALLBACK=1 ;;
@@ -8939,8 +9107,10 @@ _remote_device_rebuild_body() {
 # _remote_device_adopt <origin> -> stores the approved device and buys its first token.
 # The module's answer is a state word; a refusal is stated, never retried here.
 _remote_device_adopt() {
-  local origin="$1" team="$2" state
-  if state="$(_remote_device_module adopt "$origin" "$REMOTE_DEVICE_ID" "$REMOTE_DEVICE_NONCE" 2>/dev/null)"; then
+  local origin="$1" team="$2" state args
+  args=(adopt "$origin" "$REMOTE_DEVICE_ID" "$REMOTE_DEVICE_NONCE" --api-origin "$origin")
+  [ -z "${REMOTE_DEVICE_DATA_PLANE_URL:-}" ] || args+=(--data-origin "$REMOTE_DEVICE_DATA_PLANE_URL")
+  if state="$(_remote_device_module "${args[@]}" 2>/dev/null)"; then
     # Keys kept in a key file: the organization the server named is recorded in it now, the one
     # write at approval. A failure is said and does not undo the approval.
     if [ -n "${AGMSG_KEY_FILE:-}" ] && [ -n "$REMOTE_DEVICE_ORG" ] && [ -n "$REMOTE_DEVICE_AGENT_NAME" ]; then
@@ -8965,6 +9135,7 @@ _remote_device_adopt() {
     fi
     return 0
   fi
+  if _remote_device_unchanged_refusal "$state"; then return 1; fi
   case "$state" in
     '') echo "agmsg: the approved device could not be stored; run the command again" >&2 ;;
     *) echo "agmsg: $(_remote_credential_say "$state" "$team" "$origin" || echo "the server refused the new credential ($state)")" >&2 ;;

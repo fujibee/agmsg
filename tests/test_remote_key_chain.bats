@@ -202,15 +202,7 @@ connects_with_whole_chain() {
   [ "$(jq -r '.identities | length' "$BATS_TEST_TMPDIR/handoff.json")" = 3 ]
 }
 
-@test "chain: a server that lists one-team-kind takes the same connect and the setup holds every epoch" {
-  skip_if_no_age
-  epoch_team 3
-  start_mock MOCK_FEATURES="$LISTING_FEATURES"
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
-  [ "$status" -eq 0 ]
-  stop_engine testteam
-  [ "$(chain_length)" = 3 ]
-}
+# (A server that lists one-team-kind takes a rotated team without --e2ee: see tests/test_remote_one_kind.bats.)
 
 @test "chain: a chain with a hole stops with a stated reason and no engine" {
   skip_if_no_age

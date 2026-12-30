@@ -31,6 +31,7 @@ async function contractServer(t) {
         const key = createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(d.signKey, 'base64url')]), format: 'der', type: 'spki' });
         return verify(null, Buffer.from(bytes), key, Buffer.from(String(body.sig), 'base64url'));
       };
+      if (req.url === '/v1/health') return send(200, { status: 'ok', protocol_version: 1, features: ['device-approval'] });
       if (req.url === '/v1/device/code') {
         state.codes.push(body);
         const known = ['client_id', 'machine_name', 'device_recipient', 'device_sign_key', 'team_ids', 'env_markers', 'device_id', 'nonce', 'audience', 'sig'];

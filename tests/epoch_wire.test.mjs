@@ -9,6 +9,7 @@ import { createHash, createPrivateKey } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:http";
 import test from "node:test";
 import { ensureDevice, signEpoch } from "../scripts/internal/device-token.mjs";
 import { escrowEpochBody, initialAgeSnapshot } from "../scripts/internal/remote-sync.mjs";
@@ -40,7 +41,7 @@ function pemFromDer(der) {
   return createPrivateKey({ key: der, format: "der", type: "pkcs8" }).export({ format: "pem", type: "pkcs8" });
 }
 
-test("escrowEpochBody builds the v1 fields only for a locally permitted team", async () => {
+async function runEscrowEpochBody(endpoint, expectBody) {
   const dir = keyedInstall();
   const work = mkdtempSync(join(tmpdir(), "agmsg-epoch-body-"));
   const previous = { dir: process.env.AGMSG_SYNC_CONNECTION_DIR, storage: process.env.AGMSG_SYNC_STORAGE_DIR, write: process.stdout.write };
@@ -51,7 +52,7 @@ test("escrowEpochBody builds the v1 fields only for a locally permitted team", a
     const current = { key_id: "k2", epoch_revision: 0, writer_generation: 0,
       recipient: `age1${"q".repeat(58)}`, previous_snapshot_sha256: null };
     const config = { name: "wire", remote_key: { current, epochs: [current] }, remote_binding: {
-      endpoint: "http://127.0.0.1:1", server_instance_id: "018f3f7e-1111-7000-8000-000000000001",
+      endpoint, server_instance_id: "018f3f7e-1111-7000-8000-000000000001",
       remote_team_id: teamId, protocol_version: 1, cipher_profile: "age-v1", team_mode: "default",
       connected_at: "2026-12-29T00:00:00Z", disconnected_at: null,
       capabilities: { write_allowed_ciphers: ["age-v1"] } } };
@@ -66,10 +67,18 @@ test("escrowEpochBody builds the v1 fields only for a locally permitted team", a
       else previous.write.call(process.stdout, chunk, ...rest);
       return true;
     };
-    await escrowEpochBody({
-      team: "wire", epoch: "1",
-    });
+    let refused = null;
+    try {
+      await escrowEpochBody({ team: "wire", epoch: "1" });
+    } catch (error) { refused = error; }
     process.stdout.write = previous.write;
+    if (!expectBody) {
+      // nobody answers: the engine cannot tell what the server is, so no body is built and nothing is printed
+      assert.ok(refused, "the call refuses");
+      assert.equal(captured, "");
+      return;
+    }
+    assert.equal(refused, null);
     const body = JSON.parse(captured);
     assert.deepEqual(Object.keys(body).sort(), ["epoch", "identity", "key_id", "recipient", "snapshot_b64"]);
     assert.equal("snapshot" in body, false);
@@ -83,4 +92,21 @@ test("escrowEpochBody builds the v1 fields only for a locally permitted team", a
     rmSync(dir, { recursive: true, force: true });
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+test("escrowEpochBody builds the v1 fields only for a locally permitted team (a server that lists no features is an older server)", async () => {
+  // The body rule asks the server what it is before a readable body is built.
+  const server = createServer((request, response) => {
+    response.setHeader("content-type", "application/json");
+    response.setHeader("agmsg-protocol-version", "1");
+    response.end(request.url === "/v1/health" ? JSON.stringify({ status: "ok" }) : "{}");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    await runEscrowEpochBody(`http://127.0.0.1:${server.address().port}`, true);
+  } finally { await new Promise((resolve) => server.close(resolve)); }
+});
+
+test("escrowEpochBody builds nothing, and prints nothing, when nobody answers the health question", async () => {
+  await runEscrowEpochBody("http://127.0.0.1:1", false);
 });

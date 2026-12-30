@@ -18,9 +18,11 @@
 //       device_id is null. Exit 0. state: ok|device_revoked|device_expired|
 //       grant_missing|audience_mismatch|rate_limited|device_replaced (the last refusal).
 //   keys                       -> {device_recipient, device_sign_key}; makes the keys. Exit 0.
-//   adopt <endpoint> <device_id> <nonce>
+//   adopt <endpoint> <device_id> <nonce> [--api-origin <url>] [--data-origin <url>]
 //       stores device_id for that server and exchanges the nonce for the first
-//       token. Exit 0, nothing on stdout; exit 1 with the refusal code alone on stdout.
+//       token. Origins are the API/data addresses of the approval already in hand.
+//       Exit 0, nothing on stdout; exit 1 with the refusal code alone on stdout,
+//       or {status, unchanged:true, message} when its account check wrote nothing.
 //   sign-grant <endpoint> <team_id>...
 //       -> {status:"ok", body:{client_id, device_id, nonce, audience, team_ids, sig}} exit 0;
 //          {status:<code>, message} exit 1. Send only the `body` object.
@@ -49,7 +51,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
-  rmSync, statSync, writeFileSync,
+  readdirSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -430,7 +432,7 @@ function retryAtOf(f, now) {
 // side effect either way: the caller decides whether and when a device id
 // becomes this install's device_id for the audience. Shared by tokenFor
 // (the device id already on file) and resume (a candidate not yet committed).
-async function exchangeToken(audience, installDir, deviceId, opts = {}) {
+async function exchangeToken(audience, installDir, deviceId, opts = {}, readOnly = false) {
   const fetchImpl = opts.fetch ?? globalThis.fetch;
   const now = opts.now ?? Date.now;
   const p = paths(installDir);
@@ -441,24 +443,47 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}) {
       // A refusal of the device itself (revoked, replaced, expired) can come here,
       // before the exchange: record it the same way so status names it.
       const f = failure(res, "bad_response");
-      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+      if (!readOnly && f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
       return f;
     }
     nonce = res.json.nonce;
   }
-  const sig = signNonce(installDir, audience, deviceId, nonce);
-  const res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+  let sig = signNonce(installDir, audience, deviceId, nonce);
+  let res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+  if (res.status === 0) {
+    // `post()` never reached an answer, so we cannot tell whether the server already consumed
+    // this nonce -- it is delete-and-check, and a nonce used twice (including a resend of this
+    // exact signed request) is refused the same as one that was never valid. Retry once, but with
+    // a brand new nonce, never by resending this payload.
+    const freshNonceRes = await post(`${audience}/v1/token/nonce`, { device_id: deviceId }, fetchImpl);
+    if (freshNonceRes.status === 200 && typeof freshNonceRes.json?.nonce === "string") {
+      nonce = freshNonceRes.json.nonce;
+      sig = signNonce(installDir, audience, deviceId, nonce);
+      res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+    } else if (freshNonceRes.status !== 0) {
+      // The nonce request itself got an answer -- a refusal of the device (revoked, replaced),
+      // a rate limit, or a malformed body -- and that is a real decision, not a dropped
+      // connection. It must be read on its own terms, never folded back into the first
+      // request's "unreachable".
+      res = freshNonceRes;
+    }
+  }
   if (res.status !== 200 || typeof res.json?.access_token !== "string") {
     const f = failure(res, "bad_response");
-    if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+    if (!readOnly && f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
     return f;
   }
   const parsed = typeof res.json.expires_at === "string" ? Date.parse(res.json.expires_at) : NaN;
   const expiresAt = Number.isFinite(parsed) ? parsed : now() + (Number(res.json.expires_in) || 0) * 1000;
-  writeAtomic(p.tokenFor(audience), JSON.stringify({
-    device_id: deviceId, access_token: res.json.access_token, expires_at: expiresAt,
-  }));
-  recordRefusal(p, audience, "ok");
+  if (!readOnly) {
+    writeAtomic(p.tokenFor(audience), JSON.stringify({
+      device_id: deviceId, access_token: res.json.access_token, expires_at: expiresAt,
+    }));
+    recordRefusal(p, audience, "ok");
+  }
+  // This private probe result stays in memory inside the account check. Public
+  // tokenFor/adopt callers retain their file-only result and never receive it.
+  if (readOnly) return { status: "ok", expires_at: expiresAt, accessToken: res.json.access_token };
   return { status: "ok", expires_at: expiresAt, file: p.tokenFor(audience) };
 }
 
@@ -494,6 +519,10 @@ export async function tokenFor(endpoint, installDir, opts = {}) {
 export async function adopt(endpoint, installDir, deviceId, nonce, opts = {}) {
   const audience = audienceOf(endpoint);
   const p = paths(installDir);
+  let refusal;
+  try { refusal = await checkAccountAdoption(endpoint, installDir, deviceId, opts); }
+  catch { return accountCheckUnavailable(); }
+  if (refusal) return refusal;
   ensureDevice(installDir, audience);
   // A refusal recorded at this server belonged to the credential the approval just replaced: a
   // wait the server asked of it (rate_limited) must not stop the first token of the new one.
@@ -502,6 +531,138 @@ export async function adopt(endpoint, installDir, deviceId, nonce, opts = {}) {
     if (meta.last_refusal) delete meta.last_refusal[audience];
   });
   return tokenFor(endpoint, installDir, { ...opts, nonce, force: true });
+}
+
+export const ACCOUNT_MISMATCH_MESSAGE = "This computer is connected to another agmsg cloud account. Nothing was changed.\n"
+  + "To keep that account, approve again with the sign-in you used before.\n"
+  + "To move this computer to the new account, run: agmsg-cloud logout, then run agmsg-cloud again. The teams of the old account stay on this computer with their messages, but no longer sync.";
+
+function accountCheckUnavailable() {
+  return { status: "account_check_unavailable", unchanged: true,
+    message: "Could not check this approval just now. Nothing was changed. Run the same command again." };
+}
+
+// Resolve only local service links before deciding whether a network check is
+// relevant. Explicit origins come from the approval answer already in hand.
+function accountService(endpoint, installDir, opts) {
+  const origin = audienceOf(endpoint), p = paths(installDir);
+  const meta = readMeta(p), held = meta.devices ?? {};
+  if (!Object.values(held).some(Boolean)) return { protected: false };
+  const normalize = (value) => {
+    try { return typeof value === "string" && value ? audienceOf(value) : null; } catch { return null; }
+  };
+  const pairs = Object.entries(meta.data_plane ?? {})
+    .map(([api, data]) => [normalize(api), normalize(data)]).filter(([api, data]) => api && data);
+  const bindings = [], service = new Set([origin]);
+  for (const value of [opts.apiOrigin, opts.dataOrigin]) {
+    const address = normalize(value);
+    if (address) service.add(address);
+  }
+  const closeService = () => {
+    let changed;
+    do {
+      changed = false;
+      for (const [a, d] of [...pairs, ...bindings.map((b) => [b.api, b.data])]) {
+        if (!service.has(a) && !service.has(d)) continue;
+        if (!service.has(a) || !service.has(d)) changed = true;
+        service.add(a); service.add(d);
+      }
+    } while (changed);
+  };
+  let names, damaged = false;
+  try { names = readdirSync(join(installDir, "teams")); }
+  catch (error) {
+    if (error.code === "ENOENT") return { protected: false };
+    names = []; damaged = true;
+  }
+  for (const name of names) {
+    let config;
+    try { config = JSON.parse(readFileSync(join(installDir, "teams", name, "config.json"), "utf8")); }
+    catch (error) { if (error.code !== "ENOENT") damaged = true; continue; }
+    const binding = config?.remote_binding;
+    if (!binding || binding.disconnected_at) continue;
+    const data = normalize(binding.endpoint);
+    const api = normalize(binding.device_endpoint) ?? data;
+    if (api && data) bindings.push({ api, data });
+  }
+  closeService();
+  const hasHeld = [...service].some((address) => held[address]);
+  const protects = hasHeld && bindings.some((b) => service.has(b.api) || service.has(b.data));
+  if (!protects) return { protected: false, uncertain: hasHeld && damaged, readOnly: bindings.length > 0 };
+  const api = normalize(opts.apiOrigin) ?? bindings.find((b) => b.data === origin && b.api !== b.data)?.api
+    ?? pairs.find(([, data]) => data === origin)?.[0] ?? origin;
+  // A new approval can associate itself with this service, but cannot reclassify
+  // an existing cloud connection by supplying its own health response.
+  const healthOrigin = bindings.find((b) => service.has(b.data) && b.api !== b.data)?.api
+    ?? pairs.find(([, data]) => service.has(data))?.[0]
+    ?? [...service].find((address) => held[address]) ?? origin;
+  return { protected: true, readOnly: true, held, bindings, pairs, service, api, healthOrigin };
+}
+
+async function listDevicesForAccount(api, token, fetchImpl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(`${api}/v1/devices`, {
+      headers: { authorization: `Bearer ${token}`, "agmsg-protocol-version": "1" },
+      signal: controller.signal, redirect: "error",
+    });
+    let json = null;
+    try { json = await response.json(); } catch { /* malformed response */ }
+    return { status: response.status, json };
+  } catch { return { status: 0, json: null }; }
+  finally { clearTimeout(timer); }
+}
+
+// The old device's authenticated org-wide list includes proven AND unproven
+// machines, including an approved candidate that has not bought a token yet.
+async function checkAccountAdoption(endpoint, installDir, candidateId, opts) {
+  const heldHere = readMeta(paths(installDir)).devices?.[audienceOf(endpoint)];
+  if (candidateId && heldHere === candidateId) return null;
+  const context = accountService(endpoint, installDir, opts);
+  if (context.uncertain) return accountCheckUnavailable();
+  if (!context.protected) return null;
+  const { held, service, bindings, pairs, api, healthOrigin } = context;
+  const fetchImpl = opts.fetch ?? globalThis.fetch;
+  const features = await serverFeatures(healthOrigin, fetchImpl);
+  if (!Array.isArray(features)) return accountCheckUnavailable();
+  if (!features.includes("machine-anchor")) return null;
+  const dataOrigins = new Set(bindings.map((b) => b.data));
+  const entries = Object.entries(held).filter(([address, id]) => service.has(address) && id)
+    .sort(([a], [b]) => Number(dataOrigins.has(b)) - Number(dataOrigins.has(a)));
+  const seen = new Set();
+  for (const [address, id] of entries) {
+    if (id === candidateId || seen.has(id)) continue;
+    seen.add(id);
+    const tokenOrigin = bindings.find((b) => b.api === address)?.data
+      ?? pairs.find(([api]) => api === address)?.[1] ?? address;
+    let checked = await exchangeToken(tokenOrigin, installDir, id, { ...opts, nonce: null }, true);
+    if (checked.status === "unauthenticated") {
+      checked = await exchangeToken(tokenOrigin, installDir, id, { ...opts, nonce: null }, true);
+      if (checked.status === "unauthenticated") continue;
+    }
+    if (["device_revoked", "device_expired", "device_replaced"].includes(checked.status)) continue;
+    if (checked.status !== "ok") return accountCheckUnavailable();
+    // Never forward an old bearer to an API known only from a NEW approval's
+    // hint. A prior local binding/mapping or this same origin must establish it.
+    const oldApi = bindings.find((b) => b.data === tokenOrigin && b.api !== b.data)?.api
+      ?? pairs.find(([, data]) => data === tokenOrigin)?.[0]
+      ?? (api === tokenOrigin ? tokenOrigin : null);
+    if (!oldApi) return accountCheckUnavailable();
+    const response = await listDevicesForAccount(oldApi, checked.accessToken, fetchImpl);
+    if (response.status === 404) continue;
+    const rows = response.json?.devices;
+    if (response.status !== 200 || !Array.isArray(rows) || !rows.length ||
+      !rows.every((row) => row && typeof row.id === "string" && row.id &&
+        typeof row.thisMachine === "boolean") ||
+      new Set(rows.map((row) => row.id)).size !== rows.length) return accountCheckUnavailable();
+    const caller = rows.filter((row) => row.thisMachine);
+    if (caller.length !== 1 || caller[0].id !== id) return accountCheckUnavailable();
+    if (!rows.some((row) => row.id === candidateId)) {
+      return { status: "account_mismatch", unchanged: true, message: ACCOUNT_MISMATCH_MESSAGE };
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -525,7 +686,9 @@ async function resumeDevices(endpoint, installDir, opts = {}) {
   const p = paths(installDir);
   if (!haveSignKey(p)) return { status: "not_found" };
   const audience = audienceOf(endpoint);
-  const device = ensureDevice(installDir);
+  const device = opts.readOnly
+    ? { sign_pub: signPublicB64url(p), recipient: ageRecipient(p) }
+    : ensureDevice(installDir);
   const signPub = device.sign_pub;
   const devicePub = device.recipient;
   // The nonce route takes only sign_key (strict schema server-side); device_pubkey is
@@ -617,12 +780,23 @@ export function pickResumeCandidates(devices, hint = {}) {
 export async function resume(endpoint, installDir, hint = {}, opts = {}) {
   const audience = audienceOf(endpoint);
   const p = paths(installDir);
-  const found = await resumeDevicesRetrying(endpoint, installDir, opts);
+  const accountOpts = { ...opts, dataOrigin: opts.dataOrigin ?? hint.dataOrigin };
+  let found;
+  try {
+    const context = accountService(endpoint, installDir, accountOpts);
+    if (context.uncertain) return accountCheckUnavailable();
+    found = await resumeDevicesRetrying(endpoint, installDir, { ...opts, readOnly: context.readOnly || opts.readOnly });
+  } catch { return accountCheckUnavailable(); }
   if (found.status !== "ok") return found;
   const picked = pickResumeCandidates(found.devices, hint);
   if (picked.status !== "ok") return picked;
   let last = { status: "not_found" };
   for (const device of picked.candidates) {
+    let refusal;
+    try { refusal = await checkAccountAdoption(endpoint, installDir, device.device_id,
+      { ...accountOpts, apiOrigin: opts.apiOrigin ?? endpoint, dataOrigin: accountOpts.dataOrigin ?? device.data_origin }); }
+    catch { return accountCheckUnavailable(); }
+    if (refusal) return refusal;
     last = await exchangeToken(audience, installDir, device.device_id, { ...opts, nonce: null, force: true });
     if (last.status === "ok") {
       updateMeta(p, (meta) => { meta.devices = { ...meta.devices, [audience]: device.device_id }; });
@@ -950,7 +1124,13 @@ export async function fullCodeBody(installDir, approvalOrigin, opts = {}) {
   // (no key, no message). The ids are a subset of team_ids, else the server answers 400. A server without the feature
   // gets no field at all (it refuses a key it does not know). Not covered by the key proof, which signs
   // origin, sign key, recipient and issued_at.
-  if (has("e2ee-team-flag") && body.team_ids?.length && opts.e2eeUnset !== true) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
+  // A server that lists one-team-kind takes one kind of team. The same ids then travel as own_key_team_ids,
+  // meaning "this computer already holds this team's key" and not "make it an --e2ee team"; the server
+  // decides the route at approval. Never both fields in one request: e2ee_team_ids is kept exactly as above
+  // for every server that does not list the name.
+  if (has("one-team-kind")) {
+    if (body.team_ids?.length) body.own_key_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
+  } else if (has("e2ee-team-flag") && body.team_ids?.length && opts.e2eeUnset !== true) body.e2ee_team_ids = opts.e2ee === true ? [...body.team_ids] : [];
   if (has("machine-anchor")) {
     const preimage = anchorPreimage(installDir);
     body.machine_anchor = installAnchor(installDir, origin, preimage);
@@ -1073,8 +1253,16 @@ async function main(argv) {
     const b = codeBody(need());
     out({ device_recipient: b.device_recipient, device_sign_key: b.device_sign_key });
   } else if (command === "adopt") {
-    const r = await adopt(rest[0], need(), rest[1], rest[2]);
+    const opts = {};
+    for (let index = 3; index < rest.length; index += 2) {
+      if (!rest[index + 1] || !["--api-origin", "--data-origin"].includes(rest[index])) {
+        throw new Error("adopt expects --api-origin <url> or --data-origin <url>");
+      }
+      opts[rest[index] === "--api-origin" ? "apiOrigin" : "dataOrigin"] = rest[index + 1];
+    }
+    const r = await adopt(rest[0], need(), rest[1], rest[2], opts);
     if (r.status === "ok") process.exit(0);
+    if (r.unchanged === true) { out(r); process.exit(1); }
     process.stdout.write(`${r.status}\n`);
     process.exit(1);
   } else if (command === "sign-grant") {

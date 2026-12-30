@@ -176,6 +176,61 @@ test("a refresh uses the nonce from the refusal when there is one, and asks for 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a connection-level failure on /v1/token is retried once, with a brand new nonce, never the same signed request again", async () => {
+  // consumeNonce (token.ts) is delete-and-check: a nonce used twice, including a resend of the
+  // exact same signed request, is refused the same as one that never existed. We cannot tell
+  // whether the first attempt's bytes reached the server, so the retry must ask for a fresh nonce.
+  const dir = install();
+  try {
+    ensureDevice(dir);
+    const calls = [];
+    let tokenAttempts = 0;
+    const fetchImpl = async (url, init) => {
+      calls.push(url.replace("https://sync.example.test", ""));
+      if (url.endsWith("/v1/token/nonce")) return resp(200, { nonce: `n${calls.filter((c) => c === "/v1/token/nonce").length}` });
+      tokenAttempts += 1;
+      const { nonce } = JSON.parse(init.body);
+      if (tokenAttempts === 1) return resp(0, null); // the first POST never reaches an answer
+      return resp(200, { access_token: `tok_${nonce}`, expires_in: 900, expires_at: new Date(Date.now() + 900_000).toISOString() });
+    };
+    const r = await adopt("https://sync.example.test", dir, "dev-1", "first", { fetch: fetchImpl });
+    assert.equal(r.status, "ok");
+    assert.deepEqual(calls, ["/v1/token", "/v1/token/nonce", "/v1/token"],
+      "the given nonce ('first') is tried once, then a fresh one is fetched and used, never 'first' again");
+    assert.match(readFileSync(r.file, "utf8"), /tok_n1/u, "the token comes from the SECOND, fresh nonce");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a real refusal of the retry's own fresh-nonce request is read on its own terms, not folded into the first request's 'unreachable'", async () => {
+  const dir = install();
+  try {
+    ensureDevice(dir);
+    let tokenAttempted = false;
+    const fetchImpl = async (url) => {
+      if (url.endsWith("/v1/token/nonce")) return resp(401, { error: "device_revoked" });
+      tokenAttempted = true;
+      return resp(0, null); // the first POST never reaches an answer
+    };
+    const r = await adopt("https://sync.example.test", dir, "dev-1", "first", { fetch: fetchImpl });
+    assert.equal(tokenAttempted, true, "the first attempt still happened, with the given nonce");
+    assert.equal(r.status, "device_revoked", "the fresh-nonce request's own real answer, not 'unreachable'");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a rate limit on the retry's own fresh-nonce request keeps its reason, not folded into 'unreachable'", async () => {
+  const dir = install();
+  try {
+    ensureDevice(dir);
+    const fetchImpl = async (url) => {
+      if (url.endsWith("/v1/token/nonce")) return resp(429, { retry_after_s: 7 });
+      return resp(0, null);
+    };
+    const r = await adopt("https://sync.example.test", dir, "dev-1", "first", { fetch: fetchImpl });
+    assert.equal(r.status, "rate_limited");
+    assert.equal(r.retry_after_s, 7);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("a refusal of the device at the nonce step is recorded, so info names it; an unreachable server is not", async () => {
   const dir = install();
   const origin = "https://sync.example.test";

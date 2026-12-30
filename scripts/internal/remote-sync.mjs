@@ -82,6 +82,7 @@ function usage() {
   remote-sync.sh install-age-handoff-identities --team NAME --bundle FILE
   remote-sync.sh escrow-epoch-body --team NAME --epoch N --team-id UUID
   remote-sync.sh escrow-open-bundle --response FILE --identity FILE --out FILE
+  remote-sync.sh check-epoch-keys --team NAME
   remote-sync.sh export-age-chain --team NAME --out-dir DIRECTORY
   remote-sync.sh once --team NAME [--limit N]
   remote-sync.sh history --team NAME [--limit N]
@@ -688,11 +689,24 @@ function causeOf(error) {
 }
 
 // Node's undici reports every transport failure as the bare `fetch failed` and keeps the real reason
-// in `cause`. A line a person reads says it: `fetch failed (ECONNRESET)`: the cause's code, or its
-// message when it has no code, with any address cut out. Never a URL, header or body.
+// in `cause`. A line a person reads says it: `fetch failed (ECONNRESET, request sent, 3 tries)`: the
+// cause's code, or its message when it has no code, with any address cut out, then the stage this
+// attempt reached and how many tries it took (requestIdentity/sendOnceRetrying), when known -- so a
+// failure on a resident engine says where it got to, not just that it failed. Never a URL, header or body.
+function stageAndTries(error) {
+  return [
+    typeof error?.stage === "string" ? error.stage : "",
+    typeof error?.tries === "number" && error.tries > 0 ? `${error.tries} ${error.tries === 1 ? "try" : "tries"}` : "",
+  ].filter(Boolean).join(", ");
+}
+
 export function failureText(error) {
   // Our own deadline reads as a timeout, not as a network failure: one request has a limit of 15 s.
-  if (error?.name === "TimeoutError") return "a request timed out after 15 s (the limit for one request)";
+  if (error?.name === "TimeoutError") {
+    const message = "a request timed out after 15 s (the limit for one request)";
+    const detail = stageAndTries(error);
+    return detail ? `${message} (${detail})` : message;
+  }
   const message = String(error?.message ?? error);
   if (!/^fetch failed/u.test(message) || !error?.cause) return message;
   const { code, cause } = causeOf(error);
@@ -707,7 +721,12 @@ export function failureText(error) {
       .replace(/\b(token|secret|password|authorization|bearer|api[_-]?key)\b\s*[:=]?\s*\S+/giu, "$1 <hidden>")
       .slice(0, 80).trim();
   }
-  return why && !message.includes(why) ? `${message} (${why})` : message;
+  const detail = [
+    why,
+    typeof error.stage === "string" ? error.stage : "",
+    typeof error.tries === "number" && error.tries > 0 ? `${error.tries} ${error.tries === 1 ? "try" : "tries"}` : "",
+  ].filter(Boolean).join(", ");
+  return detail && !message.includes(detail) ? `${message} (${detail})` : message;
 }
 
 async function journalKeyRotations(config) {
@@ -2535,12 +2554,44 @@ export function requestIdentity(url, init = {}) {
     let destination = target;
     const options = { method: init.method ?? "GET", headers, signal };
     if (proxy !== null && target.protocol === "https:") options.agent = new TunnelAgent(proxy, signal);
+    // `freshConnection`: never hand this request to a pooled, possibly-idle connection. The
+    // default Node agent keeps a connection open and will reuse it even after a middlebox has
+    // silently aged its own mapping out from under it — the reuse looks healthy right up until
+    // this request writes on it and the write comes back ECONNRESET. A write always asks for this;
+    // a retry of anything, read or write, asks for it too, so the retry never lands on the same
+    // stale connection that just failed.
+    else if (init.freshConnection) options.agent = false;
     if (proxy !== null && target.protocol === "http:") {
       destination = new URL(proxy.origin);
       options.path = target.href;
       options.headers = { ...headers, Host: target.host, ...proxyAuthorization(proxy) };
     }
+    // Tracks the one fact the retry decision actually needs: did this request's bytes reach the
+    // wire. `finish` fires only once the request (headers and body) has been fully handed to the
+    // underlying socket, which needs a completed connection/handshake/tunnel first -- so a failure
+    // before `finish` means the server never saw any of it, whatever the error's code says.
+    let sentToWire = false;
+    // The stage a failure is reported at, named for the log and never carrying an address:
+    // connecting -> (proxy tunnel) -> TLS -> request sent -> answer begun. `tcpConnected` and
+    // `handshakeDone` come from the socket itself, not from guessing at timing.
+    let tcpConnected = false;
+    let handshakeDone = target.protocol !== "https:"; // no separate TLS stage for a plain http target
+    let answerBegun = false;
+    const stageReached = () => {
+      if (answerBegun) return "answer begun";
+      if (sentToWire) return "request sent";
+      if (proxy !== null && !tcpConnected) return "proxy tunnel";
+      if (tcpConnected && !handshakeDone) return "TLS";
+      return "connecting";
+    };
+    // `finish` proves the request was handed to the wire, but a cut can in principle be noticed
+    // before `finish` fires even though the connection carried every byte already -- Node gives no
+    // guarantee the two orderings cannot interleave. So an unmarked write is treated as possibly
+    // sent as soon as the connection itself is ready (TLS done for an https target, TCP connected
+    // otherwise), not only once `finish` confirms it: when in doubt, it counts as sent.
+    const possiblySent = () => sentToWire || (tcpConnected && handshakeDone);
     const request = transport.request(destination, options, (response) => {
+      answerBegun = true;
       const encoding = response.headers["content-encoding"];
       if (encoding !== undefined && String(encoding).trim().toLowerCase() !== "identity") {
         response.destroy();
@@ -2575,15 +2626,36 @@ export function requestIdentity(url, init = {}) {
         discard: () => response.destroy(),
       });
     });
+    request.once("finish", () => { sentToWire = true; });
+    request.once("socket", (socket) => {
+      if (proxy !== null && target.protocol === "https:") {
+        // A CONNECT tunnel, not a plain forward: by the time TunnelAgent hands this socket back,
+        // the tunnel's own TCP connect and the CONNECT request/response already succeeded -- but
+        // it hands the socket back right after calling tls.connect() against the real target, not
+        // after that handshake finishes. A cut during it must still read as "TLS", so wait for
+        // secureConnect here too, exactly as the no-proxy https case does below.
+        tcpConnected = true;
+        socket.once("secureConnect", () => { handshakeDone = true; });
+        return;
+      }
+      // A plain http target through a proxy is a direct forward, not a tunnel: this socket is an
+      // ordinary connection attempt (to the proxy), not yet connected -- a dead proxy must still
+      // read as "never connected", the same as the no-proxy case.
+      socket.once("connect", () => { tcpConnected = true; });
+      if (target.protocol === "https:") socket.once("secureConnect", () => { handshakeDone = true; });
+    });
     // Preserve fetch's public transport-error shape while retaining the native
-    // diagnosis in cause for sync status and TLS troubleshooting (#726/#744).
-    request.once("error", (error) => rejectResponse(signal.aborted
+    // diagnosis in cause for sync status and TLS troubleshooting (#726/#744). `stage` and
+    // `proxyStatus` are carried through so a retrying caller can tell a real refusal (the proxy
+    // answered, just not with 2xx) from a cut (no answer at all), and can log where this attempt
+    // got to without ever naming a host.
+    request.once("error", (error) => rejectResponse(Object.assign(signal.aborted
       ? signal.reason : error?.code === "ERR_PROXY_TUNNEL"
-        ? Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${error.proxyStatus ? ` (proxy answered ${error.proxyStatus})` : ""}`, { cause: error }), { code: "ERR_PROXY_TUNNEL" })
-        : new TypeError("fetch failed", { cause: error })));
+        ? Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${error.proxyStatus ? ` (proxy answered ${error.proxyStatus})` : ""}`, { cause: error }), { code: "ERR_PROXY_TUNNEL", proxyStatus: error.proxyStatus })
+        : new TypeError("fetch failed", { cause: error }), { sentBeforeFailure: possiblySent(), stage: stageReached() })));
     try { request.end(init.body); } catch (error) {
       request.destroy();
-      rejectResponse(error);
+      rejectResponse(Object.assign(error, { sentBeforeFailure: possiblySent(), stage: stageReached() }));
     }
   });
 }
@@ -2652,39 +2724,101 @@ async function bearerFor(serverUrl, opts = {}) {
   return { Authorization: `Bearer ${cache.access_token}` };
 }
 
-// A read cut by the peer before its answer (ECONNRESET: a server task replaced during a deploy, or
-// a connection the edge dropped) is sent once more after a short wait. A read changes nothing, so
-// asking again is safe; a write, an HTTP answer and every other failure are left as they are.
-export const RESET_RETRY_WAIT_MS = 1500;
-let resetRetryWaitMs = RESET_RETRY_WAIT_MS;
-export function setResetRetryWaitForTest(ms) { resetRetryWaitMs = ms; }
+// A connection cut before an answer (ECONNRESET, ERR_PROXY_TUNNEL, or any other network-level
+// failure the server's own protocol never spoke to) is sent again, up to twice, always on a fresh
+// connection -- never the one that just failed, kept-alive or not. Before the request left (no
+// `finish` on the wire): any method may repeat, because nothing can have reached the server yet.
+// After it left: only a write the caller has marked `safeToRepeat` (the server itself treats a
+// repeat as a no-op, e.g. POST /v1/messages answering a resent id with `disposition: "duplicate"`)
+// is repeated; an unmarked write is left exactly as it failed, because we cannot tell whether the
+// server already acted on it.
+export const RETRY_WAITS_MS = [500, 2000];
+let retryWaitsMs = RETRY_WAITS_MS;
+export function setRetryWaitsForTest(waitsMs) { retryWaitsMs = waitsMs; }
 
-function cutBeforeAnswer(error) {
+function connectionLevelFailure(error) {
   if (error?.status !== undefined) return false;
-  return causeOf(error).code === "ECONNRESET" || error?.code === "ECONNRESET";
+  const code = causeOf(error).code ?? error?.code;
+  // A proxy that ANSWERED -- 407, 403, any status the CONNECT line carried -- has refused the
+  // tunnel; that is a decision, not a cut, and repeating it asks the same question again for the
+  // same answer. Only a tunnel that ended with no answer at all (closed, timed out, malformed) is
+  // a cut.
+  if (code === "ERR_PROXY_TUNNEL") return error.proxyStatus === undefined;
+  return code === "ECONNRESET" || code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "EPIPE";
 }
 
-async function sendOnceRetryingReset(config, path, init, authHeaders) {
-  try {
-    return await sendOnce(config, path, init, authHeaders);
-  } catch (error) {
-    if ((init.method ?? "GET") !== "GET" || !cutBeforeAnswer(error)) throw error;
-    await new Promise((resolve) => setTimeout(resolve, resetRetryWaitMs));
-    return sendOnce(config, path, init, authHeaders);
+// `roundTripExpired()` alone reads stale once a round has stopped (`stopRoundTripDeadline` clears
+// the controller, not the flag, since production always starts a new round before its next
+// `send()`) -- this also requires a round to be live right now, so it never reads a finished
+// round's leftover state as the current one's.
+function roundInProgressAndExpired() { return roundTrip.controller !== null && roundTrip.expired; }
+
+// Waits out a retry delay, but never past the round's own bound (`send`/`inbox --bound`): if the
+// round trip deadline fires while this attempt is merely sleeping, the wait ends right there
+// instead of running the delay out and then failing on the next request anyway.
+function waitForRetry(ms) {
+  return new Promise((resolve) => {
+    const controller = roundTrip.controller;
+    let onAbort = null;
+    const timer = setTimeout(() => {
+      if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (!controller) return;
+    onAbort = () => { clearTimeout(timer); resolve(); };
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+// `budget`: the total attempts this call may make, including the first. A read/write cut before
+// it reached the server may repeat on a fresh connection up to `budget` times; past the server
+// (`sentBeforeFailure`), only a write the caller marked `safeToRepeat` repeats at all. The stage
+// and try count of the LAST attempt ride on the thrown error (never an address) so a failure on
+// Muse says where it got to, not just that it failed.
+async function sendOnceRetrying(config, path, rawInit, authHeaders, budget = retryWaitsMs.length + 1) {
+  const isWrite = (rawInit.method ?? "GET") !== "GET";
+  let init = isWrite ? { ...rawInit, freshConnection: true } : rawInit;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await sendOnce(config, path, init, authHeaders);
+    } catch (error) {
+      error.tries = attempt;
+      const outOfRetries = attempt >= budget || roundInProgressAndExpired();
+      const repeatable = connectionLevelFailure(error) &&
+        (!isWrite || !error.sentBeforeFailure || rawInit.safeToRepeat === true);
+      if (outOfRetries || !repeatable) throw error;
+      await waitForRetry(retryWaitsMs[attempt - 1]);
+      if (roundInProgressAndExpired()) { error.tries = attempt; throw error; }
+      init = { ...init, freshConnection: true };
+    }
   }
 }
 
+// One token refresh, never a loop: an expired token carries the nonce for the next one; any
+// other 401 gets one fresh token, and a refusal there is a stop. `TOTAL_TRY_BUDGET` is shared
+// across both halves of one call to `send` -- the 401 answer itself is not counted against it (it
+// is a decision, not a cut), but any connection-level retry spent getting to that 401 is, so an
+// always-on host whose token outlives only a fraction of its sends cannot turn one logical send
+// into six network attempts by hitting a 401 first.
 async function send(config, path, init) {
   const authHeaders = await bearerFor(config.server_url);
+  const totalTryBudget = retryWaitsMs.length + 1;
   try {
-    return await sendOnceRetryingReset(config, path, init, authHeaders);
+    return await sendOnceRetrying(config, path, init, authHeaders, totalTryBudget);
   } catch (error) {
     if (error.status !== 401 || !authHeaders.Authorization) throw error;
-    // One retry, never a loop: an expired token carries the nonce for the next
-    // one; any other 401 gets one fresh token, and a refusal there is a stop.
     const nonce = error.code === "token_expired" ? nonceFromRefusal(error.body) : null;
     const fresh = await bearerFor(config.server_url, { force: true, nonce });
-    return sendOnce(config, path, init, fresh);
+    const spentBeforeThe401 = Math.max(0, (error.tries ?? 1) - 1);
+    const remainingBudget = Math.max(1, totalTryBudget - spentBeforeThe401);
+    try {
+      return await sendOnceRetrying(config, path, init, fresh, remainingBudget);
+    } catch (freshError) {
+      // The final try count is the total across both halves of this send, not just the
+      // fresh-token phase's own count from its own budget of `remainingBudget`.
+      if (typeof freshError.tries === "number") freshError.tries += spentBeforeThe401;
+      throw freshError;
+    }
   }
 }
 
@@ -2728,6 +2862,8 @@ async function sendOnce(config, path, rawInit, authHeaders) {
   let text;
   try { text = await response.text(); } catch (error) {
     error.retryable = true;
+    error.sentBeforeFailure = true; // a response arrived, so the request plainly reached the server
+    error.stage = "answer begun";
     throw error;
   }
   let body;
@@ -4198,7 +4334,9 @@ async function readRangesExchange(config, context) {
   const body = (batch, pageAfter, pageSize) => JSON.stringify(askUnlisted
     ? { updates: batch, page_after: pageAfter, page_limit: pageSize, include_unlisted_members: true }
     : { updates: batch, page_after: pageAfter, page_limit: pageSize });
-  const post = (payload) => requestCall(config, "/v1/read-state/ranges", { method: "POST",
+  // safeToRepeat: the server unions incoming ranges into the stored set (storage.ts syncReadRanges)
+  // rather than appending a log -- a resend of the same update produces the same final ranges.
+  const post = (payload) => requestCall(config, "/v1/read-state/ranges", { method: "POST", safeToRepeat: true,
     headers: { "Content-Type": "application/json" }, body: payload });
   const batches = readRangesBatches(updates);
   const deferred = new Map();
@@ -4891,7 +5029,9 @@ export async function readStateCycle(config, limit, dependencies = {}, roundCapa
     let remaining = updates.filter((update) => !blockedThisCycle.has(update.member_id));
     for (;;) {
       try {
-        page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
+        // safeToRepeat: syncReadState unions incoming ranges into the stored set, so a resend of
+        // the same updates reaches the same final state.
+        page = await requestCall(config, "/v1/read-state/sync", { method: "POST", safeToRepeat: true,
           headers: { "Content-Type": "application/json" },
           body: pageRequest(remaining, null, pageLimit) });
         break;
@@ -4933,7 +5073,8 @@ export async function readStateCycle(config, limit, dependencies = {}, roundCapa
   const seenFrontiers = new Set();
   for (;;) {
     if (pageAfter !== null) {
-      page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
+      // safeToRepeat: an empty-updates page continuation is a pure read.
+      page = await requestCall(config, "/v1/read-state/sync", { method: "POST", safeToRepeat: true,
         headers: { "Content-Type": "application/json" },
         body: pageRequest([], pageAfter, pageLimit) });
     }
@@ -5019,7 +5160,7 @@ function byBudget(candidates, budget) {
 // recursion depth is log2(group size) and a single message never splits again.
 async function postGroup(config, group, requestCall, eventCall) {
   try {
-    return await requestCall(config, "/v1/messages", { method: "POST",
+    return await requestCall(config, "/v1/messages", { method: "POST", safeToRepeat: true,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ messages: group.map(({ id, envelope }) => ({ id, envelope })) }) });
   } catch (error) {
@@ -5565,7 +5706,22 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   const idleReadState = (dependencies.readStateIdle ?? (Number(process.env.AGMSG_SYNC_READ_STATE_IDLE_MS) > 0)) &&
     skipPrepare && pulledCount === 0;
   if (idleReadState) await eventCall("read-state.skipped", { reason: "idle-wait-engine" });
-  else await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
+  else {
+    // A read mark cut on every try must not fail the whole round: the push already sealed and the
+    // pull already landed are real, independent of whether this machine's own read position made
+    // it out this time. Left here, it goes out with the next cycle -- read marks are a monotonic
+    // union server-side, so a cycle's worth of delay costs nothing but that delay.
+    try {
+      await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
+    } catch (error) {
+      // Only a cut connection with no answer at all, exhausted on every retry, is swallowed here.
+      // Any answer the server actually gave (401/403/404/409/429/5xx, carrying `error.status`) and
+      // any validation, binding or storage error is thrown on exactly as before -- those are
+      // decisions, not a dropped connection, and must not be read as "try again next cycle".
+      if (roundTripExpired() || !connectionLevelFailure(error)) throw error;
+      await eventCall("read-state.incomplete", { reason: failureText(error) });
+    }
+  }
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what
   // the caller reads as "this cycle moved data". `checkpoint` arms or carries
   // the idle skip: non-null when this cycle ran an eligible `prepare` that
@@ -5711,6 +5867,11 @@ export function keyImportRoute(team, scriptsRoot, ownKey) {
 export const EXIT_SYNC_CONFIG_MISSING = 12;
 export const EXIT_SYNC_RUNS_UNDER_AGMSGD = 13;
 export const EXIT_ONCE_TIMEOUT = 14;
+// `once` (a one-shot round trip) ends with this status when a newer team key is needed (a key change
+// whose epoch this machine does not hold yet). Callers that can fetch the key read it and run the key
+// step once. Only `once` sets it: the resident engine and every other sub-command end as before. 15 is
+// taken (EXIT_SNAPSHOT_E2EE_REQUIRED) and 16 is escrow-sync's, so this is 18.
+export const EXIT_KEY_IMPORT_REQUIRED = 18;
 // write-roster-snapshot: the server stores end-to-end encrypted teams only (403 e2ee_required) and
 // refused a plain team's snapshot. Retrying cannot help; the caller names the way out instead.
 export const EXIT_SNAPSHOT_E2EE_REQUIRED = 15;
@@ -6515,7 +6676,10 @@ export async function writeRosterSnapshot(args, dependencies = {}) {
     maxBlobBytes: 1_048_576, protocolVersion: config.protocol_version,
     projection: { kind: "roster_snapshot", epoch, sequence: rosterSequence, members },
   });
-  const result = await requestCall(config, "/v1/roster-snapshot", { method: "POST",
+  // safeToRepeat: the server upserts by team_id with this exact sequence/epoch/blob
+  // (storage.ts writeRosterSnapshot), or refuses with roster-snapshot-stale if a newer one
+  // already landed -- a resend of the same content is either a no-op or a real, safe refusal.
+  const result = await requestCall(config, "/v1/roster-snapshot", { method: "POST", safeToRepeat: true,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ sequence: rosterSequence, epoch: Number(epoch), blob }) });
   return { type: "roster_snapshot_written", sequence: result.sequence, epoch: result.epoch };
@@ -6779,7 +6943,8 @@ async function committedReadPosition(config, memberIds, known, seededMemberIds, 
   let pageAfter = null;
   let pageCount = 0;
   for (;;) {
-    const page = await requestCall(config, "/v1/read-state/sync", { method: "POST",
+    // safeToRepeat: an empty-updates page is a pure read.
+    const page = await requestCall(config, "/v1/read-state/sync", { method: "POST", safeToRepeat: true,
       headers: { "Content-Type": "application/json" }, body: pageRequest(pageAfter) });
     validateReadStatePage(config, page, pageLimit, pageAfter);
     // The same stream-integrity checks `readStateCycle` already runs:
@@ -7888,6 +8053,32 @@ async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
   return text;
 }
 
+// A body that carries a readable key (v1) is built only for a server that does not take one kind of team only. The engine
+// asks the server itself, at the moment before the body is built, so the caller, the process and a resumed or repeated
+// run do not matter. One health read, and only on this path (the account has no key). A server that lists
+// one-team-kind: never built. One that does not list it: as today. A health that cannot be read: not built, and the
+// run can be repeated.
+async function assertReadableBodyAllowed(team) {
+  const stored = await readConnectedBinding(team);
+  const installRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!installRoot) throw new Error("sync connection root is unavailable");
+  const origin = apiOriginOf(installRoot, stored.endpoint);
+  const binding = { server_url: origin.origin, remote_team_id: stored.remote_team_id,
+    server_instance_id: stored.server_instance_id };
+  let health;
+  try { health = await requestUnbound(binding, "/v1/health", { method: "GET" }); } catch { health = undefined; }
+  if (health === null || typeof health !== "object" || Array.isArray(health)) {
+    throw new Error(`Could not check with the server how team '${team}' keeps its key, so none of its keys were sent. Run the same command again.`);
+  }
+  // "features" absent: an older server, as today. Present and not a list: the answer cannot be read.
+  if (health.features !== undefined && !Array.isArray(health.features)) {
+    throw new Error(`Could not check with the server how team '${team}' keeps its key, so none of its keys were sent. Run the same command again.`);
+  }
+  if (Array.isArray(health.features) && health.features.includes("one-team-kind")) {
+    throw new Error(`Your account has no key yet, so no key of team '${team}' was sent. Open the approval page again and finish setting up the key there, then run the same command again.`);
+  }
+}
+
 // The body of POST <address>/v1/keys/epochs. It carries the epoch's private
 // identity, so it goes to stdout for a 0600 file and nowhere else.
 export async function escrowEpochBody(args) {
@@ -7938,6 +8129,8 @@ export async function escrowEpochBody(args) {
     if (probing) { process.stdout.write(`${v2 === null ? "v1" : "v2"}\n`); return; }
     if (v2 !== null) { process.stdout.write(`${v2}\n`); return; }
   }
+  // Here a readable-key body is about to be built: the server is asked first, whoever called and whatever came before.
+  if (args.team !== undefined) await assertReadableBodyAllowed(requireName(args.team, "team"));
   const identityLines = (await readFile(resolve(identityPath), "utf8")).split("\n")
     .map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line));
   if (identityLines.length !== 1) throw new Error("the key file does not hold exactly one age identity");
@@ -8202,13 +8395,41 @@ async function historyCommand(team, args) {
   if (result.outcome === "fetched") process.stdout.write(`range=${result.from}:${result.through}\n`);
 }
 
+// Which epochs of this team's key history have no private key on this computer, read in this one process
+// for every epoch (a connect that moves a team's key history checks it before anything is sent).
+// Prints {"epochs": N, "missing": [epoch, ...]} (the epoch is the 1-based position in the chain).
+export async function checkEpochKeys(args) {
+  const team = requireName(args.team, "team");
+  // The stored chain when this team was connected before; otherwise the epochs its own config lists.
+  let chain;
+  try {
+    chain = await localSnapshotChain(team);
+  } catch (error) {
+    const bytes = await readBoundedAuthorityFile(teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
+    const epochs = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes))?.remote_key?.epochs;
+    if (!Array.isArray(epochs) || epochs.length < 1) throw error;
+    chain = epochs.map((epoch) => ({ history: [epoch] }));
+  }
+  const missing = [];
+  for (let index = 0; index < chain.length; index += 1) {
+    const entry = chain[index]?.history?.at(-1);
+    let held = false;
+    if (entry && typeof entry.key_id === "string") {
+      const text = await readFile(replacementIdentityPath(team, entry.key_id), "utf8").catch(() => "");
+      held = text.split("\n").map((line) => line.trim()).filter((line) => AGE_SECRET_KEY_LINE.test(line)).length === 1;
+    }
+    if (!held) missing.push(index + 1);
+  }
+  process.stdout.write(`${canonicalJson({ epochs: chain.length, missing })}\n`);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = options(rest);
   if (!["configure", "held-age-state", "export-age-snapshot", "verify-age-snapshot", "export-age-handoff",
         "verify-age-handoff", "install-age-handoff-identities", "once", "read-flush", "history", "run", "reprocess", "resync",
         "unblock-read", "pull-bootstrap", "resolve-team", "set-endpoint", "unlock-catch-up",
-        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check", "export-age-chain"].includes(command)) {
+        "write-roster-snapshot", "escrow-epoch-body", "escrow-open-bundle", "escrow-publish-check", "check-epoch-keys", "export-age-chain"].includes(command)) {
     throw new Error(usage());
   }
   if (command === "configure") { await configure(args); return; }
@@ -8221,6 +8442,7 @@ async function main() {
   if (command === "export-age-chain") { await exportAgeChain(args); return; }
   if (command === "verify-age-snapshot") { await verifyAgeSnapshot(args); return; }
   if (command === "escrow-epoch-body") { await escrowEpochBody(args); return; }
+  if (command === "check-epoch-keys") { await checkEpochKeys(args); return; }
   if (command === "escrow-publish-check") { await assertEscrowPublishAllowed(requireName(args.team, "team"), { ownOnly: args["own-only"] !== undefined }); return; }
   if (command === "escrow-open-bundle") { await escrowOpenBundle(args); return; }
   if (command === "export-age-handoff") { await exportAgeHandoff(args); return; }
@@ -8254,9 +8476,19 @@ async function main() {
   // on a team another machine has since rotated: it fetches the newer key from the
   // server's escrow and tries again, a bounded number of times, instead of ending.
   const scriptsRootForStart = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  const config = ["once", "read-flush", "unblock-read", "resync", "reprocess", "unlock-catch-up"].includes(command)
-    ? await loadConfig(team)
-    : await loadConfigFetchingNewerKey(team, scriptsRootForStart);
+  let config;
+  if (command === "once") {
+    // Said by `once` alone (the one-shot round trip), at load time as well as in the round trip itself: a host
+    // whose journal already names an epoch it does not hold fails here on its next send or inbox.
+    try { config = await loadConfig(team); } catch (error) {
+      if (error?.code === KEY_IMPORT_REQUIRED) error.exitStatus = EXIT_KEY_IMPORT_REQUIRED;
+      throw error;
+    }
+  } else {
+    config = ["read-flush", "unblock-read", "resync", "reprocess", "unlock-catch-up"].includes(command)
+      ? await loadConfig(team)
+      : await loadConfigFetchingNewerKey(team, scriptsRootForStart);
+  }
   if (command === "unblock-read") {
     if (!UUID_V7.test(args["member-id"] ?? "")) throw new Error("member-id must be a canonical UUIDv7");
     const result = await driver("read-unblock", config, [{
@@ -8365,6 +8597,8 @@ async function main() {
           at: new Date().toISOString(), endpoint_host: hostOf(config.endpoint),
         });
       }
+      // Said only by `once` (the one-shot round trip), so the status reaches its caller and nothing else changes.
+      if (error?.code === KEY_IMPORT_REQUIRED) error.exitStatus = EXIT_KEY_IMPORT_REQUIRED;
       throw error;
     } finally {
       stopRoundTripDeadline();
@@ -8397,6 +8631,6 @@ if (process.argv[1] &&
     if (failureFile && [401, 404, 410].includes(refused)) {
       try { writeFileSync(failureFile, `${refused}\n`); } catch { /* best effort */ }
     }
-    process.exitCode = error.code === SYNC_CONFIG_MISSING ? EXIT_SYNC_CONFIG_MISSING : 1;
+    process.exitCode = error.code === SYNC_CONFIG_MISSING ? EXIT_SYNC_CONFIG_MISSING : (error.exitStatus ?? 1);
   });
 }
