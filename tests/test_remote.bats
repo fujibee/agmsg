@@ -1434,6 +1434,40 @@ _drop_local_member() {
   [[ "$output" == *"encryption: age-v1, key present"* ]]
 }
 
+@test "status (text and JSON) counts messages sealed with an older key on their own line, and never a missing-key row" {
+  skip_if_no_age
+  local cfg server remote row n
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  server=$(jq -r '.remote_binding.server_instance_id' "$cfg")
+  remote=$(jq -r '.remote_binding.remote_team_id' "$cfg")
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$(printf '%s\n' "$output" | grep -c -F "messages not shown")" -eq 0 ]
+  [ "$(bash "$SCRIPTS/remote.sh" status testteam --json | jq -r '.messages_sealed_with_older_key')" = 0 ]
+  for n in 1 2; do
+    row=$(jq -nc --arg seq "9$n" --arg id "550e8400-e29b-41d4-a716-4466554400f$n" '
+      {type:"sync_pull_message",server_seq:$seq,id:$id,server_received_at:"2026-07-20T13:05:00.000000Z",
+       envelope:{v:1,cipher:"age-v1",key_id:"epoch-1",blob:"YWdl"},
+       status:"policy_violation",reason:"key-older-than-in-force",policy_revision:"0",local_security_revision:"0"}')
+    printf '%s\n%s\n' "$row" "$(jq -nc --arg n "9$n" '{type:"sync_pull_cursor",next_after:$n}')" |
+      bash "$SCRIPTS/internal/storage-sync-driver.sh" apply testteam "$server" "$remote" 1 >/dev/null
+  done
+  row=$(jq -nc '{type:"sync_pull_message",server_seq:"93",id:"550e8400-e29b-41d4-a716-4466554400f3",
+     server_received_at:"2026-07-20T13:05:00.000000Z",envelope:{v:1,cipher:"age-v1",key_id:"epoch-2",blob:"YWdl"},
+     status:"pending_key",reason:"age identity missing",policy_revision:"0",local_security_revision:"0"}')
+  printf '%s\n%s\n' "$row" '{"type":"sync_pull_cursor","next_after":"93"}' |
+    bash "$SCRIPTS/internal/storage-sync-driver.sh" apply testteam "$server" "$remote" 1 >/dev/null
+  # A key change is known here (a journal line): only then is the store asked.
+  printf '%s\n' '{"type":"key_rotated","id":"018f0000-0000-7000-8000-0000000000a1","epoch":"1","key_id":"epoch-2","fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","at":"2026-07-30T00:00:00Z"}' \
+    >> "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s\n' "$output" | grep -q -F "messages not shown: 2 (sent with an older key after the key was changed)"
+  printf '%s\n' "$output" | grep -q -F "encryption: age-v1, key present"
+  [ "$(bash "$SCRIPTS/remote.sh" status testteam --json | jq -r '.messages_sealed_with_older_key')" = 2 ]
+}
+
 @test "connect --e2ee: one engine cycle accepts an endpoint outside the plaintext allowlist" {
   skip_if_no_age
   local public_endpoint="http://0.0.0.0:$MOCK_PORT"
