@@ -41,7 +41,7 @@ function fixture(driver='sqlite',mode='success',extra={}) {
   child.stdout.on('data',d=>output+=d);child.stderr.on('data',d=>output+=d);
   const unread=()=>sh('drivers/types/antigravity/inbox-transport.sh',['peek',project,'fixture','worker',state().owner]).trim();
   const state=()=>{const f=fs.readdirSync(path.join(install,'run')).find(f=>f.endsWith('.state.json'));return JSON.parse(fs.readFileSync(path.join(install,'run',f),'utf8'));};
-  return {dir,install,project,env,sh,child,state,unread,output:()=>output,track(c){children.push(c);},async close(){
+  const stop=async()=>{
     for(const c of children){
       if(!childEnded(c)){
         try{process.kill(-c.pid,'SIGTERM');}catch{}
@@ -51,6 +51,10 @@ function fixture(driver='sqlite',mode='success',extra={}) {
         }
       }
     }
+  };
+  return {dir,install,project,env,sh,child,state,unread,output:()=>output,track(c){children.push(c);},stop,async close(){
+    await stop();
+    fs.rmSync(dir,{recursive:true,force:true});
   }};
 }
 for(const driver of ['sqlite','jsonl'])test(`isolated ${driver}: marks two messages read only after SUCCESS`,async()=>{
@@ -75,7 +79,7 @@ test('without a reservation, the positive control still lets inbox marking-read 
   const f=fixture();
   try {
     await waitFor(()=>f.output().includes('ready'));
-    await f.close();
+    await f.stop();
     f.sh('send.sh',['fixture','sender','worker','positive control']);
     const out=f.sh('inbox.sh',['fixture','worker']);
     assert.match(out,/positive control/);
@@ -86,7 +90,7 @@ test('migrates only a known turn rulefile to the monitor marker',async()=>{
   const f=fixture();
   try {
     await waitFor(()=>f.output().includes('ready'));
-    await f.close();
+    await f.stop();
     f.sh('delivery.sh',['set','turn','antigravity',f.project]);
     const turn=fs.readFileSync(path.join(f.project,'.agent/rules/agmsg.md'),'utf8');
     assert.match(turn,/PostToolUse/);
@@ -99,7 +103,7 @@ test('refuses monitor migration for an unknown rulefile and preserves its conten
   const f=fixture();
   try {
     await waitFor(()=>f.output().includes('ready'));
-    await f.close();
+    await f.stop();
     const file=path.join(f.project,'.agent/rules/agmsg.md');
     fs.writeFileSync(file,'# local rule\n');
     const r=spawnSync('bash',[path.join(f.install,'scripts/delivery.sh'),'set','monitor','antigravity',f.project],{env:f.env,encoding:'utf8'});
@@ -141,6 +145,8 @@ test('a group stop after peek exits non-zero while idle is treated as a normal s
   if(forcedOrder)f.child.stdout.on('data',()=>{
     if(!forcedSignalSent&&f.output().includes('stopped')){
       forcedSignalSent=true;
+      const until=performance.now()+Number(process.env.AGMSG_TEST_STOP_BUSY_MS||0);
+      while(performance.now()<until){}
       try{process.kill(-f.child.pid,'SIGTERM');}catch{}
     }
   });
@@ -207,7 +213,7 @@ test('an explicit ack recovery of a completed batch does not re-run the model',a
     await waitFor(()=>f.output().includes('NEEDS_ATTENTION'));
     const before=f.state();
     const ids=before.batch.messages.map(m=>m.id);
-    await f.close();
+    await f.stop();
     const r=spawnSync('bash',[path.join(f.install,'scripts/drivers/types/antigravity/antigravity-monitor.sh'),'--project',f.project,'--team','fixture','--name','worker','--agy',path.join(f.dir,'agy'),'--action','ack','--batch',before.batch.id,'--confirm-ids',ids.join(',' )],{env:f.env,encoding:'utf8'});
     assert.equal(r.status,0,r.stderr+r.stdout);
     const after=f.state();
@@ -225,7 +231,7 @@ test('an explicit replay of an uncertain batch reinjects the saved IDs and body'
     const before=f.state();
     const ids=before.batch.messages.map(m=>m.id);
     const body=before.batch.messages[0].body;
-    await f.close();
+    await f.stop();
     f.env.FAKE_AGY_MODE='success';
     const child=spawn('bash',[path.join(f.install,'scripts/drivers/types/antigravity/antigravity-monitor.sh'),'--project',f.project,'--team','fixture','--name','worker','--agy',path.join(f.dir,'agy'),'--action','replay','--batch',before.batch.id,'--confirm-ids',ids.join(',') ,'--poll','100'],{env:f.env,stdio:['pipe','pipe','pipe'],detached:true});
     f.track(child);
