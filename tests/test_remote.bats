@@ -2766,6 +2766,17 @@ PY_BIND
   refute grep -qF -- "not yet usable for joining" <<<"$output"
 }
 
+@test "remote pull: an empty roster under caller-owned guidance keeps the facts and prints no re-run or join advice" {
+  MOCK_TEAM_CIPHER_PROFILE=none
+  restart_mock_server
+  AGMSG_OPERATOR_GUIDANCE=caller run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" emptycaller
+  [ "$status" -eq 0 ]
+  grep -qF 'No members are known here yet.' <<<"$output"
+  grep -qF 'not yet usable for joining' <<<"$output"
+  refute grep -qF 'Re-run:' <<<"$output"
+  refute grep -qF 'and join once it lists the members you expect.' <<<"$output"
+}
+
 @test "remote pull: an encrypted team with NO messages is still recorded as encrypted" {
   # The case the old inference got wrong. It set the profile from the number of
   # age-v1 envelopes this pull carried, so a team that had sent nothing yet was
