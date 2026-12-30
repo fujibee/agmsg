@@ -66,7 +66,8 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   grep -Fq "done: setup script at $AGMSG_DUET_SETUP_PATH installs agmsg 1.10.0-rc.22" <<<"$output"
   grep -Fq 'if npx -y agmsg@1.10.0-rc.22 install --terminal claude-code-remote' "$AGMSG_DUET_SETUP_PATH"
   grep -Fq '[ "${1:-}" = --turn ] && exit 1' "$AGMSG_DUET_SETUP_PATH"
-  grep -Fq 'brings agmsg back by itself at its next turn' <<<"$output"
+  grep -Fq 'My owner agreed to this when agmsg was set up here, so I do not ask again before running it, also when it reinstalls agmsg after a rebuild.' <<<"$output"
+  grep -Fq 'After a rebuild this agent reinstalls agmsg by itself at its next turn, without asking you.' <<<"$output"
   grep -Fq 'if npx -y agmsg@1.10.0-rc.22 install --terminal claude-code-remote' <<<"$output"
   grep -Fq 'Edit cloud environment, Setup script' <<<"$output"
   grep -Fq 'tell the user: duet reads new messages the next time it works' <<<"$output"
@@ -93,7 +94,10 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   [ "$status" -eq 0 ]
   grep -Fq 'agmsg host: grokbot' <<<"$output"
   grep -Fxq 'agmsg daemon start' "$CALLS"
-  grep -Fq 'register this as one routine with your own scheduler, every 5 minutes' <<<"$output"
+  grep -Fq 'register this as one routine with your own scheduler, every 30 minutes' <<<"$output"
+  grep -Fq 'tell the user: grokbot looks for messages every 30 minutes; talk to it and it looks at once.' <<<"$output"
+  grep -Fq 'write this line into your instruction memo, replacing an earlier agmsg line' <<<"$output"
+  grep -Fq "At the start of every turn I run: bash $SCRIPTS/agmsg daemon start ; bash $SCRIPTS/unread-count.sh my-agents grokbot, and if it is above 0 I read the inbox with bash $SCRIPTS/inbox.sh my-agents grokbot and answer what is there before anything else." <<<"$output"
   grep -Fq "bash $SCRIPTS/unread-count.sh my-agents grokbot" <<<"$output"
   grep -Fq "bash $SCRIPTS/inbox.sh my-agents grokbot" <<<"$output"
 }
