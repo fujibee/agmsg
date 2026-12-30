@@ -313,3 +313,17 @@ snap_seq() { curl -sS -H "Agmsg-Team-ID: $tid" "$ENDPOINT/v1/roster-snapshot" | 
   P bash "$SCRIPTS/remote.sh" status cloned 2>&1 | cut -c1-240 | sed 's/^/##   /' >&3
   P bash "$SCRIPTS/inbox.sh" cloned xan 2>&1 | head -5 | cut -c1-200 | sed 's/^/##   inbox: /' >&3
 }
+
+@test "the start check asks for a reprocess of rows a pull stored while the sync was not set up, and widens the scope only for them" {
+  local d="$BATS_TEST_TMPDIR/pre/teams/demo"
+  mkdir -p "$d"
+  sqlite3 "$d/messages.db" "CREATE TABLE sync_quarantine (local_team TEXT, status TEXT, reason TEXT); INSERT INTO sync_quarantine VALUES ('demo','unsupported_cipher','some other reason');"
+  run bash -c 'source "$1/remote.sh"; AGMSG_STORAGE_PATH="$2" _remote_quarantine_has_malformed demo' _ "$SCRIPTS" "$BATS_TEST_TMPDIR/pre"
+  [ "$status" -eq 1 ]
+  sqlite3 "$d/messages.db" "INSERT INTO sync_quarantine VALUES ('demo','malformed','');"
+  run bash -c 'source "$1/remote.sh"; AGMSG_STORAGE_PATH="$2" _remote_quarantine_has_malformed demo; rc=$?; echo "$rc $_REMOTE_REPROCESS_SCOPE"' _ "$SCRIPTS" "$BATS_TEST_TMPDIR/pre"
+  [ "$output" = "0 malformed" ]
+  sqlite3 "$d/messages.db" "INSERT INTO sync_quarantine VALUES ('demo','unsupported_cipher','age-v1 is not configured');"
+  run bash -c 'source "$1/remote.sh"; AGMSG_STORAGE_PATH="$2" _remote_quarantine_has_malformed demo; rc=$?; echo "$rc $_REMOTE_REPROCESS_SCOPE"' _ "$SCRIPTS" "$BATS_TEST_TMPDIR/pre"
+  [ "$output" = "0 all" ]
+}
