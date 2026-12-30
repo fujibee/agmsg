@@ -27,6 +27,7 @@ case "$1" in
     echo "agmsg: fetch of team 't' failed: key rotation at server sequence 7 selected epoch 2; import its authority-confirmed epoch snapshot before sync can continue" >&2
     exit "$rc" ;;
   escrow-sync)
+    if [ -n "$KEY_IGNORE_TERM" ]; then trap '' TERM; sleep "$KEY_IGNORE_TERM" & wait; exit 0; fi
     [ -z "$KEY_HANG" ] || exec sleep "$KEY_HANG"
     [ -z "$KEY_LINE" ] || echo "$KEY_LINE" >&2
     exit "${KEY_RC:-0}" ;;
@@ -120,5 +121,16 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
   # nothing of the fake is left running
   [ "$(ps -eo command | grep -c "[s]leep 29$")" -eq 0 ]
+  [[ "$AGMSG_FETCH_REASON" == *"the key step did not finish within the bound"* ]]
+}
+
+@test "fetch round: a key step that ignores TERM, and the child it started, are KILLed at the bound and nothing is left" {
+  export FETCH_RCS="18 0" KEY_IGNORE_TERM=28
+  local t0=$SECONDS
+  round 2
+  [ "$rc" -eq 18 ]
+  [ $((SECONDS - t0)) -le 5 ]
+  [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
+  [ "$(ps -eo command | grep -c "[s]leep 28$")" -eq 0 ]
   [[ "$AGMSG_FETCH_REASON" == *"the key step did not finish within the bound"* ]]
 }
