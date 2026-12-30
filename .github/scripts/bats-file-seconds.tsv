@@ -33,6 +33,11 @@
 # test_remote.bats: 396 s and 571 s, measured as wall time on the ubuntu shards of tests.yml run
 # 52539149797 (head f9ecd141, Linux, not macOS), where every age-gated test now runs.
 #
+# ROWS SET 2026-12-30: ten files whose real cost was far above their row, or that had none. Wall time on
+# the ubuntu shards of tests.yml runs 52697796246 and 52700092544 (Linux, not macOS), the slower of the
+# two. test_remote_escrow.bats had doubled since its row was added (571 -> 1222 s) and shared a shard
+# with a new 340 s file that had no row: that shard hit the 30-minute cap while still passing tests.
+#
 test_actas_integration.bats	73
 test_actas_lock.bats	35
 test_agmsg_command.bats	4
@@ -131,6 +136,7 @@ test_local_team_ids.bats	12
 test_locator.bats	6
 test_messaging.bats	61
 test_migrate_team_store.bats	104
+test_muse_life_support.bats	114
 test_negative_position_skip.bats	11
 test_no_printf_grep_q_pipe.bats	1
 test_node_resolve.bats	0
@@ -148,16 +154,18 @@ test_refute.bats	1
 test_registry_lock.bats	15
 test_release_ci_skip.bats	1
 test_release_dist_tag.bats	1
-test_remote.bats	412
+test_remote.bats	467
 test_remote_concurrent_cycles.bats	20
 test_remote_curl_config_paths.bats	4
 test_remote_curl_stderr.bats	5
 test_remote_curl_stderr_get.bats	4
-test_remote_device.bats	396
+test_remote_device.bats	577
 test_remote_engine_start_refusal.bats	53
-test_remote_escrow.bats	571
+test_remote_escrow.bats	1222
 test_remote_forget.bats	14
 test_remote_header_sink.bats	3
+test_remote_key_chain.bats	65
+test_remote_key_start.bats	340
 test_remote_refusal.bats	18
 test_remote_setup_doc.bats	10
 test_remote_skipped.bats	5
@@ -168,7 +176,7 @@ test_remote_sync_ca_bundle.bats	2
 test_remote_sync_driver_input.bats	1
 test_remote_sync_engine.bats	36
 test_remote_sync_reject_envelope.bats	7
-test_require_jq.bats	23
+test_require_jq.bats	69
 test_require_python3.bats	5
 test_reset_role_session.bats	11
 test_resolve_project.bats	41
@@ -201,8 +209,9 @@ test_storage.bats	38
 test_storage_contract.bats	45
 test_sweep_enumeration.bats	13
 test_sync_autostart.bats	44
-test_sync_cipher.bats	9
-test_sync_read_state_incremental.bats	350
+test_sync_cipher.bats	44
+test_sync_read_ranges.bats	66
+test_sync_read_state_incremental.bats	424
 test_team.bats	113
 test_team_guidance_usage.bats	1
 test_team_list.bats	30
