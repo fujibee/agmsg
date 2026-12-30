@@ -2,8 +2,7 @@
 
 # The two read-only calls an idle sync engine makes every cycle (push-fingerprint and
 # read-ranges-fingerprint) through the real driver adapter: what they print and exit with, and how
-# many processes a call that ends ok starts. A quiet cycle used to start 17 (9 and 8); it starts the
-# adapter's bash and two sqlite3 per call.
+# many processes a call that ends ok starts. A quiet cycle used to start 17 (9 and 8); it starts 8 (5 and 3).
 
 bats_require_minimum_version 1.5.0
 load test_helper
@@ -32,7 +31,8 @@ bind() {
   printf '%s\n' "$PREPARE" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100 >/dev/null
 }
 
-outcome_files() { find "$TMPDIR" -maxdepth 1 -name 'agmsg-outcome.*' | wc -l | tr -d ' '; }
+# Nothing the adapter made is left in TMPDIR (a bare mktemp lands there on Linux).
+outcome_files() { find "$TMPDIR" -maxdepth 1 -type f | wc -l | tr -d ' '; }
 
 # The check the two calls ran through `printf | grep -Eq` before: the shell's own matcher must give
 # the same answer on every input, including the ones grep answered by line.
@@ -130,24 +130,6 @@ $SERVER_ID" "$TEAM_ID" 1
   [ -n "$output" ]
 }
 
-@test "fingerprint calls: an outcome name that is already a link is not written through, and a free name is made exclusively" {
-  local link="$TMPDIR/agmsg-outcome.planted"
-  printf 'untouched\n' > "$BATS_TEST_TMPDIR/watched"
-  ln -s "$BATS_TEST_TMPDIR/watched" "$link"
-  run bash -c 'source "$1/lib/storage.sh"; AGMSG_SQLITE_OUTCOME_LAZY=1 AGMSG_SQLITE_OUTCOME_FILE="$2" agmsg_sqlite :memory: "SELECT * FROM no_such_table"' _ "$SCRIPTS" "$link"
-  [ "$status" -ne 0 ]
-  [ "$(cat "$BATS_TEST_TMPDIR/watched")" = untouched ]
-  rm -f "$link"
-  # A free name: nothing is made for a statement that ended ok, the word is made for one that did not.
-  local free="$TMPDIR/agmsg-outcome.free"
-  bash -c 'source "$1/lib/storage.sh"; AGMSG_SQLITE_OUTCOME_LAZY=1 AGMSG_SQLITE_OUTCOME_FILE="$2" agmsg_sqlite :memory: "SELECT 1" >/dev/null' _ "$SCRIPTS" "$free"
-  [ ! -e "$free" ]
-  run bash -c 'source "$1/lib/storage.sh"; AGMSG_SQLITE_OUTCOME_LAZY=1 AGMSG_SQLITE_OUTCOME_FILE="$2" agmsg_sqlite :memory: "SELECT * FROM no_such_table"' _ "$SCRIPTS" "$free"
-  [ "$status" -ne 0 ]
-  [ "$(cat "$free")" = failed ]
-  rm -f "$free"
-}
-
 # Counting shims: each logs one line and runs the real program by ABSOLUTE path (a shim that looks
 # its own name up on PATH starts itself again).
 make_shims() {
@@ -165,18 +147,21 @@ make_shims() {
 
 count_of() { grep -c "^$1\$" "$BATS_TEST_TMPDIR/starts.log" || true; }
 
-@test "fingerprint calls: a call that ends ok starts no mktemp, rm or grep, and two sqlite3 (the partition and the SELECT)" {
+@test "fingerprint calls: the push call starts one mktemp, one rm and two sqlite3, the ranges call no mktemp and no rm and two sqlite3, neither a grep" {
   bind
   make_shims
-  local op
-  for op in push-fingerprint read-ranges-fingerprint; do
-    : > "$BATS_TEST_TMPDIR/starts.log"
-    PATH="$SHIM_DIR:$PATH" bash "$ADAPTER" "$op" demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
-    [ "$(count_of mktemp)" -eq 0 ] || { cat "$BATS_TEST_TMPDIR/starts.log" >&2; return 1; }
-    [ "$(count_of rm)" -eq 0 ]
-    [ "$(count_of grep)" -eq 0 ]
-    [ "$(count_of sqlite3)" -eq 2 ] || { printf '%s: ' "$op" >&2; cat "$BATS_TEST_TMPDIR/starts.log" >&2; return 1; }
-  done
+  : > "$BATS_TEST_TMPDIR/starts.log"
+  PATH="$SHIM_DIR:$PATH" bash "$ADAPTER" push-fingerprint demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(count_of mktemp)" -eq 1 ] || { cat "$BATS_TEST_TMPDIR/starts.log" >&2; return 1; }
+  [ "$(count_of rm)" -eq 1 ] || { cat "$BATS_TEST_TMPDIR/starts.log" >&2; return 1; }
+  [ "$(count_of grep)" -eq 0 ]
+  [ "$(count_of sqlite3)" -eq 2 ] || { cat "$BATS_TEST_TMPDIR/starts.log" >&2; return 1; }
+  : > "$BATS_TEST_TMPDIR/starts.log"
+  PATH="$SHIM_DIR:$PATH" bash "$ADAPTER" read-ranges-fingerprint demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(count_of mktemp)" -eq 0 ] || { cat "$BATS_TEST_TMPDIR/starts.log" >&2; return 1; }
+  [ "$(count_of rm)" -eq 0 ]
+  [ "$(count_of grep)" -eq 0 ]
+  [ "$(count_of sqlite3)" -eq 2 ] || { cat "$BATS_TEST_TMPDIR/starts.log" >&2; return 1; }
   [ "$(outcome_files)" -eq 0 ]
 }
 
