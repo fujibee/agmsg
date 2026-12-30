@@ -134,152 +134,6 @@ _agmsg_lock_same_host() {
   return 1
 }
 
-# Is this lock's recorded holder gone?
-#
-# TRUE ONLY WHEN THERE IS SOMETHING TO ASK ABOUT, AND IT CAN BE ASKED HERE. No
-# holder file, one with no pid, or one written on another machine answers "no"
-# -- not because such a lock is healthy, but because nothing here can tell a lock
-# written by an older version of this file from one created microseconds ago
-# whose owner has not written its record yet, or say whether a process on
-# another machine is running. Breaking on "I cannot tell" would take a live lock
-# away, which is worse than the leak. A lock with no holder file is left to the
-# operator: the timeout below says how, and `doctor.sh` lists such locks.
-#
-# THE PID HAS TO BE A USABLE NUMBER BEFORE IT IS ASKED ABOUT.
-# `_agmsg_pid_alive_local` answers "not running" for a value it never put to the
-# process table at all (empty, zero, non-numeric, past the POSIX ceiling), so a
-# damaged record would read as a dead holder. Such a record is "cannot tell".
-#
-# The copy a killed release leaves behind (`<lock>.holder.releasing.<pid>`) is
-# deliberately NOT a record. Nothing ties it to the directory that is there now:
-# a release that finished normally can leave one too, and a new owner who
-# stopped right after its mkdir would then be judged by the previous owner's
-# pid. Such a lock is handled like one with no holder file.
-#
-# A recycled pid reads as ALIVE here, and that is the safe direction: this
-# process waits and reports contention instead of breaking a lock whose number
-# now belongs to a stranger. Fencing the number with a start time is the third
-# piece of #865 and is not in this change.
-_agmsg_lock_holder_gone() {
-  local lock="$1" pid host
-  [ -f "$lock.holder" ] || return 1
-  _agmsg_lock_load_liveness || return 1
-  pid="$(sed -n 's/^pid //p' "$lock.holder" 2>/dev/null | head -1)"
-  host="$(sed -n 's/^host //p' "$lock.holder" 2>/dev/null | head -1)"
-  _agmsg_pid_valid "$pid" 2147483647 || return 1
-  _agmsg_lock_same_host "$host" || return 1
-  _agmsg_pid_alive_local "$pid" && return 1
-  return 0
-}
-
-# Break a lock whose recorded holder is gone.
-#
-# CLAIM FIRST, JUDGE SECOND, and the order is the whole correctness argument.
-#
-# The first version read the holder, decided it was dead, and then renamed
-# whatever was at that path. Review took it apart: between the two, a different
-# breaker can claim the old holder and remove the directory, a new owner can
-# take the same path and write a LIVE holder — and the rename then succeeds
-# against the new file, because the path is the same. The `rmdir` after it
-# removes the new owner's lock. "If the lock changed hands the rename fails" was
-# not true of a path.
-#
-# Renaming first makes the claim the thing that is judged: whatever record is
-# claimed is the one that gets asked about, so a new owner's live record is
-# found alive and put back. Two processes cannot both claim: `mv` of a given
-# file succeeds for exactly one of them. And once the holder is claimed, nobody
-# else can legitimately break this lock (the file they would have to claim is
-# gone) and no new owner can appear (the directory is still there, so `mkdir`
-# still fails) — so the directory removed below is necessarily the one the
-# claimed holder belonged to.
-#
-# A claim that turns out to be alive is put back. That costs a rename on a live
-# lock, which is why the caller checks `_agmsg_lock_holder_gone` first: the
-# cheap read filters the common case, and this is the judgement that counts.
-_agmsg_lock_break_dead() {
-  local lock="$1" claimed="$1.dead.$$.${RANDOM:-0}" pid host
-  _agmsg_lock_load_liveness || return 1
-  mv "$lock.holder" "$claimed" 2>/dev/null || return 1
-  pid="$(sed -n 's/^pid //p' "$claimed" 2>/dev/null | head -1)"
-  host="$(sed -n 's/^host //p' "$claimed" 2>/dev/null | head -1)"
-  if ! _agmsg_pid_valid "$pid" 2147483647 || ! _agmsg_lock_same_host "$host" || _agmsg_pid_alive_local "$pid"; then
-    # Alive, or nothing here can say otherwise. Put it back — the next reader
-    # must still find out who the lock says is holding it.
-    mv "$claimed" "$lock.holder" 2>/dev/null || true
-    return 1
-  fi
-  if ! _agmsg_dir_drop "$lock" 2>/dev/null; then
-    # Not taking it after all, so the record goes back where it was.
-    mv "$claimed" "$lock.holder" 2>/dev/null || true
-    return 1
-  fi
-  # `rm` is not on every allow-listed PATH that takes this lock — the same
-  # reason the holder lives beside the directory rather than inside it.
-  if command -v rm >/dev/null 2>&1; then
-    rm -f "$claimed" 2>/dev/null || true
-  fi
-  return 0
-}
-
-# A lock whose release was interrupted: the owner moved its record aside
-# (`<lock>.holder.releasing.<pid>`) and died before the rmdir, so the directory
-# stays with no record of its own. The staged copy is not a record, and a
-# release that finished normally can leave one too, so it counts only with all
-# of these:
-#   - the staged copy is readable and says this machine, and the pid in its
-#     name is the pid it records and is not running (a copy that cannot be read
-#     says nothing about which machine wrote it, so it is left alone: the same
-#     rule as a holder record from another machine);
-#   - it is the only staged copy there (several cannot be claimed as one);
-#   - the directory is more than a minute old, so no new owner is between its
-#     mkdir and writing its record;
-#   - the directory is not newer than the staged copy, which keeps the time its
-#     record was written at acquire, so the directory is the one that record
-#     belonged to and no later owner created it.
-# A recycled pid reads as alive, which leaves the lock alone, the safe direction.
-#
-# CLAIM FIRST, JUDGE SECOND, as _agmsg_lock_break_dead does: the staged copy is
-# renamed away (one breaker wins that rename), and only then are the age and
-# generation checked against the claimed copy. Once it is claimed nobody else can
-# legitimately remove this directory, so the rmdir below cannot reach a successor
-# that a check made before the claim would have missed.
-_agmsg_lock_break_interrupted_release() {
-  local lock="$1" staged claimed pid host recorded count=0 only=""
-  [ ! -e "$lock.holder" ] || return 1
-  _agmsg_lock_load_liveness || return 1
-  # Exactly one staged copy. Breakers can only compete for the same claim
-  # object when there is one; with several (normal releases leave them too) each
-  # could claim a different one and both go on to remove the directory.
-  for staged in "$lock".holder.releasing.*; do
-    [ -f "$staged" ] || continue
-    count=$((count + 1)); only="$staged"
-  done
-  [ "$count" = 1 ] || return 1
-  for staged in "$only"; do
-    pid="${staged##*.holder.releasing.}"
-    claimed="$lock.dead.$$.${RANDOM:-0}"
-    mv "$staged" "$claimed" 2>/dev/null || continue
-    recorded="$(sed -n 's/^pid //p' "$claimed" 2>/dev/null | head -1)"
-    host="$(sed -n 's/^host //p' "$claimed" 2>/dev/null | head -1)"
-    if _agmsg_pid_valid "$pid" 2147483647 && [ "$recorded" = "$pid" ] \
-        && [ -n "$host" ] && _agmsg_lock_same_host "$host" \
-        && ! _agmsg_pid_alive_local "$pid" \
-        && [ ! -e "$lock.holder" ] \
-        && [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ] \
-        && [ ! "$lock" -nt "$claimed" ] \
-        && _agmsg_dir_drop "$lock" 2>/dev/null; then
-      if command -v rm >/dev/null 2>&1; then
-        rm -f "$claimed" "$lock".holder.releasing.* 2>/dev/null || true
-      fi
-      return 0
-    fi
-    # Not proven: the copy goes back where it was, unless something else has
-    # taken that name meanwhile.
-    if [ ! -e "$staged" ]; then mv "$claimed" "$staged" 2>/dev/null || true; fi
-  done
-  return 1
-}
-
 # ---------------------------------------------------------------------------
 # A LOCK NOBODY HOLDS ANY MORE, judged from what is on disk (launch condition).
 #
@@ -364,6 +218,9 @@ _agmsg_lock_judge_gone() {
     if [ "$age" -gt 600 ]; then
       echo "it has no record and is older than 10 minutes"; return 0
     fi
+    # (A marker that is only empty, written by an older version, goes by the ten
+    # minutes alone unless it is older than the boot: the caller passes the
+    # marker's own file as <agefile>, the directory only for a directory with no marker.)
     if [ -n "$boot" ] && [ "$age" -gt 60 ] && [ "$age_m" -lt "$boot" ]; then
       echo "it has no record and was made before this machine started"; return 0
     fi
@@ -415,61 +272,128 @@ _agmsg_lock_claim_owner() {
   [ "$got" = "$token" ]
 }
 
-# The token the marker holds now ("" when none). A judge moves the marker aside
-# for a few milliseconds; a holder that looks for it in that moment waits for it
-# to come back (bounded, about a second) before it says the lock is not its own.
-_agmsg_lock_owner_token() {
-  local lock="$1" line got="" tries=0
-  while [ ! -f "$lock/.owner" ] && [ "$tries" -lt 20 ]; do
-    tries=$((tries + 1)); sleep 0.05
-  done
-  [ -f "$lock/.owner" ] || return 0
+# The token a record text names ("" when none): $1 = file.
+_agmsg_lock_file_token() {
+  local line got=""
+  [ -f "$1" ] || return 0
   while IFS= read -r line; do
     case "$line" in "token "*) got="${line#token }"; break ;; esac
-  done < "$lock/.owner"
+  done < "$1"
   printf '%s' "$got"
 }
 
-# A lock nobody holds is TAKEN OVER, never removed: the directory stays, so no
-# other acquirer can get in through a free path name while this is judged.
+# Remove one file, with or without rm on the PATH (a minimal PATH has mv only).
+_agmsg_lock_discard() {
+  if command -v rm >/dev/null 2>&1; then rm -f "$@" 2>/dev/null || true; fi
+}
+
+# A lock nobody holds is TAKEN OVER, never removed: the directory keeps its
+# name, so no other acquirer can get in through a free path name while this is
+# judged.
 #   - The marker is moved aside to a name inside the directory (one winner;
 #     mkdir by others keeps failing), the moved copy is judged, and a live one
-#     goes straight back without overwriting. Every move makes the directory
-#     young again, so a judge at work is never taken for a lock with no marker.
+#     goes straight back without overwriting.
 #   - A directory with no marker is taken only when it is older than 10 minutes
-#     (or over a minute old and made before this machine started) and its
-#     .holder, if any, is judged gone.
+#     (or over a minute old and made before this machine started), or when its
+#     .holder (or the one staged copy an interrupted release leaves) is judged
+#     gone.
+#   - THE AGE IS NOT RENEWED BY THE JUDGES. A directory's own time changes with
+#     every move inside it, so a dead lock many waiters judge in turn would stay
+#     young for ever. The age is read from the moved-aside marker (a rename keeps
+#     its time) or, once a judge died holding it, from the .judging.* file left
+#     in the directory.
+#   - THE ORDER OF A TAKEOVER keeps older versions out: the dead .holder is
+#     removed FIRST, only then the new marker is created and read back, and the
+#     caller writes its .holder last. An older version in between sees no
+#     .holder, which by its own rule breaks nothing.
+#   - A holder that finished while a judge had its marker aside left a
+#     .released.<token> mark in the directory; the judge that put the marker back
+#     looks for it, and a marker whose token has such a mark counts as gone.
 # When this returns 0 the marker holds THIS process's record: the lock is its own.
 _agmsg_lock_break_stale() {
-  local lock="$1" rec="$2" token="$3" judging recfile reason
+  local lock="$1" rec="$2" token="$3" judging recfile agefile reason tok f staged count=0 spid shost staged_reason=""
   _AGMSG_LOCK_BREAK_REASON=""
   [ -d "$lock" ] || return 1
   _agmsg_lock_load_liveness || return 1
   if [ -e "$lock/.owner" ]; then
     judging="$lock/.judging.$$.${RANDOM:-0}"
     mv "$lock/.owner" "$judging" 2>/dev/null || return 1
+    tok="$(_agmsg_lock_file_token "$judging")"
     recfile=""
     if [ -s "$judging" ]; then recfile="$judging"
     elif [ -s "$lock.holder" ]; then recfile="$lock.holder"; fi
-    if reason="$(_agmsg_lock_judge_gone "$recfile" "$judging")" && _agmsg_lock_claim_owner "$lock" "$rec" "$token"; then
-      if command -v rm >/dev/null 2>&1; then rm -f "$judging" "$lock"/.judging.* 2>/dev/null || true; fi
-      _AGMSG_LOCK_BREAK_REASON="$reason"
-      return 0
+    reason=""
+    if [ -n "$tok" ] && [ -e "$lock/.released.$tok" ]; then
+      reason="its holder finished while the marker was aside"
+    else
+      reason="$(_agmsg_lock_judge_gone "$recfile" "$judging")" || reason=""
+    fi
+    if [ -n "$reason" ]; then
+      # dead .holder first, then the marker
+      _agmsg_lock_discard "$lock.holder"
+      if [ ! -e "$lock.holder" ] && _agmsg_lock_claim_owner "$lock" "$rec" "$token"; then
+        _agmsg_lock_discard "$judging" "$lock"/.judging.* "$lock"/.released.*
+        _AGMSG_LOCK_BREAK_REASON="$reason"
+        return 0
+      fi
     fi
     # Held, or not provable: the marker goes back, without overwriting one that has appeared.
     mv -n "$judging" "$lock/.owner" 2>/dev/null || true
-    if [ -e "$judging" ] && command -v rm >/dev/null 2>&1; then rm -f "$judging" 2>/dev/null || true; fi
+    [ -e "$judging" ] && _agmsg_lock_discard "$judging"
+    # The holder may have finished while the marker was aside (it writes
+    # .released.<token> first and looks once more): free the lock for it.
+    if [ -n "$tok" ] && [ -e "$lock/.released.$tok" ] && [ "$(_agmsg_lock_file_token "$lock/.owner")" = "$tok" ]; then
+      _agmsg_lock_free "$lock"
+    fi
     return 1
   fi
-  # No marker.
+  # No marker. Age: the oldest moved-aside marker a dead judge left, else the directory.
+  agefile="$lock"
+  for f in "$lock"/.judging.*; do [ -e "$f" ] && { agefile="$f"; break; }; done
   recfile=""
-  [ -s "$lock.holder" ] && recfile="$lock.holder"
-  if reason="$(_agmsg_lock_judge_gone "$recfile" "$lock")" && _agmsg_lock_claim_owner "$lock" "$rec" "$token"; then
-    if command -v rm >/dev/null 2>&1; then rm -f "$lock"/.judging.* 2>/dev/null || true; fi
-    _AGMSG_LOCK_BREAK_REASON="$reason"
-    return 0
+  if [ -s "$lock.holder" ]; then
+    recfile="$lock.holder"
+  else
+    # An interrupted release leaves one staged copy of the record: it counts
+    # when it names a process that is gone and the directory is over a minute old.
+    for staged in "$lock".holder.releasing.*; do
+      [ -f "$staged" ] || continue
+      count=$((count + 1)); f="$staged"
+    done
+    if [ "$count" = 1 ] && [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      # Only a dead pid on this machine counts for a staged copy (its time is the
+      # copy's, not a proof of a pid given out again): the same rule as before.
+      spid="$(sed -n 's/^pid //p' "$f" 2>/dev/null | head -1)"
+      shost="$(sed -n 's/^host //p' "$f" 2>/dev/null | head -1)"
+      if [ "${f##*.holder.releasing.}" = "$spid" ] && _agmsg_pid_valid "$spid" 2147483647 && _agmsg_lock_same_host "$shost" \
+          && ! _agmsg_pid_alive_local "$spid"; then
+        staged_reason="its release was interrupted (its owner is gone)"
+      fi
+    fi
+  fi
+  reason=""
+  if [ "$agefile" != "$lock" ]; then
+    tok="$(_agmsg_lock_file_token "$agefile")"
+    if [ -n "$tok" ] && [ -e "$lock/.released.$tok" ]; then reason="its holder finished while a judge had the marker aside"; fi
+  fi
+  [ -n "$reason" ] || reason="$staged_reason"
+  [ -n "$reason" ] || reason="$(_agmsg_lock_judge_gone "$recfile" "$agefile")" || reason=""
+  if [ -n "$reason" ]; then
+    _agmsg_lock_discard "$lock.holder" "$lock".holder.releasing.*
+    if [ ! -e "$lock.holder" ] && _agmsg_lock_claim_owner "$lock" "$rec" "$token"; then
+      _agmsg_lock_discard "$lock"/.judging.* "$lock"/.released.*
+      _AGMSG_LOCK_BREAK_REASON="$reason"
+      return 0
+    fi
   fi
   return 1
+}
+
+# Free a lock whose holder has finished: its .holder and marker go, then the directory.
+_agmsg_lock_free() {
+  local lock="$1"
+  _agmsg_lock_discard "$lock.holder" "$lock"/.released.* "$lock"/.judging.*
+  _agmsg_dir_drop "$lock" 2>/dev/null || true
 }
 
 agmsg_lock_acquire() {
@@ -526,31 +450,19 @@ agmsg_lock_acquire() {
       _agmsg_lock_describe_dir "$team_dir"
       return 1
     fi
-    # IS ANYBODY THERE? Until #865 this loop never asked. A lock whose holder
-    # had been killed was indistinguishable from one held by a live process
-    # doing slow work, so it waited out its budget and failed — every time,
-    # forever, and the team stayed wedged until somebody removed a directory by
-    # hand. The observed case is `roster-sync-driver.sh`, which acquires and
-    # then runs node in the foreground: the lock is held for as long as that
-    # runs, so one `kill -9`, one OOM kill or one force-quit in that span leaves
-    # a lock with a holder record and no holder.
-    if _agmsg_lock_holder_gone "$lock" && _agmsg_lock_break_dead "$lock"; then
-      echo "agmsg: broke a registry lock in $team_dir whose recorded holder is gone" >&2
-      continue
-    fi
-    if _agmsg_lock_break_interrupted_release "$lock"; then
-      echo "agmsg: broke a registry lock in $team_dir whose release was interrupted (its owner is gone)" >&2
-      continue
-    fi
+    # IS ANYBODY THERE? One judgement, below the wait of a second (see
+    # _agmsg_lock_break_stale): a holder that is gone, a record that cannot be
+    # judged, a lock made before this machine started. Every place that breaks
+    # this lock goes through it.
     i=$((i + 1))
     elapsed=$(( $(date +%s) - started ))
-    # A lock nobody holds, judged from what is on disk (rules above): only after
-    # a second of waiting, and once a second, so an ordinary short wait pays for
-    # nothing.
-    if [ "$elapsed" -ge "${AGMSG_LOCK_JUDGE_AFTER:-1}" ] && [ "$elapsed" != "$last_judged" ]; then
+    # A lock nobody holds, judged from what is on disk (rules above): once when
+    # the wait begins (a holder that died is found at once, as before), then once
+    # a second.
+    if [ "$i" -eq 1 ] || { [ "$elapsed" -ge "${AGMSG_LOCK_JUDGE_AFTER:-1}" ] && [ "$elapsed" != "$last_judged" ]; }; then
       last_judged="$elapsed"
       if _agmsg_lock_break_stale "$lock" "$record" "$token"; then
-        echo "agmsg: took over a registry lock in $team_dir that nobody holds: $_AGMSG_LOCK_BREAK_REASON" >&2
+        echo "agmsg: broke a registry lock in $team_dir that nobody holds (took it over): $_AGMSG_LOCK_BREAK_REASON" >&2
         took=1
         break
       fi
@@ -755,11 +667,22 @@ _agmsg_lock_drop() {
   # here is removed. A marker that is only moved aside for a moment is waited for.
   if [ -n "$mine" ] && [ -d "$l" ]; then
     local marker
-    marker="$(_agmsg_lock_owner_token "$l")"
+    if [ ! -f "$l/.owner" ]; then
+      # A judge has the marker aside. No waiting: write the mark FIRST, then
+      # look once more. In every order one of the two sees the other: the
+      # marker is back with my token (ordinary release below), or it is still
+      # away and the judge, when it puts the marker back, finds my mark and
+      # frees the lock itself.
+      ( umask 077; : > "$l/.released.$mine" ) 2>/dev/null || true
+      if [ ! -f "$l/.owner" ]; then return 0; fi
+    fi
+    marker="$(_agmsg_lock_file_token "$l/.owner")"
     if [ -n "$marker" ] && [ "$marker" != "$mine" ]; then
+      _agmsg_lock_discard "$l/.released.$mine"
       echo "agmsg: not releasing $l — it is held by another process now" >&2
       return 0
     fi
+    _agmsg_lock_discard "$l/.released.$mine"
   fi
   # An empty recorded token means this process never proved ownership of this
   # path — refuse rather than guess. Same branch as a genuine mismatch.

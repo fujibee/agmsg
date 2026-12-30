@@ -7601,7 +7601,7 @@ export async function withTeamConfigLock(team, fn) {
       const judged = spawnSync("bash", [join(dirname(fileURLToPath(import.meta.url)), "lock-break-stale.sh"), lockDir],
         { encoding: "utf8", timeout: 15000, env: { ...process.env, AGMSG_TAKEOVER_RECORD: record, AGMSG_TAKEOVER_TOKEN: token } });
       if (judged.status === 0) {
-        process.stderr.write(`agmsg: took over a registry lock at ${lockDir} that nobody holds: ${String(judged.stdout).trim()}\n`);
+        process.stderr.write(`agmsg: broke a registry lock at ${lockDir} that nobody holds (took it over): ${String(judged.stdout).trim()}\n`);
         break;
       }
     }

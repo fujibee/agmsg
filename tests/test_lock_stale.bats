@@ -42,7 +42,7 @@ acquire_once() {
   left_lock 700
   acquire_once
   [ "$status" -eq 0 ]
-  grep -qF "took over a registry lock" <<<"$output"
+  grep -qF "broke a registry lock" <<<"$output"
   grep -qF "GOT" <<<"$output"
 }
 
@@ -197,7 +197,60 @@ host h
   grep -qF "timed out acquiring registry lock" <<<"$output"
 }
 
-@test "release while a judge has the marker aside waits for it and still releases" {
-  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; mv "$1/.owner" "$1/.judging.1.1"; ( sleep 0.3; mv "$1/.judging.1.1" "$1/.owner" ) & agmsg_lock_release; wait; [ ! -d "$1/.config.lock" ] && echo RELEASED' _ "$TEAM_DIR" 
-  grep -qF "RELEASED" <<<"$output"
+@test "release while a judge has the marker aside writes its mark and leaves (the owner stays alive)" {
+  bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; mv "$1/.config.lock/.owner" "$1/.config.lock/.judging.1.1"; agmsg_lock_release; sleep 20' _ "$TEAM_DIR" & BG_PIDS="$!"
+  for _ in $(seq 1 50); do ls "$LOCK"/.released.* >/dev/null 2>&1 && break; sleep 0.1; done
+  ls "$LOCK"/.released.* >/dev/null 2>&1
+  [ -d "$LOCK" ]
+}
+
+@test "a judge that judged live and finds the owner's released mark when it puts the marker back frees the lock" {
+  bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; sleep 20' _ "$TEAM_DIR" & BG_PIDS="$!"
+  for _ in $(seq 1 50); do [ -s "$LOCK/.owner" ] && [ -s "$LOCK.holder" ] && break; sleep 0.1; done
+  tok="$(sed -n 's/^token //p' "$LOCK/.owner")"
+  # the owner finishes while the judge looks: the judge's look is stubbed to be that moment
+  run env TOK="$tok" bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh";
+    _agmsg_lock_judge_gone() { : > "$1/.released.$TOK"; return 1; }
+    _agmsg_lock_judge_gone() { : > "$LOCKDIR/.released.$TOK"; return 1; }
+    LOCKDIR="$1" _agmsg_lock_break_stale "$1" "token J
+" J; [ ! -d "$1" ] && echo FREED' _ "$LOCK"
+  grep -qF "FREED" <<<"$output"
+}
+
+@test "a marker whose token has a released mark counts as gone, even for a living pid" {
+  bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; sleep 20' _ "$TEAM_DIR" & BG_PIDS="$!"
+  for _ in $(seq 1 50); do [ -s "$LOCK/.owner" ] && break; sleep 0.1; done
+  tok="$(sed -n 's/^token //p' "$LOCK/.owner")"
+  : > "$LOCK/.released.$tok"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+pid 1
+host h
+" J' _ "$LOCK"
+  [ "$status" -eq 0 ]
+  grep -qF "token J" "$LOCK/.owner"
+}
+
+@test "a takeover removes the dead .holder before the new marker exists (older versions never see a dead record beside a new marker)" {
+  left_lock 4000 formerhost 4242
+  # watch the order: the marker's creation is observed with the holder already gone
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh";
+    _agmsg_lock_claim_owner() { [ ! -e "$1.holder" ] && echo ORDER_OK; ( umask 077; set -C; printf "%s" "$2" > "$1/.owner" ); }
+    _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
+  grep -qF "ORDER_OK" <<<"$output"
+}
+
+@test "an old version's acquirer (rc.12) never breaks a lock held by this version, in either state" {
+  old="$BATS_TEST_DIRNAME/fixtures/registry-lock-rc12.sh"
+  # held, with .holder
+  bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; sleep 8' _ "$TEAM_DIR" & BG_PIDS="$!"
+  for _ in $(seq 1 50); do [ -s "$LOCK.holder" ] && break; sleep 0.1; done
+  AGMSG_LOCK_SECONDS=3 run bash -c 'source "$1"; agmsg_lock_acquire "$2"' _ "$old" "$TEAM_DIR"
+  [ "$status" -ne 0 ]
+  [ -s "$LOCK/.owner" ]
+  # a new owner stopped between its marker and its .holder: no .holder
+  rm -f "$LOCK.holder"
+  AGMSG_LOCK_SECONDS=3 run bash -c 'source "$1"; agmsg_lock_acquire "$2"' _ "$old" "$TEAM_DIR"
+  [ "$status" -ne 0 ]
+  [ -d "$LOCK" ]
 }
