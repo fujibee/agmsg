@@ -4636,6 +4636,10 @@ test("cycle: an expired bound does not hide a decision: an HTTP answer, a bindin
     Object.assign(new Error("HTTP 403 forbidden"), { status: 403, tries: 1 }),
     new Error("read-state page's server_instance_id does not match this binding"),
     new Error("the storage driver said no"),
+    // the real binding-mismatch shape of a request (no status, a reply status and the try count), and a
+    // success answer whose binding check failed
+    Object.assign(new Error("server binding mismatch"), { code: "binding-mismatch", replyStatus: 403, replyCode: "forbidden", tries: 1 }),
+    Object.assign(new Error("response binding does not match this team"), { code: "binding-mismatch", tries: 1 }),
     // a proxy that answered, and a certificate the machine refused: no HTTP status, but a decision
     Object.assign(new TypeError("fetch failed: the proxy refused to open a tunnel (proxy answered 407)"),
       { code: "ERR_PROXY_TUNNEL", proxyStatus: 407, tries: 1, stage: "request sent" }),
