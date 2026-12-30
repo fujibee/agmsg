@@ -31,7 +31,9 @@ shift 3
 FORCE=0 JSON=0
 # --json: the last argument, or the one before a last --force (either order is read). A core that
 # does not know it refuses the extra argument below before anything is written.
-if [ "$#" -gt 0 ] && [ "${!#}" = "--json" ]; then
+# A path that is literally "--json", given to --body-file, is a path, not the flag.
+_agmsg_json_is_flag() { [ "$#" -gt 0 ] && [ "${!#}" = "--json" ] && { [ "$#" -lt 2 ] || [ "${*: -2:1}" != "--body-file" ]; }; }
+if _agmsg_json_is_flag "$@"; then
   JSON=1
   set -- "${@:1:$#-1}"
 fi
@@ -39,7 +41,7 @@ if [ "$#" -gt 0 ] && [ "${!#}" = "--force" ]; then
   FORCE=1
   set -- "${@:1:$#-1}"
 fi
-if [ "$JSON" -eq 0 ] && [ "$#" -gt 0 ] && [ "${!#}" = "--json" ]; then
+if [ "$JSON" -eq 0 ] && _agmsg_json_is_flag "$@"; then
   JSON=1
   set -- "${@:1:$#-1}"
 fi
