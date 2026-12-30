@@ -55,7 +55,7 @@ const config = { ...binding, local_team: "demo", protocol_version: 1,
   age_v1: { epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
     key_id: "k0", recipients: ["age1" + "q".repeat(58)] }] }] } };
 
-async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", fail = false, waitingAfter = waiting, post = false, gate = undefined, candidateAt = 2, readState = async () => {} } = {}) {
+async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", fail = false, waitingAfter = waiting, post = false, gate = undefined, candidateAt = 2, readState = async () => {}, cycleOptions = {} } = {}) {
   const observed = [], requests = [], extras = [];
   let cursor = 10, prepared = 0, posted = false;
   const caps = { protocol_version: 1, server_instance_id: binding.server_instance_id,
@@ -112,7 +112,7 @@ async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", 
   let result;
   if (fail) await assert.rejects(cycle({ ...config, cipher_profile: cipher },
     { pushLimit: 2, pullLimit: 2 }, deps), /read failed/u);
-  else result = await cycle({ ...config, cipher_profile: cipher }, { pushLimit: 2, pullLimit: 2 }, deps);
+  else result = await cycle({ ...config, cipher_profile: cipher }, { pushLimit: 2, pullLimit: 2, ...cycleOptions }, deps);
   return { observed, requests, extras, posted, result, cursorNow: cursor };
 }
 test("a large encrypted backlog records relative page progress with exact refreshed message counts then clears before sealing", async () => {
@@ -368,4 +368,14 @@ test("a prune before the first page of a round gets the same refusal, so the bet
   assert.deepEqual(applied, []);
   assert.equal(cursorNow, 10);
   assert.deepEqual(roundCounts.map(row => `${row.pruned} ${row.code} ${row.pageRequests}`), ["true resync-required 1", "true resync-required 2"]);
+});
+
+test("the read-state round gets its own page size, not the lowered message page", async () => {
+  const limits = [];
+  await runProgressCycle({ cipher: "none", distance: 0, readState: async (_cfg, limit) => { limits.push(limit); },
+    cycleOptions: { readStateLimit: 1000 } });
+  assert.deepEqual(limits, [1000], "pages of 2 for messages, 1000 for the read-state answer");
+  limits.length = 0;
+  await runProgressCycle({ cipher: "none", distance: 0, readState: async (_cfg, limit) => { limits.push(limit); } });
+  assert.deepEqual(limits, [2], "a caller that names no read-state size keeps the message page size, as before");
 });

@@ -5355,7 +5355,7 @@ async function postCandidates(config, candidates, requestCall, eventCall) {
 // again only by a real `prepare`, so one runs at least this often.
 export const IDLE_SAFETY_NET_MS = 60000;
 
-export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = null, watchPaths = null,
+export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pullLimit, idleCheckpoint = null, watchPaths = null,
   skips = newSkipState() }, dependencies = {}) {
   const healthCall = dependencies.healthCall ?? health;
   const requestCall = dependencies.requestCall ?? request;
@@ -5831,7 +5831,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     // it out this time. Left here, it goes out with the next cycle -- read marks are a monotonic
     // union server-side, so a cycle's worth of delay costs nothing but that delay.
     try {
-      await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
+      await readStateCycleCall(config, readStateLimit, dependencies, pullCapabilities);
     } catch (error) {
       // Only a cut connection with no answer at all, exhausted on every retry, is swallowed here.
       // Any answer the server actually gave (401/403/404/409/429/5xx, carrying `error.status`) and
@@ -8722,8 +8722,10 @@ async function main() {
       // A bounded round trip reads in pages of 100 (a page of 1000 may not finish inside the bound, and
       // every call would then begin it again); an unbounded one, and the engine, keep 1000. Between pages it
       // stops cleanly when the next page would not fit in what is left of the bound.
+      // The read-state round keeps its own page size (1000, as before): a bound that lowers the message
+      // pages to 100 must not also split the read-state answer into more requests.
       const result = await cycle(config, { pushLimit: explicitCeiling ?? 100,
-        pullLimit: explicitCeiling ?? (seconds === null ? 1000 : 100) },
+        pullLimit: explicitCeiling ?? (seconds === null ? 1000 : 100), readStateLimit: explicitCeiling ?? 1000 },
       { eventCall: tallyEvent, roundCapabilities,
         pageGateCall: seconds === null ? undefined : (lastPageMs) => {
           const left = roundTripMsLeft();
