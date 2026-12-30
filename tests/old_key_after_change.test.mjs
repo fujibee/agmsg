@@ -474,8 +474,9 @@ test("START S2: a record that does not match the held epoch puts nothing in forc
     __evaluated: { status: "importable", projection: { kind: "key_rotated", epoch: "1", key_id: "key-b", fingerprint: "0".repeat(64) } } };
   const { journaled, deps } = startDeps(config, { records: { 4: message } });
   await assert.rejects(confirmKeyChanges(config, startCaps(config), deps), (error) =>
-    error.message === "agmsg: the key change of team 'demo' does not match on this computer, so newer messages are not read here. Ask the person who changed the key." &&
-    !/\d/.test(error.message.replace("'demo'", "")) && error.retryable !== true);
+    error.message.startsWith("agmsg: the key change of team 'demo' does not match the keys on this computer, so this team is not synced here; waiting messages stay. To take the team from the server again, pull it under a new name: remote.sh pull --endpoint ") &&
+    error.message.endsWith("demo-again (messages here stay under 'demo'). Or ask the person who changed the key.") &&
+    !error.message.includes("server sequence") && error.retryable !== true);
   assert.equal(journaled.length, 0);
   assert.deepEqual(config.age_v1_runtime_history, []);
 });

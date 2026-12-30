@@ -804,8 +804,10 @@ export async function confirmKeyChanges(config, capabilities, dependencies = {})
     if (projection?.kind !== "key_rotated" || String(projection.epoch) !== revision ||
         projection.key_id !== epoch.key_id || projection.fingerprint !== fingerprint) {
       await note(eventCall, "key-change.mismatch", { epoch: revision, server_seq: String(place) });
-      throw new Error(`agmsg: the key change of team '${config.local_team}' does not match on this computer, ` +
-        "so newer messages are not read here. Ask the person who changed the key.");
+      throw new Error(`agmsg: the key change of team '${config.local_team}' does not match the keys on this computer, ` +
+        "so this team is not synced here; waiting messages stay. To take the team from the server again, " +
+        `pull it under a new name: remote.sh pull --endpoint ${config.server_url} --team-id ${config.remote_team_id} ` +
+        `${config.local_team}-again (messages here stay under '${config.local_team}'). Or ask the person who changed the key.`);
     }
     await rosterDriverCall("apply", config, [{ type: "sync_pull_message", ...message, ...evaluated }]);
     await activateCall(config);
