@@ -4492,7 +4492,7 @@ const rosterPaths = ["/conn/teams/t/config.json", "/conn/teams/t/roster.jsonl"];
 
 test("cycle: a read mark exhausted on every retry does not fail the round; the push already sealed is still reported", async () => {
   const events = [];
-  const readStateError = Object.assign(new TypeError("fetch failed", { cause: new Error("ECONNRESET") }),
+  const readStateError = Object.assign(new TypeError("fetch failed", { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) }),
     { stage: "request sent", tries: 3 });
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
     idleCycleBaseDeps({
@@ -4503,6 +4503,92 @@ test("cycle: a read mark exhausted on every retry does not fail the round; the p
   const incomplete = events.find((e) => e.name === "read-state.incomplete");
   assert.ok(incomplete, "the failure is reported, not silently dropped");
   assert.match(incomplete.fields.reason, /request sent, 3 tries/u);
+});
+
+test("cycle: a read mark exhausted on every connection cut IS resent by the next round, with a real (not stubbed) read-state step, and the server has it once that goes through", async () => {
+  // readStateCycleCall is NOT overridden here -- the real readStateCycle runs, re-deriving what
+  // to send from local state each time, so this proves the property that actually matters: the
+  // SAME member/frontier is sent again by the next cycle, not something cycle() itself has to
+  // remember.
+  const member = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "masa-claude" };
+  const caps = { protocol_version: 1, server_instance_id: config.server_instance_id,
+    team_id: config.remote_team_id, team_name: "demo", min_available_seq: "0", current_seq: "0",
+    next_sequence_boundary: "1", accepted_envelope_versions: [1], write_allowed_ciphers: ["none"],
+    policy_revision: "0", effective_from_seq: "1", max_blob_bytes: "1048576",
+    policy_history: [{ policy_revision: "0", effective_from_seq: "1",
+      accepted_envelope_versions: [1], write_allowed_ciphers: ["none"] }] };
+  const readSyncBodies = [];
+  let readSyncAttempt = 0;
+  const makeDeps = () => ({
+    healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+    driverCall: async (operation) => {
+      if (operation === "capabilities") return [{ type: "sync_driver_capabilities",
+        capabilities: ["stage1-sync", "stage2-read-state"] }];
+      if (operation === "prepare") return [{ type: "sync_state", driver_generation: "g",
+        transport_cursor: "0", db_path: "/db/messages.db" }];
+      if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0", corrupt_count: 0 }];
+      if (operation === "reconcile") return [];
+      if (operation === "read-prepare") return [{ type: "sync_read_frontier",
+        member_id: member.member_id, server_seq: "0" }];
+      if (operation === "read-apply") return [{ type: "sync_read_apply_result",
+        min_available_seq: "0", member_count: 1 }];
+      throw new Error(`unexpected driver operation ${operation}`);
+    },
+    rosterDriverCall: async (operation) => operation === "prepare"
+      ? [{ type: "roster_sync_state", transport_cursor: "0" }] : [],
+    requestCall: async (_cfg, path, init) => {
+      if (path === "/v1/capabilities") return caps;
+      if (path === "/v1/members") return { protocol_version: 1,
+        server_instance_id: config.server_instance_id, team_id: config.remote_team_id,
+        min_available_seq: "0", members_revision: "0",
+        members: [{ ...member, registrations: [] }] };
+      if (path.startsWith("/v1/messages?after=")) return { messages: [], next_after: "0", has_more: false };
+      if (path === "/v1/read-state/sync" && init?.method === "POST") {
+        readSyncAttempt += 1;
+        readSyncBodies.push(JSON.parse(init.body));
+        if (readSyncAttempt === 1) {
+          throw Object.assign(new TypeError("fetch failed",
+            { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) }),
+            { stage: "request sent", tries: 3 });
+        }
+        return { protocol_version: 1, server_instance_id: config.server_instance_id,
+          team_id: config.remote_team_id, min_available_seq: "0", current_seq: "0",
+          items: [{ kind: "frontier", member_id: member.member_id, server_seq: "0" }],
+          next_page_after: null, has_more: false };
+      }
+      throw new Error(`unexpected request ${path}`);
+    },
+    evaluateCall: async () => ({ status: "imported", policy_revision: "0", local_security_revision: "0" }),
+    logApplyCall: async () => {}, eventCall: async () => {},
+    localStoreFingerprintCall: async (paths) => paths.join("|"),
+    clockCall: () => 1000,
+    localAgentsCall: async () => [],
+    rosterNoticeMemo: new Map(),
+  });
+  const first = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, makeDeps());
+  assert.equal(readSyncAttempt, 1, "the first round's read mark was attempted once, and cut");
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: first.checkpoint, watchPaths: first.watchPaths }, makeDeps());
+  assert.equal(readSyncAttempt, 2, "the next round tries the read-state step again on its own, and this time it lands");
+  assert.deepEqual(readSyncBodies[0].updates, readSyncBodies[1].updates,
+    "the second round sends the exact same member/frontier update the first round never got an answer for");
+});
+
+test("cycle: a server refusal (403) at the read-state step still fails the round, exactly as before", async () => {
+  await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      extra: { ...idleDrivers(), readStateCycleCall: async () => {
+        throw Object.assign(new Error("HTTP 403 forbidden"), { status: 403 });
+      } },
+    })), /HTTP 403 forbidden/u);
+});
+
+test("cycle: a binding-mismatch/validation failure at the read-state step still fails the round, exactly as before", async () => {
+  await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      extra: { ...idleDrivers(), readStateCycleCall: async () => {
+        throw new Error("read-state page's server_instance_id does not match this binding");
+      } },
+    })), /does not match this binding/u);
 });
 
 test("cycle: a read mark that is cut on all its tries still rethrows when the round's own bound has expired", async () => {

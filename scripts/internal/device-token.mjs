@@ -458,6 +458,12 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}) {
       nonce = freshNonceRes.json.nonce;
       sig = signNonce(installDir, audience, deviceId, nonce);
       res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+    } else if (freshNonceRes.status !== 0) {
+      // The nonce request itself got an answer -- a refusal of the device (revoked, replaced),
+      // a rate limit, or a malformed body -- and that is a real decision, not a dropped
+      // connection. It must be read on its own terms, never folded back into the first
+      // request's "unreachable".
+      res = freshNonceRes;
     }
   }
   if (res.status !== 200 || typeof res.json?.access_token !== "string") {

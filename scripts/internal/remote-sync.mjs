@@ -5713,7 +5713,11 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     try {
       await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
     } catch (error) {
-      if (roundTripExpired()) throw error;
+      // Only a cut connection with no answer at all, exhausted on every retry, is swallowed here.
+      // Any answer the server actually gave (401/403/404/409/429/5xx, carrying `error.status`) and
+      // any validation, binding or storage error is thrown on exactly as before -- those are
+      // decisions, not a dropped connection, and must not be read as "try again next cycle".
+      if (roundTripExpired() || !connectionLevelFailure(error)) throw error;
       await eventCall("read-state.incomplete", { reason: failureText(error) });
     }
   }
