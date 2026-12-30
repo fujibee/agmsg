@@ -8589,8 +8589,10 @@ async function main() {
       // can say when the last round trip succeeded and what a server refused.
       await recordCycleSuccess(config.local_team, new Date().toISOString(), undefined, Date.now() - roundTripStartedAt);
       await clearRefusal(config.local_team);
-      // A member's round trip also mends a roster snapshot that has fallen behind.
-      try {
+      // A member's round trip also mends a roster snapshot that has fallen behind. A round that stopped
+      // between pages has spent the bound on purpose: the repair (a request of its own) waits for the
+      // next round, so the stop ends with its own status and not with the timeout.
+      if (result?.catchingUp === undefined) try {
         const repair = await repairRosterSnapshot(config, { capabilities: roundCapabilities.value ?? undefined });
         if (repair.repaired) await event("roster-snapshot.repaired", repair);
       } catch (repairError) {
