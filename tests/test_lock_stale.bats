@@ -453,7 +453,7 @@ host h
     _agmsg_lock_break_stale "$1" "token J
 " J; echo rc=$?; [ ! -e "$1" ] && echo NOTHING_LEFT' _ "$LOCK"
   grep -qF "NOTHING_LEFT" <<<"$output"
-  ! grep -qF "rc=0" <<<"$output"
+  refute grep -qF "rc=0" <<<"$output"
   run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1" && [ -f "$1/.config.lock/.owner" ] && agmsg_lock_release && echo WORKS' _ "$TEAM_DIR"
   grep -qF "WORKS" <<<"$output"
 }
