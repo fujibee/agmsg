@@ -33,6 +33,7 @@ case "$1" in
       sleep "$KEY_IGNORE_TERM" & echo $! >> "$T/pids"
       while :; do wait; done
     fi
+    [ -z "$KEY_SLEEP" ] || sleep "$KEY_SLEEP"
     [ -z "$KEY_HANG" ] || exec sleep "$KEY_HANG"
     [ -z "$KEY_LINE" ] || echo "$KEY_LINE" >&2
     exit "${KEY_RC:-0}" ;;
@@ -144,4 +145,12 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
     if kill -0 "$p" 2>/dev/null; then echo "still running: $p"; return 1; fi
   done
   [[ "$AGMSG_FETCH_REASON" == *"the key step did not finish within its limit"* ]]
+}
+
+@test "fetch round: a key step slower than the command's bound still installs, and the message is shown after the repeat" {
+  export FETCH_RCS="18 0" KEY_RC=10 KEY_SLEEP=3
+  round 1
+  [ "$rc" -eq 0 ]
+  [ "$(grep -c '^fetch ' "$CALLS")" -eq 2 ]
+  [ "$(sed -n 3p "$CALLS")" = "fetch t --bound 1 --no-keys" ]
 }
