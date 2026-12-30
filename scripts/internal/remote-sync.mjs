@@ -18,7 +18,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync
 import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { ageMode, jsDecrypt, jsEncrypt } from "./age-lib.mjs";
-import { AGE_PROCESS_TIMEOUT_MS, ageProcessTimeout, ageExecutableVersion, CipherStateError, decryptConcurrency, openEnvelope,
+import { ageExecutableVersion, CipherStateError, decryptConcurrency, openEnvelope,
   openRosterSnapshot, readNativeAgeIdentity, sealRosterSnapshot } from "./sync-cipher.mjs";
 import { apiOriginOf, epochV2SignedText, nonceFromRefusal, retryAfterOf, signEpoch, signEpochText, tokenFor } from "./device-token.mjs";
 import { parseStrictJson, parseStrictJsonl } from "./strict-jsonl.mjs";
@@ -3671,7 +3671,6 @@ export async function evaluatePull(config, capabilities, message) {
       policy_revision: serverPolicy.policy_revision,
       local_security_revision: localPolicy.local_security_revision };
   } catch (error) {
-    if (error?.code === "age-timeout") throw error;
     const status = error instanceof CipherStateError ? error.state : "malformed";
     return { status, reason: error.message,
       policy_revision: serverPolicy.policy_revision,
@@ -7748,9 +7747,7 @@ export async function escrowOpenBundle(args) {
     const age = process.env.AGMSG_AGE_BIN || "age";
     const opened = spawnSync(age, ["--decrypt", "--identity", resolve(args.identity)], {
       input: Buffer.from(answer.bundle, "base64"), maxBuffer: 8 * 1024 * 1024, windowsHide: true,
-      timeout: AGE_PROCESS_TIMEOUT_MS, killSignal: "SIGKILL",
     });
-    if (opened.error?.code === "ETIMEDOUT") throw ageProcessTimeout();
     if (opened.error || opened.status !== 0) {
       throw new Error("could not open the key bundle with this machine's device key; nothing was installed");
     }
