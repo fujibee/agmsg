@@ -69,6 +69,15 @@ _shims() {
   PATH="$dir:$PATH"
 }
 
+# How many programs the log names, counted with shell builtins only: counting with wc and tr would start two more
+# shimmed programs, and the shim of tr writes into this same log while wc reads it (a race that made the count
+# 4 or 5, seen on the CI runner).
+_spawned() {
+  local n=0 _line
+  while IFS= read -r _line; do n=$((n + 1)); done < "$BATS_TEST_TMPDIR/spawn.log"
+  printf '%s' "$n"
+}
+
 _unread() { storage_list_unread demo bob | jq -s 'length'; }
 
 @test "read-state apply: the number of programs started does not grow with the number of exact lines" {
@@ -78,17 +87,18 @@ _unread() { storage_list_unread demo bob | jq -s 'length'; }
   _shims
   : > "$BATS_TEST_TMPDIR/spawn.log"
   (storage_sync_apply_read_state demo "$SERVER_ID" "$TEAM_ID" 1 < "$BATS_TEST_TMPDIR/small.json" >/dev/null)
-  small=$(wc -l < "$BATS_TEST_TMPDIR/spawn.log" | tr -d ' ')
+  small=$(_spawned)
   : > "$BATS_TEST_TMPDIR/spawn.log"
   (storage_sync_apply_read_state demo "$SERVER_ID" "$TEAM_ID" 1 < "$BATS_TEST_TMPDIR/large.json" >/dev/null)
-  large=$(wc -l < "$BATS_TEST_TMPDIR/spawn.log" | tr -d ' ')
+  large=$(_spawned)
   printf 'programs: 20 lines -> %s, 60 lines -> %s\n' "$small" "$large" >&2
   # The names, so a failure says WHICH programs were started (counted from the last run, the large one).
   printf 'programs started by the large run: %s\n' "$(sort "$BATS_TEST_TMPDIR/spawn.log" | uniq -c | paste -sd, -)" >&2
-  # What matters: the count does not grow with the input. The fixed part is a handful of programs of the driver
-  # call itself (the answer is read by one jq, a store query is read through cat, tr and one more jq); it is not
-  # the same on every platform by one or two (4 on macOS and on Ubuntu with jq 1.7 here, 5 on the CI runner), so
-  # the ceiling is a loose 8 and the names are printed above. The old per-line loop gave 110 and 310.
+  # What matters: the count does not grow with the input. The fixed part is the driver call's own handful of
+  # programs (one jq reads the answer, one probes jq, a store query goes through cat and tr): 4 here. The CI runner
+  # once counted 5: the measurement itself used `wc | tr`, whose shimmed tr wrote into this log while wc read it.
+  # The count is now taken with builtins. The ceiling stays loose (8) because the fixed part can differ by a
+  # program or two between platforms; the names are printed above. The old per-line loop gave 110 and 310.
   [ "$small" -eq "$large" ]
   [ "$large" -le 8 ]
 }
@@ -160,10 +170,10 @@ _unread() { storage_list_unread demo bob | jq -s 'length'; }
   _shims
   : > "$BATS_TEST_TMPDIR/spawn.log"
   (storage_sync_reconcile_push demo "$SERVER_ID" "$TEAM_ID" 1 < "$BATS_TEST_TMPDIR/a20.json" >/dev/null 2>&1) || true
-  small=$(wc -l < "$BATS_TEST_TMPDIR/spawn.log" | tr -d ' ')
+  small=$(_spawned)
   : > "$BATS_TEST_TMPDIR/spawn.log"
   (storage_sync_reconcile_push demo "$SERVER_ID" "$TEAM_ID" 1 < "$BATS_TEST_TMPDIR/a60.json" >/dev/null 2>&1) || true
-  large=$(wc -l < "$BATS_TEST_TMPDIR/spawn.log" | tr -d ' ')
+  large=$(_spawned)
   [ "$small" -eq "$large" ]
   run storage_sync_reconcile_push demo "$SERVER_ID" "$TEAM_ID" 1 <<< '{"type":"sync_push_ack","local_position":1,"id":"550e8400-e29b-41d4-a716-000000000001","server_seq":"x","disposition":"stored"}'
   [ "$status" -eq 13 ]
