@@ -12,9 +12,35 @@ setup() {
 
 teardown() {
   : > "$TEST_SKILL_DIR/release" 2>/dev/null || true
+  stop_count_test_engines
   [ -z "$LOCK_PID" ] || agmsg_stop_pid "$LOCK_PID" || true
   [ -z "$MOCK_PID" ] || agmsg_stop_pid "$MOCK_PID" || true
   teardown_test_env
+}
+
+stop_count_test_engines() {
+  local file pid command team
+  source "$SCRIPTS/lib/compat.sh"
+  for file in "$TEST_SKILL_DIR"/run/remote-sync.*.pid; do
+    [ -f "$file" ] || continue
+    pid="$(cat "$file" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    team="${file##*/}"; team="${team#remote-sync.}"; team="${team%.pid}"
+    command="$(compat_get_cmdline "$pid" 2>/dev/null || true)"
+    if agmsg_cmdline_names_path "$command" "$SCRIPTS/internal/remote-sync.mjs" &&
+       case "$command" in *" run --team $team") true ;; *) false ;; esac; then
+      kill "$pid" 2>/dev/null || true
+      if ! wait_for_pid_exit "$pid"; then
+        command="$(compat_get_cmdline "$pid" 2>/dev/null || true)"
+        if agmsg_cmdline_names_path "$command" "$SCRIPTS/internal/remote-sync.mjs" &&
+           case "$command" in *" run --team $team") true ;; *) false ;; esac; then
+          kill -KILL "$pid" 2>/dev/null || true
+          wait_for_pid_exit "$pid" || true
+        fi
+      fi
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
 }
 
 pair() {
@@ -187,7 +213,11 @@ try:
     db.execute("INSERT INTO messages(team,from_agent,to_agent,body) VALUES('alpha','alice','bob','in-wal')")
     db.commit()
     assert pathlib.Path(str(root/"messages.db")+"-wal").stat().st_size>0
+    data_files=[root/"messages.db",pathlib.Path(str(root/"messages.db")+"-wal")]
+    before=[path.read_bytes() for path in data_files]
     assert module.count_teams("sqlite",root,[{"name":"alpha","partition":"shared"}])=={"alpha":1}
+    assert [path.read_bytes() for path in data_files]==before
+    # SQLite may update -shm reader bookkeeping; it is not message data.
 finally:
     db.close()
 WAL
@@ -228,18 +258,12 @@ BULK
     </dev/null > "$TEST_SKILL_DIR/server.port" 2> "$TEST_SKILL_DIR/server.log" 3>&- &
   MOCK_PID=$!
   wait_for_file_contains "$TEST_SKILL_DIR/server.port" '^[0-9][0-9]*$'
-  local endpoint pid command
+  local endpoint
   endpoint="http://127.0.0.1:$(cat "$TEST_SKILL_DIR/server.port")"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$endpoint" --with-history alpha
   [ "$status" -eq 0 ]
   # End only this test install's engine before the explicit final cycle.
-  pid="$(cat "$TEST_SKILL_DIR/run/remote-sync.alpha.pid")"
-  source "$SCRIPTS/lib/compat.sh"
-  command="$(compat_get_cmdline "$pid" 2>/dev/null || true)"
-  if agmsg_cmdline_names_path "$command" "$SCRIPTS/internal/remote-sync.mjs"; then
-    kill "$pid" 2>/dev/null || true
-    wait_for_pid_exit "$pid"
-  fi
+  stop_count_test_engines
   run bash "$SCRIPTS/remote-sync.sh" once --team alpha
   [ "$status" -eq 0 ]
   local posted

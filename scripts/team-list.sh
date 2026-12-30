@@ -103,7 +103,8 @@ set -euo pipefail
 # warnings and exits 0, since a person reading it isn't fooled the way an
 # automated ambiguity check would be.
 #
-# Never mutates local state, and never prints a secret or an absolute
+# Never changes configs, message data or schemas. Opt-in SQLite counts may
+# update SQLite's own WAL shared-memory reader bookkeeping. Never prints a secret or an absolute
 # filesystem path (the "scope" field is a classification, "project" or
 # "other" — never the literal project path itself).
 
