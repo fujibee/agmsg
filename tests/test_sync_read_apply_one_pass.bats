@@ -94,13 +94,12 @@ _unread() { storage_list_unread demo bob | jq -s 'length'; }
   printf 'programs: 20 lines -> %s, 60 lines -> %s\n' "$small" "$large" >&2
   # The names, so a failure says WHICH programs were started (counted from the last run, the large one).
   printf 'programs started by the large run: %s\n' "$(sort "$BATS_TEST_TMPDIR/spawn.log" | uniq -c | paste -sd, -)" >&2
-  # What matters: the count does not grow with the input. The fixed part is the driver call's own handful of
-  # programs (one jq reads the answer, one probes jq, a store query goes through cat and tr): 4 here. The CI runner
-  # once counted 5: the measurement itself used `wc | tr`, whose shimmed tr wrote into this log while wc read it.
-  # The count is now taken with builtins. The ceiling stays loose (8) because the fixed part can differ by a
-  # program or two between platforms; the names are printed above. The old per-line loop gave 110 and 310.
+  # The count does not grow with the input, and it is the driver call's own four programs: one jq reads the
+  # answer, one probes jq, a store query goes through cat and tr. The count is taken with builtins: a count made
+  # with `wc | tr` starts the shimmed tr, which writes into this same log while wc reads it. The names are printed
+  # above for a failure. The old per-line loop gave 110 and 310.
   [ "$small" -eq "$large" ]
-  [ "$large" -le 8 ]
+  [ "$large" -le 4 ]
 }
 
 @test "read-state apply: 1000 exact lines are applied in one pass and mark every message read" {
