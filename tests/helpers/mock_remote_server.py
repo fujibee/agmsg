@@ -10,6 +10,7 @@ server is the permission, the same as the real one (docs/design/remote-sync.md).
 import hashlib
 import json
 import os
+import socket
 import secrets
 import subprocess
 import sys
@@ -1943,7 +1944,20 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 READ_STATE_POSTS.append(None)
             if READ_STATE_DELAY[0]:
-                time.sleep(READ_STATE_DELAY[0])
+                # Late, but not deaf: this server handles one request at a time, so a client that gave up
+                # (closed its connection) frees it at once instead of keeping every later request waiting.
+                _until = time.time() + READ_STATE_DELAY[0]
+                self.connection.setblocking(False)
+                while time.time() < _until:
+                    try:
+                        if self.connection.recv(1, socket.MSG_PEEK) == b"":
+                            break
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+                self.connection.setblocking(True)
             try:
                 _posted_team = self.headers.get("Agmsg-Team-ID", "") or PULL_TEAM_ID
                 for _update in (json.loads(raw).get("updates") or []):
