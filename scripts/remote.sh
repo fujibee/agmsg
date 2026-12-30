@@ -1380,6 +1380,10 @@ _remote_escrow_error() {
     *[!a-z0-9_-]*|'') code="" ;;
   esac
   echo "agmsg: $what (HTTP $status${code:+, $code})." >&2
+  # Background result contains only a validated status/code, never a body or URL.
+  if [ "${_REMOTE_ESCROW_REPORT_RESULT:-0}" = 1 ]; then
+    case "$status" in [1-5][0-9][0-9]) printf 'escrow-result %s %s\n' "$status" "${code:--}" ;; esac
+  fi
 }
 
 # The held epoch comes from the confirmed chain, or from the team's key list
@@ -1687,6 +1691,11 @@ _remote_escrow_say_wait() {
 }
 _remote_escrow_note_wait() {
   local wait
+  # Query failures already know their HTTP status. Carry it with builtins;
+  # do not add a parser process merely to describe a failed background check.
+  if [ "${_REMOTE_ESCROW_REPORT_RESULT:-0}" = 1 ]; then
+    case "$1" in [1-5][0-9][0-9]) printf 'escrow-result %s -\n' "$1" ;; esac
+  fi
   [ "$1" = "429" ] || return 0
   wait="$(_remote_device_field "$(cat "$2" 2>/dev/null || true)" '$.retry_after_s')"
   case "$wait" in ''|*[!0-9]*) return 0 ;; esac
@@ -3638,7 +3647,11 @@ cmd_escrow_sync() {
 }
 
 _remote_cmd_escrow_sync() {
-  local engine_confirmation="${AGMSG_ESCROW_ENGINE_CONFIRMATION:-0}"
+  local engine_confirmation="${AGMSG_ESCROW_ENGINE_CONFIRMATION-}"
+  local _REMOTE_ESCROW_REPORT_RESULT=0
+  # Only the engine's caller consumes typed diagnostics. Preserve the public
+  # escrow-sync stdout contract (retry-after alone, or nothing) for manual use.
+  case "$engine_confirmation" in 0|1) _REMOTE_ESCROW_REPORT_RESULT=1 ;; esac
   unset AGMSG_ESCROW_ENGINE_CONFIRMATION
   local _REMOTE_ESCROW_BACKGROUND=1
   local _REMOTE_ESCROW_CONFIRMATION=0
@@ -4205,6 +4218,60 @@ _remote_sync_engine_refusal() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1
 # through (run/remote-sync.<team>.skipped.json). Nothing is dropped: the engine
 # offers them again and sends them once they can be sent.
 _remote_sync_engine_skipped() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.skipped.json"; }
+# A confirmation retry belongs to this live engine only; it expires five minutes
+# after its scheduled retry. File existence is not proof that a key is absent.
+_remote_escrow_pending_current() { # <team> <engine-state> <pid> <text|json>
+  local team="$1" state="$2" pid="$3" mode="$4" file view=""
+  file="$CONNECTION_ROOT/run/remote-sync.$team.escrow-pending.json"
+  [ -f "$file" ] || return 0
+  if [ "$state" = agmsgd ] || _remote_mode_is_agmsgd; then
+    view="$(_remote_agmsgd_view "$team" json)"
+  elif [ "$state" != running ]; then
+    return 0
+  fi
+  PENDING_VIEW="$view" python3 - "$file" "$state" "$pid" "$mode" <<'PYREAD'
+import datetime, json, os, re, sys
+try:
+    file, state, pid, mode = sys.argv[1:]
+    view = json.loads(os.environ.get("PENDING_VIEW") or "null")
+    if isinstance(view, dict):
+        state, pid = view.get("engine_state"), view.get("engine_pid")
+    if state != "running":
+        sys.exit(0)
+    pid = int(pid)
+    if pid < 1:
+        sys.exit(0)
+    os.kill(pid, 0)
+    with open(file) as source:
+        fact = json.load(source)
+    if fact.get("type") != "escrow_publish_pending" or type(fact.get("pid")) is not int or fact["pid"] != pid:
+        sys.exit(0)
+    at = datetime.datetime.fromisoformat(fact["at"].replace("Z", "+00:00"))
+    retry = datetime.datetime.fromisoformat(fact["retry_at"].replace("Z", "+00:00"))
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if at > now or retry < at or retry - at > datetime.timedelta(minutes=15) or now > retry + datetime.timedelta(minutes=5):
+        sys.exit(0)
+    safe = {"pid": pid, "at": at.isoformat().replace("+00:00", "Z"),
+            "retry_at": retry.isoformat().replace("+00:00", "Z")}
+    if type(fact.get("attempts")) is int and fact["attempts"] > 0:
+        safe["attempts"] = fact["attempts"]
+    if fact.get("reason") in ("could_not_start", "timed_out", "server_confirmation_failed", "confirmation_failed"):
+        safe["reason"] = fact["reason"]
+    if type(fact.get("http_status")) is int and 100 <= fact["http_status"] <= 599:
+        safe["http_status"] = fact["http_status"]
+    if isinstance(fact.get("error_code"), str) and re.fullmatch(r"[a-z0-9_-]{1,80}", fact["error_code"]):
+        safe["error_code"] = fact["error_code"]
+    if type(fact.get("exit_status")) is int:
+        safe["exit_status"] = fact["exit_status"]
+    if mode == "json":
+        print(json.dumps(safe))
+    else:
+        print("\t\tkey: could not confirm that the server has this machine's newest team key; trying again at " + retry.isoformat().replace("+00:00", "Z") + " (queued messages are kept)")
+except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    pass
+PYREAD
+}
+
 _remote_sync_engine_read_paused() { printf '%s' "$CONNECTION_ROOT/run/remote-sync.$1.read-paused.json"; }
 
 # The refusal record, or nothing when a cycle has SINCE succeeded.
@@ -5884,14 +5951,7 @@ _remote_status_one() {
       fi
     fi
   fi
-  # The newest team key has not reached the server yet; it is offered again on its own.
-  local escrow_pending_file escrow_pending_at
-  escrow_pending_file="$CONNECTION_ROOT/run/remote-sync.$team.escrow-pending.json"
-  if [ -f "$escrow_pending_file" ]; then
-    escrow_pending_at="$(_remote_read_config_field "$escrow_pending_file" '$.retry_at' 2>/dev/null)"
-    case "$escrow_pending_at" in *[!0-9TZ:.-]*|''|null) escrow_pending_at="shortly" ;; esac
-    echo "		key: this machine's newest team key has not reached the server; trying again at $escrow_pending_at (queued messages are kept)"
-  fi
+  _remote_escrow_pending_current "$team" "$engine_state" "$engine_pid" text
   # Named, one line each (the first few): which message, why. An unreadable record
   # reads as absent, like the refusal above.
   local skipped_file skipped_i skipped_id skipped_reason
@@ -6104,9 +6164,13 @@ _remote_status_json_one() {
       reading_json="$(agmsg_read_before_send "$team" json "$engine_pid")"
     fi
   fi
+  local escrow_pending_json=""
+  if [ -f "$CONNECTION_ROOT/run/remote-sync.$team.escrow-pending.json" ]; then
+    escrow_pending_json="$(_remote_escrow_pending_current "$team" "$engine_state" "$engine_pid" json)"
+  fi
   local credential_json
   credential_json="$(_remote_credential_info "$team")"
-  printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" READING_JSON="$reading_json" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+  printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" READING_JSON="$reading_json" ESCROW_PENDING_JSON="$escrow_pending_json" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
 import json, os, re, shlex, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -6197,6 +6261,12 @@ if isinstance(reading, dict) and engine_state == "running":
 # blocking. Always present, 0 when none; a missing key is reported elsewhere.
 status["messages_sealed_with_older_key"] = int(os.environ["OLD_KEY_COUNT"]) \
     if os.environ.get("OLD_KEY_COUNT", "").isdigit() else 0
+try:
+    escrow_pending = json.loads(os.environ.get("ESCROW_PENDING_JSON") or "null")
+except ValueError:
+    escrow_pending = None
+if isinstance(escrow_pending, dict) and engine_state == "running":
+    status["escrow_publish_pending"] = escrow_pending
 if os.environ.get("ENGINE_RUNNER"):
     status["engine_runner"] = os.environ["ENGINE_RUNNER"]
 # The device credential, when this install holds one: the device id, how long the cached token

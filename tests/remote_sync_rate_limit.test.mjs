@@ -331,14 +331,16 @@ test("escrow publish: a failure that stays is never given up; the wait doubles t
   const gaps = calls.slice(1).map((c, i) => c[0] - calls[i][0]);
   assert.ok(gaps.every((g) => g <= 15 * 60_000 + 10_000), "never waits past the cap");
   assert.ok(gaps.at(-1) >= 15 * 60_000, "settled at the cap");
-  assert.equal(pending.length, calls.length, "every failed try refreshes the status record");
-  assert.ok(pending.every((f) => f && typeof f.retry_at === "string"));
+  assert.equal(pending.length, calls.length + 1, "startup clears the old record, then every failed try refreshes it");
+  assert.equal(pending[0], null);
+  assert.ok(pending.slice(1).every((f) => f && typeof f.retry_at === "string"));
 });
 
 test("escrow publish: the status record is removed when the publish lands", async () => {
   const { pending } = await escrowRun([1, 0], { cycles: 40, advanceMs: 10_000 });
   assert.equal(pending.at(-1), null);
-  assert.ok(pending.slice(0, -1).every((f) => f !== null));
+  assert.equal(pending[0], null, "startup clears a predecessor record");
+  assert.ok(pending.slice(1, -1).every((f) => f !== null));
 });
 
 test("escrow publish: an installed newer key counts as done", async () => {
