@@ -38,7 +38,8 @@ if [ ! -f "$SCRIPT_DIR/../teams/$TEAM/config.json" ]; then
   exit 1
 fi
 source "$SCRIPT_DIR/lib/storage.sh"
-source "$SCRIPT_DIR/lib/storage-full-notice.sh"
+# storage-full-notice.sh is sourced lazily inside _agmsg_say_storage_full,
+# only once a refusal record's own path tests present with a bare [ -f ].
 agmsg_storage_load
 
 # A seat that reads its inbox names its own pane if it is not named
@@ -191,6 +192,7 @@ _agmsg_say_storage_full() {
   local root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}" record json detail
   record="$root/run/remote-sync.$TEAM.refusal.json"
   [ -f "$record" ] || return 0
+  . "$SCRIPT_DIR/lib/storage-full-notice.sh"
   json="$(storage_full_record "$TEAM" "$root")" || return 0
   detail="$(storage_full_detail_from "$json")"
   if [ -n "$detail" ]; then

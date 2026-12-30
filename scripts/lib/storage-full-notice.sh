@@ -11,13 +11,22 @@
 #                                                    no output -- for a caller
 #                                                    that only needs the fact
 #
-# Process launches: NONE, ever. The record is a flat, single-line JSON object
-# written by remote-sync.mjs's recordRefusal (JSON.stringify of a plain
-# object -- no nested objects in the fields read here), so it is read the same
-# way down-notice.sh reads its own records: `$(<file)` plus a character scan,
-# never sqlite or a JSON tool. The file is read at most once per call, and
-# only a `[ -f ]` test (no process) when it is absent, which is the ordinary
-# case for every send/inbox call on an account that is not full.
+# Process launches: ZERO when no record is on file, which is the ordinary
+# case for every send/inbox call on an account that is not full -- a caller
+# tests the record's path itself with a bare `[ -f ]` and never even SOURCES
+# this file (nothing here runs, not even this comment's own cost) unless that
+# finds one. The record is a flat, single-line JSON object written by
+# remote-sync.mjs's recordRefusal (JSON.stringify of a plain object -- no
+# nested objects in the fields read here), read the same way down-notice.sh
+# reads its own records: `$(<file)` plus a character scan, not a JSON tool.
+#
+# With a record present: one sqlite3 call for the team's current binding
+# (_storage_full_binding_current, shared by storage_full_detail_from and
+# storage_full_is_cloud_from reading the SAME validated record, so a caller
+# wanting both still pays for only one), one sha256 digest of the current
+# endpoint (agmsg_sha256, itself two runs of the underlying tool -- see
+# lib/hash.sh), and a `uname`/`date` call each for the freshness check. None
+# of this runs when the account is not full.
 #
 # connection_root defaults to $AGMSG_SYNC_CONNECTION_DIR, matching
 # remote.sh's own CONNECTION_ROOT, so this never drifts from the path the
@@ -35,12 +44,23 @@ _storage_full_within_5m() {
   esac
   [ -n "$at_epoch" ] || return 1
   now_epoch="$(date -u +%s 2>/dev/null)" || return 1
-  [ $((now_epoch - at_epoch)) -le 300 ]
+  # A future `at` (clock skew, or a record this reader cannot trust the
+  # clock behind) is not "fresh" either: age must be non-negative as well as
+  # within the window, or a record that will never age past 300 would stay
+  # "current" forever.
+  local age=$((now_epoch - at_epoch))
+  [ "$age" -ge 0 ] && [ "$age" -le 300 ]
 }
 
-_AGMSG_STORAGE_FULL_LIB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Parameter expansion only -- no $( ), no external dirname. This file is
+# itself sourced lazily (only after a caller's own bare [ -f <record> ]
+# finds one), so this line only ever runs on the record-present path; it
+# still costs nothing extra there on principle, since a subshell here would
+# undercut the exact claim this whole file exists to make.
+_AGMSG_STORAGE_FULL_LIB_DIR="${BASH_SOURCE[0]%/*}"
 source "$_AGMSG_STORAGE_FULL_LIB_DIR/sqlpath.sh"
 source "$_AGMSG_STORAGE_FULL_LIB_DIR/sqlite-crlf.sh"
+source "$_AGMSG_STORAGE_FULL_LIB_DIR/hash.sh"
 
 # <json> <field> -> the field's decoded string value, or nothing if absent.
 # Copied from down-notice.sh's _down_notice_field (same JSON shape, same
@@ -191,20 +211,30 @@ _storage_full_current_json() {
 # what this guards against.
 _storage_full_binding_current() {
   local team="$1" root="$2" json="$3" cfg="$root/teams/$team/config.json" \
-    rec_team rec_remote rec_server cur_remote cur_server
+    rec_team rec_remote rec_server rec_endpoint_sha256 \
+    cur_remote cur_server cur_disconnected cur_endpoint cur_endpoint_sha256
   [ -f "$cfg" ] || return 1
   rec_team="$(_storage_full_field "$json" team_id)" || rec_team=""
   rec_remote="$(_storage_full_field "$json" remote_team_id)" || rec_remote=""
   rec_server="$(_storage_full_field "$json" server_instance_id)" || rec_server=""
-  [ -n "$rec_team" ] && [ -n "$rec_remote" ] && [ -n "$rec_server" ] || return 1
+  rec_endpoint_sha256="$(_storage_full_field "$json" endpoint_sha256)" || rec_endpoint_sha256=""
+  [ -n "$rec_team" ] && [ -n "$rec_remote" ] && [ -n "$rec_server" ] && [ -n "$rec_endpoint_sha256" ] || return 1
   [ "$rec_team" = "$team" ] || return 1
   local cur
   cur="$(agmsg_sqlite_mem "WITH c AS (SELECT readfile('$(agmsg_sql_readfile_path "$cfg")') AS doc)
     SELECT json_extract(doc, '\$.remote_binding.remote_team_id') || char(10) ||
-           json_extract(doc, '\$.remote_binding.server_instance_id') FROM c;" 2>/dev/null)"
-  cur_remote="${cur%%$'\n'*}"
-  cur_server="${cur#*$'\n'}"
-  [ "$cur_remote" = "$rec_remote" ] && [ "$cur_server" = "$rec_server" ]
+           json_extract(doc, '\$.remote_binding.server_instance_id') || char(10) ||
+           coalesce(json_extract(doc, '\$.remote_binding.disconnected_at'), '') || char(10) ||
+           coalesce(json_extract(doc, '\$.remote_binding.endpoint'), '') FROM c;" 2>/dev/null)"
+  cur_remote="$(printf '%s' "$cur" | sed -n '1p')"
+  cur_server="$(printf '%s' "$cur" | sed -n '2p')"
+  cur_disconnected="$(printf '%s' "$cur" | sed -n '3p')"
+  cur_endpoint="$(printf '%s' "$cur" | sed -n '4p')"
+  [ -z "$cur_disconnected" ] || return 1
+  [ -n "$cur_endpoint" ] || return 1
+  cur_endpoint_sha256="$(printf '%s' "$cur_endpoint" | agmsg_sha256 2>/dev/null)" || return 1
+  [ "$cur_remote" = "$rec_remote" ] && [ "$cur_server" = "$rec_server" ] \
+    && [ "$cur_endpoint_sha256" = "$rec_endpoint_sha256" ]
 }
 
 # Same host check remote.sh's own _remote_is_agmsg_cloud makes for the

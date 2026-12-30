@@ -5004,20 +5004,20 @@ pushed_with() {
   # the same real `once` path send/inbox already run in the ordinary case.
   run bash "$SCRIPTS/send.sh" testteam alice bob "queued before the fetch" --force
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Free allows 100 messages; delete some or upgrade."* ]]
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
   local refusal="$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
   [ -f "$refusal" ]
   grep -qF '"code":"over_capacity"' "$refusal"
   grep -qF 'Free allows 100 messages; delete some or upgrade.' "$refusal"
   run bash "$SCRIPTS/send.sh" testteam alice bob "another message, still queued"
-  [[ "$output" == *"Free allows 100 messages; delete some or upgrade."* ]]
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
   run bash "$SCRIPTS/inbox.sh" testteam bob
-  [[ "$output" == *"Free allows 100 messages; delete some or upgrade."* ]]
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
   # Space frees: 3 refusals were armed and the send/send/inbox rounds above
   # spent all 3 (each is its own real round trip on a fetch-mode team), so
   # this 4th round is the one that lands.
   run bash "$SCRIPTS/send.sh" testteam alice bob "sent normally now" --json
-  [[ "$output" == *'"on_server":true'* ]]
+  grep -qF '"on_server":true' <<<"$output"
   [ ! -f "$refusal" ]
 }
 

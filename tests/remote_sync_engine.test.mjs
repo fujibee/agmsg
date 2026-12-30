@@ -7574,7 +7574,7 @@ test("runLoop: a refusal is recorded and does NOT leave the loop", async () => {
   // An endpoint the host can actually be read from: the recorded host is the
   // one fact here that says WHERE the operator of that server would be
   // reached, and a fixture without one would let the assertion pass on null.
-  const refusedConfig = { ...config, endpoint: "https://sync.example.test" };
+  const refusedConfig = { ...config, server_url: "https://sync.example.test" };
   await assert.rejects(() => runLoop(refusedConfig, {}, {
     collectInstallBaselineCall: async () => null, // not under test; skip the real scripts walk
     cycleCall: async () => {
@@ -7637,7 +7637,7 @@ test("runLoop: a storage-full cycle records the refusal without clearing it, and
   const cleared = [];
   const sleeps = [];
   let i = 0;
-  const refusedConfig = { ...config, endpoint: "https://sync.example.test" };
+  const refusedConfig = { ...config, server_url: "https://sync.example.test" };
   await assert.rejects(() => runLoop(refusedConfig, {}, {
     collectInstallBaselineCall: async () => null,
     cycleCall: async () => {

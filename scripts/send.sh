@@ -97,7 +97,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib/duet-life.sh
 . "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}" >&"$_O"
 source "$SCRIPT_DIR/lib/storage.sh"
-source "$SCRIPT_DIR/lib/storage-full-notice.sh"
+# storage-full-notice.sh is sourced lazily, only once a refusal record's own
+# path tests present with a bare [ -f ] -- see the call sites below.
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/validate.sh"
 # shellcheck disable=SC1091
@@ -265,6 +266,7 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     _agmsg_storage_full_record="$_agmsg_storage_full_root/run/remote-sync.$TEAM.refusal.json"
     _agmsg_storage_full_json=""
     if [ -f "$_agmsg_storage_full_record" ] \
+      && . "$SCRIPT_DIR/lib/storage-full-notice.sh" \
       && _agmsg_storage_full_json="$(storage_full_record "$TEAM" "$_agmsg_storage_full_root")"; then
       _agmsg_storage_full_detail="$(storage_full_detail_from "$_agmsg_storage_full_json")"
       if [ -n "$_agmsg_storage_full_detail" ]; then
@@ -304,6 +306,7 @@ else
   _agmsg_storage_full_record="$_agmsg_storage_full_root/run/remote-sync.$TEAM.refusal.json"
   _agmsg_storage_full_json=""
   if [ -f "$_agmsg_storage_full_record" ] \
+    && . "$SCRIPT_DIR/lib/storage-full-notice.sh" \
     && _agmsg_storage_full_json="$(storage_full_record "$TEAM" "$_agmsg_storage_full_root")"; then
     _agmsg_storage_full_detail="$(storage_full_detail_from "$_agmsg_storage_full_json")"
     if [ -n "$_agmsg_storage_full_detail" ]; then

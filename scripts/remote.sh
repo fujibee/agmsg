@@ -88,7 +88,8 @@ source "$SCRIPT_DIR/lib/env-markers.sh"
 # The durable "down or degraded" record shown by doctor and at session start.
 # shellcheck source=lib/down-notice.sh
 source "$SCRIPT_DIR/lib/down-notice.sh"
-source "$SCRIPT_DIR/lib/storage-full-notice.sh"
+# storage-full-notice.sh is sourced lazily, only inside status's own
+# over_capacity branch below.
 
 TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
@@ -6144,7 +6145,7 @@ _remote_status_one() {
     esac
     if [ -n "$key_wait_route" ]; then
       _remote_key_wait_say_status "$team" "$cfg" "$key_wait_route" "$engine_state"
-    elif [ "$refusal_code" = "over_capacity" ]; then
+    elif [ "$refusal_code" = "over_capacity" ] && . "$SCRIPT_DIR/lib/storage-full-notice.sh"; then
       # Must not outlive the fault: an engine that has since stopped is
       # not still trying this push, so "full" would be a stale guess rather
       # than the last real answer the way an ordinary refusal's "stopped

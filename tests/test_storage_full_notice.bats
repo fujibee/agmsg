@@ -33,14 +33,19 @@ import json, sys
 path = sys.argv[1]
 with open(path) as f:
     doc = json.load(f)
-doc["remote_binding"] = {"remote_team_id": "rt-1", "server_instance_id": "srv-1"}
+doc["remote_binding"] = {"remote_team_id": "rt-1", "server_instance_id": "srv-1", "endpoint": "https://sync.example.test/v1"}
 with open(path, "w") as f:
     json.dump(doc, f)
 ' "$cfg"
 }
 
+# The record's endpoint_sha256 is a digest of the SAME endpoint bind_team
+# puts in remote_binding -- the binding check compares digests, never the
+# endpoint text itself (it can carry a /t/<token> path).
 write_storage_full() {
-  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"${1-}\"}" \
+  local digest
+  digest="$(printf '%s' "https://sync.example.test/v1" | shasum -a 256 | cut -d' ' -f1)"
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"endpoint_host\":\"sync.example.test\",\"endpoint_sha256\":\"$digest\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"${1-}\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
   bind_team
 }
@@ -110,6 +115,40 @@ count_sqlite3() { grep -c '^sqlite3$' "$BATS_TEST_TMPDIR/starts.log" || true; }
   [ "$output" = "Sent to bob in team team" ]
 }
 
+@test "send: a disconnected team's old record is not shown, even with matching ids and endpoint" {
+  write_storage_full "Free allows 100 messages; delete some or upgrade."
+  local cfg="$TEST_SKILL_DIR/teams/team/config.json"
+  python3 -c '
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    doc = json.load(f)
+doc["remote_binding"]["disconnected_at"] = "'"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"'"
+with open(path, "w") as f:
+    json.dump(doc, f)
+' "$cfg"
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Sent to bob in team team" ]
+}
+
+@test "send: the same remote/server ids at a different endpoint origin hides the previous refusal -- the ids alone are not enough" {
+  write_storage_full "Free allows 100 messages; delete some or upgrade."
+  local cfg="$TEST_SKILL_DIR/teams/team/config.json"
+  python3 -c '
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    doc = json.load(f)
+doc["remote_binding"]["endpoint"] = "https://new.example.test/v1"
+with open(path, "w") as f:
+    json.dump(doc, f)
+' "$cfg"
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Sent to bob in team team" ]
+}
+
 @test "send: a record 6 minutes old (older than the 5-minute freshness window) is not shown -- the stopped-engine case send/inbox cannot check a live process for" {
   local six_min_ago
   six_min_ago="$(date -u -v-6M +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -d '6 minutes ago' +%Y-%m-%dT%H:%M:%S.000Z)"
@@ -122,14 +161,27 @@ count_sqlite3() { grep -c '^sqlite3$' "$BATS_TEST_TMPDIR/starts.log" || true; }
 }
 
 @test "send: a record 4 minutes old (inside the 5-minute freshness window) is still shown" {
-  local four_min_ago
+  local four_min_ago digest
   four_min_ago="$(date -u -v-4M +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -d '4 minutes ago' +%Y-%m-%dT%H:%M:%S.000Z)"
-  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$four_min_ago\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"Free allows 100 messages; delete some or upgrade.\"}" \
+  digest="$(printf '%s' "https://sync.example.test/v1" | shasum -a 256 | cut -d' ' -f1)"
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$four_min_ago\",\"endpoint_host\":\"sync.example.test\",\"endpoint_sha256\":\"$digest\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"Free allows 100 messages; delete some or upgrade.\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
   bind_team
   run bash "$SCRIPTS/send.sh" team alice bob "hi"
   [ "$status" -eq 0 ]
   [ "$output" = "Stored for bob in team team: Free allows 100 messages; delete some or upgrade." ]
+}
+
+@test "send: a record with a future timestamp (clock skew) is not shown -- age must be non-negative, not merely within 300s" {
+  local in_future digest
+  in_future="$(date -u -v+1H +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -d '1 hour' +%Y-%m-%dT%H:%M:%S.000Z)"
+  digest="$(printf '%s' "https://sync.example.test/v1" | shasum -a 256 | cut -d' ' -f1)"
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$in_future\",\"endpoint_host\":\"sync.example.test\",\"endpoint_sha256\":\"$digest\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"Free allows 100 messages; delete some or upgrade.\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
+  bind_team
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Sent to bob in team team" ]
 }
 
 @test "send: a stale over_capacity record (older than the last successful cycle) is not shown; the usual line runs" {
@@ -176,7 +228,7 @@ setup_fetch_team() {
   write_storage_full "Free allows 100 messages; delete some or upgrade."
   run bash "$SCRIPTS/send.sh" team alice bob "hi"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Free allows 100 messages; delete some or upgrade."* ]]
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
   refute grep -qF 'the round trip sent nothing' <<<"$output"
 }
 
@@ -205,13 +257,15 @@ setup_fetch_team() {
 }
 
 @test "over_capacity on a cloud server (endpoint_host under agmsg.cloud) names agmsg cloud and an upgrade; a self-run server does not" {
-  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"endpoint_host\":\"sync.agmsg.cloud\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"\"}" \
+  local digest
+  digest="$(printf '%s' "https://sync.example.test/v1" | shasum -a 256 | cut -d' ' -f1)"
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"endpoint_host\":\"sync.agmsg.cloud\",\"endpoint_sha256\":\"$digest\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
   bind_team
   run bash "$SCRIPTS/send.sh" team alice bob "hi"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Your agmsg cloud storage is full"* ]]
-  [[ "$output" == *"upgrade"* ]]
+  grep -qF 'Your agmsg cloud storage is full' <<<"$output"
+  grep -qi 'upgrade' <<<"$output"
 
   write_storage_full ""
   run bash "$SCRIPTS/send.sh" team alice bob "hi"

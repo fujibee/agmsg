@@ -667,7 +667,13 @@ async function finishRound(team, config, result, { at, durationMs = null, engine
     // `last_success_at` and a currency check that excludes an outdated
     // refusal still shows this one even though the round counts success.
     await recordRefusalCall(team, { status: 413, code: "over_capacity", at,
-      endpoint_host: hostOf(config.endpoint), team_id: team,
+      endpoint_host: hostOf(config.server_url),
+      // The full endpoint can carry a path, and a path can carry a token
+      // (server/spec/v1.md's own /t/<token> shape) -- never store it as
+      // text. A digest lets a reader confirm the binding is still the SAME
+      // endpoint (not just the same host) without repeating the secret.
+      endpoint_sha256: createHash("sha256").update(config.server_url, "utf8").digest("hex"),
+      team_id: team,
       remote_team_id: config.remote_team_id ?? null,
       server_instance_id: config.server_instance_id ?? null,
       detail: result.storageFullDetail ?? "" });
@@ -3017,10 +3023,10 @@ export function refusalDetail(body) {
 //
 // One word longer than `max`, with no space anywhere in the first `max`
 // characters to cut back to, is cut AT `max` -- not before it, and not left
-// whole past it. That is correct and required, not a shortcoming: the
-// result must never grow past `max`, and the alternative (showing nothing,
-// or showing the whole overlong word) is worse than a clean cut at the
-// boundary. See the pinning test below.
+// whole past it. That is correct, not a shortcoming: the result must never
+// grow past `max`, and the alternative (showing nothing, or showing the
+// whole overlong word) is worse than a clean cut at the boundary. See the
+// pinning test below.
 export function truncateAtWord(text, max) {
   const chars = [...text];
   if (chars.length <= max) return text;
@@ -6313,7 +6319,7 @@ export async function runLoop(config, options, dependencies = {}) {
         if ((ownKey || approvalRequired) && keyFetchAttempts < KEY_FETCH_LIMIT) keyFetchAttempts = KEY_FETCH_LIMIT;
         const route = ownKey ? "own" : approvalRequired ? "approval" : "checking";
         if (route !== keyWaitRoute) {
-          await recordKeyWait(config.local_team, route, scriptsRoot, { ...dependencies, endpoint: config.endpoint });
+          await recordKeyWait(config.local_team, route, scriptsRoot, { ...dependencies, endpoint: config.server_url });
           keyWaitRoute = route;
         }
         // The server's own wait after a 429 is a minimum for the next ask, within the 15 min cap.
@@ -6329,7 +6335,7 @@ export async function runLoop(config, options, dependencies = {}) {
             at: nowCall(),
             // From the config the engine already holds. Not an interpretation:
             // it says WHERE the operator of that server would be reached.
-            endpoint_host: hostOf(config.endpoint),
+            endpoint_host: hostOf(config.server_url),
           });
         } catch { /* best-effort */ }
         try {
@@ -6356,7 +6362,7 @@ export async function runLoop(config, options, dependencies = {}) {
         const startedMs = Date.parse(at);
         try {
           await recordRefusalCall(config.local_team, {
-            status: 429, code: "rate_limited", at, endpoint_host: hostOf(config.endpoint),
+            status: 429, code: "rate_limited", at, endpoint_host: hostOf(config.server_url),
             retry_at: new Date((Number.isFinite(startedMs) ? startedMs : clockMsCall()) + backoffMs).toISOString(),
           });
         } catch { /* best-effort */ }
@@ -8700,7 +8706,7 @@ async function main() {
       if (isRefusal(error)) {
         await recordRefusal(config.local_team, {
           status: error?.status ?? null, code: error?.code ?? null,
-          at: new Date().toISOString(), endpoint_host: hostOf(config.endpoint),
+          at: new Date().toISOString(), endpoint_host: hostOf(config.server_url),
         });
       }
       // Said only by `once` (the one-shot round trip), so the status reaches its caller and nothing else changes.
