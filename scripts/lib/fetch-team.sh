@@ -36,17 +36,25 @@ agmsg_fetch_lock_live() {
   _agmsg_pid_alive_local "$pid"
 }
 
-# The key step runs as its own process group (job control gives a background job its own group, whose id is
-# the job's pid), so what it starts, including a child born while it is being stopped, is in that group and
-# nobody else is. At the bound the group gets TERM, up to one second to end, then KILL. A group id cannot be
-# taken by another process while any member is alive, so the signal goes only to the key step's own tree;
-# when no member is left (kill -0 on the group fails) nothing is signalled.
-_agmsg_stop_group() {
-  local pgid="$1" i=0
-  kill -TERM -- "-$pgid" 2>/dev/null || true
-  while [ "$i" -lt 5 ] && kill -0 -- "-$pgid" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
-  if kill -0 -- "-$pgid" 2>/dev/null; then kill -KILL -- "-$pgid" 2>/dev/null || true; fi
-  wait "$pgid" 2>/dev/null || true
+# How long the key step may run, in seconds. A plain shell variable assigned at load, not read from the
+# environment: a test shell sets it after sourcing this file.
+_agmsg_key_step_limit=25
+
+# The key step runs as its own process group (job control gives a background job its own group). The group
+# holds the step AND a sleeper that kills the whole group at the limit, so the limit holds whoever dies: the
+# caller only waits for the group's end, and if the caller is stopped (agmsgd stops a delivery after its own
+# timeout) the sleeper still ends the step. No daemon and no file are kept; a group that finished early
+# takes its sleeper down with it. KILL, not TERM: the install is atomic (temp + link or rename), so a cut
+# leaves no half key, and a step that ignores TERM cannot outlive its limit.
+_agmsg_run_key_step() {
+  local remote="$1" team="$2" limit="$3"
+  bash -c '
+    bash "$1" escrow-sync "$2" --fetch & step=$!
+    ( sleep "$3"; kill -KILL 0 ) & dog=$!
+    wait "$step"; rc=$?
+    kill "$dog" 2>/dev/null
+    exit "$rc"
+  ' _ "$remote" "$team" "$limit"
 }
 
 # agmsg_fetch_round <team> <seconds>
@@ -85,22 +93,18 @@ agmsg_fetch_round() {
   # reason is what the person reads.
   local key_reason="" key_err="" key_rc=0
   if [ "$rc" -eq 18 ]; then
-    local key_limit="${AGMSG_KEY_STEP_SECONDS:-25}" key_started="$SECONDS"
-    case "$key_limit" in ''|*[!0-9]*) key_limit=25 ;; esac
     if key_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-key.XXXXXX")"; then
       # It runs in the background and is stopped at its own limit (its own network calls end by their own
       # limits afterwards).
       set -m
-      bash "$remote" escrow-sync "$team" --fetch >/dev/null 2>"$key_err" &
+      _agmsg_run_key_step "$remote" "$team" "$_agmsg_key_step_limit" >/dev/null 2>"$key_err" &
       local key_pid=$!
       set +m
-      while kill -0 "$key_pid" 2>/dev/null && [ $((SECONDS - key_started)) -lt "$key_limit" ]; do sleep 0.2; done
-      if kill -0 "$key_pid" 2>/dev/null; then
-        _agmsg_stop_group "$key_pid"
+      wait "$key_pid" || key_rc=$?
+      # Killed by its own sleeper at the limit: say so.
+      if [ "$key_rc" -eq 137 ]; then
         key_rc=124
-        echo "the key step did not finish within its limit (${key_limit} s)" >> "$key_err"
-      else
-        wait "$key_pid" || key_rc=$?
+        echo "the key step did not finish within its limit (${_agmsg_key_step_limit} s)" >> "$key_err"
       fi
       while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || key_reason="$line"; done < "$key_err"
       rm -f "$key_err"

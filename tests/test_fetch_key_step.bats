@@ -47,6 +47,8 @@ teardown() { teardown_test_env; }
 round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   # shellcheck disable=SC1091
   . "$T/scripts/lib/fetch-team.sh"
+  # the limit is a plain variable of the file; a test shortens it after sourcing
+  [ -z "${KEY_LIMIT:-}" ] || _agmsg_key_step_limit="$KEY_LIMIT"
   rc=0
   agmsg_fetch_round t "$1" || rc=$?
 }
@@ -120,7 +122,7 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
 }
 
 @test "fetch round: a key step that hangs is stopped at its own limit, the round ends with that said, and nothing is repeated" {
-  export FETCH_RCS="18 0" KEY_HANG=29 AGMSG_KEY_STEP_SECONDS=3
+  export FETCH_RCS="18 0" KEY_HANG=29 KEY_LIMIT=3
   local t0=$SECONDS
   round 4
   [ "$rc" -eq 18 ]
@@ -132,14 +134,14 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
 }
 
 @test "fetch round: a key step that ignores TERM, and the child it started, are KILLed at its limit and nothing is left" {
-  export FETCH_RCS="18 0" KEY_IGNORE_TERM=28 AGMSG_KEY_STEP_SECONDS=2
+  export FETCH_RCS="18 0" KEY_IGNORE_TERM=28 KEY_LIMIT=2
   local t0=$SECONDS
   round 10
   [ "$rc" -eq 18 ]
   [ $((SECONDS - t0)) -le 5 ]
   [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
-  # every process the fixture recorded (its child and the one born during the stop) is gone: by pid, not by name
-  [ "$(wc -l < "$T/pids" | tr -d ' ')" -ge 2 ]
+  # every process the fixture recorded (its child) is gone: by pid, not by name
+  [ "$(wc -l < "$T/pids" | tr -d ' ')" -ge 1 ]
   local p
   for p in $(cat "$T/pids"); do
     if kill -0 "$p" 2>/dev/null; then echo "still running: $p"; return 1; fi
@@ -153,4 +155,23 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   [ "$rc" -eq 0 ]
   [ "$(grep -c '^fetch ' "$CALLS")" -eq 2 ]
   [ "$(sed -n 3p "$CALLS")" = "fetch t --bound 1 --no-keys" ]
+}
+
+@test "fetch round: when the caller is stopped, the limit still holds: nothing of the key step's group lives after it" {
+  export FETCH_RCS="18 0" KEY_IGNORE_TERM=28 KEY_LIMIT=2
+  ( round 10 ) &
+  local caller=$!
+  sleep 1
+  kill -KILL "$caller"
+  wait "$caller" 2>/dev/null || true
+  # the caller is gone at about 1 s; the step is still there until its limit
+  [ "$(wc -l < "$T/pids" | tr -d ' ')" -ge 1 ]
+  local p alive=1 i=0
+  while [ "$alive" -eq 1 ] && [ "$i" -lt 40 ]; do
+    alive=0
+    for p in $(cat "$T/pids"); do if kill -0 "$p" 2>/dev/null; then alive=1; fi; done
+    [ "$alive" -eq 0 ] || sleep 0.25
+    i=$((i + 1))
+  done
+  [ "$alive" -eq 0 ]
 }
