@@ -30,7 +30,9 @@ AGMSG_HELD_LOCKS="${AGMSG_HELD_LOCKS:-}"
 # The directory remains the namespace; only the noclobber marker creator owns it.
 _agmsg_dir_take() {
   mkdir "$1" || return $?
-  ( umask 077; set -C; : > "$1/.owner" )
+  # The marker carries the owner's record and is read back (see
+  # _agmsg_lock_claim_owner): ownership is what the marker says, not the mkdir.
+  _agmsg_lock_claim_owner "$1" "${2:-}" "${3:-}"
 }
 
 # Call only after ownership (or a positively dead holder) is established.
@@ -346,21 +348,23 @@ EOF
   printf '%s\n' "$(( now - (10#$days * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s) ))"
 }
 
-# _agmsg_lock_judge_gone <dir> <record-or-empty>: prints the reason and returns
-# 0 when nobody holds <dir> any more; returns 1 for "held, or cannot tell".
-# <record> is the holder file to judge (the claimed copy, when called after a claim).
+# _agmsg_lock_judge_gone <recfile-or-empty> <agefile>: prints the reason and
+# returns 0 when nobody holds the lock any more; 1 for "held, or cannot tell".
+# <recfile> is the record text to judge (the ownership marker's own text, or
+# the .holder copy older versions write); empty when there is none, and then
+# the age of <agefile> (the moved-aside marker, or the directory itself) decides.
 _agmsg_lock_judge_gone() {
-  local dir="$1" rec="$2" now dir_m rec_m boot pid host started age limit
+  local rec="$1" agefile="$2" now age_m rec_m boot pid host started age limit
   now="$(date +%s)"
-  dir_m="$(_agmsg_lock_mtime "$dir")" || return 1
-  [ "$dir_m" -le $((now + 5)) ] || return 1   # a time in the future: cannot judge (rule 6)
+  age_m="$(_agmsg_lock_mtime "$agefile")" || return 1
+  [ "$age_m" -le $((now + 5)) ] || return 1   # a time in the future: cannot judge (rule 6)
   boot="$(_agmsg_lock_boot_epoch)" || boot=""
   if [ -z "$rec" ]; then
-    age=$((now - dir_m))
+    age=$((now - age_m))
     if [ "$age" -gt 600 ]; then
       echo "it has no record and is older than 10 minutes"; return 0
     fi
-    if [ -n "$boot" ] && [ "$age" -gt 60 ] && [ "$dir_m" -lt "$boot" ]; then
+    if [ -n "$boot" ] && [ "$age" -gt 60 ] && [ "$age_m" -lt "$boot" ]; then
       echo "it has no record and was made before this machine started"; return 0
     fi
     return 1
@@ -377,6 +381,10 @@ _agmsg_lock_judge_gone() {
     if [ -n "$boot" ] && [ "$rec_m" -lt "$boot" ]; then
       echo "its record was written before this machine started (pid $pid belongs to another process now)"; return 0
     fi
+    # The margin: ps counts whole seconds, so a holder that takes the lock in
+    # its first second can read as started up to one second after the record's
+    # own time. Five seconds clear that; a holder is only "started after" when
+    # it began more than 5 s after the record was written.
     if started="$(_agmsg_lock_proc_started "$pid")" && [ "$started" -gt $((rec_m + 5)) ]; then
       echo "pid $pid started after the lock was taken, so the holder is gone"; return 0
     fi
@@ -390,35 +398,77 @@ _agmsg_lock_judge_gone() {
   return 1
 }
 
-# Claim, then judge. The record is moved away (one breaker wins that rename); with
-# no record the directory itself is renamed, and the claim is checked to be the
-# directory that was looked at (same inode) before anything is removed. What is
-# not proven goes back where it was. Sets _AGMSG_LOCK_BREAK_REASON.
+# OWNERSHIP IS THE MARKER, and the record goes INTO it. The marker is created
+# with noclobber and written in the same redirection, then read back with
+# builtins: only a process whose own token is in it owns the lock. A process
+# frozen before the create finds a successor's marker there and waits; one
+# frozen between the create and the write writes into a file that is no longer
+# at that name, and the read-back shows another token. Prints nothing; 0 = mine.
+_agmsg_lock_claim_owner() {
+  local lock="$1" rec="$2" token="$3" line got=""
+  ( umask 077; set -C; printf '%s' "$rec" > "$lock/.owner" ) 2>/dev/null || return 1
+  [ -z "$token" ] && return 0
+  [ -f "$lock/.owner" ] || return 1
+  while IFS= read -r line; do
+    case "$line" in "token "*) got="${line#token }"; break ;; esac
+  done < "$lock/.owner"
+  [ "$got" = "$token" ]
+}
+
+# The token the marker holds now ("" when none). A judge moves the marker aside
+# for a few milliseconds; a holder that looks for it in that moment waits for it
+# to come back (bounded, about a second) before it says the lock is not its own.
+_agmsg_lock_owner_token() {
+  local lock="$1" line got="" tries=0
+  while [ ! -f "$lock/.owner" ] && [ "$tries" -lt 20 ]; do
+    tries=$((tries + 1)); sleep 0.05
+  done
+  [ -f "$lock/.owner" ] || return 0
+  while IFS= read -r line; do
+    case "$line" in "token "*) got="${line#token }"; break ;; esac
+  done < "$lock/.owner"
+  printf '%s' "$got"
+}
+
+# A lock nobody holds is TAKEN OVER, never removed: the directory stays, so no
+# other acquirer can get in through a free path name while this is judged.
+#   - The marker is moved aside to a name inside the directory (one winner;
+#     mkdir by others keeps failing), the moved copy is judged, and a live one
+#     goes straight back without overwriting. Every move makes the directory
+#     young again, so a judge at work is never taken for a lock with no marker.
+#   - A directory with no marker is taken only when it is older than 10 minutes
+#     (or over a minute old and made before this machine started) and its
+#     .holder, if any, is judged gone.
+# When this returns 0 the marker holds THIS process's record: the lock is its own.
 _agmsg_lock_break_stale() {
-  local lock="$1" claimed ino1 ino2 reason
-  claimed="$lock.dead.$$.${RANDOM:-0}"
+  local lock="$1" rec="$2" token="$3" judging recfile reason
   _AGMSG_LOCK_BREAK_REASON=""
+  [ -d "$lock" ] || return 1
   _agmsg_lock_load_liveness || return 1
-  if [ -f "$lock.holder" ]; then
-    mv "$lock.holder" "$claimed" 2>/dev/null || return 1
-    if reason="$(_agmsg_lock_judge_gone "$lock" "$claimed")" && _agmsg_dir_drop "$lock" 2>/dev/null; then
-      if command -v rm >/dev/null 2>&1; then rm -f "$claimed" 2>/dev/null || true; fi
+  if [ -e "$lock/.owner" ]; then
+    judging="$lock/.judging.$$.${RANDOM:-0}"
+    mv "$lock/.owner" "$judging" 2>/dev/null || return 1
+    recfile=""
+    if [ -s "$judging" ]; then recfile="$judging"
+    elif [ -s "$lock.holder" ]; then recfile="$lock.holder"; fi
+    if reason="$(_agmsg_lock_judge_gone "$recfile" "$judging")" && _agmsg_lock_claim_owner "$lock" "$rec" "$token"; then
+      if command -v rm >/dev/null 2>&1; then rm -f "$judging" "$lock"/.judging.* 2>/dev/null || true; fi
       _AGMSG_LOCK_BREAK_REASON="$reason"
       return 0
     fi
-    mv "$claimed" "$lock.holder" 2>/dev/null || true
+    # Held, or not provable: the marker goes back, without overwriting one that has appeared.
+    mv -n "$judging" "$lock/.owner" 2>/dev/null || true
+    if [ -e "$judging" ] && command -v rm >/dev/null 2>&1; then rm -f "$judging" 2>/dev/null || true; fi
     return 1
   fi
-  [ -d "$lock" ] || return 1
-  ino1="$(ls -di "$lock" 2>/dev/null | { read -r first _; printf '%s' "$first"; })"
-  mv "$lock" "$claimed.d" 2>/dev/null || return 1
-  ino2="$(ls -di "$claimed.d" 2>/dev/null | { read -r first _; printf '%s' "$first"; })"
-  if [ -n "$ino1" ] && [ "$ino1" = "$ino2" ] && [ ! -f "$lock.holder" ] \
-      && reason="$(_agmsg_lock_judge_gone "$claimed.d" "")" && _agmsg_dir_drop "$claimed.d" 2>/dev/null; then
+  # No marker.
+  recfile=""
+  [ -s "$lock.holder" ] && recfile="$lock.holder"
+  if reason="$(_agmsg_lock_judge_gone "$recfile" "$lock")" && _agmsg_lock_claim_owner "$lock" "$rec" "$token"; then
+    if command -v rm >/dev/null 2>&1; then rm -f "$lock"/.judging.* 2>/dev/null || true; fi
     _AGMSG_LOCK_BREAK_REASON="$reason"
     return 0
   fi
-  if [ ! -e "$lock" ]; then mv "$claimed.d" "$lock" 2>/dev/null || true; fi
   return 1
 }
 
@@ -447,7 +497,9 @@ agmsg_lock_acquire() {
   # over taking a live lock away.
   [ -n "$nonce" ] && token="${HOSTNAME:-h}.$$.$(date +%s).$nonce"
   rec_host="${HOSTNAME:-$(uname -n 2>/dev/null || echo unknown)}"
-  until err="$(_agmsg_dir_take "$lock" 2>&1)"; do
+  local record="" took=0
+  [ -n "$token" ] && printf -v record 'token %s\npid %s\ncommand %s\nhost %s\n' "$token" "$$" "${0##*/}" "$rec_host"
+  until err="$(_agmsg_dir_take "$lock" "$record" "$token" 2>&1)"; do
     # WHY mkdir failed decides whether waiting can help, and only one reason
     # ever clears on its own: somebody holds the lock. Everything else -- no
     # write permission on the team dir, a read-only mount -- is a standing
@@ -497,9 +549,10 @@ agmsg_lock_acquire() {
     # nothing.
     if [ "$elapsed" -ge "${AGMSG_LOCK_JUDGE_AFTER:-1}" ] && [ "$elapsed" != "$last_judged" ]; then
       last_judged="$elapsed"
-      if _agmsg_lock_break_stale "$lock"; then
-        echo "agmsg: broke a registry lock in $team_dir that nobody holds: $_AGMSG_LOCK_BREAK_REASON" >&2
-        continue
+      if _agmsg_lock_break_stale "$lock" "$record" "$token"; then
+        echo "agmsg: took over a registry lock in $team_dir that nobody holds: $_AGMSG_LOCK_BREAK_REASON" >&2
+        took=1
+        break
       fi
     fi
     # Whichever bound arrives first, and the message says which — "1000 tries"
@@ -603,24 +656,6 @@ agmsg_lock_acquire() {
   # lock WITH a record, which the next acquirer can judge and break.
   printf 'token %s\npid %s\ncommand %s\nhost %s\n' \
     "$token" "$$" "${0##*/}" "$rec_host" > "$lock.holder" 2>/dev/null || true
-  # READ IT BACK. A process that was frozen for a long time between the mkdir
-  # and the write above may find the lock broken and taken by another owner in
-  # the meantime; its record then replaced the new owner's, or the new owner's
-  # replaced its own. If the record is not this process's own, it does not hold
-  # the lock and must not write on. Nothing is removed here: the directory and
-  # the record belong to whoever the record names.
-  # Builtins only: the free path starts no process for this.
-  local rb_line rb_token=""
-  if [ -f "$lock.holder" ]; then
-    while IFS= read -r rb_line; do
-      case "$rb_line" in "token "*) rb_token="${rb_line#token }"; break ;; esac
-    done < "$lock.holder"
-  fi
-  # (A record that could not be written at all stays as before: held, unannotated.)
-  if [ -n "$token" ] && [ -f "$lock.holder" ] && [ "$rb_token" != "$token" ]; then
-    echo "agmsg: lost the registry lock in $team_dir while taking it (its record is another process's); nothing was written. Run the command again." >&2
-    return 1
-  fi
   [ -n "$token" ] && _agmsg_lock_set_token "$lock" "$token"
   AGMSG_HELD_LOCKS="${AGMSG_HELD_LOCKS:+$AGMSG_HELD_LOCKS
 }$lock"
@@ -715,6 +750,17 @@ _agmsg_lock_drop() {
   # Compared against the token written at acquire, not the pid: a pid recurs.
   seen="$(sed -n 's/^token //p' "$l.holder" 2>/dev/null | head -1)"
   mine="$(_agmsg_lock_get_token "$l" || printf '')"
+  # THE MARKER SAYS WHO OWNS IT: when this process's token is not the one in
+  # the marker (a judge took the lock over, or it is another owner's), nothing
+  # here is removed. A marker that is only moved aside for a moment is waited for.
+  if [ -n "$mine" ] && [ -d "$l" ]; then
+    local marker
+    marker="$(_agmsg_lock_owner_token "$l")"
+    if [ -n "$marker" ] && [ "$marker" != "$mine" ]; then
+      echo "agmsg: not releasing $l — it is held by another process now" >&2
+      return 0
+    fi
+  fi
   # An empty recorded token means this process never proved ownership of this
   # path — refuse rather than guess. Same branch as a genuine mismatch.
   if [ -z "$mine" ] || [ "$seen" != "$mine" ]; then

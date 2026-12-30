@@ -29,6 +29,7 @@ left_lock() {   # <age seconds> [record: host pid]
     printf 'token x\npid %s\ncommand test\nhost %s\n' "${3}" "${2}" > "$LOCK.holder"
     touch -t "$(ago "$1")" "$LOCK.holder"
   fi
+  touch -t "$(ago "$1")" "$LOCK/.owner"
   touch -t "$(ago "$1")" "$LOCK"
 }
 
@@ -41,13 +42,13 @@ acquire_once() {
   left_lock 700
   acquire_once
   [ "$status" -eq 0 ]
-  grep -qF "broke a registry lock" <<<"$output"
+  grep -qF "took over a registry lock" <<<"$output"
   grep -qF "GOT" <<<"$output"
 }
 
 @test "a: no record, made before this machine started and over a minute old: gone (boot time stubbed to 30 s ago)" {
   left_lock 120
-  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_boot_epoch() { echo $(( $(date +%s) - 30 )); }; _agmsg_lock_judge_gone "$1" ""' _ "$LOCK"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_boot_epoch() { echo $(( $(date +%s) - 30 )); }; _agmsg_lock_judge_gone "" "$1"' _ "$LOCK"
   [ "$status" -eq 0 ]
   grep -qF "before this machine started" <<<"$output"
 }
@@ -136,4 +137,67 @@ EOS
     rmdir "$LOCK" 2>/dev/null || true
   done
   [ ! -s "$BATS_TEST_TMPDIR/violations" ]
+}
+
+@test "a young lock whose marker is empty keeps its path and its marker while breakers look at it" {
+  mkdir "$LOCK"; : > "$LOCK/.owner"
+  : > "$BATS_TEST_TMPDIR/absent"
+  ( for _ in $(seq 1 400); do [ -d "$LOCK" ] || echo gone >> "$BATS_TEST_TMPDIR/absent"; done ) &
+  for _ in 1 2 3 4; do
+    ( source "$SKILL_DIR/scripts/lib/registry-lock.sh"; for _ in $(seq 1 40); do _agmsg_lock_break_stale "$LOCK" "token t$$" "t$$" || true; done ) &
+  done
+  wait
+  [ ! -s "$BATS_TEST_TMPDIR/absent" ]
+  [ -d "$LOCK" ]
+  [ -f "$LOCK/.owner" ]
+}
+
+@test "frozen before the marker: a successor takes over, and the frozen process's later create fails" {
+  mkdir "$LOCK"; touch -t "$(ago 700)" "$LOCK"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token B
+pid 1
+host h
+" B' _ "$LOCK"
+  [ "$status" -eq 0 ]
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_claim_owner "$1" "token A
+" A' _ "$LOCK"
+  [ "$status" -ne 0 ]
+  grep -qF "token B" "$LOCK/.owner"
+}
+
+@test "frozen between creating the marker and writing it: its late write does not make it the owner" {
+  mkdir "$LOCK"
+  exec 9> "$LOCK/.owner"        # A created the marker, then froze
+  touch -t "$(ago 700)" "$LOCK/.owner"; touch -t "$(ago 700)" "$LOCK"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token B
+pid 1
+host h
+" B' _ "$LOCK"
+  [ "$status" -eq 0 ]
+  printf 'token A\n' >&9        # A wakes and writes into the file it created
+  exec 9>&-
+  grep -qF "token B" "$LOCK/.owner"
+  refute grep -qF "token A" "$LOCK/.owner"
+}
+
+@test "a judge killed between moving the marker aside and taking over: free again after the age rule" {
+  mkdir "$LOCK"; : > "$LOCK/.judging.4242.1"
+  touch -t "$(ago 700)" "$LOCK/.judging.4242.1"; touch -t "$(ago 700)" "$LOCK"
+  acquire_once
+  [ "$status" -eq 0 ]
+  grep -qF "GOT" <<<"$output"
+  [ ! -d "$LOCK" ]
+}
+
+@test "a holder that takes the lock in its first second is never taken from" {
+  bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; sleep 8' _ "$TEAM_DIR" & BG_PIDS="$!"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f "$LOCK/.owner" ] && break; sleep 0.1; done
+  AGMSG_LOCK_JUDGE_AFTER=0 AGMSG_LOCK_SECONDS=3 acquire_once
+  [ "$status" -ne 0 ]
+  grep -qF "timed out acquiring registry lock" <<<"$output"
+}
+
+@test "release while a judge has the marker aside waits for it and still releases" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; mv "$1/.owner" "$1/.judging.1.1"; ( sleep 0.3; mv "$1/.judging.1.1" "$1/.owner" ) & agmsg_lock_release; wait; [ ! -d "$1/.config.lock" ] && echo RELEASED' _ "$TEAM_DIR" 
+  grep -qF "RELEASED" <<<"$output"
 }
