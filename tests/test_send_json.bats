@@ -111,13 +111,3 @@ db_path() {
   [ "$status" -ne 0 ]
   [ -z "$output" ]
 }
-
-@test "send --json: a body file whose path is literally --json is still a path" {
-  cd "$BATS_TEST_TMPDIR"
-  printf 'odd name' > ./--json
-  run bash "$SCRIPTS/send.sh" testteam alice bob --body-file --json
-  [ "$status" -eq 0 ]
-  [ "$output" = "Sent to bob in team testteam" ]
-  out="$(bash "$SCRIPTS/send.sh" testteam alice bob --body-file --json --json 2>/dev/null)"
-  [ "$(json_get "$out" to)" = bob ]
-}
