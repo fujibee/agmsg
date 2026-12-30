@@ -177,6 +177,123 @@ json_valid_line() {
 
 # --- routing / error paths ---
 
+# --- get teams <team> messages <id> (one message, plus on_server) ---
+
+# A store that is bound to a server: the sync tables exist, one binding row, and the
+# push rows the test names. Test stores only.
+make_bound() {
+  local db; db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; agmsg_db_path testteam' _ "$SCRIPTS")"
+  # prepare is what creates the sync tables, the binding row and one push row per local message.
+  SKILL_DIR="$TEST_SKILL_DIR" bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load
+    printf "%s\n" "{\"type\":\"sync_prepare\",\"envelope_v\":1,\"cipher\":\"none\",\"key_id\":null,\"max_blob_bytes\":1048576,\"allow_new\":true}" |
+      storage_sync_prepare_push testteam 018f3f7e-0000-7000-8000-000000000000 018f3f7e-0000-7000-8000-000000000001 1 100 >/dev/null' _ "$SCRIPTS"
+  BOUND_DB="$db"
+  # The team's current binding, as connecting records it in the team config.
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq --arg s "${1:-018f3f7e-0000-7000-8000-000000000000}" --arg r "${2:-018f3f7e-0000-7000-8000-000000000001}" \
+    '.remote_binding={server_instance_id:$s,remote_team_id:$r}' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+}
+
+push_row() {   # <local id> <server seq, or NULL for still queued>
+  sqlite3 "$BOUND_DB" "UPDATE sync_messages SET server_seq=$2 WHERE local_team='testteam' AND local_id='$1' AND direction='push';"
+  [ "$(sqlite3 "$BOUND_DB" "SELECT COUNT(*) FROM sync_messages WHERE local_team='testteam' AND local_id='$1' AND direction='push';")" -eq 1 ]
+}
+
+@test "api: the list form is as before: no on_server field" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "one"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages --agent alice
+  [ "$status" -eq 0 ]
+  [ "$(json_field "$output" on_server)" = "" ]
+  [[ "$output" != *on_server* ]]
+}
+
+@test "api: messages <id> of a team that is not synced gives the list's fields and on_server null" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "hello"
+  local row id
+  row="$(bash "$SCRIPTS/api.sh" get teams testteam messages --limit 1)"
+  id="$(json_field "$row" id)"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  [ "$(json_field "$output" body)" = hello ]
+  [ "$(json_field "$output" from)" = alice ]
+  [ "$(json_field "$output" id)" = "$id" ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = null ]
+}
+
+@test "api: messages <id> says true once the server has it and false while it is queued" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "taken"
+  bash "$SCRIPTS/send.sh" testteam alice bob "queued"
+  local ids taken queued
+  ids="$(bash "$SCRIPTS/api.sh" get teams testteam messages)"
+  taken="$(json_field "$(echo "$ids" | sed -n 1p)" id)"
+  queued="$(json_field "$(echo "$ids" | sed -n 2p)" id)"
+  make_bound
+  push_row "$taken" "'7'"
+  push_row "$queued" NULL
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$taken"
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = true ]
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$queued"
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = false ]
+}
+
+@test "api: messages <id> is true for a message received from the server (a pull row only)" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "from elsewhere"
+  local id; id="$(json_field "$(bash "$SCRIPTS/api.sh" get teams testteam messages)" id)"
+  make_bound
+  sqlite3 "$BOUND_DB" "UPDATE sync_messages SET direction='pull', server_seq='5' WHERE local_id='$id';"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = true ]
+}
+
+@test "api: messages <id> is false when its row belongs to an earlier binding (another server or team id)" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "old binding"
+  local id; id="$(json_field "$(bash "$SCRIPTS/api.sh" get teams testteam messages)" id)"
+  make_bound
+  push_row "$id" "'7'"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = true ]
+  # Connected again to another server: the old row says nothing about the new one.
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq '.remote_binding.server_instance_id="018f3f7e-0000-7000-8000-0000000000ff"' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = false ]
+  # Same server, another team id.
+  jq '.remote_binding.server_instance_id="018f3f7e-0000-7000-8000-000000000000" | .remote_binding.remote_team_id="018f3f7e-0000-7000-8000-0000000000aa"' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = false ]
+  # Disconnected (no binding in the config): not synced, whatever old rows say.
+  jq 'del(.remote_binding)' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = null ]
+}
+
+@test "api: messages <id> of an id nobody has prints nothing and exits 0, as the list does" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "one"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages 550e8400-e29b-41d4-a716-446655440000
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "x';drop table messages;--"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "api: messages <id> of a legacy integer id is a decimal string and works the same" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "seed"
+  local db; db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; agmsg_db_path testteam' _ "$SCRIPTS")"
+  sqlite3 "$db" "INSERT INTO messages (id,team,from_agent,to_agent,body) VALUES (9001,'testteam','alice','bob','legacy');"
+  make_bound
+  push_row 9001 "'12'"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages 9001
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.id');")" = text ]
+  [ "$(json_field "$output" body)" = legacy ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = true ]
+}
+
 @test "api: unknown verb fails" {
   run bash "$SCRIPTS/api.sh" post teams
   [ "$status" -ne 0 ]
