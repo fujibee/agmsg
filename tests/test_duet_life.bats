@@ -105,8 +105,12 @@ _calls() { [ -f "$CALLS" ] && grep -c . "$CALLS" || echo 0; }
 
 @test "the per-turn commands each call it" {
   for f in inbox send actas-claim whoami team; do
-    grep -q '^\. "\$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "\${SCRIPT_DIR%/scripts}"$' "$SCRIPTS/$f.sh"
+    grep -q '^\. "\$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "\${SCRIPT_DIR%/scripts}"\( >&"\$_O"\)\{0,1\}$' "$SCRIPTS/$f.sh"
   done
+}
+
+@test "send.sh keeps the life support's own output off stdout, so --json stays one line" {
+  grep -q 'agmsg_duet_life_support "\${SCRIPT_DIR%/scripts}" >&"\$_O"$' "$SCRIPTS/send.sh"
 }
 
 @test "inbox.sh on Duet starts agmsgd before reading" {
