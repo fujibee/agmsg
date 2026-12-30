@@ -40,11 +40,20 @@ _AGMSG_PARTITION_PROCESS_CACHE=1
 # prepare took the store for 63 s, the next page's `storage_init` waited out the
 # 5 s busy timeout, and the 13 it returned read as "this page cannot be
 # processed" rather than "not now".
-AGMSG_SQLITE_OUTCOME_FILE="$(mktemp)" || exit 1
-export AGMSG_SQLITE_OUTCOME_FILE
-trap 'rm -f "$AGMSG_SQLITE_OUTCOME_FILE"' EXIT
-
 op="${1:-}"; shift || true
+# read-ranges-fingerprint runs every cycle of a quiet team and is one read-only SELECT whose function
+# never returns the statement's status (a failed read answers `null` and exits 0; a refused id exits 13
+# before any statement runs), so there is nothing for the outcome file to tell: it makes none, which is
+# a mktemp and two rm less per cycle. Every other operation, push-fingerprint included, makes the file
+# up front exactly as before.
+if [ "$op" = read-ranges-fingerprint ]; then
+  unset AGMSG_SQLITE_OUTCOME_FILE
+else
+  AGMSG_SQLITE_OUTCOME_FILE="$(mktemp)" || exit 1
+  export AGMSG_SQLITE_OUTCOME_FILE
+  trap 'rm -f "$AGMSG_SQLITE_OUTCOME_FILE"' EXIT
+fi
+
 rc=0
 case "$op" in
   capabilities) command -v storage_describe >/dev/null 2>&1 || exit 14
@@ -99,7 +108,7 @@ esac || rc=$?
 # The operation failed and its last statement was the one that ran out of busy
 # timeout: say so, on top of whatever the driver already said about the site,
 # and exit 11 so the caller can tell this from a check that failed.
-if [ "$rc" -ne 0 ] && [ "$(cat "$AGMSG_SQLITE_OUTCOME_FILE" 2>/dev/null)" = busy ]; then
+if [ "$rc" -ne 0 ] && [ -n "${AGMSG_SQLITE_OUTCOME_FILE:-}" ] && [ "$(cat "$AGMSG_SQLITE_OUTCOME_FILE" 2>/dev/null)" = busy ]; then
   printf 'agmsg: sqlite-sync: %s: the store is busy -- another writer held it past the %sms busy timeout (SQLITE_BUSY); this is not a failed check, the same call succeeds once that writer is done\n' \
     "$op" "${AGMSG_BUSY_TIMEOUT:-5000}" >&2
   rm -f "$AGMSG_SQLITE_OUTCOME_FILE"
@@ -118,5 +127,9 @@ fi
 # sqlite-sync.sh functions on their own, without this driver process (and,
 # inside this one process, by `_agmsg_sqlite_recording`'s outcome write
 # itself needing the file to still exist for the busy check above).
+# No file was made (read-ranges-fingerprint): nothing to remove.
+[ -n "${AGMSG_SQLITE_OUTCOME_FILE:-}" ] || exit "$rc"
+# One rm, not two, for push-fingerprint: it never replaces the EXIT trap, so the trap is the removal.
+[ "$op" != push-fingerprint ] || exit "$rc"
 rm -f "$AGMSG_SQLITE_OUTCOME_FILE"
 exit "$rc"

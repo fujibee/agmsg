@@ -104,11 +104,28 @@ _sqlite_sync_uuid4_bulk() {
   printf '%s' "$out"
 }
 
+# A version-7 UUID, in the shell's own regex matcher: this check runs in every driver call, and two
+# `printf | grep` pipelines were four process starts of the seventeen a quiet cycle used to cost.
+# `grep` accepted a value when ANY of its lines matched, so a value with a newline in it is still
+# tried line by line; a value on one line (every real one) is a single match with no loop.
+_SQLITE_SYNC_UUID7_RE='^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+_sqlite_sync_uuid7() {
+  local value="$1" line
+  case "$value" in
+    *$'\n'*)
+      while IFS= read -r line || [ -n "$line" ]; do
+        [[ $line =~ $_SQLITE_SYNC_UUID7_RE ]] && return 0
+      done <<EOF
+$value
+EOF
+      return 1 ;;
+    *) [[ $value =~ $_SQLITE_SYNC_UUID7_RE ]] ;;
+  esac
+}
+
 _sqlite_sync_valid_binding() {
-  printf '%s\n' "$1" | grep -Eq \
-    '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' || return 1
-  printf '%s\n' "$2" | grep -Eq \
-    '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' || return 1
+  _sqlite_sync_uuid7 "$1" || return 1
+  _sqlite_sync_uuid7 "$2" || return 1
   case "$3" in ''|*[!0-9]*) return 1 ;; esac
 }
 
@@ -1323,6 +1340,11 @@ storage_sync_start_after() {
 storage_sync_push_fingerprint() {
   local team="$1" server="$2" remote="$3" protocol="$4" db tl
   _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  # The team's partition is looked up here, in this shell, once: the `$( )` below runs in a subshell,
+  # and a lookup memoised there dies with it, so `_sqlite_data` asked again (one more sqlite3 start per
+  # call). Its output and any error text are the same as before: the later calls print what they
+  # printed, this one prints nothing.
+  agmsg_db_path "$team" >/dev/null 2>&1 || true
   db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
   _sqlite_data "$team" "SELECT json_object('type','sync_push_fingerprint','fingerprint',
       json_array('$(_sqlite_lit "$db")', g.generation, b.push_cursor,
