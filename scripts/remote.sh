@@ -88,6 +88,7 @@ source "$SCRIPT_DIR/lib/env-markers.sh"
 # The durable "down or degraded" record shown by doctor and at session start.
 # shellcheck source=lib/down-notice.sh
 source "$SCRIPT_DIR/lib/down-notice.sh"
+source "$SCRIPT_DIR/lib/storage-full-notice.sh"
 
 TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
@@ -6140,15 +6141,31 @@ _remote_status_one() {
     if [ -n "$key_wait_route" ]; then
       _remote_key_wait_say_status "$team" "$cfg" "$key_wait_route" "$engine_state"
     elif [ "$refusal_code" = "over_capacity" ]; then
-      # Not routed through the backoff (remote-sync.mjs's runLoop writes this
-      # record beside a SUCCESSFUL cycle, not through isRefusal) -- queued
-      # messages go out as soon as space frees, on the next ordinary round.
+      # Must not outlive the fault: an engine that has since stopped is
+      # not still trying this push, so "full" would be a stale guess rather
+      # than the last real answer the way an ordinary refusal's "stopped
+      # because of this" is; and a team re-bound to a different server since
+      # this was recorded is no longer asking the server that said it. Either
+      # way this says nothing, rather than falling through to the generic
+      # "refused" line below, which would be just as stale a claim.
+      #
+      # storage_full_detail (lib/storage-full-notice.sh, shared with
+      # send.sh/inbox.sh) also applies the same currency check `status`
+      # already runs for every other refusal kind above -- a push that has
+      # since landed, or a newer cycle's own fresher refusal, both leave this
+      # one behind even with the engine still running and the host unchanged.
       local refusal_detail
-      refusal_detail="$(_remote_read_config_field "$refusal_file" '$.detail' 2>/dev/null)"
-      if [ -n "$refusal_detail" ] && [ "$refusal_detail" != "null" ]; then
-        echo "		storage is full: $refusal_detail — queued messages go out when space frees"
-      else
-        echo "		storage is full — queued messages go out when space frees"
+      if [ "$engine_state" = running ] \
+        && [ "$refusal_host" = "$(_remote_endpoint_display "$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')" | sed -E 's#^[a-z][a-z0-9+.-]*://##')" ] \
+        && refusal_detail="$(storage_full_detail "$team" "$CONNECTION_ROOT")"; then
+        # The clause after the server's own sentence, if any, is either the
+        # server's own words or nothing -- never a line of mine. "queued
+        # messages go out when space frees" was mine and is gone.
+        if [ -n "$refusal_detail" ]; then
+          echo "		storage is full: $refusal_detail"
+        else
+          echo "		storage is full"
+        fi
       fi
     elif [ "$refusal_status" = "429" ]; then
       # Not a refusal: the server asked this machine to slow down. The engine waits and asks again

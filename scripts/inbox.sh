@@ -38,6 +38,7 @@ if [ ! -f "$SCRIPT_DIR/../teams/$TEAM/config.json" ]; then
   exit 1
 fi
 source "$SCRIPT_DIR/lib/storage.sh"
+source "$SCRIPT_DIR/lib/storage-full-notice.sh"
 agmsg_storage_load
 
 # A seat that reads its inbox names its own pane if it is not named
@@ -175,6 +176,33 @@ _agmsg_say_none() {
   else
     echo "No new messages."
   fi
+  _agmsg_say_storage_full
+}
+
+# One line about THIS team's own last refused push (the engine's record, or
+# the fetch round just above's own refusal if it carried one) -- said once
+# per inbox call, whether or not there were any new messages to show, and
+# skipped the same way the existing fetch note is: --quiet (a hook's own
+# silent mode) and the AGMSG_INBOX_STATUS_FILE relay (entry.sh says it in its
+# own sentence instead, so it is not said twice).
+_agmsg_say_storage_full() {
+  [ "$QUIET" != true ] || return 0
+  [ -z "${AGMSG_INBOX_STATUS_FILE:-}" ] || return 0
+  local detail
+  detail="$(storage_full_detail "$TEAM" "${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}")" || return 0
+  if [ -n "$detail" ]; then
+    echo "agmsg: $detail"
+  elif declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_demand "$TEAM"; then
+    if storage_full_is_cloud "$TEAM" "${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}"; then
+      echo "agmsg: Your agmsg cloud storage is full. Messages you send are saved on this computer, not sent yet. They go out with your next send or inbox check once space is free."
+    else
+      echo "agmsg: The storage of this account is full. Messages you send are saved on this computer, not sent yet. They go out with your next send or inbox check."
+    fi
+  elif storage_full_is_cloud "$TEAM" "${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}"; then
+    echo "agmsg: Your agmsg cloud storage is full. Messages you send are saved on this computer, not sent yet. They go out when space frees up, or right away after an upgrade."
+  else
+    echo "agmsg: The storage of this account is full. Messages you send are saved on this computer, not sent yet. They go out by themselves when space frees up."
+  fi
 }
 
 # Rule 4 on an always-on host: a plain inbox asks agmsgd's `check` BEFORE it reads the store. A wait
@@ -282,6 +310,7 @@ trap - EXIT HUP INT TERM
 # AGMSG_INBOX_STATUS_FILE (internal, set by entry.sh): the entry says the note and the read-mark state
 # in its own sentence, from the status written below; the lines are not printed twice.
 [ -z "$_agmsg_fetch_note" ] || [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] || echo "agmsg: $_agmsg_fetch_note"
+_agmsg_say_storage_full
 COUNT=$(printf '%s\n' "$ROWS" | wc -l | tr -d ' ')
 echo "$COUNT new message(s):"
 echo ""

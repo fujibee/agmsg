@@ -1,0 +1,135 @@
+#!/usr/bin/env bats
+
+# send.sh and inbox.sh, on an engine team, read the engine's own last
+# over_capacity refusal record and say so -- once per call, never waiting on
+# the engine itself. See scripts/lib/storage-full-notice.sh.
+
+load test_helper
+
+setup() {
+  setup_test_env
+  unset AGMSG_SYNC_CONNECTION_DIR
+  PROJ="$BATS_TEST_TMPDIR/proj"
+  mkdir -p "$PROJ" "$TEST_SKILL_DIR/run"
+  bash "$SCRIPTS/join.sh" team alice claude-code "$PROJ" >/dev/null
+  bash "$SCRIPTS/join.sh" team bob claude-code "$PROJ" >/dev/null
+}
+
+teardown() { teardown_test_env; }
+
+write_storage_full() {
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.example.test\",\"detail\":\"${1-}\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
+}
+
+@test "send: no refusal record, the usual line, unchanged" {
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Sent to bob in team team" ]
+}
+
+@test "send: over_capacity with the server's own sentence shows it, once, instead of Sent" {
+  write_storage_full "Free allows 100 messages; delete some or upgrade."
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Stored for bob in team team: Free allows 100 messages; delete some or upgrade." ]
+}
+
+@test "send: over_capacity with no server sentence falls back to the approved client wording, never inventing one" {
+  write_storage_full ""
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Stored for bob in team team: The storage of this account is full. This message is saved on this computer, not sent yet. It goes out by itself when space frees up." ]
+}
+
+@test "send: the client never says agmsg cloud, a plan name, or billing/support on its own" {
+  write_storage_full ""
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  refute grep -qi 'agmsg cloud\|billing\|support@jugemu' <<<"$output"
+}
+
+@test "send: a stale over_capacity record (older than the last successful cycle) is not shown; the usual line runs" {
+  write_storage_full "Free allows 100 messages; delete some or upgrade."
+  printf '%s\n' '{"last_success_at":"2026-12-06T00:00:00.000Z"}' > "$TEST_SKILL_DIR/run/remote-sync.team.cycles.json"
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Sent to bob in team team" ]
+}
+
+@test "inbox: over_capacity shows the server's sentence once, with no new new-messages wording lost" {
+  write_storage_full "Free allows 100 messages; delete some or upgrade."
+  run bash "$SCRIPTS/inbox.sh" team bob
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: Free allows 100 messages; delete some or upgrade.' <<<"$output"
+  [ "$(grep -c 'Free allows 100 messages' <<<"$output")" -eq 1 ]
+}
+
+@test "inbox: no refusal record says nothing about storage" {
+  run bash "$SCRIPTS/inbox.sh" team bob
+  [ "$status" -eq 0 ]
+  refute grep -qi 'storage is full\|storage of this account' <<<"$output"
+}
+
+@test "inbox --quiet says nothing about storage either way (a hook's own silent mode, like the existing fetch note)" {
+  write_storage_full "Free allows 100 messages; delete some or upgrade."
+  run bash "$SCRIPTS/inbox.sh" team bob --quiet
+  [ "$status" -eq 0 ]
+  refute grep -qi 'storage is full\|Free allows 100' <<<"$output"
+}
+
+# A fetch-mode team (a host with no resident engine) still runs a bounded round
+# on every send and inbox call -- that round itself is what would have written
+# this refusal record a moment earlier. The round's own failure/reason text must
+# not paper over a storage-full answer with a generic "sent nothing".
+setup_fetch_team() {
+  printf 'fetch\n' > "$TEST_SKILL_DIR/run/remote-sync.team.mode"
+  printf '%s\n' 'agmsg_fetch_round() { AGMSG_FETCH_REASON="the round trip sent nothing"; return 1; }' \
+    >> "$SCRIPTS/lib/fetch-team.sh"
+}
+
+@test "send on a fetch team: over_capacity after the bounded round shows the server's sentence, not the generic round-trip reason" {
+  setup_fetch_team
+  write_storage_full "Free allows 100 messages; delete some or upgrade."
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Free allows 100 messages; delete some or upgrade."* ]]
+  refute grep -qF 'the round trip sent nothing' <<<"$output"
+}
+
+@test "send on a fetch team: over_capacity with no server sentence uses the fetch-team ending, not the engine-team one" {
+  setup_fetch_team
+  write_storage_full ""
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"It goes out with your next send or inbox check once space is free."* ]]
+}
+
+@test "send --json on a fetch team: over_capacity reports on_server false, same as any other unacked send" {
+  setup_fetch_team
+  write_storage_full "Free allows 100 messages; delete some or upgrade."
+  run bash "$SCRIPTS/send.sh" team alice bob "hi" --json
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"on_server":false'* ]]
+}
+
+@test "inbox on a fetch team: over_capacity after the bounded round shows the server's sentence" {
+  setup_fetch_team
+  write_storage_full "Free allows 100 messages; delete some or upgrade."
+  run env AGMSG_INBOX_SKIP_FETCH=1 bash "$SCRIPTS/inbox.sh" team bob
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: Free allows 100 messages; delete some or upgrade.' <<<"$output"
+}
+
+@test "over_capacity on a cloud server (endpoint_host under agmsg.cloud) names agmsg cloud and an upgrade; a self-run server does not" {
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.agmsg.cloud\",\"detail\":\"\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Your agmsg cloud storage is full"* ]]
+  [[ "$output" == *"upgrade"* ]]
+
+  write_storage_full ""
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  refute grep -qi 'agmsg cloud\|upgrade' <<<"$output"
+}

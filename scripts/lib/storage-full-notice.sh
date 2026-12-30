@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# storage-full-notice.sh -- read the sync engine's own over_capacity refusal
+# record so send.sh, inbox.sh and remote.sh's `status` can all say the same
+# thing about a full account, from one place.
+#
+#   storage_full_detail <team> [connection_root]  the server's own sentence,
+#                                                   or "" when the record is
+#                                                   absent, stale, or does not
+#                                                   name over_capacity
+#   storage_full_present <team> [connection_root]  0 (true) / 1 (false), with
+#                                                    no output -- for a caller
+#                                                    that only needs the fact
+#
+# Process launches: NONE, ever. The record is a flat, single-line JSON object
+# written by remote-sync.mjs's recordRefusal (JSON.stringify of a plain
+# object -- no nested objects in the fields read here), so it is read the same
+# way down-notice.sh reads its own records: `$(<file)` plus a character scan,
+# never sqlite or a JSON tool. The file is read at most once per call, and
+# only a `[ -f ]` test (no process) when it is absent, which is the ordinary
+# case for every send/inbox call on an account that is not full.
+#
+# connection_root defaults to $AGMSG_SYNC_CONNECTION_DIR, matching
+# remote.sh's own CONNECTION_ROOT, so this never drifts from the path the
+# engine itself wrote to.
+
+[ -n "${_AGMSG_STORAGE_FULL_NOTICE_SH:-}" ] && return 0
+_AGMSG_STORAGE_FULL_NOTICE_SH=1
+
+# <json> <field> -> the field's decoded string value, or nothing if absent.
+# Copied from down-notice.sh's _down_notice_field (same JSON shape, same
+# escaping convention): only `\\` and `\"` are unescaped; `\n`/`\t`/`\u00XX`
+# are left as literal text, which is fine for a sentence meant for display.
+_storage_full_field() {
+  local json="$1" dq='"' bs='\' rest i ch out="" escaped=0
+  rest="${json#*\""$2"\":\"}"
+  [ "$rest" != "$json" ] || return 1
+  for ((i = 0; i < ${#rest}; i++)); do
+    ch="${rest:i:1}"
+    if [ "$escaped" = 1 ]; then
+      case "$ch" in
+        "$bs") out="$out$bs" ;;
+        "$dq") out="$out$dq" ;;
+        *) out="$out$bs$ch" ;;
+      esac
+      escaped=0
+      continue
+    fi
+    case "$ch" in
+      "$bs") escaped=1 ;;
+      "$dq") break ;;
+      *) out="$out$ch" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# A bare numeric field (status), read the same way but stopping at the
+# closing `,` or `}` instead of a quote -- status/code/detail/at are never
+# nested, so this is exact for this one record shape.
+_storage_full_numeric_field() {
+  local json="$1" rest ch out="" i
+  rest="${json#*\""$2"\":}"
+  [ "$rest" != "$json" ] || return 1
+  for ((i = 0; i < ${#rest}; i++)); do
+    ch="${rest:i:1}"
+    case "$ch" in
+      [0-9]) out="$out$ch" ;;
+      *) break ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# The refusal record's engine-running counterpart in status ("must not
+# outlive the fault") needs a live process match this cheap read cannot
+# afford -- two more ps calls on every call, when the whole point is zero.
+# What costs nothing is the same currency check `status` already uses: a
+# refusal older than the last successful cycle is stale even though the file
+# remains, because a cycle that succeeded after it either pushed the queued
+# messages through (the ordinary case) or recorded ITS OWN, newer refusal
+# (which this reads instead, since it is the live file's current content).
+storage_full_detail() {
+  local json
+  json="$(_storage_full_current_json "$@")" || return 1
+  # Print whatever the field decoded to, even "" -- a present-but-empty
+  # detail is still over_capacity and current, and the caller tells "no
+  # sentence" from "" apart from "not full at all" by THIS function's own
+  # return code, not by the printed text.
+  _storage_full_field "$json" detail || true
+  return 0
+}
+
+storage_full_present() {
+  storage_full_detail "$@" >/dev/null
+}
+
+# Same currency check as storage_full_detail, over the same record -- this
+# is a second read of the file (a caller wanting both calls it twice, once
+# for the detail and once here), never a second PROCESS: everything here is
+# still the builtin character scan, no sqlite or JSON tool either call.
+_storage_full_current_json() {
+  local team="${1:?Usage: _storage_full_current_json <team> [connection_root]}" \
+    root="${2:-${AGMSG_SYNC_CONNECTION_DIR:-}}" file stamp json code status \
+    refused_at last_cycle
+  [ -n "$root" ] || return 1
+  file="$root/run/remote-sync.$team.refusal.json"
+  [ -f "$file" ] || return 1
+  { json="$(<"$file")"; } 2>/dev/null || return 1
+  [ -n "$json" ] || return 1
+  status="$(_storage_full_numeric_field "$json" status)" || status=""
+  code="$(_storage_full_field "$json" code)" || code=""
+  [ "$status" = "413" ] && [ "$code" = "over_capacity" ] || return 1
+  refused_at="$(_storage_full_field "$json" at)" || refused_at=""
+  [ -n "$refused_at" ] || return 1
+  stamp="$root/run/remote-sync.$team.cycles.json"
+  if [ -f "$stamp" ]; then
+    local stamp_json
+    { stamp_json="$(<"$stamp")"; } 2>/dev/null || stamp_json=""
+    if [ -n "$stamp_json" ]; then
+      last_cycle="$(_storage_full_field "$stamp_json" last_success_at)" || last_cycle=""
+      if [ -n "$last_cycle" ] && [[ "$last_cycle" > "$refused_at" ]]; then
+        return 1
+      fi
+    fi
+  fi
+  printf '%s' "$json"
+  return 0
+}
+
+# Same host check remote.sh's own _remote_is_agmsg_cloud makes for the
+# current endpoint (the agmsg.cloud suffix match; its credentials-file
+# fallback for a self-hosted mirror is not repeated here -- that is a second
+# process this lib does not spend, and the suffix match is what decides the
+# ordinary case). Reads the host the record's OWN refusing request hit
+# (endpoint_host, written by the same recordRefusal call as status/code),
+# never the team's current binding, which can disagree with it after a
+# reconnect.
+#
+# Takes the same <team> [connection_root] storage_full_detail does. With no
+# current record this is unknown, not false (return 2) -- a caller must not
+# take that as "not cloud" and print the cloud-specific wording anyway.
+storage_full_is_cloud() {
+  local json host
+  json="$(_storage_full_current_json "$@")" || return 2
+  host="$(_storage_full_field "$json" endpoint_host)" || host=""
+  host="${host%%:*}"
+  case "$host" in agmsg.cloud|*.agmsg.cloud) return 0 ;; esac
+  return 1
+}
