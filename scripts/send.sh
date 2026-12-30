@@ -97,6 +97,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib/duet-life.sh
 . "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}" >&"$_O"
 source "$SCRIPT_DIR/lib/storage.sh"
+# storage-full-notice.sh is sourced lazily, only once a refusal record's own
+# path tests present with a bare [ -f ] -- see the call sites below.
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/validate.sh"
 # shellcheck disable=SC1091
@@ -256,6 +258,27 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     _agmsg_json_on=null
     _agmsg_local_only=1
   else
+    # The round just ran, bounded, and ended without carrying this message --
+    # read the SAME refusal record the round itself would have just written,
+    # rather than only the generic round-trip reason, so a host with no
+    # engine still says WHY in the one case that has its own words for it.
+    _agmsg_storage_full_root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}"
+    _agmsg_storage_full_record="$_agmsg_storage_full_root/run/remote-sync.$TEAM.refusal.json"
+    _agmsg_storage_full_json=""
+    if [ -f "$_agmsg_storage_full_record" ] \
+      && . "$SCRIPT_DIR/lib/storage-full-notice.sh" \
+      && _agmsg_storage_full_json="$(storage_full_record "$TEAM" "$_agmsg_storage_full_root")"; then
+      _agmsg_storage_full_detail="$(storage_full_detail_from "$_agmsg_storage_full_json")"
+      if [ -n "$_agmsg_storage_full_detail" ]; then
+        echo "Stored for $TO in team $TEAM: $_agmsg_storage_full_detail" >&"$_O"
+      elif storage_full_is_cloud_from "$_agmsg_storage_full_json"; then
+        echo "Stored for $TO in team $TEAM: Your agmsg cloud storage is full. This message is saved on this computer, not sent yet. It goes out with your next send or inbox check once space is free." >&"$_O"
+      else
+        echo "Stored for $TO in team $TEAM: The storage of this account is full. This message is saved on this computer, not sent yet. It goes out with your next send or inbox check once space is free." >&"$_O"
+      fi
+      _agmsg_json_on=false
+      _agmsg_local_only=1
+    else
     [ "$_agmsg_round_ok" -ne 0 ] || AGMSG_FETCH_REASON="the round trip that ran did not carry this message"
     [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"
     # The existing engine may be reading a backlog before it can seal this send.
@@ -266,6 +289,7 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON" >&"$_O"
     _agmsg_json_on=false
     _agmsg_local_only=1
+    fi
   fi
   # On a Dot a message that may be only here is lost with the container until the next
   # backup is uploaded: ask for it now (queued, or unknown because the record was unreadable).
@@ -275,7 +299,32 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     agmsg_dots_terminal_active "$SCRIPT_DIR/.." && agmsg_duet_backup_after "$SCRIPT_DIR/.." >&"$_O"
   fi
 else
-  echo "Sent to $TO in team $TEAM" >&"$_O"
+  # An engine team does not wait for the engine here (unchanged): this says
+  # once, from the last refused push the engine already recorded, not from a
+  # push this call itself attempted.
+  _agmsg_storage_full_root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}"
+  _agmsg_storage_full_record="$_agmsg_storage_full_root/run/remote-sync.$TEAM.refusal.json"
+  _agmsg_storage_full_json=""
+  if [ -f "$_agmsg_storage_full_record" ] \
+    && . "$SCRIPT_DIR/lib/storage-full-notice.sh" \
+    && _agmsg_storage_full_json="$(storage_full_record "$TEAM" "$_agmsg_storage_full_root")"; then
+    _agmsg_storage_full_detail="$(storage_full_detail_from "$_agmsg_storage_full_json")"
+    if [ -n "$_agmsg_storage_full_detail" ]; then
+      # The server's own sentence, as it sent it -- never a client guess at
+      # cloud vs self-hosted or at which plan this is, and never a client
+      # line appended after it (same rule as status's line).
+      echo "Stored for $TO in team $TEAM: $_agmsg_storage_full_detail" >&"$_O"
+    elif storage_full_is_cloud_from "$_agmsg_storage_full_json"; then
+      echo "Stored for $TO in team $TEAM: Your agmsg cloud storage is full. This message is saved on this computer, not sent yet. It goes out when space frees up, or right away after an upgrade." >&"$_O"
+    else
+      # No sentence from the server, and either a self-run server or no safe
+      # way to tell -- the neutral form, naming no plan, no console, no
+      # upgrade.
+      echo "Stored for $TO in team $TEAM: The storage of this account is full. This message is saved on this computer, not sent yet. It goes out by itself when space frees up." >&"$_O"
+    fi
+  else
+    echo "Sent to $TO in team $TEAM" >&"$_O"
+  fi
 fi
 
 # agmsgd could not reach this recipient's live session for a while (a record in

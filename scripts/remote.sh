@@ -88,6 +88,8 @@ source "$SCRIPT_DIR/lib/env-markers.sh"
 # The durable "down or degraded" record shown by doctor and at session start.
 # shellcheck source=lib/down-notice.sh
 source "$SCRIPT_DIR/lib/down-notice.sh"
+# storage-full-notice.sh is sourced lazily, only inside status's own
+# over_capacity branch below.
 
 TEAMS_DIR="$CONNECTION_ROOT/teams"
 CRED_ROOT="$CONNECTION_ROOT/run/remote-credentials"
@@ -1363,18 +1365,28 @@ _remote_local_hhmm() {
   [ -n "$out" ] && printf '%s' "$out" || printf '%s' "$t"
 }
 
-# _remote_say_server_message <body-json>
+# _remote_say_server_message <body-json> [max-chars]
 # A limit the server states (the limit, the count, the step to take) is shown
 # exactly as it came, on its own line before the code line, never paraphrased.
 # Only what makes it safe to print is changed: control characters are dropped,
-# any address-shaped path segment is redacted, and it is cut at 1000 characters.
+# any address-shaped path segment is redacted, and it is cut at max-chars
+# (1000 by default), never mid-word.
 _remote_say_server_message() {
-  local doc="${1:-}" msg
+  local doc="${1:-}" max="${2:-1000}" msg
   [ -n "$doc" ] || return 0
   msg="$(_remote_device_field "$doc" '$.error.message')"
   [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.error_description')"
   [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.message')"
-  msg="$(printf '%s' "$msg" | LC_ALL=C tr -d '\000-\037\177' | sed -E 's#/t/[^/[:space:]"]+#/t/<redacted>#g' | cut -c1-1000)"
+  [ -n "$msg" ] || return 0
+  # One rule for the control/escape-character strip and the truncation --
+  # refusalDetail/truncateAtWord in remote-sync.mjs, the same rule the engine
+  # itself uses for the refusal record -- not a second, looser bash copy. A
+  # bash-side tr stripped only C0/DEL (missing C1, U+2028/U+2029, ANSI CSI/OSC
+  # escapes), and a byte-wise ${msg:0:$max} under LC_ALL=C can split a
+  # multi-byte character; node's [...text] truncation is code-point-safe.
+  # One process on this one display path.
+  msg="$(printf '%s' "$msg" | node "$SCRIPT_DIR/internal/remote-sync.mjs" sanitize-message --max "$max")"
+  msg="$(printf '%s' "$msg" | sed -E 's#/t/[^/[:space:]"]+#/t/<redacted>#g')"
   [ -n "$msg" ] || return 0
   echo "agmsg: $msg" >&2
 }
@@ -5707,6 +5719,11 @@ cmd_connect() {
       _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" "$binding_cipher" \
         "" "" refuse "$device_origin" || exit 1
     elif [ "$http_code" != "200" ]; then
+      # The server's own sentence (over_teams_cap and the like) on its own
+      # line, cut at 400 characters and never mid-word; nothing is retried on
+      # this path and nothing above here has written the binding yet, so
+      # exiting below leaves this team exactly as unconnected as before.
+      _remote_say_server_message "$(cat "$resp_file" 2>/dev/null || true)" 400
       echo "agmsg: connect failed — $(_remote_endpoint_display "$endpoint")/v1/connect returned HTTP $http_code" >&2
       # A credential the data side says is gone (401, 410) can never work
       # again, however many times it is retried, so the saved approval goes
@@ -6128,6 +6145,33 @@ _remote_status_one() {
     esac
     if [ -n "$key_wait_route" ]; then
       _remote_key_wait_say_status "$team" "$cfg" "$key_wait_route" "$engine_state"
+    elif [ "$refusal_code" = "over_capacity" ] && . "$SCRIPT_DIR/lib/storage-full-notice.sh"; then
+      # Must not outlive the fault: an engine that has since stopped is
+      # not still trying this push, so "full" would be a stale guess rather
+      # than the last real answer the way an ordinary refusal's "stopped
+      # because of this" is; and a team re-bound to a different server since
+      # this was recorded is no longer asking the server that said it. Either
+      # way this says nothing, rather than falling through to the generic
+      # "refused" line below, which would be just as stale a claim.
+      #
+      # storage_full_detail (lib/storage-full-notice.sh, shared with
+      # send.sh/inbox.sh) also applies the same currency check `status`
+      # already runs for every other refusal kind above -- a push that has
+      # since landed, or a newer cycle's own fresher refusal, both leave this
+      # one behind even with the engine still running and the host unchanged.
+      local refusal_detail
+      if [ "$engine_state" = running ] \
+        && [ "$refusal_host" = "$(_remote_endpoint_display "$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')" | sed -E 's#^[a-z][a-z0-9+.-]*://##')" ] \
+        && refusal_detail="$(storage_full_detail "$team" "$CONNECTION_ROOT")"; then
+        # The clause after the server's own sentence, if any, is either the
+        # server's own words or nothing -- never a line of mine. "queued
+        # messages go out when space frees" was mine and is gone.
+        if [ -n "$refusal_detail" ]; then
+          echo "		storage is full: $refusal_detail"
+        else
+          echo "		storage is full"
+        fi
+      fi
     elif [ "$refusal_status" = "429" ]; then
       # Not a refusal: the server asked this machine to slow down. The engine waits and asks again
       # by itself; nothing is dropped. The time is the one the engine wrote.
