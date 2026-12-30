@@ -5574,6 +5574,31 @@ STUB
   refute grep -qF "No new messages." <<<"$output"
 }
 
+# A slow read-state answer: the bound ends the round and nothing more is asked of the server in that
+# round. Wall time and the number of read-state requests are both counted.
+read_state_posts() { curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | length'; }
+
+@test "inbox on a fetch team with a slow read-state answer ends near its bound and asks the server only a few times" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "already here" >/dev/null
+  curl -sS "$ENDPOINT/_test/read-state-delay?seconds=30" >/dev/null
+  before="$(read_state_posts)"
+  SECONDS=0
+  AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
+  took=$SECONDS
+  [ "$status" -eq 0 ]
+  [ "$(( $(read_state_posts) - before ))" -le 2 ]
+  grep -qF "already here" <<<"$output"
+  [ "$took" -lt 12 ]
+  # An idle round after it: nothing new, the same bound.
+  before="$(read_state_posts)"
+  SECONDS=0
+  AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
+  took=$SECONDS
+  [ "$(( $(read_state_posts) - before ))" -le 2 ]
+  [ "$took" -lt 12 ]
+}
+
 @test "inbox on a fetch team whose check finished and found nothing still says no new messages" {
   fetch_team
   run bash "$SCRIPTS/inbox.sh" testteam alice
