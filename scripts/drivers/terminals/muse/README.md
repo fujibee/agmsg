@@ -12,6 +12,8 @@ it is recorded at install in `run/install-terminal`, which delivery reads. Insta
 update and each approval ask again (`terminal-record.sh identify`); Muse comes before
 claude-code-remote when both match.
 
+The environment marker `muse` (`scripts/drivers/env-markers.conf`) is named by either of two lines: the directory `/opt/muse/skills`, or the install's own record `muse` in `run/install-terminal`. Either alone is enough, so a Muse whose directory is ever missing is still counted as one.
+
 ## Delivery modes
 
 Only `off`. agmsg's own modes (monitor, turn, agmsgd) need a hook in the agent

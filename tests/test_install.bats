@@ -2491,6 +2491,54 @@ _markers_of() {   # <skill dir> -> "<bash reader>|<node reader>"
   [ "$(_markers_of "$plain/.agents/skills/agmsg")" = "|" ]
 }
 
+# The muse marker is named by two lines of drivers/env-markers.conf: the directory
+# /opt/muse/skills, and the install's own record of the terminal. Either alone is
+# enough, both name it once, and another host's record does not name it. The
+# directory is pointed at a temporary path in the installed copy of the file, so
+# a computer that really has /opt/muse does not change the outcome.
+_muse_dir_is() {   # <skill dir> <path the muse dir line looks at>
+  local conf="$1/scripts/drivers/env-markers.conf" line
+  while IFS= read -r line; do
+    case "$line" in "muse dir "*) printf 'muse dir %s\n' "$2" ;; *) printf '%s\n' "$line" ;; esac
+  done < "$conf" > "$conf.tmp"
+  mv "$conf.tmp" "$conf"
+  grep -qxF "muse dir $2" "$conf"
+}
+
+@test "muse marker: the real file has both lines" {
+  grep -qxF "muse dir /opt/muse/skills" "$REPO_ROOT/scripts/drivers/env-markers.conf"
+  grep -qxF "muse record muse" "$REPO_ROOT/scripts/drivers/env-markers.conf"
+}
+
+@test "muse marker, both readers: directory only, record only, both (named once), neither, another host's record" {
+  local here="$BATS_TEST_TMPDIR/musedir" gone="$BATS_TEST_TMPDIR/no-such-muse-dir"
+  mkdir -p "$here"
+  # directory only: an install with no record
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/install-terminal" ]
+  _muse_dir_is "$SK" "$here"
+  [ "$(_markers_of "$SK")" = "muse,|muse," ]
+  # neither
+  _muse_dir_is "$SK" "$gone"
+  [ "$(_markers_of "$SK")" = "|" ]
+  # record only: the update records the terminal, the directory is still absent
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update --terminal muse
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = muse ]
+  [ "$(_markers_of "$SK")" = "muse,|muse," ]
+  # both: the id is named once
+  _muse_dir_is "$SK" "$here"
+  [ "$(_markers_of "$SK")" = "muse,|muse," ]
+  # another host's record: an install that says dots, the directory absent: muse is not named
+  local other="$BATS_TEST_TMPDIR/otherhome"
+  mkdir -p "$other"
+  run env HOME="$other" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  _muse_dir_is "$other/.agents/skills/agmsg" "$gone"
+  [ "$(_markers_of "$other/.agents/skills/agmsg")" = "dots,|dots," ]
+}
+
 @test "install --terminal dots: an update keeps the record; uninstall and a plain reinstall drop it; a reinstall with the flag records it again; a second install is its own" {
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
   [ "$status" -eq 0 ]
