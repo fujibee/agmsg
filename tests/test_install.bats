@@ -2539,6 +2539,34 @@ _muse_dir_is() {   # <skill dir> <path the muse dir line looks at>
   [ "$(_markers_of "$other/.agents/skills/agmsg")" = "dots,|dots," ]
 }
 
+# The record line for muse must not turn muse into a record-only host: its live signal still
+# detects it on a fresh install, and a record of muse that was DETECTED (not named) is corrected
+# when another host is live, as for any host with a live signal.
+@test "muse: a fresh install with its live signal detects and records it (the record line does not skip the live check)" {
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -q "host: muse (detected, recorded now)" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = muse ]
+}
+
+@test "muse: a detected record of muse is corrected when another host is live; one named with --terminal is kept" {
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = muse ]
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "host: claude-code-remote (detected; was recorded as muse, record updated)" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = claude-code-remote ]
+  local named="$BATS_TEST_TMPDIR/namedhome"
+  mkdir -p "$named"
+  run env HOME="$named" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal muse
+  [ "$status" -eq 0 ]
+  run env HOME="$named" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "host: muse (named with --terminal, kept), also matched: claude-code-remote" <<<"$output"
+  [ "$(head -n 1 "$named/.agents/skills/agmsg/run/install-terminal")" = muse ]
+}
+
 @test "install --terminal dots: an update keeps the record; uninstall and a plain reinstall drop it; a reinstall with the flag records it again; a second install is its own" {
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
   [ "$status" -eq 0 ]
