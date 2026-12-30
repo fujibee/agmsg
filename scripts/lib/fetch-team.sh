@@ -77,25 +77,28 @@ agmsg_fetch_round() {
     fi
   fi
   # 18: the one-shot engine says a newer team key is needed. This round trip left the key step out for speed,
-  # so run it once, here, and repeat the round trip once, both inside what is left of the bound. It
-  # runs only on that stated status, so an ordinary round trip pays nothing for it. No approval page
+  # so run it once, here, and repeat the round trip once. The key step has its OWN limit (25 s, not part of
+  # the command's bound: a read with 5 s would stop it every time and the host would never get the key),
+  # and the repeated round trip gets a fresh bound of the command's own size. It runs only on that stated
+  # status, so an ordinary round trip pays nothing for it. No approval page
   # is opened from here (escrow-sync --fetch never asks for one). When the key step fails, its own
   # reason is what the person reads.
   local key_reason="" key_err="" key_rc=0
   if [ "$rc" -eq 18 ]; then
-    left=$((seconds - (SECONDS - started)))
-    if [ "$left" -ge 2 ] && key_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-key.XXXXXX")"; then
-      # The key step gets the time that is left, no more: it runs in the background and is stopped
-      # at the bound (its own network calls end by their own limits afterwards).
+    local key_limit="${AGMSG_KEY_STEP_SECONDS:-25}" key_started="$SECONDS"
+    case "$key_limit" in ''|*[!0-9]*) key_limit=25 ;; esac
+    if key_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-key.XXXXXX")"; then
+      # It runs in the background and is stopped at its own limit (its own network calls end by their own
+      # limits afterwards).
       set -m
       bash "$remote" escrow-sync "$team" --fetch >/dev/null 2>"$key_err" &
       local key_pid=$!
       set +m
-      while kill -0 "$key_pid" 2>/dev/null && [ $((SECONDS - started)) -lt "$seconds" ]; do sleep 0.2; done
+      while kill -0 "$key_pid" 2>/dev/null && [ $((SECONDS - key_started)) -lt "$key_limit" ]; do sleep 0.2; done
       if kill -0 "$key_pid" 2>/dev/null; then
         _agmsg_stop_group "$key_pid"
         key_rc=124
-        echo "the key step did not finish within the bound (${seconds} s)" >> "$key_err"
+        echo "the key step did not finish within its limit (${key_limit} s)" >> "$key_err"
       else
         wait "$key_pid" || key_rc=$?
       fi
@@ -104,13 +107,8 @@ agmsg_fetch_round() {
       key_reason="${key_reason#agmsg: }"
       case "$key_reason" in *agsy_*) key_reason="${key_reason%%agsy_*}(address withheld)" ;; esac
       if [ "$key_rc" -eq 10 ]; then
-        left=$((seconds - (SECONDS - started)))
-        if [ "$left" -ge 1 ]; then
-          rc=0
-          out="$(bash "$remote" fetch "$team" --bound "$left" --no-keys 2>"$err_file")" || rc=$?
-        else
-          rc=14
-        fi
+        rc=0
+        out="$(bash "$remote" fetch "$team" --bound "$seconds" --no-keys 2>"$err_file")" || rc=$?
         key_reason=""
       elif [ "$key_rc" -ne 0 ] && [ -z "$key_reason" ]; then
         key_reason="the key step failed (exit $key_rc)"

@@ -90,11 +90,12 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   [[ "$AGMSG_FETCH_REASON" == *"import its authority-confirmed epoch snapshot"* ]]
 }
 
-@test "fetch round: with the bound used up the key step is not started" {
-  export FETCH_RCS="18" KEY_RC=10
-  round 1
-  [ "$rc" -eq 18 ]
-  [ "$(grep -c '^escrow-sync' "$CALLS")" -eq 0 ]
+@test "fetch round: the key step does not count against the command's bound, and the repeat gets the command's own bound" {
+  export FETCH_RCS="18 0" KEY_RC=10
+  round 5
+  [ "$rc" -eq 0 ]
+  [ "$(grep -c '^escrow-sync' "$CALLS")" -eq 1 ]
+  [ "$(sed -n 3p "$CALLS")" = "fetch t --bound 5 --no-keys" ]
 }
 
 @test "fetch round: a second 'newer key needed' after the key step is the end: no third round trip and no second key step" {
@@ -117,8 +118,8 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   [ "$(grep -c '^escrow-sync' "$CALLS")" -eq 0 ]
 }
 
-@test "fetch round: a key step that hangs is stopped at the bound, the round ends with that said, and nothing is repeated" {
-  export FETCH_RCS="18 0" KEY_HANG=29
+@test "fetch round: a key step that hangs is stopped at its own limit, the round ends with that said, and nothing is repeated" {
+  export FETCH_RCS="18 0" KEY_HANG=29 AGMSG_KEY_STEP_SECONDS=3
   local t0=$SECONDS
   round 4
   [ "$rc" -eq 18 ]
@@ -126,13 +127,13 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
   # nothing of the fake is left running
   [ "$(ps -eo command | grep -c "[s]leep 29$")" -eq 0 ]
-  [[ "$AGMSG_FETCH_REASON" == *"the key step did not finish within the bound"* ]]
+  [[ "$AGMSG_FETCH_REASON" == *"the key step did not finish within its limit"* ]]
 }
 
-@test "fetch round: a key step that ignores TERM, and the child it started, are KILLed at the bound and nothing is left" {
-  export FETCH_RCS="18 0" KEY_IGNORE_TERM=28
+@test "fetch round: a key step that ignores TERM, and the child it started, are KILLed at its limit and nothing is left" {
+  export FETCH_RCS="18 0" KEY_IGNORE_TERM=28 AGMSG_KEY_STEP_SECONDS=2
   local t0=$SECONDS
-  round 2
+  round 10
   [ "$rc" -eq 18 ]
   [ $((SECONDS - t0)) -le 5 ]
   [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
@@ -142,5 +143,5 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   for p in $(cat "$T/pids"); do
     if kill -0 "$p" 2>/dev/null; then echo "still running: $p"; return 1; fi
   done
-  [[ "$AGMSG_FETCH_REASON" == *"the key step did not finish within the bound"* ]]
+  [[ "$AGMSG_FETCH_REASON" == *"the key step did not finish within its limit"* ]]
 }
