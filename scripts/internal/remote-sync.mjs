@@ -13,7 +13,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmdirSync,
+import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync,
   rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -7806,13 +7806,32 @@ let heldTeamConfigLock = null; // { lockDir, holderPath, token } | null
 // asynchronously (nothing forces the event loop to run between here and the
 // exit call that follows it).
 function releaseTeamConfigLockSync(held) {
-  let seen;
+  // FIRST HOLD THE MARKER, THEN READ, THEN ACT (the shell side's rule): the
+  // marker is renamed to this process's own name inside the directory (one
+  // winner). Not there: a judge has it aside; write the mark FIRST and look
+  // once more; still away = leave, the judge that puts it back frees the lock.
+  // Nothing is unlinked on a look, and no marker held means nothing removed.
+  const ownerPath = join(held.lockDir, ".owner");
+  const mine = join(held.lockDir, `.freeing.${Math.floor(Date.now() / 1000)}.${process.pid}.${(hostname() || "h").replace(/[^A-Za-z0-9-]/g, "_")}.${randomBytes(2).toString("hex")}`);
+  const claim = () => { try { renameSync(ownerPath, mine); return true; } catch { return false; } };
+  if (!claim()) {
+    try { writeFileSync(join(held.lockDir, `.released.${held.token}`), "", { flag: "wx", mode: 0o600 }); } catch { /* already there, or the directory is gone */ }
+    if (!claim()) return;
+    try { unlinkSync(join(held.lockDir, `.released.${held.token}`)); } catch { /* none */ }
+  }
+  let marked;
+  try { marked = /^token (.+)$/m.exec(readFileSync(mine, "utf8"))?.[1]; } catch { marked = undefined; }
+  if (marked !== held.token) {
+    // not provably ours (another's, empty, unreadable): put it back without overwriting one that has appeared
+    try { linkSync(mine, ownerPath); } catch { /* a marker is there already */ }
+    try { unlinkSync(mine); } catch { /* gone */ }
+    return;
+  }
+  // the plain copy only when it carries this token (read, then unlink)
   try {
-    seen = /^token (.+)$/m.exec(readFileSync(held.holderPath, "utf8"))?.[1];
-  } catch { seen = undefined; }
-  if (seen !== held.token) return;
-  try { unlinkSync(held.holderPath); } catch { /* already gone */ }
-  try { unlinkSync(join(held.lockDir, ".owner")); } catch { /* legacy marker-less directory */ }
+    if (/^token (.+)$/m.exec(readFileSync(held.holderPath, "utf8"))?.[1] === held.token) unlinkSync(held.holderPath);
+  } catch { /* already gone */ }
+  try { unlinkSync(mine); } catch { /* already gone */ }
   try { rmdirSync(held.lockDir); } catch { /* already gone */ }
 }
 
@@ -7842,48 +7861,49 @@ export async function withTeamConfigLock(team, fn) {
   installTeamConfigLockSignalHandlers();
   const lockDir = join(dirname(teamConfigPath(team)), ".config.lock");
   const holderPath = `${lockDir}.holder`;
+  const ownerPath = join(lockDir, ".owner");
+  const token = randomBytes(16).toString("hex");
+  const record = `token ${token}\npid ${process.pid}\ncommand remote-sync.mjs\nhost ${hostname()}\n`;
+  // Ownership is the marker (same as registry-lock.sh): created exclusively
+  // with the record written into it, then read back. Only a process whose own
+  // token is in it owns the lock.
+  const claimOwner = () => {
+    try {
+      writeFileSync(ownerPath, record, { flag: "wx", mode: 0o600 });
+      return /^token (.+)$/m.exec(readFileSync(ownerPath, "utf8"))?.[1] === token;
+    } catch { return false; }
+  };
   for (let attempt = 0; ; attempt += 1) {
     try {
       mkdirSync(lockDir);
-      // Same exclusive owner marker as registry-lock.sh. A shell mkdir utility
-      // may report a racing EEXIST as success, so mkdir alone is not shared exclusion.
-      closeSync(openSync(join(lockDir, ".owner"), "wx", 0o600));
-      break;
+      if (claimOwner()) break;
+      // a successor's marker is there: this process waits
     }
     catch (error) {
       if (error?.code !== "EEXIST") throw error;
-      // Same exit as the shell side (registry-lock.sh): a holder that died
-      // without its release trap (SIGKILL, power loss) leaves the directory,
-      // and the way out is bounded failure that NAMES it -- never an
-      // unbounded wait. Nothing sweeps stale locks anywhere in this tree;
-      // matching the existing contract rather than inventing liveness
-      // detection on one side of a shared primitive.
-      if (attempt >= 1000) {
-        throw new Error(`timed out acquiring the team registry lock at ${lockDir}; ` +
-          "if no agmsg command is running against this team, remove that directory and re-run");
-      }
-      await new Promise((resolveSleep) => setTimeout(resolveSleep, 10));
     }
+    // A lock nobody holds is TAKEN OVER here the same way the shell side does
+    // it: ONE judgement (scripts/lib/registry-lock.sh), asked through a helper,
+    // only after a second of waiting and then once a second, so the free path
+    // starts no process. The directory is never removed by the judge.
+    if (attempt >= 100 && attempt % 100 === 0) {
+      const judged = spawnSync("bash", [join(dirname(fileURLToPath(import.meta.url)), "lock-break-stale.sh"), lockDir],
+        { encoding: "utf8", timeout: 15000, env: { ...process.env, AGMSG_TAKEOVER_RECORD: record, AGMSG_TAKEOVER_TOKEN: token } });
+      if (judged.status === 0) {
+        process.stderr.write(`agmsg: broke a registry lock at ${lockDir} that nobody holds (took it over): ${String(judged.stdout).trim()}\n`);
+        break;
+      }
+    }
+    if (attempt >= 1000) {
+      throw new Error(`timed out acquiring the team registry lock at ${lockDir}; ` +
+        "if no agmsg command is running against this team, remove that directory and re-run");
+    }
+    await new Promise((resolveSleep) => setTimeout(resolveSleep, 10));
   }
-  // WHO HOLDS IT (#778's own reasoning, mirrored from registry-lock.sh): a
-  // bare lock directory says something is holding it and nothing about what.
-  //
-  // mkdirSync above, the writeFileSync below, and recording the hold in
-  // heldTeamConfigLock all run on one call stack with no `await` between
-  // them. A signal is only ever delivered between event-loop turns, never
-  // inside a run of synchronous code, so there is no window where the
-  // directory exists on disk but nothing in this process yet knows it owns
-  // it -- which is exactly the gap the first version of this fix left open:
-  // mkdir and the holder write were two separate awaited calls, so a SIGTERM
-  // landing between them found heldTeamConfigLock still null and exited over
-  // an empty, un-annotated directory, the original bug moved into a
-  // narrower window instead of closed.
-  const token = randomBytes(16).toString("hex");
+  // The copy older versions and doctor read, beside the directory; written only
+  // after ownership was proven.
   const held = { lockDir, holderPath, token };
-  try {
-    writeFileSync(holderPath,
-      `token ${token}\npid ${process.pid}\ncommand remote-sync.mjs\nhost ${hostname()}\n`);
-  } catch { /* best-effort: the lock is held as of the mkdir above regardless */ }
+  try { writeFileSync(holderPath, record); } catch { /* best-effort: the marker already says who holds it */ }
   heldTeamConfigLock = held;
   try {
     return await fn();
