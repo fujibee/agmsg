@@ -297,6 +297,12 @@ A machine that used agmsg cloud before 1.10 is bound to an address of the form `
 
 One machine needs one approval per server. When this machine already holds a live approval on that server and the team answers to it, `reapprove` moves the team onto that approval with no new link. After an upgrade, `remote.sh reapprove --all` handles every team that needs it in one command: the first team of a server asks for the approval, and the rest reuse it. The update itself names that command when a team is still bound to an agmsg cloud address from before 1.10. Once a team is approved again, its sync starts again (its engine, or agmsgd when this install uses it).
 
+An agmsg cloud sign-in cannot replace a live device serving this computer's connected teams with a device from another account. The client checks the server's device identities before adopting an approval or resuming a device, including a device held only at the sync address. A refused replacement keeps the local credential, keys, messages and running sync. If the server cannot confirm the identities, nothing is changed and the same command can be retried. Ordinary `connect` and `pull` continue to reuse an existing approval.
+
+The check uses the existing device's sync token to read the cloud account's device list, which includes an approved device before its first token and older devices that cannot be resumed by key proof. The token stays in memory and goes only to an API address already recorded for that service, or the same origin. A missing API relationship produces an inconclusive check rather than sending the token to a newly supplied address. Self-hosted servers without the existing cloud `machine-anchor` feature retain their approval behavior.
+
+To keep the existing account, approve with the sign-in used before. To use another account on this computer, run `agmsg-cloud logout`, then `agmsg-cloud` again. Its existing teams stop syncing, stay with their original account, and are not deleted or moved to the new account. Use a CLI version that signs out the core at both the approval and sync addresses. An approval already confirmed in the browser can remain on the other account's Computers page; that account's owner can revoke it there.
+
 A machine that has not been used for about 90 days is treated the same way and is approved again; there is no other expiry.
 
 ### Removing a machine

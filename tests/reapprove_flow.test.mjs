@@ -100,7 +100,7 @@ test('reapprove sends the device keys, shows the address and code, adopts the an
   assert.deepEqual(request.team_ids, ['team-1']);
   assert.match(result.stderr, /code: ABCD-1234/);
   assert.ok(!/approve\?/.test(result.stderr), 'no link that carries the code');
-  assert.deepEqual(calls(box).filter(c => c[0] === 'adopt'), [['adopt', server.origin, 'dev-new', 'nonce-1']]);
+  assert.deepEqual(calls(box).filter(c => c[0] === 'adopt'), [['adopt', server.origin, 'dev-new', 'nonce-1', '--api-origin', server.origin]]);
   assert.equal(readFileSync(box.config, 'utf8'), before, 'the binding is untouched');
   assert.match(result.stdout, /approved again/);
 });
