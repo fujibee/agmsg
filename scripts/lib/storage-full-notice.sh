@@ -198,9 +198,11 @@ _storage_full_current_json() {
   # Whose it is: a rebind, a team moved to another server, or two teams
   # sharing a host, must all show nothing -- the record naming no current
   # binding is exactly the same "stale" as an outdated timestamp, just not
-  # caught by the clock. One sqlite read of the team's OWN config (the single
-  # external process this whole lib ever spends, and only while a record is
-  # present at all).
+  # caught by the clock. One sqlite read of the team's OWN config, plus
+  # agmsg_sha256 of its current endpoint (itself two runs of the underlying
+  # tool -- see lib/hash.sh) to compare against the record's own digest
+  # without ever storing or printing the endpoint text. All of it only
+  # while a record is present at all.
   _storage_full_binding_current "$team" "$root" "$json" || return 1
   printf '%s' "$json"
   return 0
