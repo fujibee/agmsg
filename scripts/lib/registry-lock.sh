@@ -272,6 +272,34 @@ _agmsg_lock_claim_owner() {
   [ "$got" = "$token" ]
 }
 
+# Epoch seconds now: bash 5's own variable, else date (bash 3.2).
+_agmsg_lock_now() {
+  if [ -n "${EPOCHSECONDS:-}" ]; then printf '%s' "$EPOCHSECONDS"; else date +%s; fi
+}
+
+# THE TIME OF A CLAIM IS IN ITS NAME, never in the file's mtime: a rename keeps
+# the old marker's time, so a lock held for an hour looks like an old claim the
+# moment it is claimed. A claim is named <kind>.<epoch>.<pid>.<n>; it is AT WORK
+# for 120 seconds. A name without an epoch is a claim of unknown age and is not
+# counted at work here (the directory rule decides). Returns 0 when a claim at
+# work is in the directory or beside it.
+_agmsg_lock_claim_at_work() {
+  local lock="$1" f rest ep now
+  now="$(_agmsg_lock_now)"
+  for f in "$lock"/.freeing.* "$lock"/.judging.* "$lock".owner.releasing.*; do
+    [ -e "$f" ] || continue
+    case "$f" in
+      *.owner.releasing.*) rest="${f##*.owner.releasing.}" ;;
+      *.freeing.*) rest="${f##*/.freeing.}" ;;
+      *) rest="${f##*/.judging.}" ;;
+    esac
+    ep="${rest%%.*}"
+    case "$ep" in ''|*[!0-9]*) continue ;; esac
+    if [ $((now - ep)) -lt 120 ] && [ "$ep" -le $((now + 5)) ]; then return 0; fi
+  done
+  return 1
+}
+
 # The token a record text names ("" when none): $1 = file.
 _agmsg_lock_file_token() {
   local line got=""
@@ -316,7 +344,7 @@ _agmsg_lock_break_stale() {
   [ -d "$lock" ] || return 1
   _agmsg_lock_load_liveness || return 1
   if [ -e "$lock/.owner" ]; then
-    judging="$lock/.judging.$$.${RANDOM:-0}"
+    judging="$lock/.judging.$(_agmsg_lock_now).$$.${RANDOM:-0}"
     mv "$lock/.owner" "$judging" 2>/dev/null || return 1
     tok="$(_agmsg_lock_file_token "$judging")"
     recfile=""
@@ -354,6 +382,7 @@ _agmsg_lock_break_stale() {
   # is not a lock without a marker: such a directory is judged by the age of the
   # claimed file alone, never by the dead record beside it.
   claiming=0
+  _agmsg_lock_claim_at_work "$lock" && return 1
   for f in "$lock"/.freeing.* "$lock".owner.releasing.*; do
     [ -e "$f" ] && { claiming=1; agefile="$f"; break; }
   done
@@ -406,7 +435,7 @@ _agmsg_lock_break_stale() {
 # back without overwriting. $2 = the token the caller expects.
 _agmsg_lock_free() {
   local lock="$1" expect="$2" held got
-  held="$lock/.freeing.$$.${RANDOM:-0}"
+  held="$lock/.freeing.$(_agmsg_lock_now).$$.${RANDOM:-0}"
   mv "$lock/.owner" "$held" 2>/dev/null || return 1
   got="$(_agmsg_lock_file_token "$held")"
   if [ -n "$expect" ] && [ "$got" = "$expect" ]; then
@@ -696,7 +725,7 @@ _agmsg_lock_drop() {
   # back finds the mark and frees the lock by the same rule.
   local held="" marker
   if [ -n "$mine" ] && [ -d "$l" ]; then
-    held="$l.owner.releasing.$$.${RANDOM:-0}"
+    held="$l.owner.releasing.$(_agmsg_lock_now).$$.${RANDOM:-0}"
     if ! mv "$l/.owner" "$held" 2>/dev/null; then
       ( umask 077; : > "$l/.released.$mine" ) 2>/dev/null || true
       if ! mv "$l/.owner" "$held" 2>/dev/null; then return 0; fi

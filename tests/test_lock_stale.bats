@@ -333,7 +333,7 @@ host h
 @test "a directory with no marker, a dead record beside it and a claim at work is not taken" {
   mkdir "$LOCK"
   printf 'token T\npid 4242\ncommand t\nhost %s\n' "$(hostname)" > "$LOCK.holder"
-  : > "$LOCK/.freeing.1.1"
+  : > "$LOCK/.freeing.$(date +%s).1.1"
   run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
 " J' _ "$LOCK"
   [ "$status" -ne 0 ]
@@ -351,4 +351,34 @@ host h
   run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
 " J' _ "$LOCK"
   [ "$status" -eq 0 ]
+}
+
+@test "a fresh claim of an old marker is not taken: the claim's time is in its name, not in the file" {
+  mkdir "$LOCK"
+  printf 'token T\npid %s\ncommand t\nhost %s\n' "$$" "$(hostname)" > "$LOCK/.owner"
+  touch -t "$(ago 700)" "$LOCK/.owner"
+  mv "$LOCK/.owner" "$LOCK/.freeing.$(date +%s).$$.1"     # a releaser claimed it just now and pauses
+  touch -t "$(ago 700)" "$LOCK"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
+  [ "$status" -ne 0 ]
+  [ ! -e "$LOCK/.owner" ]
+}
+
+@test "a claim older than its 120 seconds is a stalled claimant: a second judge takes over, and the paused releaser then removes nothing of the new owner" {
+  mkdir "$LOCK"
+  printf 'token T\npid 1\ncommand t\nhost h\n' > "$LOCK/.owner"
+  printf 'token T\npid 1\ncommand t\nhost h\n' > "$LOCK.holder"
+  touch -t "$(ago 4000)" "$LOCK/.owner" "$LOCK.holder"
+  mv "$LOCK/.owner" "$LOCK/.freeing.$(( $(date +%s) - 300 )).4242.1"
+  touch -t "$(ago 700)" "$LOCK"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+pid 7
+command t
+host h
+" J' _ "$LOCK"
+  [ "$status" -eq 0 ]
+  # the paused releaser (token T) goes on: it holds nothing now, so the free by claim finds the new marker and leaves it
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_free "$1" T; echo rc=$?; [ -d "$1" ] && grep -qF "token J" "$1/.owner" && echo STANDS' _ "$LOCK"
+  grep -qF "STANDS" <<<"$output"
 }
