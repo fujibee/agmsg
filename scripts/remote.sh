@@ -8081,6 +8081,9 @@ cmd_fetch() {
   [[ "$line" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"blocked\":\"([^\"]*)\" ]] && blocked="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"more_waiting\":true ]] && more=true
+  # This round's read marks could not go out in time (the bound ran out after the mail was read): a caller that
+  # would send them in the same run does not, they go with the next round trip. On stdout, for the caller.
+  [[ "$line" =~ \"read_state_owed\":true ]] && echo "read marks owed to the next round trip"
   # A bounded round trip that stopped between pages of a long backlog: the server was reached, this computer is
   # still reading older messages. Exit 4 (not a failure; nothing is lost, the place is saved page by page).
   [[ "$line" =~ \"catching_up\":\"([0-9]+)\" ]] && catching="${BASH_REMATCH[1]}"

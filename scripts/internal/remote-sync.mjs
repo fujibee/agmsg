@@ -5832,6 +5832,7 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
   // A read that stopped between pages has spent the bound on purpose: the read-state round (driver
   // processes and requests of its own) waits for the next round; read marks are a monotonic union
   // server-side, so the delay costs nothing but the delay.
+  let readStateOwed = false;
   if (stoppedEarly) await eventCall("read-state.skipped", { reason: "stopped-between-pages" });
   else if (idleReadState) await eventCall("read-state.skipped", { reason: "idle-wait-engine" });
   else {
@@ -5856,6 +5857,7 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
       if (!connectionLevelFailure(error) && !cutByTheBound(error)) throw error;
       await eventCall("read-state.incomplete", { reason: connectionLevelFailure(error) && !roundTripExpired()
         ? failureText(error) : "round-trip-bound" });
+      readStateOwed = true;
     }
   }
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what
@@ -5882,7 +5884,8 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
   return { pushSaturated, cursor, hadActivity: (!pushEmpty && !storageFull) || pulledCount > 0, checkpoint,
     storageFull, storageFullDetail,
     watchPaths: skipPrepare ? idleCheckpoint.paths : reportedPaths,
-    ...(stoppedEarly ? { catchingUp: String(BigInt(pullCapabilities.current_seq) - BigInt(cursor)) } : {}) };
+    ...(stoppedEarly ? { catchingUp: String(BigInt(pullCapabilities.current_seq) - BigInt(cursor)) } : {}),
+    ...(readStateOwed ? { readStateOwed: true } : {}) };
 }
 
 // Adaptive catch-up loop (adaptive-sync-catchup design). Steady state is
@@ -8753,7 +8756,8 @@ async function main() {
       // part of this round trip.
       await event("fetch.summary", { sent: tally.sent, queued: unsent.queued, pulled: tally.pulled,
         blocked: tally.blocked, more_waiting: result?.pushSaturated === true,
-        ...(result?.catchingUp !== undefined ? { catching_up: result.catchingUp } : {}) });
+        ...(result?.catchingUp !== undefined ? { catching_up: result.catchingUp } : {}),
+        ...(result?.readStateOwed === true ? { read_state_owed: true } : {}) });
       // The same bookkeeping the engine keeps (finishRound, shared with
       // runLoop above), so `status`, send and inbox can say when the last
       // round trip succeeded and what a server refused -- a fetch host has

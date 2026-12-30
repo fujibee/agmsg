@@ -5589,14 +5589,16 @@ read_state_posts() { curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | 
   [ "$status" -eq 0 ]
   [ "$(( $(read_state_posts) - before ))" -le 2 ]
   grep -qF "already here" <<<"$output"
-  [ "$took" -lt 12 ]
+  # One bounded step, not two: the read mark was put off by the round, so no read-flush follows.
+  [ "$took" -lt 5 ]
+  grep -qF "read here, not confirmed to the sender yet (timed out after 3 s (bound 3 s))" <<<"$output"
   # An idle round after it: nothing new, the same bound.
   before="$(read_state_posts)"
   SECONDS=0
   AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
   took=$SECONDS
-  [ "$(( $(read_state_posts) - before ))" -le 2 ]
-  [ "$took" -lt 12 ]
+  [ "$(( $(read_state_posts) - before ))" -le 1 ]
+  [ "$took" -lt 5 ]
 }
 
 @test "inbox on a fetch team whose check finished and found nothing still says no new messages" {

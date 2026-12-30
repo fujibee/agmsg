@@ -67,6 +67,7 @@ agmsg_fetch_round() {
   local team="$1" seconds="$2" remote="$_AGMSG_FETCH_TEAM_DIR/../remote.sh" out="" err_file rc=0 line=""
   local root="${AGMSG_SYNC_CONNECTION_DIR:-$_AGMSG_FETCH_TEAM_DIR/../..}" started="$SECONDS" left
   AGMSG_FETCH_REASON=""
+  AGMSG_FETCH_MARKS_OWED=0
   [ -f "$remote" ] || { AGMSG_FETCH_REASON="remote.sh is not installed here"; return 1; }
   err_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-round.XXXXXX")" || { AGMSG_FETCH_REASON="no temporary file could be made"; return 1; }
   out="$(bash "$remote" fetch "$team" --bound "$seconds" --no-keys 2>"$err_file")" || rc=$?
@@ -125,7 +126,14 @@ agmsg_fetch_round() {
   case "$rc" in
     0)
       case "$out" in
-        *"queued here: 0."*) return 0 ;;
+        *"queued here: 0."*)
+          # The mail was read to the end but the bound ran out while this machine's read marks were on their
+          # way: they go with the next round trip, and a caller does not start another bounded step for them.
+          case "$out" in *"read marks owed to the next round trip"*)
+            AGMSG_FETCH_MARKS_OWED=1
+            AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
+          esac
+          return 0 ;;
       esac
       AGMSG_FETCH_REASON="the round trip finished but did not confirm that nothing is left unsent"
       return 1 ;;

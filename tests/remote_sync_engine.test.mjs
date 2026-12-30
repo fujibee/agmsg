@@ -4673,6 +4673,7 @@ test("cycle: a bound that runs out in the read-state round after the end of the 
           } },
       }));
     assert.ok(result, "the round ended with its result, not an error");
+    assert.equal(result.readStateOwed, true, "the result says the read mark is owed to the next round");
     assert.equal(readStateRounds, 1);
     assert.deepEqual(events.filter(([name]) => name === "read-state.incomplete").map(([, data]) => data.reason), ["round-trip-bound"]);
   } finally {

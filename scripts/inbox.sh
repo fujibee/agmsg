@@ -375,8 +375,8 @@ if [ "${#IDS[@]}" -gt 0 ]; then
     # The first round of this call already failed: another bounded wait would only
     # repeat it, so the reason is that round's.
     _agmsg_mark_rc=0
-    if [ -n "$_agmsg_fetch_note" ]; then
-      _agmsg_mark_rc=1 # AGMSG_FETCH_REASON still holds that round's reason
+    if [ -n "$_agmsg_fetch_note" ] || [ "${AGMSG_FETCH_MARKS_OWED:-0}" = 1 ]; then
+      _agmsg_mark_rc=1 # AGMSG_FETCH_REASON still holds that round's reason (a round that put the marks off says why)
     else
       agmsg_read_flush "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_mark_rc=$?
     fi
