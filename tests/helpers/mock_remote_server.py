@@ -106,6 +106,19 @@ HEALTH_CALLS = 0
 # for an unregistered team and for another account's team ("new"). Set with
 # GET /_test/one-kind?team=<id>&mode=<m>&key_form=<f>&account_key=<true|false>&fail=<status|garbage>
 ONE_KIND = {"teams": {}, "account_key": True, "fail": ""}
+# GET /_test/health-shape?mode=string|absent|list: how the health answer carries "features" (a string where a list
+# belongs; no field at all; the normal list).
+HEALTH_SHAPE = "list"
+
+
+def shaped_health(doc):
+    if HEALTH_SHAPE == "string":
+        return {**doc, "features": ",".join(doc.get("features", []))}
+    if HEALTH_SHAPE == "absent":
+        return {k: v for k, v in doc.items() if k != "features"}
+    return doc
+
+
 SYNC_HEALTH_FAIL_FIRST = int(os.environ.get("MOCK_SYNC_HEALTH_FAIL_FIRST", "0") or 0)
 # MOCK_ESCROW_EXISTS=samekey_otherrecipient | empty: how a repeat of epoch 1 is answered.
 ESCROW_EXISTS = os.environ.get("MOCK_ESCROW_EXISTS", "")
@@ -693,7 +706,7 @@ class Handler(BaseHTTPRequestHandler):
         # Python requires the declaration to precede the first mention anywhere
         # in the function — including the read in the /v1/health branch below.
         global HEALTH_TEAM_ID, CONNECT_SERVER_ID, DROP_NEXT_CONNECT, FAIL_NEXT, LAST_CLIENT_VERSION
-        global SYNC_HEALTH_FAIL_FIRST, DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY, DATA_STATUS_TOKENS
+        global HEALTH_SHAPE, SYNC_HEALTH_FAIL_FIRST, DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY, DATA_STATUS_TOKENS
         bearer = self.headers.get("Authorization", "")
         if DATA_STATUS and (self.via_capability or bearer.startswith("Bearer ")) and (
                 DATA_STATUS_TOKENS is None or bearer[len("Bearer "):] in DATA_STATUS_TOKENS):
@@ -791,7 +804,7 @@ class Handler(BaseHTTPRequestHandler):
             if 0 <= ESCROW_LISTED_HEALTH_CALLS < HEALTH_CALLS:
                 listed = [f for f in FEATURES if f != "key-escrow"]
             if "device-approval" in FEATURES and not self.headers.get("Authorization"):
-                self._send_json(200, {"status": "ok", "features": listed})
+                self._send_json(200, shaped_health({"status": "ok", "features": listed}))
                 return
             health = {
                 "status": "ok",
@@ -805,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                 del health["team_id"]
             if listed:
                 health["features"] = listed
-            self._send_json(200, health)
+            self._send_json(200, shaped_health(health))
             return
         if self.path == "/_test/device-state":
             self._send_json(200, DEVICE_STATE | {"members_team_mode_seen": MEMBERS_TEAM_MODE_SEEN})
@@ -931,6 +944,10 @@ class Handler(BaseHTTPRequestHandler):
             global RESPONSE_DELAY
             RESPONSE_DELAY = float(self.path.partition("?value=")[2] or 0)
             self._send_json(200, {"delay": RESPONSE_DELAY})
+            return
+        if self.path.startswith("/_test/health-shape"):
+            HEALTH_SHAPE = self.path.partition("mode=")[2] or "list"
+            self._send_json(200, {"ok": True})
             return
         if self.path.startswith("/_test/sync-health-fail"):
             # The next n health answers to the sync engine fail (503); the shell's own probes are not touched.

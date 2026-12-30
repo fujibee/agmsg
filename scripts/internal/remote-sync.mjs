@@ -7889,6 +7889,10 @@ async function assertReadableBodyAllowed(team) {
   if (health === null || typeof health !== "object" || Array.isArray(health)) {
     throw new Error(`Could not check with the server how team '${team}' keeps its key, so none of its keys were sent. Run the same command again.`);
   }
+  // "features" absent: an older server, as today. Present and not a list: the answer cannot be read.
+  if (health.features !== undefined && !Array.isArray(health.features)) {
+    throw new Error(`Could not check with the server how team '${team}' keeps its key, so none of its keys were sent. Run the same command again.`);
+  }
   if (Array.isArray(health.features) && health.features.includes("one-team-kind")) {
     throw new Error(`Your account has no key yet, so no key of team '${team}' was sent. Open the approval page again and finish setting up the key there, then run the same command again.`);
   }

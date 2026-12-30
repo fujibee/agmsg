@@ -666,6 +666,26 @@ unfinished_connect_record() {
   run bash "$SCRIPTS/remote-sync.sh" escrow-epoch-body --team testteam --epoch 1 --team-id "$RID"
   [ "$status" -eq 0 ]
   [ "$(printf '%s' "$output" | jq -r 'has("identity")')" = true ]
+  # a health with NO features field is an older server: today's body as well
+  curl -sS "$ENDPOINT/_test/health-shape?mode=absent" >/dev/null
+  run bash "$SCRIPTS/remote-sync.sh" escrow-epoch-body --team testteam --epoch 1 --team-id "$RID"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r 'has("identity")')" = true ]
+  # a health whose features is present and not a list cannot be read: no body, text 2
+  curl -sS "$ENDPOINT/_test/health-shape?mode=string" >/dev/null
+  run bash "$SCRIPTS/remote-sync.sh" escrow-epoch-body --team testteam --epoch 1 --team-id "$RID"
+  [ "$status" -ne 0 ]
+  has "$output" "Could not check with the server how team 'testteam' keeps its key, so none of its keys were sent. Run the same command again."
+  lacks "$output" '"identity"'
+}
+
+@test "readable body: a new team with no key of its own on a listing server whose account has no key sends none" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$LISTING_ESCROW_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  echo "$output" >&3
+  stop_engine testteam
+  [ "$(readable_posts)" = 0 ]
 }
 
 @test "readable body: a server that lists one-team-kind and an account with no key: the engine builds none, with text 3" {
