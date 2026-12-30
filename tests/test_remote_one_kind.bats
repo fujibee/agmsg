@@ -276,3 +276,32 @@ account_posts() { curl -sS "$ENDPOINT/_test/account-posts"; }
   [ "$(requests_made | grep -c '^GET /v1/teams/.*/mode$')" -eq 1 ]
   [ "$(jq -r '.remote_binding.cipher_profile' "$TEST_SKILL_DIR/teams/testteam/config.json")" = "age-v1" ]
 }
+
+# drop_epoch_key <n>: this computer no longer holds the private key of epoch n
+drop_epoch_key() {
+  local n="$1" dir id
+  dir="$BATS_TEST_TMPDIR/chain-for-key"; mkdir -p "$dir"
+  bash "$SCRIPTS/remote-sync.sh" export-age-chain --team testteam --out-dir "$dir/o$n" >/dev/null 2>&1 || true
+  id="$(jq -r '.history[-1].key_id' "$dir/o$n/$(printf '%06d' $((n - 1))).json" 2>/dev/null)"
+  [ -n "$id" ] && [ "$id" != null ]
+  rm -f "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys/$id.key"
+}
+
+@test "one kind: a missing key in the middle stops before approval with one line naming it, and nothing local changes" {
+  skip_if_no_age
+  three_epoch_team
+  local before_msgs before_cfg
+  bash "$SCRIPTS/send.sh" testteam alice alice "kept" >/dev/null 2>&1 || true
+  before_msgs="$(bash "$SCRIPTS/inbox.sh" testteam alice 2>&1 | wc -l | tr -d ' ')"
+  drop_epoch_key 2
+  before_cfg="$(cat "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  start_mock MOCK_FEATURES="$ONE_KIND_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "agmsg: This computer does not hold every key of team 'testteam': the key for epoch 2 is missing. Run the same command on a computer that holds them all. The team was not connected, and none of its keys were sent. If no computer holds them, this team cannot be connected; make a new team instead. The messages of this team stay on this computer."
+  [ "$(printf '%s\n' "$output" | grep -c "does not hold every key")" = 1 ]
+  nothing_changed
+  [ "$(device_state | jq -r '.codes')" = 0 ]
+  [ "$(cat "$TEST_SKILL_DIR/teams/testteam/config.json")" = "$before_cfg" ]
+  [ "$(bash "$SCRIPTS/inbox.sh" testteam alice 2>&1 | wc -l | tr -d ' ')" = "$before_msgs" ]
+}
