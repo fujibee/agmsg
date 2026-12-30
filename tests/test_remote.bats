@@ -4996,8 +4996,18 @@ _missing() {
 }
 # The sequences of roster records (member announcements), which the roster driver applies and no message table holds.
 _roster_seqs() {
-  curl -sS "$ENDPOINT/_test/pushed" |
-    jq -r '[.messages[] | select((.envelope.blob | @base64d | fromjson | has("kind"))) | .server_seq | tonumber] | sort | join(",")'
+  { curl -sS "$ENDPOINT/_test/pushed" |
+      jq -r '.messages[] | select((.envelope.blob | @base64d | fromjson | has("kind"))) | .server_seq'
+    curl -sS "$ENDPOINT/_test/injected-roster" | jq -r '.seqs[]'; } | sort -n | paste -sd, -
+}
+# Every roster record of the stream, the ones this computer pushed and the ones it read from others, is a
+# roster_synced record in the team's roster journal, and has no row in either message table.
+_roster_journal_has_all() {
+  local seq
+  for seq in $(_roster_seqs | tr ',' ' '); do
+    jq -e --arg s "$seq" 'select(.type=="roster_synced" and .server_seq==$s)' "$TEST_SKILL_DIR/teams/testteam/roster.jsonl" >/dev/null || {
+      echo "no roster_synced record for $seq" >&2; return 1; }
+  done
 }
 # Duplicated sequences, then duplicated wire ids.
 _twice() {
@@ -5007,19 +5017,26 @@ _twice() {
     SELECT COUNT(*)-COUNT(DISTINCT wire_id) FROM sync_messages;" | tr -d '\r' | tr '\n' ' '
 }
 _complete() {
-  [ "$(_missing)" = "$(_roster_seqs)" ] || { echo "no row for: $(_missing) (roster records: $(_roster_seqs)); cursor $(_cursor)" >&2; return 1; }
+  # A sequence with no row must be a roster record (those the roster driver applies, and that this computer pushed
+  # itself, have no message row); every other sequence up to the cursor has one.
+  local seq roster=",$(_roster_seqs),"
+  for seq in $(_missing | tr ',' ' '); do
+    case "$roster" in *",$seq,"*) ;; *) echo "no row for $seq, which is not a roster record (roster: $roster; cursor $(_cursor))" >&2; return 1 ;; esac
+  done
   [ "$(_twice)" = "0 0 " ]
 }
 
 @test "paged round with a push in the middle: the acknowledgement arrives" {
   fetch_team
-  curl -sS "$ENDPOINT/_test/inject?count=250&body=first" >/dev/null
+  # A roster record (a member joined) sits in the middle of the pages, at the 120th place.
+  curl -sS "$ENDPOINT/_test/inject?count=250&body=first&roster_at=119" >/dev/null
   bash "$SCRIPTS/send.sh" testteam bob carol "mine A" --force >/dev/null || true
   run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
   run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
   [ "$status" -eq 0 ]
   [ "$(_cursor)" -ge 251 ]
   _complete
+  _roster_journal_has_all
   [ "$(pushed_with 'mine A')" -eq 1 ]
   [ "$(sqlite3 "$(_db)" "SELECT COUNT(*) FROM sync_messages WHERE direction='push' AND server_seq IS NULL;" | tr -d '\r')" -eq 0 ]
 }

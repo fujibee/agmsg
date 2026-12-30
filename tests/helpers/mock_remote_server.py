@@ -514,11 +514,18 @@ INJECT_ON_PUSH = []
 INJECT_COUNTER = [0]
 
 
-def _inject_message(team_id, body):
-    """Store one message from another computer (cipher none) at the next sequence of `team_id`."""
+INJECTED_ROSTER = []
+
+
+def _inject_message(team_id, body, roster=False):
+    """Store one message (or, with roster, one roster record) from another computer at the next sequence."""
     INJECT_COUNTER[0] += 1
     payload = json.dumps({"body": body, "created_at": "2026-01-03T00:00:00.000000Z",
                           "from_agent": "carol", "to_agent": "bob"}, separators=(",", ":"))
+    if roster:
+        record = json.loads(base64.b64decode(_roster_blob(500 + INJECT_COUNTER[0])).decode())
+        record["occurred_at"] = "2026-01-03T00:00:00.000000Z"
+        payload = json.dumps(record, separators=(",", ":"))
     stored = {
         "id": "550e8400-e29b-41d4-a716-%012d" % (900000 + INJECT_COUNTER[0]),
         "server_seq": str(len(_log_for(team_id)) + 1),
@@ -528,6 +535,8 @@ def _inject_message(team_id, body):
     }
     PUSHED_BY_TEAM.setdefault(team_id, []).append(stored)
     PUSHED_INDEX.setdefault(team_id, {})[stored["id"]] = stored
+    if roster:
+        INJECTED_ROSTER.append(stored["server_seq"])
     return stored
 # GET /_test/read-state-delay?seconds=<n>: every POST /v1/read-state/sync is answered n seconds after it
 # arrives (it is counted in /_test/read-state-posts when it arrives), the way a slow server answers.
@@ -1044,6 +1053,9 @@ class Handler(BaseHTTPRequestHandler):
             READ_STATE_DELAY[0] = float((urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("seconds") or ["0"])[0])
             self._send_json(200, {"seconds": READ_STATE_DELAY[0]})
             return
+        if self.path == "/_test/injected-roster":
+            self._send_json(200, {"seqs": INJECTED_ROSTER})
+            return
         if self.path.startswith("/_test/push-drop-reply"):
             PUSH_DROP_REPLY[0] = int((urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("count") or ["0"])[0])
             self._send_json(200, {"count": PUSH_DROP_REPLY[0]})
@@ -1058,8 +1070,9 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             team_id = list(REGISTERED_TEAMS)[-1]
             with STORE_LOCK:
+                roster_at = int((query.get("roster_at") or ["-1"])[0])
                 for i in range(int((query.get("count") or ["1"])[0])):
-                    _inject_message(team_id, "%s %d" % ((query.get("body") or ["other"])[0], i))
+                    _inject_message(team_id, "%s %d" % ((query.get("body") or ["other"])[0], i), roster=(i == roster_at))
             self._send_json(200, {"seq": len(_log_for(team_id))})
             return
         if self.path.startswith("/_test/push-fail-next"):
