@@ -2803,7 +2803,7 @@ _remote_write_pulled_team() {
           echo "  keep your local '$team' and take the server's team under a free name:"
           # ${e2ee}: cmd_pull's own flag (this runs inside it), carried so the
           # suggested pull passes the same address rule this one did.
-          echo "    bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$endpoint")$([ "${e2ee:-0}" -eq 1 ] && printf ' --e2ee') --team-id $(agmsg_shq "$team_id") <a-free-local-name>"
+          echo "    bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$endpoint")$(_remote_pull_device_flag "$endpoint")$([ "${e2ee:-0}" -eq 1 ] && printf ' --e2ee') --team-id $(agmsg_shq "$team_id") <a-free-local-name>"
           # The second route frees THIS name, and only one of the two states can
           # take it. rename-team.sh is local only: it never reads or writes
           # `remote_binding` and never tells the server, so renaming a team that
@@ -2845,6 +2845,21 @@ _remote_write_pulled_team() {
     agmsg_write_atomic "$cfg" "$initial"
   fi
   agmsg_lock_release
+}
+
+# _remote_pull_device_flag -> prints " --device-endpoint <address>" when the device approval of the
+# pull that is running was made at an address other than the data address it now talks to, else nothing.
+# A line that names a pull the operator should run next has to carry both addresses then: with the
+# data address alone the new run opens its approval at the data host, which does not serve it (agmsg
+# cloud's sync host answers 404 not_found), and the flag is the same pair the agmsg cloud CLI passes.
+# It reads cmd_pull's own `device_origin` (the control address the approval ran at, empty when no
+# approval was made) and its `data_endpoint` through the caller's scope, as `e2ee` is read below.
+_remote_pull_device_flag() {
+  local data="${1:-}" approval
+  approval="${device_origin:-}"
+  [ -n "$approval" ] || return 0
+  [ "$(_remote_endpoint_display "$approval")" != "$(_remote_endpoint_display "$data")" ] || return 0
+  printf ' --device-endpoint %s' "$(agmsg_shq "$(_remote_endpoint_display "$approval")")"
 }
 
 # Resolve a team name to one team_id, or explain why it cannot be resolved.
@@ -2889,7 +2904,7 @@ _remote_resolve_team_id() {
       {
         echo "agmsg: this server cannot find teams by name, so '$name' cannot be looked up."
         echo "Give the team id instead:"
-        echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$(_remote_endpoint_display "$endpoint")") --team-id <team-id> $(agmsg_shq "$name")"
+        echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$(_remote_endpoint_display "$endpoint")")$(_remote_pull_device_flag "$endpoint") --team-id <team-id> $(agmsg_shq "$name")"
         echo "The id is the remote_team_id field of 'remote.sh status <team> --json' on a machine that is already connected to this team."
       } >&2
       return 1
@@ -9013,7 +9028,10 @@ cmd_grant_add() {
     if [ "$bound" -eq 1 ]; then
       echo "agmsg: this machine has no approved device at that server yet; run: remote.sh reapprove $team" >&2
     else
-      echo "agmsg: this machine has no approved device at that server yet; pull the team instead and approve it there: remote.sh pull --endpoint $(agmsg_shq "$origin") --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")" >&2
+      # Only the fact. A pull line would be right only when the address typed here is the one that
+      # takes an approval, and nothing on this machine says so: the sync address of agmsg cloud was
+      # accepted by this command just the same and a pull at it ends in "did not open an approval".
+      echo "agmsg: this machine has no approved device at that server yet; nothing was changed" >&2
     fi
     exit 1
   fi

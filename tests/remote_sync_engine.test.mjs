@@ -6189,6 +6189,7 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
   const serverId = "018f3f7e-0000-7000-8000-000000000002";
   const originalWrite = process.stderr.write;
   let warned = "";
+  const events = [];
   process.stderr.write = (chunk) => { warned += chunk; return true; };
   try {
     const result = await pullBootstrap(
@@ -6205,7 +6206,7 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
         },
         rosterDriverCall: async () => { throw new Error("must not seed when the read failed"); },
         driverCall: async () => [{ type: "sync_apply_result" }],
-        eventCall: async () => {},
+        eventCall: async (name, fields) => { events.push([name, fields]); },
       },
     );
     assert.equal(result.imported, 0);
@@ -6214,6 +6215,53 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
   }
   assert.match(warned, /roster snapshot could not be read or verified/u);
   assert.match(warned, /full roster history is still on the server/u);
+  // The log keeps its record too, and says the key was here: this is a real read failure.
+  const unread = events.find(([name]) => name === "pull.bootstrap.roster_snapshot_unread");
+  assert.ok(unread, "the unreadable snapshot is recorded in the log");
+  assert.equal(unread[1].key_here, true);
+  assert.equal(unread[1].replaying_history, true);
+});
+
+test("pull bootstrap prints nothing about the roster snapshot when this computer simply has no key yet, and still records it and replays the history", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  // A sealed snapshot this install has no identity for: openAge reports `pending_key` with
+  // "age identity is not installed" before it touches the ciphertext. The key arrives with the
+  // approval this pull is about to ask for, so this is the ordinary first pull, not a fault.
+  const envelope = { v: 1, cipher: "age-v1", key_id: "team-key-1", blob: "unused" };
+  const blob = Buffer.from(JSON.stringify(envelope), "utf8").toString("base64");
+  const originalWrite = process.stderr.write;
+  let written = "";
+  const events = [];
+  process.stderr.write = (chunk) => { written += chunk; return true; };
+  let result;
+  try {
+    result = await pullBootstrap(
+      { team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+        publicSnapshotCall: async () => ({
+          server_instance_id: serverId, team_id: teamId, team_name: "source",
+          min_available_seq: "0", features: ["roster-snapshot"],
+        }),
+        requestPublicCall: async (_config, path) => {
+          if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+          return { messages: [], next_after: "0", has_more: false };
+        },
+        rosterDriverCall: async () => { throw new Error("the roster must not be written without the key"); },
+        driverCall: async () => [{ type: "sync_apply_result" }],
+        eventCall: async (name, fields) => { events.push([name, fields]); },
+      },
+    );
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.equal(result.imported, 0);
+  assert.doesNotMatch(written, /roster snapshot/u);
+  assert.doesNotMatch(written, /age identity/u);
+  const unread = events.find(([name]) => name === "pull.bootstrap.roster_snapshot_unread");
+  assert.ok(unread, "the log keeps its record");
+  assert.equal(unread[1].key_here, false);
+  assert.equal(unread[1].reason, "age identity is not installed");
+  assert.equal(unread[1].replaying_history, true);
 });
 
 test("pull bootstrap stops, not warns, when min_available_seq is 1 -- the row at sequence 1 is already gone, not merely a floor", async () => {

@@ -6510,9 +6510,20 @@ export async function pullBootstrap(args, dependencies = {}) {
             `retention has already cut the roster history this would otherwise replay; nothing ` +
             `was written. Rerun: ${pullRerunCommand(args, serverUrl)}`);
         }
-        process.stderr.write(
-          `agmsg: the server's roster snapshot could not be read or verified (${error.message}); ` +
-          "the full roster history is still on the server, so it will be replayed instead.\n");
+        // A computer that simply has no key yet is not a fault: the snapshot
+        // is sealed, the key arrives with the approval this pull is about to
+        // ask for, and the replay below is the expected road, so nothing is
+        // printed for it. A snapshot that cannot be read although the key IS
+        // here is a real problem and keeps its line. Both are recorded.
+        const noKeyYet = error?.state === "pending_key" && error.message === "age identity is not installed";
+        await eventCall("pull.bootstrap.roster_snapshot_unread", {
+          reason: error.message, key_here: !noKeyYet, replaying_history: true,
+        });
+        if (!noKeyYet) {
+          process.stderr.write(
+            `agmsg: the server's roster snapshot could not be read or verified (${error.message}); ` +
+            "the full roster history is still on the server, so it will be replayed instead.\n");
+        }
       }
     }
     if (opened) {

@@ -2611,3 +2611,93 @@ _sent_form() { device_state | jq -r '.last_code_body | if has("e2ee_team_ids") t
   [ "$status" -eq 0 ]
   [ "$(device_state | jq -r '.codes')" = 2 ]
 }
+
+# The by-id pull lines the core prints. Behind agmsg cloud's api/sync split a bare
+# `--endpoint <sync address>` opens its approval at the sync host, which does not serve it, so
+# every line that names the next pull carries the control address too, and each is run here
+# exactly as printed (only the placeholder replaced).
+
+printed_pull_line() { printf '%s\n' "$1" | grep -F -- "remote.sh' pull " | head -1; }
+
+@test "device pull: a server with no name lookup behind the api/sync split prints a by-id line with both addresses, and it runs as printed" {
+  start_two_origin_mock MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=not_found
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$API_ENDPOINT" cloned
+  [ "$status" -ne 0 ]
+  has "$output" "cannot find teams by name"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  has "$line" "$SYNC_ENDPOINT"
+  has "$line" "--device-endpoint"
+  has "$line" "$API_ENDPOINT"
+  [ ! -d "$TEST_SKILL_DIR/teams/cloned" ]
+  line="${line//<team-id>/$PULL_TEAM_ID}"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  [ "$(jq -r '.remote_binding.endpoint // empty' "$TEST_SKILL_DIR/teams/cloned/config.json")" = "$SYNC_ENDPOINT" ]
+  [ "$(recorded_device_endpoint cloned)" = "$API_ENDPOINT" ]
+  stop_engine_of cloned
+}
+
+@test "device pull: a server with no name lookup and one address keeps the by-id line as it was, with no second address" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none MOCK_LOOKUP_BAD=not_found
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" cloned
+  [ "$status" -ne 0 ]
+  has "$output" "cannot find teams by name"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  lacks "$line" "--device-endpoint"
+  line="${line//<team-id>/$PULL_TEAM_ID}"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  stop_engine_of cloned
+}
+
+@test "device pull: a local team of the same name behind the api/sync split prints the free-name route with both addresses, and it runs as printed" {
+  start_two_origin_mock MOCK_TEAM_CIPHER_PROFILE=none
+  bash "$SCRIPTS/join.sh" clash alice claude-code /tmp/project-clash >/dev/null
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$API_ENDPOINT" --team-id "$PULL_TEAM_ID" clash
+  [ "$status" -ne 0 ]
+  has "$output" "Two ways forward"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  has "$line" "$SYNC_ENDPOINT"
+  has "$line" "--device-endpoint"
+  has "$line" "$API_ENDPOINT"
+  # The placeholder is for the reader; a shell would read it as a redirection.
+  line="${line//<a-free-local-name>/clash-free}"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  [ -f "$TEST_SKILL_DIR/teams/clash-free/config.json" ]
+  stop_engine_of clash-free
+}
+
+@test "device pull: a local team of the same name on a single-address server keeps the free-name route with the one address" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
+  bash "$SCRIPTS/join.sh" clash alice claude-code /tmp/project-clash >/dev/null
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" clash
+  [ "$status" -ne 0 ]
+  has "$output" "Two ways forward"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  lacks "$line" "--device-endpoint"
+  line="${line//<a-free-local-name>/clash-free}"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  stop_engine_of clash-free
+}
+
+@test "device grant-add: for a team this machine does not hold, with no approved device, says only that and prints no pull line" {
+  start_mock MOCK_FEATURES=device-approval
+  run bash "$SCRIPTS/remote.sh" grant-add --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" ghost
+  [ "$status" -ne 0 ]
+  has "$output" "no approved device at that server yet"
+  lacks "$output" "pull --endpoint"
+  lacks "$output" "pull the team instead"
+}
