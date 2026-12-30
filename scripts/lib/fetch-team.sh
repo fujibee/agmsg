@@ -49,8 +49,8 @@ _agmsg_key_step_limit=25
 _agmsg_run_key_step() {
   local remote="$1" team="$2" limit="$3"
   bash -c '
-    bash "$1" escrow-sync "$2" --fetch & step=$!
-    ( trap '"'"'kill "$nap" 2>/dev/null; exit 0'"'"' TERM; sleep "$3" & nap=$!; wait "$nap"; kill -KILL 0 ) & dog=$!
+    bash "$1" escrow-sync "$2" --fetch 3>&- 4>&- & step=$!
+    ( trap '"'"'kill "$nap" 2>/dev/null; exit 0'"'"' TERM; sleep "$3" 3>&- 4>&- & nap=$!; wait "$nap"; kill -KILL 0 ) 3>&- 4>&- & dog=$!
     wait "$step"; rc=$?
     kill "$dog" 2>/dev/null; wait "$dog" 2>/dev/null
     exit "$rc"
@@ -97,7 +97,7 @@ agmsg_fetch_round() {
       # It runs in the background and is stopped at its own limit (its own network calls end by their own
       # limits afterwards).
       set -m
-      _agmsg_run_key_step "$remote" "$team" "$_agmsg_key_step_limit" >/dev/null 2>"$key_err" &
+      _agmsg_run_key_step "$remote" "$team" "$_agmsg_key_step_limit" >/dev/null 2>"$key_err" 3>&- 4>&- &
       local key_pid=$!
       set +m
       wait "$key_pid" || key_rc=$?
