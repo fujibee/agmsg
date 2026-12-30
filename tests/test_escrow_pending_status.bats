@@ -141,3 +141,20 @@ JS
   [ "$(jq '.read_before_send.messages_waiting' <<< "$output")" = 2 ]
   [ "$(jq '.messages_sealed_with_older_key' <<< "$output")" = 0 ]
 }
+
+@test "a fresh supervisor and pending record cannot make a reused foreign PID this team's engine" {
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  mkdir -p "$TEST_SKILL_DIR/run/sync-supervisor"
+  local state="$TEST_SKILL_DIR/run/sync-supervisor/testteam.json"
+  jq -n --argjson pid "$$" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{type:"sync_supervisor_state",team:"testteam",state:"running",pid:$pid,
+      supervisor_pid:$pid,updated_at:$at}' > "$state"
+  jq --argjson pid "$$" '.pid=$pid' "$PENDING" > "$PENDING.new"
+  mv "$PENDING.new" "$PENDING"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -qF "could not confirm" <<< "$output"
+  run bash "$SCRIPTS/remote.sh" status testteam --json
+  [ "$status" -eq 0 ]
+  [ "$(jq 'has("escrow_publish_pending")' <<< "$output")" = false ]
+}
