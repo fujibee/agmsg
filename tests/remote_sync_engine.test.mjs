@@ -4027,6 +4027,17 @@ test("age configure extends a stored chain and activates its announced epoch", a
           server_instance_id: config.server_instance_id,
           remote_team_id: config.remote_team_id }), "",
       ].join("\n"));
+      // The REAL one-shot engine, on a host whose journal names epoch 1 and whose stored chain stops at epoch 0:
+      // it ends with the stated status 18 (so a fetch round can run the key step), and so does nothing else that
+      // ends this way (`reprocess` on the same store ends with 1).
+      const engine = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "internal", "remote-sync.mjs");
+      const ran = spawnSync(process.execPath, [engine, "once", "--team", "demo", "--max-seconds", "5"],
+        { encoding: "utf8", env: { ...process.env } });
+      assert.equal(ran.status, 18, ran.stderr);
+      assert.match(ran.stderr, /import its authority-confirmed epoch snapshot/u);
+      const other = spawnSync(process.execPath, [engine, "reprocess", "--team", "demo"],
+        { encoding: "utf8", env: { ...process.env } });
+      assert.equal(other.status, 1, other.stderr);
       await configure({ team: "demo", server: "https://sync.example",
         "team-id": config.remote_team_id, "minimum-security": "e2ee-required",
         cipher: "age-v1", "age-snapshot": [ageSnapshot0Path, ageSnapshot1Path],

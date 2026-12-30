@@ -8022,9 +8022,19 @@ async function main() {
   // on a team another machine has since rotated: it fetches the newer key from the
   // server's escrow and tries again, a bounded number of times, instead of ending.
   const scriptsRootForStart = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  const config = ["once", "read-flush", "unblock-read", "resync", "reprocess", "unlock-catch-up"].includes(command)
-    ? await loadConfig(team)
-    : await loadConfigFetchingNewerKey(team, scriptsRootForStart);
+  let config;
+  if (command === "once") {
+    // Said by `once` alone (the one-shot round trip), at load time as well as in the round trip itself: a host
+    // whose journal already names an epoch it does not hold fails here on its next send or inbox.
+    try { config = await loadConfig(team); } catch (error) {
+      if (error?.code === KEY_IMPORT_REQUIRED) error.exitStatus = EXIT_KEY_IMPORT_REQUIRED;
+      throw error;
+    }
+  } else {
+    config = ["read-flush", "unblock-read", "resync", "reprocess", "unlock-catch-up"].includes(command)
+      ? await loadConfig(team)
+      : await loadConfigFetchingNewerKey(team, scriptsRootForStart);
+  }
   if (command === "unblock-read") {
     if (!UUID_V7.test(args["member-id"] ?? "")) throw new Error("member-id must be a canonical UUIDv7");
     const result = await driver("read-unblock", config, [{
