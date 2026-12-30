@@ -153,10 +153,12 @@ storage_full_present() {
 # storage_full_is_cloud at all; calling a function through $( ) to get the
 # path would itself be the subshell this exists to avoid.
 
-# Same currency check as storage_full_detail, over the same record -- this
-# is a second read of the file (a caller wanting both calls it twice, once
-# for the detail and once here), never a second PROCESS: everything here is
-# still the builtin character scan, no sqlite or JSON tool either call.
+# The one function that validates a record before anyone reads it: currency
+# against the last successful cycle (file read and character scan, no
+# process), freshness within 5 minutes (_storage_full_within_5m, a uname and
+# a date call), and whose binding it names (_storage_full_binding_current,
+# the one sqlite3 call this whole lib ever spends) -- all three only while a
+# record is present at all. storage_full_record is the public name for this.
 _storage_full_current_json() {
   local team="${1:?Usage: _storage_full_current_json <team> [connection_root]}" \
     root="${2:-${AGMSG_SYNC_CONNECTION_DIR:-}}" file stamp json code status \
