@@ -188,6 +188,10 @@ make_bound() {
     printf "%s\n" "{\"type\":\"sync_prepare\",\"envelope_v\":1,\"cipher\":\"none\",\"key_id\":null,\"max_blob_bytes\":1048576,\"allow_new\":true}" |
       storage_sync_prepare_push testteam 018f3f7e-0000-7000-8000-000000000000 018f3f7e-0000-7000-8000-000000000001 1 100 >/dev/null' _ "$SCRIPTS"
   BOUND_DB="$db"
+  # The team's current binding, as connecting records it in the team config.
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq --arg s "${1:-018f3f7e-0000-7000-8000-000000000000}" --arg r "${2:-018f3f7e-0000-7000-8000-000000000001}" \
+    '.remote_binding={server_instance_id:$s,remote_team_id:$r}' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
 }
 
 push_row() {   # <local id> <server seq, or NULL for still queued>
@@ -233,6 +237,38 @@ push_row() {   # <local id> <server seq, or NULL for still queued>
   run bash "$SCRIPTS/api.sh" get teams testteam messages "$queued"
   [ "$status" -eq 0 ]
   [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = false ]
+}
+
+@test "api: messages <id> is true for a message received from the server (a pull row only)" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "from elsewhere"
+  local id; id="$(json_field "$(bash "$SCRIPTS/api.sh" get teams testteam messages)" id)"
+  make_bound
+  sqlite3 "$BOUND_DB" "UPDATE sync_messages SET direction='pull', server_seq='5' WHERE local_id='$id';"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = true ]
+}
+
+@test "api: messages <id> is false when its row belongs to an earlier binding (another server or team id)" {
+  bash "$SCRIPTS/send.sh" testteam alice bob "old binding"
+  local id; id="$(json_field "$(bash "$SCRIPTS/api.sh" get teams testteam messages)" id)"
+  make_bound
+  push_row "$id" "'7'"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = true ]
+  # Connected again to another server: the old row says nothing about the new one.
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq '.remote_binding.server_instance_id="018f3f7e-0000-7000-8000-0000000000ff"' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = false ]
+  # Same server, another team id.
+  jq '.remote_binding.server_instance_id="018f3f7e-0000-7000-8000-000000000000" | .remote_binding.remote_team_id="018f3f7e-0000-7000-8000-0000000000aa"' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = false ]
+  # Disconnected (no binding in the config): not synced, whatever old rows say.
+  jq 'del(.remote_binding)' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+  run bash "$SCRIPTS/api.sh" get teams testteam messages "$id"
+  [ "$(sqlite_mem "SELECT json_type('$output', '\$.on_server');")" = null ]
 }
 
 @test "api: messages <id> of an id nobody has prints nothing and exits 0, as the list does" {

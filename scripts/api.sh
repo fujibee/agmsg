@@ -145,8 +145,8 @@ SQL
 }
 
 # One message by id: the list's fields plus "on_server": true when the server acknowledged this
-# message (a pushed row of it carries a server sequence), false when it is queued or not yet
-# acknowledged, null when this team is not synced or the record could not be read. An unknown id
+# message or delivered it (a row of it, pushed or pulled, carries a server sequence under the team's
+# CURRENT binding), false when it is queued or not yet acknowledged, null when this team is not synced or the record could not be read. An unknown id
 # prints nothing and exits 0, as the list does. Read only; the same answer in engine and fetch mode.
 # Ids are opaque (a legacy integer id is a decimal string); the same characters the sync lookup accepts.
 get_message_by_id() {
@@ -159,12 +159,26 @@ get_message_by_id() {
   team_sql="$(_agmsg_sqlesc "$team")"; id_sql="$(_agmsg_sqlesc "$id")"
   combined_cte="$(_messages_combined_cte)"
   tables="$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
-    AND name IN ('sync_bindings','sync_messages');" 2>/dev/null | LC_ALL=C tr -d '\r')" || tables=0
+    AND name='sync_messages';" 2>/dev/null | LC_ALL=C tr -d '\r')" || tables=0
+  # The team's CURRENT binding comes from its own config (remote_binding): a team that was
+  # disconnected and connected again to another server or team id keeps its old sync rows, which say
+  # nothing about the new server, so only rows of the current server and team id count. No binding
+  # in the config means the team is not synced: null.
+  local config="$SCRIPT_DIR/../teams/$team/config.json" binding="json_extract('{}','\$.x')"
+  [ -f "$config" ] && binding="CAST(readfile('$(agmsg_sql_readfile_path "$config")') AS TEXT)"
+  local srv rem
+  srv="json_extract($binding,'\$.remote_binding.server_instance_id')"
+  rem="json_extract($binding,'\$.remote_binding.remote_team_id')"
   local on_server="json('null')"
-  if [ "$tables" = 2 ]; then
-    on_server="CASE WHEN NOT EXISTS (SELECT 1 FROM sync_bindings WHERE local_team='$team_sql') THEN json('null')
-      WHEN EXISTS (SELECT 1 FROM sync_messages WHERE local_team='$team_sql' AND local_id=combined.id
-        AND direction='push' AND server_seq IS NOT NULL) THEN json('true') ELSE json('false') END"
+  if [ "$tables" = 1 ]; then
+    # A row with a server sequence in EITHER direction is on the server: a message received from it
+    # has only a pull row. No sync table yet with a binding means nothing has reached it: false.
+    on_server="CASE WHEN $srv IS NULL OR $rem IS NULL THEN json('null')
+      WHEN EXISTS (SELECT 1 FROM sync_messages m WHERE m.local_team='$team_sql' AND m.local_id=combined.id
+        AND m.server_seq IS NOT NULL AND m.server_instance_id=$srv AND m.remote_team_id=$rem)
+        THEN json('true') ELSE json('false') END"
+  else
+    on_server="CASE WHEN $srv IS NULL OR $rem IS NULL THEN json('null') ELSE json('false') END"
   fi
   local query_for
   query_for() {
