@@ -33,26 +33,30 @@
 #   a printed line: still 0 programs on bash 4.2 or newer (the local time comes from printf's
 #     own formatter); on bash 3.2 one `date`.
 
+# The helpers hand their result back in a variable (_R), never through $(...): a command
+# substitution forks a subshell, and the per-turn hook asks for every team on every turn.
 _agmsg_reach_root() {
-  if [ -n "${AGMSG_SYNC_CONNECTION_DIR:-}" ]; then printf '%s' "$AGMSG_SYNC_CONNECTION_DIR"
-  elif [ -n "${SKILL_DIR:-}" ]; then printf '%s' "$SKILL_DIR"
-  else (cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd); fi
+  if [ -n "${AGMSG_SYNC_CONNECTION_DIR:-}" ]; then _R="$AGMSG_SYNC_CONNECTION_DIR"
+  elif [ -n "${SKILL_DIR:-}" ]; then _R="$SKILL_DIR"
+  else _R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; fi
 }
 
-# _agmsg_reach_json_string <file> <key> -> the first string value of "key" in a one-line JSON file
+# _agmsg_reach_json_string <file> <key> -> _R = the first string value of "key" in a one-line JSON file
 _agmsg_reach_json_string() {
-  local file="$1" key="$2" text
+  local file="$1" key="$2" text=""
+  _R=""
   [ -f "$file" ] || return 1
-  text="$(<"$file")" 2>/dev/null || return 1
+  IFS= read -r -d '' text < "$file" 2>/dev/null || [ -n "$text" ] || return 1
   case "$text" in *"\"$key\":\""*) ;; *) return 1 ;; esac
   text="${text#*\"$key\":\"}"
-  printf '%s' "${text%%\"*}"
+  _R="${text%%\"*}"
 }
 
-# _agmsg_reach_epoch <iso utc time> -> seconds since the epoch, by shell arithmetic (no process).
+# _agmsg_reach_epoch <iso utc time> -> _R = seconds since the epoch, by shell arithmetic (no process).
 # Only the shape the engine writes is read: YYYY-MM-DDTHH:MM:SS with an optional fraction and Z.
 _agmsg_reach_epoch() {
   local t="${1%%.*}" y m d hh mm ss era yoe doy doe
+  _R=""
   t="${t%Z}"
   case "$t" in
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;;
@@ -67,10 +71,9 @@ _agmsg_reach_epoch() {
   yoe=$((y - era * 400))
   if [ "$m" -gt 2 ]; then doy=$(( (153 * (m - 3) + 2) / 5 + d - 1 )); else doy=$(( (153 * (m + 9) + 2) / 5 + d - 1 )); fi
   doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
-  printf '%s' $(( (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss ))
+  _R=$(( (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss ))
 }
 
-# _agmsg_reach_local_clock <epoch> -> "MM-DD HH:MM" in this computer's time
 # _agmsg_reach_has_string <json> <key> -> 0 when "key": "<at least one character>" is in it
 _agmsg_reach_has_string() {
   case "$1" in
@@ -79,21 +82,27 @@ _agmsg_reach_has_string() {
   return 1
 }
 
+# _agmsg_reach_local_clock <epoch> -> _R = "MM-DD HH:MM" in this computer's time.
+# bash's own formatter first (4.2 and newer: no process); else BSD date -r, else GNU date -d.
 _agmsg_reach_local_clock() {
-  # bash's own formatter first (4.2 and newer: no process); else BSD date -r, else GNU date -d.
-  printf '%(%m-%d %H:%M)T\n' "$1" 2>/dev/null && return 0
-  date -r "$1" '+%m-%d %H:%M' 2>/dev/null || date -d "@$1" '+%m-%d %H:%M' 2>/dev/null
+  _R=""
+  printf -v _R '%(%m-%d %H:%M)T' "$1" 2>/dev/null && return 0
+  _R="$(date -r "$1" '+%m-%d %H:%M' 2>/dev/null || date -d "@$1" '+%m-%d %H:%M' 2>/dev/null)"
+  [ -n "$_R" ]
 }
 
-agmsg_sync_reach_line() {
-  local team="${1:-}" root run config stamp_iso stamp_epoch now="${2:-}" elapsed limit ago clock reason state
+# agmsg_sync_reach_set <team> [now] -> AGMSG_REACH_LINE = the line (two lines when the supervisor's
+# own reason follows), or empty. Always returns 0. Starts no process and forks no subshell.
+agmsg_sync_reach_set() {
+  local team="${1:-}" root run config stamp_iso stamp_epoch now="${2:-}" elapsed limit ago clock reason state binding
+  local _R=""
+  AGMSG_REACH_LINE=""
   case "$team" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
-  root="$(_agmsg_reach_root)"
+  _agmsg_reach_root; root="$_R"
   run="$root/run"
   config="$root/teams/$team/config.json"
   [ -f "$config" ] || return 0
-  local binding
-  binding="$(<"$config")" 2>/dev/null || return 0
+  IFS= read -r -d '' binding < "$config" 2>/dev/null || [ -n "$binding" ] || return 0
   # A team that does not sync with a server here, or one that was disconnected, has nothing to reach.
   # "Bound" means a real binding: an endpoint and a connect time as non-empty strings. An absent key,
   # null, {} or a half-written one has no server to reach.
@@ -107,11 +116,13 @@ agmsg_sync_reach_line() {
   case "$limit" in ''|*[!0-9]*) limit=900 ;; esac
   case "$now" in ''|*[!0-9]*) now="${EPOCHSECONDS:-}" ;; esac
   case "$now" in ''|*[!0-9]*) now="$(date +%s)" || return 0 ;; esac
-  stamp_iso="$(_agmsg_reach_json_string "$run/remote-sync.$team.cycles.json" last_success_at)" || stamp_iso=""
+  stamp_iso=""
+  _agmsg_reach_json_string "$run/remote-sync.$team.cycles.json" last_success_at && stamp_iso="$_R"
   if [ -z "$stamp_iso" ]; then
-    printf '%s\n' "This computer has not reached the agmsg server yet. Newer messages may be waiting there."
+    AGMSG_REACH_LINE="This computer has not reached the agmsg server yet. Newer messages may be waiting there."
   else
-    stamp_epoch="$(_agmsg_reach_epoch "$stamp_iso")" || return 0
+    _agmsg_reach_epoch "$stamp_iso" || return 0
+    stamp_epoch="$_R"
     case "$stamp_epoch" in ''|*[!0-9]*) return 0 ;; esac
     elapsed=$((now - stamp_epoch))
     [ "$elapsed" -ge 0 ] || return 0
@@ -120,16 +131,24 @@ agmsg_sync_reach_line() {
     elif [ "$elapsed" -lt 7200 ]; then ago="1 hour"
     elif [ "$elapsed" -lt 172800 ]; then ago="$((elapsed / 3600)) hours"
     else ago="$((elapsed / 86400)) days"; fi
-    clock="$(_agmsg_reach_local_clock "$stamp_epoch")" || clock="$stamp_iso"
-    printf '%s\n' "This computer has not reached the agmsg server since $clock ($ago ago). Newer messages may be waiting there."
+    _agmsg_reach_local_clock "$stamp_epoch" && clock="$_R" || clock="$stamp_iso"
+    AGMSG_REACH_LINE="This computer has not reached the agmsg server since $clock ($ago ago). Newer messages may be waiting there."
   fi
   # The supervisor's own last words, when it has some that name a cause: shown as it said them.
-  state="$(_agmsg_reach_json_string "$run/sync-supervisor/$team.json" state)" || state=""
-  reason="$(_agmsg_reach_json_string "$run/sync-supervisor/$team.json" reason)" || reason=""
+  state=""; reason=""
+  _agmsg_reach_json_string "$run/sync-supervisor/$team.json" state && state="$_R"
+  _agmsg_reach_json_string "$run/sync-supervisor/$team.json" reason && reason="$_R"
   case "$state" in ''|running|starting) ;; *)
     if [ -n "$reason" ]; then
-      case "$reason" in *[![:print:]]*|*'\'*) ;; *) printf '%s\n' "$reason" ;; esac
+      case "$reason" in *[![:print:]]*|*'\'*) ;; *) AGMSG_REACH_LINE="$AGMSG_REACH_LINE"$'\n'"$reason" ;; esac
     fi ;;
   esac
+  return 0
+}
+
+# agmsg_sync_reach_line <team> [now] -> prints the line(s) of agmsg_sync_reach_set, or nothing.
+agmsg_sync_reach_line() {
+  agmsg_sync_reach_set "$@"
+  [ -z "$AGMSG_REACH_LINE" ] || printf '%s\n' "$AGMSG_REACH_LINE"
   return 0
 }

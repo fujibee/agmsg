@@ -132,9 +132,12 @@ EOF
 # it must still parse as JSON and decode to the same words.
 hostile_reach() {
   cat > "$TEST_SKILL_DIR/scripts/lib/sync-reach.sh" <<'INNER'
+agmsg_sync_reach_set() {
+  AGMSG_REACH_LINE=$'first "quoted" C:\\cache\ttabbed\nsecond line'
+}
 agmsg_sync_reach_line() {
-  printf '%s\n' 'first "quoted" C:\cache	tabbed'
-  printf '%s\n' 'second line'
+  agmsg_sync_reach_set "$@"
+  printf '%s\n' "$AGMSG_REACH_LINE"
 }
 INNER
   cat > "$TEST_SKILL_DIR/scripts/sync-reach.sh" <<'INNER'

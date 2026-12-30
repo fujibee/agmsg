@@ -453,8 +453,9 @@ if [ "$EVENT" != "PostToolUse" ] && [ -r "$SCRIPT_DIR/lib/sync-reach.sh" ]; then
   [ -n "$_agmsg_rc_now" ] || _agmsg_rc_now="$(date +%s 2>/dev/null)"
   for _rteam in ${TEAM_LIST[@]+"${TEAM_LIST[@]}"}; do
     [ -n "$_rteam" ] || continue
-    _rline="$(agmsg_sync_reach_line "$_rteam" "$_agmsg_rc_now" 2>/dev/null)"
-    [ -z "$_rline" ] || REACH_TEXT+="agmsg: ${_rline}"$'\n'
+    agmsg_sync_reach_set "$_rteam" "$_agmsg_rc_now" 2>/dev/null
+    _rline="${AGMSG_REACH_LINE:-}"
+    [ -z "$_rline" ] || REACH_TEXT+="agmsg: ${_rline//$'\n'/$'\n'agmsg: }"$'\n'
   done
   [ "$_agmsg_rc_e" = 1 ] && set -e
 fi

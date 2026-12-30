@@ -102,7 +102,8 @@ stamp_at() {   # seconds ago
   local iso want got
   for iso in 2026-12-30T11:31:34.123Z 2024-02-29T23:59:59Z 2000-03-01T00:00:00Z 1999-12-31T23:59:59Z 2026-08-09T08:09:07Z; do
     want="$(date -u -d "${iso%%.*}" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%S' "${iso%%.*}" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "${iso%%.*}Z" +%s)"
-    got="$(_agmsg_reach_epoch "$iso")"
+    _agmsg_reach_epoch "$iso"
+    got="$_R"
     [ "$got" = "$want" ]
   done
   run _agmsg_reach_epoch "not a time"
