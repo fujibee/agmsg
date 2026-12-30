@@ -8644,15 +8644,17 @@ _remote_device_flow_show() {
   [ "${REMOTE_DEVICE_LINK_ONLY:-0}" = 1 ] || echo "Waiting for approval (up to $(( (expires + 59) / 60 )) minutes)..." >&2
 }
 
-# _remote_device_sent_form <body-file> -> listed (the team's id is in e2ee_team_ids), empty (the field is an empty
-# list) or absent (no field), as the request body says it.
+# _remote_device_sent_form <body-file> -> listed (the team's id is in e2ee_team_ids or, for a server that lists
+# one-team-kind, in own_key_team_ids), empty (that field is an empty list) or absent (no field), as the request
+# body says it. A body carries one of the two fields, never both.
 _remote_device_sent_form() {
-  local doc listed
+  local doc listed field=e2ee_team_ids
   doc="$(cat "$1" 2>/dev/null)"
+  case "$doc" in *'"own_key_team_ids"'*) field=own_key_team_ids ;; esac
   # No field for a team recorded as own can only be a server that does not list the flag: said as nofield,
   # so a saved request to such a server is still resumed.
-  case "$doc" in *'"e2ee_team_ids"'*) ;; *) if [ "$REMOTE_DEVICE_TEAM_KIND" = own ]; then printf nofield; else printf absent; fi; return 0 ;; esac
-  listed="$(_remote_device_field "$doc" '$.e2ee_team_ids[0]')"
+  case "$doc" in *"\"$field\""*) ;; *) if [ "$REMOTE_DEVICE_TEAM_KIND" = own ]; then printf nofield; else printf absent; fi; return 0 ;; esac
+  listed="$(_remote_device_field "$doc" "\$.$field[0]")"
   if [ -n "$listed" ] && [ "$listed" != null ]; then printf listed; else printf empty; fi
 }
 

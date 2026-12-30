@@ -2595,6 +2595,80 @@ _sent_form() { device_state | jq -r '.last_code_body | if has("e2ee_team_ids") t
   [ "$(_sent_form)" = listed ]
 }
 
+# --- the same on a server that lists one-team-kind: the kind travels in own_key_team_ids ------------
+
+ONE_KIND_NOW="device-approval,e2ee-team-flag,team-mode-header,one-team-kind"
+
+_kind_team_one() {   # <own|default|unrecorded>: _kind_team, then the server starts listing one-team-kind
+  _kind_team "$1"
+  curl -sS "$ENDPOINT/_test/features?value=$ONE_KIND_NOW" >/dev/null
+}
+
+# what a request body says about the team's kind on such a server: listed, empty, or absent (both fields)
+_sent_form_one() { device_state | jq -r '.last_code_body | if has("e2ee_team_ids") then "WRONG-e2ee_team_ids" elif has("own_key_team_ids") then (if (.own_key_team_ids | length) > 0 and .own_key_team_ids[0] == .team_ids[0] then "listed" else "empty" end) else "absent" end'; }
+
+@test "device reapprove, one-team-kind server: a team recorded as own names itself in own_key_team_ids" {
+  _kind_team_one own
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(_sent_form_one)" = listed ]
+}
+
+@test "device reapprove, one-team-kind server: a team recorded as default sends the empty list" {
+  _kind_team_one default
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(_sent_form_one)" = empty ]
+}
+
+@test "device reapprove, one-team-kind server: an older own-key team with no recorded kind sends no kind field at all, and is still approved" {
+  _kind_team_one unrecorded
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  has "$output" "approved again on"
+  [ "$(_sent_form_one)" = absent ]
+  [ "$(last_code_field '.team_ids | length')" = 1 ]
+}
+
+# The saved request keeps one word for the form it sent (its 10th line); the resume rule reads it.
+_saved_form() { awk 'NR==10' "$(ls "$TEST_SKILL_DIR"/run/remote-credentials/device-grant.* | head -1)"; }
+
+_saved_form_of() {   # <own|default|unrecorded> <word>: the request saved while it waits says that word
+  _kind_team_one "$1"
+  curl -sS "$ENDPOINT/_test/device-pending" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  [ "$(_saved_form)" = "$2" ]
+}
+
+@test "device reapprove, one-team-kind server: the saved request of an own team records listed (judged by own_key_team_ids)" {
+  _saved_form_of own listed
+}
+
+@test "device reapprove, one-team-kind server: the saved request of a default team records empty" {
+  _saved_form_of default empty
+}
+
+@test "device reapprove, one-team-kind server: the saved request of an unrecorded team records absent" {
+  _saved_form_of unrecorded absent
+}
+
+@test "device reapprove, one-team-kind server: a saved request in the wrong form (an own team that sent the empty list) is not polled; a new one is asked for with the id" {
+  _kind_team_one own
+  curl -sS "$ENDPOINT/_test/device-pending" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove --link-only testteam
+  [ "$status" -eq 0 ]
+  local rec
+  rec="$(ls "$TEST_SKILL_DIR"/run/remote-credentials/device-grant.* | head -1)"
+  [ "$(awk 'NR==10' "$rec")" = listed ]
+  awk 'NR==10{print "empty"; next} {print}' "$rec" > "$rec.wrong" && mv "$rec.wrong" "$rec"
+  curl -sS "$ENDPOINT/_test/device-approve" >/dev/null
+  AGMSG_TEST_REAPPROVE_NO_ENGINE=1 run bash "$SCRIPTS/remote.sh" reapprove testteam
+  [ "$status" -eq 0 ]
+  [ "$(device_state | jq -r '.codes')" = 3 ]
+  [ "$(_sent_form_one)" = listed ]
+}
+
 @test "device reapprove: on a server without the e2ee flag, a saved request for a team recorded as own is resumed, not asked for again" {
   start_mock MOCK_FEATURES=device-approval MOCK_DEVICE_ID_PER_APPROVAL=1
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam

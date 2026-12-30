@@ -80,6 +80,38 @@ test("anchor: the raw host id appears nowhere in the code body", async () => {
   assert.equal(JSON.stringify(r.body).includes(SEED), false);
 });
 
+test("team kind on the request: unrecorded says nothing, own names the id, default sends the empty list; with the feature own_key_team_ids, with the older flag e2ee_team_ids, with neither no field", async () => {
+  const dir = seededInstall();
+  const TEAM = "01a2a9b5-2230-7029-815d-68e70ff0ab09";
+  const base = { now: () => 1_800_000_000_000, teamIds: [TEAM] };
+  const one = ["device-key-proof", "one-team-kind"];
+  const flag = ["device-key-proof", "e2ee-team-flag"];
+  const both = ["device-key-proof", "e2ee-team-flag", "one-team-kind"];
+  // a server that lists one-team-kind: own_key_team_ids, never e2ee_team_ids
+  for (const features of [one, both]) {
+    const own = (await fullCodeBody(dir, CLOUD, { ...base, features, e2ee: true })).body;
+    const def = (await fullCodeBody(dir, CLOUD, { ...base, features })).body;
+    const unrecorded = (await fullCodeBody(dir, CLOUD, { ...base, features, e2eeUnset: true })).body;
+    assert.deepEqual(own.own_key_team_ids, [TEAM]);
+    assert.deepEqual(def.own_key_team_ids, [], "a team recorded as ordinary says the empty list");
+    assert.equal("own_key_team_ids" in unrecorded, false, "a team whose kind is not recorded says nothing: an empty list would say it is an ordinary team");
+    for (const b of [own, def, unrecorded]) assert.equal("e2ee_team_ids" in b, false);
+    assert.deepEqual(unrecorded.team_ids, [TEAM]);
+  }
+  // a server that lists only the older flag: e2ee_team_ids, and nothing for an unrecorded team
+  const oldOwn = (await fullCodeBody(dir, CLOUD, { ...base, features: flag, e2ee: true })).body;
+  const oldUnrecorded = (await fullCodeBody(dir, CLOUD, { ...base, features: flag, e2eeUnset: true })).body;
+  assert.deepEqual(oldOwn.e2ee_team_ids, [TEAM]);
+  assert.equal("e2ee_team_ids" in oldUnrecorded, false);
+  assert.equal("own_key_team_ids" in oldOwn, false);
+  // a server that lists neither: no field of either kind, whatever the team
+  for (const extra of [{ e2ee: true }, {}, { e2eeUnset: true }]) {
+    const none = (await fullCodeBody(dir, CLOUD, { ...base, features: ["device-key-proof"], ...extra })).body;
+    assert.equal("e2ee_team_ids" in none, false);
+    assert.equal("own_key_team_ids" in none, false);
+  }
+});
+
 test("e2ee: e2ee_team_ids names the team ids with --e2ee and is an empty list without it, only for a server that lists e2ee-team-flag; every other value and the key proof are the same", async () => {
   const dir = seededInstall();
   const TEAM = "01a2a9b5-2230-7029-815d-68e70ff0ab09";
