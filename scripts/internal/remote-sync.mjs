@@ -2377,7 +2377,21 @@ export function requestIdentity(url, init = {}) {
     // underlying socket, which needs a completed connection/handshake/tunnel first -- so a failure
     // before `finish` means the server never saw any of it, whatever the error's code says.
     let sentToWire = false;
+    // The stage a failure is reported at, named for the log and never carrying an address:
+    // connecting -> (proxy tunnel) -> TLS -> request sent -> answer begun. `tcpConnected` and
+    // `handshakeDone` come from the socket itself, not from guessing at timing.
+    let tcpConnected = false;
+    let handshakeDone = target.protocol !== "https:"; // no separate TLS stage for a plain http target
+    let answerBegun = false;
+    const stageReached = () => {
+      if (answerBegun) return "answer begun";
+      if (sentToWire) return "request sent";
+      if (proxy !== null && !tcpConnected) return "proxy tunnel";
+      if (tcpConnected && !handshakeDone) return "TLS";
+      return "connecting";
+    };
     const request = transport.request(destination, options, (response) => {
+      answerBegun = true;
       const encoding = response.headers["content-encoding"];
       if (encoding !== undefined && String(encoding).trim().toLowerCase() !== "identity") {
         response.destroy();
@@ -2413,15 +2427,23 @@ export function requestIdentity(url, init = {}) {
       });
     });
     request.once("finish", () => { sentToWire = true; });
+    request.once("socket", (socket) => {
+      if (proxy !== null) { tcpConnected = true; handshakeDone = true; return; } // the tunnel agent already finished TLS before handing us this socket
+      socket.once("connect", () => { tcpConnected = true; });
+      if (target.protocol === "https:") socket.once("secureConnect", () => { handshakeDone = true; });
+    });
     // Preserve fetch's public transport-error shape while retaining the native
-    // diagnosis in cause for sync status and TLS troubleshooting (#726/#744).
+    // diagnosis in cause for sync status and TLS troubleshooting (#726/#744). `stage` and
+    // `proxyStatus` are carried through so a retrying caller can tell a real refusal (the proxy
+    // answered, just not with 2xx) from a cut (no answer at all), and can log where this attempt
+    // got to without ever naming a host.
     request.once("error", (error) => rejectResponse(Object.assign(signal.aborted
       ? signal.reason : error?.code === "ERR_PROXY_TUNNEL"
-        ? Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${error.proxyStatus ? ` (proxy answered ${error.proxyStatus})` : ""}`, { cause: error }), { code: "ERR_PROXY_TUNNEL" })
-        : new TypeError("fetch failed", { cause: error }), { sentBeforeFailure: sentToWire })));
+        ? Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${error.proxyStatus ? ` (proxy answered ${error.proxyStatus})` : ""}`, { cause: error }), { code: "ERR_PROXY_TUNNEL", proxyStatus: error.proxyStatus })
+        : new TypeError("fetch failed", { cause: error }), { sentBeforeFailure: sentToWire, stage: stageReached() })));
     try { request.end(init.body); } catch (error) {
       request.destroy();
-      rejectResponse(Object.assign(error, { sentBeforeFailure: sentToWire }));
+      rejectResponse(Object.assign(error, { sentBeforeFailure: sentToWire, stage: stageReached() }));
     }
   });
 }
@@ -2505,25 +2527,52 @@ export function setRetryWaitsForTest(waitsMs) { retryWaitsMs = waitsMs; }
 function connectionLevelFailure(error) {
   if (error?.status !== undefined) return false;
   const code = causeOf(error).code ?? error?.code;
-  return code === "ECONNRESET" || code === "ERR_PROXY_TUNNEL" ||
-    code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "EPIPE";
+  // A proxy that ANSWERED -- 407, 403, any status the CONNECT line carried -- has refused the
+  // tunnel; that is a decision, not a cut, and repeating it asks the same question again for the
+  // same answer. Only a tunnel that ended with no answer at all (closed, timed out, malformed) is
+  // a cut.
+  if (code === "ERR_PROXY_TUNNEL") return error.proxyStatus === undefined;
+  return code === "ECONNRESET" || code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "EPIPE";
 }
 
-async function sendOnceRetrying(config, path, rawInit, authHeaders) {
+// `roundTripExpired()` alone reads stale once a round has stopped (`stopRoundTripDeadline` clears
+// the controller, not the flag, since production always starts a new round before its next
+// `send()`) -- this also requires a round to be live right now, so it never reads a finished
+// round's leftover state as the current one's.
+function roundInProgressAndExpired() { return roundTrip.controller !== null && roundTrip.expired; }
+
+// Waits out a retry delay, but never past the round's own bound (`send`/`inbox --bound`): if the
+// round trip deadline fires while this attempt is merely sleeping, the wait ends right there
+// instead of running the delay out and then failing on the next request anyway.
+function waitForRetry(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    const controller = roundTrip.controller;
+    if (!controller) return;
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+// `budget`: the total attempts this call may make, including the first. A read/write cut before
+// it reached the server may repeat on a fresh connection up to `budget` times; past the server
+// (`sentBeforeFailure`), only a write the caller marked `safeToRepeat` repeats at all. The stage
+// and try count of the LAST attempt ride on the thrown error (never an address) so a failure on
+// Muse says where it got to, not just that it failed.
+async function sendOnceRetrying(config, path, rawInit, authHeaders, budget = retryWaitsMs.length + 1) {
   const isWrite = (rawInit.method ?? "GET") !== "GET";
   let init = isWrite ? { ...rawInit, freshConnection: true } : rawInit;
-  for (let attempt = 0; ; attempt += 1) {
+  for (let attempt = 1; ; attempt += 1) {
     try {
       return await sendOnce(config, path, init, authHeaders);
     } catch (error) {
-      const outOfRetries = attempt >= retryWaitsMs.length;
-      // A read changes nothing, so it may always be repeated, sent or not. A write may be
-      // repeated before it was sent (nothing could have reached the server yet); after, only
-      // one the caller has marked safeToRepeat, because only then do we know a repeat is a no-op.
+      error.tries = attempt;
+      const outOfRetries = attempt >= budget || roundInProgressAndExpired();
       const repeatable = connectionLevelFailure(error) &&
         (!isWrite || !error.sentBeforeFailure || rawInit.safeToRepeat === true);
       if (outOfRetries || !repeatable) throw error;
-      await new Promise((resolve) => setTimeout(resolve, retryWaitsMs[attempt]));
+      await waitForRetry(retryWaitsMs[attempt - 1]);
+      if (roundInProgressAndExpired()) { error.tries = attempt; throw error; }
       init = { ...init, freshConnection: true };
     }
   }
@@ -2536,10 +2585,12 @@ async function send(config, path, init) {
   } catch (error) {
     if (error.status !== 401 || !authHeaders.Authorization) throw error;
     // One retry, never a loop: an expired token carries the nonce for the next
-    // one; any other 401 gets one fresh token, and a refusal there is a stop.
+    // one; any other 401 gets one fresh token, and a refusal there is a stop. That one retried
+    // attempt still goes through the same connection-cut handling (fresh connection, safeToRepeat)
+    // as any other -- but with a budget of 1, so a cut on it is not repeated again.
     const nonce = error.code === "token_expired" ? nonceFromRefusal(error.body) : null;
     const fresh = await bearerFor(config.server_url, { force: true, nonce });
-    return sendOnce(config, path, { ...init, freshConnection: true }, fresh);
+    return sendOnceRetrying(config, path, init, fresh, 1);
   }
 }
 

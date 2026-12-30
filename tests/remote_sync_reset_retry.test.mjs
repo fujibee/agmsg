@@ -10,7 +10,10 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import test from "node:test";
-import { request, setRetryWaitsForTest } from "../scripts/internal/remote-sync.mjs";
+import {
+  request, setRetryWaitsForTest,
+  startRoundTripDeadline, stopRoundTripDeadline, roundTripExpired,
+} from "../scripts/internal/remote-sync.mjs";
 
 delete process.env.AGMSG_SYNC_CONNECTION_DIR;
 delete process.env.SKILL_DIR;
@@ -166,4 +169,69 @@ test("a message push taken in by the server, then cut before its answer, is retr
   } finally {
     server.close();
   }
+});
+
+test("a retry wait never outlives the round's own bound", async () => {
+  setRetryWaitsForTest([3000, 3000]); // far longer than the 1s bound below -- the bound must cut it short
+  try {
+    await withServer(5, async (config) => {
+      startRoundTripDeadline(1);
+      try {
+        const startedAt = Date.now();
+        await assert.rejects(request(config, "/v1/messages"));
+        const elapsedMs = Date.now() - startedAt;
+        assert.ok(elapsedMs < 2000, `expected to return near the 1s bound, took ${elapsedMs}ms`);
+        assert.equal(roundTripExpired(), true);
+      } finally {
+        stopRoundTripDeadline();
+      }
+    });
+  } finally {
+    setRetryWaitsForTest([5, 5]);
+  }
+});
+
+test("a proxy that answers the tunnel (403) is a refusal, not a cut, and is never repeated", async () => {
+  let ended = 0;
+  const target = http.createServer(() => { ended += 1; });
+  await new Promise((r) => target.listen(0, "127.0.0.1", r));
+  const targetPort = target.address().port;
+
+  let connects = 0;
+  const proxy = net.createServer((client) => {
+    connects += 1;
+    client.on("data", (chunk) => {
+      if (!chunk.toString("latin1").startsWith("CONNECT")) return;
+      client.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+    });
+  });
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+  const proxyPort = proxy.address().port;
+
+  process.env.NODE_USE_ENV_PROXY = "1";
+  process.env.HTTPS_PROXY = `http://127.0.0.1:${proxyPort}`;
+  try {
+    const config = { server_url: `https://127.0.0.1:${targetPort}`, remote_team_id: "team-1", server_instance_id: "srv-1" };
+    await assert.rejects(request(config, "/v1/messages"), (error) => {
+      assert.equal(error.tries, 1, "a real refusal from the proxy is not retried");
+      return true;
+    });
+    assert.equal(connects, 1, "the proxy was asked once, not three times");
+    assert.equal(ended, 0, "the refusal never reached the real target at all");
+  } finally {
+    delete process.env.NODE_USE_ENV_PROXY;
+    delete process.env.HTTPS_PROXY;
+    proxy.close();
+    target.close();
+  }
+});
+
+test("the final error names the stage it reached and how many tries it took", async () => {
+  await withServer(5, async (config) => {
+    await assert.rejects(request(config, "/v1/messages"), (error) => {
+      assert.equal(error.stage, "request sent", "the server destroys the socket before answering, so the client never sees a response begin");
+      assert.equal(error.tries, 3, "first try plus two retries");
+      return true;
+    });
+  });
 });
