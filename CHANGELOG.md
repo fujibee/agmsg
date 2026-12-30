@@ -4,6 +4,23 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.2] - 2026-12-30
+
+### Fixed
+- install: a bare `npx agmsg`, the first command in the README, on agmsg.cc and in the guides, installs agmsg again on a machine where it is not installed. Since 1.6.0 it printed the usage, exited with status 2 and installed nothing. With an install already on the machine (the default one, one made with `--cmd`, or a damaged one) it prints the usage as before and changes nothing. The usage and the "not installed" lines now name `npx agmsg install` (#2525)
+- sync: a member refused for too many exact reads is sent again by itself once the held message is read (#2470)
+- sync: the engine lock no longer replaces a lock path that is gone; only the same unreadable file is removed (#2469)
+- Codex: a seat that holds no actas lock, or whose command line carries flags, is found and its own pane is proven (#2476, #2480)
+
+### Changed
+- ext-tool: before the first send to an ext-tool member, the skill text says to read the tool's usage notes with `ext-tool.sh usage`, and `team.sh` shows that exact command under the member's row. Nothing is refused, and `--json` is unchanged (#2526)
+
+### Documentation
+- README, docs and site text brought in line with 1.10.1 (#2473)
+
+### CI
+- macOS test shards run daily, on the release pull request and with the macos label (#2471)
+
 ## [1.10.1] - 2026-12-29
 
 ### Fixed
@@ -32,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - sync: a legacy message that cannot be sent no longer stops later pushes for its team from the second cycle on (#2399)
 - sync: when jq is missing, `remote.sh pull` refuses up front and names jq with the install line, and `connect` and `sync start` say the engine cannot sync without it (#2400)
 
+[1.10.2]: https://github.com/fujibee/agmsg/compare/v1.10.1...v1.10.2
 [1.10.1]: https://github.com/fujibee/agmsg/compare/v1.10.0...v1.10.1
 [1.10.0]: https://github.com/fujibee/agmsg/compare/v1.9.6...v1.10.0
 
