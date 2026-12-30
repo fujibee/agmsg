@@ -4697,6 +4697,90 @@ test("cycle: a bound that runs out in the read-state round after the end of the 
   assert.equal(readStateRounds, 2, "the read-state round runs again on the next round");
 });
 
+// A driver call refused at the round trip's own deadline starts nothing and holds nothing. The
+// timer has not fired yet when the clock check runs (the event loop was busy), so the round trip
+// is not marked expired: the refusal itself carries the mark.
+const refusalAtOwnDeadline = async (callerDeadline) => {
+  startRoundTripDeadline(0.03);
+  const until = Date.now() + 60;
+  while (Date.now() < until) { /* hold the event loop so the round trip's timer cannot run */ }
+  const previous = process.env.AGMSG_SYNC_DRIVER;
+  process.env.AGMSG_SYNC_DRIVER = "/nonexistent/never-started";
+  try {
+    return await driver("read-apply", { ...config }, [], [], {
+      eventCall: async () => {}, ...(callerDeadline === undefined ? {} : { deadlineAt: callerDeadline }),
+    }).then(() => null, (error) => error);
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_DRIVER; else process.env.AGMSG_SYNC_DRIVER = previous;
+    resetExpiredBound();
+  }
+};
+
+test("driver: a call refused at the round trip's own deadline is storage-busy and carries the bound's mark", async () => {
+  const error = await refusalAtOwnDeadline();
+  assert.equal(error?.code, "storage-busy");
+  assert.match(error.message, /did not come free before this command's deadline; nothing was started/u);
+  assert.equal(error.roundTripBoundRefusal, true);
+});
+
+test("driver: the same refusal at a deadline a caller passed in carries no mark", async () => {
+  const error = await refusalAtOwnDeadline(Date.now() - 1);
+  assert.equal(error?.code, "storage-busy");
+  assert.equal(error.roundTripBoundRefusal, undefined);
+});
+
+test("cycle: the read answer's pages are cut by the bound after page 1 -- the round ends well, the rest is owed to the next round", async () => {
+  const events = [];
+  let pagesApplied = 0;
+  const pages = 3;
+  const refusal = Object.assign(new Error("storage sync read-apply for team 't': the store did not come free before this command's deadline; nothing was started"),
+    { code: "storage-busy", retryable: true, roundTripBoundRefusal: true });
+  startRoundTripDeadline(5);
+  try {
+    const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({
+        extra: { ...idleDrivers(), eventCall: async (name, data) => { events.push([name, data]); },
+          readStateCycleCall: async () => { pagesApplied += 1; throw refusal; } },
+      }));
+    assert.ok(result, "the round ended with its result, not an error");
+    assert.equal(result.readStateOwed, true);
+    assert.deepEqual(events.filter(([name]) => name === "read-state.incomplete").map(([, data]) => data.reason), ["round-trip-bound"]);
+    assert.equal(events.filter(([name]) => name === "fatal").length, 0);
+  } finally {
+    resetExpiredBound();
+  }
+  // The next round, with time left, applies what is left.
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { pagesApplied += pages; } } }));
+  assert.equal(pagesApplied, 1 + pages);
+});
+
+test("cycle: a storage-busy refusal without the bound's mark (a store really held, or a caller's own deadline) still fails the round", async () => {
+  const held = Object.assign(new Error("storage sync read-apply for team 't': store is busy -- the store did not come free before this command's deadline"),
+    { code: "storage-busy", retryable: true });
+  startRoundTripDeadline(5);
+  try {
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { throw held; } } })),
+    (error) => error === held);
+  } finally {
+    resetExpiredBound();
+  }
+});
+
+test("cycle: a marked refusal outside the read-state step (prepare) still fails the round", async () => {
+  const refusal = Object.assign(new Error("storage sync prepare for team 't': the store did not come free before this command's deadline; nothing was started"),
+    { code: "storage-busy", retryable: true, roundTripBoundRefusal: true });
+  startRoundTripDeadline(5);
+  try {
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({ extra: { ...idleDrivers(), driverCall: async () => { throw refusal; } } })),
+    (error) => error === refusal);
+  } finally {
+    resetExpiredBound();
+  }
+});
+
 test("cycle: the first prepare cannot arm (no paths to fingerprint before it yet) and hands its reported paths on", async () => {
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: null },
     idleCycleBaseDeps({ extra: idleDrivers() }));
