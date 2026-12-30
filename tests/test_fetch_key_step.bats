@@ -175,3 +175,19 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   done
   [ "$alive" -eq 0 ]
 }
+
+@test "fetch round: a key step that ends early takes its limit sleeper down with it, success and failure alike" {
+  export FETCH_RCS="18 0" KEY_RC=10 KEY_LIMIT=24
+  round 10
+  [ "$rc" -eq 0 ]
+  local i=0
+  while [ "$(ps -eo command | grep -c "[s]leep 24$")" -ne 0 ] && [ "$i" -lt 8 ]; do sleep 0.25; i=$((i + 1)); done
+  [ "$(ps -eo command | grep -c "[s]leep 24$")" -eq 0 ]
+  export FETCH_RCS="18" KEY_RC=16 KEY_LINE="refused"
+  : > "$CALLS"
+  round 10
+  i=0
+  while [ "$(ps -eo command | grep -c "[s]leep 24$")" -ne 0 ] && [ "$i" -lt 8 ]; do sleep 0.25; i=$((i + 1)); done
+  [ "$(ps -eo command | grep -c "[s]leep 24$")" -eq 0 ]
+}
+

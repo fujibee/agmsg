@@ -50,9 +50,9 @@ _agmsg_run_key_step() {
   local remote="$1" team="$2" limit="$3"
   bash -c '
     bash "$1" escrow-sync "$2" --fetch & step=$!
-    ( sleep "$3"; kill -KILL 0 ) & dog=$!
+    ( trap '"'"'kill "$nap" 2>/dev/null; exit 0'"'"' TERM; sleep "$3" & nap=$!; wait "$nap"; kill -KILL 0 ) & dog=$!
     wait "$step"; rc=$?
-    kill "$dog" 2>/dev/null
+    kill "$dog" 2>/dev/null; wait "$dog" 2>/dev/null
     exit "$rc"
   ' _ "$remote" "$team" "$limit"
 }
