@@ -7632,7 +7632,13 @@ async function escrowEpochBodyV2(args, team, epoch, { probe = false } = {}) {
   const binding = { server_url: origin.origin, remote_team_id: stored.remote_team_id,
     server_instance_id: stored.server_instance_id };
   const account = await readAccountKey(binding, undefined, { splitHost: origin.split });
-  if (account === null) return null;
+  if (account === null) {
+    // On a server that takes one kind of team only, a body that carries a readable key is never sent.
+    if (process.env.AGMSG_ONE_KIND_NO_V1 === "1") {
+      throw new Error("your account has no key on this server, so no key of this team was sent");
+    }
+    return null;
+  }
   if (probe) return "v2";
   const devices = await readTeamDevices(binding);
   const chain = await localSnapshotChain(team);

@@ -255,14 +255,19 @@ LISTING_ESCROW_FEATURES="device-approval,key-escrow,e2ee-team-flag,team-mode-hea
 
 # listing_server_with_account_key: a one-kind server whose account has a key (version 3) and one live device.
 listing_server_with_account_key() {
-  local ids
   start_mock MOCK_FEATURES="$LISTING_ESCROW_FEATURES"
+  set_account_key "${1:-}"
+}
+
+# set_account_key [read_mode]: the running server's account has a key (version 3) and one live device
+set_account_key() {
+  local ids read_mode="${1:-}"
   ids="$(node --input-type=module -e '
     import { jsGenerateIdentity } from "'"$SCRIPTS"'/internal/age-lib.mjs";
     const a = await jsGenerateIdentity(), d = await jsGenerateIdentity(), n = await jsGenerateIdentity();
     console.log([a.identity, a.recipient, d.identity, d.recipient, n.recipient].join(" "));')"
   set -- $ids
-  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$2\",\"version\":3,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$4\",\"state\":\"ok\"}],\"change_after\":0,\"devices_next\":[]}" >/dev/null
+  curl -sS -X POST "$ENDPOINT/_test/account-set" -d "{\"account_pub\":\"$2\",\"version\":3,\"devices\":[{\"device_id\":\"dev_one\",\"recipient\":\"$4\",\"state\":\"ok\"}],\"change_after\":0,\"devices_next\":[],\"read\":\"$read_mode\"}" >/dev/null
 }
 
 account_posts() { curl -sS "$ENDPOINT/_test/account-posts"; }
@@ -389,6 +394,32 @@ mode_question_fails() {
   [ "$(requests_made | grep -c '^POST /v1/connect')" -eq 0 ]
 }
 
+@test "one kind: no body with a readable key is ever sent: the account key cannot be read, so the epoch is not sent" {
+  skip_if_no_age
+  three_epoch_team
+  listing_server_with_account_key absent
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  stop_engine testteam
+  [ "$(requests_made | grep -c '^POST /v1/keys/epochs')" -eq 0 ]
+  [ "$(account_posts | jq '.posts | length')" -eq 0 ]
+  lacks "$output" "AGE-SECRET-KEY"
+}
+
+@test "one kind: a team that is already connected and misses an old epoch key is not stopped: the epoch check is for a new connect only" {
+  skip_if_no_age
+  three_epoch_team
+  start_mock MOCK_FEATURES="$NOT_LISTING_FEATURES"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  drop_epoch_key 2
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  lacks "$output" "does not hold every key"
+  stop_engine testteam
+  # and it is still connected: the binding is there
+  [ -n "$(jq -r '.remote_binding.endpoint // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")" ]
+}
+
 @test "one kind: a team the server keeps under its own key goes today's route and no epoch is sent" {
   skip_if_no_age
   three_epoch_team
@@ -408,6 +439,7 @@ mode_question_fails() {
   start_mock MOCK_FEATURES="$ONE_KIND_FEATURES,device-key-proof" \
     MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_FIRST=1 MOCK_RATE_LIMIT_RETRY_AFTER=1
   own_key_team
+  set_account_key
   local tid bodies
   tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam

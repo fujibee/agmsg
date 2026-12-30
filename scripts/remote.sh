@@ -5539,6 +5539,8 @@ cmd_connect() {
       REMOTE_DEVICE_E2EE=0
       escrow=1
       _REMOTE_ONE_KIND_FROM_FIRST_EPOCH=1
+      # From here no body that carries a readable key goes to this server: the body builder stops instead.
+      export AGMSG_ONE_KIND_NO_V1=1
     fi
   fi
   if [ "$escrow" -eq 1 ] && [ "$device_approved" -eq 1 ]; then
