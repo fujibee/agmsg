@@ -8947,6 +8947,15 @@ _remote_device_adopt() {
     return 0
   fi
   case "$state" in
+    \{*)
+      if [ "$(_remote_device_field "$state" '$.unchanged')" = 1 ]; then
+        local refusal_message
+        refusal_message="$(_remote_device_field "$state" '$.message')"
+        printf 'agmsg: %s\n' "$refusal_message" >&2
+        return 1
+      fi ;;
+  esac
+  case "$state" in
     '') echo "agmsg: the approved device could not be stored; run the command again" >&2 ;;
     *) echo "agmsg: $(_remote_credential_say "$state" "$team" "$origin" || echo "the server refused the new credential ($state)")" >&2 ;;
   esac

@@ -143,6 +143,14 @@ DEVICE_UNIQUE_NAMES = os.environ.get("MOCK_DEVICE_UNIQUE_NAMES") == "1"
 DEVICE_MINTED = set()
 DEVICE_TOKEN_TEAM_ID = os.environ.get("MOCK_DEVICE_TOKEN_TEAM_ID", "")
 DEVICE_TOKEN_TEAM_NAME = os.environ.get("MOCK_DEVICE_TOKEN_TEAM_NAME", "")
+# Optional two-account fixture. Approval reads the account from this file;
+# existing devices/tokens remain valid, but cannot access another account's teams.
+APPROVAL_ORG_FILE = os.environ.get("MOCK_APPROVAL_ORG_FILE", "")
+ORG_DEVICES = {}
+TOKEN_ORGS = {}
+TEAM_ORGS = {}
+if APPROVAL_ORG_FILE:
+    TEAM_ORGS[os.environ.get("MOCK_PULL_TEAM_ID", "018f3f7e-2222-7000-8000-000000000002")] = "org-2"
 # A status every request under a capability prefix (/t/<secret>/...) answers with:
 # the data side refusing an address, while the routes on the origin keep working.
 DATA_STATUS = os.environ.get("MOCK_DATA_STATUS", "")
@@ -668,6 +676,14 @@ class Handler(BaseHTTPRequestHandler):
         if token not in AUTHZ["tokens"] or AUTHZ["tokens"][token] < time.time():
             self._send_json(401, {"error": {"code": "unauthenticated", "message": "unauthenticated"}})
             return True
+        if APPROVAL_ORG_FILE:
+            team = self.headers.get("Agmsg-Team-ID", "")
+            parts = self.path.split("?", 1)[0].split("/")
+            if not team and len(parts) >= 4 and parts[1:3] == ["v1", "teams"]:
+                team = parts[3]
+            if team and TEAM_ORGS.get(team) != TOKEN_ORGS.get(token) and self.path != "/v1/connect":
+                self._send_json(404, {"error": {"code": "not_found", "message": "team not found"}})
+                return True
         return False
 
     def do_GET(self):
@@ -675,6 +691,12 @@ class Handler(BaseHTTPRequestHandler):
             REQUEST_LOG.append("GET " + self.path.split("?", 1)[0])
         if self.path == "/_test/requests":
             self._send_json(200, {"requests": REQUEST_LOG})
+            return
+        if self.path == "/_test/account-state":
+            self._send_json(200, {"devices": [
+                {"device_id": device_id, "org_id": row["org_id"]}
+                for device_id, row in ORG_DEVICES.items()
+            ], "teams": TEAM_ORGS})
             return
         sync_shared_device()
         self._strip_capability_prefix()
@@ -1433,6 +1455,14 @@ class Handler(BaseHTTPRequestHandler):
                 DEVICE_MINTED.add(name)
             last = DEVICE_STATE.get("last_code_body") or {}
             grant_add = "device_id" in last
+            if APPROVAL_ORG_FILE:
+                with open(APPROVAL_ORG_FILE, encoding="utf-8") as org_file:
+                    org = org_file.read().strip()
+                requested = last.get("team_ids") or []
+                if any(team in TEAM_ORGS and TEAM_ORGS[team] != org for team in requested) or (
+                        grant_add and ORG_DEVICES.get(last["device_id"], {}).get("org_id") != org):
+                    self._send_json(400, {"error": "access_denied"})
+                    return
             AUTHZ["approved"] = True
             if not grant_add and os.environ.get("MOCK_DEVICE_ID_PER_APPROVAL"):
                 AUTHZ["approvals"] = AUTHZ.get("approvals", 0) + 1
@@ -1452,6 +1482,9 @@ class Handler(BaseHTTPRequestHandler):
             nonce = "mocknonce" + secrets.token_hex(16)
             AUTHZ["nonces"][nonce] = time.time() + 60
             answer = {"device_id": AUTHZ["device_id"], "nonce": nonce}
+            if APPROVAL_ORG_FILE:
+                ORG_DEVICES[AUTHZ["device_id"]] = {"org_id": org, "sign_key": AUTHZ["sign_key"]}
+                answer["org_id"] = org
             if os.environ.get("MOCK_DEVICE_TEAM_IDS"):
                 # What the reference server names: the team the owner chose.
                 answer["team_ids"] = [t for t in os.environ["MOCK_DEVICE_TEAM_IDS"].split(",") if t]
@@ -1504,10 +1537,11 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("device_id") in REVOKED_DEVICES:
                 self._send_json(401, {"error": "device_revoked"})
                 return
+            org_device = ORG_DEVICES.get(body.get("device_id")) if APPROVAL_ORG_FILE else None
             if (not AUTHZ["approved"]
-                    or (body.get("device_id") != AUTHZ["device_id"] and body.get("device_id") not in RESUME_FABRICATED_DEVICE_IDS)
+                    or (not org_device and body.get("device_id") != AUTHZ["device_id"] and body.get("device_id") not in RESUME_FABRICATED_DEVICE_IDS)
                     or expiry < time.time()
-                    or not ed25519_verify(AUTHZ["sign_key"], message, body.get("sig", ""))):
+                    or not ed25519_verify(org_device["sign_key"] if org_device else AUTHZ["sign_key"], message, body.get("sig", ""))):
                 AUTHZ["bad_signatures"] += 1
                 self._send_json(401, {"error": "unauthenticated"})
                 return
@@ -1519,6 +1553,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             token = "mocktok" + secrets.token_hex(20)
             AUTHZ["tokens"][token] = time.time() + 900
+            if org_device:
+                TOKEN_ORGS[token] = org_device["org_id"]
             AUTHZ["issued"] += 1
             self._send_json(200, {"access_token": token, "expires_in": 900,
                                   "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 900))})
@@ -1603,6 +1639,12 @@ class Handler(BaseHTTPRequestHandler):
             # Defaults to this server's own address: a resume answer always names a data
             # origin, same-origin or not, same as the real server would (section 6).
             data_origin = os.environ.get("MOCK_RESUME_DATA_ORIGIN", "") or audience
+            if APPROVAL_ORG_FILE:
+                self._send_json(200, {"devices": [
+                    {"device_id": device_id, "org_id": row["org_id"], "data_origin": data_origin}
+                    for device_id, row in ORG_DEVICES.items() if row["sign_key"] == sign_key
+                ]})
+                return
             device = {"device_id": AUTHZ["device_id"], "org_id": os.environ.get("MOCK_RESUME_ORG_ID", "org-1"),
                       "data_origin": data_origin}
             self._send_json(200, {"devices": [device]})
@@ -1802,6 +1844,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "invalid-request"}})
                 return
             team_id = data.get("team_id", "")
+            if APPROVAL_ORG_FILE:
+                token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                org = TOKEN_ORGS.get(token)
+                if not org or (team_id in TEAM_ORGS and TEAM_ORGS[team_id] != org):
+                    self._send_json(404, {"error": {"code": "not_found", "message": "team not found"}})
+                    return
+                TEAM_ORGS[team_id] = org
             # What a device scoped to a widened grant list must send: the header naming the team.
             # Agmsg-Team-Mode rides with it here, not read elsewhere in this file: the claim is
             # whichever request first names the team, and for a brand-new team that is this one.

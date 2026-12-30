@@ -49,7 +49,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
-  rmSync, statSync, writeFileSync,
+  readdirSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -441,7 +441,7 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}) {
       // A refusal of the device itself (revoked, replaced, expired) can come here,
       // before the exchange: record it the same way so status names it.
       const f = failure(res, "bad_response");
-      if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+      if (!opts.readOnly && f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
       return f;
     }
     nonce = res.json.nonce;
@@ -450,15 +450,17 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}) {
   const res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
   if (res.status !== 200 || typeof res.json?.access_token !== "string") {
     const f = failure(res, "bad_response");
-    if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
+    if (!opts.readOnly && f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
     return f;
   }
   const parsed = typeof res.json.expires_at === "string" ? Date.parse(res.json.expires_at) : NaN;
   const expiresAt = Number.isFinite(parsed) ? parsed : now() + (Number(res.json.expires_in) || 0) * 1000;
-  writeAtomic(p.tokenFor(audience), JSON.stringify({
-    device_id: deviceId, access_token: res.json.access_token, expires_at: expiresAt,
-  }));
-  recordRefusal(p, audience, "ok");
+  if (!opts.readOnly) {
+    writeAtomic(p.tokenFor(audience), JSON.stringify({
+      device_id: deviceId, access_token: res.json.access_token, expires_at: expiresAt,
+    }));
+    recordRefusal(p, audience, "ok");
+  }
   return { status: "ok", expires_at: expiresAt, file: p.tokenFor(audience) };
 }
 
@@ -494,6 +496,10 @@ export async function tokenFor(endpoint, installDir, opts = {}) {
 export async function adopt(endpoint, installDir, deviceId, nonce, opts = {}) {
   const audience = audienceOf(endpoint);
   const p = paths(installDir);
+  let refusal;
+  try { refusal = await checkAccountAdoption(endpoint, installDir, deviceId, opts); }
+  catch { return accountCheckUnavailable(); }
+  if (refusal) return refusal;
   ensureDevice(installDir, audience);
   // A refusal recorded at this server belonged to the credential the approval just replaced: a
   // wait the server asked of it (rate_limited) must not stop the first token of the new one.
@@ -502,6 +508,89 @@ export async function adopt(endpoint, installDir, deviceId, nonce, opts = {}) {
     if (meta.last_refusal) delete meta.last_refusal[audience];
   });
   return tokenFor(endpoint, installDir, { ...opts, nonce, force: true });
+}
+
+export const ACCOUNT_MISMATCH_MESSAGE = "This computer is connected to another agmsg cloud account. Nothing was changed.\n"
+  + "To keep that account, approve again with the sign-in you used before.\n"
+  + "To move this computer to the new account, run: agmsg-cloud logout (its teams stop syncing; nothing on this computer is deleted). Then run agmsg-cloud again.";
+
+function accountCheckUnavailable() {
+  return { status: "account_check_unavailable", unchanged: true,
+    message: "Could not check this approval just now. Nothing was changed. Run the same command again." };
+}
+
+// An install has one device per audience, not one per team. Compare the server's
+// live key-set rows before replacing any audience's credential. API and sync
+// origins belong to one service, including an older logout that forgot only API.
+async function checkAccountAdoption(endpoint, installDir, candidateId, opts, knownRows = null) {
+  const origin = audienceOf(endpoint), p = paths(installDir);
+  const meta = readMeta(p), held = meta.devices ?? {};
+  if (!Object.values(held).some(Boolean)) return null;
+  const normalize = (value) => {
+    try { return typeof value === "string" && value ? audienceOf(value) : null; } catch { return null; }
+  };
+  const bindings = [];
+  let names;
+  try { names = readdirSync(join(installDir, "teams")); }
+  catch (error) { if (error.code === "ENOENT") return null; return accountCheckUnavailable(); }
+  for (const name of names) {
+    let config;
+    try { config = JSON.parse(readFileSync(join(installDir, "teams", name, "config.json"), "utf8")); }
+    catch (error) { if (error.code === "ENOENT") continue; return accountCheckUnavailable(); }
+    const binding = config?.remote_binding;
+    if (!binding || binding.disconnected_at) continue;
+    const data = normalize(binding.endpoint);
+    const api = normalize(binding.device_endpoint) ?? data;
+    if (api && data) bindings.push({ api, data });
+  }
+  if (!bindings.some(({ api, data }) => held[api] || held[data])) return null;
+  const pairs = Object.entries(meta.data_plane ?? {})
+    .map(([api, data]) => [normalize(api), normalize(data)]).filter(([api, data]) => api && data);
+  const api = bindings.find((b) => b.data === origin)?.api
+    ?? pairs.find(([, data]) => data === origin)?.[0] ?? origin;
+  const fetchImpl = opts.fetch ?? globalThis.fetch;
+  let answer = knownRows ? { status: "ok", devices: knownRows } : null;
+  if (!answer) {
+    const features = await serverFeatures(api, fetchImpl);
+    if (!Array.isArray(features)) return accountCheckUnavailable();
+    // The OSS server has no org-resume contract; its adoption stays as it was.
+    if (!features.includes("device-resume")) return null;
+    try { answer = await resumeDevices(api, installDir, { ...opts, readOnly: true }); }
+    catch { return accountCheckUnavailable(); }
+  }
+  if (answer.status === "not_found") answer = { status: "ok", devices: [] };
+  if (answer.status !== "ok") return accountCheckUnavailable();
+  const candidate = answer.devices.find((row) => row.device_id === candidateId);
+  const service = new Set([origin, api]);
+  const candidateData = normalize(candidate?.data_origin);
+  if (candidateData) service.add(candidateData);
+  // Close the service's known API/data links. This does not join unrelated servers.
+  let changed;
+  do {
+    changed = false;
+    for (const [a, d] of [...pairs, ...bindings.map((b) => [b.api, b.data])]) {
+      if (!service.has(a) && !service.has(d)) continue;
+      if (!service.has(a) || !service.has(d)) changed = true;
+      service.add(a); service.add(d);
+    }
+  } while (changed);
+  if (!bindings.some((b) => service.has(b.api) && (held[b.api] || held[b.data]))) return null;
+  const oldIds = new Set([...service].map((address) => held[address]).filter(Boolean));
+  const liveOld = answer.devices.filter((row) => oldIds.has(row.device_id));
+  // Resume lists this key set only. Absence could also mean a changed key file,
+  // so confirm each absent old device's explicit retirement without caching a
+  // token or refusal. A live device or an unclear answer cannot be overwritten.
+  for (const id of oldIds) {
+    if (liveOld.some((row) => row.device_id === id)) continue;
+    const checked = await exchangeToken(api, installDir, id, { ...opts, nonce: null, readOnly: true });
+    if (!["device_revoked", "device_expired", "device_replaced"].includes(checked.status)) return accountCheckUnavailable();
+  }
+  if (!liveOld.length) return null;
+  if (!candidate) return accountCheckUnavailable();
+  if (liveOld.some((row) => row.org_id !== candidate.org_id)) {
+    return { status: "account_mismatch", unchanged: true, message: ACCOUNT_MISMATCH_MESSAGE };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -525,7 +614,9 @@ async function resumeDevices(endpoint, installDir, opts = {}) {
   const p = paths(installDir);
   if (!haveSignKey(p)) return { status: "not_found" };
   const audience = audienceOf(endpoint);
-  const device = ensureDevice(installDir);
+  const device = opts.readOnly
+    ? { sign_pub: signPublicB64url(p), recipient: ageRecipient(p) }
+    : ensureDevice(installDir);
   const signPub = device.sign_pub;
   const devicePub = device.recipient;
   // The nonce route takes only sign_key (strict schema server-side); device_pubkey is
@@ -623,6 +714,10 @@ export async function resume(endpoint, installDir, hint = {}, opts = {}) {
   if (picked.status !== "ok") return picked;
   let last = { status: "not_found" };
   for (const device of picked.candidates) {
+    let refusal;
+    try { refusal = await checkAccountAdoption(endpoint, installDir, device.device_id, opts, found.devices); }
+    catch { return accountCheckUnavailable(); }
+    if (refusal) return refusal;
     last = await exchangeToken(audience, installDir, device.device_id, { ...opts, nonce: null, force: true });
     if (last.status === "ok") {
       updateMeta(p, (meta) => { meta.devices = { ...meta.devices, [audience]: device.device_id }; });
@@ -897,7 +992,7 @@ async function serverFeatures(origin, fetchImpl) {
     }
     if (res.status !== 200) return null;
     const json = await res.json();
-    return Array.isArray(json?.features) ? json.features.filter((f) => typeof f === "string") : null;
+    return Array.isArray(json?.features) ? json.features.filter((f) => typeof f === "string") : [];
   } catch { return null; } finally { clearTimeout(timer); }
 }
 
@@ -1075,6 +1170,7 @@ async function main(argv) {
   } else if (command === "adopt") {
     const r = await adopt(rest[0], need(), rest[1], rest[2]);
     if (r.status === "ok") process.exit(0);
+    if (r.unchanged === true) { out(r); process.exit(1); }
     process.stdout.write(`${r.status}\n`);
     process.exit(1);
   } else if (command === "sign-grant") {
