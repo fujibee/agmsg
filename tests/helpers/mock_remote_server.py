@@ -35,6 +35,11 @@ CONNECT_TEAM_NAME = os.environ.get("MOCK_CONNECT_TEAM_NAME", "")
 # hermetic -- the alternative, pointing the client at a port nobody is listening
 # on, depends on a port being free, which no test owns.
 CONNECT_STATUS = os.environ.get("MOCK_CONNECT_STATUS", "")
+# Paired with CONNECT_STATUS: the server's own sentence, for a test of the
+# client's "show the server's sentence, not just the status" behavior. Empty
+# keeps the bare {"error":{"code":"forced-by-fixture"}} body as before.
+CONNECT_MESSAGE = os.environ.get("MOCK_CONNECT_MESSAGE", "")
+CONNECT_CODE = os.environ.get("MOCK_CONNECT_CODE", "forced-by-fixture")
 
 # What the server DECLARES this team uses, as distinct from CONNECT_CIPHERS
 # above, which is what it would accept. Empty means "no machine has declared
@@ -1440,7 +1445,10 @@ class Handler(BaseHTTPRequestHandler):
         # prefix and would miss a check placed inside a `self.path == "/v1/..."`
         # branch. Only a test that needs the client's non-200 branch sets this.
         if CONNECT_STATUS and self.path.endswith("/v1/connect"):
-            self._send_json(int(CONNECT_STATUS), {"error": {"code": "forced-by-fixture"}})
+            error = {"code": CONNECT_CODE}
+            if CONNECT_MESSAGE:
+                error["message"] = CONNECT_MESSAGE
+            self._send_json(int(CONNECT_STATUS), {"error": error})
             return
 
         if self.path == "/v1/device/code":

@@ -278,6 +278,29 @@ write_rate_limit() {
     > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
 }
 
+# Not a refusal either: the engine records this beside a SUCCESSFUL cycle
+# (runLoop writes it after recordCycleCall, not through isRefusal), so queued
+# messages still go out, pulling and read-state still ran this round.
+write_storage_full() {
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.example.test\",\"detail\":\"${1-The team holds 100 of 100 messages.}\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+}
+
+@test "status: over_capacity says storage is full with the server's own sentence, not that the server refused" {
+  write_storage_full
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'storage is full: The team holds 100 of 100 messages. — queued messages go out when space frees'
+  refute grep -q 'refused: the server answered 413' <<<"$output"
+}
+
+@test "status: over_capacity with no detail still says storage is full" {
+  write_storage_full ""
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'storage is full — queued messages go out when space frees'
+}
+
 @test "status: a 429 says rate limited and when the engine asks again, not that the server refused" {
   write_rate_limit
   run bash "$SCRIPTS/remote.sh" status testteam

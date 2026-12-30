@@ -7415,6 +7415,94 @@ test("push stops at one message rather than splitting forever, and names it", as
   assert.equal(oversized[1].detail, "payload_too_large");
 });
 
+test("over_capacity: one push request, nothing split, nothing marked unsendable, and the round still succeeds", async () => {
+  const candidates = [bulkyCandidate(0, 64), bulkyCandidate(1, 64), bulkyCandidate(2, 64)];
+  const events = [];
+  let postAttempts = 0;
+  const harness = pushHarness(candidates, (messages) => {
+    postAttempts += 1;
+    assert.equal(messages.length, 3, "a storage refusal must not be read as a size refusal and split");
+    const error = new Error("HTTP 413 over_capacity");
+    error.status = 413;
+    error.body = { protocol_version: 1, server_instance_id: config.server_instance_id,
+      team_id: config.remote_team_id,
+      error: { code: "over_capacity", message: "The team holds 100 of 100 messages." } };
+    throw error;
+  });
+  harness.eventCall = async (name, payload) => { events.push([name, payload]); };
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000 }, harness);
+  assert.equal(postAttempts, 1, "exactly one push request this round, no halving");
+  assert.ok(events.find(([name]) => name === "push.storage-full"),
+    "a storage-full event is recorded");
+  assert.ok(!events.find(([name]) => name === "push.oversized"),
+    "a full account must not be read as a single oversized message");
+  assert.ok(!events.find(([name]) => name === "push.split"),
+    "a full account must not be split like a size refusal");
+  const refused = events.find(([name]) => name === "push.refused");
+  assert.ok(refused, "the refusal is recorded");
+  assert.equal(refused[1].reason, "over_capacity");
+  assert.equal(refused[1].detail, "The team holds 100 of 100 messages.");
+  // The round itself did not fail: pulling and read-state still ran.
+  assert.equal(result.hadActivity, false, "nothing was actually pushed or pulled this round");
+});
+
+test("over_capacity: once space frees, the same queued messages go out next round, each exactly once", async () => {
+  const candidates = [bulkyCandidate(0, 64), bulkyCandidate(1, 64), bulkyCandidate(2, 64)];
+  const seqCounter = { value: 0 };
+  let round = 0;
+  const seenEachRound = [];
+  const harness = pushHarness(candidates, (messages) => {
+    round += 1;
+    seenEachRound.push(messages.map((m) => m.id));
+    if (round === 1) {
+      const error = new Error("HTTP 413 over_capacity");
+      error.status = 413;
+      error.body = { protocol_version: 1, server_instance_id: config.server_instance_id,
+        team_id: config.remote_team_id, error: { code: "over_capacity", message: "Full." } };
+      throw error;
+    }
+    return ackAllFrom(seqCounter)(messages);
+  });
+  const first = await cycle(config, { pushLimit: 100, pullLimit: 1000 }, harness);
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: first.checkpoint, watchPaths: first.watchPaths }, harness);
+  assert.equal(round, 2, "the refused round, then one more that actually lands");
+  assert.deepEqual(seenEachRound[0], candidates.map((c) => c.id),
+    "the first (refused) attempt carried all three queued messages");
+  assert.deepEqual(seenEachRound[1], candidates.map((c) => c.id),
+    "the next round sends the exact same three, not a re-split or a partial set");
+});
+
+test("over_capacity: a push refusal does not skip pulling someone else's message or sending the read mark in the same round", async () => {
+  const myCandidate = bulkyCandidate(0, 64);
+  let readStateCalls = 0;
+  const deps = idleCycleBaseDeps({
+    extra: {
+      ...idleDrivers({ candidates: [myCandidate] }),
+      readStateCycleCall: async () => { readStateCalls += 1; },
+    },
+  });
+  const baseRequest = deps.requestCall;
+  deps.requestCall = async (cfg, path, init) => {
+    if (path === "/v1/messages" && init?.method === "POST") {
+      const error = new Error("HTTP 413 over_capacity");
+      error.status = 413;
+      error.body = { protocol_version: 1, server_instance_id: config.server_instance_id,
+        team_id: config.remote_team_id, error: { code: "over_capacity", message: "Full." } };
+      throw error;
+    }
+    if (path.startsWith("/v1/messages?after=")) {
+      return { messages: [{ id: "550e8400-e29b-41d4-a716-446655440099", server_seq: "10",
+        envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false };
+    }
+    return baseRequest(cfg, path, init);
+  };
+  deps.evaluateCall = async () => ({ status: "imported", policy_revision: "0", local_security_revision: "0" });
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, deps);
+  assert.equal(readStateCalls, 1,
+    "the read mark still goes out in the same round the push was refused for being over capacity");
+  assert.ok(result.hadActivity, "a message from someone else still arrived this round");
+});
+
 test("an overlapping resend acks every message SENT, duplicates included", async () => {
   // The property the split rests on. A retry after a partial success resends
   // messages the server already has; validateAckMapping compares ack count with
@@ -7540,6 +7628,45 @@ test("runLoop: a successful cycle clears a refusal that is no longer true", asyn
     eventCall: async () => {},
   }), /stop/);
   assert.deepEqual(cleared, [config.local_team]);
+});
+
+test("runLoop: a storage-full cycle records the refusal without clearing it, and does not route through isRefusal/backoff", async () => {
+  const recorded = [];
+  const cleared = [];
+  const sleeps = [];
+  let i = 0;
+  const refusedConfig = { ...config, endpoint: "https://sync.example.test" };
+  await assert.rejects(() => runLoop(refusedConfig, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => {
+      i += 1;
+      if (i <= 2) return { pushSaturated: false, storageFull: true, storageFullDetail: "The team holds 100 of 100 messages." };
+      const stop = new Error("stop"); stop.retryable = false; throw stop;
+    },
+    isRetryableCall: (error) => error.retryable === true,
+    // isRefusalCall is only ever reached from the CATCH branch, for a thrown
+    // error -- a storageFull cycle does not throw, so it must never land
+    // here. The real "stop" error at i===3 legitimately reaches it once, to
+    // be told (correctly) that it is not a refusal.
+    isRefusalCall: (error) => {
+      assert.equal(error?.message, "stop", "only the thrown error may reach isRefusalCall");
+      return false;
+    },
+    recordRefusalCall: async (team, fact) => { recorded.push({ team, ...fact }); },
+    clearRefusalCall: async (team) => { cleared.push(team); },
+    recordCycleCall: async () => {},
+    nowCall: () => "2026-12-30T00:00:00Z",
+    sleepCall: async (ms) => { sleeps.push(ms); },
+    eventCall: async () => {},
+  }), /stop/);
+  assert.equal(i, 3, "the loop kept going, at the ordinary pace, not the refusal backoff");
+  assert.deepEqual(cleared, [], "a storage-full success must not clear its own refusal record");
+  assert.equal(recorded.length, 2);
+  assert.equal(recorded[0].status, 413);
+  assert.equal(recorded[0].code, "over_capacity");
+  assert.equal(recorded[0].detail, "The team holds 100 of 100 messages.");
+  assert.equal(recorded[0].endpoint_host, "sync.example.test");
+  assert.ok(!sleeps.includes(60000), "no refusal-style backoff was taken for a storage-full round");
 });
 
 test("runLoop: a non-retryable error that is NOT a refusal still ends the loop", async () => {

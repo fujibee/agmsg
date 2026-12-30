@@ -16,6 +16,10 @@ setup() {
   MOCK_TEAM_CIPHER_PROFILE=age-v1
   MOCK_CONNECT_STATUS=""
   export MOCK_CONNECT_STATUS
+  MOCK_CONNECT_MESSAGE=""
+  export MOCK_CONNECT_MESSAGE
+  MOCK_CONNECT_CODE=""
+  export MOCK_CONNECT_CODE
   MOCK_PULL_MIN_AVAILABLE_SEQ=""
   export PEER_SKILL_DIR=""
   # Some cases deliberately remove python3 from PATH to verify the control-plane
@@ -33,6 +37,8 @@ setup() {
   MOCK_CONNECT_NO_AGE="${MOCK_CONNECT_NO_AGE:-}" \
   MOCK_CONNECT_TEAM_NAME="${MOCK_CONNECT_TEAM_NAME:-}" \
   MOCK_CONNECT_STATUS="${MOCK_CONNECT_STATUS:-}" \
+  MOCK_CONNECT_MESSAGE="${MOCK_CONNECT_MESSAGE:-}" \
+  MOCK_CONNECT_CODE="${MOCK_CONNECT_CODE:-}" \
   MOCK_TEAM_CIPHER_PROFILE="${MOCK_TEAM_CIPHER_PROFILE-age-v1}" \
   MOCK_TEAM_FEATURES="${MOCK_TEAM_FEATURES:-}" \
   MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="${MOCK_ROSTER_SNAPSHOT_WRITE_STATUS:-}" \
@@ -363,6 +369,43 @@ skip_if_no_age() {
   [ "$status" -ne 0 ]
   refute grep -qF 'must be https://' <<<"$output"
   grep -qF 'agmsg: connect failed' <<<"$output"
+}
+
+@test "connect: a 403 carrying the server's own sentence (over_teams_cap) shows it, not just the bare status" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="Free allows one team; upgrade to connect a second one."
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'agmsg: Free allows one team; upgrade to connect a second one.' <<<"$output"
+  grep -qF 'agmsg: connect failed' <<<"$output"
+  # Nothing half-connected: the refused connect never wrote a binding.
+  [ -z "$(_binding_field testteam remote_team_id)" ] || [ "$(_binding_field testteam remote_team_id)" = "null" ]
+}
+
+@test "connect: a 403 with no server sentence shows only the bare status, as today" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'agmsg: connect failed' <<<"$output"
+  refute grep -qF 'upgrade' <<<"$output"
+}
+
+@test "connect: the server's sentence is cut at 400 characters, never mid-word" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="$(python3 -c 'print("word " * 100)')"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  local shown
+  shown="$(grep -oE 'agmsg: (word ){1,}word?' <<<"$output" | head -1)"
+  [ -n "$shown" ]
+  [ "${#shown}" -le 407 ] # "agmsg: " prefix (7) + 400
+  [[ "$shown" != *"wor agmsg"* ]] # never cut a word in half
 }
 
 # --- #143: a connect that already registered must not dead-end -------------

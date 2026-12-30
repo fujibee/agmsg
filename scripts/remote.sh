@@ -1363,18 +1363,24 @@ _remote_local_hhmm() {
   [ -n "$out" ] && printf '%s' "$out" || printf '%s' "$t"
 }
 
-# _remote_say_server_message <body-json>
+# _remote_say_server_message <body-json> [max-chars]
 # A limit the server states (the limit, the count, the step to take) is shown
 # exactly as it came, on its own line before the code line, never paraphrased.
 # Only what makes it safe to print is changed: control characters are dropped,
-# any address-shaped path segment is redacted, and it is cut at 1000 characters.
+# any address-shaped path segment is redacted, and it is cut at max-chars
+# (1000 by default), never mid-word.
 _remote_say_server_message() {
-  local doc="${1:-}" msg
+  local doc="${1:-}" max="${2:-1000}" msg trimmed
   [ -n "$doc" ] || return 0
   msg="$(_remote_device_field "$doc" '$.error.message')"
   [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.error_description')"
   [ -n "$msg" ] || msg="$(_remote_device_field "$doc" '$.message')"
-  msg="$(printf '%s' "$msg" | LC_ALL=C tr -d '\000-\037\177' | sed -E 's#/t/[^/[:space:]"]+#/t/<redacted>#g' | cut -c1-1000)"
+  msg="$(printf '%s' "$msg" | LC_ALL=C tr -d '\000-\037\177' | sed -E 's#/t/[^/[:space:]"]+#/t/<redacted>#g')"
+  if [ "${#msg}" -gt "$max" ]; then
+    msg="${msg:0:$max}"
+    trimmed="${msg% *}"
+    [ -n "$trimmed" ] && [ "$trimmed" != "$msg" ] && msg="$trimmed"
+  fi
   [ -n "$msg" ] || return 0
   echo "agmsg: $msg" >&2
 }
@@ -5707,6 +5713,11 @@ cmd_connect() {
       _remote_adopt_registration "$team" "$cfg" "$endpoint" "$team_id" "$binding_cipher" \
         "" "" refuse "$device_origin" || exit 1
     elif [ "$http_code" != "200" ]; then
+      # The server's own sentence (over_teams_cap and the like) on its own
+      # line, cut at 400 characters and never mid-word; nothing is retried on
+      # this path and nothing above here has written the binding yet, so
+      # exiting below leaves this team exactly as unconnected as before.
+      _remote_say_server_message "$(cat "$resp_file" 2>/dev/null || true)" 400
       echo "agmsg: connect failed — $(_remote_endpoint_display "$endpoint")/v1/connect returned HTTP $http_code" >&2
       # A credential the data side says is gone (401, 410) can never work
       # again, however many times it is retried, so the saved approval goes
@@ -6128,6 +6139,17 @@ _remote_status_one() {
     esac
     if [ -n "$key_wait_route" ]; then
       _remote_key_wait_say_status "$team" "$cfg" "$key_wait_route" "$engine_state"
+    elif [ "$refusal_code" = "over_capacity" ]; then
+      # Not routed through the backoff (remote-sync.mjs's runLoop writes this
+      # record beside a SUCCESSFUL cycle, not through isRefusal) -- queued
+      # messages go out as soon as space frees, on the next ordinary round.
+      local refusal_detail
+      refusal_detail="$(_remote_read_config_field "$refusal_file" '$.detail' 2>/dev/null)"
+      if [ -n "$refusal_detail" ] && [ "$refusal_detail" != "null" ]; then
+        echo "		storage is full: $refusal_detail — queued messages go out when space frees"
+      else
+        echo "		storage is full — queued messages go out when space frees"
+      fi
     elif [ "$refusal_status" = "429" ]; then
       # Not a refusal: the server asked this machine to slow down. The engine waits and asks again
       # by itself; nothing is dropped. The time is the one the engine wrote.

@@ -2973,6 +2973,18 @@ export function refusalDetail(body) {
   return [...clean].slice(0, 500).join("");
 }
 
+// Shortens to at most `max` characters, never mid-word: the server's own
+// sentence is what a person reads at send/inbox/status, and a truncated word
+// reads as this client's own mistake, not the server's text.
+export function truncateAtWord(text, max) {
+  const chars = [...text];
+  if (chars.length <= max) return text;
+  let cut = chars.slice(0, max).join("");
+  const lastSpace = cut.lastIndexOf(" ");
+  if (lastSpace > 0) cut = cut.slice(0, lastSpace);
+  return cut;
+}
+
 export function errorCode(body) {
   const error = body?.error;
   if (typeof error === "string" && error.length > 0) return error;
@@ -5165,6 +5177,22 @@ async function postGroup(config, group, requestCall, eventCall) {
       body: JSON.stringify({ messages: group.map(({ id, envelope }) => ({ id, envelope })) }) });
   } catch (error) {
     if (error?.status !== 413) throw error;
+    if (errorCode(error.body) === "over_capacity") {
+      // The account's storage is full, not this request: splitting the group
+      // would still refuse at any size, and marking a row "too big to send" is
+      // false -- it is queued, not stuck, and goes out once space frees. One
+      // request says so; no halving, no row named as the problem.
+      // 400 chars, not refusalDetail()'s usual 500: what this reaches is a
+      // person reading a status line or a send/inbox notice, a narrower place
+      // than the JSON-escaped event/log sinks refusalDetail() was sized for.
+      const detail = truncateAtWord(refusalDetail(error.body), 400);
+      await eventCall("push.storage-full", { count: group.length, detail });
+      const full = new Error(`account storage is full (over_capacity); ${group.length} ` +
+        "message(s) stay queued for a later round");
+      full.status = 413; full.code = "over_capacity"; full.storageFull = true;
+      full.detail = detail;
+      throw full;
+    }
     if (group.length === 1) {
       // The end of the line, and it must be said plainly: this row cannot be
       // synced by any batching this client can do, and every later cycle will
@@ -5583,6 +5611,8 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
       [configPath, journalPath];
   }
 
+  let storageFull = false;
+  let storageFullDetail = null;
   if (!writeProfile.eligible) {
     await eventCall("push.blocked", { reason: writeProfile.reason });
   } else if (candidates.length > 0) {
@@ -5653,8 +5683,20 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
           await emit("push.partial-unrecorded", { reason: writeFailure.message });
         }
       }
-      throw error;
+      // A full account is a refusal to record, not a round failure: what is
+      // already acked above is durable, pulling and read-state still run this
+      // round exactly as if nothing had gone wrong, and the next ordinary round
+      // tries the push again on its own -- no backoff storm, no row marked
+      // unsendable. Any other 413 (a real size refusal) still throws, as before.
+      if (error?.storageFull) {
+        storageFull = true;
+        storageFullDetail = typeof error.detail === "string" ? error.detail : "";
+        await note(eventCall, "push.refused", { reason: "over_capacity", detail: storageFullDetail });
+      } else {
+        throw error;
+      }
     }
+    if (!storageFull) {
     // The POST is over and every ack is in hand; the durable write has not
     // started. This is the one boundary a reader of the log could not see:
     // push.ack and push.reconciled are both emitted after recordAcks, so
@@ -5674,12 +5716,17 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     if (candidates.some((candidate) => candidate.projection?.kind === "key_rotated")) {
       await activateKeyRotationsCall(config);
     }
+    }
   }
   // A full push page (and eligible) means at least a full page was available,
   // so the loop treats it as "more remains" and stays in catch-up. An exactly-
   // full page (remainder 0) costs one extra probe cycle that finds nothing —
   // safe. Not eligible, or a short page, = push is drained.
-  const pushSaturated = !skipPrepare && writeProfile.eligible && candidates.length === pushLimit;
+  // A full account must not pull the loop back into immediate catch-up: the
+  // refused page is still sitting there, so "a full page means more remains"
+  // would hot-loop right back onto the same refusal. The ordinary interval
+  // between cycles is the backoff this case uses -- no special one of its own.
+  const pushSaturated = !storageFull && !skipPrepare && writeProfile.eligible && candidates.length === pushLimit;
 
   let cursor = skipPrepare ? idleCheckpoint.cursor : state.transport_cursor;
   let pulledCount = prePulled ? prePulled.pulledCount : 0;
@@ -5734,12 +5781,17 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   if (skipPrepare) {
     // armedAt is kept: the safety net counts from the last real `prepare`.
     checkpoint = { ...idleCheckpoint, cursor };
-  } else if (pushEmpty && writeProfile.eligible && reportedPaths !== null && currentFingerprint !== null &&
+  } else if (pushEmpty && !storageFull && writeProfile.eligible && reportedPaths !== null && currentFingerprint !== null &&
       fingerprintPaths !== null && fingerprintPaths.length === reportedPaths.length &&
       fingerprintPaths.every((path, index) => path === reportedPaths[index])) {
+    // storageFull is excluded on purpose: there IS something queued to push,
+    // only refused for space, so arming "nothing to push" here would let the
+    // next cycle skip `prepare` on a matching fingerprint and never try this
+    // push again until something else changes the fingerprint.
     checkpoint = { paths: reportedPaths, fingerprint: currentFingerprint, eligible: true, cursor, armedAt: clockCall() };
   }
-  return { pushSaturated, cursor, hadActivity: !pushEmpty || pulledCount > 0, checkpoint,
+  return { pushSaturated, cursor, hadActivity: (!pushEmpty && !storageFull) || pulledCount > 0, checkpoint,
+    storageFull, storageFullDetail,
     watchPaths: skipPrepare ? idleCheckpoint.paths : reportedPaths };
 }
 
@@ -6138,11 +6190,23 @@ export async function runLoop(config, options, dependencies = {}) {
       // success. Same shape as the `cycle.error` logging below.
       try {
         await recordCycleCall(config.local_team, nowCall(), undefined, Math.max(0, clockMsCall() - cycleBeganMs), process.env.AGMSG_SYNC_ENGINE_ID || null);
-        // A success outdates any refusal on record. Cleared HERE, beside the
-        // stamp, so a reader that never looks at the timestamps still sees the
-        // right thing most of the time — but the guarantee is the reader's
-        // comparison, not this line, because this line may fail.
-        await clearRefusalCall(config.local_team);
+        if (result?.storageFull) {
+          // A full account is not routed through isRefusal/sleep(MAX_BACKOFF_MS)
+          // above -- the cycle did not throw, pulling and read-state ran as
+          // usual, and the ordinary interval between cycles is this case's own
+          // backoff. Only the record, written AFTER the stamp above so its `at`
+          // is newer than `last_success_at` and the status currency check
+          // (_remote_sync_engine_refusal_current) still shows it even though
+          // this cycle counts as a success.
+          await recordRefusalCall(config.local_team, { status: 413, code: "over_capacity",
+            at: nowCall(), endpoint_host: hostOf(config.endpoint), detail: result.storageFullDetail ?? "" });
+        } else {
+          // A success outdates any refusal on record. Cleared HERE, beside the
+          // stamp, so a reader that never looks at the timestamps still sees the
+          // right thing most of the time — but the guarantee is the reader's
+          // comparison, not this line, because this line may fail.
+          await clearRefusalCall(config.local_team);
+        }
         // And it outdates a stale "stood down for an update" record from an earlier build.
         clearDownCall(config.local_team);
       } catch { /* bookkeeping is best-effort; the cycle already succeeded */ }
