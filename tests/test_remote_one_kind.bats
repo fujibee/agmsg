@@ -14,6 +14,7 @@ setup() {
   bash "$SCRIPTS/join.sh" testteam alice claude-code /tmp/project-a
   MOCK_PID=""
   MOCK_PID2=""
+  ONE_KIND_B_ROOT=""
 }
 
 teardown() {
@@ -29,6 +30,14 @@ teardown() {
     [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
     ours_engine "$pid"
   done
+  if [ -n "${ONE_KIND_B_ROOT:-}" ]; then
+    for pidfile in "$ONE_KIND_B_ROOT"/run/remote-sync.*.pid; do
+      [ -f "$pidfile" ] || continue
+      pid="$(cat "$pidfile" 2>/dev/null || true)"
+      [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
+      kill_if_ours "$pid" "$ONE_KIND_B_ROOT/scripts/internal/remote-sync.mjs"
+    done
+  fi
   [ -z "$MOCK_PID" ] || ours_mock "$MOCK_PID"
   [ -z "$MOCK_PID2" ] || ours_mock "$MOCK_PID2"
   teardown_test_env
@@ -197,7 +206,7 @@ own_key_team() {
   start_mock MOCK_FEATURES="$ONE_KIND_FEATURES"
   own_key_team
   bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam >&3 2>&3 || true
-  device_state >&3
+  device_state | jq . >&3
   [ "$(device_state | jq -r '.last_code_body.own_key_team_ids | length')" = 1 ]
   [ "$(device_state | jq -r '.last_code_body.own_key_team_ids[0] == .last_code_body.team_ids[0]')" = true ]
   [ "$(device_state | jq -r '.last_code_body | has("e2ee_team_ids")')" = false ]
@@ -345,4 +354,175 @@ mode_question_fails() {
   [ "$status" -eq 0 ]
   stop_engine testteam
   [ "$(account_posts | jq '.posts | length')" -eq 0 ]
+}
+
+@test "one kind: a 429 rebuild keeps the same own-key team ids and signs a fresh approval request" {
+  skip_if_no_age
+  start_mock MOCK_FEATURES="$ONE_KIND_FEATURES,device-key-proof" \
+    MOCK_RATE_LIMIT_PATHS=/v1/device/code MOCK_RATE_LIMIT_FIRST=1 MOCK_RATE_LIMIT_RETRY_AFTER=1
+  own_key_team
+  local tid bodies
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  bodies="$(device_state | jq -c '.all_code_post_bodies')"
+  [ "$(jq 'length' <<< "$bodies")" -eq 2 ]
+  [ "$(jq --arg tid "$tid" 'all(.[]; .team_ids==[$tid] and .own_key_team_ids==[$tid] and (has("e2ee_team_ids")|not))' <<< "$bodies")" = true ]
+  [ "$(jq '.[1].issued_at > .[0].issued_at' <<< "$bodies")" = true ]
+  [ "$(jq '.[1].key_proof != .[0].key_proof' <<< "$bodies")" = true ]
+  [ "$(jq '.[1].device_sign_key == .[0].device_sign_key and .[1].device_recipient == .[0].device_recipient' <<< "$bodies")" = true ]
+}
+
+# Copy a team's local state into a separate install, excluding the computer's
+# device identity and token cache. The team id/history can match while the
+# approval proves a genuinely different computer key. Never swap HOME.
+one_kind_copy_computer_b() {
+  ONE_KIND_B_ROOT="$TEST_SKILL_DIR/second-computer"
+  [ ! -e "$ONE_KIND_B_ROOT" ]
+  mkdir -p "$ONE_KIND_B_ROOT/scripts" "$ONE_KIND_B_ROOT/db" "$ONE_KIND_B_ROOT/teams" "$ONE_KIND_B_ROOT/run"
+  cp -R "$SCRIPTS/." "$ONE_KIND_B_ROOT/scripts/"
+  cp -R "$TEST_SKILL_DIR/db/." "$ONE_KIND_B_ROOT/db/"
+  cp -R "$TEST_SKILL_DIR/teams/." "$ONE_KIND_B_ROOT/teams/"
+  local name
+  for name in remote-credentials remote-trust; do
+    if [ -d "$TEST_SKILL_DIR/run/$name" ]; then
+      cp -R "$TEST_SKILL_DIR/run/$name" "$ONE_KIND_B_ROOT/run/$name"
+    fi
+  done
+  node - "$TEST_SKILL_DIR" "$ONE_KIND_B_ROOT" <<'RELOCATE'
+const fs=require("node:fs"),path=require("node:path");
+const [old,root]=process.argv.slice(2);
+const prefixes=[[old,root],[fs.realpathSync(old),fs.realpathSync(root)]];
+const relocate=value=>{
+  if(typeof value==="string") {
+    for(const [before,after] of prefixes)
+      if(value===before||value.startsWith(before+"/")) return after+value.slice(before.length);
+    return value;
+  }
+  if(Array.isArray(value)) return value.map(relocate);
+  if(value&&typeof value==="object") return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,relocate(v)]));
+  return value;
+};
+const files=[];
+const configs=path.join(root,"db/remote-sync");
+if(fs.existsSync(configs)) for(const name of fs.readdirSync(configs))
+  if(name.endsWith(".json")) files.push(path.join(configs,name));
+for(const name of fs.readdirSync(path.join(root,"teams"))) {
+  const file=path.join(root,"teams",name,"config.json");
+  if(fs.existsSync(file)) files.push(file);
+}
+for(const file of files) fs.writeFileSync(file,JSON.stringify(relocate(JSON.parse(fs.readFileSync(file,"utf8")))));
+RELOCATE
+  [ ! -e "$ONE_KIND_B_ROOT/run/device" ]
+}
+
+one_kind_b() {
+  local script="$1"; shift
+  env -u AGMSG_SYNC_STORAGE_DIR -u AGMSG_SYNC_TRUST_DIR -u AGMSG_SYNC_LOG_FILE -u AGMSG_KEY_FILE \
+    SKILL_DIR="$ONE_KIND_B_ROOT" AGMSG_INSTALL_DIR="$ONE_KIND_B_ROOT" \
+    AGMSG_SYNC_CONNECTION_DIR="$ONE_KIND_B_ROOT" AGMSG_STORAGE_PATH="$ONE_KIND_B_ROOT/db" \
+    AGMSG_CONFIG="$ONE_KIND_B_ROOT/config.json" AGMSG_DUET_IN_ACTION=1 \
+    bash "$ONE_KIND_B_ROOT/scripts/$script" "$@"
+}
+
+one_kind_stop_b() {
+  local file="$ONE_KIND_B_ROOT/run/remote-sync.testteam.pid" pid
+  [ -f "$file" ] || return 0
+  pid="$(cat "$file")"
+  kill_if_ours "$pid" "$ONE_KIND_B_ROOT/scripts/internal/remote-sync.mjs"
+}
+
+one_kind_register_first_computer() {
+  # three_epoch_team leaves its preparation server running. End it before
+  # start_mock replaces the tracked PID with the listing server's PID.
+  ours_mock "$MOCK_PID"
+  MOCK_PID=""
+  MOCK_ESCROW_DEVICE_REPLACE=1 listing_server_with_account_key
+  # Both device copies are real ciphertext addressed to the independent
+  # install keys. The account setup contains public keys only.
+  local account
+  account="$(node --input-type=module - "$SCRIPTS" "$TEST_SKILL_DIR" "$ONE_KIND_B_ROOT" <<'PUBLIC_KEYS'
+import {pathToFileURL} from "node:url";
+const [scripts,a,b]=process.argv.slice(2);
+const {ensureDevice}=await import(pathToFileURL(`${scripts}/internal/device-token.mjs`));
+const {jsGenerateIdentity}=await import(pathToFileURL(`${scripts}/internal/age-lib.mjs`));
+const key=await jsGenerateIdentity();
+console.log(JSON.stringify({account_pub:key.recipient,version:3,devices:[
+  {device_id:"dev_one",recipient:ensureDevice(a).recipient,state:"ok"},
+  {device_id:"dev_two",recipient:ensureDevice(b).recipient,state:"ok"}]}));
+PUBLIC_KEYS
+  )"
+  curl -fsS -X POST "$ENDPOINT/_test/account-set" -d "$account" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  [ "$(account_posts | jq -c '[.posts[].epoch]')" = '[1,2,3]' ]
+  local tid
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  curl -fsS "$ENDPOINT/_test/one-kind?team=$tid&mode=default&key_form=account" >/dev/null
+}
+
+@test "one kind: two computers with the same three-epoch history keep the server's keys and connect with distinct device identities" {
+  skip_if_no_age
+  three_epoch_team
+  one_kind_copy_computer_b
+  one_kind_register_first_computer
+  local first posts bodies
+  first="$(curl -fsS "$ENDPOINT/_test/escrow-state" | jq -c '.first_epoch')"
+  run one_kind_b remote.sh connect --endpoint "$ENDPOINT" testteam
+  echo "$output" >&3
+  [ "$status" -eq 0 ]
+  one_kind_stop_b
+  posts="$(account_posts)"
+  [ "$(jq -c '[.posts[].epoch]' <<< "$posts")" = '[1,2,3,1,2,3]' ]
+  [ "$(jq 'all(.posts[]; .v==2 and (has("identity")|not))' <<< "$posts")" = true ]
+  [ "$(jq '[range(0;3) as $i | .posts[$i].key_id == .posts[$i+3].key_id] | all' <<< "$posts")" = true ]
+  [ "$(curl -fsS "$ENDPOINT/_test/escrow-state" | jq '.epoch_count')" -eq 3 ]
+  [ "$(curl -fsS "$ENDPOINT/_test/escrow-state" | jq -c '.first_epoch')" = "$first" ]
+  bodies="$(device_state | jq -c '.all_code_post_bodies')"
+  [ "$(jq 'length' <<< "$bodies")" -eq 2 ]
+  [ "$(jq '.[0].own_key_team_ids == .[1].own_key_team_ids and .[0].device_sign_key != .[1].device_sign_key and .[0].device_recipient != .[1].device_recipient' <<< "$bodies")" = true ]
+  [ "$(jq -r '.remote_binding.cipher_profile' "$ONE_KIND_B_ROOT/teams/testteam/config.json")" = age-v1 ]
+}
+
+@test "one kind: a second computer with different three-epoch history cannot overwrite the registered team's keys" {
+  skip_if_no_age
+  one_kind_copy_computer_b
+  three_epoch_team
+  start_second_mock MOCK_FEATURES="device-approval,key-escrow"
+  run one_kind_b remote.sh connect --endpoint "$ENDPOINT2" testteam
+  [ "$status" -eq 0 ]
+  one_kind_stop_b
+  local i
+  for i in 1 2; do
+    run one_kind_b key.sh rotate testteam
+    [ "$status" -eq 0 ]
+    run one_kind_b remote-sync.sh once --team testteam
+    [ "$status" -eq 0 ]
+  done
+  run one_kind_b remote-sync.sh check-epoch-keys --team testteam
+  [ "$status" -eq 0 ]
+  [ "$(jq '.epochs' <<< "$output")" -eq 3 ]
+  run one_kind_b remote.sh disconnect testteam
+  [ "$status" -eq 0 ]
+  one_kind_stop_b
+  ours_mock "$MOCK_PID2"
+  MOCK_PID2=""
+  one_kind_register_first_computer
+  local first local_key posts
+  first="$(curl -fsS "$ENDPOINT/_test/escrow-state" | jq -c '.first_epoch')"
+  local_key="$(jq -r '.remote_key.current.key_id' "$ONE_KIND_B_ROOT/teams/testteam/config.json")"
+  run one_kind_b remote.sh connect --endpoint "$ENDPOINT" testteam
+  echo "$output" >&3
+  [ "$status" -ne 0 ]
+  has "$output" "the server already holds a different key for this team's first epoch"
+  has "$output" "nothing was changed there"
+  posts="$(account_posts)"
+  [ "$(jq -c '[.posts[].epoch]' <<< "$posts")" = '[1,2,3,1]' ]
+  [ "$(jq 'all(.posts[]; .v==2 and (has("identity")|not))' <<< "$posts")" = true ]
+  [ "$(jq '.posts[0].key_id != .posts[3].key_id' <<< "$posts")" = true ]
+  [ "$(curl -fsS "$ENDPOINT/_test/escrow-state" | jq '.epoch_count')" -eq 3 ]
+  [ "$(curl -fsS "$ENDPOINT/_test/escrow-state" | jq -c '.first_epoch')" = "$first" ]
+  [ "$(jq -r '.remote_key.current.key_id' "$ONE_KIND_B_ROOT/teams/testteam/config.json")" = "$local_key" ]
 }

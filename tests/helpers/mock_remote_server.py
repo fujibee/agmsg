@@ -849,6 +849,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(409, {"error": {"code": "no_team_key", "message": "this team has no escrowed key"}})
                 return
             ordered = sorted(ESCROW["epochs"], key=lambda e: e["epoch"])
+            # Account-key registrations keep only the caller's sealed copies.
+            # Serve the already sealed copy for this device; the server never
+            # reconstructs or needs a readable team identity on this path.
+            if "device_copies" in ordered[-1]:
+                latest = ordered[-1]
+                own = next((copy for copy in latest["device_copies"]
+                            if copy["recipient"] == ESCROW["device_pubkey"]), None)
+                if own is None:
+                    self._send_json(404, {"error": {"code": "not_found"}})
+                    return
+                self._send_json(200, {"format": "agmsg_age_v1_handoff",
+                                      "epochs": [e["epoch"] for e in ordered],
+                                      "snapshot_sha256": snapshot_digest(latest["snapshot"]),
+                                      "bundle": own["sealed_b64"] if not ACCOUNT["bundle_corrupt"] else "bm90IGFuIGFnZSBkb2N1bWVudA=="})
+                return
             identities = [{"key_id": e["key_id"], "identity": e["identity"]} for e in ordered]
             if ESCROW_TAMPER == "identity" and identities:
                 identities[0]["identity"] = "AGE-SECRET-KEY-1" + "Q" * 58
@@ -1678,7 +1693,9 @@ class Handler(BaseHTTPRequestHandler):
                         self._send_json(200, {"status": "exists", "epoch": existing["epoch"],
                                               "key_id": existing["key_id"], "recipient": existing["recipient"]})
                         return
-                ESCROW["epochs"].append({"epoch": body["epoch"], "key_id": body["key_id"], "recipient": body["recipient"]})
+                ESCROW["epochs"].append({"epoch": body["epoch"], "key_id": body["key_id"],
+                                          "recipient": body["recipient"], "snapshot": json.loads(snap),
+                                          "device_copies": body["device_copies"]})
                 self._send_json(201, {"status": "registered", "epoch": body["epoch"]})
                 return
             # Strict body, as the contract pins it: the snapshot is base64 text of the
