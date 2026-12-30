@@ -5255,7 +5255,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // A held key chain that is ahead of the journal is checked against the stream and
   // journaled before the write key is chosen (see confirmKeyChanges).
   const caughtUp = await (dependencies.catchUpStoredRowsCall ?? catchUpStoredRows)(config,
-    { driverCall, eventCall, activateKeyRotationsCall });
+    { driverCall, eventCall, activateKeyRotationsCall, reprocessCall: dependencies.reprocessCall });
   await (dependencies.confirmKeyChangesCall ?? confirmKeyChanges)(config, capabilities,
     { requestCall, evaluateCall, rosterDriverCall, eventCall, activateKeyRotationsCall });
   // Not read yet: receiving goes on, nothing is sealed this cycle.

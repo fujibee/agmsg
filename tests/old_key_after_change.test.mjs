@@ -613,7 +613,7 @@ test("one history: journaled epoch 1, then epoch 2 chain only: the real activati
   assert.deepEqual(journal, ["1"], "only epoch 1 came from the journal; epoch 2 came from the held chain");
 });
 
-test("one history: journaled, chain only, journaled (4 epochs), and the same after a restart", async () => {
+test("one history: epochs 1 and 3 journaled, epoch 2 chain only (4 epochs), and the same after a restart", async () => {
   await useRoot();
   const { epochs, fresh, root } = await heldChain(4);
   const config = fresh();
@@ -623,6 +623,9 @@ test("one history: journaled, chain only, journaled (4 epochs), and the same aft
   const caps = capsAt(config, "4", "20");
   await confirmKeyChanges(config, caps, realDeps(root, epochs, records));
   assert.deepEqual(ageHistoryFor(config).map((entry) => entry.epoch_revision), ["0", "1", "2", "3"]);
+  const journaledEpochs = (await readFile(join(root, "teams", "demo", "roster.jsonl"), "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line)).filter((record) => record.type === "key_rotated").map((record) => record.epoch);
+  assert.deepEqual(journaledEpochs, ["1", "3"], "epochs 1 and 3 came from the journal; epoch 2 from the held chain");
   // Restart: a new process holds only the chain and the journal; nothing of the checking is in
   // memory or on disk. Loading stops at the gap without an error (the journaled epoch after it waits),
   // and the cycle's check of the held chain works the gap out again.
@@ -788,4 +791,63 @@ test("one history: what was worked out for one start is not carried to another b
   assert.deepEqual(ageHistoryFor(rebound).map((entry) => entry.epoch_revision), ["0"]);
   const { readdir } = await import("node:fs/promises");
   assert.equal((await readdir(join(root, "teams", "demo"))).some((name) => name.includes("chain-only")), false);
+});
+
+test("an unreadable stored row leaves the owed state when it is evaluated with the sync configured: it cannot keep a computer from sending", async () => {
+  const { config, recipientA } = await twoEpochs({ inForce: false });
+  const unknown = sealEnvelope({ type: "sync_seal", envelope_v: 1, max_blob_bytes: 1048576, wire_id: manifest.binding.wire_id,
+    team_id: TEAM, protocol_version: 1, projection: manifest.canonical_message,
+    cipher: "age-v1", key_id: "key-nobody-holds", recipients: [recipientA] });
+  const row = await evaluatePull(config, capabilitiesFor(config), { server_seq: "7", id: manifest.binding.wire_id,
+    server_received_at: "2026-07-20T13:05:00.000000Z", envelope: unknown });
+  // Not the state the catch-up asks about ("unsupported_cipher" / "age-v1 is not configured"): the scope empties.
+  assert.notEqual(row.status === "unsupported_cipher" && row.reason === "age-v1 is not configured", true);
+});
+
+test("catch-up through the real cycle: a slow reprocess finishes BEFORE the first prepare (seal); a failing one seals nothing and the next cycle does", async () => {
+  const { config } = await twoEpochs({ inForce: true });
+  const order = [];
+  const candidatePage = [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
+    { type: "sync_reprocess_candidate", server_seq: "4", id: "550e8400-e29b-41d4-a716-446655440997", server_received_at: "2026-01-01T00:00:00Z", envelope: {}, prior_status: "unsupported_cipher" },
+    { type: "sync_reprocess_page", next_after: null, has_more: false }];
+  let failFirst = true;
+  const run = async () => {
+    await useRoot();
+    await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+      healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+      requestCall: async (_c, path, init) => {
+        if (path === "/v1/capabilities") return capabilitiesFor(config, { currentSeq: "0", boundary: "1" });
+        if (path === "/v1/messages" && init?.method === "POST") { order.push("post"); return { acks: [] }; }
+        if (path.startsWith("/v1/messages?after=")) return { messages: [], next_after: "0", has_more: false };
+        throw new Error(`unexpected request ${path}`);
+      },
+      driverCall: async (operation, _c, input) => {
+        if (operation === "reprocess") return config.age_v1_catch_up_done ? EMPTY_REPROCESS : candidatePage;
+        // A prepare that may seal NEW rows carries allow_new: the one that must wait for the catch-up.
+        if (operation === "prepare") { order.push(input[0].allow_new ? "prepare-may-seal" : "prepare-no-seal"); return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0", behind: false }]; }
+        if (operation === "reconcile") return [{ type: "sync_reconcile_result" }];
+        if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0", corrupt_count: 0 }];
+        throw new Error(`unexpected driver op ${operation}`);
+      },
+      reprocessCall: async () => {
+        order.push("reprocess-start");
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        if (failFirst) { failFirst = false; order.push("reprocess-fail"); throw new Error("database is locked"); }
+        order.push("reprocess-end");
+        return { blocking_remaining: false };
+      },
+      rosterDriverCall: async () => [],
+      evaluateCall: async () => ({ status: "imported" }),
+      activateKeyRotationsCall: async () => {},
+      confirmKeyChangesCall: async () => {},
+      logApplyCall: async () => {},
+      eventCall: async () => {},
+      readStateCycleCall: async () => {},
+    });
+  };
+  await run();
+  assert.equal(order.includes("prepare-may-seal"), false, "allowed to seal while the catch-up had failed: " + order.join(","));
+  await run();
+  assert.ok(order.indexOf("reprocess-end") !== -1 && order.indexOf("prepare-may-seal") > order.indexOf("reprocess-end"),
+    "the first prepare came before the slow reprocess ended: " + order.join(","));
 });
