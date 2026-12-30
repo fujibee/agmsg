@@ -605,8 +605,12 @@ test("one history: journaled epoch 1, then epoch 2 chain only: the real activati
   const { epochs, fresh, root } = await heldChain(3);
   const config = fresh();
   const records = { [changeRecord(epochs, 1).place]: changeRecord(epochs, 1).message };
-  await confirmKeyChanges(config, capsAt(config, "9"), realDeps(root, epochs, records));
+  // Floor 4: epoch 1's record (place 4) is retained and journaled; epoch 2's (place 8) is not on the server.
+  await confirmKeyChanges(config, capsAt(config, "4"), realDeps(root, epochs, records));
   assert.deepEqual(ageHistoryFor(config).map((entry) => entry.epoch_revision), ["0", "1", "2"]);
+  const journal = (await readFile(join(root, "teams", "demo", "roster.jsonl"), "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line)).filter((record) => record.type === "key_rotated").map((record) => record.epoch);
+  assert.deepEqual(journal, ["1"], "only epoch 1 came from the journal; epoch 2 came from the held chain");
 });
 
 test("one history: journaled, chain only, journaled (4 epochs), and the same after a restart", async () => {
