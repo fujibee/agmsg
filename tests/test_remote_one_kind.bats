@@ -305,3 +305,44 @@ drop_epoch_key() {
   [ "$(cat "$TEST_SKILL_DIR/teams/testteam/config.json")" = "$before_cfg" ]
   [ "$(bash "$SCRIPTS/history.sh" testteam alice 2>&1 | wc -l | tr -d ' ')" = "$before_msgs" ]
 }
+
+# mode_question_fails <fail>: the server's answer to the mode question is `fail` (garbage, 403, 404...)
+mode_question_fails() {
+  three_epoch_team
+  listing_server_with_account_key
+  curl -sS "$ENDPOINT/_test/one-kind?fail=$1" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "agmsg: Could not check with the server how team 'testteam' keeps its key, so it was not connected. Run the same command again. None of its keys were sent."
+  [ "$(account_posts | jq '.posts | length')" -eq 0 ]
+  [ "$(requests_made | grep -c '^POST /v1/connect')" -eq 0 ]
+}
+
+@test "one kind: a mode answer that is not own, default or new stops, nothing registered, no key sent" {
+  skip_if_no_age
+  mode_question_fails garbage
+}
+
+@test "one kind: a refused mode question (403) stops, nothing registered, no key sent" {
+  skip_if_no_age
+  mode_question_fails 403
+}
+
+@test "one kind: a missing mode question route (404) stops, nothing registered, no key sent" {
+  skip_if_no_age
+  mode_question_fails 404
+}
+
+@test "one kind: a team the server keeps under its own key goes today's route and no epoch is sent" {
+  skip_if_no_age
+  three_epoch_team
+  listing_server_with_account_key
+  local rid
+  rid="$(jq -r '.remote_binding.remote_team_id // empty' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  curl -sS "$ENDPOINT/_test/one-kind?team=$rid&mode=own" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  echo "$output" >&3
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  [ "$(account_posts | jq '.posts | length')" -eq 0 ]
+}
