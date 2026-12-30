@@ -5837,8 +5837,12 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
       // Any answer the server actually gave (401/403/404/409/429/5xx, carrying `error.status`) and
       // any validation, binding or storage error is thrown on exactly as before -- those are
       // decisions, not a dropped connection, and must not be read as "try again next cycle".
-      if (roundTripExpired() || !connectionLevelFailure(error)) throw error;
-      await eventCall("read-state.incomplete", { reason: failureText(error) });
+      // A bounded round whose time runs out HERE has already pulled to the end of the mail and stored it
+      // (a stop between pages never reaches this point, and a bound that ran out earlier ended the pull
+      // with its own error above). Only this machine's read mark is owed; it goes out with the next
+      // round. That is not a failure of the round, so it does not end as one.
+      if (!roundTripExpired() && !connectionLevelFailure(error)) throw error;
+      await eventCall("read-state.incomplete", { reason: roundTripExpired() ? "round-trip-bound" : failureText(error) });
     }
   }
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what
