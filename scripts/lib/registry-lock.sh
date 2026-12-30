@@ -543,12 +543,10 @@ agmsg_lock_acquire() {
           [ -f "$staged" ] || continue
           echo "agmsg: a release was interrupted: $staged is what its owner (pid ${staged##*.holder.releasing.}) staged. If that record cannot be read, nothing here can say which machine wrote it, so the lock is kept." >&2
         done
-        echo "agmsg: a lock that was made without a record (its owner was stopped in the first moments) is taken over by the next command once it is 10 minutes old; no action is needed. To clear it now, if no agmsg command is running for this team:" >&2
-        if [ -e "$lock/.owner" ] || [ -L "$lock/.owner" ]; then
-          echo "agmsg:   rm -r -- $q" >&2
-        else
-          echo "agmsg:   rmdir $q" >&2
-        fi
+        echo "agmsg: this command did not do its work. An earlier agmsg command was stopped and left this lock behind. agmsg clears it by itself once it is 10 minutes old; run this command again then. To clear it now, if no other agmsg command is running for this team:" >&2
+        # The command is complete and can be copied as it is; it moves the lock
+        # aside (a name that has not been used) instead of deleting it.
+        echo "agmsg:   mv -- $q $q.stopped-$(date +%s)" >&2
         echo "agmsg: doctor.sh lists such locks." >&2
       fi
       # The reason travels with the timeout too. If the wait was hopeless for

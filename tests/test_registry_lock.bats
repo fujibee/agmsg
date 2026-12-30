@@ -464,7 +464,9 @@ _ago() { date -v-"$1"S +%Y%m%d%H%M.%S 2>/dev/null || date -d "-$1 sec" +%Y%m%d%H
   [ "$status" -ne 0 ]
   refute grep -qF "broke a registry lock" <<<"$output"
   grep -qF "records no holder" <<<"$output"
-  grep -qF "rmdir" <<<"$output"
+  grep -qF "this command did not do its work" <<<"$output"
+  grep -qF "agmsg clears it by itself once it is 10 minutes old" <<<"$output"
+  grep -qF "mv -- " <<<"$output"
   [ -d "$lock" ]
 
   # A record whose pid is not a usable number (zero, text, past the ceiling) on
