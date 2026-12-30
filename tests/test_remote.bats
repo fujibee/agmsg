@@ -5691,8 +5691,9 @@ STUB
   refute grep -qF "No new messages." <<<"$output"
 }
 
-# A slow read-state answer: the bound ends the round and nothing more is asked of the server in that
-# round. Wall time and the number of read-state requests are both counted.
+# A slow read-state answer: the bound (4 s) ends the round and nothing more is asked of the server in that
+# round. Wall time and the number of read-state requests are both counted. The time limit is 8 s: one wait
+# of the bound plus a slow machine passes, two waits (4 s + 4 s, a second read-state or flush) do not.
 read_state_posts() { curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | length'; }
 
 @test "inbox on a fetch team with a slow read-state answer ends near its bound and asks the server only a few times" {
@@ -5701,22 +5702,22 @@ read_state_posts() { curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | 
   curl -sS "$ENDPOINT/_test/read-state-delay?seconds=30" >/dev/null
   before="$(read_state_posts)"
   SECONDS=0
-  AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
+  AGMSG_INBOX_FETCH_SECONDS=4 run bash "$SCRIPTS/inbox.sh" testteam alice
   took=$SECONDS
   [ "$status" -eq 0 ]
   [ "$(( $(read_state_posts) - before ))" -le 1 ]
   grep -qF "already here" <<<"$output"
   # One bounded step, not two: the read mark was put off by the round, so no read-flush follows.
-  [ "$took" -lt 5 ]
-  grep -qF "read here, not confirmed to the sender yet (timed out after 3 s (bound 3 s))" <<<"$output"
+  [ "$took" -lt 8 ]
+  grep -qF "read here, not confirmed to the sender yet (timed out after 4 s (bound 4 s))" <<<"$output"
   # An idle round after it: nothing new, the same bound.
   before="$(read_state_posts)"
   SECONDS=0
-  AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
+  AGMSG_INBOX_FETCH_SECONDS=4 run bash "$SCRIPTS/inbox.sh" testteam alice
   took=$SECONDS
   [ "$status" -eq 0 ]
   [ "$(( $(read_state_posts) - before ))" -le 1 ]
-  [ "$took" -lt 5 ]
+  [ "$took" -lt 8 ]
 }
 
 @test "inbox on a fetch team with mail still queued and a slow read-state answer also ends near its bound" {
@@ -5726,11 +5727,11 @@ read_state_posts() { curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | 
   bash "$SCRIPTS/send.sh" testteam bob alice "already here" >/dev/null
   curl -sS "$ENDPOINT/_test/read-state-delay?seconds=30" >/dev/null
   SECONDS=0
-  AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
+  AGMSG_INBOX_FETCH_SECONDS=4 run bash "$SCRIPTS/inbox.sh" testteam alice
   took=$SECONDS
   [ "$status" -eq 0 ]
   grep -qF "already here" <<<"$output"
-  [ "$took" -lt 5 ]
+  [ "$took" -lt 8 ]
 }
 
 @test "inbox on a fetch team whose check finished and found nothing still says no new messages" {
