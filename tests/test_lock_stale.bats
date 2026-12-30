@@ -529,8 +529,15 @@ real_claim_case() {   # <in|out|judging> <age of the directory after the claim, 
 @test "bash 3.2: a claim carries the real time; an old EMPTY marker claimed just now (freeing, releasing, judging) is not taken" {
   for kind in in out judging; do
     run real_claim_case "$kind" 0
-    [ "$status" -ne 0 ]
+    # exactly the judge's refusal (1): 8 = the stamp was not numeric, 9 = the claim could not be made
+    [ "$status" -eq 1 ]
     [ -d "$LOCK" ]
+    [ ! -e "$LOCK/.owner" ]
+    case "$kind" in
+      in) ls "$LOCK"/.freeing.[0-9]*.* >/dev/null ;;
+      judging) ls "$LOCK"/.judging.[0-9]*.* >/dev/null ;;
+      out) ls "$LOCK".owner.releasing.[0-9]*.* >/dev/null ;;
+    esac
     rm -f "$LOCK"/.freeing.* "$LOCK"/.judging.* "$LOCK".owner.releasing.*
     : > "$LOCK/.owner"; touch -t "$(ago 4000)" "$LOCK/.owner" "$LOCK"
     rm -f "$LOCK/.owner"; rmdir "$LOCK"
@@ -539,7 +546,7 @@ real_claim_case() {   # <in|out|judging> <age of the directory after the claim, 
 
 @test "bash 3.2: once the directory is over 10 minutes old and the claim older than 120 seconds, the lock is taken (freeing, judging)" {
   run real_claim_case in 700
-  [ "$status" -ne 0 ]       # a claim under 120 s old is at work, whatever the directory says
+  [ "$status" -eq 1 ]       # a claim under 120 s old is at work, whatever the directory says (not 8/9: preparation failed)
   rm -f "$LOCK"/.freeing.*; rmdir "$LOCK" 2>/dev/null || true
   mkdir "$LOCK"; : > "$LOCK/.judging.$(( $(date +%s) - 300 )).4242.h.1"
   touch -t "$(ago 700)" "$LOCK"
