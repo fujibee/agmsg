@@ -253,15 +253,6 @@ snap_seq() { curl -sS -H "Agmsg-Team-ID: $tid" "$ENDPOINT/v1/roster-snapshot" | 
   [ "$(P bash "$SCRIPTS/history.sh" cloned xan 2>/dev/null | grep -c 'to-xan-after-change')" -ge 1 ]
   [ "$(bash "$SCRIPTS/history.sh" testteam alice 2>/dev/null | grep -c 'from-X-')" -eq 3 ]
   [ "$(jq -rc 'select(.type=="key_rotated") | .epoch' "$(P_DIR)/teams/cloned/roster.jsonl" 2>/dev/null | head -n 1)" = 1 ]
-  # The way out the mismatch stop names: take the team from the server again under a new name
-  # (the old name keeps its messages and its stop; pulling over a team that has history is refused).
-  stop_P
-  run P bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" --sync fetch cloned-again
-  echo "## way out: pull again status=$status: $(echo "$output" | tail -3 | tr '\n' '|' | cut -c1-300)" >&3
-  [ "$status" -eq 0 ]
-  run P bash "$SCRIPTS/remote.sh" fetch cloned-again
-  echo "## way out: fetch status=$status: $(echo "$output" | tail -2 | tr '\n' '|' | cut -c1-200)" >&3
-  [ "$status" -eq 0 ]
 }
 
 @test "a computer that holds only the old key and pulls the team again after a key change does not send with the old key" {

@@ -760,8 +760,9 @@ export async function keyRotationPending(config) {
 // so the place is taken from the held chain (effective_from_seq - 1) and CHECKED against
 // the stream: the one message at that place is fetched, opened and compared with the
 // held epoch (number, key id, key fingerprint), then journaled like any pulled record.
-//   - the record does not match: the epoch is not put in force and the cycle ends with a
-//     plain text for the person (the sequence stays in the engine log);
+//   - the record does not match the held epoch: this computer goes on with the chain it holds,
+//     as it always did for a record it never pulled; one engine-log event names the two key ids.
+//     (A record that was PULLED and does not fit still stops in activateKeyRotations, as before.)
 //   - the place is below the server's retention floor, or the record cannot be opened
 //     here: the held chain alone puts the epoch in force, said in the engine log only;
 //   - the request fails: the error goes up and the next cycle asks again.
@@ -803,11 +804,14 @@ export async function confirmKeyChanges(config, capabilities, dependencies = {})
       createHash("sha256").update(epoch.recipients[0], "utf8").digest("hex") : null;
     if (projection?.kind !== "key_rotated" || String(projection.epoch) !== revision ||
         projection.key_id !== epoch.key_id || projection.fingerprint !== fingerprint) {
-      await note(eventCall, "key-change.mismatch", { epoch: revision, server_seq: String(place) });
-      throw new Error(`agmsg: the key change of team '${config.local_team}' does not match the keys on this computer, ` +
-        "so this team is not synced here; waiting messages stay. To take the team from the server again, " +
-        `pull it under a new name: remote.sh pull --endpoint ${config.server_url} --team-id ${config.remote_team_id} ` +
-        `${config.local_team}-again (messages here stay under '${config.local_team}'). Or ask the person who changed the key.`);
+      // Not a new stop: a computer that never pulled this record does what it always did and
+      // trusts the key chain it holds. One event with the two key ids (ids only), once per start.
+      await note(eventCall, "key-change.mismatch", { epoch: revision, server_seq: String(place),
+        held_key_id: epoch.key_id, record_key_id: projection?.key_id ?? null });
+      await recordChainOnly(config, revision);
+      await activateCall(config);
+      journaledNow = true;
+      continue;
     }
     await rosterDriverCall("apply", config, [{ type: "sync_pull_message", ...message, ...evaluated }]);
     await activateCall(config);
@@ -817,28 +821,17 @@ export async function confirmKeyChanges(config, capabilities, dependencies = {})
 }
 
 // Epochs of the HELD, authority-confirmed chain whose change record could not be checked
-// against the stream (gone below the server's retention floor, or not openable here), kept
-// next to the roster journal so a restart finds them again. They take part in the ONE ordered
-// walk in activateKeyRotations, between the journaled changes, like any other epoch.
-function chainOnlyPath(team) {
-  return join(dirname(rosterJournalPath(team)), "key-chain-only.json");
-}
+// against the stream (gone below the server's retention floor, or not openable here, or not
+// matching: see confirmKeyChanges). Kept in memory only, on the configuration of this engine
+// start, and worked out again at every start from the held chain, the journal and this
+// server's own answer: nothing durable, so nothing can outlive the binding it was decided for.
+// They take part in the ONE ordered walk in activateKeyRotations, between the journaled changes.
 async function readChainOnly(config) {
-  let stored = [];
-  try {
-    const parsed = JSON.parse(await readFile(chainOnlyPath(config.local_team), "utf8"));
-    if (Array.isArray(parsed?.epochs)) stored = parsed.epochs.map(String).filter((value) => SEQUENCE.test(value));
-  } catch { /* none recorded */ }
-  return new Set([...stored, ...(config.age_v1_chain_only ?? []).map(String)]);
+  return new Set((config.age_v1_chain_only ?? []).map(String));
 }
 async function recordChainOnly(config, revision) {
-  const all = [...await readChainOnly(config), String(revision)]
+  config.age_v1_chain_only = [...await readChainOnly(config), String(revision)]
     .filter((value, index, list) => list.indexOf(value) === index);
-  config.age_v1_chain_only = all;
-  try {
-    await mkdir(dirname(chainOnlyPath(config.local_team)), { recursive: true });
-    await writeFile(chainOnlyPath(config.local_team), `${JSON.stringify({ epochs: all })}\n`, { mode: 0o600 });
-  } catch { /* best-effort: the next cycle checks again */ }
 }
 
 async function registerHeldIdentity(config, epoch, where) {
@@ -884,8 +877,15 @@ export async function catchUpStoredRows(config, dependencies = {}) {
     const { candidates } = validateReprocessDriverPage(probe, 1, null);
     if (candidates.length > 0) {
       await eventCall("catch-up.started", {});
-      await reprocessCall(config, 100, {}, "unconfigured");
+      const result = await reprocessCall(config, 100, {}, "unconfigured");
       await activateCall(config);
+      // Rows that arrived while it ran, or that it could not finish, are still owed: not done,
+      // nothing sealed this cycle, asked again next cycle. A row no held key opens leaves this
+      // state (its reason changes), so it never waits for ever.
+      if (result?.blocking_remaining === true) {
+        await eventCall("catch-up.pending", {});
+        return { ok: false };
+      }
     }
     config.age_v1_catch_up_done = true;
     return { ok: true };
@@ -939,6 +939,12 @@ export async function activateKeyRotations(config) {
   for (const rotation of winners) {
     await takeChainOnly();
     const expectedRevision = revision + 1n;
+    if (BigInt(rotation.epoch) !== expectedRevision && ageSnapshots[Number(expectedRevision)]) {
+      // The held chain names the epoch in between and nothing has confirmed it yet (a restart
+      // forgets what was worked out): the walk stops here, the later journaled changes wait, and
+      // the cycle's check of the held chain (confirmKeyChanges) decides, then walks again.
+      break;
+    }
     if (BigInt(rotation.epoch) !== expectedRevision) {
       throw new Error(
         `key rotation epoch ${rotation.epoch} is not the next epoch ${expectedRevision}`);

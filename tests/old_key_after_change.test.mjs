@@ -467,18 +467,18 @@ test("START S1: the change record at effective_from_seq - 1 is fetched, checked 
   assert.equal(config.age_v1_runtime_history.at(-1).key_id, "key-b");
 });
 
-test("START S2: a record that does not match the held epoch puts nothing in force and ends with the plain text", async () => {
+test("START S2: a record that does not match the held epoch is no new stop: the held chain is trusted as before and one event names the two key ids", async () => {
   await useRoot();
   const { config } = await twoEpochs({ inForce: false });
   const message = { id: "550e8400-e29b-41d4-a716-446655440405", server_seq: "4", envelope: {},
-    __evaluated: { status: "importable", projection: { kind: "key_rotated", epoch: "1", key_id: "key-b", fingerprint: "0".repeat(64) } } };
-  const { journaled, deps } = startDeps(config, { records: { 4: message } });
-  await assert.rejects(confirmKeyChanges(config, startCaps(config), deps), (error) =>
-    error.message.startsWith("agmsg: the key change of team 'demo' does not match the keys on this computer, so this team is not synced here; waiting messages stay. To take the team from the server again, pull it under a new name: remote.sh pull --endpoint ") &&
-    error.message.endsWith("demo-again (messages here stay under 'demo'). Or ask the person who changed the key.") &&
-    !error.message.includes("server sequence") && error.retryable !== true);
-  assert.equal(journaled.length, 0);
-  assert.deepEqual(config.age_v1_runtime_history, []);
+    __evaluated: { status: "importable", projection: { kind: "key_rotated", epoch: "1", key_id: "key-other", fingerprint: "0".repeat(64) } } };
+  const { journaled, events, deps } = startDeps(config, { records: { 4: message } });
+  await confirmKeyChanges(config, startCaps(config), deps);
+  assert.equal(journaled.length, 0, "a record that does not fit is not journaled");
+  const event = events.find(([name]) => name === "key-change.mismatch");
+  assert.deepEqual([event[1].held_key_id, event[1].record_key_id], ["key-b", "key-other"]);
+  assert.equal(JSON.stringify(event[1]).includes("AGE-SECRET"), false);
+  assert.equal(ageHistoryFor(config).at(-1).key_id, "key-b");
 });
 
 test("START S3: a record below the retention floor is not asked for; the held chain alone puts the epoch in force, said in the engine log only", async () => {
@@ -619,9 +619,13 @@ test("one history: journaled, chain only, journaled (4 epochs), and the same aft
   const caps = capsAt(config, "4", "20");
   await confirmKeyChanges(config, caps, realDeps(root, epochs, records));
   assert.deepEqual(ageHistoryFor(config).map((entry) => entry.epoch_revision), ["0", "1", "2", "3"]);
-  // Restart: a new process holds only the chain and the files; nothing of the checking is in memory.
+  // Restart: a new process holds only the chain and the journal; nothing of the checking is in
+  // memory or on disk. Loading stops at the gap without an error (the journaled epoch after it waits),
+  // and the cycle's check of the held chain works the gap out again.
   const restarted = fresh();
   await activateKeyRotations(restarted);
+  assert.deepEqual(ageHistoryFor(restarted).map((entry) => entry.epoch_revision), ["0", "1"]);
+  await confirmKeyChanges(restarted, caps, realDeps(root, epochs, records));
   assert.deepEqual(ageHistoryFor(restarted).map((entry) => entry.epoch_revision), ["0", "1", "2", "3"]);
 });
 
@@ -640,15 +644,16 @@ test("one history: a further change arriving live after a chain-only epoch is ac
   assert.deepEqual(ageHistoryFor(config).map((entry) => entry.epoch_revision), ["0", "1", "2"]);
 });
 
-test("one history: a retained record that does not match the held chain still stops (nothing is dropped)", async () => {
+test("one history: a PULLED record that does not fit the held chain still stops activation, with today's words", async () => {
   await useRoot();
-  const { epochs, fresh, root } = await heldChain(3);
+  const { epochs, fresh, root } = await heldChain(2);
   const config = fresh();
-  const wrong = changeRecord(epochs, 2);
-  wrong.message.__evaluated.projection.fingerprint = "0".repeat(64);
-  await assert.rejects(confirmKeyChanges(config, capsAt(config, "6"),
-    realDeps(root, epochs, { [wrong.place]: wrong.message })), /does not match/);
-  assert.equal(config.age_v1_runtime_history.length >= 0, true);
+  const info = changeRecord(epochs, 1);
+  await appendFile(join(root, "teams", "demo", "roster.jsonl"), [
+    { type: "key_rotated", id: info.id, epoch: "1", key_id: "key-1", fingerprint: "0".repeat(64) },
+    { type: "roster_synced", mutation_id: info.id, server_instance_id: SERVER, remote_team_id: TEAM, server_seq: info.place },
+  ].map((value) => JSON.stringify(value)).join("\n") + "\n");
+  await assert.rejects(activateKeyRotations(config), /authority-confirmed epoch snapshot 1 does not match the key rotation at server sequence 4/);
 });
 
 // ---- catch-up of stored rows before the first seal ----
@@ -745,4 +750,38 @@ test("catch-up not finished: the cycle goes on reading and posts nothing, then p
   if (savedRoot === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
   else process.env.AGMSG_SYNC_CONNECTION_DIR = savedRoot;
   assert.ok(calls.includes("POST"), "the cycle posted nothing after the catch-up finished");
+});
+
+test("catch-up: a reprocess that reports rows still owed is not done: nothing sealed, asked again; a row no key opens does not keep it open", async () => {
+  const { config } = await twoEpochs({ inForce: false });
+  const candidatePage = [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
+    { type: "sync_reprocess_candidate", server_seq: "4", id: "550e8400-e29b-41d4-a716-446655440998", server_received_at: "2026-01-01T00:00:00Z", envelope: {}, prior_status: "unsupported_cipher" },
+    { type: "sync_reprocess_page", next_after: null, has_more: false }];
+  let remaining = true;
+  const deps = {
+    driverCall: async () => candidatePage,
+    reprocessCall: async () => ({ blocking_remaining: remaining }),
+    activateKeyRotationsCall: async () => {},
+    eventCall: async () => {},
+  };
+  assert.equal((await catchUpStoredRows(config, deps)).ok, false);
+  assert.equal(config.age_v1_catch_up_done, undefined);
+  // The remaining row is one no held key opens: it left the owed state, so the reprocess says so.
+  remaining = false;
+  assert.equal((await catchUpStoredRows(config, deps)).ok, true);
+  assert.equal(config.age_v1_catch_up_done, true);
+});
+
+test("one history: what was worked out for one start is not carried to another binding or a rename (nothing is kept on disk)", async () => {
+  await useRoot();
+  const { epochs, fresh, root } = await heldChain(3);
+  const first = fresh();
+  await confirmKeyChanges(first, capsAt(first, "20"), realDeps(root, epochs, {}));
+  assert.deepEqual(ageHistoryFor(first).map((entry) => entry.epoch_revision), ["0", "1", "2"]);
+  // The same local name on another server / team, or after a rename: a new configuration object.
+  const rebound = { ...fresh(), server_instance_id: "018f3f7e-0000-7000-8000-0000000000aa", remote_team_id: "018f3f7e-0000-7000-8000-0000000000bb" };
+  await activateKeyRotations(rebound);
+  assert.deepEqual(ageHistoryFor(rebound).map((entry) => entry.epoch_revision), ["0"]);
+  const { readdir } = await import("node:fs/promises");
+  assert.equal((await readdir(join(root, "teams", "demo"))).some((name) => name.includes("chain-only")), false);
 });
