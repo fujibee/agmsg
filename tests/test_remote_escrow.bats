@@ -14,9 +14,12 @@ setup() {
   bash "$SCRIPTS/join.sh" testteam alice claude-code /tmp/project-a
   MOCK_PID=""
   MOCK_PID2=""
+  TIMEOUT_LOOP_PID=""
+  TIMEOUT_RELEASE=""
 }
 
 teardown() {
+  cleanup_timeout_loop
   if [ -f "$TEST_SKILL_DIR/run/install.db" ]; then
     bash "$SCRIPTS/daemon.sh" stop >/dev/null 2>&1 || true
   fi
@@ -73,6 +76,19 @@ kill_if_ours() {
 # the engine this install started, and the mock this test started
 ours_engine() { kill_if_ours "$1" "$SCRIPTS/internal/remote-sync.mjs"; }
 ours_mock() { kill_if_ours "$1" "mock_remote_server.py" "$TEST_SKILL_DIR/"; }
+
+# Registered before any assertion in the hanging-confirmation test. Release
+# its descendant before ending the loop, on success or an early test failure.
+cleanup_timeout_loop() {
+  [ -z "${TIMEOUT_RELEASE:-}" ] || : > "$TIMEOUT_RELEASE" 2>/dev/null || true
+  [ -n "${TIMEOUT_LOOP_PID:-}" ] || return 0
+  if [ -f "$TEST_SKILL_DIR/timeout-offers" ]; then
+    wait_for_file_contains "$TEST_SKILL_DIR/timeout-descendant-closed" done || true
+  fi
+  kill_if_ours "$TIMEOUT_LOOP_PID" "$TEST_SKILL_DIR/timeout-loop.mjs"
+  wait "$TIMEOUT_LOOP_PID" 2>/dev/null || true
+  TIMEOUT_LOOP_PID=""
+}
 
 # start_mock [VAR=value ...]: the fixture on an OS-assigned port, with the
 # given knobs. Sets ENDPOINT.
@@ -3019,8 +3035,10 @@ if [ "${1:-}" = escrow-sync ]; then
   printf 'started\n' >> "$root/timeout-offers"
   if [ ! -f "$root/timeout-release" ]; then
     node -e 'const fs=require("node:fs");const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);process.exit(0)}},20)' "$root/timeout-release"
+    printf 'done\n' > "$root/timeout-descendant-closed"
     exit 1
   fi
+  printf 'done\n' > "$root/timeout-descendant-closed"
   exit 0
 fi
 exec bash "$(dirname "$0")/remote.actual.sh" "$@"
@@ -3040,13 +3058,14 @@ await runLoop(await loadConfig("testteam"), {}, {
 LOOP
   . "$SCRIPTS/lib/storage.sh"
   agmsg_storage_load
+  TIMEOUT_RELEASE="$TEST_SKILL_DIR/timeout-release"
   SKILL_DIR="$TEST_SKILL_DIR" AGMSG_SYNC_STORAGE_DIR="$(agmsg_storage_dir)" \
     AGMSG_SYNC_TRUST_DIR="$TEST_SKILL_DIR/run/remote-trust" \
     AGMSG_SYNC_DRIVER="$SCRIPTS/internal/storage-sync-driver.sh" AGMSG_SYNC_NODE_BIN="$(command -v node)" \
     AGMSG_SYNC_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher-cli.mjs" \
     AGMSG_SYNC_LOG_FILE="$TEST_SKILL_DIR/timeout-loop.log" \
     node "$TEST_SKILL_DIR/timeout-loop.mjs" > "$TEST_SKILL_DIR/timeout-loop.stderr" 2>&1 &
-  local loop_pid=$!
+  TIMEOUT_LOOP_PID=$!
   local pending="$TEST_SKILL_DIR/run/remote-sync.testteam.escrow-pending.json"
   if ! wait_for_file_contains "$pending" 'timed_out'; then
     cat "$TEST_SKILL_DIR/timeout-loop.stderr" >&2
@@ -3085,7 +3104,7 @@ LOOP
   [ "$marked" -gt 0 ]
   [ -f "$pending" ]
   [ "$(wc -l < "$TEST_SKILL_DIR/timeout-offers" | tr -d ' ')" -eq 1 ]
-  touch "$TEST_SKILL_DIR/timeout-release"
+  touch "$TIMEOUT_RELEASE"
   deadline=$((SECONDS + 20))
   while [ "$SECONDS" -lt "$deadline" ]; do
     [ -f "$pending" ] || break
@@ -3093,6 +3112,5 @@ LOOP
   done
   [ ! -f "$pending" ]
   [ "$(wc -l < "$TEST_SKILL_DIR/timeout-offers" | tr -d ' ')" -eq 2 ]
-  kill "$loop_pid"
-  wait "$loop_pid" || true
+  cleanup_timeout_loop
 }
