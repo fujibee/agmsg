@@ -2498,6 +2498,8 @@ repair_body_for_recorded_kind() {   # <mode, or "none"> -> runs the repair, leav
   [ "$status" -eq 0 ]
   [ "$(printf '%s' "$output" | jq -r '.key_status.state')" = approval_required ]
   [ "$(printf '%s' "$output" | jq -r '.key_status.command')" != null ]
+  [ "$(printf '%s' "$output" | jq 'has("messages_sealed_with_older_key")')" = true ]
+  [ "$(printf '%s' "$output" | jq '.messages_sealed_with_older_key')" = 0 ]
   has "$output" "escrow-install"
 }
 
