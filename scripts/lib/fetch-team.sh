@@ -36,6 +36,27 @@ agmsg_fetch_lock_live() {
   _agmsg_pid_alive_local "$pid"
 }
 
+# How long the key step may run, in seconds. A plain shell variable assigned at load, not read from the
+# environment: a test shell sets it after sourcing this file.
+_agmsg_key_step_limit=25
+
+# The key step runs as its own process group (job control gives a background job its own group). The group
+# holds the step AND a sleeper that kills the whole group at the limit, so the limit holds whoever dies: the
+# caller only waits for the group's end, and if the caller is stopped (agmsgd stops a delivery after its own
+# timeout) the sleeper still ends the step. No daemon and no file are kept; a group that finished early
+# takes its sleeper down with it. KILL, not TERM: the install is atomic (temp + link or rename), so a cut
+# leaves no half key, and a step that ignores TERM cannot outlive its limit.
+_agmsg_run_key_step() {
+  local remote="$1" team="$2" limit="$3"
+  bash -c '
+    bash "$1" escrow-sync "$2" --fetch 3>&- 4>&- & step=$!
+    ( trap '"'"'kill "$nap" 2>/dev/null; exit 0'"'"' TERM; sleep "$3" 3>&- 4>&- & nap=$!; wait "$nap"; kill -KILL 0 ) 3>&- 4>&- & dog=$!
+    wait "$step"; rc=$?
+    kill "$dog" 2>/dev/null; wait "$dog" 2>/dev/null
+    exit "$rc"
+  ' _ "$remote" "$team" "$limit"
+}
+
 # agmsg_fetch_round <team> <seconds>
 # One bounded round trip. Sets AGMSG_FETCH_REASON (one line, no address). Returns 0
 # only when the round trip finished AND the store itself reports nothing left
@@ -63,6 +84,41 @@ agmsg_fetch_round() {
       out="$(bash "$remote" fetch "$team" --bound "$left" --no-keys 2>"$err_file")" || rc=$?
     fi
   fi
+  # 18: the one-shot engine says a newer team key is needed. This round trip left the key step out for speed,
+  # so run it once, here, and repeat the round trip once. The key step has its OWN limit (25 s, not part of
+  # the command's bound: a read with 5 s would stop it every time and the host would never get the key),
+  # and the repeated round trip gets a fresh bound of the command's own size. It runs only on that stated
+  # status, so an ordinary round trip pays nothing for it. No approval page
+  # is opened from here (escrow-sync --fetch never asks for one). When the key step fails, its own
+  # reason is what the person reads.
+  local key_reason="" key_err="" key_rc=0
+  if [ "$rc" -eq 18 ]; then
+    if key_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-key.XXXXXX")"; then
+      # It runs in the background and is stopped at its own limit (its own network calls end by their own
+      # limits afterwards).
+      set -m
+      _agmsg_run_key_step "$remote" "$team" "$_agmsg_key_step_limit" >/dev/null 2>"$key_err" 3>&- 4>&- &
+      local key_pid=$!
+      set +m
+      wait "$key_pid" || key_rc=$?
+      # Killed by its own sleeper at the limit: say so.
+      if [ "$key_rc" -eq 137 ]; then
+        key_rc=124
+        echo "the key step did not finish within its limit (${_agmsg_key_step_limit} s)" >> "$key_err"
+      fi
+      while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || key_reason="$line"; done < "$key_err"
+      rm -f "$key_err"
+      key_reason="${key_reason#agmsg: }"
+      case "$key_reason" in *agsy_*) key_reason="${key_reason%%agsy_*}(address withheld)" ;; esac
+      if [ "$key_rc" -eq 10 ]; then
+        rc=0
+        out="$(bash "$remote" fetch "$team" --bound "$seconds" --no-keys 2>"$err_file")" || rc=$?
+        key_reason=""
+      elif [ "$key_rc" -ne 0 ] && [ -z "$key_reason" ]; then
+        key_reason="the key step failed (exit $key_rc)"
+      fi
+    fi
+  fi
   while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || AGMSG_FETCH_REASON="$line"; done < "$err_file"
   rm -f "$err_file"
   AGMSG_FETCH_REASON="${AGMSG_FETCH_REASON#agmsg: }"
@@ -75,6 +131,7 @@ agmsg_fetch_round() {
       return 1 ;;
     75) AGMSG_FETCH_REASON="another fetch of this team is running" ;;
     14) AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
+    18) [ -z "$key_reason" ] || AGMSG_FETCH_REASON="a newer team key is needed and could not be fetched: $key_reason" ;;
     *) [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip failed (exit $rc)" ;;
   esac
   return "$rc"

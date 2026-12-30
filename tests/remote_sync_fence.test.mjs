@@ -221,6 +221,31 @@ test("publishIdentityExclusive: two different keys for one key id, only the firs
   assert.equal(existsSync(destination), true);
 });
 
+test("publishIdentityExclusive: a run cut after the temp file (a stray temp, no key file) is finished by the next run; a run cut after the key file is accepted again", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  if (spawnSync("age-keygen", ["--version"]).error) { t.skip("age-keygen is not installed"); return; }
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, readdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const { publishIdentityExclusive } = await import("../scripts/internal/remote-sync.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-cut-"));
+  const source = join(dir, "src.key");
+  const out = execFileSync("age-keygen", [], { encoding: "utf8" });
+  writeFileSync(source, out.split("\n").filter((l) => l.startsWith("AGE-SECRET-KEY-")).join("\n") + "\n", { mode: 0o600 });
+  const destination = join(dir, "keys", "epoch-cut.key");
+  mkdirSync(join(dir, "keys"), { recursive: true });
+  // A run killed after writing its temp file and before the link: a stray temp (a half-written one too), no key file.
+  writeFileSync(`${destination}.99999.deadbeef.tmp`, "AGE-SECRET-KEY-HALF", { mode: 0o600 });
+  assert.equal(existsSync(destination), false, "a cut before the link leaves no key file, so no half key is ever in use");
+  await publishIdentityExclusive(destination, source);
+  assert.equal(readFileSync(destination, "utf8"), readFileSync(source, "utf8"));
+  // A run killed after the key file and before the configuration step: the next run finds the same key and goes on.
+  await publishIdentityExclusive(destination, source);
+  assert.equal(readFileSync(destination, "utf8"), readFileSync(source, "utf8"));
+  assert.ok(readdirSync(join(dir, "keys")).includes("epoch-cut.key"));
+});
+
 test("keyRotationPending: a rotation announced but not yet in force holds new sealing, and clears once it is", async () => {
   const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
