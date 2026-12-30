@@ -14,6 +14,8 @@
 //
 // Usage:
 //   install [options]   Fetch and run the canonical setup.sh.
+//   (no arguments)      The same as install when no install is on this machine;
+//                       otherwise usage, exit 2.
 //   help, --help        Print usage.
 //   --version           Print this package's and the installed runtime's version.
 //   <anything else>     Run the installed runtime's command with the same args.
@@ -103,13 +105,34 @@ function checkInstall(dir, label) {
   if (exists(path.join(dir, 'scripts'))) {
     return { error: true, lines: [
       'agmsg: ' + label + ' has no agmsg command (an older version). Update it:',
-      '  agmsg install'
+      '  npx agmsg install'
     ] };
   }
   return { error: true, lines: [
     'agmsg: ' + label + ' is not installed. Install first:',
-    '  agmsg install'
+    '  npx agmsg install'
   ] };
+}
+
+// What `agmsg` with no arguments finds on this machine. 'none' only when there
+// is no trace of any install: no default install directory at all (complete or
+// not) and no named install (one made with `--cmd <name>`, recognised by its
+// own runtime or send.sh). Anything else is 'present', and the entry prints
+// help instead of installing, so an existing or damaged install is never
+// replaced without being asked for by name.
+function installState(env, skillsDirForTest) {
+  if (env.AGMSG_CMD !== undefined && env.AGMSG_CMD !== '') return 'present';
+  const root = skillsDirForTest || skillsRoot();
+  if (exists(path.join(root, 'agmsg'))) return 'present';
+  let names = [];
+  try {
+    names = fs.readdirSync(root);
+  } catch (_) {
+    return 'none';
+  }
+  const named = names.some((n) =>
+    exists(path.join(root, n, 'scripts', 'agmsg')) || exists(path.join(root, n, 'scripts', 'send.sh')));
+  return named ? 'present' : 'none';
 }
 
 function printHelp() {
@@ -122,6 +145,8 @@ function printHelp() {
     '  agmsg plugin <command>    manage plugin drivers (list|install|update|remove|trust|untrust)',
     '  agmsg --version           show this package and the installed runtime version',
     '  agmsg help                show this message',
+    '',
+    'No agmsg command on this machine yet? Install with: npx agmsg install',
     '',
     'Every command other than install is run by the agmsg install on this',
     'machine (AGMSG_CMD=<name> picks an install made with `--cmd <name>`).',
@@ -242,6 +267,10 @@ function main() {
     // Forward anything after `install` (e.g. `agmsg install --cmd m`) to
     // setup.sh, which passes "$@" through to install.sh.
     runInstaller(args.slice(1));
+  } else if (args.length === 0 && installState(process.env) === 'none') {
+    // A bare `npx agmsg` on a machine with no install is the README's first
+    // command: it installs, exactly as `agmsg install` does.
+    runInstaller([]);
   } else if (args.length === 0 || args[0] === '--help' || args[0] === '-h' || args[0] === 'help') {
     printHelp();
     process.exit(args.length === 0 ? 2 : 0);
@@ -270,4 +299,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { toBashPath, resolveRuntime, runRuntime };
+module.exports = { toBashPath, resolveRuntime, runRuntime, installState };
