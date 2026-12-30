@@ -10,6 +10,7 @@ server is the permission, the same as the real one (docs/design/remote-sync.md).
 import hashlib
 import json
 import os
+import socket
 import secrets
 import subprocess
 import sys
@@ -504,6 +505,9 @@ PUSH_GATE = int(os.environ.get("MOCK_PUSH_GATE", "0") or "0")
 # client's own refusal record. "Space frees up" is simply count running out,
 # with no server restart and no re-registration.
 PUSH_FAIL_NEXT = [0, 0, "", ""]  # count, status, code, message
+# GET /_test/read-state-delay?seconds=<n>: every POST /v1/read-state/sync is answered n seconds after it
+# arrives (it is counted in /_test/read-state-posts when it arrives), the way a slow server answers.
+READ_STATE_DELAY = [0.0]
 PUSH_GATE_STATE = {"in_flight": 0, "max_in_flight": 0, "reached": False}
 PUSH_GATE_EVENT = threading.Event()
 STORE_LOCK = threading.Lock()
@@ -1011,6 +1015,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/_test/token-fail-next"):
             TOKEN_FAIL_NEXT[0] = int(self.path.partition("?count=")[2] or "0")
             self._send_json(200, {"count": TOKEN_FAIL_NEXT[0]})
+            return
+        if self.path.startswith("/_test/read-state-delay"):
+            READ_STATE_DELAY[0] = float((urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("seconds") or ["0"])[0])
+            self._send_json(200, {"seconds": READ_STATE_DELAY[0]})
             return
         if self.path.startswith("/_test/push-fail-next"):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -1935,6 +1943,21 @@ class Handler(BaseHTTPRequestHandler):
                 READ_STATE_POSTS.append(json.loads(raw))
             except Exception:
                 READ_STATE_POSTS.append(None)
+            if READ_STATE_DELAY[0]:
+                # Late, but not deaf: this server handles one request at a time, so a client that gave up
+                # (closed its connection) frees it at once instead of keeping every later request waiting.
+                _until = time.time() + READ_STATE_DELAY[0]
+                self.connection.setblocking(False)
+                while time.time() < _until:
+                    try:
+                        if self.connection.recv(1, socket.MSG_PEEK) == b"":
+                            break
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+                self.connection.setblocking(True)
             try:
                 _posted_team = self.headers.get("Agmsg-Team-ID", "") or PULL_TEAM_ID
                 for _update in (json.loads(raw).get("updates") or []):

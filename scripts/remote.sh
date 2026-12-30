@@ -8075,12 +8075,25 @@ cmd_fetch() {
   fi
   line=""
   while IFS= read -r l || [ -n "$l" ]; do case "$l" in *'"event":"fetch.summary"'*) line="$l" ;; esac; done < "$out"
-  sent=0 unsent="" pulled=0 blocked="" more=false
+  sent=0 unsent="" pulled=0 blocked="" more=false catching=""
   [[ "$line" =~ \"sent\":([0-9]+) ]] && sent="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"queued\":([0-9]+) ]] && unsent="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"pulled\":([0-9]+) ]] && pulled="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"blocked\":\"([^\"]*)\" ]] && blocked="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"more_waiting\":true ]] && more=true
+  # This round's read marks could not go out in time (the bound ran out after the mail was read): a caller that
+  # would send them in the same run does not, they go with the next round trip. Said into the file the caller
+  # named (agmsg_fetch_round); a hand-run command names none and prints nothing extra.
+  if [[ "$line" =~ \"read_state_owed\":true ]] && [ -n "${AGMSG_FETCH_FLAGS_FILE:-}" ]; then
+    printf 'read_state_owed\n' > "$AGMSG_FETCH_FLAGS_FILE" 2>/dev/null || true
+  fi
+  # A bounded round trip that stopped between pages of a long backlog: the server was reached, this computer is
+  # still reading older messages. Exit 4 (not a failure; nothing is lost, the place is saved page by page).
+  [[ "$line" =~ \"catching_up\":\"([0-9]+)\" ]] && catching="${BASH_REMATCH[1]}"
+  if [ -n "$catching" ]; then
+    echo "agmsg: team '$team' is still reading older messages: about $catching to go (fetched $pulled this time)" >&2
+    exit 4
+  fi
   # Owed takes priority over every other successful-round outcome below,
   # including the ordinary "something queued for the next round trip" case:
   # a caller that reads exit 3 (unlike 1/12/14) as "the check still counts,

@@ -19,6 +19,157 @@ teardown() {
   teardown_test_env
 }
 
+@test "a new owner recovers its marker after a live judge interrupts its read-back" {
+  run env REGISTRY_LOCK_LIB="$SCRIPTS/lib/registry-lock.sh" PROBE_ROOT="$BATS_TEST_TMPDIR/readback" \
+    bash "$BATS_TEST_DIRNAME/helpers/registry-lock-own-marker.sh"
+  [ "$status" -eq 0 ]
+  grep -qF 'acquire=0 readback=1' <<<"$output"
+}
+
+@test "live marker stays in place through repeated judges" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    mkdir "$1"
+    printf "token owner-A\npid %s\nhost %s\n" "$$" "$HOSTNAME" > "$1/.owner"
+    ln "$1/.owner" "$1/../original-marker"
+    moves=0
+    mv() { moves=$((moves + 1)); return 99; }
+    for i in 1 2 3 4 5 6 7 8; do
+      ! _agmsg_lock_break_stale "$1" "token judge-J" judge-J || exit 1
+    done
+    [ "$moves" -eq 0 ] || exit 2
+    [ "$1/.owner" -ef "$1/../original-marker" ] || exit 3
+  ' _ "$LOCK"
+  [ "$status" -eq 0 ]
+}
+
+@test "a false-success mkdir cannot acquire while a live marker is judged" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    mkdir "$1"
+    _agmsg_lock_claim_owner "$1" $'"'"'token owner-A\n'"'"' owner-A || exit 1
+    lock="$1"
+    mkdir() { return 0; }
+    _agmsg_lock_judge_gone() {
+      if _agmsg_dir_take "$lock" $'"'"'token owner-C\n'"'"' owner-C; then
+        : > "$lock/../third-acquired"
+      fi
+      return 1
+    }
+    ! _agmsg_lock_break_stale "$1" "token judge-J" judge-J || exit 2
+    [ ! -e "$1/../third-acquired" ] || exit 3
+    [ "$(_agmsg_lock_file_token "$1/.owner")" = owner-A ] || exit 4
+  ' _ "$LOCK"
+  [ "$status" -eq 0 ]
+}
+
+@test "a changed live token is preserved when a third marker blocks restoration" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    mkdir "$1"
+    lock="$1"
+    printf "token dead-D\n" > "$lock/.owner"
+    _agmsg_lock_judge_gone() {
+      if [ ! -f "$lock/first-look" ]; then
+        : > "$lock/first-look"
+        printf "token live-B\n" > "$lock/.owner"
+        printf "dead first look"
+        return 0
+      fi
+      printf "token third-C\n" > "$lock/.owner"
+      return 1
+    }
+    ! _agmsg_lock_break_stale "$lock" "token judge-J" judge-J || exit 1
+    [ "$(_agmsg_lock_file_token "$lock/.owner")" = third-C ] || exit 2
+    set -- "$lock"/.judging.*
+    [ "$#" -eq 1 ] || exit 3
+    [ "$(_agmsg_lock_file_token "$1")" = live-B ] || exit 4
+  ' _ "$LOCK"
+  [ "$status" -eq 0 ]
+}
+
+@test "marker recovery adopts only this attempt's nonempty token" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    mkdir "$1"
+    printf "token other\n" > "$1/.owner"
+    ! _agmsg_lock_marker_is_ours "$1" mine || exit 1
+    ! _agmsg_lock_marker_is_ours "$1" "" || exit 2
+    printf "token mine\n" > "$1/.owner"
+    _agmsg_lock_marker_is_ours "$1" mine || exit 3
+    ! _agmsg_lock_marker_is_ours "$1" "" || exit 4
+  ' _ "$LOCK"
+  [ "$status" -eq 0 ]
+}
+
+@test "a marker moved between the file check and open keeps stderr empty" {
+  mkdir "$LOCK"
+  printf 'token mine\n' > "$LOCK/.owner"
+  run env MARKER="$LOCK/.owner" PROBE_STDERR="$BATS_TEST_TMPDIR/marker.stderr" bash -c '
+    source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    function [ {
+      builtin [ "$@"; local result=$?
+      if [[ "${1:-}" = -f && "${2:-}" = "$MARKER" && "$result" = 0 ]]; then
+        command mv "$MARKER" "$MARKER.aside"
+      fi
+      return "$result"
+    }
+    _agmsg_lock_read_token "$MARKER" 2> "$PROBE_STDERR"
+    builtin [ -z "$_AGMSG_LOCK_TOK" ] || exit 1
+    builtin [ ! -s "$PROBE_STDERR" ] || { cat "$PROBE_STDERR"; exit 2; }
+  '
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "the shell checks its restored marker once more before the budget expires" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    _agmsg_dir_take() { mkdir -p "$1"; return 1; }
+    _agmsg_lock_break_stale() { printf "%s" "$2" > "$1/.owner"; return 1; }
+    AGMSG_LOCK_SECONDS=0 agmsg_lock_acquire "$1" || exit 1
+    [ -s "$1/.config.lock.holder" ] || exit 2
+    agmsg_lock_release
+    [ ! -d "$1/.config.lock" ]
+  ' _ "$TEAM_DIR"
+  [ "$status" -eq 0 ]
+}
+
+@test "Node recovers its marker after the creation read-back was interrupted" {
+  run env M="$SCRIPTS/internal/remote-sync.mjs" L="$LOCK" node "$BATS_TEST_DIRNAME/helpers/registry-lock-own-marker.mjs" readback
+  [ "$status" -eq 0 ]
+  grep -qF '"misses":1' <<<"$output"
+}
+
+@test "Node recovers its marker after a takeover helper reports a read-back failure" {
+  run env M="$SCRIPTS/internal/remote-sync.mjs" L="$LOCK" node "$BATS_TEST_DIRNAME/helpers/registry-lock-own-marker.mjs" takeover
+  [ "$status" -eq 0 ]
+  grep -qF '"judgements":1' <<<"$output"
+}
+
+@test "Node never recovers another token's marker" {
+  run env M="$SCRIPTS/internal/remote-sync.mjs" L="$LOCK" node "$BATS_TEST_DIRNAME/helpers/registry-lock-own-marker.mjs" foreign
+  [ "$status" -eq 0 ]
+  grep -qF '"entered":false' <<<"$output"
+}
+
+@test "takeover recovers its own marker when another judge made its read-back fail" {
+  for state in owner missing; do
+    local dir="$BATS_TEST_TMPDIR/takeover-$state"
+    mkdir "$dir"
+    run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+      lock="$1"
+      [ "$2" != owner ] || printf "token dead\n" > "$lock/.owner"
+      _agmsg_lock_judge_gone() { echo dead; }
+      _agmsg_lock_claim_owner() {
+        ( umask 077; set -C; printf "%s" "$2" > "$1/.owner" ) || return 1
+        return 1 # created, moved aside during read-back, then restored
+      }
+      _agmsg_lock_break_stale "$lock" "token mine
+pid $$
+host $HOSTNAME
+" mine || exit 1
+      _agmsg_lock_marker_is_ours "$lock" mine
+    ' _ "$dir" "$state"
+    [ "$status" -eq 0 ]
+  done
+}
+
 # A time <n> seconds ago, in touch -t form (BSD and GNU).
 ago() { date -v-"$1"S +%Y%m%d%H%M.%S 2>/dev/null || date -d "-$1 sec" +%Y%m%d%H%M.%S; }
 
@@ -213,10 +364,15 @@ host h
   bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; sleep 20' _ "$TEAM_DIR" & BG_PIDS="$!"
   for _ in $(seq 1 50); do [ -s "$LOCK/.owner" ] && [ -s "$LOCK.holder" ] && break; sleep 0.1; done
   tok="$(sed -n 's/^token //p' "$LOCK/.owner")"
-  # the owner finishes while the judge looks: the judge's look is stubbed to be that moment
+  # The first look saw a dead predecessor; a replacement now releases during
+  # the second look. Only that second judgement moves a live marker aside.
   run env TOK="$tok" bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh";
-    _agmsg_lock_judge_gone() { : > "$1/.released.$TOK"; return 1; }
-    _agmsg_lock_judge_gone() { : > "$LOCKDIR/.released.$TOK"; return 1; }
+    _agmsg_lock_judge_gone() {
+      if [ ! -e "$LOCKDIR/../first-look" ]; then
+        : > "$LOCKDIR/../first-look"; echo gone; return 0
+      fi
+      : > "$LOCKDIR/.released.$TOK"; return 1
+    }
     LOCKDIR="$1" _agmsg_lock_break_stale "$1" "token J
 " J; [ ! -d "$1" ] && echo FREED' _ "$LOCK"
   grep -qF "FREED" <<<"$output"

@@ -4604,23 +4604,97 @@ test("cycle: a binding-mismatch/validation failure at the read-state step still 
     })), /does not match this binding/u);
 });
 
-test("cycle: a read mark that is cut on all its tries still rethrows when the round's own bound has expired", async () => {
+// The bound is read in two places that must not be mixed up. Before the end of the mail was read, an
+// expired bound is still the round's timeout. After it (everything pulled is stored), only this machine's
+// read mark is owed: it goes with the next round and the round is a success. (The earlier rule, "an
+// expired bound always rethrows from the read-state round", was narrowed on purpose.)
+const resetExpiredBound = () => { startRoundTripDeadline(null); stopRoundTripDeadline(); };
+
+test("cycle: a bound that runs out before the end of the mail was read still rethrows (the round's timeout)", async () => {
   startRoundTripDeadline(1);
   try {
     expireRoundTrip("test bound");
+    const base = idleCycleBaseDeps();
     await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
       idleCycleBaseDeps({
-        extra: { ...idleDrivers(), readStateCycleCall: async () => {
-          throw Object.assign(new Error("fetch failed"), { stage: "request sent", tries: 1 });
+        extra: { ...idleDrivers(), requestCall: async (cfg, path, init) => {
+          if (path.startsWith("/v1/messages?after=")) throw Object.assign(new Error("fetch failed"), { stage: "request sent", tries: 1 });
+          return base.requestCall(cfg, path, init);
         } },
       })), /fetch failed/u);
   } finally {
     // stopRoundTripDeadline clears the controller but not `expired` (by design, for a round that
     // is still open to be read after it ends); starting and immediately stopping a fresh one
     // resets it, so this test does not leave a stuck-expired round for the tests that run after it.
-    startRoundTripDeadline(null);
-    stopRoundTripDeadline();
+    resetExpiredBound();
   }
+});
+
+test("cycle: an expired bound does not hide a decision: an HTTP answer, a binding or a validation error still fail the round", async () => {
+  const failures = [
+    Object.assign(new Error("HTTP 503 unavailable"), { status: 503, tries: 1 }),
+    Object.assign(new Error("HTTP 403 forbidden"), { status: 403, tries: 1 }),
+    new Error("read-state page's server_instance_id does not match this binding"),
+    new Error("the storage driver said no"),
+    // the real binding-mismatch shape of a request (no status, a reply status and the try count), and a
+    // success answer whose binding check failed
+    Object.assign(new Error("server binding mismatch"), { code: "binding-mismatch", replyStatus: 403, replyCode: "forbidden", tries: 1 }),
+    Object.assign(new Error("response binding does not match this team"), { code: "binding-mismatch", tries: 1 }),
+    // a proxy that answered, and a certificate the machine refused: no HTTP status, but a decision
+    Object.assign(new TypeError("fetch failed: the proxy refused to open a tunnel (proxy answered 407)"),
+      { code: "ERR_PROXY_TUNNEL", proxyStatus: 407, tries: 1, stage: "request sent" }),
+    Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("unable to verify the first certificate"), { code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" }), tries: 1 }),
+  ];
+  for (const failure of failures) {
+    startRoundTripDeadline(1);
+    try {
+      expireRoundTrip("test bound");
+      await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+        idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { throw failure; } } })),
+      (error) => error === failure, failure.message);
+    } finally {
+      resetExpiredBound();
+    }
+  }
+});
+
+test("cycle: a connection cut in the read-state round that is not the bound's own is not reported as owed to the bound", async () => {
+  const events = [];
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      extra: { ...idleDrivers(), eventCall: async (name, data) => { events.push([name, data]); },
+        readStateCycleCall: async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }); } },
+    }));
+  assert.ok(result);
+  assert.equal(result.readStateOwed, undefined, "no bound ran out, so the caller must not say it did");
+  assert.equal(events.filter(([name]) => name === "read-state.incomplete").length, 1);
+});
+
+test("cycle: a bound that runs out in the read-state round after the end of the mail is a success; the read mark is owed to the next round", async () => {
+  const events = [];
+  let readStateRounds = 0;
+  startRoundTripDeadline(1);
+  try {
+    expireRoundTrip("test bound");
+    const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({
+        extra: { ...idleDrivers(), eventCall: async (name, data) => { events.push([name, data]); },
+          readStateCycleCall: async () => {
+            readStateRounds += 1;
+            throw Object.assign(new Error("test bound"), { stage: "request sent", tries: 1 });
+          } },
+      }));
+    assert.ok(result, "the round ended with its result, not an error");
+    assert.equal(result.readStateOwed, true, "the result says the read mark is owed to the next round");
+    assert.equal(readStateRounds, 1);
+    assert.deepEqual(events.filter(([name]) => name === "read-state.incomplete").map(([, data]) => data.reason), ["round-trip-bound"]);
+  } finally {
+    resetExpiredBound();
+  }
+  // The next round (a bound that does not run out) asks for the read mark again.
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { readStateRounds += 1; } } }));
+  assert.equal(readStateRounds, 2, "the read-state round runs again on the next round");
 });
 
 test("cycle: the first prepare cannot arm (no paths to fingerprint before it yet) and hands its reported paths on", async () => {

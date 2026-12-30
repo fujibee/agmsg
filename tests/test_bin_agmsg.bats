@@ -9,10 +9,98 @@ BIN="$BATS_TEST_DIRNAME/../bin/agmsg.js"
   grep -Fq -- "agmsg daemon" <<<"$output"
 }
 
-@test "bin/agmsg.js: no arguments prints usage and exits 2 (it must not start an install)" {
-  run node "$BIN"
+# `agmsg` with no arguments: installs when this machine has no install at all
+# (the README's first command is a bare `npx agmsg`), prints usage otherwise.
+# The fake curl writes a setup.sh that reports how it was run, so nothing
+# reaches the network. HOME and USERPROFILE both point at the test's own home.
+_bare_run() {
+  local home="$1"
+  local bin="$BATS_TEST_TMPDIR/stub"
+  mkdir -p "$bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && { out="$2"; shift; }; shift; done' \
+    "printf '%s\n' '#!/usr/bin/env bash' 'echo \"SETUP_RAN args=[\$*] ref=\$AGMSG_REF\"' 'exit 5' > \"\$out\"" \
+    "touch '$bin/.curl-called'" > "$bin/curl"
+  chmod +x "$bin/curl"
+  run env -u AGMSG_CMD HOME="$home" USERPROFILE="$home" PATH="$bin:$PATH" node "$BIN"
+}
+
+@test "bin/agmsg.js: no arguments with an empty HOME runs the install, as install does" {
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home"
+  _bare_run "$home"
+  [ "$status" -eq 5 ]
+  grep -Fq -- "agmsg: downloading installer for " <<<"$output"
+  grep -Fq -- "SETUP_RAN args=[] ref=v" <<<"$output"
+}
+
+@test "bin/agmsg.js: no arguments with a default install prints usage, exit 2, no install" {
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home/.agents/skills/agmsg/scripts"
+  touch "$home/.agents/skills/agmsg/scripts/agmsg"
+  _bare_run "$home"
   [ "$status" -eq 2 ]
   grep -Fq -- "Usage:" <<<"$output"
+  grep -Fq -- "npx agmsg install" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/stub/.curl-called" ]
+}
+
+@test "bin/agmsg.js: no arguments with only a named install prints usage, exit 2, no install" {
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home/.agents/skills/mine/scripts" "$home/.agents/skills/unrelated-skill"
+  touch "$home/.agents/skills/mine/scripts/agmsg"
+  _bare_run "$home"
+  [ "$status" -eq 2 ]
+  grep -Fq -- "Usage:" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/stub/.curl-called" ]
+}
+
+@test "bin/agmsg.js: no arguments with a damaged default install is not overwritten" {
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home/.agents/skills/agmsg/db"
+  _bare_run "$home"
+  [ "$status" -eq 2 ]
+  grep -Fq -- "Usage:" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/stub/.curl-called" ]
+}
+
+@test "bin/agmsg.js: no arguments with a dangling default link is not overwritten" {
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home/.agents/skills"
+  ln -s "$BATS_TEST_TMPDIR/gone" "$home/.agents/skills/agmsg"
+  _bare_run "$home"
+  [ "$status" -eq 2 ]
+  grep -Fq -- "Usage:" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/stub/.curl-called" ]
+}
+
+@test "bin/agmsg.js: no arguments with an unreadable skills directory does not install" {
+  [ "$(id -u)" != 0 ] || skip "root reads any directory"
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home/.agents/skills"
+  chmod 000 "$home/.agents/skills"
+  _bare_run "$home"
+  chmod 755 "$home/.agents/skills"
+  [ "$status" -eq 2 ]
+  grep -Fq -- "Usage:" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/stub/.curl-called" ]
+}
+
+@test "bin/agmsg.js: no arguments with another skill but no agmsg install still installs" {
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home/.agents/skills/other-skill/scripts"
+  touch "$home/.agents/skills/other-skill/scripts/run.sh"
+  _bare_run "$home"
+  [ "$status" -eq 5 ]
+  grep -Fq -- "SETUP_RAN args=[]" <<<"$output"
+}
+
+@test "bin/agmsg.js: the not-installed line names npx agmsg install" {
+  local home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home"
+  run env -u AGMSG_CMD HOME="$home" USERPROFILE="$home" node "$BIN" team
+  [ "$status" -eq 2 ]
+  grep -Fq -- "  npx agmsg install" <<<"$output"
 }
 
 @test "bin/agmsg.js: the runtime is handed the arguments unchanged and its exit status comes back" {
