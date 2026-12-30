@@ -505,39 +505,45 @@ future_claim_case() {   # <dir age s> <claimant pid> <host tag or "mine"> -> sta
   [ "$status" -eq 0 ]
 }
 
-# bash 3.2 (the Mac's own) has no EPOCHSECONDS: the claim's name then says n and
-# only the directory's age counts. The rename itself sets the directory's
-# modification time to now, so a lock held for a long time is young the moment a
-# claim moves its marker (in or out of the directory). Run with /bin/bash.
-n_claim_case() {   # <in|out> <age of the directory after the claim, seconds>
+# bash 3.2 (the Mac's own) has no EPOCHSECONDS: a claim still carries the REAL
+# time in its name (one date call). Run with /bin/bash.
+real_claim_case() {   # <in|out|judging> <age of the directory after the claim, seconds; 0 = leave it as the rename made it>
   mkdir "$LOCK"
-  printf 'token T\npid %s\ncommand t\nhost %s\n' "$$" "$(hostname)" > "$LOCK/.owner"
-  printf 'token T\npid 4242\ncommand t\nhost %s\n' "$(hostname)" > "$LOCK.holder"
-  touch -t "$(ago 4000)" "$LOCK/.owner" "$LOCK" "$LOCK.holder"
+  : > "$LOCK/.owner"
+  touch -t "$(ago 4000)" "$LOCK/.owner" "$LOCK"
   /bin/bash -c '
     source "$SKILL_DIR/scripts/lib/registry-lock.sh"
     unset EPOCHSECONDS
-    _agmsg_lock_set_htag
-    if [ "$1" = in ]; then mv "$2/.owner" "$2/.freeing.${EPOCHSECONDS:-n}.$$.$_AGMSG_LOCK_HTAG.1" || exit 9
-    else mv "$2/.owner" "$2.owner.releasing.${EPOCHSECONDS:-n}.$$.$_AGMSG_LOCK_HTAG.1" || exit 9; fi
+    _agmsg_lock_set_htag; _agmsg_lock_stamp
+    case "$_AGMSG_LOCK_NOW" in ""|*[!0-9]*) exit 8 ;; esac
+    case "$1" in
+      in) mv "$2/.owner" "$2/.freeing.$_AGMSG_LOCK_NOW.$$.$_AGMSG_LOCK_HTAG.1" || exit 9 ;;
+      out) mv "$2/.owner" "$2.owner.releasing.$_AGMSG_LOCK_NOW.$$.$_AGMSG_LOCK_HTAG.1" || exit 9 ;;
+      judging) mv "$2/.owner" "$2/.judging.$_AGMSG_LOCK_NOW.$$.$_AGMSG_LOCK_HTAG.1" || exit 9 ;;
+    esac
     [ "$3" -eq 0 ] || touch -t "$4" "$2"
     _agmsg_lock_break_stale "$2" "token J
-" J' _ "$1" "$LOCK" "$([ "$2" -eq 0 ] && echo 0 || echo 1)" "$(ago "$2")"
+" J' _ "$1" "$LOCK" "$2" "$(ago "$2")"
 }
 
-@test "bash 3.2, claim named n, marker 4000 s old, claimed just now: not taken (the rename made the directory young), claim in the directory and claim moved out of it" {
-  run n_claim_case in 0
-  [ "$status" -ne 0 ]
-  [ -d "$LOCK" ]
-  run rm -f "$LOCK"/.freeing.*
-  run n_claim_case out 0
-  [ "$status" -ne 0 ]
+@test "bash 3.2: a claim carries the real time; an old EMPTY marker claimed just now (freeing, releasing, judging) is not taken" {
+  for kind in in out judging; do
+    run real_claim_case "$kind" 0
+    [ "$status" -ne 0 ]
+    [ -d "$LOCK" ]
+    rm -f "$LOCK"/.freeing.* "$LOCK"/.judging.* "$LOCK".owner.releasing.*
+    : > "$LOCK/.owner"; touch -t "$(ago 4000)" "$LOCK/.owner" "$LOCK"
+    rm -f "$LOCK/.owner"; rmdir "$LOCK"
+  done
 }
 
-@test "bash 3.2, claim named n: once the directory is over 10 minutes old the lock is taken, claim in and claim out" {
-  run n_claim_case in 700
-  [ "$status" -eq 0 ]
-  rm -f "$LOCK.holder" "$LOCK"/.owner "$LOCK".owner.releasing.* 2>/dev/null; rmdir "$LOCK" 2>/dev/null || true
-  run n_claim_case out 700
+@test "bash 3.2: once the directory is over 10 minutes old and the claim older than 120 seconds, the lock is taken (freeing, judging)" {
+  run real_claim_case in 700
+  [ "$status" -ne 0 ]       # a claim under 120 s old is at work, whatever the directory says
+  rm -f "$LOCK"/.freeing.*; rmdir "$LOCK" 2>/dev/null || true
+  mkdir "$LOCK"; : > "$LOCK/.judging.$(( $(date +%s) - 300 )).4242.h.1"
+  touch -t "$(ago 700)" "$LOCK"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
   [ "$status" -eq 0 ]
 }

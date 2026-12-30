@@ -309,7 +309,15 @@ _agmsg_lock_read_token() {
 
 # Epoch seconds now: bash 5's own variable, else date (bash 3.2).
 _agmsg_lock_now() {
-  if [ -n "${EPOCHSECONDS:-}" ]; then printf '%s' "$EPOCHSECONDS"; else date +%s; fi
+  printf '%s' "${EPOCHSECONDS:-$(date +%s)}"
+}
+
+# The same, into _AGMSG_LOCK_NOW with no subshell where the shell has
+# EPOCHSECONDS (bash 5); bash 3.2 makes one date call. A claim always carries
+# the REAL time in its name, on every bash.
+_agmsg_lock_stamp() {
+  _AGMSG_LOCK_NOW="${EPOCHSECONDS:-}"
+  [ -n "$_AGMSG_LOCK_NOW" ] || _AGMSG_LOCK_NOW="$(date +%s)"
 }
 
 # THE TIME OF A CLAIM IS IN ITS NAME, never in the file's mtime: a rename keeps
@@ -395,7 +403,7 @@ _agmsg_lock_break_stale() {
   [ -d "$lock" ] || return 1
   _agmsg_lock_load_liveness || return 1
   if [ -e "$lock/.owner" ]; then
-    _agmsg_lock_set_htag; judging="$lock/.judging.${EPOCHSECONDS:-n}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
+    _agmsg_lock_set_htag; _agmsg_lock_stamp; judging="$lock/.judging.${_AGMSG_LOCK_NOW}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
     mv "$lock/.owner" "$judging" 2>/dev/null || return 1
     tok="$(_agmsg_lock_file_token "$judging")"
     recfile=""
@@ -426,9 +434,8 @@ _agmsg_lock_break_stale() {
     fi
     return 1
   fi
-  # No marker. Age: the oldest moved-aside marker a dead judge left, else the directory.
+  # No marker. Age: the DIRECTORY's (a rename keeps the moved marker's old time, so a moved-aside marker's own time says nothing about when the claim was made).
   agefile="$lock"
-  for f in "$lock"/.judging.*; do [ -e "$f" ] && { agefile="$f"; break; }; done
   # A claim at work (a release or a free holding the marker under its own name)
   # is not a lock without a marker: such a directory is judged by the age of the
   # DIRECTORY alone (never by the dead record beside it, and never by the claimed
@@ -487,7 +494,7 @@ _agmsg_lock_break_stale() {
 # back without overwriting. $2 = the token the caller expects.
 _agmsg_lock_free() {
   local lock="$1" expect="$2" held got
-  _agmsg_lock_set_htag; held="$lock/.freeing.${EPOCHSECONDS:-n}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
+  _agmsg_lock_set_htag; _agmsg_lock_stamp; held="$lock/.freeing.${_AGMSG_LOCK_NOW}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
   mv "$lock/.owner" "$held" 2>/dev/null || return 1
   got="$(_agmsg_lock_file_token "$held")"
   if [ -n "$expect" ] && [ "$got" = "$expect" ]; then
@@ -777,13 +784,13 @@ _agmsg_lock_drop() {
   # back finds the mark and frees the lock by the same rule.
   local held="" marker
   if [ -n "$mine" ] && [ -d "$l" ]; then
-    _agmsg_lock_set_htag; held="$l.owner.releasing.${EPOCHSECONDS:-n}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
+    _agmsg_lock_set_htag; _agmsg_lock_stamp; held="$l.owner.releasing.${_AGMSG_LOCK_NOW}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
     if ! mv "$l/.owner" "$held" 2>/dev/null; then
       ( umask 077; : > "$l/.released.$mine" ) 2>/dev/null || true
       if ! mv "$l/.owner" "$held" 2>/dev/null; then return 0; fi
       _agmsg_lock_discard "$l/.released.$mine"
     fi
-    marker="$(_agmsg_lock_file_token "$held")"
+    _agmsg_lock_read_token "$held"; marker="$_AGMSG_LOCK_TOK"
     if [ "$marker" != "$mine" ]; then
       # Another owner's, or one that cannot be read: nothing is removed on a
       # marker that is not provably this process's own.
