@@ -71,6 +71,9 @@ import {
   rosterDriver,
   selectWriteProfile,
   setEndpoint,
+  startRoundTripDeadline,
+  stopRoundTripDeadline,
+  expireRoundTrip,
   stage2ReadStateSupported,
   stage1ResyncSupported,
   validateAckMapping,
@@ -4486,6 +4489,40 @@ const idleDrivers = (overrides = {}) => ({
 });
 
 const rosterPaths = ["/conn/teams/t/config.json", "/conn/teams/t/roster.jsonl"];
+
+test("cycle: a read mark exhausted on every retry does not fail the round; the push already sealed is still reported", async () => {
+  const events = [];
+  const readStateError = Object.assign(new TypeError("fetch failed", { cause: new Error("ECONNRESET") }),
+    { stage: "request sent", tries: 3 });
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      extra: { ...idleDrivers(), eventCall: async (name, fields) => { events.push({ name, fields }); },
+        readStateCycleCall: async () => { throw readStateError; } },
+    }));
+  assert.equal(result.hadActivity, false, "no push, no pull -- the exhausted read mark is the only thing that failed");
+  const incomplete = events.find((e) => e.name === "read-state.incomplete");
+  assert.ok(incomplete, "the failure is reported, not silently dropped");
+  assert.match(incomplete.fields.reason, /request sent, 3 tries/u);
+});
+
+test("cycle: a read mark that is cut on all its tries still rethrows when the round's own bound has expired", async () => {
+  startRoundTripDeadline(1);
+  try {
+    expireRoundTrip("test bound");
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({
+        extra: { ...idleDrivers(), readStateCycleCall: async () => {
+          throw Object.assign(new Error("fetch failed"), { stage: "request sent", tries: 1 });
+        } },
+      })), /fetch failed/u);
+  } finally {
+    // stopRoundTripDeadline clears the controller but not `expired` (by design, for a round that
+    // is still open to be read after it ends); starting and immediately stopping a fresh one
+    // resets it, so this test does not leave a stuck-expired round for the tests that run after it.
+    startRoundTripDeadline(null);
+    stopRoundTripDeadline();
+  }
+});
 
 test("cycle: the first prepare cannot arm (no paths to fingerprint before it yet) and hands its reported paths on", async () => {
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: null },

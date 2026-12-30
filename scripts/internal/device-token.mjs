@@ -446,8 +446,20 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}) {
     }
     nonce = res.json.nonce;
   }
-  const sig = signNonce(installDir, audience, deviceId, nonce);
-  const res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+  let sig = signNonce(installDir, audience, deviceId, nonce);
+  let res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+  if (res.status === 0) {
+    // `post()` never reached an answer, so we cannot tell whether the server already consumed
+    // this nonce -- it is delete-and-check, and a nonce used twice (including a resend of this
+    // exact signed request) is refused the same as one that was never valid. Retry once, but with
+    // a brand new nonce, never by resending this payload.
+    const freshNonceRes = await post(`${audience}/v1/token/nonce`, { device_id: deviceId }, fetchImpl);
+    if (freshNonceRes.status === 200 && typeof freshNonceRes.json?.nonce === "string") {
+      nonce = freshNonceRes.json.nonce;
+      sig = signNonce(installDir, audience, deviceId, nonce);
+      res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+    }
+  }
   if (res.status !== 200 || typeof res.json?.access_token !== "string") {
     const f = failure(res, "bad_response");
     if (f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));

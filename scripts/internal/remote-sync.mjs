@@ -5487,7 +5487,18 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   const idleReadState = (dependencies.readStateIdle ?? (Number(process.env.AGMSG_SYNC_READ_STATE_IDLE_MS) > 0)) &&
     skipPrepare && pulledCount === 0;
   if (idleReadState) await eventCall("read-state.skipped", { reason: "idle-wait-engine" });
-  else await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
+  else {
+    // A read mark cut on every try must not fail the whole round: the push already sealed and the
+    // pull already landed are real, independent of whether this machine's own read position made
+    // it out this time. Left here, it goes out with the next cycle -- read marks are a monotonic
+    // union server-side, so a cycle's worth of delay costs nothing but that delay.
+    try {
+      await readStateCycleCall(config, pullLimit, dependencies, pullCapabilities);
+    } catch (error) {
+      if (roundTripExpired()) throw error;
+      await eventCall("read-state.incomplete", { reason: failureText(error) });
+    }
+  }
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what
   // the caller reads as "this cycle moved data". `checkpoint` arms or carries
   // the idle skip: non-null when this cycle ran an eligible `prepare` that
