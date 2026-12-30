@@ -25,7 +25,12 @@ them is free to change.
 ~/.agents/skills/<cmd>/scripts/api.sh get teams <team> members
 ~/.agents/skills/<cmd>/scripts/api.sh get teams <team> store
 ~/.agents/skills/<cmd>/scripts/api.sh get teams <team> messages [--agent <name>] [--limit N] [--before-id <id>]
+~/.agents/skills/<cmd>/scripts/api.sh get teams <team> messages <id>
 ```
+
+`messages <id>` returns that one message with the same fields plus `"on_server"`: `true` when the server has acknowledged it or delivered it (a row of it, sent or received, carries a server sequence under the team's current binding), `false` while it is queued or not yet acknowledged, or when it only has rows of an earlier binding (another server or team id), `null` when the team has no binding or the record could not be read. An unknown id prints nothing and exits 0, as the list does. It reads the local store only, so it answers the same in engine and fetch mode. An older core has no such form (it lists instead, or fails), so treat anything but a `true` as not confirmed.
+
+`send.sh <team> <from> <to> <body> --json` (also after `--body-file PATH` or `--body -`; last argument, or before a last `--force`) prints exactly one line on stdout, `{"schema_version":1,"id":"<id>","team":"<team>","to":"<to>","on_server":true|false|null}`, and sends everything meant for people to stderr. `on_server` is `true` when the server has it (what the "(on the server)" line says), `false` when it is stored here and not there yet, `null` when that is unknown or the team is not synced. A failed send prints no JSON; exit codes are as without the flag. An older core refuses the extra argument before anything is written ("got extra arguments", exit 1), so send again without it and treat the result as not confirmed.
 
 JSON out — plain lines for `teams`, JSONL (one record per line) for
 `members`/`messages`, and a single JSON object (`driver`, `path`, `exists`, …) for `store`. `messages` returns oldest-first, capped by `--limit`
