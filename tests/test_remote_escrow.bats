@@ -2035,6 +2035,61 @@ SH
   [ "$output" = '{"engines":1,"escrow":0}' ]
 }
 
+# After a key import under agmsgd: wait until the supervisor has served the import's restart
+# request and its engine runs, then check that the engine started once or twice more (never
+# more), and that the pid and the count then stay put for longer than one supervisor tick.
+#
+# Twice is what the system does when the import is slower than a tick (a loaded machine): the
+# supervisor starts the engine as soon as the configuration is there, with the new key, and the
+# restart request, written by the import a little later, then ends that engine and starts
+# another five seconds on. It is one needless restart, never lost data, so it is allowed; a
+# third start after the import is a fault. (Sets ESCROW_SETTLED_PID.)
+escrow_import_settle() {
+  local view="$1" before="$2" tries="${3:-300}" request="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.restart"
+  local log="$TEST_SKILL_DIR/run/remote-sync.pulled-team.log" i served stamp count
+  for i in $(seq 1 "$tries"); do
+    served="$(jq -r 'select(.state == "running") | (.restart_served // 0) / 1000 | floor' "$view" 2>/dev/null)"
+    stamp="$(date -r "$request" +%s 2>/dev/null)"
+    if [ -n "$served" ] && [ "$served" != 0 ] && [ "$served" = "$stamp" ]; then break; fi
+    sleep 0.2
+  done
+  # A timeout must fail here: both values numeric, non-zero and equal (two empty strings are not "served").
+  case "$served$stamp" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$served" -gt 0 ] || return 1
+  [ "$served" = "$stamp" ] || return 1
+  ESCROW_SETTLED_PID="$(jq -r 'select(.state == "running") | .pid' "$view")"
+  case "$ESCROW_SETTLED_PID" in ''|*[!0-9]*|0) return 1 ;; esac
+  count="$(grep -c '"event":"engine.start"' "$log")"
+  [ "$count" -ge $((before + 1)) ] || return 1
+  [ "$count" -le $((before + 2)) ] || return 1
+  sleep 7
+  [ "$(jq -r 'select(.state == "running") | .pid' "$view")" = "$ESCROW_SETTLED_PID" ] || return 1
+  [ "$(grep -c '"event":"engine.start"' "$log")" = "$count" ] || return 1
+}
+
+# The settle helper must fail, not pass, when the engine never settles: a state that is not
+# running, or a running state with no pid, even when the two request times agree.
+@test "account key: the import settle check fails on a state that is not running" {
+  local dir="$TEST_SKILL_DIR/run/sync-supervisor" view="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json"
+  mkdir -p "$dir"
+  printf '2026-12-30T00:00:00Z\n' > "$dir/pulled-team.restart"
+  printf '{"state":"starting","pid":null,"restart_served":null}\n' > "$view"
+  printf '{"event":"engine.start"}\n' > "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log"
+  run escrow_import_settle "$view" 0 2
+  [ "$status" -ne 0 ]
+}
+
+@test "account key: the import settle check fails on a running state with no pid" {
+  local dir="$TEST_SKILL_DIR/run/sync-supervisor" view="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json" stamp
+  mkdir -p "$dir"
+  printf '2026-12-30T00:00:00Z\n' > "$dir/pulled-team.restart"
+  stamp="$(date -r "$dir/pulled-team.restart" +%s)"
+  printf '{"state":"running","pid":null,"restart_served":%s000}\n' "$stamp" > "$view"
+  printf '{"event":"engine.start"}\n' > "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log"
+  run escrow_import_settle "$view" 0 2
+  [ "$status" -ne 0 ]
+}
+
 @test "account key: user imports wake waiting, running and stopped engines under real agmsgd" {
   skip_if_no_age
   export MOCK_PULL_TEAM_ID="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json")"
@@ -2045,19 +2100,20 @@ SH
   [ "$status" -eq 0 ]
   has "$output" "local but locked"
   start_escrow_daemon
-  local view="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json" pid before
+  local view="$TEST_SKILL_DIR/run/sync-supervisor/pulled-team.json" pid before starts
+  local log="$TEST_SKILL_DIR/run/remote-sync.pulled-team.log"
   wait_for_file_contains "$view" '"state":"awaiting_unlock"'
+  starts="$(grep -c '"event":"engine.start"' "$log")"
   curl -sS -X POST "$ENDPOINT/_test/account-set" -d "$ACCOUNT_ROTATION_SETUP" >/dev/null
   run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
   [ "$status" -eq 0 ]
   wait_for_file_contains "$view" '"state":"running"'
-  pid="$(jq -r '.pid' "$view")"
-  sleep 12
-  [ "$(jq -r '.pid' "$view")" = "$pid" ]
-  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 2 ]
+  escrow_import_settle "$view" "$starts"
+  pid="$ESCROW_SETTLED_PID"
   # A previous import could have stored its key and died before asking for a
   # restart, leaving an engine with old in-memory keys. A person's equal import
   # must still replace a live engine rather than silently trusting its PID.
+  starts="$(grep -c '"event":"engine.start"' "$log")"
   run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
   [ "$status" -eq 0 ]
   local live_replacement=""
@@ -2068,21 +2124,18 @@ SH
   done
   [ -n "$live_replacement" ]
   [ "$live_replacement" != "$pid" ]
-  sleep 12
-  [ "$(jq -r '.pid' "$view")" = "$live_replacement" ]
-  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 3 ]
-  pid="$live_replacement"
+  escrow_import_settle "$view" "$starts"
+  pid="$ESCROW_SETTLED_PID"
   # The same command also wakes a stopped keyed team.
   run bash "$SCRIPTS/remote.sh" sync stop pulled-team
   [ "$status" -eq 0 ]
+  starts="$(grep -c '"event":"engine.start"' "$log")"
   run bash "$SCRIPTS/remote.sh" escrow-install pulled-team
   [ "$status" -eq 0 ]
   wait_for_file_contains "$view" '"state":"running"'
-  before="$(jq -r '.pid' "$view")"
+  escrow_import_settle "$view" "$starts"
+  before="$ESCROW_SETTLED_PID"
   [ "$before" != "$pid" ]
-  sleep 12
-  [ "$(jq -r '.pid' "$view")" = "$before" ]
-  [ "$(grep -c '"event":"engine.start"' "$TEST_SKILL_DIR/run/remote-sync.pulled-team.log")" = 4 ]
 }
 
 prepare_confirming_peer() {

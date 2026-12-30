@@ -124,6 +124,9 @@ test("spawn failures have a bounded non-secret reason", async () => {
 test("a grandchild holding stdout cannot stop cycles or start overlapping confirmations", async () => {
   const root = await mkdtemp(join(tmpdir(), "agmsg-escrow-pipe-"));
   const release = join(root, "release");
+  // After its limit the engine stops keeping the process alive for the pipe, on purpose. This test waits
+  // for that pipe to close, so it keeps the process alive itself; Node 22 ends it otherwise.
+  const hold = setInterval(() => {}, 1000);
   let starts = 0, grandchild, first, clock = Date.now(), cycles = 0;
   const events = [];
   const spawnCall = () => {
@@ -170,5 +173,6 @@ test("a grandchild holding stdout cannot stop cycles or start overlapping confir
   } finally {
     await writeFile(release, "done");
     if (grandchild) await grandchild;
+    clearInterval(hold);
   }
 });
