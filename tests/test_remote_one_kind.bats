@@ -292,7 +292,7 @@ drop_epoch_key() {
   three_epoch_team
   local before_msgs before_cfg
   bash "$SCRIPTS/send.sh" testteam alice alice "kept" >/dev/null 2>&1 || true
-  before_msgs="$(bash "$SCRIPTS/inbox.sh" testteam alice 2>&1 | wc -l | tr -d ' ')"
+  before_msgs="$(bash "$SCRIPTS/history.sh" testteam alice 2>&1 | wc -l | tr -d ' ')"
   drop_epoch_key 2
   before_cfg="$(cat "$TEST_SKILL_DIR/teams/testteam/config.json")"
   start_mock MOCK_FEATURES="$ONE_KIND_FEATURES"
@@ -303,5 +303,5 @@ drop_epoch_key() {
   nothing_changed
   [ "$(device_state | jq -r '.codes')" = 0 ]
   [ "$(cat "$TEST_SKILL_DIR/teams/testteam/config.json")" = "$before_cfg" ]
-  [ "$(bash "$SCRIPTS/inbox.sh" testteam alice 2>&1 | wc -l | tr -d ' ')" = "$before_msgs" ]
+  [ "$(bash "$SCRIPTS/history.sh" testteam alice 2>&1 | wc -l | tr -d ' ')" = "$before_msgs" ]
 }
