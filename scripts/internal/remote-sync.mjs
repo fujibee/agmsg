@@ -5722,7 +5722,11 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // the freshness of the fetch tick it replaces. Every other engine runs it every cycle, as before.
   const idleReadState = (dependencies.readStateIdle ?? (Number(process.env.AGMSG_SYNC_READ_STATE_IDLE_MS) > 0)) &&
     skipPrepare && pulledCount === 0;
-  if (idleReadState) await eventCall("read-state.skipped", { reason: "idle-wait-engine" });
+  // A read that stopped between pages has spent the bound on purpose: the read-state round (driver
+  // processes and requests of its own) waits for the next round; read marks are a monotonic union
+  // server-side, so the delay costs nothing but the delay.
+  if (stoppedEarly) await eventCall("read-state.skipped", { reason: "stopped-between-pages" });
+  else if (idleReadState) await eventCall("read-state.skipped", { reason: "idle-wait-engine" });
   else {
     // A read mark cut on every try must not fail the whole round: the push already sealed and the
     // pull already landed are real, independent of whether this machine's own read position made

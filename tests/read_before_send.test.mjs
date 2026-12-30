@@ -55,7 +55,7 @@ const config = { ...binding, local_team: "demo", protocol_version: 1,
   age_v1: { epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
     key_id: "k0", recipients: ["age1" + "q".repeat(58)] }] }] } };
 
-async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", fail = false, waitingAfter = waiting, post = false, gate = undefined } = {}) {
+async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", fail = false, waitingAfter = waiting, post = false, gate = undefined, candidateAt = 2, readState = async () => {} } = {}) {
   const observed = [], requests = [], extras = [];
   let cursor = 10, prepared = 0, posted = false;
   const caps = { protocol_version: 1, server_instance_id: binding.server_instance_id,
@@ -70,7 +70,7 @@ async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", 
       requests.push(path);
       if (path === "/v1/capabilities") return caps;
       if (path === "/v1/messages" && init?.method === "POST") {
-        assert.equal(observed.at(-1), null, "reading must stop before this message is posted");
+        assert.equal(observed.at(-1) ?? null, null, "reading must stop before this message is posted");
         posted = true;
         return { acks: JSON.parse(init.body).messages.map(m => ({
           id: m.id, server_seq: String(11 + distance), disposition: "stored" })) };
@@ -90,7 +90,7 @@ async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", 
         prepared++;
         return [{ type: "sync_state", driver_generation: "g", transport_cursor: String(cursor),
           behind: cipher === "age-v1" && prepared === 1 && distance > 0, queued_messages: waiting },
-          ...(post && prepared === 2 ? [{ type: "sync_push_candidate", local_position: "1",
+          ...(post && prepared === candidateAt ? [{ type: "sync_push_candidate", local_position: "1",
             id: "550e8400-e29b-41d4-a716-446655440001", envelope: {
               v: 1, cipher: "age-v1", key_id: "k0", blob: "Zml4dHVyZQ==" } }] : [])];
       }
@@ -105,7 +105,7 @@ async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", 
       throw new Error("unexpected driver operation " + op);
     },
     evaluateCall: async () => ({ status: "importable", projection: { from_agent: "alice", to_agent: "bob", body: "hi" } }),
-    logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: readState,
     readProgressCall: async (_cfg, p) => { observed.push(p); },
     ...(gate ? { pageGateCall: gate } : {}),
   };
@@ -179,6 +179,17 @@ test("a bounded round trip stops between pages when the next would not fit: the 
   assert.equal(posted, false, "a message waiting to go out is not sealed or posted while older messages are still unread");
   assert.equal(requests.filter((path) => path.startsWith("/v1/messages?after=")).length, 2);
   assert.equal(observed.at(-1), null, "the reading line is cleared");
+});
+test("a read that stops between pages after the push leaves the read-state round for the next round", async () => {
+  let readStates = 0, gates = 0;
+  const { result, posted } = await runProgressCycle({ cipher: "none", post: true, candidateAt: 1, distance: 6,
+    readState: async () => { readStates += 1; }, gate: () => { gates += 1; return gates === 1; } });
+  assert.equal(posted, true, "a team without encryption posts first, then reads");
+  assert.equal(result.catchingUp, "4", "6 behind, one page of 2 read, 4 to go");
+  assert.equal(readStates, 0, "the read-state round (requests of its own) does not run after the stop");
+  readStates = 0;
+  await runProgressCycle({ cipher: "none", post: true, candidateAt: 1, distance: 6, readState: async () => { readStates += 1; }, gate: () => false });
+  assert.equal(readStates, 1, "a round that is not stopped still runs it");
 });
 test("a gate that never says stop changes nothing: the read finishes and the message goes out", async () => {
   const { result, posted } = await runProgressCycle({ post: true, gate: () => false });
