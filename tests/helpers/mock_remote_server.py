@@ -8,6 +8,7 @@ Covers /v1/connect, /v1/capabilities, /v1/members, /v1/messages and
 server is the permission, the same as the real one (docs/design/remote-sync.md).
 """
 import hashlib
+import base64
 import json
 import os
 import socket
@@ -505,6 +506,29 @@ PUSH_GATE = int(os.environ.get("MOCK_PUSH_GATE", "0") or "0")
 # client's own refusal record. "Space frees up" is simply count running out,
 # with no server restart and no re-registration.
 PUSH_FAIL_NEXT = [0, 0, "", ""]  # count, status, code, message
+# Test only. PUSH_DROP_REPLY[0]: the next N pushes are stored and then the connection is closed with no answer
+# (the reply lost on the way). INJECT_ON_PUSH: messages of ANOTHER computer stored just before the next push is
+# stored, so they land between the client's last page and its push.
+PUSH_DROP_REPLY = [0]
+INJECT_ON_PUSH = []
+INJECT_COUNTER = [0]
+
+
+def _inject_message(team_id, body):
+    """Store one message from another computer (cipher none) at the next sequence of `team_id`."""
+    INJECT_COUNTER[0] += 1
+    payload = json.dumps({"body": body, "created_at": "2026-01-03T00:00:00.000000Z",
+                          "from_agent": "carol", "to_agent": "bob"}, separators=(",", ":"))
+    stored = {
+        "id": "550e8400-e29b-41d4-a716-%012d" % (900000 + INJECT_COUNTER[0]),
+        "server_seq": str(len(_log_for(team_id)) + 1),
+        "server_received_at": "2026-01-03T00:00:00.000000Z",
+        "envelope": {"v": 1, "cipher": "none", "key_id": None,
+                     "blob": base64.b64encode(payload.encode()).decode()},
+    }
+    PUSHED_BY_TEAM.setdefault(team_id, []).append(stored)
+    PUSHED_INDEX.setdefault(team_id, {})[stored["id"]] = stored
+    return stored
 # GET /_test/read-state-delay?seconds=<n>: every POST /v1/read-state/sync is answered n seconds after it
 # arrives (it is counted in /_test/read-state-posts when it arrives), the way a slow server answers.
 READ_STATE_DELAY = [0.0]
@@ -1019,6 +1043,24 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/_test/read-state-delay"):
             READ_STATE_DELAY[0] = float((urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("seconds") or ["0"])[0])
             self._send_json(200, {"seconds": READ_STATE_DELAY[0]})
+            return
+        if self.path.startswith("/_test/push-drop-reply"):
+            PUSH_DROP_REPLY[0] = int((urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("count") or ["0"])[0])
+            self._send_json(200, {"count": PUSH_DROP_REPLY[0]})
+            return
+        if self.path.startswith("/_test/inject-on-next-push"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            INJECT_ON_PUSH.extend((query.get("body") or ["other"])[0] + " " + str(i)
+                                  for i in range(int((query.get("count") or ["1"])[0])))
+            self._send_json(200, {"waiting": len(INJECT_ON_PUSH)})
+            return
+        if self.path.startswith("/_test/inject"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            team_id = list(REGISTERED_TEAMS)[-1]
+            with STORE_LOCK:
+                for i in range(int((query.get("count") or ["1"])[0])):
+                    _inject_message(team_id, "%s %d" % ((query.get("body") or ["other"])[0], i))
+            self._send_json(200, {"seq": len(_log_for(team_id))})
             return
         if self.path.startswith("/_test/push-fail-next"):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -1889,6 +1931,8 @@ class Handler(BaseHTTPRequestHandler):
                 with STORE_LOCK:
                     PUSH_GATE_STATE["in_flight"] -= 1
             STORE_LOCK.acquire()
+            while INJECT_ON_PUSH:
+                _inject_message(team_id, INJECT_ON_PUSH.pop(0))
             own = PUSHED_BY_TEAM.setdefault(team_id, [])
             index = PUSHED_INDEX.setdefault(team_id, {})
             acks = []
@@ -1917,6 +1961,14 @@ class Handler(BaseHTTPRequestHandler):
                     "disposition": "stored",
                 })
             STORE_LOCK.release()
+            if PUSH_DROP_REPLY[0] > 0:
+                PUSH_DROP_REPLY[0] -= 1
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
             # The binding fields the client checks on EVERY response
             # (validateBinding in remote-sync.mjs): without them a push cycle
             # ends in "server/team binding mismatch" after the server has

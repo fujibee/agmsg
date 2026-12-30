@@ -4979,6 +4979,83 @@ pushed_with() {
     jq --arg text "$1" '[.messages[] | select((.envelope.blob | @base64d | fromjson | .body? // "") == $text)] | length'
 }
 
+# --- a push in the middle of a paged round, through the engine and the real storage driver --------------------
+# After the next round every server sequence up to the cursor has a row (sync_messages or sync_quarantine), no
+# sequence has two, and the message pushed from here is in the local history once and on the server once.
+
+_db() { bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; agmsg_db_path testteam' _ "$SCRIPTS"; }
+_cursor() { sqlite3 "$(_db)" "SELECT transport_cursor FROM sync_bindings;" | tr -d '\r' | head -1; }
+
+# The sequences up to the cursor that have no row in sync_messages or sync_quarantine, comma separated.
+_missing() {
+  sqlite3 "$(_db)" "
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<$(_cursor))
+    SELECT COALESCE(group_concat(i),'') FROM n
+     WHERE NOT EXISTS(SELECT 1 FROM sync_messages m WHERE CAST(m.server_seq AS INTEGER)=n.i)
+       AND NOT EXISTS(SELECT 1 FROM sync_quarantine q WHERE CAST(q.server_seq AS INTEGER)=n.i);" | tr -d '\r'
+}
+# The sequences of roster records (member announcements), which the roster driver applies and no message table holds.
+_roster_seqs() {
+  curl -sS "$ENDPOINT/_test/pushed" |
+    jq -r '[.messages[] | select((.envelope.blob | @base64d | fromjson | has("kind"))) | .server_seq | tonumber] | sort | join(",")'
+}
+# Duplicated sequences, then duplicated wire ids.
+_twice() {
+  sqlite3 "$(_db)" "
+    SELECT COALESCE(SUM(c-1),0) FROM (SELECT COUNT(*) c FROM sync_messages
+      WHERE server_seq IS NOT NULL GROUP BY server_seq HAVING COUNT(*)>1);
+    SELECT COUNT(*)-COUNT(DISTINCT wire_id) FROM sync_messages;" | tr -d '\r' | tr '\n' ' '
+}
+_complete() {
+  [ "$(_missing)" = "$(_roster_seqs)" ] || { echo "no row for: $(_missing) (roster records: $(_roster_seqs)); cursor $(_cursor)" >&2; return 1; }
+  [ "$(_twice)" = "0 0 " ]
+}
+
+@test "paged round with a push in the middle: the acknowledgement arrives" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/inject?count=250&body=first" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam bob carol "mine A" --force >/dev/null || true
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  [ "$status" -eq 0 ]
+  [ "$(_cursor)" -ge 251 ]
+  _complete
+  [ "$(pushed_with 'mine A')" -eq 1 ]
+  [ "$(sqlite3 "$(_db)" "SELECT COUNT(*) FROM sync_messages WHERE direction='push' AND server_seq IS NULL;" | tr -d '\r')" -eq 0 ]
+}
+
+@test "paged round with a push in the middle: the acknowledgement is lost, the message is stored once and every sequence has a row" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/inject?count=250&body=first" >/dev/null
+  # send on a fetch team runs a bounded round (pull, then push) itself: the knob goes in first. The engine retries a
+  # cut connection, so the reply is lost on every try of that round (count 6), not on the first alone.
+  curl -sS "$ENDPOINT/_test/push-drop-reply?count=6" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam bob carol "mine B" --force >/dev/null || true
+  [ "$(pushed_with 'mine B')" -eq 1 ]
+  # The server stored it and the reply was lost: the rows of that push have no sequence yet.
+  [ "$(sqlite3 "$(_db)" "SELECT COUNT(*) FROM sync_messages WHERE direction='push' AND server_seq IS NULL;" | tr -d '\r')" -ge 1 ]
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  [ "$status" -eq 0 ]
+  _complete
+  [ "$(pushed_with 'mine B')" -eq 1 ]
+  [ "$(sqlite3 "$(_db)" "SELECT COUNT(*) FROM sync_messages WHERE direction='push' AND server_seq IS NULL;" | tr -d '\r')" -eq 0 ]
+}
+
+@test "paged round with a push in the middle: another computer's message stored between the last page and the push" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/inject?count=250&body=first" >/dev/null
+  # The round of the send reads the 250 first, then pushes; two messages of another computer land in between.
+  curl -sS "$ENDPOINT/_test/inject-on-next-push?count=2&body=between" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam bob carol "mine C" --force >/dev/null || true
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  [ "$status" -eq 0 ]
+  _complete
+  [ "$(pushed_with 'mine C')" -eq 1 ]
+  # The two messages stored between the last page and the push were read by the next round, once each.
+  [ "$(sqlite3 "$(_db)" "SELECT COUNT(*) FROM sync_messages WHERE direction='pull';" | tr -d '\r')" -eq 252 ]
+}
+
 @test "remote fetch: one round trip sends what is queued and says so" {
   fetch_team
   bash "$SCRIPTS/send.sh" testteam alice bob "queued before the fetch" --force >/dev/null || true
