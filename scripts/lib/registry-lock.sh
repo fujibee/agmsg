@@ -272,6 +272,20 @@ _agmsg_lock_claim_owner() {
   [ "$got" = "$token" ]
 }
 
+# Remove the plain .holder copy ONLY when it carries this token (read, then
+# unlink: never a rename or removal of whatever lies there). A releaser that was
+# stopped for a long time and then goes on can lose the next owner's copy in the
+# moment between the read and the unlink; that fails to the safe side (marker
+# and directory stand, the marker is the truth, an older agmsg that sees no
+# .holder breaks nothing).
+_agmsg_lock_discard_holder_of() {
+  local lock="$1" token="$2" got=""
+  [ -n "$token" ] || return 0
+  got="$(sed -n 's/^token //p' "$lock.holder" 2>/dev/null | head -1)"
+  [ "$got" = "$token" ] && _agmsg_lock_discard "$lock.holder"
+  return 0
+}
+
 # Epoch seconds now: bash 5's own variable, else date (bash 3.2).
 _agmsg_lock_now() {
   if [ -n "${EPOCHSECONDS:-}" ]; then printf '%s' "$EPOCHSECONDS"; else date +%s; fi
@@ -442,7 +456,8 @@ _agmsg_lock_free() {
     # Only what this process holds, and the mark of the token it freed. Any
     # other claim in the directory is somebody else's; the directory then
     # stays and the rmdir fails.
-    _agmsg_lock_discard "$lock.holder" "$held" "$lock/.released.$expect"
+    _agmsg_lock_discard_holder_of "$lock" "$expect"
+    _agmsg_lock_discard "$held" "$lock/.released.$expect"
     rmdir "$lock" 2>/dev/null || true
     return 0
   fi
@@ -743,7 +758,9 @@ _agmsg_lock_drop() {
   fi
   # An empty recorded token means this process never proved ownership of this
   # path — refuse rather than guess. Same branch as a genuine mismatch.
-  if [ -z "$mine" ] || [ "$seen" != "$mine" ]; then
+  # The marker in hand proved ownership above, so the plain copy (a compat copy)
+  # is not asked again: it can already be the next owner's.
+  if [ -z "$mine" ]; then
     # Someone else's lock, or one whose holder file could not be written. Either
     # way this process has no standing to remove it, and saying so is the whole
     # report — there is nothing here for the operator to fix.
@@ -804,7 +821,11 @@ _agmsg_lock_drop() {
   local staged="$l.holder.releasing.$$"
   local q
   q="$(printf "'%s'" "$(printf '%s' "$l" | sed "s/'/'\\''/g")")"
-  if ! mv "$l.holder" "$staged" 2>/dev/null; then
+  # Re-read right before the stage: a holder that is not carrying this
+  # process's token is not this process's to move (nothing is staged then).
+  if [ "$(sed -n 's/^token //p' "$l.holder" 2>/dev/null | head -1)" != "$mine" ]; then
+    staged=""
+  elif ! mv "$l.holder" "$staged" 2>/dev/null; then
     [ -n "$held" ] && { mv -n "$held" "$l/.owner" 2>/dev/null || true; }
     echo "agmsg: could not release the registry lock at $l" >&2
     echo "agmsg: could not move $l.holder aside to release it" >&2
@@ -826,7 +847,7 @@ _agmsg_lock_drop() {
     # condition — an unguarded failing `rm` after a SUCCESSFUL release
     # would abort the caller right after the lock was correctly let go
     # (raised in review).
-    if command -v rm >/dev/null 2>&1; then
+    if [ -n "$staged" ] && command -v rm >/dev/null 2>&1; then
       rm -f "$staged" 2>/dev/null || :
     fi
     return 0
@@ -841,7 +862,7 @@ _agmsg_lock_drop() {
   # move the staged copy back — one atomic rename, same
   # guarantee as the stage above — so the message below can still name who
   # was holding it.
-  if ! mv "$staged" "$l.holder" 2>/dev/null; then
+  if [ -n "$staged" ] && ! mv "$staged" "$l.holder" 2>/dev/null; then
     echo "agmsg: could not release the registry lock at $l" >&2
     echo "agmsg: rmdir: $err" >&2
     echo "agmsg: additionally, could not move the holder back from $staged" >&2

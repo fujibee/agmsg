@@ -382,3 +382,90 @@ host h
   run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_free "$1" T; echo rc=$?; [ -d "$1" ] && grep -qF "token J" "$1/.owner" && echo STANDS' _ "$LOCK"
   grep -qF "STANDS" <<<"$output"
 }
+
+@test "release removes the plain holder copy only when it carries its own token (shell); the next acquire and release still work" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1"; printf "token NEXT\npid 1\ncommand t\nhost h\n" > "$1/.config.lock.holder"; agmsg_lock_release; [ -f "$1/.config.lock.holder" ] && grep -qF "token NEXT" "$1/.config.lock.holder" && echo HOLDER_KEPT; [ ! -d "$1/.config.lock" ] && echo DIR_GONE' _ "$TEAM_DIR"
+  grep -qF "HOLDER_KEPT" <<<"$output"
+  grep -qF "DIR_GONE" <<<"$output"
+  rm -f "$LOCK.holder"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1" && agmsg_lock_release; [ ! -e "$1/.config.lock" ] && [ ! -e "$1/.config.lock.holder" ] && echo CLEAN' _ "$TEAM_DIR"
+  grep -qF "CLEAN" <<<"$output"
+}
+
+@test "free removes the plain holder copy only when it carries the expected token" {
+  mkdir "$LOCK"
+  printf 'token T\npid 1\ncommand t\nhost h\n' > "$LOCK/.owner"
+  printf 'token NEXT\npid 1\ncommand t\nhost h\n' > "$LOCK.holder"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_free "$1" T; echo rc=$?' _ "$LOCK"
+  [ ! -d "$LOCK" ]
+  grep -qF "token NEXT" "$LOCK.holder"
+}
+
+@test "Node: a release that finds another owner's marker and holder copy removes neither (fixed order: judge took over, new owner wrote its copy)" {
+  run env M="$SKILL_DIR/scripts/internal/remote-sync.mjs" L="$LOCK" node -e '
+    import(process.env.M).then(async (m) => {
+      const fs = await import("node:fs");
+      await m.withTeamConfigLock("lockteam", async () => {
+        fs.renameSync(process.env.L + "/.owner", process.env.L + "/.judging." + Math.floor(Date.now()/1000) + ".9.ab");
+        fs.writeFileSync(process.env.L + "/.owner", "token NEW\npid 1\ncommand t\nhost h\n");
+        fs.writeFileSync(process.env.L + ".holder", "token NEW\npid 1\ncommand t\nhost h\n");
+      });
+      console.log(fs.existsSync(process.env.L) ? "DIR_KEPT" : "DIR_GONE");
+      console.log(fs.readFileSync(process.env.L + "/.owner", "utf8").split("\n")[0]);
+      console.log(fs.readFileSync(process.env.L + ".holder", "utf8").split("\n")[0]);
+    }).catch((e) => { console.log("FAILED " + e.message); process.exit(1); });
+  '
+  grep -qF "DIR_KEPT" <<<"$output"
+  [ "$(grep -cF "token NEW" <<<"$output")" -eq 2 ]
+}
+
+@test "Node: a release whose plain holder copy is another owner's removes the marker and directory but not that copy" {
+  run env M="$SKILL_DIR/scripts/internal/remote-sync.mjs" L="$LOCK" node -e '
+    import(process.env.M).then(async (m) => {
+      const fs = await import("node:fs");
+      await m.withTeamConfigLock("lockteam", async () => { fs.writeFileSync(process.env.L + ".holder", "token NEXT\n"); });
+      console.log(fs.existsSync(process.env.L) ? "DIR_KEPT" : "DIR_GONE");
+      console.log(fs.readFileSync(process.env.L + ".holder", "utf8").trim());
+    }).catch((e) => { console.log("FAILED " + e.message); process.exit(1); });
+  '
+  grep -qF "DIR_GONE" <<<"$output"
+  grep -qF "token NEXT" <<<"$output"
+}
+
+@test "a Node-named claim (epoch.pid.hex) under 120 seconds blocks a takeover of a marker-less lock; a marker 11 minutes old is not enough" {
+  mkdir "$LOCK"
+  printf 'token T\npid 4242\ncommand t\nhost %s\n' "$(hostname)" > "$LOCK.holder"
+  touch -t "$(ago 700)" "$LOCK" "$LOCK.holder"
+  : > "$LOCK/.freeing.$(date +%s).$$.ab12"
+  touch -t "$(ago 700)" "$LOCK/.freeing.$(date +%s).$$.ab12" 2>/dev/null || true
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
+  [ "$status" -ne 0 ]
+  [ -d "$LOCK" ]
+}
+
+@test "a takeover whose marker cannot be written because the directory was just removed takes nothing, resurrects nothing, and the next acquire works (shell)" {
+  mkdir "$LOCK"
+  printf 'token T\npid 4242\ncommand t\nhost %s\n' "$(hostname)" > "$LOCK/.owner"
+  touch -t "$(ago 4000)" "$LOCK/.owner" "$LOCK"
+  run env LOCKDIR="$LOCK" bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    _agmsg_lock_judge_gone() { rm -f "$2"; rmdir "$1" 2>/dev/null || rmdir "$LOCKDIR"; echo "its holder is gone"; }
+    _agmsg_lock_break_stale "$1" "token J
+" J; echo rc=$?; [ ! -e "$1" ] && echo NOTHING_LEFT' _ "$LOCK"
+  grep -qF "NOTHING_LEFT" <<<"$output"
+  ! grep -qF "rc=0" <<<"$output"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; agmsg_lock_acquire "$1" && [ -f "$1/.config.lock/.owner" ] && agmsg_lock_release && echo WORKS' _ "$TEAM_DIR"
+  grep -qF "WORKS" <<<"$output"
+}
+
+@test "Node: the takeover helper on a directory that is gone answers no, and an acquire then takes the lock in the ordinary way" {
+  run bash "$SKILL_DIR/scripts/internal/lock-break-stale.sh" "$LOCK"
+  [ "$status" -ne 0 ]
+  run env M="$SKILL_DIR/scripts/internal/remote-sync.mjs" L="$LOCK" node -e '
+    import(process.env.M).then(async (m) => {
+      const fs = await import("node:fs");
+      await m.withTeamConfigLock("lockteam", async () => { console.log(fs.existsSync(process.env.L + "/.owner") ? "OWNED" : "NOT_OWNED"); });
+    }).catch((e) => { console.log("FAILED " + e.message); process.exit(1); });
+  '
+  grep -qF "OWNED" <<<"$output"
+}

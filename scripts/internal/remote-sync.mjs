@@ -7719,7 +7719,10 @@ function releaseTeamConfigLockSync(held) {
     try { unlinkSync(mine); } catch { /* gone */ }
     return;
   }
-  try { unlinkSync(held.holderPath); } catch { /* already gone */ }
+  // the plain copy only when it carries this token (read, then unlink)
+  try {
+    if (/^token (.+)$/m.exec(readFileSync(held.holderPath, "utf8"))?.[1] === held.token) unlinkSync(held.holderPath);
+  } catch { /* already gone */ }
   try { unlinkSync(mine); } catch { /* already gone */ }
   try { rmdirSync(held.lockDir); } catch { /* already gone */ }
 }
