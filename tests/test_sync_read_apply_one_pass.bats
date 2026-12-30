@@ -83,8 +83,14 @@ _unread() { storage_list_unread demo bob | jq -s 'length'; }
   (storage_sync_apply_read_state demo "$SERVER_ID" "$TEAM_ID" 1 < "$BATS_TEST_TMPDIR/large.json" >/dev/null)
   large=$(wc -l < "$BATS_TEST_TMPDIR/spawn.log" | tr -d ' ')
   printf 'programs: 20 lines -> %s, 60 lines -> %s\n' "$small" "$large" >&2
+  # The names, so a failure says WHICH programs were started (counted from the last run, the large one).
+  printf 'programs started by the large run: %s\n' "$(sort "$BATS_TEST_TMPDIR/spawn.log" | uniq -c | paste -sd, -)" >&2
+  # What matters: the count does not grow with the input. The fixed part is a handful of programs of the driver
+  # call itself (the answer is read by one jq, a store query is read through cat, tr and one more jq); it is not
+  # the same on every platform by one or two (4 on macOS and on Ubuntu with jq 1.7 here, 5 on the CI runner), so
+  # the ceiling is a loose 8 and the names are printed above. The old per-line loop gave 110 and 310.
   [ "$small" -eq "$large" ]
-  [ "$large" -le 4 ]
+  [ "$large" -le 8 ]
 }
 
 @test "read-state apply: 1000 exact lines are applied in one pass and mark every message read" {

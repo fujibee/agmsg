@@ -1054,7 +1054,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"seconds": READ_STATE_DELAY[0]})
             return
         if self.path == "/_test/injected-roster":
-            self._send_json(200, {"seqs": INJECTED_ROSTER})
+            self._send_json(200, {"seqs": INJECTED_ROSTER, "injected": INJECT_COUNTER[0]})
             return
         if self.path.startswith("/_test/push-drop-reply"):
             PUSH_DROP_REPLY[0] = int((urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("count") or ["0"])[0])
