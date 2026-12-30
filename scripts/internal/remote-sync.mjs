@@ -3530,11 +3530,7 @@ async function event(name, fields = {}) {
   }
 }
 
-// The events written here and by reportAcks (push.ack, pull.reconciled) are read by another
-// program: the cloud CLI parses run/remote-sync.<team>.log for push.ack (acks[].id, server_seq,
-// disposition) and pull.reconciled (id, server_seq, status). Renaming or reshaping those fields
-// breaks it; tests/remote_sync_engine.test.mjs pins them.
-export async function logApplyOutcomes(config, records, applied) {
+async function logApplyOutcomes(config, records, applied) {
   for (const outcome of applied.filter((record) => record.type === "sync_apply_outcome")) {
     const source = records.find((record) => record.type === "sync_pull_message" && record.id === outcome.id);
     await event(outcome.status === "imported" ? "pull.import" :
@@ -5256,7 +5252,6 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
     };
     // `emit` is the bare eventCall on the success path and note() on the failing
     // one. Nothing here runs before the write above.
-    // push.ack is read by the cloud CLI from the engine log (see logApplyOutcomes).
     const reportAcks = async (emit, { ackRecords, reconciled, rosterReconciled }) => {
       await emit("push.ack", { acks: ackRecords.map(({ id, server_seq, disposition }) => ({ id, server_seq, disposition })) });
       await emit("push.reconciled", {

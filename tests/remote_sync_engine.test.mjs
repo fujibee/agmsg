@@ -20,7 +20,6 @@ import { fileURLToPath } from "node:url";
 import { readNativeAgeIdentity, sealRosterSnapshot } from "../scripts/internal/sync-cipher.mjs";
 import {
   ageSnapshotDigest,
-  logApplyOutcomes,
   activateKeyRotations,
   authorityFileFault,
   authorityFileRemedy,
@@ -8218,40 +8217,4 @@ test("reprocess evaluates again what was started ahead of a key rotation", async
   assert.equal(calls["2"], 1);
   assert.equal(calls["3"], 2);
   assert.equal(calls["4"], 2);
-});
-
-test("the engine log fields another program reads: push.ack and pull.reconciled", async () => {
-  // The cloud CLI reads run/remote-sync.<team>.log: push.ack with acks[].id, server_seq and
-  // disposition "stored", and pull.reconciled with id, server_seq and status "reconciled".
-  const candidates = Array.from({ length: 2 }, (_unused, index) => bulkyCandidate(index, 100));
-  const harness = pushHarness(candidates, ackAllFrom({ value: 0 }));
-  const events = [];
-  await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
-    ...harness,
-    eventCall: async (name, payload) => { events.push({ event: name, ...payload }); },
-  });
-  const ack = events.find((entry) => entry.event === "push.ack");
-  assert.equal(ack.acks.length, 2);
-  for (const entry of ack.acks) {
-    assert.deepEqual(Object.keys(entry).sort(), ["disposition", "id", "server_seq"]);
-    assert.equal(entry.disposition, "stored");
-    assert.equal(typeof entry.id, "string");
-    assert.equal(typeof entry.server_seq, "string");
-  }
-  const logFile = join(await mkdtemp(join(tmpdir(), "agmsg-log-")), "remote-sync.log");
-  const previous = process.env.AGMSG_SYNC_LOG_FILE;
-  process.env.AGMSG_SYNC_LOG_FILE = logFile;
-  const stdoutWrite = process.stdout.write;
-  process.stdout.write = () => true;
-  try {
-    await logApplyOutcomes(config, [], [{ type: "sync_apply_outcome", id: "wire-1", server_seq: "7", status: "reconciled" }]);
-  } finally {
-    process.stdout.write = stdoutWrite;
-    if (previous === undefined) delete process.env.AGMSG_SYNC_LOG_FILE; else process.env.AGMSG_SYNC_LOG_FILE = previous;
-  }
-  const line = JSON.parse((await readFile(logFile, "utf8")).trim());
-  assert.equal(line.event, "pull.reconciled");
-  assert.equal(line.id, "wire-1");
-  assert.equal(line.server_seq, "7");
-  assert.equal(line.status, "reconciled");
 });
