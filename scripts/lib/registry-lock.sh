@@ -543,7 +543,7 @@ agmsg_lock_acquire() {
           [ -f "$staged" ] || continue
           echo "agmsg: a release was interrupted: $staged is what its owner (pid ${staged##*.holder.releasing.}) staged. If that record cannot be read, nothing here can say which machine wrote it, so the lock is kept." >&2
         done
-        echo "agmsg: a lock with no holder record is not broken automatically. If no agmsg command is running for this team, remove it:" >&2
+        echo "agmsg: a lock that was made without a record (its owner was stopped in the first moments) is taken over by the next command once it is 10 minutes old; no action is needed. To clear it now, if no agmsg command is running for this team:" >&2
         if [ -e "$lock/.owner" ] || [ -L "$lock/.owner" ]; then
           echo "agmsg:   rm -r -- $q" >&2
         else
