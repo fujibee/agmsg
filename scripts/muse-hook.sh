@@ -158,12 +158,13 @@ failed=""
 for cfg in "\$TEAMS_DIR"/*/config.json; do
   [ -f "\$cfg" ] || continue
   team=\$(basename "\$(dirname "\$cfg")")
-  if ! members=\$(bash "\$SKILL_DIR/scripts/muse-hook.sh" members "\$team" 2>&1); then
+  # Keep helper diagnostics on stderr: warnings are neither member names nor counts.
+  if ! members=\$(bash "\$SKILL_DIR/scripts/muse-hook.sh" members "\$team"); then
     failed="\$failed members:\$team(\$members)"
     continue
   fi
   for member in \$members; do
-    if ! n=\$(bash "\$SKILL_DIR/scripts/unread-count.sh" "\$team" "\$member" 2>&1); then
+    if ! n=\$(bash "\$SKILL_DIR/scripts/unread-count.sh" "\$team" "\$member"); then
       failed="\$failed unread:\$member@\$team(\$n)"
       continue
     fi
