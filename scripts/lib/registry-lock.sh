@@ -303,7 +303,7 @@ _agmsg_lock_read_token() {
   [ -f "$1" ] || return 0
   while IFS= read -r line; do
     case "$line" in "token "*) _AGMSG_LOCK_TOK="${line#token }"; break ;; esac
-  done < "$1" 2>/dev/null
+  done 2>/dev/null < "$1"
   return 0
 }
 
@@ -374,7 +374,7 @@ _agmsg_lock_file_token() {
   [ -f "$1" ] || return 0
   while IFS= read -r line; do
     case "$line" in "token "*) got="${line#token }"; break ;; esac
-  done < "$1"
+  done 2>/dev/null < "$1"
   printf '%s' "$got"
 }
 
@@ -386,9 +386,9 @@ _agmsg_lock_discard() {
 # A lock nobody holds is TAKEN OVER, never removed: the directory keeps its
 # name, so no other acquirer can get in through a free path name while this is
 # judged.
-#   - The marker is moved aside to a name inside the directory (one winner;
-#     mkdir by others keeps failing), the moved copy is judged, and a live one
-#     goes straight back without overwriting.
+#   - A read-only first look leaves live or unprovable markers in place. Only
+#     a provably gone marker is moved aside; the moved copy is judged again
+#     because it may belong to a replacement owner.
 #   - A directory with no marker is taken only when it is older than 10 minutes
 #     (or over a minute old and made before this machine started), or when its
 #     .holder (or the one staged copy an interrupted release leaves) is judged
@@ -407,11 +407,25 @@ _agmsg_lock_discard() {
 #     looks for it, and a marker whose token has such a mark counts as gone.
 # When this returns 0 the marker holds THIS process's record: the lock is its own.
 _agmsg_lock_break_stale() {
-  local lock="$1" rec="$2" token="$3" judging recfile agefile reason tok f staged count=0 spid shost staged_reason="" claiming=0
+  local lock="$1" rec="$2" token="$3" judging recfile agefile reason tok seen_tok f staged count=0 spid shost staged_reason="" claiming=0
   _AGMSG_LOCK_BREAK_REASON=""
   [ -d "$lock" ] || return 1
   _agmsg_lock_load_liveness || return 1
   if [ -e "$lock/.owner" ]; then
+    # Ordinary contention must never make a live owner's marker disappear:
+    # a racing mkdir can report success on an existing directory. Judge in
+    # place first; only a provably dead marker is claimed and judged again.
+    seen_tok="$(_agmsg_lock_file_token "$lock/.owner")"
+    recfile=""
+    if [ -s "$lock/.owner" ]; then recfile="$lock/.owner"
+    elif [ -s "$lock.holder" ]; then recfile="$lock.holder"; fi
+    reason=""
+    if [ -n "$seen_tok" ] && [ -e "$lock/.released.$seen_tok" ]; then
+      reason="its holder finished while the marker was aside"
+    else
+      reason="$(_agmsg_lock_judge_gone "$recfile" "$lock/.owner")" || reason=""
+    fi
+    [ -n "$reason" ] || return 1
     _agmsg_lock_set_htag; _agmsg_lock_stamp; judging="$lock/.judging.${_AGMSG_LOCK_NOW}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
     mv "$lock/.owner" "$judging" 2>/dev/null || return 1
     tok="$(_agmsg_lock_file_token "$judging")"
@@ -435,7 +449,15 @@ _agmsg_lock_break_stale() {
     fi
     # Held, or not provable: the marker goes back, without overwriting one that has appeared.
     mv -n "$judging" "$lock/.owner" 2>/dev/null || true
-    [ -e "$judging" ] && _agmsg_lock_discard "$judging"
+    if [ -e "$judging" ]; then
+      # The first look saw a dead token, but the claimed marker may belong
+      # to a replacement. If a third marker blocks restoration, preserve the
+      # replacement's record instead of silently deleting it.
+      # This preserves evidence, not exclusion, if a dead-to-live replacement
+      # races with a third taker's false-success mkdir during the move gap.
+      [ "$tok" = "$seen_tok" ] || return 1
+      _agmsg_lock_discard "$judging"
+    fi
     # The holder may have finished while the marker was aside (it writes
     # .released.<token> first and looks once more): free the lock for it.
     if [ -n "$tok" ] && [ -e "$lock/.released.$tok" ]; then
