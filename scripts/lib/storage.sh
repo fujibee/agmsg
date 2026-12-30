@@ -645,6 +645,24 @@ _agmsg_sqlite_recording() {
     fi
   fi
   [ -z "$err" ] || printf '%s\n' "$err" >&2
+  if [ "${AGMSG_SQLITE_OUTCOME_LAZY:-}" = 1 ]; then
+    # The file is made here, and only for a statement that did not end ok (see
+    # storage-sync-driver.sh). An exclusive create, so a name somebody put there first is not
+    # followed or overwritten: the outcome is then simply not recorded, which reads as "failed",
+    # never as "busy" -- the same degradation as the Windows stderr file below.
+    local _word=ok _of="${AGMSG_SQLITE_OUTCOME_FILE:-}"
+    if [ "$rc" -ne 0 ]; then
+      case "$err" in *"database is locked"*) _word=busy ;; *) _word=failed ;; esac
+    fi
+    if [ -L "$_of" ]; then
+      : # a link is never written through
+    elif [ -e "$_of" ]; then
+      printf '%s\n' "$_word" > "$_of"
+    elif [ "$rc" -ne 0 ]; then
+      ( set -C; printf '%s\n' "$_word" > "$_of" ) 2>/dev/null || true
+    fi
+    return "$rc"
+  fi
   if [ "$rc" -eq 0 ]; then
     printf 'ok\n' > "$AGMSG_SQLITE_OUTCOME_FILE"
   else

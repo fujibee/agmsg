@@ -40,11 +40,28 @@ _AGMSG_PARTITION_PROCESS_CACHE=1
 # prepare took the store for 63 s, the next page's `storage_init` waited out the
 # 5 s busy timeout, and the 13 it returned read as "this page cannot be
 # processed" rather than "not now".
-AGMSG_SQLITE_OUTCOME_FILE="$(mktemp)" || exit 1
-export AGMSG_SQLITE_OUTCOME_FILE
-trap 'rm -f "$AGMSG_SQLITE_OUTCOME_FILE"' EXIT
-
 op="${1:-}"; shift || true
+# The two fingerprint operations run every cycle of a quiet team and each is one read-only SELECT, so
+# they do not make the file up front: that was a mktemp and two rm per call. They name it (no process
+# needed), and `_agmsg_sqlite_recording` creates it only when a statement did not end ok, with the same
+# one word in it; nothing exists on disk for a call that succeeded, and the adapter removes it only if
+# it does. Windows keeps the file made up front, as before.
+AGMSG_SQLITE_OUTCOME_LAZY=""
+case "$op:$OSTYPE" in
+  push-fingerprint:msys*|push-fingerprint:cygwin*|push-fingerprint:win32*|\
+  read-ranges-fingerprint:msys*|read-ranges-fingerprint:cygwin*|read-ranges-fingerprint:win32*) ;;
+  push-fingerprint:*|read-ranges-fingerprint:*) AGMSG_SQLITE_OUTCOME_LAZY=1 ;;
+esac
+if [ -n "$AGMSG_SQLITE_OUTCOME_LAZY" ]; then
+  AGMSG_SQLITE_OUTCOME_FILE="${TMPDIR:-/tmp}/agmsg-outcome.$$.$RANDOM$RANDOM"
+  export AGMSG_SQLITE_OUTCOME_LAZY
+  trap '[ ! -e "$AGMSG_SQLITE_OUTCOME_FILE" ] || rm -f "$AGMSG_SQLITE_OUTCOME_FILE"' EXIT
+else
+  AGMSG_SQLITE_OUTCOME_FILE="$(mktemp)" || exit 1
+  trap 'rm -f "$AGMSG_SQLITE_OUTCOME_FILE"' EXIT
+fi
+export AGMSG_SQLITE_OUTCOME_FILE
+
 rc=0
 case "$op" in
   capabilities) command -v storage_describe >/dev/null 2>&1 || exit 14
@@ -118,5 +135,10 @@ fi
 # sqlite-sync.sh functions on their own, without this driver process (and,
 # inside this one process, by `_agmsg_sqlite_recording`'s outcome write
 # itself needing the file to still exist for the busy check above).
+# A fingerprint call that ended ok made no file, so there is nothing to remove (and no process to start).
+[ -z "$AGMSG_SQLITE_OUTCOME_LAZY" ] || [ -e "$AGMSG_SQLITE_OUTCOME_FILE" ] || exit "$rc"
+# One rm, not two, for the operations that made the file only when needed: they never replaced the
+# EXIT trap, and this is the removal, so the trap has nothing left to do. The other operations keep both.
+[ -z "$AGMSG_SQLITE_OUTCOME_LAZY" ] || trap - EXIT
 rm -f "$AGMSG_SQLITE_OUTCOME_FILE"
 exit "$rc"
