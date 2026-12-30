@@ -2858,3 +2858,20 @@ empty_pull_two_held_epochs() {
   receiver_db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_db_path cloned' _ "$SCRIPTS")"
   [ "$(sqlite3 "$receiver_db" "SELECT count(*) FROM messages WHERE team='cloned' AND body='no-change-key-in-force';")" = 1 ]
 }
+
+@test "an unchanged engine confirmation neither creates nor clears a newer-key wait" {
+  skip_if_no_age
+  account_after_rotation 0 1
+  local refusal="$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+  [ ! -f "$refusal" ]
+  run env AGMSG_ESCROW_ENGINE_CONFIRMATION=1 bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  [ ! -f "$refusal" ]
+  run bash -c '. "$1/remote.sh"; _remote_key_wait_record testteam approval' _ "$SCRIPTS"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.held_epoch' "$refusal")" != null ]
+  cp "$refusal" "$BATS_TEST_TMPDIR/wait-before.json"
+  run env AGMSG_ESCROW_ENGINE_CONFIRMATION=1 bash "$SCRIPTS/remote.sh" escrow-sync testteam
+  [ "$status" -eq 0 ]
+  cmp "$BATS_TEST_TMPDIR/wait-before.json" "$refusal"
+}
