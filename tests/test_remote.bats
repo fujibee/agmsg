@@ -2735,6 +2735,48 @@ PY_BIND
   refute grep -qF -- "not yet usable for joining" <<<"$output"
 }
 
+@test "remote pull: a stream that carried the roster prints no next-step line when the caller has taken the guidance on" {
+  # The positive control for the warning asserted in "clones a team". Without a
+  # pull that DOES materialise a roster, a warning printed on every pull and one
+  # printed on the right pulls look identical.
+  #
+  # Both knobs are needed and neither is incidental: MIXED supplies the roster
+  # events, and the plain profile keeps this out of the locked branch, which
+  # prints neither message. (Setting only MIXED lands in that branch -- which is
+  # how this control was found to be measuring nothing.)
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_CIPHER_PROFILE=none
+  restart_mock_server
+
+  AGMSG_OPERATOR_GUIDANCE=caller run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" named
+  [ "$status" -eq 0 ]
+  local cfg
+  cfg="$TEST_SKILL_DIR/teams/named/config.json"
+  # The premise of the control, asserted rather than assumed: this machine can
+  # name members. If the fixture ever stops carrying them, this fails here
+  # instead of silently turning the rest into a test of the empty case.
+  [ "$(sqlite_mem "SELECT COUNT(*) FROM json_each(
+      json_extract(readfile('$(rf "$cfg")'), '\$.agents'));")" -eq 7 ]
+
+  local cmd_name
+  cmd_name="$(basename "$TEST_SKILL_DIR")"
+  printf '%s\n' "$output" | grep -q -F -- "This team is now local and ready for normal use."
+  refute grep -qF -- "Open your agent and invoke its installed" <<<"$output"
+  refute grep -qF -- "No members are known here yet." <<<"$output"
+  refute grep -qF -- "not yet usable for joining" <<<"$output"
+}
+
+@test "remote pull: an empty roster under caller-owned guidance keeps the facts and prints no re-run or join advice" {
+  MOCK_TEAM_CIPHER_PROFILE=none
+  restart_mock_server
+  AGMSG_OPERATOR_GUIDANCE=caller run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" emptycaller
+  [ "$status" -eq 0 ]
+  grep -qF 'No members are known here yet.' <<<"$output"
+  grep -qF 'not yet usable for joining' <<<"$output"
+  refute grep -qF 'Re-run:' <<<"$output"
+  refute grep -qF 'and join once it lists the members you expect.' <<<"$output"
+}
+
 @test "remote pull: an encrypted team with NO messages is still recorded as encrypted" {
   # The case the old inference got wrong. It set the profile from the number of
   # age-v1 envelopes this pull carried, so a team that had sent nothing yet was
