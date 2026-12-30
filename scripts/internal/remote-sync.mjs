@@ -873,6 +873,17 @@ export async function catchUpStoredRows(config, dependencies = {}) {
   const reprocessCall = dependencies.reprocessCall ?? reprocessCycle;
   const activateCall = dependencies.activateKeyRotationsCall ?? activateKeyRotations;
   try {
+    // A driver that does not state the scope among its capabilities (an outside driver written
+    // before it) cannot tell: go on as before, said once. A driver that states it and then fails
+    // is a real failure and holds the sealing (below). Told apart by the stated capability, never
+    // by the text of an error.
+    const stated = dependencies.driverCall ? await driverCall("capabilities", config, [])
+      : await driverCapabilitiesOnce(config, driverCall);
+    if (!Array.isArray(stated?.[0]?.capabilities) || !stated[0].capabilities.includes("reprocess-unconfigured")) {
+      await eventCall("catch-up.unavailable", { reason: "driver-does-not-state-the-scope" });
+      config.age_v1_catch_up_done = true;
+      return { ok: true };
+    }
     const probe = await driverCall("reprocess", config, [], ["1", "", "unconfigured"]);
     const { candidates } = validateReprocessDriverPage(probe, 1, null);
     if (candidates.length > 0) {

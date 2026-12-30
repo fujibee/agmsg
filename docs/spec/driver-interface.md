@@ -338,8 +338,15 @@ reevaluation without rewinding transport. `<scope>` narrows which quarantine
 statuses are eligible; omitted or empty, it is every status a caller may
 recover with new key material (unchanged since before this argument existed).
 `malformed` narrows it to rows a receiver failed to parse, not a cipher or
-policy outcome -- the set a newer parser alone can revisit. A driver refuses
-an unrecognized scope value rather than treating it as the default. It uses
+policy outcome -- the set a newer parser alone can revisit. `unconfigured`
+narrows it to unsupported-cipher rows whose reason is `age-v1 is not configured`:
+rows a pull stored before the sync was set up, which nothing else reads again.
+A driver that implements it states `reprocess-unconfigured` among the
+`capabilities` of `storage_describe`; the engine asks for the scope only of a
+driver that states it. A driver that does not state it (one written before the
+scope existed) is not asked: the engine goes on as before, and says so once in
+its log. A driver refuses an unrecognized scope value rather than treating it
+as the default. It uses
 the Stage-1 specification's stable
 `(server_seq,wire_id)` keyset page and mandatory `sync_reprocess_page` trailer,
 so one explicit engine invocation reaches every candidate without an early

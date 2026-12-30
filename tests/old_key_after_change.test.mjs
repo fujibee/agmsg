@@ -15,7 +15,8 @@ import { createHash } from "node:crypto";
 import { activateKeyRotations, ageHistoryFor, catchUpStoredRows, confirmKeyChanges, cycle, evaluatePull, heldEpoch, selectWriteProfile } from "../scripts/internal/remote-sync.mjs";
 import { sealEnvelope } from "../scripts/internal/sync-cipher.mjs";
 
-// What a store with nothing to read again answers to the catch-up look.
+// What the drivers state, and what a store with nothing to read again answers to the catch-up look.
+const STATED_CAPABILITIES = [{ type: "sync_driver_capabilities", capabilities: ["stage1-sync", "reprocess-unconfigured"] }];
 const EMPTY_REPROCESS = [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
   { type: "sync_reprocess_page", next_after: null, has_more: false }];
 const manifest = JSON.parse(await readFile(
@@ -92,6 +93,7 @@ test("a: a computer that is behind the server reads before it seals and posts", 
     },
     driverCall: async (operation, _config, input) => {
       if (operation === "reprocess") return EMPTY_REPROCESS;
+      if (operation === "capabilities") return STATED_CAPABILITIES;
       // This computer's cursor is 0; the server says it is at 9.
       // Like the real drivers: told the server's sequence, a store behind it seals nothing.
       if (operation === "prepare") {
@@ -187,6 +189,7 @@ for (const kind of ["a new always-on host", "a locked computer that has just bee
         },
         driverCall: async (operation, _config, input) => {
       if (operation === "reprocess") return EMPTY_REPROCESS;
+      if (operation === "capabilities") return STATED_CAPABILITIES;
           if (operation === "prepare") {
             const behind = input[0].server_current_seq !== undefined && BigInt(cursor) < BigInt(input[0].server_current_seq);
             if (input[0].allow_new && !behind) preparedKeys.push(input[0].key_id);
@@ -244,6 +247,7 @@ test("a read before sealing that fails on a later page goes on from the last pag
     },
     driverCall: async (operation, _config, input) => {
       if (operation === "reprocess") return EMPTY_REPROCESS;
+      if (operation === "capabilities") return STATED_CAPABILITIES;
       if (operation === "prepare") {
         const behind = input[0].server_current_seq !== undefined && BigInt(stored) < BigInt(input[0].server_current_seq);
         return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: stored, behind }];
@@ -300,6 +304,7 @@ test("a busy team that adds a full page during every page read cannot keep a com
       },
       driverCall: async (operation, _config, input) => {
       if (operation === "reprocess") return EMPTY_REPROCESS;
+      if (operation === "capabilities") return STATED_CAPABILITIES;
         if (operation === "prepare") {
           const behind = input[0].server_current_seq !== undefined && BigInt(stored) < BigInt(input[0].server_current_seq);
           return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: stored, behind },
@@ -349,6 +354,7 @@ test("a team without encryption keeps today's order: it posts first and reads af
       },
       driverCall: async (operation, _c, input) => {
       if (operation === "reprocess") return EMPTY_REPROCESS;
+      if (operation === "capabilities") return STATED_CAPABILITIES;
         if (operation === "prepare") {
           asked.push(input[0].server_current_seq);
           return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
@@ -387,6 +393,7 @@ test("normal state: all read, plain messages only, three cycles cost one storage
         },
         driverCall: async (operation, _c, input) => {
       if (operation === "reprocess") return EMPTY_REPROCESS;
+      if (operation === "capabilities") return STATED_CAPABILITIES;
           if (operation === "prepare") {
             calls.storage += 1;
             const behind = input[0].server_current_seq !== undefined && 5n < BigInt(input[0].server_current_seq);
@@ -673,7 +680,7 @@ test("catch-up: rows stored while the sync was not set up are read again before 
     { type: "sync_reprocess_page", next_after: null, has_more: false }];
   let failOnce = true;
   const deps = {
-    driverCall: async (operation, _c, _i, extra) => { calls.push(["driver", operation, extra]); return candidatePage; },
+    driverCall: async (operation, _c, _i, extra) => { if (operation === "capabilities") return STATED_CAPABILITIES; calls.push(["driver", operation, extra]); return candidatePage; },
     reprocessCall: async () => { calls.push(["reprocess"]); if (failOnce) { failOnce = false; throw new Error("database is locked"); } },
     activateKeyRotationsCall: async () => { calls.push(["activate"]); },
     eventCall: async (name) => { calls.push(["event", name]); },
@@ -695,7 +702,7 @@ test("catch-up: nothing owed costs one look and no reprocess", async () => {
   const { config } = await twoEpochs({ inForce: false });
   let reprocessed = 0;
   const result = await catchUpStoredRows(config, {
-    driverCall: async () => EMPTY_REPROCESS,
+    driverCall: async (operation) => operation === "capabilities" ? STATED_CAPABILITIES : EMPTY_REPROCESS,
     reprocessCall: async () => { reprocessed += 1; },
     activateKeyRotationsCall: async () => {},
     eventCall: async () => {},
@@ -727,6 +734,7 @@ test("catch-up not finished: the cycle goes on reading and posts nothing, then p
       },
       driverCall: async (operation, _config, input) => {
         if (operation === "reprocess") return EMPTY_REPROCESS;
+      if (operation === "capabilities") return STATED_CAPABILITIES;
         // This computer's cursor is 0; the server says it is at 9.
         // Like the real drivers: told the server's sequence, a store behind it seals nothing.
         if (operation === "prepare") {
@@ -766,7 +774,7 @@ test("catch-up: a reprocess that reports rows still owed is not done: nothing se
     { type: "sync_reprocess_page", next_after: null, has_more: false }];
   let remaining = true;
   const deps = {
-    driverCall: async () => candidatePage,
+    driverCall: async (operation) => operation === "capabilities" ? STATED_CAPABILITIES : candidatePage,
     reprocessCall: async () => ({ blocking_remaining: remaining }),
     activateKeyRotationsCall: async () => {},
     eventCall: async () => {},
@@ -779,7 +787,7 @@ test("catch-up: a reprocess that reports rows still owed is not done: nothing se
   assert.equal(config.age_v1_catch_up_done, true);
 });
 
-test("one history: what was worked out for one start is not carried to another binding or a rename (nothing is kept on disk)", async () => {
+test("one history: what was worked out for one start is not carried to a configuration for another server and team (nothing is kept on disk; a local rename starts a new configuration the same way)", async () => {
   await useRoot();
   const { epochs, fresh, root } = await heldChain(3);
   const first = fresh();
@@ -822,6 +830,7 @@ test("catch-up through the real cycle: a slow reprocess finishes BEFORE the firs
         throw new Error(`unexpected request ${path}`);
       },
       driverCall: async (operation, _c, input) => {
+        if (operation === "capabilities") return STATED_CAPABILITIES;
         if (operation === "reprocess") return config.age_v1_catch_up_done ? EMPTY_REPROCESS : candidatePage;
         // A prepare that may seal NEW rows carries allow_new: the one that must wait for the catch-up.
         if (operation === "prepare") { order.push(input[0].allow_new ? "prepare-may-seal" : "prepare-no-seal"); return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0", behind: false }]; }
@@ -850,4 +859,28 @@ test("catch-up through the real cycle: a slow reprocess finishes BEFORE the firs
   await run();
   assert.ok(order.indexOf("reprocess-end") !== -1 && order.indexOf("prepare-may-seal") > order.indexOf("reprocess-end"),
     "the first prepare came before the slow reprocess ended: " + order.join(","));
+});
+
+test("catch-up: a storage driver that does not state the scope cannot tell: sending goes on as before, said once; a driver that states it and fails still holds the sealing", async () => {
+  const { config } = await twoEpochs({ inForce: false });
+  const events = [];
+  const asked = [];
+  const outsideDriver = async (operation) => {
+    asked.push(operation);
+    if (operation === "capabilities") return [{ type: "sync_driver_capabilities", capabilities: ["stage1-sync"] }];
+    throw new Error("an old driver refuses the unknown scope");
+  };
+  const deps = { driverCall: outsideDriver, reprocessCall: async () => { throw new Error("must not run"); },
+    activateKeyRotationsCall: async () => {}, eventCall: async (name) => { events.push(name); } };
+  assert.deepEqual(await catchUpStoredRows(config, deps), { ok: true });
+  assert.deepEqual(await catchUpStoredRows(config, deps), { ok: true });
+  assert.deepEqual(events, ["catch-up.unavailable"], "said once");
+  assert.deepEqual(asked, ["capabilities"], "the scope was never asked of a driver that does not state it");
+  // A driver that states the scope and then fails the look is a real failure.
+  const { config: stated } = await twoEpochs({ inForce: false });
+  const failing = { ...deps, driverCall: async (operation) => {
+    if (operation === "capabilities") return STATED_CAPABILITIES;
+    throw new Error("database is locked");
+  } };
+  assert.equal((await catchUpStoredRows(stated, failing)).ok, false);
 });

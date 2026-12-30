@@ -147,7 +147,7 @@ storage_describe() {
   printf 'name=jsonl\n'
   printf 'backend=append-only JSONL event log (jq; duckdb opt-in accelerator)\n'
   [ -z "${1-}" ] || printf 'log=%s\n' "$(_jsonl_log)"
-  if _jsonl_sync_available; then printf 'capabilities=stage1-sync\n'; fi
+  if _jsonl_sync_available; then printf 'capabilities=stage1-sync,reprocess-unconfigured\n'; fi
 }
 
 storage_init() {
