@@ -27,6 +27,7 @@ case "$1" in
     echo "agmsg: fetch of team 't' failed: key rotation at server sequence 7 selected epoch 2; import its authority-confirmed epoch snapshot before sync can continue" >&2
     exit "$rc" ;;
   escrow-sync)
+    ps -o pgid= -p $$ | tr -d ' ' > "$T/pgid"
     if [ -n "$KEY_IGNORE_TERM" ]; then
       # Ignores TERM, has a child, and starts one more child when TERM arrives (born during the stop).
       trap 'sleep 27 & echo $! >> "$T/pids"' TERM
@@ -176,18 +177,21 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   [ "$alive" -eq 0 ]
 }
 
+# Members still alive in the process group the key step ran in (the group id is the one the fake recorded).
+group_left() { ps -A -o pgid= | tr -d ' ' | grep -c "^$(cat "$T/pgid")$" || true; }
+
 @test "fetch round: a key step that ends early takes its limit sleeper down with it, success and failure alike" {
   export FETCH_RCS="18 0" KEY_RC=10 KEY_LIMIT=24
   round 10
   [ "$rc" -eq 0 ]
   local i=0
-  while [ "$(ps -eo command | grep -c "[s]leep 24$")" -ne 0 ] && [ "$i" -lt 8 ]; do sleep 0.25; i=$((i + 1)); done
-  [ "$(ps -eo command | grep -c "[s]leep 24$")" -eq 0 ]
+  while [ "$(group_left)" -ne 0 ] && [ "$i" -lt 8 ]; do sleep 0.25; i=$((i + 1)); done
+  [ "$(group_left)" -eq 0 ]
   export FETCH_RCS="18" KEY_RC=16 KEY_LINE="refused"
   : > "$CALLS"
+  rm -f "$T/pgid"
   round 10
   i=0
-  while [ "$(ps -eo command | grep -c "[s]leep 24$")" -ne 0 ] && [ "$i" -lt 8 ]; do sleep 0.25; i=$((i + 1)); done
-  [ "$(ps -eo command | grep -c "[s]leep 24$")" -eq 0 ]
+  while [ "$(group_left)" -ne 0 ] && [ "$i" -lt 8 ]; do sleep 0.25; i=$((i + 1)); done
+  [ "$(group_left)" -eq 0 ]
 }
-
