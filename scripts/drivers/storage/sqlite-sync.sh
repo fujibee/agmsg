@@ -2429,6 +2429,9 @@ storage_sync_reprocess() {
     '') status_sql="'unsupported_cipher','pending_key','authentication_failed','malformed','policy_violation'"
         final_sql="AND NOT (status='policy_violation' AND COALESCE(reason,'')='key-older-than-in-force')" ;;
     malformed) status_sql="'malformed'" ;;
+    # Rows a pull stored while the sync was not yet set up: the one reason nothing else reads again.
+    unconfigured) status_sql="'unsupported_cipher'"
+        final_sql="AND COALESCE(reason,'')='age-v1 is not configured'" ;;
     *) _sqlite_sync_why; return 13 ;;
   esac
   _sqlite_sync_schema "$team" || return $?

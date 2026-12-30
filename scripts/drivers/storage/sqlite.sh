@@ -116,7 +116,7 @@ storage_describe() {
   # store was asked about. This is not a second way to reach the store.
   printf 'name=sqlite\n'
   printf 'backend=SQLite (WAL) event log + legacy messages table\n'
-  printf 'capabilities=stage1-sync,stage1-resync,stage2-read-state,read-ranges\n'
+  printf 'capabilities=stage1-sync,stage1-resync,stage2-read-state,read-ranges,reprocess-unconfigured\n'
   [ -z "${1-}" ] || printf 'db=%s\n' "$(_sqlite_db "$1")"
 }
 
