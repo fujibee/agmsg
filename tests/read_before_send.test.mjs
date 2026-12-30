@@ -186,3 +186,85 @@ test("a gate that never says stop changes nothing: the read finishes and the mes
   assert.equal(posted, true);
 });
 
+
+// A backlog of 1000 behind, read by bounded rounds of 100 per page that each stop after a few
+// pages (the clock gate), over as many rounds as it takes. Every server sequence is applied once
+// and in order, no round posts the waiting message while older messages are unread, the message
+// goes out exactly once in the round that reaches the end, and the behind-by count falls.
+async function runBacklogRounds({ behind = 1000, pageSize = 100, pagesPerRound = 3 } = {}) {
+  const start = 10, end = start + behind;
+  const applied = [], postedIds = [], roundCounts = [];
+  let cursor = start, prepared = 0;
+  const caps = { protocol_version: 1, server_instance_id: binding.server_instance_id,
+    team_id: binding.remote_team_id, team_name: "demo", min_available_seq: "0",
+    current_seq: String(end), next_sequence_boundary: String(end + 1),
+    accepted_envelope_versions: [1], write_allowed_ciphers: ["age-v1"], policy_revision: "0",
+    effective_from_seq: "1", max_blob_bytes: "1048576", policy_history: [{ policy_revision: "0",
+      effective_from_seq: "1", accepted_envelope_versions: [1], write_allowed_ciphers: ["age-v1"] }] };
+  const deps = (gate) => ({
+    healthCall: async () => ({ server_instance_id: binding.server_instance_id, team_id: binding.remote_team_id }),
+    requestCall: async (_cfg, path, init) => {
+      if (path === "/v1/capabilities") return caps;
+      if (path === "/v1/messages" && init?.method === "POST") {
+        return { acks: JSON.parse(init.body).messages.map(m => { postedIds.push(m.id);
+          return { id: m.id, server_seq: String(end + 1), disposition: "stored" }; }) };
+      }
+      if (path.startsWith("/v1/messages?after=")) {
+        const params = new URL("https://fixture" + path).searchParams;
+        const after = Number(params.get("after")), limit = Number(params.get("limit"));
+        assert.equal(limit, pageSize, "a bounded round asks for pages of the small size");
+        const stop = Math.min(after + limit, end);
+        return { messages: Array.from({ length: stop - after }, (_, i) => ({ server_seq: String(after + i + 1) })),
+          next_after: String(stop), has_more: stop < end };
+      }
+      throw new Error("unexpected request " + path);
+    },
+    driverCall: async (op, _cfg, input) => {
+      if (op === "capabilities") return [{ type: "sync_driver_capabilities", capabilities: [] }];
+      if (op === "prepare") {
+        prepared += 1;
+        return [{ type: "sync_state", driver_generation: "g", transport_cursor: String(cursor),
+          behind: cursor < end, queued_messages: 1 },
+          ...(cursor >= end && postedIds.length === 0 ? [{ type: "sync_push_candidate", local_position: "1",
+            id: "550e8400-e29b-41d4-a716-446655440001", envelope: {
+              v: 1, cipher: "age-v1", key_id: "k0", blob: "Zml4dHVyZQ==" } }] : [])];
+      }
+      if (op === "apply") {
+        for (const record of input) if (record.type === "sync_pull_message") applied.push(Number(record.server_seq));
+        cursor = Number(input.at(-1).next_after);
+        return [{ type: "sync_apply_result", transport_cursor: String(cursor), queued_messages: 1 }];
+      }
+      if (op === "reconcile") return [];
+      throw new Error("unexpected driver operation " + op);
+    },
+    evaluateCall: async () => ({ status: "importable", projection: { from_agent: "alice", to_agent: "bob", body: "hi" } }),
+    logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    readProgressCall: async () => {},
+    pageGateCall: gate,
+  });
+  for (let round = 1; round <= 40; round += 1) {
+    let pages = 0;
+    const result = await cycle({ ...config, cipher_profile: "age-v1" }, { pushLimit: 2, pullLimit: pageSize },
+      deps(() => { pages += 1; return pages % pagesPerRound === 0; }));
+    roundCounts.push({ round, catchingUp: result.catchingUp, cursor, posted: postedIds.length });
+    if (result.catchingUp === undefined) break;
+  }
+  return { applied, postedIds, roundCounts, cursorNow: cursor, end };
+}
+
+test("a 1000-message backlog is read over several bounded rounds: each message once and in order, the waiting message posted once at the end", async () => {
+  const { applied, postedIds, roundCounts, cursorNow, end } = await runBacklogRounds();
+  assert.deepEqual(applied, Array.from({ length: 1000 }, (_, i) => 11 + i), "every sequence applied exactly once, in order");
+  assert.equal(cursorNow, end);
+  assert.equal(postedIds.length, 1, "the waiting message goes out exactly once");
+  const last = roundCounts.at(-1);
+  assert.equal(last.catchingUp, undefined, "the last round reached the end");
+  assert.equal(last.posted, 1);
+  for (const row of roundCounts.slice(0, -1)) {
+    assert.equal(row.posted, 0, "no earlier round posts while older messages are unread");
+    assert.ok(Number(row.catchingUp) > 0, "an unfinished round says how many are still to go");
+  }
+  const counts = roundCounts.slice(0, -1).map(row => Number(row.catchingUp));
+  assert.deepEqual(counts, [...counts].sort((a, b) => b - a), "the behind-by count only falls");
+  assert.ok(roundCounts.length >= 3 && roundCounts.length <= 6, `rounds taken: ${roundCounts.length}`);
+});
