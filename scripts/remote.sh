@@ -5158,11 +5158,32 @@ _remote_one_kind_ask_mode() {
     _REMOTE_ONE_KIND_MODE="$(_remote_device_field "$doc" '$.mode')"
     _REMOTE_ONE_KIND_KEY_FORM="$(_remote_device_field "$doc" '$.key_form')"
     _REMOTE_ONE_KIND_ACCOUNT_KEY="$(_remote_device_field "$doc" '$.account_key')"
+    # sqlite's json reader gives a JSON true as 1: only a true is a key; false, absent or anything else is none.
+    case "$_REMOTE_ONE_KIND_ACCOUNT_KEY" in 1|true) _REMOTE_ONE_KIND_ACCOUNT_KEY=true ;; *) _REMOTE_ONE_KIND_ACCOUNT_KEY=false ;; esac
     case "$_REMOTE_ONE_KIND_MODE" in own|default|new) return 0 ;; esac
   fi
   _REMOTE_ONE_KIND_MODE=""; _REMOTE_ONE_KIND_KEY_FORM=""; _REMOTE_ONE_KIND_ACCOUNT_KEY=""
   echo "agmsg: Could not check with the server how team '$team' keeps its key, so it was not connected. Run the same command again. None of its keys were sent." >&2
   return 1
+}
+
+# _remote_one_kind_make_account_key <origin> <team> <team-id>: a fresh approval of this computer that names the
+# team's own key (own_key_team_ids), so the server makes the account's key. Runs the same flow as reapprove
+# (new body, device flow, adopt); never reuses the approval this computer already holds.
+_remote_one_kind_make_account_key() {
+  local origin="$1" team="$2" team_id="$3" machine body flow_rc=0
+  machine="$(_remote_device_machine_label)" || return 1
+  body="$(mktemp "${TMPDIR:-/tmp}/agmsg-device-body.XXXXXX")" || return 1
+  REMOTE_DEVICE_E2EE=1
+  _remote_device_new_body "$origin" "$team_id" "$machine" "$body" || {
+    [ "$?" -eq 3 ] || echo "agmsg: could not prepare the device keys; nothing was changed" >&2
+    rm -f "$body"; return 1; }
+  _remote_device_flow "$origin" "set up the key of your account for team '$team'" "$body" "$team_id" "$machine" || flow_rc=$?
+  rm -f "$body"
+  [ "$flow_rc" -eq 0 ] || return 1
+  _remote_device_adopt "$origin" "$team" || return 1
+  _remote_device_machine_remember "$machine"
+  return 0
 }
 
 # _remote_own_key_preflight <team> -> 0 when this computer holds the private key of every epoch of the team's
@@ -5504,6 +5525,16 @@ cmd_connect() {
      && [ "$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')" != "null" ] \
      && [ "$_REMOTE_ONE_KIND_LISTED" -eq 1 ]; then
     _remote_one_kind_ask_mode "$endpoint" "$team" "$team_id" || exit 1
+    if [ "$_REMOTE_ONE_KIND_MODE" != "own" ] && [ "$_REMOTE_ONE_KIND_ACCOUNT_KEY" != "true" ]; then
+      # The account has no key yet: one approval by this run (never a loop) makes it, then the question is asked
+      # again. Without a key after that, the team is not connected and none of its keys are sent.
+      _remote_one_kind_make_account_key "$device_origin" "$team" "$team_id" || exit 1
+      _remote_one_kind_ask_mode "$endpoint" "$team" "$team_id" || exit 1
+      if [ "$_REMOTE_ONE_KIND_MODE" != "own" ] && [ "$_REMOTE_ONE_KIND_ACCOUNT_KEY" != "true" ]; then
+        echo "agmsg: Your account has no key yet, so team '$team' was not connected. Open the approval page again and finish setting up the key there, then run the same command again. None of its keys were sent." >&2
+        exit 1
+      fi
+    fi
     if [ "$_REMOTE_ONE_KIND_MODE" != "own" ]; then
       REMOTE_DEVICE_E2EE=0
       escrow=1

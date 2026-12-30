@@ -354,6 +354,32 @@ mode_question_fails() {
   [ "$(requests_made | grep -c '/mode$')" -eq 0 ]
 }
 
+@test "one kind: the ordinary approval of a team with its own key makes the account key, so no second approval is asked and the epochs are sent" {
+  skip_if_no_age
+  three_epoch_team
+  listing_server_with_account_key
+  curl -sS "$ENDPOINT/_test/one-kind?account_key=false&approval_makes_key=1" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  stop_engine testteam
+  # the ordinary approval, plus the one this run made for the key: two, never more
+  [ "$(device_state | jq -r '.codes')" = 1 ]
+  [ "$(account_posts | jq -c '[.posts[].epoch]')" = "[1,2,3]" ]
+}
+
+@test "one kind: an account that still has no key after that approval stops with the stated text, once, and no key is sent" {
+  skip_if_no_age
+  three_epoch_team
+  listing_server_with_account_key
+  curl -sS "$ENDPOINT/_test/one-kind?account_key=false" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  has "$output" "agmsg: Your account has no key yet, so team 'testteam' was not connected. Open the approval page again and finish setting up the key there, then run the same command again. None of its keys were sent."
+  [ "$(device_state | jq -r '.codes')" = 2 ]
+  [ "$(account_posts | jq '.posts | length')" -eq 0 ]
+  [ "$(requests_made | grep -c '^POST /v1/connect')" -eq 0 ]
+}
+
 @test "one kind: a team the server keeps under its own key goes today's route and no epoch is sent" {
   skip_if_no_age
   three_epoch_team

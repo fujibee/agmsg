@@ -713,6 +713,8 @@ class Handler(BaseHTTPRequestHandler):
                 ONE_KIND["account_key"] = q["account_key"] == "true"
             if "fail" in q:
                 ONE_KIND["fail"] = q["fail"]
+            if "approval_makes_key" in q:
+                ONE_KIND["approval_makes_key"] = q["approval_makes_key"] == "1"
             if "team" in q:
                 ONE_KIND["teams"][q["team"]] = {"mode": q.get("mode", "new"), "key_form": q.get("key_form") or None}
             self._send_json(200, ONE_KIND)
@@ -1376,6 +1378,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "bad_request"})
                 return
             body = DEVICE_STATE["last_code_body"]
+            # An approval that names a team with its own key makes the account's key when it has none
+            # (only when the test asks for it with approval_makes_key=1).
+            if body.get("own_key_team_ids") is not None and ONE_KIND.get("approval_makes_key") and not ONE_KIND["account_key"]:
+                ONE_KIND["account_key"] = True
             # An older server refuses a field it does not know.
             if "env_markers" in body and "env-markers" not in FEATURES:
                 self._send_json(400, {"error": "bad_request"})
