@@ -279,18 +279,32 @@ _agmsg_lock_claim_owner() {
 # and directory stand, the marker is the truth, an older agmsg that sees no
 # .holder breaks nothing).
 _agmsg_lock_discard_holder_of() {
-  local lock="$1" token="$2" got=""
+  local lock="$1" token="$2"
   [ -n "$token" ] || return 0
-  got="$(sed -n 's/^token //p' "$lock.holder" 2>/dev/null | head -1)"
-  [ "$got" = "$token" ] && _agmsg_lock_discard "$lock.holder"
+  _agmsg_lock_read_token "$lock.holder"
+  [ "$_AGMSG_LOCK_TOK" = "$token" ] && _agmsg_lock_discard "$lock.holder"
   return 0
 }
 
-# This machine's name made safe for a claim's file name (no dots, no slashes).
-_agmsg_lock_host_tag() {
-  local h="${HOSTNAME:-}"
-  [ -n "$h" ] || h="$(hostname 2>/dev/null)"
-  printf '%s' "${h//[^A-Za-z0-9-]/_}"
+# This machine's name made safe for a claim's file name (no dots, no slashes),
+# in _AGMSG_LOCK_HTAG: set by builtins in this shell, so a take and a release
+# start no process and no subshell for it ("h" when the shell has no name).
+_agmsg_lock_set_htag() {
+  [ -z "${_AGMSG_LOCK_HTAG:-}" ] || return 0
+  _AGMSG_LOCK_HTAG="${HOSTNAME:-h}"
+  _AGMSG_LOCK_HTAG="${_AGMSG_LOCK_HTAG//[^A-Za-z0-9-]/_}"
+}
+
+# The token a file names, in _AGMSG_LOCK_TOK, read with builtins in this shell
+# (no command substitution: the ordinary release must not start a subshell).
+_agmsg_lock_read_token() {
+  local line
+  _AGMSG_LOCK_TOK=""
+  [ -f "$1" ] || return 0
+  while IFS= read -r line; do
+    case "$line" in "token "*) _AGMSG_LOCK_TOK="${line#token }"; break ;; esac
+  done < "$1" 2>/dev/null
+  return 0
 }
 
 # Epoch seconds now: bash 5's own variable, else date (bash 3.2).
@@ -307,7 +321,7 @@ _agmsg_lock_now() {
 _agmsg_lock_claim_at_work() {
   local lock="$1" f rest ep now r2 cpid ctag mytag
   now="$(_agmsg_lock_now)"
-  mytag="$(_agmsg_lock_host_tag)"
+  _agmsg_lock_set_htag; mytag="$_AGMSG_LOCK_HTAG"
   for f in "$lock"/.freeing.* "$lock"/.judging.* "$lock".owner.releasing.*; do
     [ -e "$f" ] || continue
     case "$f" in
@@ -381,7 +395,7 @@ _agmsg_lock_break_stale() {
   [ -d "$lock" ] || return 1
   _agmsg_lock_load_liveness || return 1
   if [ -e "$lock/.owner" ]; then
-    judging="$lock/.judging.$(_agmsg_lock_now).$$.$(_agmsg_lock_host_tag).${RANDOM:-0}"
+    _agmsg_lock_set_htag; judging="$lock/.judging.${EPOCHSECONDS:-n}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
     mv "$lock/.owner" "$judging" 2>/dev/null || return 1
     tok="$(_agmsg_lock_file_token "$judging")"
     recfile=""
@@ -473,7 +487,7 @@ _agmsg_lock_break_stale() {
 # back without overwriting. $2 = the token the caller expects.
 _agmsg_lock_free() {
   local lock="$1" expect="$2" held got
-  held="$lock/.freeing.$(_agmsg_lock_now).$$.$(_agmsg_lock_host_tag).${RANDOM:-0}"
+  _agmsg_lock_set_htag; held="$lock/.freeing.${EPOCHSECONDS:-n}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
   mv "$lock/.owner" "$held" 2>/dev/null || return 1
   got="$(_agmsg_lock_file_token "$held")"
   if [ -n "$expect" ] && [ "$got" = "$expect" ]; then
@@ -742,7 +756,7 @@ EOF
 }
 
 _agmsg_lock_drop() {
-  local l="$1" err="" seen="" mine=""
+  local l="$1" err="" mine=""
   [ -d "$l" ] || return 0
   # OWNERSHIP FIRST. The directory being at the path this process locked is not
   # evidence that it is the same directory: an operator can remove a stuck lock
@@ -752,7 +766,6 @@ _agmsg_lock_drop() {
   # is about (raised in review).
   #
   # Compared against the token written at acquire, not the pid: a pid recurs.
-  seen="$(sed -n 's/^token //p' "$l.holder" 2>/dev/null | head -1)"
   mine="$(_agmsg_lock_get_token "$l" || printf '')"
   # THE MARKER SAYS WHO OWNS IT: when this process's token is not the one in
   # the marker (a judge took the lock over, or it is another owner's), nothing
@@ -764,7 +777,7 @@ _agmsg_lock_drop() {
   # back finds the mark and frees the lock by the same rule.
   local held="" marker
   if [ -n "$mine" ] && [ -d "$l" ]; then
-    held="$l.owner.releasing.$(_agmsg_lock_now).$$.$(_agmsg_lock_host_tag).${RANDOM:-0}"
+    _agmsg_lock_set_htag; held="$l.owner.releasing.${EPOCHSECONDS:-n}.$$.$_AGMSG_LOCK_HTAG.${RANDOM:-0}"
     if ! mv "$l/.owner" "$held" 2>/dev/null; then
       ( umask 077; : > "$l/.released.$mine" ) 2>/dev/null || true
       if ! mv "$l/.owner" "$held" 2>/dev/null; then return 0; fi
@@ -847,7 +860,8 @@ _agmsg_lock_drop() {
   q="$(printf "'%s'" "$(printf '%s' "$l" | sed "s/'/'\\''/g")")"
   # Re-read right before the stage: a holder that is not carrying this
   # process's token is not this process's to move (nothing is staged then).
-  if [ "$(sed -n 's/^token //p' "$l.holder" 2>/dev/null | head -1)" != "$mine" ]; then
+  _agmsg_lock_read_token "$l.holder"
+  if [ "$_AGMSG_LOCK_TOK" != "$mine" ]; then
     staged=""
   elif ! mv "$l.holder" "$staged" 2>/dev/null; then
     [ -n "$held" ] && { mv -n "$held" "$l/.owner" 2>/dev/null || true; }

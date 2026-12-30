@@ -474,7 +474,7 @@ host h
 # over 10 minutes old AND the claimant, on this machine, is not running.
 future_claim_case() {   # <dir age s> <claimant pid> <host tag or "mine"> -> status of one _agmsg_lock_break_stale
   local tag="$3"
-  [ "$tag" = mine ] && tag="$(bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_host_tag')"
+  [ "$tag" = mine ] && tag="$(bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_set_htag; printf %s "$_AGMSG_LOCK_HTAG"')"
   rm -rf "$LOCK" "$LOCK.holder"
   mkdir "$LOCK"
   printf 'token T\npid 4242\ncommand t\nhost %s\n' "$(hostname)" > "$LOCK.holder"
