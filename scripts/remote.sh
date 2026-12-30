@@ -6464,11 +6464,12 @@ _remote_quarantine_has_malformed() {
     echo "agmsg: local quarantine pre-check does not support storage driver '$driver' for '$team'; $fix_hint" >&2
     return 2
   fi
-  store_path="$(agmsg_db_path "$team" 2>/dev/null)" || store_path=""
+  store_path="$(agmsg_storage_dir 2>/dev/null)" || store_path=""
   if [ -z "$store_path" ]; then
     echo "agmsg: cannot resolve the local store directory for '$team'; $fix_hint" >&2
     return 2
   fi
+  store_path="$store_path/teams/$team/messages.db"
   # Nothing AT ALL there is a fact, not an unreadable one: a team with no
   # local store has no rows of any kind, quarantine included, so "nothing
   # pending" is simply true here, the same as a store whose sync_quarantine
@@ -6493,25 +6494,17 @@ _remote_quarantine_has_malformed() {
       ;;
   esac
   team_lit="'$(printf '%s' "$team" | LC_ALL=C sed "s/'/''/g")'"
-  # Two kinds wait for a reprocess: rows this client's parser could not understand (malformed), and rows a
-  # pull stored while the sync was not yet set up (they carry that reason and nothing else reads them again).
-  # The second kind widens the scope to every reprocessable row, once; a row a held key does not open leaves
-  # that state (its reason changes), so this does not ask again at every start.
   count="$(agmsg_sqlite "$store_path" \
-    "SELECT COALESCE(SUM(status='malformed'),0) || ' ' ||
-            COALESCE(SUM(status='unsupported_cipher' AND reason='age-v1 is not configured'),0)
-       FROM sync_quarantine WHERE local_team=$team_lit;" \
+    "SELECT COUNT(*) FROM sync_quarantine WHERE local_team=$team_lit AND status='malformed';" \
     2>/dev/null | LC_ALL=C tr -d '\r')" || count=""
-  _REMOTE_REPROCESS_SCOPE=malformed
   case "$count" in
-    [0-9]*' '[0-9]*) ;;
-    *)
+    ''|*[!0-9]*)
       echo "agmsg: cannot read quarantine state from local store '$store_path' for '$team'; $fix_hint" >&2
       return 2
       ;;
+    0) return 1 ;;
+    *) return 0 ;;
   esac
-  case "${count#* }" in 0) ;; *) _REMOTE_REPROCESS_SCOPE=all; return 0 ;; esac
-  case "${count%% *}" in 0) return 1 ;; *) return 0 ;; esac
 }
 
 # Count of this team's stored rows refused because they were sealed with a key OLDER
@@ -6581,10 +6574,7 @@ _remote_quarantine_final_count() {
 # oracle, same as any other pull.
 _remote_reprocess_team() {
   local team="$1" out pending pending_count result reprocessed imported unrecoverable
-  local scope_args=(--scope malformed)
-  [ "${_REMOTE_REPROCESS_SCOPE:-malformed}" != all ] || scope_args=()
-  _REMOTE_REPROCESS_SCOPE=malformed
-  out="$(bash "$SCRIPT_DIR/remote-sync.sh" reprocess --team "$team" ${scope_args[@]+"${scope_args[@]}"} 2>&1)" || {
+  out="$(bash "$SCRIPT_DIR/remote-sync.sh" reprocess --team "$team" --scope malformed 2>&1)" || {
     printf '%s\n' "$out" >&2
     echo "agmsg: reprocess failed for '$team'" >&2
     return 1
@@ -7845,14 +7835,6 @@ cmd_fetch() {
       echo "agmsg: fetch of team '$team' still owes bringing in the roster and this member's read position (owed since unlock): ${catch_up_err:-no error detail was reported}; retrying on the next fetch" >&2
       catch_up_still_owed=1
     fi
-  fi
-  # Rows a pull stored while the sync was not set up (its own reprocess broken off or failed) are read
-  # again BEFORE this round seals anything: they may hold the record of a key change, and a send that
-  # went out first would use the old key. A local, network-free check; nothing runs when none are there.
-  local _owed_rc=0
-  _remote_quarantine_has_malformed "$team" 2>/dev/null || _owed_rc=$?
-  if [ "$_owed_rc" -eq 0 ] && [ "${_REMOTE_REPROCESS_SCOPE:-malformed}" = all ]; then
-    _remote_reprocess_team "$team" >/dev/null 2>>"$err" || true
   fi
   bash "$SCRIPT_DIR/remote-sync.sh" once --team "$team" ${bound:+--max-seconds "$bound"} >"$out" 2>>"$err" || rc=$?
 

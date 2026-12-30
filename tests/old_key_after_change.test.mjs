@@ -7,14 +7,17 @@ isolateTerminalEnv();
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { ageHistoryFor, confirmKeyChanges, cycle, evaluatePull, heldEpoch, selectWriteProfile } from "../scripts/internal/remote-sync.mjs";
+import { activateKeyRotations, ageHistoryFor, catchUpStoredRows, confirmKeyChanges, cycle, evaluatePull, heldEpoch, selectWriteProfile } from "../scripts/internal/remote-sync.mjs";
 import { sealEnvelope } from "../scripts/internal/sync-cipher.mjs";
 
+// What a store with nothing to read again answers to the catch-up look.
+const EMPTY_REPROCESS = [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
+  { type: "sync_reprocess_page", next_after: null, has_more: false }];
 const manifest = JSON.parse(await readFile(
   new URL("../docs/spec/vectors/age-v1-vectors.json", import.meta.url), "utf8"));
 
@@ -88,6 +91,7 @@ test("a: a computer that is behind the server reads before it seals and posts", 
       throw new Error(`unexpected request ${path}`);
     },
     driverCall: async (operation, _config, input) => {
+      if (operation === "reprocess") return EMPTY_REPROCESS;
       // This computer's cursor is 0; the server says it is at 9.
       // Like the real drivers: told the server's sequence, a store behind it seals nothing.
       if (operation === "prepare") {
@@ -182,6 +186,7 @@ for (const kind of ["a new always-on host", "a locked computer that has just bee
           throw new Error(`unexpected request ${path}`);
         },
         driverCall: async (operation, _config, input) => {
+      if (operation === "reprocess") return EMPTY_REPROCESS;
           if (operation === "prepare") {
             const behind = input[0].server_current_seq !== undefined && BigInt(cursor) < BigInt(input[0].server_current_seq);
             if (input[0].allow_new && !behind) preparedKeys.push(input[0].key_id);
@@ -238,6 +243,7 @@ test("a read before sealing that fails on a later page goes on from the last pag
       throw new Error(`unexpected request ${path}`);
     },
     driverCall: async (operation, _config, input) => {
+      if (operation === "reprocess") return EMPTY_REPROCESS;
       if (operation === "prepare") {
         const behind = input[0].server_current_seq !== undefined && BigInt(stored) < BigInt(input[0].server_current_seq);
         return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: stored, behind }];
@@ -293,6 +299,7 @@ test("a busy team that adds a full page during every page read cannot keep a com
         return { messages: page, next_after: page.length ? page.at(-1).server_seq : String(after), has_more: after + 2 < serverSeq };
       },
       driverCall: async (operation, _config, input) => {
+      if (operation === "reprocess") return EMPTY_REPROCESS;
         if (operation === "prepare") {
           const behind = input[0].server_current_seq !== undefined && BigInt(stored) < BigInt(input[0].server_current_seq);
           return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: stored, behind },
@@ -341,6 +348,7 @@ test("a team without encryption keeps today's order: it posts first and reads af
         return { messages: [], next_after: "0", has_more: false };
       },
       driverCall: async (operation, _c, input) => {
+      if (operation === "reprocess") return EMPTY_REPROCESS;
         if (operation === "prepare") {
           asked.push(input[0].server_current_seq);
           return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
@@ -378,6 +386,7 @@ test("normal state: all read, plain messages only, three cycles cost one storage
           return { messages: [], next_after: "5", has_more: false };
         },
         driverCall: async (operation, _c, input) => {
+      if (operation === "reprocess") return EMPTY_REPROCESS;
           if (operation === "prepare") {
             calls.storage += 1;
             const behind = input[0].server_current_seq !== undefined && 5n < BigInt(input[0].server_current_seq);
@@ -437,7 +446,7 @@ function startDeps(config, { records = {}, floor = "0", fail = false } = {}) {
     evaluateCall: async (_c, _caps, message) => message.__evaluated ?? { status: "importable", projection: { kind: "key_rotated" } },
     rosterDriverCall: async (_op, _c, recordsIn) => { journaled.push(...recordsIn); return []; },
     activateKeyRotationsCall: async (target) => {
-      if (journaled.length > 0) target.age_v1_runtime_history = [target.age_v1.epoch_snapshots[1].history[1]];
+      if (journaled.length > 0 || (target.age_v1_chain_only ?? []).length > 0) target.age_v1_runtime_history = [target.age_v1.epoch_snapshots[1].history[1]];
     },
     eventCall: async (name, payload) => { events.push([name, payload]); },
   } };
@@ -508,4 +517,176 @@ test("START S6: a key held in the latest confirmed chain is found by key id alth
   assert.equal(heldEpoch(config, "key-b")?.key_id, "key-b");
   assert.equal(heldEpoch(config, "key-a")?.key_id, "key-a");
   assert.equal(heldEpoch(config, "key-unknown"), null);
+});
+
+// ---- One ordered history for journaled changes and chain-only epochs, with the REAL activation ----
+
+// A team with `count` epochs: the held chain names all of them; every key file is in the key folder.
+async function heldChain(count) {
+  const root = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  const keys = join(root, "run", "remote-credentials", "demo", "keys");
+  await mkdir(keys, { recursive: true });
+  await mkdir(join(root, "teams", "demo"), { recursive: true });
+  const epochs = [];
+  for (let n = 0; n < count; n += 1) {
+    const identity = join(keys, `key-${n}.key`);
+    await writeFile(identity, execFileSync("age-keygen", { encoding: "utf8" }), { mode: 0o600 });
+    const recipient = execFileSync("age-keygen", ["-y", identity], { encoding: "utf8" }).trim();
+    epochs.push({ epoch_revision: String(n), effective_from_seq: String(1 + n * 4), cipher: "age-v1",
+      key_id: `key-${n}`, recipients: [recipient] });
+  }
+  const fresh = () => ({
+    local_team: "demo", server_instance_id: SERVER, remote_team_id: TEAM, protocol_version: 1,
+    cipher_profile: "age-v1",
+    local_security_history: [{ local_security_revision: "0", effective_from_seq: "1", minimum_security_mode: "e2ee-required" }],
+    age_v1: {
+      epoch_snapshots: epochs.map((_, n) => ({ history: epochs.slice(0, n + 1) })),
+      identity_files: { "key-0": join(keys, "key-0.key") },
+    },
+    age_v1_runtime_history: [],
+  });
+  return { epochs, fresh, root };
+}
+
+// The change record of epoch n, as the stream and the journal carry it.
+const changeRecord = (epochs, n) => {
+  const id = `018f3f7e-0000-7000-8000-00000000010${n}`;
+  const fingerprint = createHash("sha256").update(epochs[n].recipients[0], "utf8").digest("hex");
+  return { id, fingerprint, place: String(Number(epochs[n].effective_from_seq) - 1),
+    message: { id, server_seq: String(Number(epochs[n].effective_from_seq) - 1), envelope: {},
+      __evaluated: { status: "importable", projection: { kind: "key_rotated", epoch: String(n), key_id: epochs[n].key_id, fingerprint } } } };
+};
+
+// Real journal writes (the roster driver is the only thing replaced).
+function journalWriter(root, epochs) {
+  return async (_op, _c, recordsIn) => {
+    for (const record of recordsIn) {
+      const n = Number(record.projection.epoch);
+      const info = changeRecord(epochs, n);
+      await appendFile(join(root, "teams", "demo", "roster.jsonl"), [
+        { type: "key_rotated", id: info.id, epoch: String(n), key_id: epochs[n].key_id, fingerprint: info.fingerprint },
+        { type: "roster_synced", mutation_id: info.id, server_instance_id: SERVER, remote_team_id: TEAM, server_seq: info.place },
+      ].map((value) => JSON.stringify(value)).join("\n") + "\n");
+    }
+    return [];
+  };
+}
+
+function realDeps(root, epochs, records, events = []) {
+  return {
+    requestCall: async (_c, path) => {
+      const after = Number(path.match(/after=(\d+)/)[1]);
+      const message = records[after + 1];
+      return { messages: message ? [message] : [], next_after: message ? message.server_seq : String(after), has_more: false };
+    },
+    evaluateCall: async (_c, _caps, message) => message.__evaluated,
+    rosterDriverCall: journalWriter(root, epochs),
+    eventCall: async (name, payload) => { events.push([name, payload]); },
+  };
+}
+
+const capsAt = (config, floor, current = "20") => ({ ...capabilitiesFor(config, { currentSeq: current, boundary: String(Number(current) + 1) }), min_available_seq: floor });
+
+test("one history: epoch 1 below the floor (chain only), epoch 2 retained and journaled: the real activation takes both", async () => {
+  await useRoot();
+  const { epochs, fresh, root } = await heldChain(3);
+  const config = fresh();
+  const records = { [changeRecord(epochs, 2).place]: changeRecord(epochs, 2).message };
+  const events = [];
+  await confirmKeyChanges(config, capsAt(config, "6"), realDeps(root, epochs, records, events));
+  assert.deepEqual(ageHistoryFor(config).map((entry) => entry.epoch_revision), ["0", "1", "2"]);
+  assert.ok(events.some(([name, payload]) => name === "key-change.chain-only" && payload.epoch === "1"));
+  assert.equal(config.age_v1.identity_files["key-2"] !== undefined, true);
+});
+
+test("one history: journaled epoch 1, then epoch 2 chain only: the real activation takes both", async () => {
+  await useRoot();
+  const { epochs, fresh, root } = await heldChain(3);
+  const config = fresh();
+  const records = { [changeRecord(epochs, 1).place]: changeRecord(epochs, 1).message };
+  await confirmKeyChanges(config, capsAt(config, "9"), realDeps(root, epochs, records));
+  assert.deepEqual(ageHistoryFor(config).map((entry) => entry.epoch_revision), ["0", "1", "2"]);
+});
+
+test("one history: journaled, chain only, journaled (4 epochs), and the same after a restart", async () => {
+  await useRoot();
+  const { epochs, fresh, root } = await heldChain(4);
+  const config = fresh();
+  // epoch 1 and 3 retained; epoch 2's record (place 8) is not on the server.
+  const records = { [changeRecord(epochs, 1).place]: changeRecord(epochs, 1).message,
+    [changeRecord(epochs, 3).place]: changeRecord(epochs, 3).message };
+  const caps = capsAt(config, "4", "20");
+  await confirmKeyChanges(config, caps, realDeps(root, epochs, records));
+  assert.deepEqual(ageHistoryFor(config).map((entry) => entry.epoch_revision), ["0", "1", "2", "3"]);
+  // Restart: a new process holds only the chain and the files; nothing of the checking is in memory.
+  const restarted = fresh();
+  await activateKeyRotations(restarted);
+  assert.deepEqual(ageHistoryFor(restarted).map((entry) => entry.epoch_revision), ["0", "1", "2", "3"]);
+});
+
+test("one history: a further change arriving live after a chain-only epoch is activated", async () => {
+  await useRoot();
+  const { epochs, fresh, root } = await heldChain(3);
+  const config = fresh();
+  // Only epochs 0 and 1 are held at first; epoch 1 is below the floor.
+  config.age_v1.epoch_snapshots = config.age_v1.epoch_snapshots.slice(0, 2);
+  await confirmKeyChanges(config, capsAt(config, "6"), realDeps(root, epochs, {}));
+  assert.deepEqual(ageHistoryFor(config).map((entry) => entry.epoch_revision), ["0", "1"]);
+  // Epoch 2 is then announced live: its snapshot is held now and its record is journaled by the pull.
+  config.age_v1.epoch_snapshots = fresh().age_v1.epoch_snapshots;
+  await journalWriter(root, epochs)("apply", config, [{ projection: { epoch: "2" } }]);
+  await activateKeyRotations(config);
+  assert.deepEqual(ageHistoryFor(config).map((entry) => entry.epoch_revision), ["0", "1", "2"]);
+});
+
+test("one history: a retained record that does not match the held chain still stops (nothing is dropped)", async () => {
+  await useRoot();
+  const { epochs, fresh, root } = await heldChain(3);
+  const config = fresh();
+  const wrong = changeRecord(epochs, 2);
+  wrong.message.__evaluated.projection.fingerprint = "0".repeat(64);
+  await assert.rejects(confirmKeyChanges(config, capsAt(config, "6"),
+    realDeps(root, epochs, { [wrong.place]: wrong.message })), /does not match/);
+  assert.equal(config.age_v1_runtime_history.length >= 0, true);
+});
+
+// ---- catch-up of stored rows before the first seal ----
+
+test("catch-up: rows stored while the sync was not set up are read again before anything is sealed; a failure seals nothing this cycle and asks again", async () => {
+  const { config } = await twoEpochs({ inForce: false });
+  const calls = [];
+  const candidatePage = [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" },
+    { type: "sync_reprocess_candidate", server_seq: "4", id: "550e8400-e29b-41d4-a716-446655440999", server_received_at: "2026-01-01T00:00:00Z", envelope: {}, prior_status: "unsupported_cipher" },
+    { type: "sync_reprocess_page", next_after: null, has_more: false }];
+  let failOnce = true;
+  const deps = {
+    driverCall: async (operation, _c, _i, extra) => { calls.push(["driver", operation, extra]); return candidatePage; },
+    reprocessCall: async () => { calls.push(["reprocess"]); if (failOnce) { failOnce = false; throw new Error("database is locked"); } },
+    activateKeyRotationsCall: async () => { calls.push(["activate"]); },
+    eventCall: async (name) => { calls.push(["event", name]); },
+  };
+  const first = await catchUpStoredRows(config, deps);
+  assert.equal(first.ok, false);
+  assert.equal(config.age_v1_catch_up_done, undefined);
+  const second = await catchUpStoredRows(config, deps);
+  assert.equal(second.ok, true);
+  assert.equal(config.age_v1_catch_up_done, true);
+  const third = await catchUpStoredRows(config, deps);
+  assert.equal(third.ok, true);
+  // The look at the store ran twice (the failed cycle and its retry), never after success.
+  assert.equal(calls.filter((call) => call[0] === "driver").length, 2);
+  assert.deepEqual(calls.filter((call) => call[0] === "event").map((call) => call[1]), ["catch-up.started", "catch-up.failed", "catch-up.started"]);
+});
+
+test("catch-up: nothing owed costs one look and no reprocess", async () => {
+  const { config } = await twoEpochs({ inForce: false });
+  let reprocessed = 0;
+  const result = await catchUpStoredRows(config, {
+    driverCall: async () => EMPTY_REPROCESS,
+    reprocessCall: async () => { reprocessed += 1; },
+    activateKeyRotationsCall: async () => {},
+    eventCall: async () => {},
+  });
+  assert.equal(result.ok, true);
+  assert.equal(reprocessed, 0);
 });

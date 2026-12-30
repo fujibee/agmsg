@@ -475,7 +475,7 @@ prepare_push() {
   [ "$status" -eq 1 ]
   [ -z "$output" ]
 
-  local corrupt_dir="$BATS_TEST_TMPDIR/corrupt-store"
+  local corrupt_dir="$BATS_TEST_TMPDIR/corrupt-store/teams/corruptteam"
   mkdir -p "$corrupt_dir"
   printf 'not a sqlite database' > "$corrupt_dir/messages.db"
   run bash -c 'source "$1/remote.sh"; AGMSG_STORAGE_PATH="$2" _remote_quarantine_has_malformed corruptteam' \

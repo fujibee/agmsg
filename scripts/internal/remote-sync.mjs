@@ -784,10 +784,12 @@ export async function confirmKeyChanges(config, capabilities, dependencies = {})
     // Already in force here (journaled, or taken from the chain before): nothing to look up.
     if (ageHistory(config).some((entry) => String(entry.epoch_revision) === revision)) continue;
     const known = (await journalKeyRotations(config)).some((rotation) => String(rotation.epoch) === revision);
-    if (known || (config.age_v1_chain_only ?? []).includes(revision)) continue;
+    if (known || (await readChainOnly(config)).has(revision)) continue;
     const place = BigInt(epoch.effective_from_seq) - 1n;
     const chainOnly = async (why) => {
-      config.age_v1_chain_only = [...(config.age_v1_chain_only ?? []), revision];
+      await recordChainOnly(config, revision);
+      await activateCall(config);
+      journaledNow = true;
       await note(eventCall, "key-change.chain-only", { epoch: revision, server_seq: String(place), why });
     };
     if (place < 1n || place < floor || place > current) { await chainOnly("record-not-on-server"); continue; }
@@ -812,9 +814,92 @@ export async function confirmKeyChanges(config, capabilities, dependencies = {})
   return journaledNow;
 }
 
+// Epochs of the HELD, authority-confirmed chain whose change record could not be checked
+// against the stream (gone below the server's retention floor, or not openable here), kept
+// next to the roster journal so a restart finds them again. They take part in the ONE ordered
+// walk in activateKeyRotations, between the journaled changes, like any other epoch.
+function chainOnlyPath(team) {
+  return join(dirname(rosterJournalPath(team)), "key-chain-only.json");
+}
+async function readChainOnly(config) {
+  let stored = [];
+  try {
+    const parsed = JSON.parse(await readFile(chainOnlyPath(config.local_team), "utf8"));
+    if (Array.isArray(parsed?.epochs)) stored = parsed.epochs.map(String).filter((value) => SEQUENCE.test(value));
+  } catch { /* none recorded */ }
+  return new Set([...stored, ...(config.age_v1_chain_only ?? []).map(String)]);
+}
+async function recordChainOnly(config, revision) {
+  const all = [...await readChainOnly(config), String(revision)]
+    .filter((value, index, list) => list.indexOf(value) === index);
+  config.age_v1_chain_only = all;
+  try {
+    await mkdir(dirname(chainOnlyPath(config.local_team)), { recursive: true });
+    await writeFile(chainOnlyPath(config.local_team), `${JSON.stringify({ epochs: all })}\n`, { mode: 0o600 });
+  } catch { /* best-effort: the next cycle checks again */ }
+}
+
+async function registerHeldIdentity(config, epoch, where) {
+  const identityPath = replacementIdentityPath(config.local_team, epoch.key_id);
+  try {
+    await lstat(identityPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      const missing = new Error(
+        `key rotation ${where} selected epoch ${epoch.epoch_revision} with key_id=${epoch.key_id}; ` +
+        "import that key out of band before sync can continue");
+      missing.code = KEY_IMPORT_REQUIRED;
+      throw missing;
+    }
+    throw error;
+  }
+  const identity = readNativeAgeIdentity(identityPath);
+  if (identity.recipient !== epoch.recipients[0]) {
+    throw new Error(
+      `replacement key ${epoch.key_id} for epoch ${epoch.epoch_revision} does not match ` +
+      "the authority-confirmed recipient manifest");
+  }
+  config.age_v1.identity_files[epoch.key_id] = identityPath;
+}
+
+// Rows a pull stored while the sync was not yet set up ("age-v1 is not configured") may be
+// opened by a key held here, among them the record of a key change. Nothing else reads them
+// again (the cursor is past them), and a message sealed before they are read would use the
+// old key. So this runs BEFORE the first seal of an engine's life (and of every fetch round):
+// one local look at the store; only when such rows exist, the reprocess, then the key history is
+// built again. A failure is returned, not thrown: the cycle goes on receiving, seals nothing, and
+// asks again next cycle.
+export async function catchUpStoredRows(config, dependencies = {}) {
+  if (config.cipher_profile !== "age-v1" || !config.age_v1 || config.age_v1_catch_up_done === true) {
+    return { ok: true };
+  }
+  const driverCall = dependencies.driverCall ?? driver;
+  const eventCall = dependencies.eventCall ?? event;
+  const reprocessCall = dependencies.reprocessCall ?? reprocessCycle;
+  const activateCall = dependencies.activateKeyRotationsCall ?? activateKeyRotations;
+  try {
+    const probe = await driverCall("reprocess", config, [], ["1", "", "unconfigured"]);
+    const { candidates } = validateReprocessDriverPage(probe, 1, null);
+    if (candidates.length > 0) {
+      await eventCall("catch-up.started", {});
+      await reprocessCall(config, 100, {}, "unconfigured");
+      await activateCall(config);
+    }
+    config.age_v1_catch_up_done = true;
+    return { ok: true };
+  } catch (error) {
+    // A key that has to be imported is the usual stop, and says so itself; anything else is
+    // tried again next cycle.
+    if (error?.code === KEY_IMPORT_REQUIRED) throw error;
+    await eventCall("catch-up.failed", { message: String(error?.message ?? error).slice(0, 160) });
+    return { ok: false };
+  }
+}
+
 export async function activateKeyRotations(config) {
   const rotations = await journalKeyRotations(config);
-  if (rotations.length === 0) {
+  const chainOnly = await readChainOnly(config);
+  if (rotations.length === 0 && chainOnly.size === 0) {
     config.age_v1_runtime_history = [];
     return;
   }
@@ -839,7 +924,18 @@ export async function activateKeyRotations(config) {
     winners.push(rotation);
   }
   const runtime = [];
+  // A checked chain-only epoch that comes next is taken from the held chain alone.
+  const takeChainOnly = async () => {
+    while (chainOnly.has(String(revision + 1n)) && !winners.some((entry) => entry.epoch === String(revision + 1n))) {
+      const held = ageSnapshots[Number(revision + 1n)]?.history?.at(-1);
+      if (!held || String(held.epoch_revision) !== String(revision + 1n) || held.recipients?.length !== 1) break;
+      await registerHeldIdentity(config, held, `of the held chain at epoch ${held.epoch_revision}`);
+      runtime.push(held);
+      revision += 1n;
+    }
+  };
   for (const rotation of winners) {
+    await takeChainOnly();
     const expectedRevision = revision + 1n;
     if (BigInt(rotation.epoch) !== expectedRevision) {
       throw new Error(
@@ -896,6 +992,7 @@ export async function activateKeyRotations(config) {
     config.age_v1.identity_files[rotation.key_id] = identityPath;
     runtime.push(epoch);
   }
+  await takeChainOnly();
   config.age_v1_runtime_history = runtime;
 }
 
@@ -3621,14 +3718,9 @@ function currentLocalPolicy(config, serverSeq) {
 
 function ageHistory(config) {
   const initial = ageSnapshotChain(config.age_v1)[0]?.history ?? [];
+  // Journaled changes and checked chain-only epochs, in order, as activateKeyRotations built them.
   const runtime = config.age_v1_runtime_history ?? [];
-  // Epochs of the HELD, authority-confirmed chain that this computer could not check
-  // against a change record (the record is gone from the server, or cannot be opened
-  // here) are in force from the chain alone, after the journaled ones. See confirmKeyChanges.
-  const chainOnly = (config.age_v1_chain_only ?? []).map((revision) =>
-    ageSnapshotChain(config.age_v1)[Number(revision)]?.history?.at(-1))
-    .filter((entry) => entry && !runtime.some((known) => known.epoch_revision === entry.epoch_revision));
-  return [...initial, ...runtime, ...chainOnly]
+  return [...initial, ...runtime]
     .sort((left, right) => BigInt(left.epoch_revision) < BigInt(right.epoch_revision) ? -1 :
       BigInt(left.epoch_revision) > BigInt(right.epoch_revision) ? 1 : 0);
 }
@@ -5154,9 +5246,16 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
   // both, not the fingerprint alone.
   // A held key chain that is ahead of the journal is checked against the stream and
   // journaled before the write key is chosen (see confirmKeyChanges).
+  const caughtUp = await (dependencies.catchUpStoredRowsCall ?? catchUpStoredRows)(config,
+    { driverCall, eventCall, activateKeyRotationsCall });
   await (dependencies.confirmKeyChangesCall ?? confirmKeyChanges)(config, capabilities,
     { requestCall, evaluateCall, rosterDriverCall, eventCall, activateKeyRotationsCall });
-  let writeProfile = selectWriteProfile(config, capabilities);
+  // Not read yet: receiving goes on, nothing is sealed this cycle.
+  const chooseProfile = (value) => {
+    const chosen = selectWriteProfile(config, value);
+    return caughtUp.ok ? chosen : { ...chosen, eligible: false, reason: "catch-up-pending" };
+  };
+  let writeProfile = chooseProfile(capabilities);
 
   // idle skip (#1836): the push `prepare` (on the order of 90 process
   // starts between the storage and roster drivers) is skipped when the
@@ -5253,7 +5352,7 @@ export async function cycle(config, { pushLimit, pullLimit, idleCheckpoint = nul
         if (progress !== null) await readProgressCall(config, null);
       }
       await eventCall("pull.before-seal", { from: behindState.transport_cursor, to: prePulled.cursor });
-      writeProfile = selectWriteProfile(config, prePulled.pullCapabilities);
+      writeProfile = chooseProfile(prePulled.pullCapabilities);
       rotationPending = writeProfile.eligible && await keyRotationPending(config);
       prepareInput[0] = { ...prepareInput[0], cipher: writeProfile.profile,
         key_id: writeProfile.key_id ?? null, recipients: writeProfile.recipients ?? [],
