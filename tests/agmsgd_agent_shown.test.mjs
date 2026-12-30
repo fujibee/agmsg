@@ -35,17 +35,17 @@ test("shown: marking an event-log message read removes it from check's next unre
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     makeMessageStore(storageDir);
     const db = new DatabaseSync(join(storageDir, "messages.db"));
-    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at) VALUES ('message_sent', 'm1', 'agmsg', 'tl', 'cc2', 'hello', '2026-12-24T00:00:00Z')").run();
+    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at) VALUES ('message_sent', 'm1', 'agmsg', 'alice', 'bob', 'hello', '2026-12-24T00:00:00Z')").run();
     db.close();
 
     const { check, shown } = handlersFor(storageDir, "agmsg");
-    const before = await check("agmsg", "cc2", {});
+    const before = await check("agmsg", "bob", {});
     assert.equal(before.type, "messages");
 
-    const result = await shown("agmsg", "cc2", ["m1"]);
+    const result = await shown("agmsg", "bob", ["m1"]);
     assert.deepEqual(result, { type: "shown_ok", here: 1, server: 0 });
 
-    const after = await check("agmsg", "cc2", {});
+    const after = await check("agmsg", "bob", {});
     assert.equal(after.type, "nothing");
   } finally {
     rmSync(storageDir, { recursive: true, force: true });
@@ -58,12 +58,12 @@ test("shown: marking the same id twice is a no-op the second time, not a duplica
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     makeMessageStore(storageDir);
     const db = new DatabaseSync(join(storageDir, "messages.db"));
-    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at) VALUES ('message_sent', 'm1', 'agmsg', 'tl', 'cc2', 'hello', '2026-12-24T00:00:00Z')").run();
+    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at) VALUES ('message_sent', 'm1', 'agmsg', 'alice', 'bob', 'hello', '2026-12-24T00:00:00Z')").run();
     db.close();
 
     const { shown } = handlersFor(storageDir, "agmsg");
-    const first = await shown("agmsg", "cc2", ["m1"]);
-    const second = await shown("agmsg", "cc2", ["m1"]);
+    const first = await shown("agmsg", "bob", ["m1"]);
+    const second = await shown("agmsg", "bob", ["m1"]);
     assert.equal(first.here, 1);
     assert.equal(second.here, 0);
 
@@ -82,12 +82,12 @@ test("shown: also mirrors read_at on the legacy row through the legacy_id corres
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     makeMessageStore(storageDir);
     const db = new DatabaseSync(join(storageDir, "messages.db"));
-    db.prepare("INSERT INTO messages (id, team, to_agent, from_agent, read_at, created_at, body) VALUES (7, 'agmsg', 'cc2', 'tl', NULL, '2026-12-24T00:00:00Z', 'legacy')").run();
-    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at, legacy_id) VALUES ('message_sent', 'ev-7', 'agmsg', 'tl', 'cc2', 'legacy', '2026-12-24T00:00:00Z', 7)").run();
+    db.prepare("INSERT INTO messages (id, team, to_agent, from_agent, read_at, created_at, body) VALUES (7, 'agmsg', 'bob', 'alice', NULL, '2026-12-24T00:00:00Z', 'legacy')").run();
+    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at, legacy_id) VALUES ('message_sent', 'ev-7', 'agmsg', 'alice', 'bob', 'legacy', '2026-12-24T00:00:00Z', 7)").run();
     db.close();
 
     const { shown } = handlersFor(storageDir, "agmsg");
-    const result = await shown("agmsg", "cc2", ["ev-7"]);
+    const result = await shown("agmsg", "bob", ["ev-7"]);
     assert.deepEqual(result, { type: "shown_ok", here: 1, server: 0 });
 
     const checkDb = new DatabaseSync(join(storageDir, "messages.db"), { readOnly: true });
@@ -104,7 +104,7 @@ test("shown: no message store at all is a no-op success, not an error", async ()
   try {
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     const { shown } = handlersFor(storageDir, "agmsg");
-    const result = await shown("agmsg", "cc2", ["m1"]);
+    const result = await shown("agmsg", "bob", ["m1"]);
     assert.deepEqual(result, { type: "shown_ok", here: 0, server: 0 });
   } finally {
     rmSync(storageDir, { recursive: true, force: true });
@@ -116,7 +116,7 @@ test("shown: a jsonl-configured team is refused by name", async () => {
   try {
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "jsonl" }));
     const { shown } = handlersFor(storageDir, "agmsg");
-    const result = await shown("agmsg", "cc2", ["m1"]);
+    const result = await shown("agmsg", "bob", ["m1"]);
     assert.equal(result.type, "error");
     assert.match(result.reason, /jsonl/);
   } finally {
@@ -126,15 +126,15 @@ test("shown: a jsonl-configured team is refused by name", async () => {
 
 test("createShownRequestHandler: rejects a request with no ids, or a non-string id", async () => {
   const handler = createShownRequestHandler({ shown: async () => { throw new Error("must not be called"); } });
-  assert.equal((await handler({ type: "shown", team: "agmsg", member: "cc2", ids: [] })).type, "error");
-  assert.equal((await handler({ type: "shown", team: "agmsg", member: "cc2", ids: [1] })).type, "error");
-  assert.equal((await handler({ type: "shown", member: "cc2", ids: ["m1"] })).type, "error");
+  assert.equal((await handler({ type: "shown", team: "agmsg", member: "bob", ids: [] })).type, "error");
+  assert.equal((await handler({ type: "shown", team: "agmsg", member: "bob", ids: [1] })).type, "error");
+  assert.equal((await handler({ type: "shown", member: "bob", ids: ["m1"] })).type, "error");
 });
 
 test("createShownRequestHandler: a well-formed request calls shown with the team, member and ids", async () => {
   let called;
   const handler = createShownRequestHandler({ shown: async (team, member, ids) => { called = { team, member, ids }; return { type: "shown_ok" }; } });
-  const result = await handler({ type: "shown", team: "agmsg", member: "cc2", ids: ["m1", "m2"] });
+  const result = await handler({ type: "shown", team: "agmsg", member: "bob", ids: ["m1", "m2"] });
   assert.deepEqual(result, { type: "shown_ok" });
-  assert.deepEqual(called, { team: "agmsg", member: "cc2", ids: ["m1", "m2"] });
+  assert.deepEqual(called, { team: "agmsg", member: "bob", ids: ["m1", "m2"] });
 });

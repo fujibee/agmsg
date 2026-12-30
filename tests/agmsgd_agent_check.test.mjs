@@ -47,7 +47,7 @@ test("check: no message store at all is reported as nothing, not an error", asyn
   try {
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     const check = handlerFor(storageDir, "agmsg");
-    const result = await check("agmsg", "cc2", {});
+    const result = await check("agmsg", "bob", {});
     assert.equal(result.type, "nothing");
     assert.equal(typeof result.checked_at, "string");
   } finally {
@@ -60,15 +60,15 @@ test("check: an unread message for this member comes back as messages, with its 
   try {
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     makeMessageStore(storageDir);
-    insertEventMessage(storageDir, { team: "agmsg", from: "tl", to: "cc2", body: "hello", at: "2026-12-24T00:00:00Z" });
+    insertEventMessage(storageDir, { team: "agmsg", from: "alice", to: "bob", body: "hello", at: "2026-12-24T00:00:00Z" });
     const check = handlerFor(storageDir, "agmsg");
-    const result = await check("agmsg", "cc2", {});
+    const result = await check("agmsg", "bob", {});
     assert.equal(result.type, "messages");
     assert.equal(result.messages.length, 1);
-    assert.equal(result.messages[0].from, "tl");
+    assert.equal(result.messages[0].from, "alice");
     assert.equal(result.messages[0].body, "hello");
     assert.equal(result.messages[0].team, "agmsg");
-    assert.equal(result.messages[0].to, "cc2");
+    assert.equal(result.messages[0].to, "bob");
     assert.equal(typeof result.checked_at, "string");
     assert.equal(result.more, false);
     assert.equal(typeof result.delivery, "string");
@@ -85,10 +85,10 @@ test("check: a body that is not valid UTF-8 comes back as body_b64, bytes intact
     makeMessageStore(storageDir);
     const invalid = Buffer.from([0xff, 0xfe, 0x00, 0x01]);
     const db = new DatabaseSync(join(storageDir, "messages.db"));
-    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at) VALUES ('message_sent', 'm1', 'agmsg', 'tl', 'cc2', ?, '2026-12-24T00:00:00Z')").run(invalid);
+    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at) VALUES ('message_sent', 'm1', 'agmsg', 'alice', 'bob', ?, '2026-12-24T00:00:00Z')").run(invalid);
     db.close();
     const check = handlerFor(storageDir, "agmsg");
-    const result = await check("agmsg", "cc2", {});
+    const result = await check("agmsg", "bob", {});
     assert.equal(result.type, "messages");
     assert.equal(result.messages[0].body, undefined);
     assert.ok(Buffer.from(result.messages[0].body_b64, "base64").equals(invalid));
@@ -103,9 +103,9 @@ test("check: a single message too large for the response budget becomes a placeh
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     makeMessageStore(storageDir);
     const huge = "x".repeat(1024 * 1024);
-    insertEventMessage(storageDir, { team: "agmsg", from: "tl", to: "cc2", body: huge, at: "2026-12-24T00:00:00Z" });
+    insertEventMessage(storageDir, { team: "agmsg", from: "alice", to: "bob", body: huge, at: "2026-12-24T00:00:00Z" });
     const check = handlerFor(storageDir, "agmsg");
-    const result = await check("agmsg", "cc2", {});
+    const result = await check("agmsg", "bob", {});
     assert.equal(result.type, "messages");
     assert.equal(result.messages.length, 1);
     assert.equal(result.messages[0].too_large, true);
@@ -124,10 +124,10 @@ test("check: many rows that together exceed the budget are paged, with more:true
     makeMessageStore(storageDir);
     const chunk = "x".repeat(100 * 1024);
     for (let i = 0; i < 12; i++) {
-      insertEventMessage(storageDir, { team: "agmsg", from: "tl", to: "cc2", body: chunk, at: `2026-12-24T00:00:${String(i).padStart(2, "0")}Z` });
+      insertEventMessage(storageDir, { team: "agmsg", from: "alice", to: "bob", body: chunk, at: `2026-12-24T00:00:${String(i).padStart(2, "0")}Z` });
     }
     const check = handlerFor(storageDir, "agmsg");
-    const result = await check("agmsg", "cc2", {});
+    const result = await check("agmsg", "bob", {});
     assert.equal(result.type, "messages");
     assert.equal(result.more, true);
     assert.ok(result.messages.length < 12);
@@ -141,7 +141,7 @@ test("check: an invalid team name (path traversal shape) is refused, never resol
   const storageDir = freshStorageDir();
   try {
     const check = createCheckHandler({ storageDir, readTeamConfig: () => { throw new Error("must not be called"); } });
-    const result = await check("../../etc", "cc2", {});
+    const result = await check("../../etc", "bob", {});
     assert.equal(result.type, "could_not_check");
     assert.match(result.reason, /invalid team/);
   } finally {
@@ -154,9 +154,9 @@ test("check: an unread message addressed to someone else is invisible to this me
   try {
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     makeMessageStore(storageDir);
-    insertEventMessage(storageDir, { team: "agmsg", from: "tl", to: "co1", body: "not for cc2", at: "2026-12-24T00:00:00Z" });
+    insertEventMessage(storageDir, { team: "agmsg", from: "alice", to: "charlie", body: "for another member", at: "2026-12-24T00:00:00Z" });
     const check = handlerFor(storageDir, "agmsg");
-    const result = await check("agmsg", "cc2", {});
+    const result = await check("agmsg", "bob", {});
     assert.equal(result.type, "nothing");
   } finally {
     rmSync(storageDir, { recursive: true, force: true });
@@ -169,11 +169,11 @@ test("check: a message already marked read (message_read event) is excluded", as
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "sqlite" }));
     makeMessageStore(storageDir);
     const db = new DatabaseSync(join(storageDir, "messages.db"));
-    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at) VALUES ('message_sent', 'm1', 'agmsg', 'tl', 'cc2', 'hello', '2026-12-24T00:00:00Z')").run();
-    db.prepare("INSERT INTO events (type, id, team, agent, msg_id, at) VALUES ('message_read', 'r1', 'agmsg', 'cc2', 'm1', '2026-12-24T00:01:00Z')").run();
+    db.prepare("INSERT INTO events (type, id, team, from_agent, to_agent, body, at) VALUES ('message_sent', 'm1', 'agmsg', 'alice', 'bob', 'hello', '2026-12-24T00:00:00Z')").run();
+    db.prepare("INSERT INTO events (type, id, team, agent, msg_id, at) VALUES ('message_read', 'r1', 'agmsg', 'bob', 'm1', '2026-12-24T00:01:00Z')").run();
     db.close();
     const check = handlerFor(storageDir, "agmsg");
-    const result = await check("agmsg", "cc2", {});
+    const result = await check("agmsg", "bob", {});
     assert.equal(result.type, "nothing");
   } finally {
     rmSync(storageDir, { recursive: true, force: true });
@@ -185,7 +185,7 @@ test("check: a jsonl-configured team is refused by name, as could_not_check, nev
   try {
     writeFileSync(join(storageDir, "config.json"), JSON.stringify({ storage: "jsonl" }));
     const check = handlerFor(storageDir, "agmsg");
-    const result = await check("agmsg", "cc2", {});
+    const result = await check("agmsg", "bob", {});
     assert.equal(result.type, "could_not_check");
     assert.match(result.reason, /jsonl/);
     assert.notEqual(result.type, "nothing");
@@ -200,7 +200,7 @@ test("createCheckRequestHandler: a check without a session while a wait is open 
     check: async () => { checkCalled = true; return { type: "nothing", checked_at: "now" }; },
     waits: { isWaiting: () => true, supersede: () => { throw new Error("must not be called"); } },
   });
-  const result = await handler({ type: "check", team: "agmsg", member: "cc2" });
+  const result = await handler({ type: "check", team: "agmsg", member: "bob" });
   assert.deepEqual(result, { type: "busy" });
   assert.equal(checkCalled, false);
 });
@@ -214,13 +214,13 @@ test("createCheckRequestHandler: a check WITH a session supersedes an open wait,
       supersede: (team, member, opts) => { supersededWith = { team, member, ...opts }; },
     },
   });
-  const result = await handler({ type: "check", team: "agmsg", member: "cc2", session: "s1" });
-  assert.deepEqual(supersededWith, { team: "agmsg", member: "cc2", session: "s1" });
+  const result = await handler({ type: "check", team: "agmsg", member: "bob", session: "s1" });
+  assert.deepEqual(supersededWith, { team: "agmsg", member: "bob", session: "s1" });
   assert.equal(result.type, "nothing");
 });
 
 test("createCheckRequestHandler: rejects a request missing team or member", async () => {
   const handler = createCheckRequestHandler({ check: async () => ({ type: "nothing" }), waits: { isWaiting: () => false, supersede: () => {} } });
-  const result = await handler({ type: "check", member: "cc2" });
+  const result = await handler({ type: "check", member: "bob" });
   assert.equal(result.type, "error");
 });
