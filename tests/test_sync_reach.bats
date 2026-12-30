@@ -97,3 +97,30 @@ stamp_at() {   # seconds ago
   run agmsg_sync_reach_line '../x'
   [ -z "$output" ]
 }
+
+@test "the shell's own time arithmetic agrees with date for the stamps the engine writes" {
+  local iso want got
+  for iso in 2026-12-30T11:31:34.123Z 2024-02-29T23:59:59Z 2000-03-01T00:00:00Z 1999-12-31T23:59:59Z 2026-08-09T08:09:07Z; do
+    want="$(date -u -d "${iso%%.*}" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%S' "${iso%%.*}" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "${iso%%.*}Z" +%s)"
+    got="$(_agmsg_reach_epoch "$iso")"
+    [ "$got" = "$want" ]
+  done
+  run _agmsg_reach_epoch "not a time"
+  [ "$status" -ne 0 ]
+}
+
+@test "the present time can be handed in once for many teams" {
+  stamp_at 7300
+  run agmsg_sync_reach_line team "$(( $(date +%s) + 200000 ))"
+  [ "${output#*"(2 days ago)"}" != "$output" ]
+  stamp_at 4000
+  run agmsg_sync_reach_line team
+  [ "${output#*"(1 hour ago)"}" != "$output" ]
+}
+
+@test "a round whose push was refused for full storage still counts as reached: the cycle stamp is fresh, so no line" {
+  stamp_at 30
+  printf '{"at":"2026-12-30T00:00:00Z","status":413,"code":"storage-full"}\n' > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
+  run agmsg_sync_reach_line team
+  [ -z "$output" ]
+}

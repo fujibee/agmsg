@@ -22,8 +22,12 @@
 # A read after a sleep shows the line for as long as the engine has not finished its
 # first round: it is true, and the next look has no line. No second signal is kept.
 #
-# Process launches: one `date` for the present time, one for the stamp, one for its
-# local clock form -- only when a stamp exists and is old. Otherwise none.
+# The present time is read once by the caller and handed in (agmsg_sync_reach_line <team> <now>): the
+# per-turn hook calls this for every team and must not start a process per team. Without it the
+# function uses bash's own EPOCHSECONDS (bash 5) and only else one `date`.
+#
+# Process launches per team: none for a fresh, absent or odd stamp (the time is arithmetic); one
+# `date` for the local clock form only when the line is printed.
 
 _agmsg_reach_root() {
   if [ -n "${AGMSG_SYNC_CONNECTION_DIR:-}" ]; then printf '%s' "$AGMSG_SYNC_CONNECTION_DIR"
@@ -41,11 +45,25 @@ _agmsg_reach_json_string() {
   printf '%s' "${text%%\"*}"
 }
 
-# _agmsg_reach_epoch <iso utc time> -> seconds since the epoch
+# _agmsg_reach_epoch <iso utc time> -> seconds since the epoch, by shell arithmetic (no process).
+# Only the shape the engine writes is read: YYYY-MM-DDTHH:MM:SS with an optional fraction and Z.
 _agmsg_reach_epoch() {
-  local t="${1%%.*}"
+  local t="${1%%.*}" y m d hh mm ss era yoe doy doe
   t="${t%Z}"
-  date -u -d "${t}Z" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%S' "$t" +%s 2>/dev/null
+  case "$t" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;;
+    *) return 1 ;;
+  esac
+  y=$((10#${t:0:4})); m=$((10#${t:5:2})); d=$((10#${t:8:2}))
+  hh=$((10#${t:11:2})); mm=$((10#${t:14:2})); ss=$((10#${t:17:2}))
+  [ "$m" -ge 1 ] && [ "$m" -le 12 ] && [ "$d" -ge 1 ] && [ "$d" -le 31 ] || return 1
+  [ "$y" -ge 1970 ] || return 1
+  if [ "$m" -le 2 ]; then y=$((y - 1)); fi
+  era=$((y / 400))
+  yoe=$((y - era * 400))
+  if [ "$m" -gt 2 ]; then doy=$(( (153 * (m - 3) + 2) / 5 + d - 1 )); else doy=$(( (153 * (m + 9) + 2) / 5 + d - 1 )); fi
+  doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
+  printf '%s' $(( (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss ))
 }
 
 # _agmsg_reach_local_clock <epoch> -> "MM-DD HH:MM" in this computer's time
@@ -54,7 +72,7 @@ _agmsg_reach_local_clock() {
 }
 
 agmsg_sync_reach_line() {
-  local team="${1:-}" root run config stamp_iso stamp_epoch now elapsed limit ago clock reason state
+  local team="${1:-}" root run config stamp_iso stamp_epoch now="${2:-}" elapsed limit ago clock reason state
   case "$team" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
   root="$(_agmsg_reach_root)"
   run="$root/run"
@@ -69,7 +87,8 @@ agmsg_sync_reach_line() {
 
   limit="${SYNC_REACH_LIMIT_SECONDS:-900}"
   case "$limit" in ''|*[!0-9]*) limit=900 ;; esac
-  now="$(date +%s)" || return 0
+  case "$now" in ''|*[!0-9]*) now="${EPOCHSECONDS:-}" ;; esac
+  case "$now" in ''|*[!0-9]*) now="$(date +%s)" || return 0 ;; esac
   stamp_iso="$(_agmsg_reach_json_string "$run/remote-sync.$team.cycles.json" last_success_at)" || stamp_iso=""
   if [ -z "$stamp_iso" ]; then
     printf '%s\n' "This computer has not reached the agmsg server yet. Newer messages may be waiting there."
@@ -80,6 +99,7 @@ agmsg_sync_reach_line() {
     [ "$elapsed" -ge 0 ] || return 0
     [ "$elapsed" -ge "$limit" ] || return 0
     if [ "$elapsed" -lt 3600 ]; then ago="$((elapsed / 60)) minutes"
+    elif [ "$elapsed" -lt 7200 ]; then ago="1 hour"
     elif [ "$elapsed" -lt 172800 ]; then ago="$((elapsed / 3600)) hours"
     else ago="$((elapsed / 86400)) days"; fi
     clock="$(_agmsg_reach_local_clock "$stamp_epoch")" || clock="$stamp_iso"
