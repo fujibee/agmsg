@@ -689,6 +689,36 @@ _binding_field() {  # $1 = team, $2 = json path under remote_binding
   [ "$(_binding_field testteam endpoint)" = "$ENDPOINT" ]
 }
 
+@test "api messages <id>: on_server follows the CURRENT binding through a real disconnect and a connect to another server" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/send.sh" testteam alice alice "api binding probe" >/dev/null
+  local id server remote db
+  id="$(bash "$SCRIPTS/api.sh" get teams testteam messages --agent alice --limit 1 | jq -r .id)"
+  server="$(_binding_field testteam server_instance_id)"
+  remote="$(_binding_field testteam remote_team_id)"
+  db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; agmsg_db_path testteam' _ "$SCRIPTS")"
+  # Queued: connected, nothing acknowledged yet.
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = false ]
+  # The server acknowledges it (the row the real prepare reserved, now carrying a server sequence).
+  SKILL_DIR="$TEST_SKILL_DIR" bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load
+    printf "%s\n" "{\"type\":\"sync_prepare\",\"envelope_v\":1,\"cipher\":\"none\",\"key_id\":null,\"max_blob_bytes\":1048576,\"allow_new\":true}" |
+      storage_sync_prepare_push testteam "$2" "$3" 1 100 >/dev/null' _ "$SCRIPTS" "$server" "$remote"
+  sqlite3 "$db" "UPDATE sync_messages SET server_seq='9' WHERE local_id='$id' AND direction='push';"
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = true ]
+  # Disconnected: not synced, whatever the old rows say.
+  run bash "$SCRIPTS/remote.sh" disconnect testteam
+  [ "$status" -eq 0 ]
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = null ]
+  # Connected again, to another server at the same address: the old acknowledgement is about the old server.
+  run curl -sS "$ENDPOINT/_test/rotate-server-id"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(_binding_field testteam server_instance_id)" != "$server" ]
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = false ]
+}
+
 @test "set-endpoint: a legacy binding without a revision still cannot overwrite a concurrent disconnect (#739)" {
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]

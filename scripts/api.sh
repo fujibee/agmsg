@@ -126,10 +126,9 @@ get_members() {
 }
 
 # The two sources a message can be in (the event log, and the legacy table minus the rows the event
-# log already carries), as one CTE named `combined`. Shared by the list and the single-message form.
-_messages_combined_cte() {
-  cat <<'SQL'
-WITH combined AS (
+# log already carries), as one CTE named `combined`. Shared by the list and the single-message form;
+# a plain variable, so the list form starts no extra process for it.
+_MESSAGES_CTE="WITH combined AS (
       SELECT id, team, from_agent, to_agent, body, at AS created_at, seq AS ord
       FROM events WHERE type='message_sent'
       UNION ALL
@@ -140,9 +139,7 @@ WITH combined AS (
       -- (#689); without this every message is returned twice, once under its
       -- event id and once under the legacy rowid.
       WHERE NOT EXISTS (SELECT 1 FROM events e2 WHERE e2.legacy_id = messages.id)
-    )
-SQL
-}
+    )"
 
 # One message by id: the list's fields plus "on_server": true when the server acknowledged this
 # message or delivered it (a row of it, pushed or pulled, carries a server sequence under the team's
@@ -157,28 +154,30 @@ get_message_by_id() {
   storage_init "$team" >/dev/null
   local team_sql id_sql tables combined_cte row
   team_sql="$(_agmsg_sqlesc "$team")"; id_sql="$(_agmsg_sqlesc "$id")"
-  combined_cte="$(_messages_combined_cte)"
+  combined_cte="$_MESSAGES_CTE"
   tables="$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
     AND name='sync_messages';" 2>/dev/null | LC_ALL=C tr -d '\r')" || tables=0
   # The team's CURRENT binding comes from its own config (remote_binding): a team that was
   # disconnected and connected again to another server or team id keeps its old sync rows, which say
   # nothing about the new server, so only rows of the current server and team id count. No binding
-  # in the config means the team is not synced: null.
+  # in the config, or one marked disconnected, or one that cannot be read, means the team is not synced:
+  # null (a failing read falls back to null below).
   local config="$SCRIPT_DIR/../teams/$team/config.json" binding="json_extract('{}','\$.x')"
   [ -f "$config" ] && binding="CAST(readfile('$(agmsg_sql_readfile_path "$config")') AS TEXT)"
-  local srv rem
+  local srv rem off
   srv="json_extract($binding,'\$.remote_binding.server_instance_id')"
   rem="json_extract($binding,'\$.remote_binding.remote_team_id')"
+  off="json_extract($binding,'\$.remote_binding.disconnected_at')"
   local on_server="json('null')"
   if [ "$tables" = 1 ]; then
     # A row with a server sequence in EITHER direction is on the server: a message received from it
     # has only a pull row. No sync table yet with a binding means nothing has reached it: false.
-    on_server="CASE WHEN $srv IS NULL OR $rem IS NULL THEN json('null')
+    on_server="CASE WHEN $srv IS NULL OR $rem IS NULL OR $off IS NOT NULL THEN json('null')
       WHEN EXISTS (SELECT 1 FROM sync_messages m WHERE m.local_team='$team_sql' AND m.local_id=combined.id
         AND m.server_seq IS NOT NULL AND m.server_instance_id=$srv AND m.remote_team_id=$rem)
         THEN json('true') ELSE json('false') END"
   else
-    on_server="CASE WHEN $srv IS NULL OR $rem IS NULL THEN json('null') ELSE json('false') END"
+    on_server="CASE WHEN $srv IS NULL OR $rem IS NULL OR $off IS NOT NULL THEN json('null') ELSE json('false') END"
   fi
   local query_for
   query_for() {
@@ -253,7 +252,7 @@ get_messages() {
   # as opaque — a legacy sqlite integer id is a decimal STRING (not a JSON
   # number), same as an event-log UUID, so a consumer parsing id as a string
   # today needs no change as drivers evolve.
-  local combined_cte; combined_cte="$(_messages_combined_cte)"
+  local combined_cte="$_MESSAGES_CTE"
   agmsg_sqlite "$db" "
     $combined_cte
     SELECT json_object(
