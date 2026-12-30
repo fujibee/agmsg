@@ -85,6 +85,11 @@ async function runProgressCycle({ waiting = 1, distance = 5, cipher = "age-v1", 
       throw new Error("unexpected request " + path);
     },
     driverCall: async (op, _cfg, input, extra) => {
+      // catchUpStoredRows asks this once, every cycle, before choosing the write key -- not
+      // reported here, so it does not claim "reprocess-unconfigured" and goes on exactly as it
+      // did before that scan existed (no cipher_profile == age-v1 engine here has any unconfigured
+      // backlog to catch up on).
+      if (op === "capabilities") return [{ type: "sync_driver_capabilities", capabilities: [] }];
       if (op === "prepare") {
         prepared++;
         return [{ type: "sync_state", driver_generation: "g", transport_cursor: String(cursor),
