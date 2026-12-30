@@ -2261,10 +2261,16 @@ EOF
   chmod +x "$BATS_TEST_TMPDIR/bin/npx"
 }
 
+_duet_assert_refresh_notice_count() {   # <expected count>
+  local notice="  agent: run  bash $SK/scripts/host-setup.sh <team> <member>  once, with the team and member from the agmsg line in this project's CLAUDE.md, and do what it prints: it refreshes that line."
+  [ "$(grep -Fxc "$notice" <<<"$output" || true)" -eq "$1" ]
+}
+
 @test "install on a Duet container: the setup script follows the installed version and is never moved to an older one" {
   mkdir -p "$BATS_TEST_TMPDIR/mnt"
   _duet_install_env "$FAKE_HOME"
   [ "$status" -eq 0 ]
+  _duet_assert_refresh_notice_count 0
   local setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" v
   v="$(cat "$REPO_ROOT/VERSION")"
   grep -Fq "if npx -y agmsg@$v install --terminal claude-code-remote" "$setup"
@@ -2276,13 +2282,14 @@ EOF
   [ "$status" -eq 0 ]
   grep -Fq 'if npx -y agmsg@99.0.0 install' "$setup"
   grep -Fq "setup script at $setup installs agmsg 99.0.0" <<<"$output"
-  grep -Fq 'scripts/host-setup.sh <team> <member>  once' <<<"$output"
+  _duet_assert_refresh_notice_count 1
   # One from an older agmsg is raised to this one.
   sed -i.bak "s/agmsg@99.0.0 /agmsg@1.0.0 /" "$setup"
   run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
     AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
   [ "$status" -eq 0 ]
   grep -Fq "if npx -y agmsg@$v install" "$setup"
+  _duet_assert_refresh_notice_count 1
 }
 
 @test "install on a Duet container: after a rebuild the per-turn line brings agmsg back from the mount and reads; a failed restore says so and runs nothing else" {
@@ -2335,6 +2342,7 @@ EOF
   [ "$status" -eq 0 ]
   grep -q 'restored this machine from the backup' <<<"$output"
   [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  _duet_assert_refresh_notice_count 1
 }
 
 @test "install on a Duet container: a backup from a newer agmsg stops the install after it is whole, saying so; nothing is restored" {
@@ -2356,6 +2364,7 @@ EOF
   _duet_install_env "$FAKE_HOME"
   [ "$status" -eq 1 ]
   grep -q 'written by agmsg 99.0.0; install that version or newer' <<<"$output"
+  _duet_assert_refresh_notice_count 0
   grep -q 'move that folder aside' <<<"$output"
   [ ! -e "$SK/run/device/age.key" ]
   [ -f "$SK/SKILL.md" ]
@@ -2403,6 +2412,7 @@ _duet_backup_under_base() {   # <home-name> <key text>
     AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ "$status" -eq 1 ]
   grep -q 'could not be restored' <<<"$output"
+  _duet_assert_refresh_notice_count 0
   [ ! -e "$SK/run/device/age.key" ]
 }
 

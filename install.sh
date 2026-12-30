@@ -319,6 +319,11 @@ agmsg_install_duet_preflight() {   # <skill_dir>
   return 0
 }
 
+# Updates and restored installs need the same per-turn line refresh.
+agmsg_install_duet_refresh_notice() {   # <skill_dir>
+  echo "  agent: run  bash $1/scripts/host-setup.sh <team> <member>  once, with the team and member from the agmsg line in this project's CLAUDE.md, and do what it prints: it refreshes that line."
+}
+
 # On a Duet container: keep the setup script on the mount in step with this install's
 # version (never moved to an older one; scripts/lib/duet-backup.sh), and on an update ask
 # the agent to refresh its per-turn line, which is what runs that script after a rebuild.
@@ -337,7 +342,7 @@ agmsg_install_duet_setup_script() {   # <skill_dir> <fresh|update>
     echo "  ! could not write the setup script to $path; after a rebuild this agent cannot bring agmsg back by itself until it is (run: bash $skill/scripts/host-setup.sh <team> <member>)" >&2
   fi
   if [ "$2" = update ]; then
-    echo "  agent: run  bash $skill/scripts/host-setup.sh <team> <member>  once, with the team and member from the agmsg line in this project's CLAUDE.md, and do what it prints: it refreshes that line."
+    agmsg_install_duet_refresh_notice "$skill"
   fi
 }
 
@@ -376,7 +381,8 @@ agmsg_install_duet_restore() {   # <skill_dir>
   out="$(SKILL_DIR="$skill" bash "$skill/scripts/drivers/terminals/claude-code-remote/autobackup.sh" restore "$root" 2>&1)" || rc=$?
   { [ "$rc" -eq 0 ] || [ "$rc" -eq 11 ]; } && rm -f "$skill/run/duet-restore-incomplete"
   case "$rc" in
-    0) echo "  ✓ restored this machine from the backup in $root (same device keys, teams and read marks as at the last backup); do not join or connect again" ;;
+    0) echo "  ✓ restored this machine from the backup in $root (same device keys, teams and read marks as at the last backup); do not join or connect again"
+       agmsg_install_duet_refresh_notice "$skill" ;;
     11) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root, but $(printf '%s' "$out" | tail -n 1). Nothing from it was applied. To start over as a new machine instead, move that folder aside and run the line again." ;;
     *) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root but could not be restored: $(printf '%s' "$out" | tail -n 1). It may be partly applied. Do not join or connect on this install. Fix the cause and run the install line again: it retries the restore (an older generation is tried when the newest does not verify). To start over as a new machine instead, move that folder aside and run the line again." ;;
   esac
