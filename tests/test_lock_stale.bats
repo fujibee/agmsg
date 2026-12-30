@@ -19,6 +19,78 @@ teardown() {
   teardown_test_env
 }
 
+@test "a new owner recovers its marker after a live judge interrupts its read-back" {
+  run env REGISTRY_LOCK_LIB="$SCRIPTS/lib/registry-lock.sh" PROBE_ROOT="$BATS_TEST_TMPDIR/readback" \
+    bash "$BATS_TEST_DIRNAME/helpers/registry-lock-own-marker.sh"
+  [ "$status" -eq 0 ]
+  grep -qF 'acquire=0 readback=1' <<<"$output"
+}
+
+@test "marker recovery adopts only this attempt's nonempty token" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    mkdir "$1"
+    printf "token other\n" > "$1/.owner"
+    ! _agmsg_lock_marker_is_ours "$1" mine || exit 1
+    ! _agmsg_lock_marker_is_ours "$1" "" || exit 2
+    printf "token mine\n" > "$1/.owner"
+    _agmsg_lock_marker_is_ours "$1" mine || exit 3
+    ! _agmsg_lock_marker_is_ours "$1" "" || exit 4
+  ' _ "$LOCK"
+  [ "$status" -eq 0 ]
+}
+
+@test "the shell checks its restored marker once more before the budget expires" {
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    _agmsg_dir_take() { mkdir -p "$1"; return 1; }
+    _agmsg_lock_break_stale() { printf "%s" "$2" > "$1/.owner"; return 1; }
+    AGMSG_LOCK_SECONDS=0 agmsg_lock_acquire "$1" || exit 1
+    [ -s "$1/.config.lock.holder" ] || exit 2
+    agmsg_lock_release
+    [ ! -d "$1/.config.lock" ]
+  ' _ "$TEAM_DIR"
+  [ "$status" -eq 0 ]
+}
+
+@test "Node recovers its marker after the creation read-back was interrupted" {
+  run env M="$SCRIPTS/internal/remote-sync.mjs" L="$LOCK" node "$BATS_TEST_DIRNAME/helpers/registry-lock-own-marker.mjs" readback
+  [ "$status" -eq 0 ]
+  grep -qF '"misses":1' <<<"$output"
+}
+
+@test "Node recovers its marker after a takeover helper reports a read-back failure" {
+  run env M="$SCRIPTS/internal/remote-sync.mjs" L="$LOCK" node "$BATS_TEST_DIRNAME/helpers/registry-lock-own-marker.mjs" takeover
+  [ "$status" -eq 0 ]
+  grep -qF '"judgements":1' <<<"$output"
+}
+
+@test "Node never recovers another token's marker" {
+  run env M="$SCRIPTS/internal/remote-sync.mjs" L="$LOCK" node "$BATS_TEST_DIRNAME/helpers/registry-lock-own-marker.mjs" foreign
+  [ "$status" -eq 0 ]
+  grep -qF '"entered":false' <<<"$output"
+}
+
+@test "takeover recovers its own marker when another judge made its read-back fail" {
+  for state in owner missing; do
+    local dir="$BATS_TEST_TMPDIR/takeover-$state"
+    mkdir "$dir"
+    run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+      lock="$1"
+      [ "$2" != owner ] || printf "token dead\n" > "$lock/.owner"
+      _agmsg_lock_judge_gone() { echo dead; }
+      _agmsg_lock_claim_owner() {
+        ( umask 077; set -C; printf "%s" "$2" > "$1/.owner" ) || return 1
+        return 1 # created, moved aside during read-back, then restored
+      }
+      _agmsg_lock_break_stale "$lock" "token mine
+pid $$
+host $HOSTNAME
+" mine || exit 1
+      _agmsg_lock_marker_is_ours "$lock" mine
+    ' _ "$dir" "$state"
+    [ "$status" -eq 0 ]
+  done
+}
+
 # A time <n> seconds ago, in touch -t form (BSD and GNU).
 ago() { date -v-"$1"S +%Y%m%d%H%M.%S 2>/dev/null || date -d "-$1 sec" +%Y%m%d%H%M.%S; }
 

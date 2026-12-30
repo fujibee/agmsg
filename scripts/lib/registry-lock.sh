@@ -307,6 +307,15 @@ _agmsg_lock_read_token() {
   return 0
 }
 
+# A judge can temporarily move a freshly written marker before its creator
+# reads it back. Recover only this attempt's nonempty token, never a stranger's.
+# Builtins only: the ordinary acquisition path gains no process.
+_agmsg_lock_marker_is_ours() {
+  [ -n "$2" ] || return 1
+  _agmsg_lock_read_token "$1/.owner"
+  [ "$_AGMSG_LOCK_TOK" = "$2" ]
+}
+
 # Epoch seconds now: bash 5's own variable, else date (bash 3.2).
 _agmsg_lock_now() {
   printf '%s' "${EPOCHSECONDS:-$(date +%s)}"
@@ -418,7 +427,7 @@ _agmsg_lock_break_stale() {
     if [ -n "$reason" ]; then
       # dead .holder first, then the marker
       _agmsg_lock_discard "$lock.holder"
-      if [ ! -e "$lock.holder" ] && _agmsg_lock_claim_owner "$lock" "$rec" "$token"; then
+      if [ ! -e "$lock.holder" ] && { _agmsg_lock_claim_owner "$lock" "$rec" "$token" || _agmsg_lock_marker_is_ours "$lock" "$token"; }; then
         _agmsg_lock_discard "$judging" "$lock"/.judging.* "$lock"/.released.*
         _AGMSG_LOCK_BREAK_REASON="$reason"
         return 0
@@ -479,7 +488,7 @@ _agmsg_lock_break_stale() {
   [ -n "$reason" ] || [ "$recfile" = "-" ] || reason="$(_agmsg_lock_judge_gone "$recfile" "$agefile")" || reason=""
   if [ -n "$reason" ]; then
     _agmsg_lock_discard "$lock.holder" "$lock".holder.releasing.*
-    if [ ! -e "$lock.holder" ] && _agmsg_lock_claim_owner "$lock" "$rec" "$token"; then
+    if [ ! -e "$lock.holder" ] && { _agmsg_lock_claim_owner "$lock" "$rec" "$token" || _agmsg_lock_marker_is_ours "$lock" "$token"; }; then
       _agmsg_lock_discard "$lock"/.judging.* "$lock"/.released.*
       _AGMSG_LOCK_BREAK_REASON="$reason"
       return 0
@@ -539,6 +548,10 @@ agmsg_lock_acquire() {
   local record="" took=0
   [ -n "$token" ] && printf -v record 'token %s\npid %s\ncommand %s\nhost %s\n' "$token" "$$" "${0##*/}" "$rec_host"
   until err="$(_agmsg_dir_take "$lock" "$record" "$token" 2>&1)"; do
+    if _agmsg_lock_marker_is_ours "$lock" "$token"; then
+      took=1
+      break
+    fi
     # WHY mkdir failed decides whether waiting can help, and only one reason
     # ever clears on its own: somebody holds the lock. Everything else -- no
     # write permission on the team dir, a read-only mount -- is a standing
@@ -586,6 +599,10 @@ agmsg_lock_acquire() {
     # and "10 seconds" are different facts about a wait, and an operator
     # deciding whether to retry needs the one that actually stopped it.
     if [ "$elapsed" -ge "$budget" ] || [ "$i" -ge "$max" ]; then
+      if _agmsg_lock_marker_is_ours "$lock" "$token"; then
+        took=1
+        break
+      fi
       # ONE PHRASE, then which bound. Callers match on "timed out acquiring
       # registry lock" — `test_remote.bats` does, with a short attempt budget —
       # and inventing a second sentence for the attempt ceiling broke them
