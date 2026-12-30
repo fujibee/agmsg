@@ -5857,7 +5857,9 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
       if (!connectionLevelFailure(error) && !cutByTheBound(error)) throw error;
       await eventCall("read-state.incomplete", { reason: connectionLevelFailure(error) && !roundTripExpired()
         ? failureText(error) : "round-trip-bound" });
-      readStateOwed = true;
+      // Only the bound's own cut says "owed": the caller turns it into "timed out after N s", which is
+      // true only then. Any other cut connection leaves the next step of the caller as it was.
+      if (roundTripExpired()) readStateOwed = true;
     }
   }
   // pushEmpty/hadActivity: hadActivity (a push, or a pulled message) is what

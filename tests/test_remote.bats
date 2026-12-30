@@ -5587,7 +5587,7 @@ read_state_posts() { curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | 
   AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
   took=$SECONDS
   [ "$status" -eq 0 ]
-  [ "$(( $(read_state_posts) - before ))" -le 2 ]
+  [ "$(( $(read_state_posts) - before ))" -le 1 ]
   grep -qF "already here" <<<"$output"
   # One bounded step, not two: the read mark was put off by the round, so no read-flush follows.
   [ "$took" -lt 5 ]
@@ -5597,6 +5597,7 @@ read_state_posts() { curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | 
   SECONDS=0
   AGMSG_INBOX_FETCH_SECONDS=3 run bash "$SCRIPTS/inbox.sh" testteam alice
   took=$SECONDS
+  [ "$status" -eq 0 ]
   [ "$(( $(read_state_posts) - before ))" -le 1 ]
   [ "$took" -lt 5 ]
 }

@@ -4658,6 +4658,18 @@ test("cycle: an expired bound does not hide a decision: an HTTP answer, a bindin
   }
 });
 
+test("cycle: a connection cut in the read-state round that is not the bound's own is not reported as owed to the bound", async () => {
+  const events = [];
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      extra: { ...idleDrivers(), eventCall: async (name, data) => { events.push([name, data]); },
+        readStateCycleCall: async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }); } },
+    }));
+  assert.ok(result);
+  assert.equal(result.readStateOwed, undefined, "no bound ran out, so the caller must not say it did");
+  assert.equal(events.filter(([name]) => name === "read-state.incomplete").length, 1);
+});
+
 test("cycle: a bound that runs out in the read-state round after the end of the mail is a success; the read mark is owed to the next round", async () => {
   const events = [];
   let readStateRounds = 0;
