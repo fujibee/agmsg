@@ -23,6 +23,12 @@ _sqlite_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 # than held in a driver-wide variable: these run inside command substitutions,
 # where an assignment made by a caller would not be visible anyway.
 _sqlite_db() { agmsg_db_path "$1"; }
+
+# Bulk local history counts, with no schema pass or initialization. The helper
+# groups every requested team by its store and makes one grouped count query.
+storage_team_counts() {
+  python3 "${BASH_SOURCE[0]%/*}/team-counts.py" sqlite "$(agmsg_storage_dir)"
+}
 # The quote is a variable, not a \' in the pattern: bash 3.2 keeps the
 # backslash of a \' REPLACEMENT and would double a quote into \'\' there while
 # producing '' on bash 4+. tests/test_sqlpath.bats holds this equal to the
