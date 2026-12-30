@@ -13,7 +13,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmdirSync,
+import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync,
   rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -7533,16 +7533,29 @@ let heldTeamConfigLock = null; // { lockDir, holderPath, token } | null
 // asynchronously (nothing forces the event loop to run between here and the
 // exit call that follows it).
 function releaseTeamConfigLockSync(held) {
-  let seen;
-  try {
-    seen = /^token (.+)$/m.exec(readFileSync(held.holderPath, "utf8"))?.[1];
-  } catch { seen = undefined; }
-  if (seen !== held.token) return;
+  // FIRST HOLD THE MARKER, THEN READ, THEN ACT (the shell side's rule): the
+  // marker is renamed to this process's own name inside the directory (one
+  // winner). Not there: a judge has it aside; write the mark FIRST and look
+  // once more; still away = leave, the judge that puts it back frees the lock.
+  // Nothing is unlinked on a look, and no marker held means nothing removed.
+  const ownerPath = join(held.lockDir, ".owner");
+  const mine = join(held.lockDir, `.freeing.${process.pid}`);
+  const claim = () => { try { renameSync(ownerPath, mine); return true; } catch { return false; } };
+  if (!claim()) {
+    try { writeFileSync(join(held.lockDir, `.released.${held.token}`), "", { flag: "wx", mode: 0o600 }); } catch { /* already there, or the directory is gone */ }
+    if (!claim()) return;
+    try { unlinkSync(join(held.lockDir, `.released.${held.token}`)); } catch { /* none */ }
+  }
   let marked;
-  try { marked = /^token (.+)$/m.exec(readFileSync(join(held.lockDir, ".owner"), "utf8"))?.[1]; } catch { marked = undefined; }
-  if (marked !== undefined && marked !== held.token) return; // taken over: not ours to remove
+  try { marked = /^token (.+)$/m.exec(readFileSync(mine, "utf8"))?.[1]; } catch { marked = undefined; }
+  if (marked !== undefined && marked !== held.token) {
+    // not ours: put it back without overwriting one that has appeared
+    try { linkSync(mine, ownerPath); } catch { /* a marker is there already */ }
+    try { unlinkSync(mine); } catch { /* gone */ }
+    return;
+  }
   try { unlinkSync(held.holderPath); } catch { /* already gone */ }
-  try { unlinkSync(join(held.lockDir, ".owner")); } catch { /* legacy marker-less directory */ }
+  try { unlinkSync(mine); } catch { /* already gone */ }
   try { rmdirSync(held.lockDir); } catch { /* already gone */ }
 }
 

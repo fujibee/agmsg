@@ -342,8 +342,8 @@ _agmsg_lock_break_stale() {
     [ -e "$judging" ] && _agmsg_lock_discard "$judging"
     # The holder may have finished while the marker was aside (it writes
     # .released.<token> first and looks once more): free the lock for it.
-    if [ -n "$tok" ] && [ -e "$lock/.released.$tok" ] && [ "$(_agmsg_lock_file_token "$lock/.owner")" = "$tok" ]; then
-      _agmsg_lock_free "$lock"
+    if [ -n "$tok" ] && [ -e "$lock/.released.$tok" ]; then
+      _agmsg_lock_free "$lock" "$tok" || true
     fi
     return 1
   fi
@@ -389,11 +389,23 @@ _agmsg_lock_break_stale() {
   return 1
 }
 
-# Free a lock whose holder has finished: its .holder and marker go, then the directory.
+# Free a lock whose holder has finished, BY A CLAIM, not on a look: the marker is
+# moved aside to this process's own name (one winner), the token in what is HELD
+# is read, and only the expected token frees anything; otherwise the marker goes
+# back without overwriting. $2 = the token the caller expects.
 _agmsg_lock_free() {
-  local lock="$1"
-  _agmsg_lock_discard "$lock.holder" "$lock"/.released.* "$lock"/.judging.*
-  _agmsg_dir_drop "$lock" 2>/dev/null || true
+  local lock="$1" expect="$2" held got
+  held="$lock/.freeing.$$.${RANDOM:-0}"
+  mv "$lock/.owner" "$held" 2>/dev/null || return 1
+  got="$(_agmsg_lock_file_token "$held")"
+  if [ -n "$expect" ] && [ "$got" = "$expect" ]; then
+    _agmsg_lock_discard "$lock.holder" "$held" "$lock"/.released.* "$lock"/.judging.* "$lock"/.freeing.*
+    rmdir "$lock" 2>/dev/null || true
+    return 0
+  fi
+  mv -n "$held" "$lock/.owner" 2>/dev/null || true
+  [ -e "$held" ] && _agmsg_lock_discard "$held"
+  return 1
 }
 
 agmsg_lock_acquire() {
@@ -665,24 +677,26 @@ _agmsg_lock_drop() {
   # THE MARKER SAYS WHO OWNS IT: when this process's token is not the one in
   # the marker (a judge took the lock over, or it is another owner's), nothing
   # here is removed. A marker that is only moved aside for a moment is waited for.
+  # FIRST HOLD THE MARKER, THEN READ, THEN ACT (one rule for judge, takeover and
+  # release). The marker is moved aside to this process's own name: only one
+  # process can do that. If it is not there a judge has it aside: write the mark
+  # FIRST, look once more; still away = leave, the judge that puts the marker
+  # back finds the mark and frees the lock by the same rule.
+  local held="" marker
   if [ -n "$mine" ] && [ -d "$l" ]; then
-    local marker
-    if [ ! -f "$l/.owner" ]; then
-      # A judge has the marker aside. No waiting: write the mark FIRST, then
-      # look once more. In every order one of the two sees the other: the
-      # marker is back with my token (ordinary release below), or it is still
-      # away and the judge, when it puts the marker back, finds my mark and
-      # frees the lock itself.
+    held="$l.owner.releasing.$$.${RANDOM:-0}"
+    if ! mv "$l/.owner" "$held" 2>/dev/null; then
       ( umask 077; : > "$l/.released.$mine" ) 2>/dev/null || true
-      if [ ! -f "$l/.owner" ]; then return 0; fi
-    fi
-    marker="$(_agmsg_lock_file_token "$l/.owner")"
-    if [ -n "$marker" ] && [ "$marker" != "$mine" ]; then
+      if ! mv "$l/.owner" "$held" 2>/dev/null; then return 0; fi
       _agmsg_lock_discard "$l/.released.$mine"
+    fi
+    marker="$(_agmsg_lock_file_token "$held")"
+    if [ -n "$marker" ] && [ "$marker" != "$mine" ]; then
+      mv -n "$held" "$l/.owner" 2>/dev/null || true
+      [ -e "$held" ] && _agmsg_lock_discard "$held"
       echo "agmsg: not releasing $l — it is held by another process now" >&2
       return 0
     fi
-    _agmsg_lock_discard "$l/.released.$mine"
   fi
   # An empty recorded token means this process never proved ownership of this
   # path — refuse rather than guess. Same branch as a genuine mismatch.
@@ -748,6 +762,7 @@ _agmsg_lock_drop() {
   local q
   q="$(printf "'%s'" "$(printf '%s' "$l" | sed "s/'/'\\''/g")")"
   if ! mv "$l.holder" "$staged" 2>/dev/null; then
+    [ -n "$held" ] && { mv -n "$held" "$l/.owner" 2>/dev/null || true; }
     echo "agmsg: could not release the registry lock at $l" >&2
     echo "agmsg: could not move $l.holder aside to release it" >&2
     echo "agmsg: until this directory is removed, commands for this team will wait" >&2
@@ -759,6 +774,7 @@ _agmsg_lock_drop() {
     return 1
   fi
   if err="$(_agmsg_dir_drop "$l" 2>&1)"; then
+    [ -n "$held" ] && _agmsg_lock_discard "$held" "$l"/.released.*
     # Best-effort: nothing but this staged copy is left to clean up, and
     # leaving it behind (no `rm`, or a failed `rm`) is inert — it sits
     # under a name no acquirer ever looks for, so it is not this process's
@@ -772,7 +788,14 @@ _agmsg_lock_drop() {
     fi
     return 0
   fi
-  # rmdir failed: move the staged copy back — one atomic rename, same
+  # rmdir failed. Put the claimed marker back WITHOUT overwriting: when that is
+  # not possible (the namespace changed hands meanwhile) there is no authority
+  # left to restore a holder, and nothing is rolled back.
+  if [ -n "$held" ]; then
+    mv -n "$held" "$l/.owner" 2>/dev/null || true
+    if [ -e "$held" ]; then _agmsg_lock_discard "$held"; return 0; fi
+  fi
+  # move the staged copy back — one atomic rename, same
   # guarantee as the stage above — so the message below can still name who
   # was holding it.
   if ! mv "$staged" "$l.holder" 2>/dev/null; then

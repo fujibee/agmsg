@@ -254,3 +254,62 @@ host h
   [ "$status" -ne 0 ]
   [ -d "$LOCK" ]
 }
+
+@test "a judge that looked and was stopped cannot free a lock a second judge took over meanwhile" {
+  # J1 saw the owner's released mark and will free by claim; J2 takes over; J1 goes on: the new lock stands.
+  mkdir "$LOCK"
+  printf 'token T1\npid 1\ncommand t\nhost h\n' > "$LOCK/.owner"
+  printf 'token T1\npid 1\ncommand t\nhost h\n' > "$LOCK.holder"
+  : > "$LOCK/.released.T1"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"
+    _agmsg_lock_break_stale "$1" "token J2
+pid 7
+command t
+host h
+" J2 >/dev/null
+    _agmsg_lock_free "$1" T1; echo "free-rc=$?"; [ -d "$1" ] && grep -qF "token J2" "$1/.owner" && echo STANDS' _ "$LOCK"
+  grep -qF "STANDS" <<<"$output"
+  grep -qF "free-rc=1" <<<"$output"
+}
+
+@test "Node: a release with the marker aside writes its mark and removes nothing; a marker that is not its own is left alone" {
+  run env M="$SKILL_DIR/scripts/internal/remote-sync.mjs" L="$LOCK" node -e '
+    import(process.env.M).then(async (m) => {
+      const fs = await import("node:fs");
+      await m.withTeamConfigLock("lockteam", async () => { fs.renameSync(process.env.L + "/.owner", process.env.L + "/.judging.9.9"); });
+      console.log(fs.existsSync(process.env.L) ? "DIR_KEPT" : "DIR_GONE");
+      console.log(fs.readdirSync(process.env.L).filter((n) => n.startsWith(".released.")).length ? "MARK" : "NOMARK");
+    }).catch((e) => { console.log("FAILED " + e.message); process.exit(1); });
+  '
+  grep -qF "DIR_KEPT" <<<"$output"
+  grep -qF "MARK" <<<"$output"
+  rm -f "$LOCK"/.released.* "$LOCK"/.judging.* "$LOCK.holder"
+  rmdir "$LOCK"
+  run env M="$SKILL_DIR/scripts/internal/remote-sync.mjs" L="$LOCK" node -e '
+    import(process.env.M).then(async (m) => {
+      const fs = await import("node:fs");
+      await m.withTeamConfigLock("lockteam", async () => { fs.writeFileSync(process.env.L + "/.owner", "token SOMEONE\n"); });
+      console.log(fs.existsSync(process.env.L) ? "DIR_KEPT" : "DIR_GONE");
+      console.log(fs.readFileSync(process.env.L + "/.owner", "utf8").trim());
+    }).catch((e) => { console.log("FAILED " + e.message); process.exit(1); });
+  '
+  grep -qF "DIR_KEPT" <<<"$output"
+  grep -qF "token SOMEONE" <<<"$output"
+}
+
+@test "many judges in turn do not renew the age of a dead lock: it is free at the limit" {
+  mkdir "$LOCK"; : > "$LOCK/.owner"
+  touch -t "$(ago 560)" "$LOCK/.owner"; touch -t "$(ago 560)" "$LOCK"
+  before="$(bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_mtime "$1"' _ "$LOCK/.owner")"
+  for _ in $(seq 1 30); do
+    bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK" || true
+  done
+  after="$(bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_mtime "$1"' _ "$LOCK/.owner")"
+  [ "$before" = "$after" ]
+  # the lock passes the limit while the judges keep coming
+  touch -t "$(ago 640)" "$LOCK/.owner"
+  run bash -c 'source "$SKILL_DIR/scripts/lib/registry-lock.sh"; _agmsg_lock_break_stale "$1" "token J
+" J' _ "$LOCK"
+  [ "$status" -eq 0 ]
+}
