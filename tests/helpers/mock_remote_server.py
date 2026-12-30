@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer, ThreadingMixIn
 
@@ -495,6 +496,14 @@ REQUEST_LOG = []
 # flight at once (or 20 s), so a test can prove its clients really overlapped. The server
 # is threaded when it is set; the stores below are touched under STORE_LOCK.
 PUSH_GATE = int(os.environ.get("MOCK_PUSH_GATE", "0") or "0")
+# GET /_test/push-fail-next?count=<n>&status=<code>&code=<c>&message=<m>: the
+# next n POST /v1/messages answer with <code>/{"error":{"code":<c>,
+# "message":<m>}} instead of storing anything, then go back to the ordinary
+# behaviour -- a real server refusal (over_capacity and the like), in a test
+# of the client's actual round trip, not a fixture that hand-writes the
+# client's own refusal record. "Space frees up" is simply count running out,
+# with no server restart and no re-registration.
+PUSH_FAIL_NEXT = [0, 0, "", ""]  # count, status, code, message
 PUSH_GATE_STATE = {"in_flight": 0, "max_in_flight": 0, "reached": False}
 PUSH_GATE_EVENT = threading.Event()
 STORE_LOCK = threading.Lock()
@@ -1002,6 +1011,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/_test/token-fail-next"):
             TOKEN_FAIL_NEXT[0] = int(self.path.partition("?count=")[2] or "0")
             self._send_json(200, {"count": TOKEN_FAIL_NEXT[0]})
+            return
+        if self.path.startswith("/_test/push-fail-next"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            PUSH_FAIL_NEXT[0] = int((query.get("count") or ["0"])[0])
+            PUSH_FAIL_NEXT[1] = int((query.get("status") or ["413"])[0])
+            PUSH_FAIL_NEXT[2] = (query.get("code") or [""])[0]
+            PUSH_FAIL_NEXT[3] = (query.get("message") or [""])[0]
+            self._send_json(200, {"count": PUSH_FAIL_NEXT[0]})
             return
         if self.path.startswith("/_test/roster-snapshot-fail-next"):
             ROSTER_SNAPSHOT_GET_FAIL_NEXT[0] = int(self.path.partition("?count=")[2] or "0")
@@ -1839,6 +1856,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(201, {"status": "registered", "epoch": body["epoch"]})
             return
         if self.path == "/v1/messages":
+            if PUSH_FAIL_NEXT[0] > 0:
+                PUSH_FAIL_NEXT[0] -= 1
+                status, code, message = PUSH_FAIL_NEXT[1], PUSH_FAIL_NEXT[2], PUSH_FAIL_NEXT[3]
+                error = {"code": code} if code else "forced-by-fixture"
+                if isinstance(error, dict) and message:
+                    error["message"] = message
+                self._send_json(status, {"error": error})
+                return
             try:
                 messages = json.loads(raw).get("messages", [])
             except Exception:

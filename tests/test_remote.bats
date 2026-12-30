@@ -4961,6 +4961,36 @@ pushed_with() {
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
 }
 
+@test "remote fetch: a real 413 over_capacity from the server records the refusal (not a hand-written record) and the next round clears it" {
+  fetch_team
+  # Arms the next 3 POST /v1/messages (no restart, no re-registration: the
+  # same live server, so this is the real client round trip against a real
+  # refusal, not a fixture that hand-writes the client's own refusal file).
+  curl -sS "$ENDPOINT/_test/push-fail-next?count=3&status=413&code=over_capacity&message=$(
+    node -e 'process.stdout.write(encodeURIComponent("Free allows 100 messages; delete some or upgrade."))'
+  )" >/dev/null
+  # send.sh's OWN bounded round trip (a fetch-mode team never waits on an
+  # engine) is what hits the refusal here, not a separate `fetch` call --
+  # the same real `once` path send/inbox already run in the ordinary case.
+  run bash "$SCRIPTS/send.sh" testteam alice bob "queued before the fetch" --force
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Free allows 100 messages; delete some or upgrade."* ]]
+  local refusal="$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+  [ -f "$refusal" ]
+  grep -qF '"code":"over_capacity"' "$refusal"
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' "$refusal"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "another message, still queued"
+  [[ "$output" == *"Free allows 100 messages; delete some or upgrade."* ]]
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  [[ "$output" == *"Free allows 100 messages; delete some or upgrade."* ]]
+  # Space frees: 3 refusals were armed and the send/send/inbox rounds above
+  # spent all 3 (each is its own real round trip on a fetch-mode team), so
+  # this 4th round is the one that lands.
+  run bash "$SCRIPTS/send.sh" testteam alice bob "sent normally now" --json
+  [[ "$output" == *'"on_server":true'* ]]
+  [ ! -f "$refusal" ]
+}
+
 @test "remote fetch: on a server that lists roster-snapshot the round trip checks the snapshot and says nothing when it is current" {
   MOCK_TEAM_FEATURES="roster-snapshot"
   restart_mock_server

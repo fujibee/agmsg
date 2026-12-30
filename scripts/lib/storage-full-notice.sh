@@ -26,6 +26,10 @@
 [ -n "${_AGMSG_STORAGE_FULL_NOTICE_SH:-}" ] && return 0
 _AGMSG_STORAGE_FULL_NOTICE_SH=1
 
+_AGMSG_STORAGE_FULL_LIB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "$_AGMSG_STORAGE_FULL_LIB_DIR/sqlpath.sh"
+source "$_AGMSG_STORAGE_FULL_LIB_DIR/sqlite-crlf.sh"
+
 # <json> <field> -> the field's decoded string value, or nothing if absent.
 # Copied from down-notice.sh's _down_notice_field (same JSON shape, same
 # escaping convention): only `\\` and `\"` are unescaped; `\n`/`\t`/`\u00XX`
@@ -94,6 +98,14 @@ storage_full_present() {
   storage_full_detail "$@" >/dev/null
 }
 
+# The record's path formula, restated here as a comment rather than a
+# function: $root/run/remote-sync.$team.refusal.json. A caller wanting the
+# ordinary (file-absent) case to cost 0 subshells -- not just 0 external
+# processes -- builds that path itself as a plain variable assignment and
+# tests it with a bare [ -f ... ] BEFORE calling storage_full_detail /
+# storage_full_is_cloud at all; calling a function through $( ) to get the
+# path would itself be the subshell this exists to avoid.
+
 # Same currency check as storage_full_detail, over the same record -- this
 # is a second read of the file (a caller wanting both calls it twice, once
 # for the detail and once here), never a second PROCESS: everything here is
@@ -123,8 +135,38 @@ _storage_full_current_json() {
       fi
     fi
   fi
+  # Whose it is: a rebind, a team moved to another server, or two teams
+  # sharing a host, must all show nothing -- the record naming no current
+  # binding is exactly the same "stale" as an outdated timestamp, just not
+  # caught by the clock. One sqlite read of the team's OWN config (the single
+  # external process this whole lib ever spends, and only while a record is
+  # present at all).
+  _storage_full_binding_current "$team" "$root" "$json" || return 1
   printf '%s' "$json"
   return 0
+}
+
+# Does this record's team_id/remote_team_id/server_instance_id match the
+# team's CURRENT remote_binding in teams/<team>/config.json? A record with no
+# identity fields at all (written before this check existed) is treated as
+# unmatched, not as a pass -- an old record naming nobody current is exactly
+# what this guards against.
+_storage_full_binding_current() {
+  local team="$1" root="$2" json="$3" cfg="$root/teams/$team/config.json" \
+    rec_team rec_remote rec_server cur_remote cur_server
+  [ -f "$cfg" ] || return 1
+  rec_team="$(_storage_full_field "$json" team_id)" || rec_team=""
+  rec_remote="$(_storage_full_field "$json" remote_team_id)" || rec_remote=""
+  rec_server="$(_storage_full_field "$json" server_instance_id)" || rec_server=""
+  [ -n "$rec_team" ] && [ -n "$rec_remote" ] && [ -n "$rec_server" ] || return 1
+  [ "$rec_team" = "$team" ] || return 1
+  local cur
+  cur="$(agmsg_sqlite_mem "WITH c AS (SELECT readfile('$(agmsg_sql_readfile_path "$cfg")') AS doc)
+    SELECT json_extract(doc, '\$.remote_binding.remote_team_id') || char(10) ||
+           json_extract(doc, '\$.remote_binding.server_instance_id') FROM c;" 2>/dev/null)"
+  cur_remote="${cur%%$'\n'*}"
+  cur_server="${cur#*$'\n'}"
+  [ "$cur_remote" = "$rec_remote" ] && [ "$cur_server" = "$rec_server" ]
 }
 
 # Same host check remote.sh's own _remote_is_agmsg_cloud makes for the

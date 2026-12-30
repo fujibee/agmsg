@@ -17,9 +17,32 @@ setup() {
 
 teardown() { teardown_test_env; }
 
+# A real end-to-end round trip against a live mock server, proving the
+# record is written by `once`/runLoop and read matching the team's actual
+# binding, is tests/test_remote.bats's own job (over the real connect/fetch
+# path, no stub). These tests are about the WORDING/cloud/staleness logic
+# downstream of a record that already matches the current binding -- so the
+# team's config carries a real-shaped remote_binding (not from a live
+# connect; connecting through a mock server lives in test_remote.bats) and
+# the hand-written record names exactly that binding, which is what the
+# identity check in storage-full-notice.sh requires before showing anything.
+bind_team() {
+  local cfg="$TEST_SKILL_DIR/teams/team/config.json" tmp="$cfg.tmp"
+  python3 -c '
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    doc = json.load(f)
+doc["remote_binding"] = {"remote_team_id": "rt-1", "server_instance_id": "srv-1"}
+with open(path, "w") as f:
+    json.dump(doc, f)
+' "$cfg"
+}
+
 write_storage_full() {
-  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.example.test\",\"detail\":\"${1-}\"}" \
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"${1-}\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
+  bind_team
 }
 
 @test "send: no refusal record, the usual line, unchanged" {
@@ -46,6 +69,17 @@ write_storage_full() {
   write_storage_full ""
   run bash "$SCRIPTS/send.sh" team alice bob "hi"
   refute grep -qi 'agmsg cloud\|billing\|support@jugemu' <<<"$output"
+}
+
+@test "send: a record naming no current binding (rebind, team moved, or just never connected) is not shown; the usual line runs" {
+  # No bind_team call: the team stays local-only/unconnected, and the record
+  # names a binding (rt-1/srv-1) that matches nothing current -- the same
+  # "whose is it" gap a stray leftover record on an unconnected team has.
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"Free allows 100 messages; delete some or upgrade.\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
+  run bash "$SCRIPTS/send.sh" team alice bob "hi"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Sent to bob in team team" ]
 }
 
 @test "send: a stale over_capacity record (older than the last successful cycle) is not shown; the usual line runs" {
@@ -121,8 +155,9 @@ setup_fetch_team() {
 }
 
 @test "over_capacity on a cloud server (endpoint_host under agmsg.cloud) names agmsg cloud and an upgrade; a self-run server does not" {
-  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.agmsg.cloud\",\"detail\":\"\"}" \
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.agmsg.cloud\",\"team_id\":\"team\",\"remote_team_id\":\"rt-1\",\"server_instance_id\":\"srv-1\",\"detail\":\"\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
+  bind_team
   run bash "$SCRIPTS/send.sh" team alice bob "hi"
   [ "$status" -eq 0 ]
   [[ "$output" == *"Your agmsg cloud storage is full"* ]]

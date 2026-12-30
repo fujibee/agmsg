@@ -645,6 +645,41 @@ async function clearRefusal(team, rmCall = rm) {
   } catch { /* best-effort */ }
 }
 
+// What a finished round, success or storageFull, leaves behind for a reader
+// outside this process (status, send, inbox) -- the ONE place both runLoop's
+// continuous cycle and `once`'s single round trip go through, so the two
+// never again disagree about which of them owns clearing or writing the
+// record. Called only after `cycle`/the round trip has already succeeded
+// (did not throw): storageFull did not fail the round -- pulling and the
+// read mark ran as usual -- so this always counts as a successful cycle
+// either way, and only the refusal record differs.
+//
+// The record names WHOSE answer it is -- team_id (the local team), and the
+// binding it was refused under (remote_team_id, server_instance_id) -- so a
+// reader can refuse to show it once the team has moved: a rebind changes
+// these even when the host string happens to stay the same (two teams on
+// one host, or a server rebuilt under the same address).
+async function finishRound(team, config, result, { at, durationMs = null, engineId = null,
+  recordCycleCall = recordCycleSuccess, recordRefusalCall = recordRefusal, clearRefusalCall = clearRefusal } = {}) {
+  await recordCycleCall(team, at, undefined, durationMs, engineId);
+  if (result?.storageFull) {
+    // Written AFTER the cycle stamp above, so its `at` is newer than
+    // `last_success_at` and a currency check that excludes an outdated
+    // refusal still shows this one even though the round counts success.
+    await recordRefusalCall(team, { status: 413, code: "over_capacity", at,
+      endpoint_host: hostOf(config.endpoint), team_id: team,
+      remote_team_id: config.remote_team_id ?? null,
+      server_instance_id: config.server_instance_id ?? null,
+      detail: result.storageFullDetail ?? "" });
+  } else {
+    // A success outdates any refusal on record. Cleared HERE, beside the
+    // stamp, so a reader that never looks at the timestamps still sees the
+    // right thing most of the time -- but the guarantee is the reader's
+    // comparison, not this line, because this line may fail.
+    await clearRefusalCall(team);
+  }
+}
+
 // The down record the restart helper of an update writes when it could not start this
 // team's engine again ("stood down for an update and could not be started again by
 // itself"). Nothing else removes it, so one left by an earlier build stays in the
@@ -6189,24 +6224,17 @@ export async function runLoop(config, options, dependencies = {}) {
       // The loop's rule is that nothing about recording a success may cost the
       // success. Same shape as the `cycle.error` logging below.
       try {
-        await recordCycleCall(config.local_team, nowCall(), undefined, Math.max(0, clockMsCall() - cycleBeganMs), process.env.AGMSG_SYNC_ENGINE_ID || null);
-        if (result?.storageFull) {
-          // A full account is not routed through isRefusal/sleep(MAX_BACKOFF_MS)
-          // above -- the cycle did not throw, pulling and read-state ran as
-          // usual, and the ordinary interval between cycles is this case's own
-          // backoff. Only the record, written AFTER the stamp above so its `at`
-          // is newer than `last_success_at` and the status currency check
-          // (_remote_sync_engine_refusal_current) still shows it even though
-          // this cycle counts as a success.
-          await recordRefusalCall(config.local_team, { status: 413, code: "over_capacity",
-            at: nowCall(), endpoint_host: hostOf(config.endpoint), detail: result.storageFullDetail ?? "" });
-        } else {
-          // A success outdates any refusal on record. Cleared HERE, beside the
-          // stamp, so a reader that never looks at the timestamps still sees the
-          // right thing most of the time — but the guarantee is the reader's
-          // comparison, not this line, because this line may fail.
-          await clearRefusalCall(config.local_team);
-        }
+        // finishRound (shared with `once`'s single round trip, below): one
+        // place decides what a finished round leaves behind, so a fetch host
+        // running `once` can never again disagree with the continuous engine
+        // about who clears or writes the over_capacity record. A full account
+        // is not routed through isRefusal/sleep(MAX_BACKOFF_MS) above -- the
+        // cycle did not throw, pulling and read-state ran as usual, and the
+        // ordinary interval between cycles is this case's own backoff.
+        await finishRound(config.local_team, config, result,
+          { at: nowCall(), durationMs: Math.max(0, clockMsCall() - cycleBeganMs),
+            engineId: process.env.AGMSG_SYNC_ENGINE_ID || null,
+            recordCycleCall, recordRefusalCall, clearRefusalCall });
         // And it outdates a stale "stood down for an update" record from an earlier build.
         clearDownCall(config.local_team);
       } catch { /* bookkeeping is best-effort; the cycle already succeeded */ }
@@ -8621,10 +8649,13 @@ async function main() {
       // part of this round trip.
       await event("fetch.summary", { sent: tally.sent, queued: unsent.queued, pulled: tally.pulled,
         blocked: tally.blocked, more_waiting: result?.pushSaturated === true });
-      // The same bookkeeping the engine keeps, so `status` and the supervisor
-      // can say when the last round trip succeeded and what a server refused.
-      await recordCycleSuccess(config.local_team, new Date().toISOString(), undefined, Date.now() - roundTripStartedAt);
-      await clearRefusal(config.local_team);
+      // The same bookkeeping the engine keeps (finishRound, shared with
+      // runLoop above), so `status`, send and inbox can say when the last
+      // round trip succeeded and what a server refused -- a fetch host has
+      // no continuous engine, so THIS round trip is the only thing that will
+      // ever write or clear that record for it.
+      await finishRound(config.local_team, config, result,
+        { at: new Date().toISOString(), durationMs: Date.now() - roundTripStartedAt });
       // A member's round trip also mends a roster snapshot that has fallen behind.
       try {
         const repair = await repairRosterSnapshot(config, { capabilities: roundCapabilities.value ?? undefined });

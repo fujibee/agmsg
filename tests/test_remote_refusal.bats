@@ -282,7 +282,7 @@ write_rate_limit() {
 # (runLoop writes it after recordCycleCall, not through isRefusal), so queued
 # messages still go out, pulling and read-state still ran this round.
 write_storage_full() {
-  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.example.test\",\"detail\":\"${1-The team holds 100 of 100 messages.}\"}" \
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"2026-12-05T00:00:00.000Z\",\"endpoint_host\":\"sync.example.test\",\"team_id\":\"testteam\",\"remote_team_id\":\"018f0000-0000-7000-8000-000000000002\",\"server_instance_id\":\"018f0000-0000-7000-8000-000000000001\",\"detail\":\"${1-The team holds 100 of 100 messages.}\"}" \
     > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
 }
 
@@ -337,6 +337,18 @@ kill_fake_engine() {
   [ "$status" -eq 0 ]
   refute grep -q 'storage is full' <<<"$output"
   refute grep -q 'refused: the server answered 413' <<<"$output"
+}
+
+@test "status: over_capacity is not shown once the team rebinds to a new server instance at the SAME host -- the host check alone would miss this" {
+  write_storage_full
+  write_running_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "SELECT json_set('$escaped', '\$.remote_binding.server_instance_id', '018f0000-0000-7000-8000-000000000099');")"
+  printf '%s\n' "$updated" > "$cfg"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -q 'storage is full' <<<"$output"
 }
 
 @test "status: over_capacity with no detail still says storage is full" {
