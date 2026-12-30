@@ -117,6 +117,7 @@ case "$host" in
 agmsg check for $MEMBER in $TEAM:
 1. bash $S/agmsg daemon start
 2. bash $S/unread-count.sh $TEAM $MEMBER
+   bash $S/sync-reach.sh $TEAM (prints one line only when this computer has not reached the server for a while; pass that line on to the user, it does not change what you do)
 3. Only if that count is above 0 and you will answer in this same run: bash $S/inbox.sh $TEAM $MEMBER, then answer each message with bash $S/send.sh $TEAM $MEMBER <to> "<text>". A run that cannot answer leaves the messages unread for the next one.
 EOF
     echo "agent: write this line into your instruction memo, replacing an earlier agmsg line if there is one:"

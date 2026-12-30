@@ -153,6 +153,7 @@ fi
 
 total=0
 names=""
+wake_teams=""
 failed=""
 for cfg in "\$TEAMS_DIR"/*/config.json; do
   [ -f "\$cfg" ] || continue
@@ -170,10 +171,21 @@ for cfg in "\$TEAMS_DIR"/*/config.json; do
     if [ "\$n" -gt 0 ]; then
       total=\$((total + n))
       names="\$names \$member@\$team"
+      case " \$wake_teams " in *" \$team "*) ;; *) wake_teams="\$wake_teams \$team" ;; esac
     fi
   done
 done
 [ -z "\$failed" ] || echo "agmsg muse hook: could not read unread counts:\$failed" >&2
+
+# "Not reached since" lines ride along with a wake that happens anyway; they never
+# cause one, and a silent tick starts no process for them.
+reach=""
+if [ "\$total" -gt 0 ]; then
+  for reach_team in \$wake_teams; do
+    reach_line=\$(bash "\$SKILL_DIR/scripts/sync-reach.sh" "\$reach_team" 2>/dev/null) || reach_line=""
+    [ -z "\$reach_line" ] || reach="\$reach \$reach_line"
+  done
+fi
 
 # Life support: at most once every 5 minutes, and only while agmsgd is turned on, start it
 # if it is not running (idempotent; a running one answers "already running"). agmsgd runs as this user from
@@ -226,7 +238,7 @@ if [ -n "\${HATCH_HOOK_RUNTIME:-}" ]; then
     exit 1
   fi
   if [ "\$total" -gt 0 ]; then
-    wake "\$total unread agmsg message(s) for\$names"
+    wake "\$total unread agmsg message(s) for\$names\$reach"
   elif [ -n "\$failed" ]; then
     exit 1
   else
@@ -235,7 +247,7 @@ if [ -n "\${HATCH_HOOK_RUNTIME:-}" ]; then
 else
   json_escape() { printf '%s' "\$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'; }
   if [ "\$total" -gt 0 ]; then
-    printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s unread agmsg message(s) for%s"}\n' "\$total" "\$(json_escape "\$names")"
+    printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s unread agmsg message(s) for%s%s"}\n' "\$total" "\$(json_escape "\$names")" "\$(json_escape "\$reach")"
   elif [ -n "\$failed" ]; then
     # Not a normal "nothing unread": no result line, a non-zero exit and the reason on stderr.
     exit 1

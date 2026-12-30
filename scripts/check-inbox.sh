@@ -435,6 +435,30 @@ for team in "${TEAM_LIST[@]}"; do
   fi
 done
 
+# "Not reached since" lines (lib/sync-reach.sh): one per team whose engine has
+# not reached the server for a while. The clock is read ONCE here and handed to
+# every team (EPOCHSECONDS where bash has it, one date otherwise). Mid-turn
+# PostToolUse calls skip it. A line never starts a turn of its own: with
+# messages it rides along in the same payload; without, it is part of the status
+# line, which is shown but does not wake the agent. Nothing here may fail a
+# delivery, so the source carries the errexit lift.
+REACH_TEXT=""
+if [ "$EVENT" != "PostToolUse" ] && [ -r "$SCRIPT_DIR/lib/sync-reach.sh" ]; then
+  _agmsg_rc_e=0
+  case $- in *e*) _agmsg_rc_e=1 ;; esac
+  set +e
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/lib/sync-reach.sh"
+  _agmsg_rc_now="${EPOCHSECONDS:-}"
+  [ -n "$_agmsg_rc_now" ] || _agmsg_rc_now="$(date +%s 2>/dev/null)"
+  for _rteam in ${TEAM_LIST[@]+"${TEAM_LIST[@]}"}; do
+    [ -n "$_rteam" ] || continue
+    _rline="$(agmsg_sync_reach_line "$_rteam" "$_agmsg_rc_now" 2>/dev/null)"
+    [ -z "$_rline" ] || REACH_TEXT+="agmsg: ${_rline}"$'\n'
+  done
+  [ "$_agmsg_rc_e" = 1 ] && set -e
+fi
+
 # The exit code cannot carry both the delivery and the failure report.
 #
 # The DOCUMENTED contract is that stdout is read as control JSON only on exit 0.
@@ -457,6 +481,7 @@ done
 # Nothing upstream sees a partial poll as a complete one, because the text says
 # so.
 if [ -n "$OUTPUT" ]; then
+  OUTPUT+="$REACH_TEXT"
   if [ "$LOOP_RC" -ne 0 ]; then
     OUTPUT+="agmsg: this poll stopped early — team '$LOOP_FAILED_TEAM' could not be read (status $LOOP_RC)."$'\n'
     OUTPUT+="agmsg: teams after it were not checked; their messages stay unread and will be offered again."$'\n'
@@ -543,5 +568,12 @@ fi
 # free to carry the failure — and it must, because "no new messages" here would
 # claim something this run never established.
 [ "$LOOP_RC" -eq 0 ] || exit "$LOOP_RC"
-emit_status_json "agmsg: no new messages"
+if [ -n "$REACH_TEXT" ]; then
+  _rmsg="${REACH_TEXT//\\/}"
+  _rmsg="${_rmsg//\"/\'}"
+  _rmsg="${_rmsg%$'\n'}"
+  emit_status_json "agmsg: no new messages\\n${_rmsg//$'\n'/\\n}"
+else
+  emit_status_json "agmsg: no new messages"
+fi
 exit 0
