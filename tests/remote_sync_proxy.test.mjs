@@ -117,7 +117,7 @@ test("a proxy that refuses CONNECT gives an error that names the tunnel, not a b
   const result = await runChild(url, env);
   assert.equal(result.code, "ERR_PROXY_TUNNEL");
   assert.match(result.error, /^fetch failed: the proxy refused to open a tunnel \(proxy answered 403\)$/u);
-  assert.match(result.text, /proxy answered 403\) \(ERR_PROXY_TUNNEL\)$/u);
+  assert.match(result.text, /proxy answered 403\) \(ERR_PROXY_TUNNEL, proxy tunnel\)$/u);
   assert.equal(connects.length, 1);
 });
 

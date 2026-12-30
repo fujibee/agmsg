@@ -5559,7 +5559,7 @@ STUB
   kill "$MOCK_SERVER_PID"; wait "$MOCK_SERVER_PID" 2>/dev/null || true
   run bash "$SCRIPTS/remote.sh" fetch testteam
   [ "$status" -ne 0 ]
-  grep -qF "fetch failed (ECONNREFUSED)" <<<"$output"
+  grep -qF "fetch failed (ECONNREFUSED, connecting)" <<<"$output"
   refute grep -qF "$ENDPOINT" <<<"$output"
 }
 

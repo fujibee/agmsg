@@ -448,8 +448,26 @@ async function exchangeToken(audience, installDir, deviceId, opts = {}, readOnly
     }
     nonce = res.json.nonce;
   }
-  const sig = signNonce(installDir, audience, deviceId, nonce);
-  const res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+  let sig = signNonce(installDir, audience, deviceId, nonce);
+  let res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+  if (res.status === 0) {
+    // `post()` never reached an answer, so we cannot tell whether the server already consumed
+    // this nonce -- it is delete-and-check, and a nonce used twice (including a resend of this
+    // exact signed request) is refused the same as one that was never valid. Retry once, but with
+    // a brand new nonce, never by resending this payload.
+    const freshNonceRes = await post(`${audience}/v1/token/nonce`, { device_id: deviceId }, fetchImpl);
+    if (freshNonceRes.status === 200 && typeof freshNonceRes.json?.nonce === "string") {
+      nonce = freshNonceRes.json.nonce;
+      sig = signNonce(installDir, audience, deviceId, nonce);
+      res = await post(`${audience}/v1/token`, { device_id: deviceId, nonce, audience, sig }, fetchImpl);
+    } else if (freshNonceRes.status !== 0) {
+      // The nonce request itself got an answer -- a refusal of the device (revoked, replaced),
+      // a rate limit, or a malformed body -- and that is a real decision, not a dropped
+      // connection. It must be read on its own terms, never folded back into the first
+      // request's "unreachable".
+      res = freshNonceRes;
+    }
+  }
   if (res.status !== 200 || typeof res.json?.access_token !== "string") {
     const f = failure(res, "bad_response");
     if (!readOnly && f.status !== "unreachable" && f.status !== "bad_response") recordRefusal(p, audience, f.status, f.expected ?? null, retryAtOf(f, now));
