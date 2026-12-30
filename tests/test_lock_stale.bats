@@ -142,11 +142,16 @@ EOS
 @test "a young lock whose marker is empty keeps its path and its marker while breakers look at it" {
   mkdir "$LOCK"; : > "$LOCK/.owner"
   : > "$BATS_TEST_TMPDIR/absent"
+  # Only the jobs started here: a bare wait would also wait for the runner's own time-limit
+  # job, which is a child of the same shell, and end at that limit.
+  local -a jobs_here=()
   ( for _ in $(seq 1 400); do [ -d "$LOCK" ] || echo gone >> "$BATS_TEST_TMPDIR/absent"; done ) &
+  jobs_here+=("$!")
   for _ in 1 2 3 4; do
     ( source "$SKILL_DIR/scripts/lib/registry-lock.sh"; for _ in $(seq 1 40); do _agmsg_lock_break_stale "$LOCK" "token t$$" "t$$" || true; done ) &
+    jobs_here+=("$!")
   done
-  wait
+  wait "${jobs_here[@]}"
   [ ! -s "$BATS_TEST_TMPDIR/absent" ]
   [ -d "$LOCK" ]
   [ -f "$LOCK/.owner" ]
