@@ -6215,10 +6215,11 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
   }
   assert.match(warned, /roster snapshot could not be read or verified/u);
   assert.match(warned, /full roster history is still on the server/u);
-  // The log keeps its record too, and says the key was here: this is a real read failure.
+  // The log keeps its record too, and makes no claim about a key: the field is left out.
   const unread = events.find(([name]) => name === "pull.bootstrap.roster_snapshot_unread");
   assert.ok(unread, "the unreadable snapshot is recorded in the log");
-  assert.equal(unread[1].key_here, true);
+  assert.equal("key_here" in unread[1], false);
+  assert.equal(unread[1].reason, "HTTP 503 unavailable");
   assert.equal(unread[1].replaying_history, true);
 });
 

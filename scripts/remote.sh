@@ -9028,10 +9028,17 @@ cmd_grant_add() {
     if [ "$bound" -eq 1 ]; then
       echo "agmsg: this machine has no approved device at that server yet; run: remote.sh reapprove $team" >&2
     else
-      # Only the fact. A pull line would be right only when the address typed here is the one that
-      # takes an approval, and nothing on this machine says so: the sync address of agmsg cloud was
-      # accepted by this command just the same and a pull at it ends in "did not open an approval".
-      echo "agmsg: this machine has no approved device at that server yet; nothing was changed" >&2
+      # The fact first. The next step is a pull of the team on this computer, which asks for the approval,
+      # and the line for it is printed only where it is right as printed: when the server at this address
+      # itself says it takes approvals. Otherwise (agmsg cloud's sync address, say) no command is printed
+      # and no address is named.
+      echo "agmsg: this computer is not approved at that server yet, so nothing was changed." >&2
+      if _remote_server_lists_feature "$origin" device-approval; then
+        echo "Pull the team on this computer first; the pull asks for the approval:" >&2
+        echo "  bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") pull --endpoint $(agmsg_shq "$origin") --team-id $(agmsg_shq "$team_id") $(agmsg_shq "$team")" >&2
+      else
+        echo "Pull the team on this computer first; the pull asks for the approval." >&2
+      fi
     fi
     exit 1
   fi

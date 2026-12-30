@@ -6513,11 +6513,14 @@ export async function pullBootstrap(args, dependencies = {}) {
         // A computer that simply has no key yet is not a fault: the snapshot
         // is sealed, the key arrives with the approval this pull is about to
         // ask for, and the replay below is the expected road, so nothing is
-        // printed for it. A snapshot that cannot be read although the key IS
-        // here is a real problem and keeps its line. Both are recorded.
+        // printed for it. Any other reason (a network error before the key was
+        // looked at, a snapshot that does not open although the key is here)
+        // keeps its line. Both are recorded; the record says key_here: false only
+        // when the reason is exactly the missing key, and makes no claim about
+        // a key otherwise.
         const noKeyYet = error?.state === "pending_key" && error.message === "age identity is not installed";
         await eventCall("pull.bootstrap.roster_snapshot_unread", {
-          reason: error.message, key_here: !noKeyYet, replaying_history: true,
+          reason: error.message, replaying_history: true, ...(noKeyYet ? { key_here: false } : {}),
         });
         if (!noKeyYet) {
           process.stderr.write(

@@ -2693,11 +2693,40 @@ printed_pull_line() { printf '%s\n' "$1" | grep -F -- "remote.sh' pull " | head 
   stop_engine_of clash-free
 }
 
-@test "device grant-add: for a team this machine does not hold, with no approved device, says only that and prints no pull line" {
-  start_mock MOCK_FEATURES=device-approval
+@test "device grant-add: a team this machine does not hold, no approved device, a server that takes approvals: the fact, then a pull line that runs as printed" {
+  start_mock MOCK_FEATURES=device-approval MOCK_TEAM_CIPHER_PROFILE=none
   run bash "$SCRIPTS/remote.sh" grant-add --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" ghost
   [ "$status" -ne 0 ]
-  has "$output" "no approved device at that server yet"
+  has "$output" "this computer is not approved at that server yet, so nothing was changed."
+  has "$output" "Pull the team on this computer first; the pull asks for the approval:"
+  lacks "$output" "approval address"
+  local line
+  line="$(printed_pull_line "$output")"
+  [ -n "$line" ]
+  has "$line" "--endpoint"
+  has "$line" "--team-id"
+  run bash -c "$line"
+  [ "$status" -eq 0 ]
+  has "$output" "Pulled "
+  [ -f "$TEST_SKILL_DIR/teams/ghost/config.json" ]
+  stop_engine_of ghost
+}
+
+@test "device grant-add: a server that does not say it takes approvals gets the fact and the step, with no command and no address" {
+  start_mock
+  run bash "$SCRIPTS/remote.sh" grant-add --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" ghost
+  [ "$status" -ne 0 ]
+  has "$output" "this computer is not approved at that server yet, so nothing was changed."
+  has "$output" "Pull the team on this computer first; the pull asks for the approval."
+  lacks "$output" "approval address"
   lacks "$output" "pull --endpoint"
-  lacks "$output" "pull the team instead"
+  lacks "$output" "approval:"
+}
+
+@test "device grant-add: an address whose health cannot be read counts as not saying it takes approvals" {
+  run bash "$SCRIPTS/remote.sh" grant-add --endpoint "http://127.0.0.1:9" --team-id "$PULL_TEAM_ID" ghost
+  [ "$status" -ne 0 ]
+  has "$output" "this computer is not approved at that server yet, so nothing was changed."
+  has "$output" "Pull the team on this computer first; the pull asks for the approval."
+  lacks "$output" "pull --endpoint"
 }
