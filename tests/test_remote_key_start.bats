@@ -315,7 +315,7 @@ snap_seq() { curl -sS -H "Agmsg-Team-ID: $tid" "$ENDPOINT/v1/roster-snapshot" | 
 }
 
 @test "the start check asks for a reprocess of rows a pull stored while the sync was not set up, and widens the scope only for them" {
-  local d="$BATS_TEST_TMPDIR/pre/teams/demo"
+  local d="$BATS_TEST_TMPDIR/pre"
   mkdir -p "$d"
   sqlite3 "$d/messages.db" "CREATE TABLE sync_quarantine (local_team TEXT, status TEXT, reason TEXT); INSERT INTO sync_quarantine VALUES ('demo','unsupported_cipher','some other reason');"
   run bash -c 'source "$1/remote.sh"; AGMSG_STORAGE_PATH="$2" _remote_quarantine_has_malformed demo' _ "$SCRIPTS" "$BATS_TEST_TMPDIR/pre"
@@ -326,4 +326,77 @@ snap_seq() { curl -sS -H "Agmsg-Team-ID: $tid" "$ENDPOINT/v1/roster-snapshot" | 
   sqlite3 "$d/messages.db" "INSERT INTO sync_quarantine VALUES ('demo','unsupported_cipher','age-v1 is not configured');"
   run bash -c 'source "$1/remote.sh"; AGMSG_STORAGE_PATH="$2" _remote_quarantine_has_malformed demo; rc=$?; echo "$rc $_REMOTE_REPROCESS_SCOPE"' _ "$SCRIPTS" "$BATS_TEST_TMPDIR/pre"
   [ "$output" = "0 all" ]
+}
+
+@test "a computer that holds only the old key and pulls the team again after a key change in fetch mode, with the pull's own reprocess lost, does not send with the old key" {
+  skip_if_no_age
+  mkdir -p "$(P_DIR)"
+  tid="$(jq -r '.team_id' "$TEST_SKILL_DIR/teams/testteam/config.json" 2>/dev/null || true)"
+  : > "$BATS_TEST_TMPDIR/empty.jsonl"
+  start_mock MOCK_PULL_FILE="$BATS_TEST_TMPDIR/empty.jsonl" MOCK_FEATURES="$ESCROW_FEATURES" MOCK_TEAM_FEATURES="roster-snapshot" MOCK_PULL_TEAM_ID="$tid" \
+    MOCK_TEAM_CIPHER_PROFILE=age-v1 MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_KEYS_REQUIRE_GRANT=1
+  curl -sS "$ENDPOINT/_test/grant?ids=$tid" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  run bash "$SCRIPTS/remote-sync.sh" once --team testteam
+  stop_engine testteam
+  # P joins by a first pull (old key, granted)
+  run P bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  echo "## P first pull status=$status: $(echo "$output" | tail -2 | tr '\n' '|' | cut -c1-200)" >&3
+  stop_P
+  run P bash "$SCRIPTS/remote.sh" fetch cloned
+  P bash "$SCRIPTS/join.sh" cloned xan claude-code /tmp/project-x >/dev/null 2>&1 || true
+  echo "## P history rows after first pull+cycle: $(P bash "$SCRIPTS/history.sh" cloned xan 2>&1 | head -4 | cut -c1-160 | tr '\n' '|')" >&3
+  echo "## P what the refusal sees (storage_history --limit 1): $(P bash -c ". \"$SCRIPTS/lib/storage.sh\"; storage_history cloned --limit 1" 2>&1 | cut -c1-220 | tr '\n' '|')" >&3
+  echo "## P key files (old): $(ls "$(P_DIR)/run/remote-credentials/cloned/keys" 2>/dev/null | tr '\n' ' ')" >&3
+  # Q changes the key; server holds both epochs; P's approval no longer covers the team
+  run bash "$SCRIPTS/key.sh" rotate testteam
+  run bash "$SCRIPTS/remote-sync.sh" once --team testteam
+  local i=0
+  while [ "$(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" != 2 ] && [ "$i" -lt 60 ]; do
+    i=$((i + 1)); esout="$(bash "$SCRIPTS/remote.sh" escrow-sync testteam 2>&1 || true)"; read -r -t 1 < /dev/zero 2>/dev/null || true
+  done
+  echo "## Q escrow-sync loops=$i last: $(echo "$esout" | tail -2 | tr '\n' '|' | cut -c1-240)" >&3
+  echo "## server escrow epoch_count (counts only): $(curl -sS "$ENDPOINT/_test/escrow-state" | jq -r '.epoch_count')" >&3
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/remote-sync.sh" once --team testteam
+  curl -sS "$ENDPOINT/_test/clear-grants" >/dev/null
+  echo "## server rows (seq key_id):" >&3; rows >&3
+  # P pulls again by hand, no approval for the new key
+  run P bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$tid" cloned
+  echo "## P second pull by name status=$status" >&3; echo "$output" | tail -8 | cut -c1-240 | sed 's/^/##   /' >&3
+  echo "## P key files: $(ls "$(P_DIR)/run/remote-credentials/cloned/keys" 2>/dev/null | tr '\n' ' ')" >&3
+  echo "## P journal:" >&3; kinds_in_journal "$(P_DIR)/teams/cloned/roster.jsonl" >&3
+  P bash "$SCRIPTS/remote.sh" sync-mode cloned fetch >/dev/null 2>&1 || true
+  # Put back what a pull broken off before its reprocess leaves: the change record sealed and unread.
+  local db
+  for db in $(find "$BATS_TEST_TMPDIR" "$TEST_SKILL_DIR" -name "*.db" 2>/dev/null); do
+    if [ "$(sqlite3 "$db" "SELECT COUNT(*) FROM sqlite_master WHERE name='sync_quarantine'" 2>/dev/null)" = 1 ]; then
+      sqlite3 "$db" "UPDATE sync_quarantine SET status='unsupported_cipher', reason='age-v1 is not configured' WHERE local_team='cloned' AND server_seq='2';"
+    fi
+  done
+  grep -v '"key_rotated"' "$(P_DIR)/teams/cloned/roster.jsonl" > "$BATS_TEST_TMPDIR/j.jsonl" || true
+  cp "$BATS_TEST_TMPDIR/j.jsonl" "$(P_DIR)/teams/cloned/roster.jsonl"
+  run P bash -c 'source "$1/remote.sh"; rc=0; _remote_quarantine_has_malformed cloned || rc=$?; echo "rc=$rc scope=${_REMOTE_REPROCESS_SCOPE:-unset}"' _ "$SCRIPTS"
+  run P bash "$SCRIPTS/remote.sh" fetch cloned
+
+  P bash "$SCRIPTS/join.sh" cloned xan claude-code /tmp/project-x >/dev/null 2>&1 || true
+  # engine cycles on P, then P sends two messages
+  run P bash "$SCRIPTS/remote.sh" fetch cloned
+  echo "## P cycle: $(echo "$output" | jq -rc 'select(.event!=null)|[.event,.reason,.status,.server_seq,.message]|map(select(.!=null))|join(" ")' 2>/dev/null | tr '\n' ';' | cut -c1-500)" >&3
+  P bash "$SCRIPTS/send.sh" cloned xan alice "P-msg-1" --force >/dev/null 2>&1
+  P bash "$SCRIPTS/send.sh" cloned xan alice "P-msg-2" --force >/dev/null 2>&1
+  run P bash "$SCRIPTS/remote.sh" fetch cloned
+  echo "## P cycle after sends: $(echo "$output" | jq -rc 'select(.event!=null)|[.event,.reason,.status,.server_seq,.message]|map(select(.!=null))|join(" ")' 2>/dev/null | tr '\n' ';' | cut -c1-300)" >&3
+  run P bash "$SCRIPTS/remote.sh" fetch cloned
+  echo "## P cycle 2: $(echo "$output" | jq -rc 'select(.event!=null)|[.event,.reason,.status,.server_seq,.message]|map(select(.!=null))|join(" ")' 2>/dev/null | tr '\n' ';' | cut -c1-300)" >&3
+  echo "## server rows after P sent (seq key_id):" >&3; rows >&3
+  run bash "$SCRIPTS/remote-sync.sh" once --team testteam
+  echo "## Q cycle: $(echo "$output" | jq -rc 'select(.event!=null)|[.event,.reason,.status,.server_seq,.message]|map(select(.!=null))|join(" ")' 2>/dev/null | tr '\n' ';' | cut -c1-300)" >&3
+  echo "## Q (alice) sees P's messages: $(bash "$SCRIPTS/inbox.sh" testteam alice 2>/dev/null | grep -c 'P-msg')" >&3
+  # Only the two rows made before the change may carry the old key id: nothing P sent does.
+  local old_id; old_id="$(rows | head -n 1 | cut -d' ' -f2)"
+  [ "$(rows | grep -c " $old_id\$")" -eq 2 ]
+  echo "## P status:" >&3
+  P bash "$SCRIPTS/remote.sh" status cloned 2>&1 | cut -c1-240 | sed 's/^/##   /' >&3
+  P bash "$SCRIPTS/inbox.sh" cloned xan 2>&1 | head -5 | cut -c1-200 | sed 's/^/##   inbox: /' >&3
 }
