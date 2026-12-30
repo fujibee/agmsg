@@ -8082,8 +8082,11 @@ cmd_fetch() {
   [[ "$line" =~ \"blocked\":\"([^\"]*)\" ]] && blocked="${BASH_REMATCH[1]}"
   [[ "$line" =~ \"more_waiting\":true ]] && more=true
   # This round's read marks could not go out in time (the bound ran out after the mail was read): a caller that
-  # would send them in the same run does not, they go with the next round trip. On stdout, for the caller.
-  [[ "$line" =~ \"read_state_owed\":true ]] && echo "read marks owed to the next round trip"
+  # would send them in the same run does not, they go with the next round trip. Said into the file the caller
+  # named (agmsg_fetch_round); a hand-run command names none and prints nothing extra.
+  if [[ "$line" =~ \"read_state_owed\":true ]] && [ -n "${AGMSG_FETCH_FLAGS_FILE:-}" ]; then
+    printf 'read_state_owed\n' > "$AGMSG_FETCH_FLAGS_FILE" 2>/dev/null || true
+  fi
   # A bounded round trip that stopped between pages of a long backlog: the server was reached, this computer is
   # still reading older messages. Exit 4 (not a failure; nothing is lost, the place is saved page by page).
   [[ "$line" =~ \"catching_up\":\"([0-9]+)\" ]] && catching="${BASH_REMATCH[1]}"
