@@ -7585,6 +7585,18 @@ export async function withTeamConfigLock(team, fn) {
       // unbounded wait. Nothing sweeps stale locks anywhere in this tree;
       // matching the existing contract rather than inventing liveness
       // detection on one side of a shared primitive.
+      // A lock nobody holds is broken here the same way the shell side breaks it:
+      // ONE judgement (scripts/lib/registry-lock.sh), asked through a helper, only
+      // after a second of waiting and then once a second, so the free path starts
+      // no process.
+      if (attempt >= 100 && attempt % 100 === 0) {
+        const judged = spawnSync("bash", [join(dirname(fileURLToPath(import.meta.url)), "lock-break-stale.sh"), lockDir],
+          { encoding: "utf8", timeout: 15000 });
+        if (judged.status === 0) {
+          process.stderr.write(`agmsg: broke a registry lock at ${lockDir} that nobody holds: ${String(judged.stdout).trim()}\n`);
+          continue;
+        }
+      }
       if (attempt >= 1000) {
         throw new Error(`timed out acquiring the team registry lock at ${lockDir}; ` +
           "if no agmsg command is running against this team, remove that directory and re-run");
@@ -7611,6 +7623,14 @@ export async function withTeamConfigLock(team, fn) {
     writeFileSync(holderPath,
       `token ${token}\npid ${process.pid}\ncommand remote-sync.mjs\nhost ${hostname()}\n`);
   } catch { /* best-effort: the lock is held as of the mkdir above regardless */ }
+  // Read the record back: if it is not this process's own, another owner holds
+  // the lock now (this process was frozen between the mkdir and the write), and
+  // it must not write on. Nothing is removed here.
+  let recorded;
+  try { recorded = /^token (.+)$/m.exec(readFileSync(holderPath, "utf8"))?.[1]; } catch { recorded = undefined; }
+  if (recorded !== undefined && recorded !== token) {
+    throw new Error(`lost the team registry lock at ${lockDir} while taking it (its record is another process's); nothing was written. Run the command again.`);
+  }
   heldTeamConfigLock = held;
   try {
     return await fn();

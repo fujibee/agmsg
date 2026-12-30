@@ -278,10 +278,154 @@ _agmsg_lock_break_interrupted_release() {
   return 1
 }
 
+# ---------------------------------------------------------------------------
+# A LOCK NOBODY HOLDS ANY MORE, judged from what is on disk (launch condition).
+#
+# The three breakers above each need something to ask about: a record naming
+# this machine and a pid that is not running. A host that is killed, rebuilt or
+# restored at any moment leaves locks that fail that test, and then a team
+# stays wedged until a person removes a directory:
+#   a. killed between the mkdir and the record: no record at all;
+#   b. the record names a former hostname;
+#   c. the pid was handed out again after a restart and reads as alive;
+#   d. the Node side (withTeamConfigLock) broke nothing and only told a person.
+# One judgement serves the shell and Node alike (scripts/internal/lock-break-stale.sh
+# is the way Node asks, and only when it already waits). The order is the same
+# as above: CLAIM FIRST, JUDGE SECOND.
+#
+# The rules (every number is a figure about THIS lock, never a guess about a
+# person):
+#   1. Same machine, the pid runs, but that process STARTED AFTER the record was
+#      written: the pid was given out again, the holder is gone. A record
+#      written before this machine started: gone (pids restart at boot).
+#   2. No record: gone when the directory is older than 10 minutes (a live
+#      owner writes its record in the same breath as the mkdir), or when it is
+#      older than a minute and was made before this machine started.
+#   3. A record of another machine, or one that cannot be judged: gone only when
+#      it is older than the longest time any holder may keep the lock
+#      (AGMSG_LOCK_MAX_HOLD_SECONDS, default 3600). A store shared by two
+#      machines is real, so a live lock of the other machine is never taken
+#      inside that time. This rule does not use this machine's boot time: the
+#      other machine did not restart with this one.
+#   6. A clock that jumped back, a time in the future: cannot judge, wait.
+# Rule 4 is this section (one function); rule 5 is in agmsg_lock_acquire.
+
+# Modification time (epoch seconds) of a file or directory. GNU stat first: on
+# BSD/macOS `stat -c` fails and `stat -f %m` answers; the other way round GNU
+# stat -f prints filesystem facts, not a time.
+_agmsg_lock_mtime() {
+  local m
+  m="$(stat -c %Y "$1" 2>/dev/null)" || m=""
+  case "$m" in ''|*[!0-9]*) m="$(stat -f %m "$1" 2>/dev/null)" || m="" ;; esac
+  case "$m" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$m"
+}
+
+# This machine's start time (epoch seconds), "" when it cannot be read.
+_agmsg_lock_boot_epoch() {
+  local b=""
+  if [ -r /proc/stat ]; then b="$(sed -n 's/^btime //p' /proc/stat 2>/dev/null | head -1)"; fi
+  case "$b" in ''|*[!0-9]*) b="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9][0-9]*\).*/\1/p')" ;; esac
+  case "$b" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$b"
+}
+
+# When a running process started (epoch seconds), from ps's elapsed time
+# ([[dd-]hh:]mm:ss, the same on macOS and Linux).
+_agmsg_lock_proc_started() {
+  local pid="$1" et days=0 a b c h m s now
+  et="$(LC_ALL=C ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')"
+  [ -n "$et" ] || return 1
+  case "$et" in *-*) days="${et%%-*}"; et="${et#*-}" ;; esac
+  IFS=: read -r a b c <<EOF
+$et
+EOF
+  if [ -n "$c" ]; then h="$a"; m="$b"; s="$c"; else h=0; m="$a"; s="$b"; fi
+  case "$days$h$m$s" in ''|*[!0-9]*) return 1 ;; esac
+  now="$(date +%s)"
+  printf '%s\n' "$(( now - (10#$days * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s) ))"
+}
+
+# _agmsg_lock_judge_gone <dir> <record-or-empty>: prints the reason and returns
+# 0 when nobody holds <dir> any more; returns 1 for "held, or cannot tell".
+# <record> is the holder file to judge (the claimed copy, when called after a claim).
+_agmsg_lock_judge_gone() {
+  local dir="$1" rec="$2" now dir_m rec_m boot pid host started age limit
+  now="$(date +%s)"
+  dir_m="$(_agmsg_lock_mtime "$dir")" || return 1
+  [ "$dir_m" -le $((now + 5)) ] || return 1   # a time in the future: cannot judge (rule 6)
+  boot="$(_agmsg_lock_boot_epoch)" || boot=""
+  if [ -z "$rec" ]; then
+    age=$((now - dir_m))
+    if [ "$age" -gt 600 ]; then
+      echo "it has no record and is older than 10 minutes"; return 0
+    fi
+    if [ -n "$boot" ] && [ "$age" -gt 60 ] && [ "$dir_m" -lt "$boot" ]; then
+      echo "it has no record and was made before this machine started"; return 0
+    fi
+    return 1
+  fi
+  rec_m="$(_agmsg_lock_mtime "$rec")" || return 1
+  [ "$rec_m" -le $((now + 5)) ] || return 1
+  pid="$(sed -n 's/^pid //p' "$rec" 2>/dev/null | head -1)"
+  host="$(sed -n 's/^host //p' "$rec" 2>/dev/null | head -1)"
+  if _agmsg_pid_valid "$pid" 2147483647 2>/dev/null && _agmsg_lock_same_host "$host"; then
+    _agmsg_lock_load_liveness || return 1
+    if ! _agmsg_pid_alive_local "$pid"; then
+      echo "its holder (pid $pid) is not running"; return 0
+    fi
+    if [ -n "$boot" ] && [ "$rec_m" -lt "$boot" ]; then
+      echo "its record was written before this machine started (pid $pid belongs to another process now)"; return 0
+    fi
+    if started="$(_agmsg_lock_proc_started "$pid")" && [ "$started" -gt $((rec_m + 5)) ]; then
+      echo "pid $pid started after the lock was taken, so the holder is gone"; return 0
+    fi
+    return 1
+  fi
+  limit="${AGMSG_LOCK_MAX_HOLD_SECONDS:-3600}"
+  case "$limit" in ''|*[!0-9]*) limit=3600 ;; esac
+  if [ $((now - rec_m)) -gt "$limit" ]; then
+    echo "its record is of another machine or cannot be judged, and is older than ${limit}s"; return 0
+  fi
+  return 1
+}
+
+# Claim, then judge. The record is moved away (one breaker wins that rename); with
+# no record the directory itself is renamed, and the claim is checked to be the
+# directory that was looked at (same inode) before anything is removed. What is
+# not proven goes back where it was. Sets _AGMSG_LOCK_BREAK_REASON.
+_agmsg_lock_break_stale() {
+  local lock="$1" claimed ino1 ino2 reason
+  claimed="$lock.dead.$$.${RANDOM:-0}"
+  _AGMSG_LOCK_BREAK_REASON=""
+  _agmsg_lock_load_liveness || return 1
+  if [ -f "$lock.holder" ]; then
+    mv "$lock.holder" "$claimed" 2>/dev/null || return 1
+    if reason="$(_agmsg_lock_judge_gone "$lock" "$claimed")" && _agmsg_dir_drop "$lock" 2>/dev/null; then
+      if command -v rm >/dev/null 2>&1; then rm -f "$claimed" 2>/dev/null || true; fi
+      _AGMSG_LOCK_BREAK_REASON="$reason"
+      return 0
+    fi
+    mv "$claimed" "$lock.holder" 2>/dev/null || true
+    return 1
+  fi
+  [ -d "$lock" ] || return 1
+  ino1="$(ls -di "$lock" 2>/dev/null | { read -r first _; printf '%s' "$first"; })"
+  mv "$lock" "$claimed.d" 2>/dev/null || return 1
+  ino2="$(ls -di "$claimed.d" 2>/dev/null | { read -r first _; printf '%s' "$first"; })"
+  if [ -n "$ino1" ] && [ "$ino1" = "$ino2" ] && [ ! -f "$lock.holder" ] \
+      && reason="$(_agmsg_lock_judge_gone "$claimed.d" "")" && _agmsg_dir_drop "$claimed.d" 2>/dev/null; then
+    _AGMSG_LOCK_BREAK_REASON="$reason"
+    return 0
+  fi
+  if [ ! -e "$lock" ]; then mv "$claimed.d" "$lock" 2>/dev/null || true; fi
+  return 1
+}
+
 agmsg_lock_acquire() {
   local team_dir="$1" lock i=0 max="${AGMSG_LOCK_TRIES:-1000}" err=""
   local budget="${AGMSG_LOCK_SECONDS:-10}" started elapsed
-  local tpid thost q staged
+  local tpid thost q staged last_judged=-1
   started="$(date +%s)"
   lock="$team_dir/.config.lock"
   # EVERYTHING THE RECORD NEEDS IS MADE BEFORE THE LOCK IS TAKEN. The record
@@ -348,6 +492,16 @@ agmsg_lock_acquire() {
     fi
     i=$((i + 1))
     elapsed=$(( $(date +%s) - started ))
+    # A lock nobody holds, judged from what is on disk (rules above): only after
+    # a second of waiting, and once a second, so an ordinary short wait pays for
+    # nothing.
+    if [ "$elapsed" -ge "${AGMSG_LOCK_JUDGE_AFTER:-1}" ] && [ "$elapsed" != "$last_judged" ]; then
+      last_judged="$elapsed"
+      if _agmsg_lock_break_stale "$lock"; then
+        echo "agmsg: broke a registry lock in $team_dir that nobody holds: $_AGMSG_LOCK_BREAK_REASON" >&2
+        continue
+      fi
+    fi
     # Whichever bound arrives first, and the message says which — "1000 tries"
     # and "10 seconds" are different facts about a wait, and an operator
     # deciding whether to retry needs the one that actually stopped it.
@@ -449,6 +603,24 @@ agmsg_lock_acquire() {
   # lock WITH a record, which the next acquirer can judge and break.
   printf 'token %s\npid %s\ncommand %s\nhost %s\n' \
     "$token" "$$" "${0##*/}" "$rec_host" > "$lock.holder" 2>/dev/null || true
+  # READ IT BACK. A process that was frozen for a long time between the mkdir
+  # and the write above may find the lock broken and taken by another owner in
+  # the meantime; its record then replaced the new owner's, or the new owner's
+  # replaced its own. If the record is not this process's own, it does not hold
+  # the lock and must not write on. Nothing is removed here: the directory and
+  # the record belong to whoever the record names.
+  # Builtins only: the free path starts no process for this.
+  local rb_line rb_token=""
+  if [ -f "$lock.holder" ]; then
+    while IFS= read -r rb_line; do
+      case "$rb_line" in "token "*) rb_token="${rb_line#token }"; break ;; esac
+    done < "$lock.holder"
+  fi
+  # (A record that could not be written at all stays as before: held, unannotated.)
+  if [ -n "$token" ] && [ -f "$lock.holder" ] && [ "$rb_token" != "$token" ]; then
+    echo "agmsg: lost the registry lock in $team_dir while taking it (its record is another process's); nothing was written. Run the command again." >&2
+    return 1
+  fi
   [ -n "$token" ] && _agmsg_lock_set_token "$lock" "$token"
   AGMSG_HELD_LOCKS="${AGMSG_HELD_LOCKS:+$AGMSG_HELD_LOCKS
 }$lock"
