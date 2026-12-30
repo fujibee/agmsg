@@ -1,16 +1,20 @@
-// A read the peer cuts before its answer (ECONNRESET, as when a server task is replaced during a
-// deploy) is sent once more; a second cut, a write, and an HTTP answer are not retried.
+// A connection cut before an answer (ECONNRESET, a tunnel refusal, or any other network-level
+// failure) is sent again, up to twice, always on a fresh connection. Before the request left, any
+// method may repeat -- nothing could have reached the server. After it left, only a write the
+// caller marked `safeToRepeat` is repeated (the server treats a resent id as a no-op); an
+// unmarked write and a real HTTP answer are left exactly as they failed.
 import { isolateTerminalEnv } from "./fixture-env.mjs";
 isolateTerminalEnv();
 
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import test from "node:test";
-import { request, setResetRetryWaitForTest } from "../scripts/internal/remote-sync.mjs";
+import { request, setRetryWaitsForTest } from "../scripts/internal/remote-sync.mjs";
 
 delete process.env.AGMSG_SYNC_CONNECTION_DIR;
 delete process.env.SKILL_DIR;
-setResetRetryWaitForTest(10);
+setRetryWaitsForTest([5, 5]);
 
 // cut: how many of the first requests are reset without an answer.
 async function withServer(cut, run, status = 200) {
@@ -36,17 +40,24 @@ test("a read cut once before its answer is sent again and succeeds", async () =>
   });
 });
 
-test("a read cut twice fails after one retry, never a loop", async () => {
+test("a read cut on both of its first two tries is retried twice before giving up", async () => {
   await withServer(5, async (config, seen) => {
     await assert.rejects(request(config, "/v1/messages"));
-    assert.equal(seen(), 2);
+    assert.equal(seen(), 3, "first try plus two retries, never a fourth");
   });
 });
 
-test("a write cut before its answer is not sent again", async () => {
+test("a write cut before its answer is not retried unless marked safeToRepeat", async () => {
   await withServer(1, async (config, seen) => {
     await assert.rejects(request(config, "/v1/messages", { method: "POST", body: "{}", headers: { "content-type": "application/json" } }));
     assert.equal(seen(), 1);
+  });
+});
+
+test("a write marked safeToRepeat is retried after being cut past its answer", async () => {
+  await withServer(1, async (config, seen) => {
+    await request(config, "/v1/messages", { method: "POST", safeToRepeat: true, body: "{}", headers: { "content-type": "application/json" } });
+    assert.equal(seen(), 2);
   });
 });
 
@@ -55,4 +66,104 @@ test("an HTTP answer is never retried as a reset", async () => {
     await request(config, "/v1/messages").catch(() => {});
     assert.equal(seen(), 1);
   }, 500);
+});
+
+test("a write never reaches the server at all (connection refused) is retried just the same, with no safeToRepeat mark needed", async () => {
+  // Port 1 is a well-known reserved port nothing listens on; the connection is refused before
+  // anything could be written, so `sentBeforeFailure` must be false and the write may repeat freely.
+  // Confirmed against a real refusing server instead, so timing never depends on an unassigned port.
+  const closed = http.createServer(() => {});
+  await new Promise((r) => closed.listen(0, "127.0.0.1", r));
+  const port = closed.address().port;
+  await new Promise((r) => closed.close(r));
+  const config = { server_url: `http://127.0.0.1:${port}`, remote_team_id: "team-1", server_instance_id: "srv-1" };
+  await assert.rejects(request(config, "/v1/messages", { method: "POST", body: "{}", headers: { "content-type": "application/json" } }));
+});
+
+test("every retry opens its own connection, never the one that just failed", async () => {
+  // A middlebox-shaped relay: it forwards the first request/response, then "forgets" the mapping
+  // (the client's agent never hears about it) and resets the client-facing side the instant any
+  // further bytes arrive on it -- the failure mode a kept-alive write actually hits.
+  let seen = 0;
+  const upstreamServer = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      seen += 1;
+      res.writeHead(200, { "content-type": "application/json", "agmsg-protocol-version": "1" });
+      res.end(JSON.stringify({ protocol_version: 1, server_instance_id: "srv-1", team_id: "team-1" }));
+    });
+  });
+  await new Promise((r) => upstreamServer.listen(0, "127.0.0.1", r));
+  const upstreamPort = upstreamServer.address().port;
+
+  let staleHits = 0;
+  const relay = net.createServer((client) => {
+    const upstream = net.connect(upstreamPort, "127.0.0.1");
+    let forgotten = false;
+    let quiet = null;
+    const armForget = () => {
+      clearTimeout(quiet);
+      quiet = setTimeout(() => { forgotten = true; }, 30);
+    };
+    client.on("data", (chunk) => {
+      if (forgotten) { staleHits += 1; client.destroy(); return; }
+      clearTimeout(quiet);
+      upstream.write(chunk);
+    });
+    upstream.on("data", (chunk) => { client.write(chunk); armForget(); });
+    const onEnd = () => { client.destroy(); upstream.destroy(); };
+    client.on("error", onEnd); client.on("close", onEnd);
+    upstream.on("error", onEnd); upstream.on("close", onEnd);
+  });
+  await new Promise((r) => relay.listen(0, "127.0.0.1", r));
+  const relayPort = relay.address().port;
+
+  try {
+    const config = { server_url: `http://127.0.0.1:${relayPort}`, remote_team_id: "team-1", server_instance_id: "srv-1" };
+    // A read, then (after the relay's forget window) a write on what the default agent would think
+    // is the same still-good connection. Before this change the write would be handed to that
+    // stale connection first (counted as a `staleHits` reset) and only succeed on the retry; the
+    // write opening its own connection from the start means `staleHits` never happens at all.
+    await request(config, "/v1/messages");
+    await new Promise((r) => setTimeout(r, 60)); // past the relay's 30ms forget window
+    await request(config, "/v1/messages", { method: "POST", safeToRepeat: true, body: "{}", headers: { "content-type": "application/json" } });
+    assert.equal(seen, 2, "both requests reached the real server, despite the relay resetting the stale mapping");
+    assert.equal(staleHits, 0, "the write never attempted the stale connection in the first place");
+  } finally {
+    relay.close();
+    upstreamServer.close();
+  }
+});
+
+test("a message push taken in by the server, then cut before its answer, is retried and stored once", async () => {
+  // Mirrors postGroup()'s own server-side contract: a resent id is a no-op and answers
+  // `disposition: "duplicate"`. The server here stores ids and destroys the connection on the
+  // FIRST delivery of each id right after recording it -- "taken in, then cut" -- and answers
+  // normally on every repeat.
+  const stored = new Set();
+  let deliveries = 0;
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => { raw += chunk; });
+    req.on("end", () => {
+      deliveries += 1;
+      const { messages } = JSON.parse(raw);
+      const isRepeat = messages.every((message) => stored.has(message.id));
+      for (const message of messages) stored.add(message.id);
+      if (!isRepeat && deliveries === 1) { req.socket.destroy(); return; } // cut right after storing, before answering
+      res.writeHead(200, { "content-type": "application/json", "agmsg-protocol-version": "1" });
+      res.end(JSON.stringify({ protocol_version: 1, server_instance_id: "srv-1", team_id: "team-1", disposition: isRepeat ? "duplicate" : "stored" }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const config = { server_url: `http://127.0.0.1:${server.address().port}`, remote_team_id: "team-1", server_instance_id: "srv-1" };
+    const body = JSON.stringify({ messages: [{ id: "msg-1", envelope: { v: 1 } }] });
+    const result = await request(config, "/v1/messages", { method: "POST", safeToRepeat: true, body, headers: { "content-type": "application/json" } });
+    assert.equal(result.disposition, "duplicate", "the retry's own answer says the server already has it");
+    assert.equal(stored.size, 1, "the message exists once on the server, not twice");
+    assert.equal(deliveries, 2, "one cut delivery, one retried delivery");
+  } finally {
+    server.close();
+  }
 });

@@ -2360,11 +2360,23 @@ export function requestIdentity(url, init = {}) {
     let destination = target;
     const options = { method: init.method ?? "GET", headers, signal };
     if (proxy !== null && target.protocol === "https:") options.agent = new TunnelAgent(proxy, signal);
+    // `freshConnection`: never hand this request to a pooled, possibly-idle connection. The
+    // default Node agent keeps a connection open and will reuse it even after a middlebox has
+    // silently aged its own mapping out from under it — the reuse looks healthy right up until
+    // this request writes on it and the write comes back ECONNRESET. A write always asks for this;
+    // a retry of anything, read or write, asks for it too, so the retry never lands on the same
+    // stale connection that just failed.
+    else if (init.freshConnection) options.agent = false;
     if (proxy !== null && target.protocol === "http:") {
       destination = new URL(proxy.origin);
       options.path = target.href;
       options.headers = { ...headers, Host: target.host, ...proxyAuthorization(proxy) };
     }
+    // Tracks the one fact the retry decision actually needs: did this request's bytes reach the
+    // wire. `finish` fires only once the request (headers and body) has been fully handed to the
+    // underlying socket, which needs a completed connection/handshake/tunnel first -- so a failure
+    // before `finish` means the server never saw any of it, whatever the error's code says.
+    let sentToWire = false;
     const request = transport.request(destination, options, (response) => {
       const encoding = response.headers["content-encoding"];
       if (encoding !== undefined && String(encoding).trim().toLowerCase() !== "identity") {
@@ -2400,15 +2412,16 @@ export function requestIdentity(url, init = {}) {
         discard: () => response.destroy(),
       });
     });
+    request.once("finish", () => { sentToWire = true; });
     // Preserve fetch's public transport-error shape while retaining the native
     // diagnosis in cause for sync status and TLS troubleshooting (#726/#744).
-    request.once("error", (error) => rejectResponse(signal.aborted
+    request.once("error", (error) => rejectResponse(Object.assign(signal.aborted
       ? signal.reason : error?.code === "ERR_PROXY_TUNNEL"
         ? Object.assign(new TypeError(`fetch failed: the proxy refused to open a tunnel${error.proxyStatus ? ` (proxy answered ${error.proxyStatus})` : ""}`, { cause: error }), { code: "ERR_PROXY_TUNNEL" })
-        : new TypeError("fetch failed", { cause: error })));
+        : new TypeError("fetch failed", { cause: error }), { sentBeforeFailure: sentToWire })));
     try { request.end(init.body); } catch (error) {
       request.destroy();
-      rejectResponse(error);
+      rejectResponse(Object.assign(error, { sentBeforeFailure: sentToWire }));
     }
   });
 }
@@ -2477,39 +2490,56 @@ async function bearerFor(serverUrl, opts = {}) {
   return { Authorization: `Bearer ${cache.access_token}` };
 }
 
-// A read cut by the peer before its answer (ECONNRESET: a server task replaced during a deploy, or
-// a connection the edge dropped) is sent once more after a short wait. A read changes nothing, so
-// asking again is safe; a write, an HTTP answer and every other failure are left as they are.
-export const RESET_RETRY_WAIT_MS = 1500;
-let resetRetryWaitMs = RESET_RETRY_WAIT_MS;
-export function setResetRetryWaitForTest(ms) { resetRetryWaitMs = ms; }
+// A connection cut before an answer (ECONNRESET, ERR_PROXY_TUNNEL, or any other network-level
+// failure the server's own protocol never spoke to) is sent again, up to twice, always on a fresh
+// connection -- never the one that just failed, kept-alive or not. Before the request left (no
+// `finish` on the wire): any method may repeat, because nothing can have reached the server yet.
+// After it left: only a write the caller has marked `safeToRepeat` (the server itself treats a
+// repeat as a no-op, e.g. POST /v1/messages answering a resent id with `disposition: "duplicate"`)
+// is repeated; an unmarked write is left exactly as it failed, because we cannot tell whether the
+// server already acted on it.
+export const RETRY_WAITS_MS = [500, 2000];
+let retryWaitsMs = RETRY_WAITS_MS;
+export function setRetryWaitsForTest(waitsMs) { retryWaitsMs = waitsMs; }
 
-function cutBeforeAnswer(error) {
+function connectionLevelFailure(error) {
   if (error?.status !== undefined) return false;
-  return causeOf(error).code === "ECONNRESET" || error?.code === "ECONNRESET";
+  const code = causeOf(error).code ?? error?.code;
+  return code === "ECONNRESET" || code === "ERR_PROXY_TUNNEL" ||
+    code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "EPIPE";
 }
 
-async function sendOnceRetryingReset(config, path, init, authHeaders) {
-  try {
-    return await sendOnce(config, path, init, authHeaders);
-  } catch (error) {
-    if ((init.method ?? "GET") !== "GET" || !cutBeforeAnswer(error)) throw error;
-    await new Promise((resolve) => setTimeout(resolve, resetRetryWaitMs));
-    return sendOnce(config, path, init, authHeaders);
+async function sendOnceRetrying(config, path, rawInit, authHeaders) {
+  const isWrite = (rawInit.method ?? "GET") !== "GET";
+  let init = isWrite ? { ...rawInit, freshConnection: true } : rawInit;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await sendOnce(config, path, init, authHeaders);
+    } catch (error) {
+      const outOfRetries = attempt >= retryWaitsMs.length;
+      // A read changes nothing, so it may always be repeated, sent or not. A write may be
+      // repeated before it was sent (nothing could have reached the server yet); after, only
+      // one the caller has marked safeToRepeat, because only then do we know a repeat is a no-op.
+      const repeatable = connectionLevelFailure(error) &&
+        (!isWrite || !error.sentBeforeFailure || rawInit.safeToRepeat === true);
+      if (outOfRetries || !repeatable) throw error;
+      await new Promise((resolve) => setTimeout(resolve, retryWaitsMs[attempt]));
+      init = { ...init, freshConnection: true };
+    }
   }
 }
 
 async function send(config, path, init) {
   const authHeaders = await bearerFor(config.server_url);
   try {
-    return await sendOnceRetryingReset(config, path, init, authHeaders);
+    return await sendOnceRetrying(config, path, init, authHeaders);
   } catch (error) {
     if (error.status !== 401 || !authHeaders.Authorization) throw error;
     // One retry, never a loop: an expired token carries the nonce for the next
     // one; any other 401 gets one fresh token, and a refusal there is a stop.
     const nonce = error.code === "token_expired" ? nonceFromRefusal(error.body) : null;
     const fresh = await bearerFor(config.server_url, { force: true, nonce });
-    return sendOnce(config, path, init, fresh);
+    return sendOnce(config, path, { ...init, freshConnection: true }, fresh);
   }
 }
 
@@ -2553,6 +2583,7 @@ async function sendOnce(config, path, rawInit, authHeaders) {
   let text;
   try { text = await response.text(); } catch (error) {
     error.retryable = true;
+    error.sentBeforeFailure = true; // a response arrived, so the request plainly reached the server
     throw error;
   }
   let body;
@@ -4812,7 +4843,7 @@ function byBudget(candidates, budget) {
 // recursion depth is log2(group size) and a single message never splits again.
 async function postGroup(config, group, requestCall, eventCall) {
   try {
-    return await requestCall(config, "/v1/messages", { method: "POST",
+    return await requestCall(config, "/v1/messages", { method: "POST", safeToRepeat: true,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ messages: group.map(({ id, envelope }) => ({ id, envelope })) }) });
   } catch (error) {
