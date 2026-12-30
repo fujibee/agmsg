@@ -26,8 +26,12 @@
 # per-turn hook calls this for every team and must not start a process per team. Without it the
 # function uses bash's own EPOCHSECONDS (bash 5) and only else one `date`.
 #
-# Process launches per team: none for a fresh, absent or odd stamp (the time is arithmetic); one
-# `date` for the local clock form only when the line is printed.
+# Cost per team, counted by tracing a hook call (execve = program started, subshell = a
+# $(...) that forks bash without starting a program):
+#   no binding, held, disconnected or a fresh stamp: 0 programs, 2 to 4 subshells (the root,
+#     the JSON string reads and the stamp's seconds are small functions called through $(...));
+#   a printed line: still 0 programs on bash 4.2 or newer (the local time comes from printf's
+#     own formatter); on bash 3.2 one `date`.
 
 _agmsg_reach_root() {
   if [ -n "${AGMSG_SYNC_CONNECTION_DIR:-}" ]; then printf '%s' "$AGMSG_SYNC_CONNECTION_DIR"
@@ -67,8 +71,18 @@ _agmsg_reach_epoch() {
 }
 
 # _agmsg_reach_local_clock <epoch> -> "MM-DD HH:MM" in this computer's time
+# _agmsg_reach_has_string <json> <key> -> 0 when "key": "<at least one character>" is in it
+_agmsg_reach_has_string() {
+  case "$1" in
+    *"\"$2\":\""[!\"]*|*"\"$2\": \""[!\"]*) return 0 ;;
+  esac
+  return 1
+}
+
 _agmsg_reach_local_clock() {
-  date -d "@$1" '+%m-%d %H:%M' 2>/dev/null || date -r "$1" '+%m-%d %H:%M' 2>/dev/null
+  # bash's own formatter first (4.2 and newer: no process); else BSD date -r, else GNU date -d.
+  printf '%(%m-%d %H:%M)T\n' "$1" 2>/dev/null && return 0
+  date -r "$1" '+%m-%d %H:%M' 2>/dev/null || date -d "@$1" '+%m-%d %H:%M' 2>/dev/null
 }
 
 agmsg_sync_reach_line() {
@@ -81,7 +95,11 @@ agmsg_sync_reach_line() {
   local binding
   binding="$(<"$config")" 2>/dev/null || return 0
   # A team that does not sync with a server here, or one that was disconnected, has nothing to reach.
+  # "Bound" means a real binding: an endpoint and a connect time as non-empty strings. An absent key,
+  # null, {} or a half-written one has no server to reach.
   case "$binding" in *'"remote_binding"'*) ;; *) return 0 ;; esac
+  _agmsg_reach_has_string "$binding" endpoint || return 0
+  _agmsg_reach_has_string "$binding" connected_at || return 0
   case "$binding" in *'"disconnected_at": "'*|*'"disconnected_at":"'*) return 0 ;; esac
   [ ! -e "$run/sync-supervisor/$team.hold" ] || return 0
 

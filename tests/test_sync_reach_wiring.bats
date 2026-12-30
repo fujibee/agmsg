@@ -22,7 +22,7 @@ teardown() { teardown_test_env; }
 # Make testteam look bound to a server whose last good round trip was $1 seconds ago.
 reach_old() {
   local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" at
-  sed 's/"agents"/"remote_binding":{"server_instance_id":"s","remote_team_id":"t","disconnected_at":null},"agents"/' \
+  sed 's|"agents"|"remote_binding":{"server_instance_id":"s","remote_team_id":"t","endpoint":"https://x.test","connected_at":"2026-01-01T00:00:00.000Z","disconnected_at":null},"agents"|' \
     "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
   at="$(date -u -d "@$(( $(date +%s) - $1 ))" +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -r "$(( $(date +%s) - $1 ))" +%Y-%m-%dT%H:%M:%S.000Z)"
   printf '{"type":"sync_cycle_stamp","first_success_at":"%s","last_success_at":"%s"}\n' "$at" "$at" \
@@ -125,4 +125,58 @@ wake() { printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s"}\n' "$1"; }
 EOF
   HATCH_HOOK_RUNTIME="$TEST_SKILL_DIR/runtime.sh" run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
   has "$output" "This computer has not reached the agmsg server since "
+}
+
+# The reader's text is replaced by a hostile one: a quote, a backslash, a tab and a second line
+# (the real reader adds the supervisor's own reason as a second line). Every payload that carries
+# it must still parse as JSON and decode to the same words.
+hostile_reach() {
+  cat > "$TEST_SKILL_DIR/scripts/lib/sync-reach.sh" <<'INNER'
+agmsg_sync_reach_line() {
+  printf '%s\n' 'first "quoted" C:\cache	tabbed'
+  printf '%s\n' 'second line'
+}
+INNER
+  cat > "$TEST_SKILL_DIR/scripts/sync-reach.sh" <<'INNER'
+#!/usr/bin/env bash
+printf '%s\n' 'first "quoted" C:\cache	tabbed'
+printf '%s\n' 'second line'
+INNER
+}
+
+@test "per-turn hook: a hostile line in the status payload is still valid JSON with the same words" {
+  hostile_reach
+  run bash -c "echo '{}' | bash '$SCRIPTS/check-inbox.sh' copilot /tmp/project-c"
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | node -e '
+    const m = JSON.parse(require("fs").readFileSync(0, "utf8")).systemMessage;
+    if (!m.includes("first \"quoted\" C:\\cache\ttabbed") || !m.includes("second line")) { console.error(m); process.exit(1); }'
+}
+
+@test "per-turn hook: a hostile line next to messages is still valid JSON with the same words" {
+  hostile_reach
+  reach_old 7300
+  bash "$SCRIPTS/send.sh" testteam bob alice "hello"
+  run bash -c "echo '{}' | bash '$SCRIPTS/check-inbox.sh' copilot /tmp/project-c"
+  printf '%s' "$output" | node -e '
+    const m = JSON.parse(require("fs").readFileSync(0, "utf8")).reason;
+    if (!m.includes("first \"quoted\" C:\\cache\ttabbed") || !m.includes("second line") || !m.includes("hello")) { console.error(m); process.exit(1); }'
+}
+
+@test "muse hook: a two-line hostile line makes one physical result line of valid JSON, both paths" {
+  bash "$SCRIPTS/muse-hook.sh" install --surface side_chat --to chat-1
+  hostile_reach
+  bash "$SCRIPTS/send.sh" testteam bob muse1 "hello"
+  run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" = 1 ]
+  printf '%s' "${output#HATCH_HOOK_RESULT:}" | node -e '
+    const j = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    if (j.decision !== "wake" || !j.reason.includes("first \"quoted\" C:\\cache") || !j.reason.includes("second line") || !j.reason.includes("muse1@testteam")) { console.error(j); process.exit(1); }'
+  cat > "$TEST_SKILL_DIR/runtime.sh" <<'INNER'
+silent() { printf 'HATCH_HOOK_RESULT:{"decision":"silent"}\n'; }
+wake() { printf 'WAKE-REASON[%s]\n' "$1"; }
+INNER
+  HATCH_HOOK_RUNTIME="$TEST_SKILL_DIR/runtime.sh" run bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" = 1 ]
+  has "$output" "second line"
 }

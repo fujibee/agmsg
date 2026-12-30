@@ -569,10 +569,14 @@ fi
 # claim something this run never established.
 [ "$LOOP_RC" -eq 0 ] || exit "$LOOP_RC"
 if [ -n "$REACH_TEXT" ]; then
-  _rmsg="${REACH_TEXT//\\/}"
-  _rmsg="${_rmsg//\"/\'}"
-  _rmsg="${_rmsg%$'\n'}"
-  emit_status_json "agmsg: no new messages\\n${_rmsg//$'\n'/\\n}"
+  # JSON-escape in bash itself: backslash, quote, tab, then line ends as \n, any other control character as a space.
+  _rmsg="${REACH_TEXT%$'\n'}"
+  _rmsg="${_rmsg//\\/\\\\}"
+  _rmsg="${_rmsg//\"/\\\"}"
+  _rmsg="${_rmsg//$'\t'/\\t}"
+  _rmsg="${_rmsg//$'\n'/\\n}"
+  _rmsg="${_rmsg//[[:cntrl:]]/ }"
+  emit_status_json "agmsg: no new messages\\n${_rmsg}"
 else
   emit_status_json "agmsg: no new messages"
 fi

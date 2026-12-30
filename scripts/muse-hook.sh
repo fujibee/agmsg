@@ -183,6 +183,7 @@ reach=""
 if [ "\$total" -gt 0 ]; then
   for reach_team in \$wake_teams; do
     reach_line=\$(bash "\$SKILL_DIR/scripts/sync-reach.sh" "\$reach_team" 2>/dev/null) || reach_line=""
+    reach_line=\${reach_line//[[:cntrl:]]/ }
     [ -z "\$reach_line" ] || reach="\$reach \$reach_line"
   done
 fi

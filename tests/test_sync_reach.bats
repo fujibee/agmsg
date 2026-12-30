@@ -17,7 +17,7 @@ setup() {
 teardown() { teardown_test_env; }
 
 bound_config() {
-  printf '{"name":"team","agents":{},"remote_binding":{"server_instance_id":"s","remote_team_id":"t",%s}}\n' "$1" \
+  printf '{"name":"team","agents":{},"remote_binding":{"server_instance_id":"s","remote_team_id":"t","endpoint":"https://x.test","connected_at":"2026-01-01T00:00:00.000Z",%s}}\n' "$1" \
     > "$TEST_SKILL_DIR/teams/team/config.json"
 }
 
@@ -123,4 +123,16 @@ stamp_at() {   # seconds ago
   printf '{"at":"2026-12-30T00:00:00Z","status":413,"code":"storage-full"}\n' > "$TEST_SKILL_DIR/run/remote-sync.team.refusal.json"
   run agmsg_sync_reach_line team
   [ -z "$output" ]
+}
+
+@test "a binding that is null, empty, or has no endpoint or connect time is not a server to reach" {
+  local cfg="$TEST_SKILL_DIR/teams/team/config.json" body
+  for body in 'null' '{}' '{"server_instance_id":"s","remote_team_id":"t"}' '{"endpoint":"","connected_at":"2026-01-01T00:00:00.000Z"}' '{"endpoint":"https://x.test","connected_at":null}'; do
+    printf '{"name":"team","agents":{},"remote_binding":%s}\n' "$body" > "$cfg"
+    run agmsg_sync_reach_line team
+    [ -z "$output" ]
+  done
+  bound_config '"disconnected_at":null'
+  run agmsg_sync_reach_line team
+  [ "${output#*"not reached the agmsg server yet"}" != "$output" ]
 }
