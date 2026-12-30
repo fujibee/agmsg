@@ -94,7 +94,7 @@ isolate_cli_detection() {
 @test "host identify JSON: unknown options fail before writing a record" {
   CLAUDE_CODE_REMOTE=1 run identify --json --write --unknown
   [ "$status" -eq 2 ]
-  [[ "$output" == *'unknown identify option: --unknown' ]]
+  [ "$output" = 'terminal-record.sh: unknown identify option: --unknown' ]
   [ -z "$(record)" ]
 }
 

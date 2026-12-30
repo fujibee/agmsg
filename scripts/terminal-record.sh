@@ -41,8 +41,8 @@ json_string() {
 }
 
 host_json() {
-  local agent_type=""
-  if [ "$AGMSG_HOST" = plain ]; then
+  local agent_type="" host="${AGMSG_HOST:?identify the host before printing JSON}"
+  if [ "$host" = plain ]; then
     # Keep the detector's side channel in this shell: command substitution loses it.
     # shellcheck disable=SC1091
     . "$SCRIPT_DIR/lib/type-registry.sh"
@@ -53,10 +53,10 @@ host_json() {
     agmsg_detect_cli_type >/dev/null
     [ "$_AGMSG_DETECT_CLI_TYPE_DEFAULTED" = 1 ] || agent_type="$_AGMSG_DETECT_CLI_TYPE_OUT"
   else
-    agent_type="$(agmsg_terminal_get "$AGMSG_HOST" agent_type)"
+    agent_type="$(agmsg_terminal_get "$host" agent_type)"
   fi
   printf '{"schema_version":1,"host":'
-  json_string "$AGMSG_HOST"
+  json_string "$host"
   printf ',"agent_type":'
   if [ -n "$agent_type" ]; then json_string "$agent_type"; else printf null; fi
   printf '}\n'
