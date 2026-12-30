@@ -3507,8 +3507,8 @@ cmd_pull() {
   # journal before this computer seals anything. A failure is said and does not fail the pull.
   if [ "$held_key" -eq 1 ] && [ "$key_installed" -eq 0 ] && [ "$binding_cipher" = "age-v1" ] \
       && [ "${pulled_s:-0}" != 0 ] && [ "${pulled_s:-0}" != -1 ]; then
-    bash "$SCRIPT_DIR/remote-sync.sh" reprocess --team "$team" >/dev/null 2>&1 \
-      || echo "agmsg: rows stored sealed by this pull could not be read again yet; run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") reprocess $(agmsg_shq "$team")" >&2
+    # Nothing to say when it fails: the engine's own catch-up runs before its next seal and tries again.
+    bash "$SCRIPT_DIR/remote-sync.sh" reprocess --team "$team" >/dev/null 2>&1 || true
   fi
 
   # Named for what it HOLDS. It is set when the key is missing, so the name
