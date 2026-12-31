@@ -4193,14 +4193,18 @@ EOF
     return 0
   fi
 
-  # Under agmsgd mode the engine is agmsgd's: this command starts none and has none
-  # to wait for. The key is installed; the request to restart the team's engine is
-  # recorded for agmsgd (not waited on) so it reads with it. Reporting a failure to start an engine that was never ours
-  # to start made a good key install look like a failed one.
+  # The key is installed. Ask agmsgd to retry with it and make sure the daemon
+  # runs, as connect and pull do. This command never starts an engine itself
+  # or waits for agmsgd to act on the request.
   if _remote_mode_is_agmsgd; then
     _remote_sync_view request-restart "$team" "$restart_flag" || echo "agmsg: the key is installed, but the restart request for '$team' could not be recorded; agmsgd uses the key when it next starts the engine." >&2
-    echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; agmsgd runs the sync engine for this team."
-    echo "This team is now local and ready for normal use."
+    _remote_agmsgd_ensure_running "$team" quiet
+    if [ -n "${_REMOTE_AGMSGD_NOT_STARTED:-}" ]; then
+      echo "Unlocked '$team': imported $imported envelope(s)$unlock_split. It is not syncing yet: agmsgd could not be started (the reason is on stderr)."
+    else
+      echo "Unlocked '$team': imported $imported envelope(s)$unlock_split; agmsgd runs the sync engine for this team."
+      echo "This team is now local and ready for normal use."
+    fi
     [ -z "$handoff_tmp" ] || rm -r "$handoff_tmp"
     trap - EXIT INT TERM HUP
     return 0
