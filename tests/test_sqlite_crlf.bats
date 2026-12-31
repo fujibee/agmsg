@@ -325,3 +325,33 @@ _logging_sed_path() {
   # No tr of any kind strips a CR or whitespace from sqlite3 output any more.
   ! LC_ALL=C grep -q -e '-d \\r' -e "-d \\[:space:\\]" "$BATS_TEST_TMPDIR/tr.log" 2>/dev/null
 }
+
+# The sync engine sets AGMSG_SQLITE_OUTCOME_FILE for every SQL call of a cycle, so a temp file per
+# call for stderr was three process starts more per call (mktemp, cat, rm) on every cycle (#2426).
+_logging_tools_path() {   # <command>...: a logging wrapper for each, ahead of the real one
+  local dir="$BATS_TEST_TMPDIR/toolsbin" c
+  mkdir -p "$dir"
+  for c in "$@"; do
+    printf '#!/usr/bin/env bash\necho %s >> "%s/tools.log"\nexec "%s" "$@"\n' "$c" "$BATS_TEST_TMPDIR" "$(command -v "$c")" > "$dir/$c"
+    chmod +x "$dir/$c"
+  done
+  printf '%s' "$dir"
+}
+
+@test "agmsg_sqlite (recording path): a call starts no mktemp, cat or rm, ok and failed alike, with or without the CR strip" {
+  local stub outfile="$BATS_TEST_TMPDIR/outcome" ostype
+  for ostype in darwin24 msys; do
+    unset AGMSG_SQLITE_CRLF
+    stub="$(_logging_tools_path mktemp cat rm)"
+    rm -f "$BATS_TEST_TMPDIR/tools.log"
+    run env PATH="$stub:$PATH" bash -c "OSTYPE=$ostype; source '$SCRIPTS/lib/storage.sh'; AGMSG_SQLITE_OUTCOME_FILE='$outfile' agmsg_sqlite ':memory:' 'SELECT 1; SELECT 2;'"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'1\n2' ]
+    [ "$(cat "$outfile")" = ok ]
+    run env PATH="$stub:$PATH" bash -c "OSTYPE=$ostype; source '$SCRIPTS/lib/storage.sh'; AGMSG_SQLITE_OUTCOME_FILE='$outfile' agmsg_sqlite ':memory:' 'SELECT nope FROM missing_table;'"
+    [ "$status" -ne 0 ]
+    [ "$(cat "$outfile")" = failed ]
+    printf '%s\n' "$output" | grep -q 'no such table'
+    [ ! -e "$BATS_TEST_TMPDIR/tools.log" ]
+  done
+}
