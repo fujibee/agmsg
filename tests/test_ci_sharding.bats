@@ -362,22 +362,43 @@ union_of_shards() {
   # aggregate re-checks coverage against) have to be kept in step by hand. CI
   # verifies coverage end-to-end as well; this catches the drift here.
   local wf="$REPO_ROOT/.github/workflows/tests.yml"
-  local linux mac listed excluded totals
+  local linux mac listed linux_excluded mac_excluded totals
   linux="$(sed -n 's/^ *- { os: ubuntu-latest, total: \([0-9]*\) }$/\1/p' "$wf")"
   mac="$(sed -n 's/^ *- { os: macos-latest, total: \([0-9]*\) }$/\1/p' "$wf")"
   [ -n "$linux" ] && [ -n "$mac" ]
   listed="$(sed -n 's/^ *shard: \[\(.*\)\]$/\1/p' "$wf" | head -1 | tr ',' '\n' | grep -c '[0-9]')"
-  excluded="$(grep -c '^ *- { os: macos-latest, shard: [0-9]* }$' "$wf")"
-  # Linux runs every listed shard; macOS runs the listed ones less the excluded.
-  [ "$listed" -eq "$linux" ]
-  [ "$((listed - excluded))" -eq "$mac" ]
-  # Nine shards restore margin for runner-speed variance on release day.
-  [ "$mac" -eq 9 ]
+  linux_excluded="$(grep -c '^ *- { os: ubuntu-latest, shard: [0-9]* }$' "$wf" || true)"
+  mac_excluded="$(grep -c '^ *- { os: macos-latest, shard: [0-9]* }$' "$wf" || true)"
+  [ "$((listed - linux_excluded))" -eq "$linux" ]
+  [ "$((listed - mac_excluded))" -eq "$mac" ]
+  [ "$linux" -eq 10 ]
+  [ "$mac" -eq 14 ]
   totals="$(sed -n "s/^ *SHARD_TOTALS: '\(.*\)'$/\1/p" "$wf")"
   [ "$totals" = "$linux $mac" ]
   # ...and the shard job's display name must name the same totals.
   grep -q 'bats (${{ matrix.os }} ${{ matrix.shard }}/${{ matrix.total }})' "$wf"
   grep -q 'SHARD_TOTAL: ${{ matrix.total }}' "$wf"
+}
+
+@test "the Mac plan covers every file within twenty minutes including setup and the contract" {
+  local i seconds file actual="" expected
+  SECONDS_TABLE="$REPO_ROOT/.github/scripts/bats-file-seconds-macos.tsv"
+  export SHARD_TESTS_SECONDS_TABLE="$SECONDS_TABLE"
+  export SHARD_TESTS_OVERHEAD_SHARD=5 SHARD_TESTS_OVERHEAD_SECONDS=102
+  for ((i = 1; i <= 14; i++)); do
+    seconds="$(shard_seconds "$i" 14)"
+    seconds=$((seconds + 30))
+    if [ "$i" -eq 5 ]; then seconds=$((seconds + 102)); fi
+    [ "$seconds" -le 1200 ] || { echo "Mac shard $i planned at ${seconds}s" >&2; return 1; }
+    while IFS= read -r file; do
+      [ -n "$file" ] || continue
+      awk -F '\t' -v f="$(basename "$file")" '$1 == f && $2 ~ /^[0-9]+$/ && $2 > 0 { found=1 } END { exit !found }' "$SECONDS_TABLE" || return 1
+      actual="${actual}${file}"$'\n'
+    done < <(cd "$REPO_ROOT" && bash "$SHARD" "$i" 14)
+  done
+  actual="$(printf '%s' "$actual" | LC_ALL=C sort)"
+  expected="$(find "$REPO_ROOT/tests" -maxdepth 1 -name '*.bats' -exec basename {} \; | sed 's#^#tests/#' | LC_ALL=C sort)"
+  [ "$actual" = "$expected" ] || return 1
 }
 
 # #1243: count was never the right proxy for a shard's real cost (a
