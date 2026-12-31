@@ -291,13 +291,30 @@ EOF
 
   run bash "$SCRIPTS/history.sh" testteam
   [ "$status" -eq 0 ]
-  # The body comes from the ROWS query's own -batch (first site); the ●
-  # (unread) marker comes from the SEPARATE ids=$(...) query a few lines
-  # below in history.sh (second site) -- dropping -batch from THAT query
-  # alone still lets ROWS through untouched, so body-only used to stay
-  # green while every message silently read back as ○ (review finding:
-  # the first version of this test covered only the first site).
+  # The display query must run in batch mode, and the marker must still be unread.
   [[ "$output" == *"● "*"batch-required"* ]]
+}
+
+@test "history: a large unread backlog needs only IDs and preserves body formatting" {
+  [ "${AGMSG_STORAGE_DRIVER:-sqlite}" = sqlite ] || skip "SQLite ID projection only"
+  local body=$'引用 \' 🌺\n次の行\t末尾'
+  bash "$SCRIPTS/send.sh" testteam alice bob "$body" >/dev/null
+  bash -c '
+    source "$1/lib/storage.sh"
+    agmsg_storage_load
+    declare -F storage_list_unread_ids >/dev/null || exit 77
+    agmsg_sqlite "$(_sqlite_db testteam)" "
+      WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1500)
+      INSERT INTO events(type,id,team,from_agent,to_agent,body,at)
+      SELECT '\''message_sent'\'',printf('\''fixture-%04d'\'',x),'\''testteam'\'','\''alice'\'','\''bob'\'',
+        replace(hex(zeroblob(512)),'\''0'\'',char(39)), '\''2000-01-01T00:00:00Z'\'' FROM n;"
+    storage_list_unread_ids testteam bob
+  ' _ "$SCRIPTS" >"$BATS_TEST_TMPDIR/unread-ids"
+  [ "$(wc -l <"$BATS_TEST_TMPDIR/unread-ids" | tr -d ' ')" -eq 1501 ]
+  [ "$(wc -c <"$BATS_TEST_TMPDIR/unread-ids" | tr -d ' ')" -lt 25000 ]
+  run bash "$SCRIPTS/history.sh" testteam bob 1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"● "*"引用 ' 🌺"$'\n      次の行\t末尾'* ]]
 }
 
 @test "history: filters by agent" {

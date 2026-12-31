@@ -55,7 +55,7 @@ fi
 # doubles a quote into \'\' there while producing '' on bash 4+. Same shape as
 # _sqlite_sync_lit_into in sqlite-sync.sh, which documents the same hazard.
 _AGMSG_SQ="'"
-_arr="[$(printf '%s' "$HIST_JSONL" | LC_ALL=C paste -sd, -)]"
+
 # #777: same argv-length exposure on the display path. Capping --limit does not bound this
 # one either, because a single long body can carry it past the ceiling on its own.
 _agmsg_rows_sql=$(mktemp "${TMPDIR:-/tmp}/agmsg-history-rows.XXXXXX") || exit 13
@@ -67,7 +67,13 @@ trap 'rm -f "$_agmsg_rows_sql"' EXIT HUP INT TERM
   printf "%s\n" "       json_extract(value,'\$.at') || char(31) ||"
   printf "%s\n" "       json_extract(value,'\$.id')"
   printf "FROM json_each('"
-  printf '%s' "${_arr//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+  (
+    # In a UTF-8 locale, Bash replacement can be slow on large inputs containing non-ASCII text.
+    # Quoting only touches ASCII bytes. Keep the locale change in this subshell.
+    export LC_ALL=C
+    v=$(paste -sd, - <<< "$HIST_JSONL") || exit
+    printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+  ) || exit 13
   printf "');\n"
 } > "$_agmsg_rows_sql"
 # Windows sqlite3.exe may treat redirected stdin as interactive input unless
@@ -86,42 +92,40 @@ RECIPIENTS=$(while IFS=$'\x1f' read -r _f to _rest; do
   [ -n "$to" ] && printf '%s\n' "$to"
 done <<< "$ROWS" | sort -u)
 
+_history_unread_ids() {
+  if declare -F storage_list_unread_ids >/dev/null; then
+    storage_list_unread_ids "$1" "$2"
+  else
+    # JSONL keeps its existing unread lookup. Send SQL through stdin so a
+    # backlog is never passed as a process argument.
+    local unread
+    unread=$(storage_list_unread "$1" "$2") || return
+    [ -n "$unread" ] || return 0
+    local sql rc=0
+    sql=$(mktemp "${TMPDIR:-/tmp}/agmsg-history-unread.XXXXXX") || return
+    {
+      printf "SELECT json_extract(value,'\$.id') FROM json_each('"
+      (
+        export LC_ALL=C
+        v=$(paste -sd, - <<< "$unread") || exit
+        printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+      ) && printf "');\n"
+    } > "$sql" && agmsg_sqlite -batch ':memory:' < "$sql" || rc=$?
+    rm -f "$sql"
+    return "$rc"
+  fi
+}
+
 UNREAD_IDS=""
 while IFS= read -r r; do
   [ -n "$r" ] || continue
-  u=$(storage_list_unread "$TEAM" "$r") || continue
-  [ -n "$u" ] || continue
-  uarr="[$(printf '%s' "$u" | LC_ALL=C paste -sd, -)]"
-  # #777: a recipient's unread backlog grows independently of the display limit, so
-  # interpolating it into one argv element eventually exceeds the ceiling on a SINGLE
-  # argument -- on Linux `MAX_ARG_STRLEN`, 131,072 bytes. Measured: the failing
-  # statement for a 2,079-message team was 125,945 bytes, which is nowhere near
-  # `ARG_MAX` (2,097,152 here) because ARG_MAX bounds argv plus environment in total,
-  # not any one element of it. The distinction decides the repair: splitting one long
-  # statement into several shorter arguments satisfies MAX_ARG_STRLEN and leaves
-  # ARG_MAX untouched, and a reader who has the wrong limit in mind reaches for the
-  # wrong fix. Note also that MAX_ARG_STRLEN is a kernel constant with no getconf key,
-  # so the limit that bites is the one the tools cannot show you.
-  #
-  # Pass the statement on stdin instead, mirroring drivers/storage/sqlite-sync.sh:1082.
-  # printf is a bash builtin, so feeding it a large value does not exec at all and can
-  # hit neither ceiling.
-  _agmsg_unread_sql=$(mktemp "${TMPDIR:-/tmp}/agmsg-history-unread.XXXXXX") || continue
-  trap 'rm -f "$_agmsg_unread_sql"' EXIT HUP INT TERM
-  {
-    printf "SELECT json_extract(value,'\$.id') FROM json_each('"
-    printf '%s' "${uarr//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
-    printf "');\n"
-  } > "$_agmsg_unread_sql"
-  ids=$(agmsg_sqlite -batch ':memory:' < "$_agmsg_unread_sql")
-  rm -f "$_agmsg_unread_sql"
-  trap - EXIT HUP INT TERM
+  ids=$(_history_unread_ids "$TEAM" "$r") || continue
   UNREAD_IDS+="$ids"$'\n'
 done <<< "$RECIPIENTS"
 
 while IFS=$'\x1f' read -r from to body ts id; do
   [ -n "$ts$from$to$body" ] || continue
-  if printf '%s\n' "$UNREAD_IDS" | grep -Fxq "$id"; then status='●'; else status='○'; fi
+  if [[ $'\n'"$UNREAD_IDS" == *$'\n'"$id"$'\n'* ]]; then status='●'; else status='○'; fi
   # A body's line breaks arrive as \x1e (one row per message); show them as
   # line breaks, indented under the header (#1780).
   echo "  $status [$ts] $from → $to: ${body//$'\x1e'/$'\n'      }"

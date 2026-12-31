@@ -486,17 +486,31 @@ storage_read_cursor_consume() {
 # storage_list_unread <team> <agent> [--limit N]
 # The local cursor is the fast contiguous boundary; exact message_read events
 # cover safe out-of-order reads. Legacy rows remain a frozen compatibility path.
-storage_list_unread() {
+storage_list_unread() { _sqlite_list_unread messages "$@"; }
+storage_list_unread_ids() { _sqlite_list_unread ids "$@"; }
+
+_sqlite_list_unread() {
+  local projection="$1"
+  shift
   local team="$1" agent="$2" limit=""
   shift 2
   while [ $# -gt 0 ]; do case "$1" in --limit) limit="$2"; shift 2 ;; *) shift ;; esac; done
   case "$limit" in ''|*[!0-9]*) limit="" ;; esac
   storage_init "$team" >/dev/null
   local tl al; tl="$(_sqlite_lit "$team")"; al="$(_sqlite_lit "$agent")"
+  local event_value legacy_value
+  if [ "$projection" = ids ]; then
+    event_value='e.id'
+    legacy_value='CAST(m.id AS TEXT)'
+  else
+    event_value="json_object('type','message_sent','id',e.id,'team',e.team,
+               'from',e.from_agent,'to',e.to_agent,'body',e.body,'at',e.at)"
+    legacy_value="json_object('type','message_sent','id',CAST(m.id AS TEXT),'team',m.team,
+               'from',m.from_agent,'to',m.to_agent,'body',m.body,'at',m.created_at)"
+  fi
   _sqlite_data "$team" "
     SELECT j FROM (
-      SELECT json_object('type','message_sent','id',e.id,'team',e.team,
-               'from',e.from_agent,'to',e.to_agent,'body',e.body,'at',e.at) AS j,
+      SELECT $event_value AS j,
              e.at AS ts, 1 AS src, e.seq AS ord
       FROM events e
       WHERE e.type='message_sent' AND e.team='$tl' AND e.to_agent='$al'
@@ -505,8 +519,7 @@ storage_list_unread() {
         AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='message_read'
                         AND r.team=e.team AND r.agent='$al' AND r.msg_id=e.id)
       UNION ALL
-      SELECT json_object('type','message_sent','id',CAST(m.id AS TEXT),'team',m.team,
-               'from',m.from_agent,'to',m.to_agent,'body',m.body,'at',m.created_at) AS j,
+      SELECT $legacy_value AS j,
              m.created_at AS ts, 0 AS src, m.id AS ord
       FROM messages m
       WHERE m.team='$tl' AND m.to_agent='$al' AND m.read_at IS NULL
