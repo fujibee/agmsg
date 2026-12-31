@@ -5,11 +5,13 @@
 # Run 52906230593 attempt 1 completed 18 files of shard 8 before its cap;
 # attempt 2 skipped those 18 and ran the remaining 8 whole. Skips are not timings.
 # No failed-test-only selection or interrupted file supplies a measurement.
+# Additional file: test_uninstall_hooks.bats, 48 s, run 52930030385 attempt 1,
+# Linux shard 10/10, complete whole-file status 0.
 # Thirteen files measured 0 seconds in both runs; floor their planning weights to 1.
-# Planning sum 10484 s. Existing ten-shard LPT leaves escrow alone at 1252 s;
-# the other nine receive 1025-1026 s. No special pin or extra job is added.
+# Planning sum 10532 s. Existing ten-shard LPT leaves escrow alone at 1252 s;
+# the other nine receive 1031-1032 s. No special pin or extra job is added.
 # The 30-minute cap is unchanged. With 30 s/job setup+cleanup, longest plan 1282 s.
-# Mac explicitly selects bats-file-seconds-macos.tsv, which is unchanged.
+# Mac explicitly selects its separately measured bats-file-seconds-macos.tsv.
 # All files remain in the same suite. Physical escrow splitting is a follow-up.
 test_actas_integration.bats	60
 test_actas_lock.bats	18
@@ -242,6 +244,7 @@ test_token_locate.bats	5
 test_transcript_exists.bats	2
 test_type_registry.bats	20
 test_unguarded_env_reads.bats	3
+test_uninstall_hooks.bats	48
 test_unread_count.bats	4
 test_update_command.bats	1
 test_update_notice.bats	1

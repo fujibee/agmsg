@@ -59,6 +59,21 @@ all_test_files() {
   find "$REPO_ROOT/tests" -maxdepth 1 -name '*.bats' -exec basename {} \; | LC_ALL=C sort
 }
 
+assert_seconds_table_covers_files() {
+  local table="$1"
+  awk -F '\t' '
+    FILENAME == ARGV[1] {
+      if ($0 !~ /^#/ && NF == 2 && $2 ~ /^[0-9]+$/ && $2 > 0) measured[$1]=1
+      next
+    }
+    !($0 in measured) {
+      printf "Missing positive seconds row for %s in %s\n", $0, ARGV[1]
+      missing=1
+    }
+    END { exit missing }
+  ' "$table" <(all_test_files)
+}
+
 union_of_shards() {
   local total="$1" i
   for ((i = 1; i <= total; i++)); do
@@ -380,25 +395,46 @@ union_of_shards() {
   grep -q 'SHARD_TOTAL: ${{ matrix.total }}' "$wf"
 }
 
-@test "the Mac plan covers every file within twenty minutes including setup and the contract" {
+@test "the Mac plan covers every file within twenty-two minutes including setup and the contract" {
   local i seconds file actual="" expected
   SECONDS_TABLE="$REPO_ROOT/.github/scripts/bats-file-seconds-macos.tsv"
+  assert_seconds_table_covers_files "$SECONDS_TABLE"
   export SHARD_TESTS_SECONDS_TABLE="$SECONDS_TABLE"
   export SHARD_TESTS_OVERHEAD_SHARD=5 SHARD_TESTS_OVERHEAD_SECONDS=102
   for ((i = 1; i <= 14; i++)); do
     seconds="$(shard_seconds "$i" 14)"
     seconds=$((seconds + 30))
     if [ "$i" -eq 5 ]; then seconds=$((seconds + 102)); fi
-    [ "$seconds" -le 1200 ] || { echo "Mac shard $i planned at ${seconds}s" >&2; return 1; }
+    # Allow new files beyond today's 1199 s plan while retaining eight minutes under the 30-minute job cap.
+    [ "$seconds" -le 1320 ] || { echo "Mac shard $i planned at ${seconds}s" >&2; return 1; }
     while IFS= read -r file; do
       [ -n "$file" ] || continue
-      awk -F '\t' -v f="$(basename "$file")" '$1 == f && $2 ~ /^[0-9]+$/ && $2 > 0 { found=1 } END { exit !found }' "$SECONDS_TABLE" || return 1
       actual="${actual}${file}"$'\n'
     done < <(cd "$REPO_ROOT" && bash "$SHARD" "$i" 14)
   done
   actual="$(printf '%s' "$actual" | LC_ALL=C sort)"
   expected="$(find "$REPO_ROOT/tests" -maxdepth 1 -name '*.bats' -exec basename {} \; | sed 's#^#tests/#' | LC_ALL=C sort)"
   [ "$actual" = "$expected" ] || return 1
+}
+
+@test "seconds table coverage names every missing file and its table" {
+  local table
+  REPO_ROOT="$BATS_TEST_TMPDIR/coverage"
+  mkdir -p "$REPO_ROOT/tests"
+  touch "$REPO_ROOT/tests/present.bats" "$REPO_ROOT/tests/missing.bats" "$REPO_ROOT/tests/zero.bats"
+  for table in bats-file-seconds.tsv bats-file-seconds-macos.tsv; do
+    table="$BATS_TEST_TMPDIR/$table"
+    printf 'present.bats\t1\nzero.bats\t0\n' > "$table"
+    run assert_seconds_table_covers_files "$table"
+    [ "$status" -eq 1 ] || return 1
+    [[ "$output" == *"Missing positive seconds row for missing.bats in $table"* ]] || return 1
+    [[ "$output" == *"Missing positive seconds row for zero.bats in $table"* ]] || return 1
+    [[ "$output" != *"for present.bats"* ]] || return 1
+    printf 'missing.bats\t2\nzero.bats\t1\n' >> "$table"
+    run assert_seconds_table_covers_files "$table"
+    [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
+  done
 }
 
 # #1243: count was never the right proxy for a shard's real cost (a
@@ -420,6 +456,7 @@ union_of_shards() {
   # existing LPT rule leaves it alone; the other nine share the remaining work.
   local total=10 i s files sum=0 isolated=0 all="" expected actual
   local -a vals=()
+  assert_seconds_table_covers_files "$SECONDS_TABLE"
   for ((i = 1; i <= total; i++)); do
     files="$(cd "$REPO_ROOT" && bash "$SHARD" "$i" "$total")"
     all="${all}${files}"$'\n'

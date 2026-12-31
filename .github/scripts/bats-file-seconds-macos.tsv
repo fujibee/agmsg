@@ -1,5 +1,7 @@
 # Mac planning seconds: maximum complete whole-file time in runs 52869003250 and 52878844087.
 # 207 measured source files; interrupted files are not whole-file measurements.
+# Additional file: test_uninstall_hooks.bats, 76 s, run 52930030385 attempt 1,
+# Mac shard 13/14, complete whole-file status 0.
 # 34 unmeasured source files: ceil(Linux maximum seconds from the same runs * 1.65625).
 # Ratio is the median of 197 paired files with positive Linux seconds; all weights >=1.
 # Device approval split: 181 unchanged cases = 79 + 102. Derived from case79 timestamp,
@@ -271,6 +273,7 @@ test_token_locate.bats	10
 test_transcript_exists.bats	3
 test_type_registry.bats	51
 test_unguarded_env_reads.bats	7
+test_uninstall_hooks.bats	76
 test_unread_count.bats	9
 test_update_command.bats	2
 test_update_notice.bats	1
