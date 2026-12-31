@@ -345,9 +345,12 @@ make_hot_journal() {
   stub_agmsg
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';"
   make_hot_journal
-  # The fault is really there: a read-only open fails with error 8.
+  # The fault is really there: a read-only open fails with "attempt to write a readonly database" (error 8).
+  # Builds differ in the exit status they end with (a build that reports it as a parse error of a command
+  # line argument ends with another status than 8), so the check is a non-zero status and the text.
   run sqlite3 -readonly "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;"
-  [ "$status" -eq 8 ]
+  [ "$status" -ne 0 ]
+  [ "${output#*readonly database}" != "$output" ]
   rm -f "$TEST_SKILL_DIR/run/muse-life-support"
   run bash -c "bash '$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh' 2>/dev/null"
   [ "$status" -eq 0 ]
