@@ -1852,7 +1852,9 @@ jobs:
       issues: write
       actions: read
     steps:
+      # Best effort: a failed checkout must not keep the failure issue from being opened or updated.
       - uses: actions/checkout@v4
+        continue-on-error: true
         with:
           fetch-depth: 0
       - name: Open or update the daily-failure issue
