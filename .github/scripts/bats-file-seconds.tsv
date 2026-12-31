@@ -399,7 +399,8 @@ test_remote_concurrent_cycles.bats	12
 test_remote_curl_config_paths.bats	5
 test_remote_curl_stderr.bats	4
 test_remote_curl_stderr_get.bats	4
-test_remote_device.bats	1101
+test_remote_device.bats	481
+test_remote_device_recovery.bats	620
 test_remote_engine_start_refusal.bats	50
 test_remote_escrow.bats	521
 test_remote_fetch_status.bats	23

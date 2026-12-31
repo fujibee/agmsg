@@ -248,15 +248,16 @@ node_job_script() {
   grep -Fq "runs-on: \${{ (matrix.os == 'macos-latest' && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.macos == 'false')) && 'ubuntu-latest' || matrix.os }}" "$workflow"
 }
 
-@test "CI: where macOS runs, the bats gate checks all nine macOS shards by name, runner and result" {
+@test "CI: where macOS runs, the bats gate checks all fourteen macOS shards by name, runner and result" {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
   grep -Fq "name: Check that every macOS shard ran on macOS and passed" "$workflow"
   grep -Fq "if: needs.changes.outputs.macos != 'false' && needs.changes.outputs.docs_only != 'true'" "$workflow"
-  grep -Fq 'for shard in 1 2 3 4 5 6 7 8 9; do' "$workflow"
-  grep -Fq 'n="bats (macos-latest $shard/9)"' "$workflow"
-  grep -Fq "SHARD_TOTALS: '10 9'" "$workflow"
-  grep -Fq '{ os: macos-latest, total: 9 }' "$workflow"
+  grep -Fq 'for shard in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do' "$workflow"
+  grep -Fq 'n="bats (macos-latest $shard/14)"' "$workflow"
+  grep -Fq "SHARD_TOTALS: '10 14'" "$workflow"
+  grep -Fq '{ os: macos-latest, total: 14 }' "$workflow"
   grep -Fq "SHARD_TESTS_OVERHEAD_SHARD: \${{ matrix.os == 'macos-latest' && '5' || '0' }}" "$workflow"
-  grep -Fq "SHARD_TESTS_OVERHEAD_SECONDS: '79'" "$workflow"
-  if grep -Eq 'os: macos-latest, shard: [789] \}' "$workflow"; then return 1; fi
+  grep -Fq "SHARD_TESTS_OVERHEAD_SECONDS: \${{ matrix.os == 'macos-latest' && '102' || '0' }}" "$workflow"
+  grep -Fq "SHARD_TESTS_SECONDS_TABLE: \${{ matrix.os == 'macos-latest' && '.github/scripts/bats-file-seconds-macos.tsv' || '.github/scripts/bats-file-seconds.tsv' }}" "$workflow"
+  if grep -Eq 'os: macos-latest, shard: [0-9]+ \}' "$workflow"; then return 1; fi
 }
