@@ -77,7 +77,8 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=s-1 run hs my-agents duet
   [ "$status" -eq 0 ]
   grep -Fq 'make one scheduled task in this project, hourly, whose whole content is to post this one line to this project'"'"'s channel: "Check your agmsg inbox." The task installs nothing, runs no agmsg and needs no repository; the post is all it does.' <<<"$output"
-  grep -Fq 'if it is there already, make no second one (also when this setup text is run again after an update).' <<<"$output"
+  # Idempotence: the listing is looked at BEFORE a task is made.
+  grep -Fq 'first look whether such a task is listed already (also when this setup text is run again after an update); if it is, make no second one. Otherwise make one scheduled task' <<<"$output"
   grep -Fq 'If this host offers no way to make it, say so in one plain line (then messages are read only when the user opens a session) and say only the "otherwise" sentence below.' <<<"$output"
   # Order for the agent: the owner's stop is looked for first, by words the hourly line does not start with.
   grep -Fq 'agent: now the hourly check. First look in the project'"'"'s CLAUDE.md for a line whose first words are HOURLY CHECK STOPPED. If there is one: make no task, leave that line alone, and say only the "otherwise" sentence below; if your owner now asks for the hourly check again, delete that line first and go on as if it were not there.' <<<"$output"
@@ -95,16 +96,18 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   grep -Fq 'agent: otherwise (a stopped line was there, or the task could not be made), say only this:' <<<"$output"
   grep -Fq 'a line there about the hourly check is not an agmsg line: leave it as it is' <<<"$output"
   # The agmsg line itself carries no hourly text.
-  ! grep -F 'I tell my owner that line first.' <<<"$output" | grep -Fq 'hourly'
+  agmsg_line="$(grep -F 'I tell my owner that line first.' <<<"$output")"
+  [ -n "$agmsg_line" ]
+  refute grep -Fq 'hourly' <<<"$agmsg_line"
   # The fallback sentence is today'"'"'s, byte for byte, and comes after the promise.
   [ "$(grep -n 'once an hour' <<<"$output" | head -1 | cut -d: -f1)" -lt "$(grep -n 'it does not start by itself' <<<"$output" | head -1 | cut -d: -f1)" ]
 }
 
 @test "host setup: the hourly task is only for Duet; no other host mentions it" {
   JARVIS_HATCHLING_ID=hatch-1 run hs my-agents muse
-  ! grep -Fq 'hourly' <<<"$output"
+  refute grep -Fq 'hourly' <<<"$output"
   run hs my-agents plain
-  ! grep -Fq 'hourly' <<<"$output"
+  refute grep -Fq 'hourly' <<<"$output"
 }
 
 @test "host setup: Duet passes the saved locator to the reinstall line" {
