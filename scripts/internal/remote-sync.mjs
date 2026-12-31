@@ -2568,18 +2568,12 @@ function openTunnel(target, proxy, signal, callback) {
   });
 }
 
-// Node 22.24 / 24.24 reset a socket that is handed to a request when it is not still connecting and
-// has bytes waiting in the OS buffer (`handle.hasPendingRead()`, a peek on the file descriptor):
-// they take it for a reused socket with unread data and fail the request with "socket hang up".
-// A tunnel socket is already connected, so the first bytes of the target's handshake (or anything
-// the target sends right behind its Finished) can be waiting when the request is assigned the TLS
-// socket: a fresh connection was reset ('fetch failed (ECONNRESET, proxy tunnel)'). TLS therefore
-// runs over a plain Duplex around the tunnel socket: the TLS socket keeps all it had (secureConnect,
-// setTimeout, the stage code), and its handle is Node's JS stream wrapper, which has no file
-// descriptor to peek at. The request is also given its socket only after the handshake, so an
-// error of the handshake reaches the caller as it is, and until then the request's signal (its time
-// limit, or an abort) is listened to here, because the request has no socket yet to destroy.
-// `progress.answered` tells the caller the tunnel is open, for the stage it names in a failure.
+// TLS to the target runs over a plain Duplex around the tunnel socket, not over the tunnel socket
+// itself. Node 22.24 / 24.24 fail a request with "socket hang up" when the socket it is assigned is
+// not still connecting and has bytes waiting in the OS buffer (their check for data on a reused
+// socket asks the handle to peek at the file descriptor); a tunnel socket is already connected, so
+// the first bytes of the target's handshake were enough. The TLS socket over a Duplex has Node's
+// JS stream wrapper as its handle, which has no descriptor to peek at, and is otherwise the same.
 function duplexAround(socket) {
   const bridge = new Duplex({
     read() { socket.resume(); },
@@ -2595,33 +2589,14 @@ function duplexAround(socket) {
 }
 
 class TunnelAgent extends https.Agent {
-  constructor(proxy, signal, progress) { super({ keepAlive: false }); this.proxy = proxy; this.signal = signal; this.progress = progress; }
+  constructor(proxy, signal) { super({ keepAlive: false }); this.proxy = proxy; this.signal = signal; }
   createConnection(options, callback) {
     const target = new URL(`https://${authorityOf(options.host, options.port)}/`);
     openTunnel(target, this.proxy, this.signal, (error, socket) => {
       if (error) { callback(error); return; }
-      this.progress.answered = true;
       const secure = tls.connect({ ...options, socket: duplexAround(socket), servername: options.servername ?? (net.isIP(bareHost(options.host)) ? undefined : bareHost(options.host)) });
-      let settled = false;
-      const settle = (failure) => {
-        if (settled) return;
-        settled = true;
-        this.signal?.removeEventListener("abort", onAbort);
-        secure.removeListener("secureConnect", onSecure);
-        secure.removeListener("error", onFailure);
-        if (failure) { secure.destroy(); callback(failure); return; }
-        // Between the hand-over and Node's own error listener there is none; this one only
-        // keeps an early error from being uncaught.
-        secure.once("error", () => {});
-        callback(null, secure);
-      };
-      const onSecure = () => settle(null);
-      const onFailure = (failure) => settle(failure);
-      const onAbort = () => settle(this.signal.reason ?? new Error("aborted"));
-      secure.once("secureConnect", onSecure);
-      secure.once("error", onFailure);
-      if (this.signal?.aborted) { onAbort(); return; }
-      this.signal?.addEventListener("abort", onAbort, { once: true });
+      secure.once("error", () => {});
+      callback(null, secure);
     });
   }
 }
@@ -2642,8 +2617,7 @@ export function requestIdentity(url, init = {}) {
     // sent to the proxy as an absolute-URI request.
     let destination = target;
     const options = { method: init.method ?? "GET", headers, signal };
-    const tunnel = { answered: false };
-    if (proxy !== null && target.protocol === "https:") options.agent = new TunnelAgent(proxy, signal, tunnel);
+    if (proxy !== null && target.protocol === "https:") options.agent = new TunnelAgent(proxy, signal);
     // `freshConnection`: never hand this request to a pooled, possibly-idle connection. The
     // default Node agent keeps a connection open and will reuse it even after a middlebox has
     // silently aged its own mapping out from under it — the reuse looks healthy right up until
@@ -2670,9 +2644,7 @@ export function requestIdentity(url, init = {}) {
     const stageReached = () => {
       if (answerBegun) return "answer begun";
       if (sentToWire) return "request sent";
-      // A tunnel agent hands the request its socket only after the handshake, so until then
-      // the request has none: the agent says how far it got.
-      if (proxy !== null && !tcpConnected) return tunnel.answered ? "TLS" : "proxy tunnel";
+      if (proxy !== null && !tcpConnected) return "proxy tunnel";
       if (tcpConnected && !handshakeDone) return "TLS";
       return "connecting";
     };
@@ -2721,12 +2693,13 @@ export function requestIdentity(url, init = {}) {
     request.once("finish", () => { sentToWire = true; });
     request.once("socket", (socket) => {
       if (proxy !== null && target.protocol === "https:") {
-        // A CONNECT tunnel, not a plain forward: TunnelAgent hands this socket over only after
-        // the tunnel is open and the TLS handshake with the target is done, so the connection
-        // is ready as of now. A cut before this moment was named "TLS" or "proxy tunnel" by
-        // `stageReached` from what the agent reported.
+        // A CONNECT tunnel, not a plain forward: by the time TunnelAgent hands this socket back,
+        // the tunnel's own TCP connect and the CONNECT request/response already succeeded -- but
+        // it hands the socket back right after calling tls.connect() against the real target, not
+        // after that handshake finishes. A cut during it must still read as "TLS", so wait for
+        // secureConnect here too, exactly as the no-proxy https case does below.
         tcpConnected = true;
-        handshakeDone = true;
+        socket.once("secureConnect", () => { handshakeDone = true; });
         return;
       }
       // A plain http target through a proxy is a direct forward, not a tunnel: this socket is an
