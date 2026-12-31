@@ -1474,6 +1474,35 @@ _remote_key_wait_record() { # <team> <approval|checking|own> [notice-said]
   agmsg_write_atomic "$(_remote_sync_engine_refusal "$team")" "$doc"
 }
 
+# One line for a newer-key wait proved by a fetch round. Formatting only: the
+# reason/route is used by send and inbox; no durable wait state is added.
+_remote_key_wait_fetch_line() { # <team> <config> <own|approval>
+  local team="$1" cfg="$2" route="$3" reason endpoint
+  if [ "$route" = approval ]; then
+    printf '%s\n' "This team's key was changed on another computer. This computer has to be approved once more to get the new one. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")"
+    return 0
+  fi
+  if [ "$(_remote_team_mode_of "$cfg")" = own ]; then
+    reason="This team's key was changed on another computer, and this team keeps its own key. To get the new one,"
+  else
+    reason="This computer needs a newer key for this team. If the team keeps its own key,"
+  fi
+  endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  if _remote_is_agmsg_cloud "$endpoint"; then
+    printf '%s\n' "$reason run here: agmsg-cloud sync $(agmsg_shq "$team") (then, on a computer that has it: agmsg-cloud approve $(agmsg_shq "$team"))."
+  else
+    printf '%s\n' "$reason on a computer that has it, run: bash <that-install>/scripts/key.sh handoff $(agmsg_shq "$team") --out <file>; copy the file here, then run here: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") unlock $(agmsg_shq "$team") --bundle <file> --confirm-digest <sha256>"
+  fi
+}
+
+# Only the key step after a stated fetch exit 18 requests this guidance. An
+# ordinary fetch preflight can return 11 for a healthy own-key team too.
+_remote_key_wait_fetch_missing() { # <team> <config> <own|approval>
+  [ "${AGMSG_FETCH_KEY_WAIT:-}" = 1 ] || return 0
+  printf 'agmsg: '
+  _remote_key_wait_fetch_line "$1" "$2" "$3"
+} >&2
+
 # A typed fetch states the one approval command once; background retries only
 # record the state. The durable marker also prevents another engine start log.
 _remote_key_wait_fetch_denied() {
@@ -3724,7 +3753,10 @@ _remote_cmd_escrow_sync() {
   # An own-key binding never synchronizes a server-held copy, even if the
   # server claims to have one. Fetching it keeps the existing handoff route.
   if [ "$(_remote_team_mode_of "$cfg")" = own ]; then
-    [ "$fetch" -eq 0 ] || return 11
+    if [ "$fetch" -eq 1 ]; then
+      _remote_key_wait_fetch_missing "$team" "$cfg" own
+      return 11
+    fi
     return 0
   fi
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')" || return 1
@@ -3740,6 +3772,7 @@ _remote_cmd_escrow_sync() {
     local_epoch="$_REMOTE_ESCROW_LOCAL_EPOCH"
     _remote_escrow_query_epoch "$endpoint" "$remote_team_id" "$(_remote_team_mode_of "$cfg")" || {
       if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+        _remote_key_wait_fetch_missing "$team" "$cfg" approval
         return 16
       fi
       _remote_escrow_say_wait; echo "agmsg: could not ask the server about the team key; the paused messages are kept and sending will be tried again." >&2; return 1; }
@@ -3747,13 +3780,17 @@ _remote_cmd_escrow_sync() {
     # A recorded default team keeps asking later. For a binding whose kind
     # was never recorded, preserve the existing conditional handoff route.
     if [ "$server_epoch" -eq 0 ]; then
-      [ -n "$(_remote_team_mode_of "$cfg")" ] || return 11
+      if [ -z "$(_remote_team_mode_of "$cfg")" ]; then
+        _remote_key_wait_fetch_missing "$team" "$cfg" own
+        return 11
+      fi
       return 0
     fi
     if [ "$server_epoch" -gt "$local_epoch" ]; then
       echo "agmsg: another machine rotated the team key; installing the new key. Queued messages are kept and will be sent under it." >&2
       _remote_escrow_install_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$remote_team_id" >/dev/null || {
         if [ "$_REMOTE_ESCROW_NOT_FOUND" -eq 1 ]; then
+          _remote_key_wait_fetch_missing "$team" "$cfg" approval
           return 16
         fi
         echo "agmsg: could not install the new team key; the paused messages are kept. Run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2; return 1; }

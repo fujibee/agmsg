@@ -79,6 +79,8 @@ if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
     if [ "$_agmsg_fetch_rc" -ne 0 ] && [ "$_agmsg_fetch_rc" -ne 3 ]; then
       if [ "$_agmsg_fetch_rc" -eq 4 ]; then
         _agmsg_fetch_note="Still reading older messages of team \"$TEAM\": about ${AGMSG_FETCH_BEHIND:-many} to go. Run this command again to read on. (showing what this machine had at $_agmsg_fetch_started)"
+      elif [ "$_agmsg_fetch_rc" -eq 18 ]; then
+        _agmsg_fetch_note="${AGMSG_FETCH_REASON:-a newer team key is needed}; showing messages already on this computer"
       else
         _agmsg_fetch_note="could not reach the server (${AGMSG_FETCH_REASON:-}); showing what this machine had at $_agmsg_fetch_started"
       fi

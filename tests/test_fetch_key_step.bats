@@ -27,6 +27,7 @@ case "$1" in
     echo "agmsg: fetch of team 't' failed: key rotation at server sequence 7 selected epoch 2; import its authority-confirmed epoch snapshot before sync can continue" >&2
     exit "$rc" ;;
   escrow-sync)
+    if [ -n "${KEY_GUIDANCE_HELPER:-}" ]; then exec bash "$KEY_GUIDANCE_HELPER" "$2"; fi
     ps -o pgid= -p $$ | tr -d ' ' > "$T/pgid"
     if [ -n "$KEY_IGNORE_TERM" ]; then
       # Ignores TERM, has a child, and starts one more child when TERM arrives (born during the stop).
@@ -76,14 +77,103 @@ round() {  # <seconds>; sets $rc and AGMSG_FETCH_REASON in this shell
   round 10
   [ "$rc" -eq 18 ]
   [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
-  [[ "$AGMSG_FETCH_REASON" == "a newer team key is needed and could not be fetched: this computer's approval does not name team 't'"* ]]
+  [[ "$AGMSG_FETCH_REASON" == "this computer's approval does not name team 't'"* ]] || return 1
+}
+
+guidance_team() { # <own|default|unknown> <endpoint>
+  mkdir -p "$T/teams/t"
+  jq -n --arg mode "$1" --arg endpoint "$2" '{name:"t",team_id:"018f3f7e-2222-7000-8000-000000000002",agents:{},remote_binding:{endpoint:$endpoint,team_mode:(if $mode=="unknown" then null else $mode end),connected_at:"2026-01-01T00:00:00Z",server_instance_id:"018f3f7e-3333-7000-8000-000000000001",remote_team_id:"018f3f7e-2222-7000-8000-000000000002",protocol_version:1,cipher_profile:"age-v1"}}' > "$T/teams/t/config.json"
+  printf 'fetch\n' > "$T/run/remote-sync.t.mode"
+  export AGMSG_SYNC_CONNECTION_DIR="$T" KEY_REMOTE_SOURCE="$SCRIPTS/remote.sh"
+  export AGMSG_CLOUD_HOME="$BATS_TEST_TMPDIR/cloud"
+  export KEY_GUIDANCE_HELPER="$BATS_TEST_DIRNAME/helpers/fetch-key-guidance.sh"
+  export FETCH_RCS=18
+}
+
+@test "fetch round: an own cloud key wait names sync here and approval on the key holder" {
+  guidance_team own https://sync.agmsg.cloud/t/agsy_secret
+  export KEY_GUIDANCE_CASE=own
+  round 10
+  [ "$rc" -eq 18 ]
+  [[ "$AGMSG_FETCH_REASON" == "This team's key was changed on another computer, and this team keeps its own key. To get the new one, run here: agmsg-cloud sync 't' (then, on a computer that has it: agmsg-cloud approve 't')." ]] || return 1
+  [[ "$AGMSG_FETCH_REASON" != *"exit 11"* ]] || return 1
+  [[ "$AGMSG_FETCH_REASON" != *"agsy_"* ]] || return 1
+  [[ "$AGMSG_FETCH_REASON" != *$'\n'* ]] || return 1
+  [ "$(cat "$T/key-step-exit")" -eq 11 ]
+  [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
+  [ "$(grep -c '^escrow-sync' "$CALLS")" -eq 1 ]
+  [ ! -f "$T/run/remote-sync.t.refusal.json" ]
+}
+
+@test "fetch round: an own key on another server names handoff there and unlock here" {
+  guidance_team own https://keys.example/t/agsy_secret
+  export KEY_GUIDANCE_CASE=own
+  round 10
+  [ "$rc" -eq 18 ]
+  [[ "$AGMSG_FETCH_REASON" == *"handoff 't' --out <file>"*"run here: bash '"*"/remote.sh' unlock 't' --bundle <file> --confirm-digest <sha256>" ]] || return 1
+  [[ "$AGMSG_FETCH_REASON" != *"agmsg-cloud"* ]] || return 1
+  [[ "$AGMSG_FETCH_REASON" != *"agsy_"* ]] || return 1
+}
+
+@test "fetch round: a locally recorded cloud origin gets the cloud route too" {
+  guidance_team own https://keys.example/t/agsy_secret
+  mkdir -p "$AGMSG_CLOUD_HOME"
+  printf '{"https://keys.example":{}}\n' > "$AGMSG_CLOUD_HOME/credentials.json"
+  export KEY_GUIDANCE_CASE=own
+  round 10
+  [ "$rc" -eq 18 ]
+  [[ "$AGMSG_FETCH_REASON" == *"agmsg-cloud sync 't'"*"agmsg-cloud approve 't'"* ]] || return 1
+  [[ "$AGMSG_FETCH_REASON" != *"handoff"* ]] || return 1
+}
+
+@test "fetch round: an unrecorded team kind keeps its own-key guidance conditional" {
+  guidance_team unknown https://sync.agmsg.cloud
+  export KEY_GUIDANCE_CASE=unknown
+  round 10
+  [ "$rc" -eq 18 ]
+  [[ "$AGMSG_FETCH_REASON" == "This computer needs a newer key for this team. If the team keeps its own key, run here: agmsg-cloud sync 't' (then, on a computer that has it: agmsg-cloud approve 't')." ]] || return 1
+  [ "$(cat "$T/key-step-exit")" -eq 11 ]
+  [ ! -f "$T/run/remote-sync.t.refusal.json" ]
+}
+
+@test "fetch round: either key authorization refusal names escrow-install without a durable wait record" {
+  guidance_team default https://keys.example
+  local kind
+  for kind in approval bundle; do
+    export KEY_GUIDANCE_CASE="$kind"
+    : > "$CALLS"
+    round 10
+    [ "$rc" -eq 18 ]
+    [[ "$AGMSG_FETCH_REASON" == *"has to be approved once more"*"/remote.sh' escrow-install 't'" ]] || return 1
+    [[ "$AGMSG_FETCH_REASON" != *"exit 16"* ]] || return 1
+    [ "$(cat "$T/key-step-exit")" -eq 16 ]
+    [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
+    [ ! -f "$T/run/remote-sync.t.refusal.json" ]
+  done
+}
+
+@test "fetch round: ordinary own-key preflight stays silent and records no newer-key refusal" {
+  guidance_team own https://sync.agmsg.cloud
+  run bash "$SCRIPTS/remote.sh" escrow-sync t --fetch
+  [ "$status" -eq 11 ]
+  [ -z "$output" ]
+  [ ! -f "$T/run/remote-sync.t.refusal.json" ]
+}
+
+@test "fetch round: key guidance does not overwrite an existing refusal record" {
+  guidance_team own https://sync.agmsg.cloud
+  printf 'existing refusal\n' > "$T/run/remote-sync.t.refusal.json"
+  export KEY_GUIDANCE_CASE=own
+  round 10
+  [ "$rc" -eq 18 ]
+  [ "$(cat "$T/run/remote-sync.t.refusal.json")" = 'existing refusal' ]
 }
 
 @test "fetch round: a key step that fails without a word is named by its exit status" {
   export FETCH_RCS="18" KEY_RC=1 KEY_LINE=""
   round 10
   [ "$rc" -eq 18 ]
-  [[ "$AGMSG_FETCH_REASON" == *"the key step failed (exit 1)"* ]]
+  [[ "$AGMSG_FETCH_REASON" == *"the key step failed (exit 1)"* ]] || return 1
 }
 
 @test "fetch round: the server having no newer key yet is not a failure of the key step, and the round is not repeated" {
