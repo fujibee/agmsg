@@ -288,7 +288,9 @@ tick() { bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"; }
   bash "$SCRIPTS/muse-hook.sh" install >/dev/null
   stub_agmsg
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';"
-  run tick
+  # The result is what the hook prints on stdout; its helpers' own diagnostics (for one, the notice that
+  # agmsgd is stopped while enabled) go to stderr since the member list and the count stopped taking them in.
+  run bash -c "bash '$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh' 2>/dev/null"
   [ "$status" -eq 0 ]
   [ "$output" = 'HATCH_HOOK_RESULT:{"decision":"silent"}' ]
   [ "$(starts)" = 1 ]
@@ -320,6 +322,41 @@ tick() { bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"; }
   run tick
   [ "$status" -eq 0 ]
   [ "$(starts)" = 0 ]
+}
+
+# A writer killed in the middle of a transaction leaves a "hot" rollback journal next to install.db. A
+# read-only open (sqlite3 -readonly) cannot roll it back and fails with error 8 ("attempt to write a readonly
+# database"); an ordinary open rolls it back. The Muse VM had one of these: the hook of rc.24 read the intent
+# with -readonly, took the failed read for "off" and never started agmsgd, every tick, without a word.
+make_hot_journal() {
+  local db="$TEST_SKILL_DIR/run/install.db"
+  sqlite3 "$db" "CREATE TABLE zz_filler(id INTEGER PRIMARY KEY, v BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO zz_filler(v) SELECT randomblob(1000) FROM n;"
+  # The same sqlite3 the hook uses starts a transaction with a tiny page cache, so that it spills into the
+  # database file and the journal, and kills itself (.shell runs a child of it: $PPID is the sqlite3 process).
+  # synchronous=off makes the journal header valid at once: without it a journal not yet synced can be
+  # read as "not hot" by some builds (Apple's 3.51 read it so), and the fixture would not be a fault.
+  run bash -c "printf '%s\n' 'pragma synchronous=off;' 'pragma cache_size=3;' 'begin immediate;' 'update zz_filler set v=randomblob(1000);' '.shell kill -9 \$PPID' | sqlite3 '$db'"
+  [ "$status" -eq 137 ]
+  [ -s "$db-journal" ]
+}
+
+@test "life support: a tick over a hot journal on install.db rolls it back, reads that agmsgd is on and starts it" {
+  bash "$SCRIPTS/muse-hook.sh" install >/dev/null
+  stub_agmsg
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';"
+  make_hot_journal
+  # The fault is really there: a read-only open fails with error 8.
+  run sqlite3 -readonly "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;"
+  [ "$status" -eq 8 ]
+  rm -f "$TEST_SKILL_DIR/run/muse-life-support"
+  run bash -c "bash '$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh' 2>/dev/null"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'HATCH_HOOK_RESULT:{"decision":"silent"}' ]
+  [ "$(starts)" = 1 ]
+  [ ! -e "$TEST_SKILL_DIR/run/install.db-journal" ]
+  [ ! -e "$TEST_SKILL_DIR/run/muse-hook-fetch.log" ]
+  run sqlite3 -readonly "$TEST_SKILL_DIR/run/install.db" "SELECT desired FROM daemon_intent;"
+  [ "$output" = on ]
 }
 
 @test "life support: a start that fails is said on stderr and does not turn the tick into a failure or hide a wake" {
