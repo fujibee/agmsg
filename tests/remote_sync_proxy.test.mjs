@@ -34,9 +34,11 @@ async function listen(server) {
 
 function connectProxy(targetPort, { refuse = 0, auth = null } = {}) {
   const connects = [];
+  const clients = [];
   const proxy = http.createServer((_req, res) => { res.writeHead(405).end(); });
   proxy.on("connect", (req, client, head) => {
     connects.push(req.url);
+    clients.push(client);
     if (auth !== null && req.headers["proxy-authorization"] !== auth) {
       client.end("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"); return;
     }
@@ -49,7 +51,7 @@ function connectProxy(targetPort, { refuse = 0, auth = null } = {}) {
     upstream.on("error", () => client.destroy());
     client.on("error", () => upstream.destroy());
   });
-  return { proxy, connects };
+  return { proxy, connects, clients };
 }
 
 const CHILD = `
@@ -70,14 +72,14 @@ try {
 }
 `;
 
-function runChild(url, env) {
+function runChild(url, env, { script = CHILD, onStderr = null } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--input-type=module", "-e", CHILD], {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
       env: { PATH: process.env.PATH, NODE_USE_ENV_PROXY: "1", FIXTURE_URL: url, ...env }, stdio: ["ignore", "pipe", "pipe"],
     });
     let out = ""; let err = "";
     child.stdout.on("data", (c) => { out += c; });
-    child.stderr.on("data", (c) => { err += c; });
+    child.stderr.on("data", (c) => { err += c; onStderr?.(String(c)); });
     child.on("error", reject);
     child.on("close", () => {
       try { resolve(JSON.parse(out.trim().split("\n").pop())); } catch { reject(new Error(`child said: ${out} ${err}`)); }
@@ -96,11 +98,11 @@ async function fixture(t, { refuse = 0, auth = null, userinfo = "" } = {}) {
     res.end('{"ok":true}');
   });
   const targetPort = await listen(target);
-  const { proxy, connects } = connectProxy(targetPort, { refuse, auth });
+  const { proxy, connects, clients } = connectProxy(targetPort, { refuse, auth });
   const proxyPort = await listen(proxy);
   t.after(() => { target.closeAllConnections(); target.close(); proxy.closeAllConnections(); proxy.close(); });
   const env = { HTTPS_PROXY: `http://${userinfo}127.0.0.1:${proxyPort}`, NODE_EXTRA_CA_CERTS: certPath };
-  return { env, seen, connects, url: `https://${HOST}:${targetPort}/v1/health` };
+  return { env, seen, connects, clients, target, proxy, url: `https://${HOST}:${targetPort}/v1/health` };
 }
 
 test("a data-plane request reaches an https server through the environment's CONNECT proxy", async (t) => {
@@ -400,4 +402,93 @@ test("a failed handshake reaches the caller with its own code, and names the TLS
     assert.equal(error.sentBeforeFailure, false);
     return true;
   });
+});
+
+// Bytes waiting in the OS buffer when the request is handed its socket. Node 22.24 / 24.24 ask the
+// socket's handle for that (a peek on the file descriptor) and fail the request with "socket hang up"
+// when there are some; the TLS here runs over a Duplex that has no descriptor to peek at. The child
+// reports the hand-over on stderr and pauses (its event loop stopped); the proxy then writes bytes
+// into the tunnel, which wait in the child's kernel buffer. They are not valid TLS, so the request
+// must end in a TLS error of its own: not in "socket hang up" / ECONNRESET from the guard.
+const HANDOVER_PRELOAD = `
+import http from "node:http";
+import { writeSync } from "node:fs";
+const onSocket = http.ClientRequest.prototype.onSocket;
+http.ClientRequest.prototype.onSocket = function (...args) {
+  const result = onSocket.apply(this, args);
+  writeSync(2, "HANDOVER\\n");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  return result;
+};
+`;
+
+test("bytes waiting in the buffer when the request is handed its socket reach TLS, they are not taken for a stale socket", async (t) => {
+  const { env, clients, url } = await fixture(t);
+  const directory = mkdtempSync(path.join(tmpdir(), "agmsg-proxy-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const preload = path.join(directory, "handover.mjs");
+  writeFileSync(preload, HANDOVER_PRELOAD);
+  let injected = false;
+  const result = await runChild(url, { ...env, NODE_OPTIONS: `--import=${pathToFileURL(preload)}` }, {
+    onStderr: (text) => { if (!injected && text.includes("HANDOVER")) { injected = true; clients.at(-1).write(Buffer.alloc(64, 0x17)); } },
+  });
+  assert.ok(injected, "the child reported the hand-over");
+  assert.ok(result.error, "the bytes are not a TLS record, so the request ends in an error");
+  assert.match(result.text, /ERR_SSL|EPROTO/u, `a TLS error of its own, got: ${result.text}`);
+  assert.doesNotMatch(result.text, /ECONNRESET/u);
+});
+
+// A target that answers 200 and then sends its body very slowly, behind a real CONNECT proxy.
+const CHILD_BODY = `
+import { requestIdentity } from ${JSON.stringify(module)};
+try {
+  const response = await requestIdentity(process.env.FIXTURE_URL, { signal: AbortSignal.timeout(Number(process.env.TIMEOUT_MS)) });
+  console.log(JSON.stringify({ status: response.status, length: (await response.text()).length }));
+} catch (error) {
+  console.log(JSON.stringify({ error: error.name }));
+}
+`;
+
+test("the request's time limit still ends a body that arrives too slowly, and the connection is closed", async (t) => {
+  const directory = mkdtempSync(path.join(tmpdir(), "agmsg-proxy-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { key, cert, certPath } = makeCertificate(directory);
+  const closed = Promise.withResolvers();
+  const target = https.createServer({ key, cert }, (_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    const ticker = setInterval(() => res.write("x"), 100);
+    res.on("close", () => { clearInterval(ticker); closed.resolve(); });
+  });
+  const targetPort = await listen(target);
+  const { proxy } = connectProxy(targetPort);
+  const proxyPort = await listen(proxy);
+  t.after(() => { target.closeAllConnections(); target.close(); proxy.closeAllConnections(); proxy.close(); });
+  const started = Date.now();
+  const result = await runChild(`https://${HOST}:${targetPort}/`, { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`, NODE_EXTRA_CA_CERTS: certPath, TIMEOUT_MS: "700" }, { script: CHILD_BODY });
+  assert.deepEqual(result, { error: "TimeoutError" });
+  assert.ok(Date.now() - started < 4000);
+  await Promise.race([closed.promise, new Promise((_, reject) => setTimeout(() => reject(new Error("the target's connection was not closed")), 3000))]);
+});
+
+// Fifty requests through the proxy, one after the other, in one process.
+const CHILD_MANY = `
+import { requestIdentity } from ${JSON.stringify(module)};
+let done = 0;
+for (let i = 0; i < 50; i += 1) {
+  const response = await requestIdentity(process.env.FIXTURE_URL);
+  if (response.status === 200 && (await response.text()) === '{"ok":true}') done += 1;
+}
+await new Promise((resolve) => setTimeout(resolve, 200));
+console.log(JSON.stringify({ done, sockets: process.getActiveResourcesInfo().filter((name) => /TCP|TLS/u.test(name)).length }));
+`;
+
+test("fifty requests through the proxy leave no socket or connection behind", async (t) => {
+  const { env, connects, target, url } = await fixture(t);
+  // The child ends by itself: a socket or listener left behind would keep it running and time this test out.
+  const result = await runChild(url, env, { script: CHILD_MANY });
+  assert.deepEqual(result, { done: 50, sockets: 0 });
+  assert.equal(connects.length, 50);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const open = async (server) => new Promise((resolve) => server.getConnections((_error, count) => resolve(count)));
+  assert.equal(await open(target), 0, "no connection left open at the target");
 });

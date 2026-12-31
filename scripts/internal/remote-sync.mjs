@@ -13,6 +13,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
+import { Duplex } from "node:stream";
 import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync,
   rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -2567,14 +2568,32 @@ function openTunnel(target, proxy, signal, callback) {
   });
 }
 
-// The request is given its socket only once the TLS handshake with the target is done. A socket
-// handed over earlier is already connected (the tunnel is open), so Node's http client does not
-// treat it as still connecting, and Node 22.24 / 24.24 then reset it as a "reused socket with
-// unread data" whenever the target's first handshake bytes are already waiting when the request
-// is assigned it (a pause of a few milliseconds is enough). Until the hand-over the request has
-// no socket, so this agent ends the handshake itself: an error goes to the caller as it is, and
-// the request's signal (its time limit, or an abort) closes the socket and ends the wait.
+// Node 22.24 / 24.24 reset a socket that is handed to a request when it is not still connecting and
+// has bytes waiting in the OS buffer (`handle.hasPendingRead()`, a peek on the file descriptor):
+// they take it for a reused socket with unread data and fail the request with "socket hang up".
+// A tunnel socket is already connected, so the first bytes of the target's handshake (or anything
+// the target sends right behind its Finished) can be waiting when the request is assigned the TLS
+// socket: a fresh connection was reset ('fetch failed (ECONNRESET, proxy tunnel)'). TLS therefore
+// runs over a plain Duplex around the tunnel socket: the TLS socket keeps all it had (secureConnect,
+// setTimeout, the stage code), and its handle is Node's JS stream wrapper, which has no file
+// descriptor to peek at. The request is also given its socket only after the handshake, so an
+// error of the handshake reaches the caller as it is, and until then the request's signal (its time
+// limit, or an abort) is listened to here, because the request has no socket yet to destroy.
 // `progress.answered` tells the caller the tunnel is open, for the stage it names in a failure.
+function duplexAround(socket) {
+  const bridge = new Duplex({
+    read() { socket.resume(); },
+    write(chunk, _encoding, callback) { socket.write(chunk, callback); },
+    final(callback) { socket.end(callback); },
+    destroy(error, callback) { socket.destroy(); callback(error); },
+  });
+  socket.on("data", (chunk) => { if (!bridge.push(chunk)) socket.pause(); });
+  socket.on("end", () => bridge.push(null));
+  socket.on("error", (error) => bridge.destroy(error));
+  socket.on("close", () => bridge.destroy());
+  return bridge;
+}
+
 class TunnelAgent extends https.Agent {
   constructor(proxy, signal, progress) { super({ keepAlive: false }); this.proxy = proxy; this.signal = signal; this.progress = progress; }
   createConnection(options, callback) {
@@ -2582,7 +2601,7 @@ class TunnelAgent extends https.Agent {
     openTunnel(target, this.proxy, this.signal, (error, socket) => {
       if (error) { callback(error); return; }
       this.progress.answered = true;
-      const secure = tls.connect({ ...options, socket, servername: options.servername ?? (net.isIP(bareHost(options.host)) ? undefined : bareHost(options.host)) });
+      const secure = tls.connect({ ...options, socket: duplexAround(socket), servername: options.servername ?? (net.isIP(bareHost(options.host)) ? undefined : bareHost(options.host)) });
       let settled = false;
       const settle = (failure) => {
         if (settled) return;
