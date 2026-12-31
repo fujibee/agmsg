@@ -70,7 +70,41 @@ hs() { bash "$SCRIPTS/host-setup.sh" "$@"; }
   grep -Fq 'After a rebuild this agent reinstalls agmsg by itself at its next turn, without asking you.' <<<"$output"
   grep -Fq 'if npx -y agmsg@1.10.0-rc.22 install --terminal claude-code-remote' <<<"$output"
   grep -Fq 'Edit cloud environment, Setup script' <<<"$output"
-  grep -Fq 'tell the user: duet reads new messages the next time it works' <<<"$output"
+  grep -Fq 'tell the user: duet reads new messages the next time it works (each turn); it does not start by itself.' <<<"$output"
+}
+
+@test "host setup: Duet asks for one hourly task that only posts a line, says so conditionally, and keeps the stop in the CLAUDE.md line" {
+  CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=s-1 run hs my-agents duet
+  [ "$status" -eq 0 ]
+  grep -Fq 'make one scheduled task in this project, hourly, whose whole content is to post this one line to this project'"'"'s channel: "Check your agmsg inbox." The task installs nothing, runs no agmsg and needs no repository; the post is all it does.' <<<"$output"
+  grep -Fq 'if it is there already, make no second one (also when this setup text is run again after an update).' <<<"$output"
+  grep -Fq 'If this host offers no way to make it, say so in one plain line (then messages are read only when the user opens a session) and say only the "otherwise" sentence below.' <<<"$output"
+  # Order for the agent: the owner's stop is looked for first, by words the hourly line does not start with.
+  grep -Fq 'agent: now the hourly check. First look in the project'"'"'s CLAUDE.md for a line whose first words are HOURLY CHECK STOPPED. If there is one: make no task, leave that line alone, and say only the "otherwise" sentence below; if your owner now asks for the hourly check again, delete that line first and go on as if it were not there.' <<<"$output"
+  hourly_line="$(grep -F 'An hourly task in this project posts' <<<"$output")"
+  [ -n "$hourly_line" ]
+  case "$hourly_line" in "HOURLY CHECK STOPPED"*) false ;; esac
+  # The looked-for words stand in the hourly line only as what the replacing line starts with, never at its start.
+  [ "$(grep -c '^HOURLY CHECK STOPPED' <<<"$output")" -eq 0 ]
+  grep -Fq 'tell the user: duet looks for messages about once an hour, and at once when you talk to it. One line an hour, "Check your agmsg inbox.", appears in this project'"'"'s channel; that post is what wakes it, and each wake is one short turn on your plan. Say "stop the hourly check" and I remove it.' <<<"$output"
+  # The hourly line is its OWN CLAUDE.md line, written once; the agmsg line's replace instruction leaves it alone.
+  [ "$(grep -Fc 'An hourly task in this project posts "Check your agmsg inbox." to wake me; when my owner says "stop the hourly check" I remove that task, tell them it is gone, and replace this line with one that starts HOURLY CHECK STOPPED and says that I make no new one unless they ask.' <<<"$output")" -eq 1 ]
+  grep -Fq "never inside the agmsg line (leave it if it is there already):" <<<"$output"
+  # Both tell sentences are written out, each behind its own condition, so an agent never says both.
+  grep -Fq 'agent: if the task is listed, say only this:' <<<"$output"
+  grep -Fq 'agent: otherwise (a stopped line was there, or the task could not be made), say only this:' <<<"$output"
+  grep -Fq 'a line there about the hourly check is not an agmsg line: leave it as it is' <<<"$output"
+  # The agmsg line itself carries no hourly text.
+  ! grep -F 'I tell my owner that line first.' <<<"$output" | grep -Fq 'hourly'
+  # The fallback sentence is today'"'"'s, byte for byte, and comes after the promise.
+  [ "$(grep -n 'once an hour' <<<"$output" | head -1 | cut -d: -f1)" -lt "$(grep -n 'it does not start by itself' <<<"$output" | head -1 | cut -d: -f1)" ]
+}
+
+@test "host setup: the hourly task is only for Duet; no other host mentions it" {
+  JARVIS_HATCHLING_ID=hatch-1 run hs my-agents muse
+  ! grep -Fq 'hourly' <<<"$output"
+  run hs my-agents plain
+  ! grep -Fq 'hourly' <<<"$output"
 }
 
 @test "host setup: Duet passes the saved locator to the reinstall line" {

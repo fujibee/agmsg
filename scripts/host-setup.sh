@@ -96,7 +96,7 @@ case "$host" in
     setup="$(agmsg_duet_setup_path)"
     if agmsg_duet_write_setup "$SKILL_DIR" "$VERSION"; then done_ "setup script at $setup installs agmsg $(agmsg_duet_setup_version "$setup")"
     else fail_ "the setup script could not be written to $setup (is /mnt/project-files mounted?); after a rebuild this agent cannot bring agmsg back by itself until it is"; fi
-    echo "agent: write this line into the project's CLAUDE.md even when the owner is in this session, replacing an earlier agmsg line if there is one:"
+    echo "agent: write this line into the project's CLAUDE.md even when the owner is in this session, replacing an earlier agmsg line if there is one (a line there about the hourly check is not an agmsg line: leave it as it is):"
     # The session variable stays literal in the written line (the agent's shell expands it each
     # turn); it is passed as text so it is not read here.
     # After a rebuild /root is empty: the line first brings agmsg back from the mount (the
@@ -106,6 +106,12 @@ case "$host" in
       "$persist_line" "$S/agmsg" "$setup" "$S/agmsg" "$S/actas-claim.sh" "$MEMBER" '$''{CLAUDE_CODE_SESSION_ID}' "$S/inbox.sh" "$TEAM" "$MEMBER" | block
     echo "agent: show the user this, in one line plus the script in a code block: After a rebuild this agent reinstalls agmsg by itself at its next turn, without asking you. Saving the script below (from $setup) as agmsg-setup.sh and choosing it in the environment settings (Edit cloud environment, Setup script) makes it ready before the first turn."
     if [ -f "$setup" ]; then block < "$setup"; fi
+    echo "agent: now the hourly check. First look in the project's CLAUDE.md for a line whose first words are HOURLY CHECK STOPPED. If there is one: make no task, leave that line alone, and say only the \"otherwise\" sentence below; if your owner now asks for the hourly check again, delete that line first and go on as if it were not there. If there is none, make one scheduled task in this project, hourly, whose whole content is to post this one line to this project's channel: \"Check your agmsg inbox.\" The task installs nothing, runs no agmsg and needs no repository; the post is all it does. Check that it is listed; if it is there already, make no second one (also when this setup text is run again after an update). If this host offers no way to make it, say so in one plain line (then messages are read only when the user opens a session) and say only the \"otherwise\" sentence below."
+    echo "agent: when the task is listed, write this as its own second line in the project's CLAUDE.md, never inside the agmsg line (leave it if it is there already):"
+    printf '%s\n' 'An hourly task in this project posts "Check your agmsg inbox." to wake me; when my owner says "stop the hourly check" I remove that task, tell them it is gone, and replace this line with one that starts HOURLY CHECK STOPPED and says that I make no new one unless they ask.' | block
+    echo "agent: if the task is listed, say only this:"
+    echo "tell the user: $MEMBER looks for messages about once an hour, and at once when you talk to it. One line an hour, \"Check your agmsg inbox.\", appears in this project's channel; that post is what wakes it, and each wake is one short turn on your plan. Say \"stop the hourly check\" and I remove it."
+    echo "agent: otherwise (a stopped line was there, or the task could not be made), say only this:"
     echo "tell the user: $MEMBER reads new messages the next time it works (each turn); it does not start by itself."
     ;;
 
