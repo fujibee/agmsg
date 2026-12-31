@@ -402,5 +402,3 @@ _saved_form_of() {   # <own|default|unrecorded> <word>: the request saved while 
 # exactly as printed (only the placeholder replaced).
 
 printed_pull_line() { printf '%s\n' "$1" | grep -F -- "remote.sh' pull " | head -1; }
-
-
