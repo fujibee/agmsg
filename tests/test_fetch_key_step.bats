@@ -2,6 +2,73 @@
 
 load test_helper
 
+@test "key-wait status uses two tab bytes for every route and approval command" {
+  local route kind cfg="$TEST_SKILL_DIR/teams/tabs/config.json"
+  mkdir -p "$(dirname "$cfg")"
+  for route in approval checking own; do
+    for kind in own unrecorded; do
+      jq -nc --arg kind "$kind" '{remote_binding:{endpoint:"https://self.example.test",team_mode:(if $kind=="own" then "own" else null end)}}' > "$cfg"
+      run bash -c '. "$1/remote.sh"; _remote_key_wait_say_status tabs "$2" "$3" stopped' _ "$SCRIPTS" "$cfg" "$route"
+      [ "$status" -eq 0 ] || return 1
+      grep -Fq $'\t\tkey: ' <<< "$output" || return 1
+      refute grep -Fq '\t\tkey:' <<< "$output"
+      if [ "$route" = approval ]; then
+        grep -Fq $'\t\trun: bash ' <<< "$output" || return 1
+        refute grep -Fq '\t\trun:' <<< "$output"
+      fi
+    done
+  done
+}
+
+@test "key-wait status uses tab bytes on the encryption line too" {
+  local cfg="$TEST_SKILL_DIR/teams/tabs/config.json"
+  mkdir -p "$(dirname "$cfg")" "$TEST_SKILL_DIR/run"
+  jq -nc '{name:"tabs",team_id:"018f3f7e-2222-7000-8000-000000000002",remote_binding:{endpoint:"https://self.example.test",connected_at:"2026-12-29T00:00:00Z",disconnected_at:null,cipher_profile:"age-v1"}}' > "$cfg"
+  printf '%s\n' '{"type":"sync_refusal","status":null,"code":"key-approval-required","key_route":"approval","at":"2026-12-29T09:00:00Z"}' > "$TEST_SKILL_DIR/run/remote-sync.tabs.refusal.json"
+  run bash "$SCRIPTS/remote.sh" status tabs
+  [ "$status" -eq 0 ]
+  grep -Fq $'\t\tencryption: age-v1, but this computer may not hold the newest key' <<< "$output"
+  refute grep -Fq '\t\tencryption:' <<< "$output"
+}
+
+@test "checking status on a server without a device credential names the conditional handoff only" {
+  local cfg="$TEST_SKILL_DIR/teams/tabs/config.json" refusal="$TEST_SKILL_DIR/run/remote-sync.tabs.refusal.json"
+  mkdir -p "$(dirname "$cfg")" "$TEST_SKILL_DIR/run"
+  jq -nc '{name:"tabs",team_id:"018f3f7e-2222-7000-8000-000000000002",remote_binding:{endpoint:"https://self.example.test",connected_at:"2026-12-29T00:00:00Z",disconnected_at:null,cipher_profile:"age-v1"}}' > "$cfg"
+  printf '%s\n' '{"type":"sync_refusal","status":null,"code":"key-import-required","key_route":"checking","at":"2026-12-29T09:00:00Z"}' > "$refusal"
+  local before
+  before="$(cat "$refusal")"
+  run bash "$SCRIPTS/remote.sh" status tabs
+  [ "$status" -eq 0 ]
+  grep -Fq 'If this team keeps its own key (it was connected with --e2ee), the new one comes by hand.' <<< "$output"
+  grep -Fq "handoff 'tabs' --out <file>" <<< "$output"
+  grep -Fq "unlock 'tabs' --bundle <file> --confirm-digest <sha256>" <<< "$output"
+  refute grep -Fq 'could not check with the server' <<< "$output"
+  refute grep -Fq 'escrow-install' <<< "$output"
+  [ "$(cat "$refusal")" = "$before" ]
+  run bash "$SCRIPTS/remote.sh" status tabs --json
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.key_status.state' <<< "$output")" = checking ]
+}
+
+@test "checking status keeps the existing line with a credential or an agmsg cloud origin" {
+  local cfg="$TEST_SKILL_DIR/teams/tabs/config.json" endpoint present
+  mkdir -p "$(dirname "$cfg")" "$BATS_TEST_TMPDIR/cloud"
+  export AGMSG_CLOUD_HOME="$BATS_TEST_TMPDIR/cloud"
+  for endpoint in https://self.example.test https://api.agmsg.cloud https://custom-cloud.example.test; do
+    present=1
+    case "$endpoint" in
+      https://self.example.test) present=0 ;;
+      https://custom-cloud.example.test) printf '%s\n' '{"origin":"https://custom-cloud.example.test"}' > "$AGMSG_CLOUD_HOME/credentials.json" ;;
+    esac
+    jq -nc --arg endpoint "$endpoint" '{remote_binding:{endpoint:$endpoint}}' > "$cfg"
+    run bash -c '. "$1/remote.sh"; DEVICE_PRESENT="$4"; _remote_has_device() { return "$DEVICE_PRESENT"; }; _remote_key_wait_say_status tabs "$2" checking stopped' _ "$SCRIPTS" "$cfg" ignored "$present"
+    [ "$status" -eq 0 ] || return 1
+    grep -Fq 'could not check with the server for a newer key; run the same command again later.' <<< "$output" || return 1
+    refute grep -Fq 'handoff' <<< "$output"
+  done
+}
+
 # agmsg_fetch_round with a fake remote.sh: what it asks of the commands, in what order, and what the
 # person is told. The real engine status that starts the key step (18) is the engine's own, stated in
 # remote-sync.mjs; here only the caller's side is exercised.
