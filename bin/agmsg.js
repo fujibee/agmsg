@@ -122,6 +122,31 @@ function checkInstall(dir, label) {
 // replaced without being asked for by name.
 // Only a confirmed absence counts: an unreadable skills directory, or a
 // default entry that is a dangling link, is 'present' (usage, nothing run).
+// What a full uninstall leaves on purpose: the directory itself, holding only
+// the install-operation lock databases (.install-op/lock.db, and an old-layout
+// run/install-op.lock.db), which uninstall.sh never deletes because a waiter
+// may still hold one open. That is not an install, so a bare `npx agmsg`
+// installs again. Anything else in the directory, a link, or a directory that
+// cannot be read still counts as an install.
+function uninstallLeftover(dir) {
+  try {
+    // A real directory (not a link) holding only the named lock files
+    // (the database and its -journal / -wal / -shm companions).
+    const onlyLocks = (d, lockName) => fs.lstatSync(d).isDirectory() &&
+      fs.readdirSync(d).every((n) => ['', '-journal', '-wal', '-shm'].some((s) => n === lockName + s) &&
+        fs.lstatSync(path.join(d, n)).isFile());
+    if (!fs.lstatSync(dir).isDirectory()) return false;
+    for (const n of fs.readdirSync(dir)) {
+      if (n === '.install-op' && onlyLocks(path.join(dir, n), 'lock.db')) continue;
+      if (n === 'run' && onlyLocks(path.join(dir, n), 'install-op.lock.db')) continue;
+      return false;
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 function installState(env, skillsDirForTest) {
   if (env.AGMSG_CMD !== undefined && env.AGMSG_CMD !== '') return 'present';
   const root = skillsDirForTest || skillsRoot();
@@ -131,7 +156,7 @@ function installState(env, skillsDirForTest) {
   } catch (e) {
     return e && e.code === 'ENOENT' ? 'none' : 'present';
   }
-  if (names.includes('agmsg')) return 'present';
+  if (names.includes('agmsg') && !uninstallLeftover(path.join(root, 'agmsg'))) return 'present';
   const named = names.some((n) =>
     exists(path.join(root, n, 'scripts', 'agmsg')) || exists(path.join(root, n, 'scripts', 'send.sh')));
   return named ? 'present' : 'none';
