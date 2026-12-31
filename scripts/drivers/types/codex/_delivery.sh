@@ -170,6 +170,14 @@ agmsg_codex_report_missing_bridge() {
     return 0
   fi
 
+  # Under agmsgd there is no bridge to start: the seat is recorded by actas in
+  # the Codex session that is this role (delivery.sh sets the flag in status).
+  if [ "${AGMSG_STATUS_ON_AGMSGD:-}" = 1 ]; then
+    echo "Codex: $team/$name has no session recorded, so agmsgd cannot reach it yet"
+    echo "  In the Codex session that is $name, run: \$${SKILL_DIR##*/} actas $name"
+    return 0
+  fi
+
   agmsg_codex_probe_loaded_count "$project"
 
   case "${_AGMSG_CODEX_LOADED_COUNT:-}" in

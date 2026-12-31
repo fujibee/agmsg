@@ -428,7 +428,8 @@ test('installer restart guidance tells users to resume, refresh their destinatio
   assert.match(output, /\/tmp\/isolated-install\/scripts\/agmsg daemon status/);
   assert.match(output, /does not register agmsgd to start at login/);
   assert.equal((source.match(/^  agmsg_install_restart_guidance$/gm) ?? []).length, 1);
-  assert.equal((source.match(/^agmsg_install_restart_guidance$/gm) ?? []).length, 1);
+  // The fresh path gives it only over an existing install.
+  assert.equal((source.match(/^\[ "\$AGMSG_INSTALL_OVER_EXISTING" != true \] \|\| agmsg_install_restart_guidance$/gm) ?? []).length, 1);
 });
 
 test('installer points at agmsgd only while it is off, and never turns it on', t => {

@@ -5479,3 +5479,18 @@ EOF
   grep -Fq "no sync engine was running before this update" <<<"$output"
   [ ! -s "$BATS_TEST_TMPDIR/calls" ]
 }
+
+# A fresh install has no agent running on an old skill, so the advice to close
+# and reopen agents and refresh their destination with actas is only for an
+# install over an existing one.
+@test "install: the restart advice is printed over an existing install, not on a fresh one" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq "Next steps:" <<<"$output"
+  refute grep -Fq "close and reopen each running agent" <<<"$output"
+  refute grep -Fq "actas <existing-agent-name>" <<<"$output"
+
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq "close and reopen each running agent" <<<"$output"
+}
