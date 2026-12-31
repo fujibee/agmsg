@@ -6,13 +6,13 @@
 // (the host name does not resolve).
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import zlib from "node:zlib";
 
@@ -308,3 +308,96 @@ for (const [label, userinfo] of [["password", "user:%ZZ@"], ["user name", "%ZZ:p
     });
   }
 }
+
+// Node 22.24 and 24.24 reset a freshly assigned socket as "reused, with unread data" when the target's
+// first TLS bytes are already waiting and the socket is not still connecting. The pause below stops the
+// child's event loop, so those bytes wait in the OS buffer: once right after tls.connect returns, once
+// right after the request is handed its socket and before Node's next tick.
+const STALL_PRELOAD = `
+import http from "node:http";
+import tls from "node:tls";
+const at = process.env.STALL_AT;
+const stall = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+if (at === "connect") {
+  const connect = tls.connect;
+  tls.connect = function (...args) { const socket = connect.apply(this, args); stall(); return socket; };
+}
+if (at === "handover") {
+  const onSocket = http.ClientRequest.prototype.onSocket;
+  http.ClientRequest.prototype.onSocket = function (...args) { const result = onSocket.apply(this, args); stall(); return result; };
+}
+`;
+
+for (const at of ["connect", "handover"]) {
+  test(`a pause of the process ${at === "connect" ? "right after the TLS handshake starts" : "right after the request is handed its socket"} does not reset the request`, async (t) => {
+    const { env, seen, url } = await fixture(t);
+    const directory = mkdtempSync(path.join(tmpdir(), "agmsg-proxy-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const preload = path.join(directory, "stall.mjs");
+    writeFileSync(preload, STALL_PRELOAD);
+    const result = await runChild(url, { ...env, NODE_OPTIONS: `--import=${pathToFileURL(preload)}`, STALL_AT: at });
+    assert.deepEqual(result, { status: 200, body: '{"ok":true}' });
+    assert.equal(seen.length, 1);
+  });
+}
+
+// A target that takes the connection and never answers the TLS handshake, behind a real CONNECT proxy.
+async function silentTarget(t) {
+  const sockets = [];
+  const closed = [];
+  const hello = Promise.withResolvers();
+  const target = net.createServer((socket) => {
+    sockets.push(socket);
+    closed.push(new Promise((resolve) => socket.once("close", resolve)));
+    socket.once("data", () => hello.resolve());
+    socket.on("error", () => {});
+  });
+  const targetPort = await listen(target);
+  const { proxy } = connectProxy(targetPort);
+  const proxyPort = await listen(proxy);
+  t.after(() => { for (const socket of sockets) socket.destroy(); target.close(); proxy.closeAllConnections(); proxy.close(); });
+  const oneSecond = (promise) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve("still open"), 1000))]);
+  return { env: { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` }, url: `https://${HOST}:${targetPort}/`, hello: hello.promise, closed: () => oneSecond(Promise.all(closed)) };
+}
+
+test("a TLS handshake that never ends is cut by the request's time limit and its socket is closed", async (t) => {
+  const { requestIdentity } = await import("../scripts/internal/remote-sync.mjs");
+  const silent = await silentTarget(t);
+  const started = Date.now();
+  await assert.rejects(withEnv(silent.env, () => requestIdentity(silent.url, { signal: AbortSignal.timeout(400) })),
+    (error) => error.name === "TimeoutError");
+  assert.ok(Date.now() - started < 3000);
+  await silent.hello;
+  assert.notEqual(await silent.closed(), "still open", "the connection to the target was closed");
+});
+
+test("an abort during the TLS handshake ends the request at once and closes its socket", async (t) => {
+  const { requestIdentity } = await import("../scripts/internal/remote-sync.mjs");
+  const silent = await silentTarget(t);
+  const controller = new AbortController();
+  const outcome = withEnv(silent.env, () => requestIdentity(silent.url, { signal: controller.signal }));
+  await silent.hello;
+  controller.abort();
+  await assert.rejects(outcome, (error) => error.name === "AbortError");
+  assert.notEqual(await silent.closed(), "still open", "the connection to the target was closed");
+});
+
+test("a failed handshake reaches the caller with its own code, and names the TLS stage", async (t) => {
+  const { requestIdentity } = await import("../scripts/internal/remote-sync.mjs");
+  const directory = mkdtempSync(path.join(tmpdir(), "agmsg-proxy-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { key, cert } = makeCertificate(directory);
+  const target = https.createServer({ key, cert }, (_req, res) => { res.end("{}"); });
+  const targetPort = await listen(target);
+  const { proxy } = connectProxy(targetPort);
+  const proxyPort = await listen(proxy);
+  t.after(() => { target.closeAllConnections(); target.close(); proxy.closeAllConnections(); proxy.close(); });
+  // This process does not trust the fixture's certificate (the children get it through NODE_EXTRA_CA_CERTS).
+  await assert.rejects(withEnv({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` },
+    () => requestIdentity(`https://${HOST}:${targetPort}/`)), (error) => {
+    assert.equal(error.cause?.code, "DEPTH_ZERO_SELF_SIGNED_CERT");
+    assert.equal(error.stage, "TLS");
+    assert.equal(error.sentBeforeFailure, false);
+    return true;
+  });
+});
