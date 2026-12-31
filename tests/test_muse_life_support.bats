@@ -329,20 +329,15 @@ tick() { bash "$AGMSG_MUSE_HOOKS_DIR/scripts/agmsg-inbox.sh"; }
 # database"); an ordinary open rolls it back. The Muse VM had one of these: the hook of rc.24 read the intent
 # with -readonly, took the failed read for "off" and never started agmsgd, every tick, without a word.
 make_hot_journal() {
-  printf '%s\n' \
-    'import os, signal, sqlite3, sys' \
-    'c = sqlite3.connect(sys.argv[1], isolation_level=None)' \
-    'c.execute("create table if not exists zz_filler(id integer primary key, v blob)")' \
-    'c.execute("begin")' \
-    'for i in range(300): c.execute("insert into zz_filler(v) values (randomblob(1000))")' \
-    'c.execute("commit")' \
-    'c.execute("pragma cache_size=3")' \
-    'c.execute("begin immediate")' \
-    'for i in range(1, 301): c.execute("update zz_filler set v=randomblob(1000) where id=?", (i,))' \
-    'os.kill(os.getpid(), signal.SIGKILL)' > "$BATS_TEST_TMPDIR/hot.py"
-  run python3 "$BATS_TEST_TMPDIR/hot.py" "$TEST_SKILL_DIR/run/install.db"
+  local db="$TEST_SKILL_DIR/run/install.db"
+  sqlite3 "$db" "CREATE TABLE zz_filler(id INTEGER PRIMARY KEY, v BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO zz_filler(v) SELECT randomblob(1000) FROM n;"
+  # The same sqlite3 the hook uses starts a transaction with a tiny page cache, so that it spills into the
+  # database file and the journal, and kills itself (.shell runs a child of it: $PPID is the sqlite3 process).
+  # synchronous=off makes the journal header valid at once: without it a journal not yet synced can be
+  # read as "not hot" by some builds (Apple's 3.51 read it so), and the fixture would not be a fault.
+  run bash -c "printf '%s\n' 'pragma synchronous=off;' 'pragma cache_size=3;' 'begin immediate;' 'update zz_filler set v=randomblob(1000);' '.shell kill -9 \$PPID' | sqlite3 '$db'"
   [ "$status" -eq 137 ]
-  [ -s "$TEST_SKILL_DIR/run/install.db-journal" ]
+  [ -s "$db-journal" ]
 }
 
 @test "life support: a tick over a hot journal on install.db rolls it back, reads that agmsgd is on and starts it" {
