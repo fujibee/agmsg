@@ -2,8 +2,8 @@
 // shell reports (`agmsg daemon status`, the doctor): `state=<state>` first,
 // then one `<seat>\t<thread>\t<reason>` line per seat. The daemon keeps this in
 // memory only and is asked over its control socket, one request per call.
-//   state: ok | not_polled_yet | daemon_not_running | no_answer
-import { readOwnerAndIntentReadOnly, readSeatsFromDaemon } from "./status.mjs";
+//   state: ok | not_polled_yet | daemon_not_running | liveness_unconfirmed | no_answer
+import { observeDaemonAndSeats, readOwnerAndIntentReadOnly } from "./status.mjs";
 
 const installRoot = process.argv[2];
 if (!installRoot) {
@@ -12,8 +12,8 @@ if (!installRoot) {
 }
 let seats;
 try {
-  const { owner, alive } = readOwnerAndIntentReadOnly(installRoot);
-  seats = await readSeatsFromDaemon(owner, alive);
+  const record = readOwnerAndIntentReadOnly(installRoot, { checkProcess: false });
+  ({ seats } = await observeDaemonAndSeats(installRoot, record));
 } catch (error) {
   process.stdout.write("state=unreadable\n");
   process.stderr.write(`seat-query: ${error.message}\n`);
