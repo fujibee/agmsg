@@ -1520,20 +1520,27 @@ _remote_key_wait_fetch_denied() {
 _remote_key_wait_say_status() { # <team> <config> <route> <engine-state>
   local team="$1" cfg="$2" key_wait_route="$3" engine_state="$4"
   if [ "$key_wait_route" = approval ]; then
-    echo "\t\tkey: this computer needs the newer key of this team and has to be approved once more to get it. Messages sent since the key was changed cannot be read here until then; messages you send are kept and go out after that."
-    echo "\t\trun: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")"
+    printf '\t\t%s\n' "key: this computer needs the newer key of this team and has to be approved once more to get it. Messages sent since the key was changed cannot be read here until then; messages you send are kept and go out after that."
+    printf '\t\t%s\n' "run: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")"
   elif [ "$key_wait_route" = checking ]; then
+    local endpoint
+    endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+    if ! _remote_is_agmsg_cloud "$endpoint" && ! _remote_has_device "$endpoint"; then
+      printf '\t\t%s\n' "key: If this team keeps its own key (it was connected with --e2ee), the new one comes by hand."
+      _remote_own_key_route "$team" "$endpoint" handoff-only
+      return 0
+    fi
     local checking_retry="run the same command again later"
     if [ "$engine_state" = running ] || { [ "$engine_state" = agmsgd ] &&
         [ "$(_remote_json_field "$(_remote_agmsgd_view "$team" json)" '$.engine_state')" = running ]; }; then
       checking_retry="it will be tried again"
     fi
-    echo "\t\tkey: could not check with the server for a newer key; $checking_retry. Messages you send are kept and go out later."
+    printf '\t\t%s\n' "key: could not check with the server for a newer key; $checking_retry. Messages you send are kept and go out later."
   elif [ "$key_wait_route" = own ]; then
     if [ "$(_remote_team_mode_of "$cfg")" = own ]; then
-      echo "\t\tkey: this team keeps its own key, so the newer key has to come from a computer that has it."
+      printf '\t\t%s\n' "key: this team keeps its own key, so the newer key has to come from a computer that has it."
     else
-      echo "\t\tkey: If this team keeps its own key (it was connected with --e2ee), the new one comes by hand."
+      printf '\t\t%s\n' "key: If this team keeps its own key (it was connected with --e2ee), the new one comes by hand."
     fi
     _remote_own_key_route "$team" "$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
   fi
@@ -1893,7 +1900,7 @@ _remote_is_agmsg_cloud() {
   [ -n "$origin" ] && [ -f "$cred" ] && grep -qF -e "\"$origin\"" -e "\"$origin/" "$cred" 2>/dev/null
 }
 
-# _remote_own_key_route <team> <endpoint>: what to run when the server keeps no copy of
+# _remote_own_key_route <team> <endpoint> [handoff-only]: what to run when the server keeps no copy of
 # the team key. A team connected with --e2ee holds its own key, so it reaches another
 # computer only from one that has it: on agmsg cloud through its CLI (sync here,
 # approve on the key holder after the eight digits match), elsewhere by a handoff file.
@@ -1909,7 +1916,9 @@ _remote_own_key_route() {
     echo "agmsg: then copy the file here over a channel you trust, and run, with the Snapshot SHA-256 it printed there:" >&2
     echo "agmsg:   bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") unlock $(agmsg_shq "$team") --bundle <file> --confirm-digest <sha256>" >&2
   fi
-  echo "agmsg: if the team was just created on another computer, its key may not have reached the server yet; try again in a minute: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+  if [ "${3:-}" != handoff-only ]; then
+    echo "agmsg: if the team was just created on another computer, its key may not have reached the server yet; try again in a minute: bash $(agmsg_shq "$SKILL_DIR/scripts/remote.sh") escrow-install $(agmsg_shq "$team")" >&2
+  fi
 }
 
 # _remote_escrow_install_bundle <team> <origin> <address> <remote-team-id>
@@ -6272,7 +6281,7 @@ EOF
   fi
   if [ "$binding_cipher" = "age-v1" ]; then
     if [ -n "$key_wait_route" ]; then
-      echo "\t\tencryption: age-v1, but this computer may not hold the newest key"
+      printf '\t\t%s\n' "encryption: age-v1, but this computer may not hold the newest key"
     elif [ -n "$key_id" ] && [ "$key_id" != "null" ]; then
       # A key on disk is not a readable team: until the engine has configured
       # this team's sealed sync, it reads nothing.
