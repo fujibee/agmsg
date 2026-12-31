@@ -152,6 +152,91 @@ _uninstall_checked_rm() {
   _uninstall_operation_require
 }
 
+# Prints the projects registered for one agent type in one team config, one per
+# line. Reads both registration shapes: the '$.registrations' array and the
+# older '$.type'/'$.project' fields straight on the agent (the same two-shape
+# handling agmsg_registered_type in resolve-project.sh uses).
+_uninstall_projects_of_type() {
+  local config="$1" type="$2"
+  sqlite3 -separator '	' :memory: \
+    ".param set :json '$(sed "s/'/''/g" "$config")'" \
+    ".param set :type '$(printf '%s' "$type" | sed "s/'/''/g")'" \
+    "WITH agent AS (
+       SELECT CASE
+         WHEN json_type(json_extract(value, '$.registrations')) = 'array' THEN json_extract(value, '$.registrations')
+         ELSE json_array(json_object('type', json_extract(value, '$.type'), 'project', json_extract(value, '$.project')))
+       END AS registrations
+       FROM json_each(json_extract(:json, '$.agents'))
+     )
+     SELECT DISTINCT json_extract(value, '$.project') FROM agent, json_each(agent.registrations)
+     WHERE json_extract(value, '$.type') = :type
+       AND json_extract(value, '$.project') IS NOT NULL;" 2>/dev/null || true
+}
+
+# Takes this install's own entries out of a JSON hooks file (Claude Code's
+# settings files, Codex's .codex/hooks.json), under every event, not a fixed
+# list: delivery.sh writes SessionStart, SessionEnd, Stop, PostToolUse and
+# UserPromptSubmit today, and a fixed list here is how the first three were
+# left behind pointing at deleted scripts. An entry is this install's when one
+# of its hook commands contains the install's own path ($2, with its trailing
+# slash, so a sibling install whose name only starts the same way is not
+# matched); every other entry and every other key stays. An event left with no
+# entries is removed, and so is a "hooks" object left empty. A file left as
+# just {} is removed: it holds nothing, and agmsg created it when it was not
+# there before. Prints a line only for a file it changed.
+_uninstall_strip_hooks_json() {
+  local file="$1" own="$2"
+  [ -f "$file" ] || return 0
+  grep -qF "$own" "$file" 2>/dev/null || return 0
+  local own_sql json events event updated
+  own_sql=$(printf '%s' "$own" | sed "s/'/''/g")
+  json=$(sed "s/'/''/g" "$file")
+  # A file that cannot be read as JSON is left as it is, and said so: it names
+  # this install, so its hooks would otherwise stay without a word.
+  local unread="  ! could not read $file as JSON, so its agmsg hooks were left in it; remove the entries that name $own by hand"
+  events=$(sqlite3 :memory: "SELECT key FROM json_each(json_extract('$json', '\$.hooks'))
+    WHERE json_type(value) = 'array';" 2>/dev/null) || { echo "$unread" >&2; return 0; }
+  updated=$(cat "$file")
+  while IFS= read -r event; do
+    [ -n "$event" ] || continue
+    case "$event" in *[!A-Za-z0-9_]*) continue ;; esac
+    json=$(printf '%s' "$updated" | sed "s/'/''/g")
+    updated=$(sqlite3 :memory: "
+      WITH kept AS (
+        SELECT json_group_array(json(s.value)) AS arr, count(*) AS n
+        FROM json_each(json_extract('$json', '\$.hooks.$event')) AS s
+        WHERE NOT EXISTS (
+          SELECT 1 FROM json_each(json_extract(s.value, '\$.hooks')) AS h
+          WHERE instr(json_extract(h.value, '\$.command'), '$own_sql') > 0
+             OR instr(json_extract(h.value, '\$.commandWindows'), '$own_sql') > 0
+        )
+      )
+      SELECT CASE
+        WHEN n = json_array_length(json_extract('$json', '\$.hooks.$event')) THEN '$json'
+        WHEN n = 0 THEN json_remove('$json', '\$.hooks.$event')
+        ELSE json_set('$json', '\$.hooks.$event', json(arr))
+      END FROM kept;" 2>/dev/null) || { echo "$unread" >&2; return 0; }
+    [ -n "$updated" ] || { echo "$unread" >&2; return 0; }
+  done <<< "$events"
+  json=$(printf '%s' "$updated" | sed "s/'/''/g")
+  updated=$(sqlite3 :memory: "SELECT CASE
+      WHEN json_type(json_extract('$json', '\$.hooks')) = 'object'
+       AND (SELECT count(*) FROM json_each(json_extract('$json', '\$.hooks'))) = 0
+      THEN json_remove('$json', '\$.hooks') ELSE '$json' END;" 2>/dev/null) || { echo "$unread" >&2; return 0; }
+  [ -n "$updated" ] || { echo "$unread" >&2; return 0; }
+  [ "$updated" != "$(cat "$file")" ] || return 0
+  _uninstall_operation_require || return 1
+  if [ "$updated" = "{}" ]; then
+    _uninstall_checked_rm -f "$file" || return 1
+    echo "  - removed agmsg hooks from $file (nothing else was in it, so the file was removed)"
+  else
+    printf '%s\n' "$updated" > "$file"
+    _uninstall_operation_require || return 1
+    echo "  - removed agmsg hooks from $file"
+  fi
+  REMOVED=true
+}
+
 # Removes this install's own writable_roots from the selected Codex config,
 # matching the native path spelling used by installation on Windows. Each
 # argument after the config is a directory: an element that is that directory
@@ -319,58 +404,45 @@ _uninstall_one() {
           done
         fi
 
-        # Remove only THIS install's own hook entries from settings files
-        # (preserve other hooks, and another install's own -- review).
+        # Remove only THIS install's own hook entries from settings files,
+        # under every event (preserve other hooks, and another install's own).
         local settings_file
         for settings_file in "$project/.claude/settings.json" "$project/.claude/settings.local.json"; do
-          if [ -f "$settings_file" ] && grep -qF "$SKILL_DIR_SLASH" "$settings_file" 2>/dev/null; then
-            local SETTINGS_ESC UPDATED
-            SETTINGS_ESC=$(sed "s/'/''/g" "$settings_file")
-            UPDATED=$(sqlite3 :memory: "
-              WITH hook_types(ht) AS (VALUES ('Stop'), ('PostToolUse'))
-              SELECT COALESCE(
-                (SELECT result FROM (
-                  SELECT '$SETTINGS_ESC' AS result
-                ) WHERE NOT EXISTS (
-                  SELECT 1 FROM hook_types, json_each(json_extract('$SETTINGS_ESC', '\$.hooks.' || ht)) AS e,
-                    json_each(json_extract(e.value, '\$.hooks')) AS h
-                  WHERE instr(json_extract(h.value, '\$.command'), '$SKILL_DIR_SLASH') > 0
-                )),
-                (SELECT CASE
-                  WHEN (SELECT count(*) FROM json_each(json_extract(filtered, '\$.hooks'))
-                        WHERE json_array_length(value) > 0 OR json_type(value) != 'array') = 0
-                  THEN json_remove(filtered, '\$.hooks')
-                  ELSE filtered
-                END
-                FROM (
-                  SELECT json_set(json_set('$SETTINGS_ESC',
-                    '\$.hooks.Stop',
-                    COALESCE((SELECT json_group_array(json(e.value))
-                      FROM json_each(json_extract('$SETTINGS_ESC', '\$.hooks.Stop')) AS e
-                      WHERE NOT EXISTS (
-                        SELECT 1 FROM json_each(json_extract(e.value, '\$.hooks')) AS h
-                        WHERE instr(json_extract(h.value, '\$.command'), '$SKILL_DIR_SLASH') > 0
-                      )), json('[]'))),
-                    '\$.hooks.PostToolUse',
-                    COALESCE((SELECT json_group_array(json(e.value))
-                      FROM json_each(json_extract('$SETTINGS_ESC', '\$.hooks.PostToolUse')) AS e
-                      WHERE NOT EXISTS (
-                        SELECT 1 FROM json_each(json_extract(e.value, '\$.hooks')) AS h
-                        WHERE instr(json_extract(h.value, '\$.command'), '$SKILL_DIR_SLASH') > 0
-                      )), json('[]'))) AS filtered
-                ))
-              );
-            " 2>/dev/null) || true
-            if [ -n "$UPDATED" ] && [ "$UPDATED" != "$SETTINGS_ESC" ]; then
-              _uninstall_operation_require || return 1
-              echo "$UPDATED" > "$settings_file"
-              _uninstall_operation_require || return 1
-              echo "  - removed agmsg hook from $settings_file"
-              REMOVED=true
-            fi
-          fi
+          _uninstall_strip_hooks_json "$settings_file" "$SKILL_DIR_SLASH" || return 1
         done
       done <<< "$projects"
+
+      # --- Codex project hooks (.codex/hooks.json) ---
+      # delivery.sh writes the same JSON event hooks there as for Claude Code.
+      while IFS= read -r project; do
+        [ -n "$project" ] || continue
+        _uninstall_strip_hooks_json "$project/.codex/hooks.json" "$SKILL_DIR_SLASH" || return 1
+      done <<< "$(_uninstall_projects_of_type "$config" codex)"
+
+      # --- Rule files of Gemini, Antigravity, Cursor and OpenCode ---
+      # Each is a file delivery.sh writes whole and deletes whole (rulefile_apply
+      # and the per-type plugs start with rm -f), so it goes when it names this
+      # install's own path. Antigravity's monitor-mode file names no path, only
+      # its marker line; it goes when this install registered Antigravity there.
+      local rule_type rule_rel rule_file
+      for rule_type in gemini antigravity cursor opencode; do
+        case "$rule_type" in
+          gemini|antigravity) rule_rel=".agent/rules/agmsg.md" ;;
+          cursor) rule_rel=".cursor/rules/agmsg.mdc" ;;
+          opencode) rule_rel=".opencode/rules/agmsg.md" ;;
+        esac
+        while IFS= read -r project; do
+          [ -n "$project" ] || continue
+          rule_file="$project/$rule_rel"
+          [ -f "$rule_file" ] || continue
+          if grep -qF "$SKILL_DIR_SLASH" "$rule_file" 2>/dev/null ||
+             { [ "$rule_type" = antigravity ] && grep -q '^<!-- agmsg:antigravity:monitor -->$' "$rule_file" 2>/dev/null; }; then
+            _uninstall_checked_rm "$rule_file" || return 1
+            echo "  - removed agmsg rule file $rule_file"
+            REMOVED=true
+          fi
+        done <<< "$(_uninstall_projects_of_type "$config" "$rule_type")"
+      done
 
       # --- Copilot CLI project-scoped hook file cleanup ---
       # Same two-shape registrations handling as the claude-code query above.
