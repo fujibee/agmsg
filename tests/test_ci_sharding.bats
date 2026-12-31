@@ -416,26 +416,38 @@ union_of_shards() {
 # them along with every other shard rather than needing a second test).
 
 @test "shard totals stay balanced by real measured seconds, not count (#1243)" {
-  # Loose ratio bound (1.15x): measured against the real table this comes out
-  # within 1.001x at total=5 -- 1.15 is deliberately not tight to that number,
-  # so ordinary tree growth does not need this test touched, only a genuinely
-  # new imbalance would trip it (which is exactly what happened in practice:
-  # a shard exceeded the 30-minute cap under the design this replaces).
-  local total=5 i s mean sum=0
+  # Linux's largest measured file exceeds twenty minutes by itself. The
+  # existing LPT rule leaves it alone; the other nine share the remaining work.
+  local total=10 i s files sum=0 isolated=0 all="" expected actual
   local -a vals=()
   for ((i = 1; i <= total; i++)); do
-    s="$(shard_seconds "$i" "$total")"
-    vals+=("$s")
-    sum=$((sum + s))
+    files="$(cd "$REPO_ROOT" && bash "$SHARD" "$i" "$total")"
+    all="${all}${files}"$'\n'
+    s="$(printf '%s\n' "$files" | awk -F '\t' '
+      FNR == NR { if ($0 !~ /^#/ && NF == 2) { seconds[$1]=$2; total+=$2; n++ }; next }
+      { file=$0; sub(/^.*\//,"",file); sum += (file in seconds ? seconds[file] : int(total/n+0.5)) }
+      END { printf "%d", sum }' "$SECONDS_TABLE" -)"
+    if grep -qF test_remote_escrow.bats <<< "$files"; then
+      [ "$files" = tests/test_remote_escrow.bats ] || return 1
+      [ $((s + 30)) -lt 1800 ] || return 1
+      isolated=$((isolated + 1))
+    else
+      vals+=("$s")
+      sum=$((sum + s))
+    fi
   done
+  [ "$isolated" -eq 1 ] || return 1
+  [ "${#vals[@]}" -eq 9 ] || return 1
   for s in "${vals[@]}"; do
-    # ratio = s / (sum/total), compared as s*total vs sum*1.15 to stay in
-    # integer arithmetic (bash has no floating point).
-    if [ $((s * total * 100)) -gt $((sum * 115)) ]; then
-      echo "shard at ${s}s exceeds 1.15x the mean (sum=${sum}s over $total shards)" >&2
+    [ $((s + 30)) -lt 1200 ] || return 1
+    if [ $((s * 9 * 100)) -gt $((sum * 115)) ]; then
+      echo "shard at ${s}s exceeds 1.15x the other nine's mean" >&2
       return 1
     fi
   done
+  actual="$(printf '%s' "$all" | LC_ALL=C sort)"
+  expected="$(cd "$REPO_ROOT" && find tests -maxdepth 1 -name '*.bats' | LC_ALL=C sort)"
+  [ "$actual" = "$expected" ] || return 1
 }
 
 @test "a file missing from the seconds table is estimated at the average, not dropped (#1243)" {
