@@ -2,6 +2,33 @@
 
 load test_helper
 
+@test "inbox and send: a reached server waiting for a key shows its route, with cached mail and without" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'fetch\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  cat > "$SCRIPTS/remote.sh" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  fetch) echo 'agmsg: a newer team key is needed' >&2; exit 18 ;;
+  escrow-sync)
+    echo "agmsg: This computer has to be approved once more to get the newer key. Run: bash /safe/remote.sh escrow-install testteam" >&2
+    exit 16 ;;
+esac
+EOF
+  run bash "$SCRIPTS/send.sh" testteam alice bob 'waiting for a key'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"approved once more"*"escrow-install testteam"* ]] || return 1
+  [[ "$output" != *"could not reach the server"* ]] || return 1
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"approved once more"*"escrow-install testteam"*"showing messages already on this computer"* ]] || return 1
+  [[ "$output" == *"waiting for a key"* ]] || return 1
+  [[ "$output" != *"could not reach the server"* ]] || return 1
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"approved once more"*"escrow-install testteam"* ]] || return 1
+  [[ "$output" != *"could not reach the server"* ]] || return 1
+}
+
 setup() {
   setup_test_env
   # Pin bare instance-id keying (#93): no test here is about agent-pid

@@ -49,7 +49,7 @@ _agmsg_key_step_limit=25
 _agmsg_run_key_step() {
   local remote="$1" team="$2" limit="$3"
   bash -c '
-    bash "$1" escrow-sync "$2" --fetch 3>&- 4>&- & step=$!
+    AGMSG_FETCH_KEY_WAIT=1 bash "$1" escrow-sync "$2" --fetch 3>&- 4>&- & step=$!
     ( trap '"'"'kill "$nap" 2>/dev/null; exit 0'"'"' TERM; sleep "$3" 3>&- 4>&- & nap=$!; wait "$nap"; kill -KILL 0 ) 3>&- 4>&- & dog=$!
     wait "$step"; rc=$?
     kill "$dog" 2>/dev/null; wait "$dog" 2>/dev/null
@@ -151,7 +151,12 @@ agmsg_fetch_round() {
        [[ "$AGMSG_FETCH_REASON" =~ about\ ([0-9]+)\ to\ go ]] && AGMSG_FETCH_BEHIND="${BASH_REMATCH[1]}"
        AGMSG_FETCH_REASON="this computer first reads what it missed (about ${AGMSG_FETCH_BEHIND:-many} messages to go)" ;;
     14) AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
-    18) [ -z "$key_reason" ] || AGMSG_FETCH_REASON="a newer team key is needed and could not be fetched: $key_reason" ;;
+    18) if [ -n "$key_reason" ]; then
+          case "$key_rc" in
+            11|16) AGMSG_FETCH_REASON="$key_reason" ;;
+            *) AGMSG_FETCH_REASON="a newer team key is needed and could not be fetched: $key_reason" ;;
+          esac
+        fi ;;
     *) [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip failed (exit $rc)" ;;
   esac
   return "$rc"
