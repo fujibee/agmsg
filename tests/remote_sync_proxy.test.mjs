@@ -492,3 +492,127 @@ test("fifty requests through the proxy leave no socket or connection behind", as
   const open = async (server) => new Promise((resolve) => server.getConnections((_error, count) => resolve(count)));
   assert.equal(await open(target), 0, "no connection left open at the target");
 });
+
+// The body paths through the bridge: a large body both ways, a server that cuts the connection in the middle of a
+// response, and a caller that aborts in the middle of one. Each runs in a child (it trusts the fixture's certificate).
+const CHILD_BODIES = `
+import { requestIdentity } from ${JSON.stringify(module)};
+const mode = process.env.MODE;
+try {
+  if (mode === "echo") {
+    const response = await requestIdentity(process.env.FIXTURE_URL, { method: "POST", body: Buffer.alloc(2 * 1024 * 1024, 0x62), headers: { "Content-Type": "application/octet-stream" } });
+    console.log(JSON.stringify({ status: response.status, length: (await response.text()).length }));
+  } else {
+    const controller = new AbortController();
+    const response = await requestIdentity(process.env.FIXTURE_URL, { signal: controller.signal });
+    const pending = response.text();
+    if (mode === "abort") setTimeout(() => controller.abort(), 300);
+    console.log(JSON.stringify({ status: response.status, length: (await pending).length }));
+  }
+} catch (error) {
+  console.log(JSON.stringify({ error: error.name, code: error.code ?? error.cause?.code ?? null }));
+}
+`;
+
+async function bodyFixture(t, handler) {
+  const directory = mkdtempSync(path.join(tmpdir(), "agmsg-proxy-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { key, cert, certPath } = makeCertificate(directory);
+  const closed = Promise.withResolvers();
+  const target = https.createServer({ key, cert }, (req, res) => { res.on("close", () => closed.resolve()); handler(req, res); });
+  const targetPort = await listen(target);
+  const { proxy } = connectProxy(targetPort);
+  const proxyPort = await listen(proxy);
+  t.after(() => { target.closeAllConnections(); target.close(); proxy.closeAllConnections(); proxy.close(); });
+  const env = { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`, NODE_EXTRA_CA_CERTS: certPath };
+  return { env, url: `https://${HOST}:${targetPort}/`, closed: closed.promise };
+}
+
+test("a large body goes through the tunnel in both directions", async (t) => {
+  let received = 0;
+  const { env, url } = await bodyFixture(t, (req, res) => {
+    req.on("data", (chunk) => { received += chunk.length; });
+    req.on("end", () => res.end(Buffer.alloc(3 * 1024 * 1024, 0x61)));
+  });
+  const result = await runChild(url, { ...env, MODE: "echo" }, { script: CHILD_BODIES });
+  assert.deepEqual(result, { status: 200, length: 3 * 1024 * 1024 });
+  assert.equal(received, 2 * 1024 * 1024);
+});
+
+test("a server that cuts the connection in the middle of a response ends the read with an error", async (t) => {
+  const { env, url } = await bodyFixture(t, (_req, res) => {
+    res.writeHead(200, { "Content-Length": "1000000" });
+    res.write(Buffer.alloc(1000, 0x61));
+    setTimeout(() => res.socket.destroy(), 100);
+  });
+  const started = Date.now();
+  const result = await runChild(url, { ...env, MODE: "cut" }, { script: CHILD_BODIES });
+  assert.ok(result.error, `an error, got ${JSON.stringify(result)}`);
+  assert.ok(Date.now() - started < 4000);
+});
+
+test("a caller that aborts in the middle of a response ends the read at once and the connection is closed", async (t) => {
+  const { env, url, closed } = await bodyFixture(t, (_req, res) => {
+    res.writeHead(200);
+    const ticker = setInterval(() => res.write("x"), 50);
+    res.on("close", () => clearInterval(ticker));
+  });
+  const started = Date.now();
+  const result = await runChild(url, { ...env, MODE: "abort" }, { script: CHILD_BODIES });
+  assert.equal(result.error, "AbortError");
+  assert.ok(Date.now() - started < 4000);
+  await Promise.race([closed, new Promise((_, reject) => setTimeout(() => reject(new Error("the target's connection was not closed")), 3000))]);
+});
+
+// The end of a response when the reader is slower than the network: the target sends everything and closes
+// right away; the caller asks for the body only later. The whole body must arrive, byte for byte.
+const CHILD_SLOW_READER = `
+import { createHash } from "node:crypto";
+import { requestIdentity } from ${JSON.stringify(module)};
+try {
+  const response = await requestIdentity(process.env.FIXTURE_URL);
+  await new Promise((resolve) => setTimeout(resolve, Number(process.env.PAUSE_MS)));
+  const text = await response.text();
+  console.log(JSON.stringify({ status: response.status, length: text.length, sha: createHash("sha256").update(text).digest("hex") }));
+} catch (error) {
+  console.log(JSON.stringify({ error: error.name, code: error.code ?? error.cause?.code ?? null, message: error.message }));
+}
+`;
+
+for (const size of [1, 65535, 65536, 65537, 200000, 1024 * 1024, 5 * 1024 * 1024]) {
+  test(`a response of ${size} bytes sent and closed at once is read whole by a caller that is slow to read`, async (t) => {
+    const { createHash } = await import("node:crypto");
+    const body = Buffer.alloc(size);
+    for (let i = 0; i < size; i += 1) body[i] = 97 + (i % 26);
+    const sha = createHash("sha256").update(body.toString("latin1")).digest("hex");
+    const { env, url } = await bodyFixture(t, (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain", Connection: "close" });
+      res.end(body);
+    });
+    const result = await runChild(url, { ...env, PAUSE_MS: "400" }, { script: CHILD_SLOW_READER });
+    assert.deepEqual(result, { status: 200, length: size, sha });
+  });
+}
+
+// The writing side: a close while the caller is still sending ends the request with an error, once, and does not hang.
+const CHILD_BIG_UPLOAD = `
+import { requestIdentity } from ${JSON.stringify(module)};
+let errors = 0;
+try {
+  await requestIdentity(process.env.FIXTURE_URL, { method: "POST", body: Buffer.alloc(32 * 1024 * 1024, 0x62), headers: { "Content-Type": "application/octet-stream" } });
+  console.log(JSON.stringify({ errors }));
+} catch (error) {
+  errors += 1;
+  console.log(JSON.stringify({ errors, name: error.name }));
+}
+`;
+
+test("a server that closes while the caller is still sending ends the request with an error", async (t) => {
+  const { env, url } = await bodyFixture(t, (req, _res) => {
+    req.once("data", () => req.socket.destroy());
+  });
+  const started = Date.now();
+  const result = await runChild(url, env, { script: CHILD_BIG_UPLOAD });
+  assert.deepEqual(result, { errors: 1, name: "TypeError" });
+  assert.ok(Date.now() - started < 8000);
+});

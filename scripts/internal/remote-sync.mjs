@@ -2575,16 +2575,20 @@ function openTunnel(target, proxy, signal, callback) {
 // the first bytes of the target's handshake were enough. The TLS socket over a Duplex has Node's
 // JS stream wrapper as its handle, which has no descriptor to peek at, and is otherwise the same.
 function duplexAround(socket) {
+  let ended = false;
   const bridge = new Duplex({
     read() { socket.resume(); },
     write(chunk, _encoding, callback) { socket.write(chunk, callback); },
-    final(callback) { socket.end(callback); },
+    final(callback) { if (socket.destroyed) callback(); else socket.end(callback); },
     destroy(error, callback) { socket.destroy(); callback(error); },
   });
   socket.on("data", (chunk) => { if (!bridge.push(chunk)) socket.pause(); });
-  socket.on("end", () => bridge.push(null));
+  socket.on("end", () => { ended = true; bridge.push(null); });
   socket.on("error", (error) => bridge.destroy(error));
-  socket.on("close", () => bridge.destroy());
+  // A socket that ended cleanly closes at once, while the reader may not have taken what the bridge
+  // still holds: only a close without an end cuts the bridge; after an end it finishes by itself
+  // once its last chunk is read, as a net.Socket does.
+  socket.on("close", () => { if (!ended) bridge.destroy(); });
   return bridge;
 }
 
