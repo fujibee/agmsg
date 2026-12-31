@@ -255,6 +255,20 @@ recorded_uuid() {
   printf '%s\n' "$slot" | grep -qF "codex-record-session.sh <team> <name>"
 }
 
+# A first join with agmsgd on records the thread right away, as actas does,
+# so the new seat does not need a second actas before agmsgd can reach it.
+@test "codex template: a join with agmsgd on records the thread through codex-record-session.sh" {
+  local line
+  line="$(sed -n '/<!-- agmsg:slot delivery -->/,/<!-- \/agmsg:slot delivery -->/p' "$TYPES/codex/template.md" | grep -F -- '- `agmsgd=on`:')"
+  printf '%s\n' "$line" | grep -qF "scripts/drivers/types/codex/codex-record-session.sh <team> <name>"
+  # Recorded only once delivery agmsgd has succeeded.
+  printf '%s\n' "$line" | grep -qF "Only if it succeeds, and only on a human-initiated first join made in this thread that has just succeeded"
+  printf '%s\n' "$line" | grep -qF "the Codex desktop app's first join included"
+  # Never where it could take the destination from the thread that is the seat.
+  printf '%s\n' "$line" | grep -qF "Do not record on a rejoin of an existing seat, a join made by a script or another agent, or when only the delivery step runs again"
+  printf '%s\n' "$line" | grep -qF "An existing seat moves to this thread only through \`actas\`"
+}
+
 # Read back the recorded project for (team, agent).
 recorded_project() {
   # shellcheck disable=SC1090
