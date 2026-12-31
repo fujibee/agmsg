@@ -448,10 +448,22 @@ terminal_instance_for_ref() {   # <canonical-ref>
 # Run one herdr CLI call ABOUT <id>: a qualified id reaches its own instance
 # through HERDR_SOCKET_PATH; a bare id keeps the ambient one. The bare pane id
 # is what the CLI is given (via the caller's arguments), never the qualified one.
+#
+# Every argument this function passes to herdr is a literal (a poke/send body,
+# keys, a label) or an id — never a filesystem path. Under Git Bash on Windows,
+# MSYS rewrites any argument that looks like a POSIX path before the native
+# herdr.exe sees it, so a poke body starting with "/" (e.g. "/agmsg") arrives
+# at the pane as "C:/Program Files/Git/agmsg" instead of the literal text.
+# MSYS_NO_PATHCONV/MSYS2_ARG_CONV_EXCL disable that rewrite for these calls
+# only; herdr tab create/pane split still get it (their --cwd is a real path).
 _herdr_cli() {   # <id> <herdr args...>
   local id="$1"; shift
   local sock; sock="$(_herdr_sock_of "$id")"
-  if [ -n "$sock" ]; then HERDR_SOCKET_PATH="$sock" herdr "$@"; else herdr "$@"; fi
+  if [ -n "$sock" ]; then
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' HERDR_SOCKET_PATH="$sock" herdr "$@"
+  else
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' herdr "$@"
+  fi
 }
 
 _herdr_new_pane_id() {

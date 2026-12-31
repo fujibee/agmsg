@@ -105,6 +105,44 @@ FAKE
   grep -q 'sock=/run/other.sock | \[pane\] \[read\] \[w1:p7\]' "$ARGV_LOG"
 }
 
+@test "routing: _herdr_cli disables MSYS path conversion so a poke body starting with / reaches herdr literally" {
+  # #2286: under Git Bash on Windows, MSYS rewrites a bare-looking POSIX path
+  # argument (e.g. "/agmsg") into a Windows path before a native .exe sees it.
+  # _herdr_cli must set MSYS_NO_PATHCONV / MSYS2_ARG_CONV_EXCL on every call it
+  # makes, so the body text -- never a real path -- arrives unchanged. This
+  # fails on main: a stubbed herdr records argv as MSYS would rewrite it (bash
+  # on a non-Windows runner does not itself do the conversion, so the fake
+  # performs the documented rewrite only when the two variables are unset).
+  export FAKEBIN="$SKILL_DIR/fakebin"; mkdir -p "$FAKEBIN"
+  export ARGV_LOG="$SKILL_DIR/argv.log"; : > "$ARGV_LOG"
+  export PATH="$FAKEBIN:$PATH"
+  cat > "$FAKEBIN/herdr" <<'FAKE'
+#!/usr/bin/env bash
+{
+  printf 'no_pathconv=%s excl=%s |' "${MSYS_NO_PATHCONV:-<unset>}" "${MSYS2_ARG_CONV_EXCL:-<unset>}"
+  for a in "$@"; do
+    if [ "${MSYS_NO_PATHCONV:-}" = 1 ] && [ "${MSYS2_ARG_CONV_EXCL:-}" = '*' ]; then
+      printf ' [%s]' "$a"
+    else
+      case "$a" in /*) printf ' [C:/Program Files/Git%s]' "$a" ;; *) printf ' [%s]' "$a" ;; esac
+    fi
+  done
+  printf '\n'
+} >> "$ARGV_LOG"
+case "$1 $2" in
+  "pane get")   printf '{"result":{"pane":{"agent_status":"idle","label":"","terminal_title":"t","terminal_id":"term_X"}}}\n' ;;
+  "agent list") printf '{"id":"1","result":{"type":"list","agents":[]}}\n' ;;
+esac
+exit 0
+FAKE
+  chmod +x "$FAKEBIN/herdr"
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/terminal-registry.sh"; agmsg_terminal_load herdr
+  terminal_poke "w1:p7" "/agmsg" >/dev/null 2>&1 || true
+  grep -Fq 'no_pathconv=1 excl=* | [agent] [prompt] [w1:p7] [/agmsg]' "$ARGV_LOG"
+  refute grep -q 'Program Files' "$ARGV_LOG"
+}
+
 @test "routing: pane_process_observe on a qualified id reads its OWN socket even when the ambient socket points at another instance holding the same bare pane" {
   # Two instances, both with a w1:p7. The ambient environment names instance B;
   # the id names instance A. The op must answer with A's pids only -- reading B
