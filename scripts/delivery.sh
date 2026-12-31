@@ -1019,9 +1019,13 @@ do_status() {
   # global watcher state below.
   # Mode + per-type status detail come from the type's delivery plug
   # (agmsg_delivery_status); default is JSON event-hooks, rule-file types override.
+  # Set when this project receives through agmsgd, so the Monitor and Codex
+  # bridge advice below (which is about the other modes) is not given here.
+  local AGMSG_STATUS_ON_AGMSGD=""
   if [ -n "$TYPE" ] && [ -n "$PROJECT" ]; then
     agmsg_delivery_load_plug "$TYPE"
     if _status_project_on_agmsgd "$TYPE" "$PROJECT"; then
+      AGMSG_STATUS_ON_AGMSGD=1
       # The hooks file can still hold Monitor hooks from before the project
       # went to agmsgd; reporting them as the mode made a session start a Monitor.
       local hooks_out
@@ -1036,8 +1040,8 @@ do_status() {
       agmsg_delivery_status "$TYPE" "$PROJECT"
       [ -z "${STATUS_AGMSGD_NOTE:-}" ] || echo "note: $STATUS_AGMSGD_NOTE"
     fi
-    case "$TYPE" in
-      claude-code)
+    case "$TYPE:$AGMSG_STATUS_ON_AGMSGD" in
+      claude-code:)
         cat <<'EOF'
 note: status reports configured hooks only. For real-time delivery, Claude Code
 must also have a generic Monitor task running in the current session whose
