@@ -395,7 +395,7 @@ union_of_shards() {
   grep -q 'SHARD_TOTAL: ${{ matrix.total }}' "$wf"
 }
 
-@test "the Mac plan covers every file within twenty minutes including setup and the contract" {
+@test "the Mac plan covers every file within twenty-two minutes including setup and the contract" {
   local i seconds file actual="" expected
   SECONDS_TABLE="$REPO_ROOT/.github/scripts/bats-file-seconds-macos.tsv"
   assert_seconds_table_covers_files "$SECONDS_TABLE"
@@ -405,7 +405,8 @@ union_of_shards() {
     seconds="$(shard_seconds "$i" 14)"
     seconds=$((seconds + 30))
     if [ "$i" -eq 5 ]; then seconds=$((seconds + 102)); fi
-    [ "$seconds" -le 1200 ] || { echo "Mac shard $i planned at ${seconds}s" >&2; return 1; }
+    # Allow new files beyond today's 1199 s plan while retaining eight minutes under the 30-minute job cap.
+    [ "$seconds" -le 1320 ] || { echo "Mac shard $i planned at ${seconds}s" >&2; return 1; }
     while IFS= read -r file; do
       [ -n "$file" ] || continue
       actual="${actual}${file}"$'\n'
@@ -425,14 +426,14 @@ union_of_shards() {
     table="$BATS_TEST_TMPDIR/$table"
     printf 'present.bats\t1\nzero.bats\t0\n' > "$table"
     run assert_seconds_table_covers_files "$table"
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"Missing positive seconds row for missing.bats in $table"* ]]
-    [[ "$output" == *"Missing positive seconds row for zero.bats in $table"* ]]
-    [[ "$output" != *"for present.bats"* ]]
+    [ "$status" -eq 1 ] || return 1
+    [[ "$output" == *"Missing positive seconds row for missing.bats in $table"* ]] || return 1
+    [[ "$output" == *"Missing positive seconds row for zero.bats in $table"* ]] || return 1
+    [[ "$output" != *"for present.bats"* ]] || return 1
     printf 'missing.bats\t2\nzero.bats\t1\n' >> "$table"
     run assert_seconds_table_covers_files "$table"
-    [ "$status" -eq 0 ]
-    [ -z "$output" ]
+    [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
   done
 }
 
