@@ -9,8 +9,9 @@
 
 load test_helper
 
+# The fixture lives under bats' own per-test directory and is not deleted here.
 setup() {
-  export FAKE_HOME="$(mktemp -d)"
+  export FAKE_HOME="$BATS_TEST_TMPDIR/home"
   export REPO_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
   export SK="$FAKE_HOME/.agents/skills/agmsg"
   mkdir -p "$FAKE_HOME/.codex" "$FAKE_HOME/tmp"
@@ -18,11 +19,11 @@ setup() {
 }
 
 teardown() {
-  local rc=0
-  agmsg_guard_real_state_end || rc=1
-  [ -n "${FAKE_HOME:-}" ] && [ -d "$FAKE_HOME" ] && rm -rf "$FAKE_HOME"
-  return "$rc"
+  agmsg_guard_real_state_end
 }
+
+# Passes when the last `run` output contains $1 (fixed string).
+_out_has() { printf '%s\n' "$output" | grep -qF -- "$1"; }
 
 # Runs a command with only the fixture's own environment.
 _iso() {
@@ -33,7 +34,7 @@ _iso() {
 # One line per file under a project: checksum and path, so two snapshots are
 # equal only when the same files hold the same bytes.
 _snap() {
-  (cd "$1" && find . -type f -print | LC_ALL=C sort | while IFS= read -r f; do
+  (cd "$1" && find . -maxdepth 4 -type f -print | LC_ALL=C sort | while IFS= read -r f; do
     printf '%s %s\n' "$(cksum <"$f")" "$f"
   done)
 }
@@ -116,9 +117,9 @@ JSON
   [ "$(_json_norm "$claude_p/.claude/settings.local.json")" = "$(_json_norm "$FAKE_HOME/claude-proj.json")" ]
   [ "$(_json_norm "$codex_p/.codex/hooks.json")" = "$(_json_norm "$FAKE_HOME/codex-proj.json")" ]
   # The message names each file it changed, and only those.
-  [[ "$output" == *"removed agmsg hooks from $claude_p/.claude/settings.local.json"* ]]
-  [[ "$output" == *"removed agmsg hooks from $codex_p/.codex/hooks.json"* ]]
-  [[ "$output" != *"$claude_p/.claude/settings.json"* ]]
+  _out_has "removed agmsg hooks from $claude_p/.claude/settings.local.json"
+  _out_has "removed agmsg hooks from $codex_p/.codex/hooks.json"
+  refute _out_has "$claude_p/.claude/settings.json"
 }
 
 @test "uninstall: a second install's hooks in the same project stay" {
@@ -155,26 +156,77 @@ JSON
   run _iso bash "$SK/uninstall.sh" --yes
   [ "$status" -eq 0 ]
   cmp "$p/.claude/settings.local.json" "$FAKE_HOME/broken.json"
-  [[ "$output" == *"could not read $p/.claude/settings.local.json as JSON"* ]]
-  [[ "$output" != *"removed agmsg hooks from $p/"* ]]
+  _out_has "could not read $p/.claude/settings.local.json as JSON"
+  refute _out_has "removed agmsg hooks from $p/"
+}
+
+@test "uninstall: in an entry shared with a person's own command, only agmsg's command goes" {
+  _install
+  local p="$FAKE_HOME/mixed"
+  mkdir -p "$p"
+  _iso bash "$SK/scripts/join.sh" t1 alice claude-code "$p" >/dev/null
+  _iso bash "$SK/scripts/delivery.sh" set monitor claude-code "$p" >/dev/null 2>&1
+  local f="$p/.claude/settings.local.json"
+  # Put the person's own command into agmsg's SessionStart entry, next to ours.
+  sqlite3 :memory: "SELECT writefile('$f', json_set(readfile('$f'), '\$.hooks.SessionStart[0].hooks[#]',
+    json('{\"type\":\"command\",\"command\":\"/usr/local/bin/my-start\"}')));" >/dev/null
+  grep -qF "my-start" "$f"
+  grep -qF "$SK/" "$f"
+
+  run _iso bash "$SK/uninstall.sh" --yes
+  [ "$status" -eq 0 ]
+  refute grep -qF "$SK/" "$f"
+  [ "$(sqlite3 :memory: "SELECT json(readfile('$f'));")" = \
+    '{"hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"/usr/local/bin/my-start"}]}]}}' ]
+}
+
+@test "uninstall: Antigravity's monitor file stays while another install uses Antigravity in the project" {
+  _install
+  _iso bash "$REPO_ROOT/install.sh" --cmd agmsg-second >/dev/null
+  local sk2="$FAKE_HOME/.agents/skills/agmsg-second" p="$FAKE_HOME/ag"
+  mkdir -p "$p/.agent/rules"
+  _iso bash "$SK/scripts/join.sh" t1 alice antigravity "$p" >/dev/null
+  _iso bash "$sk2/scripts/join.sh" t2 bob antigravity "$p" >/dev/null
+  printf '%s\n' '<!-- agmsg:antigravity:monitor -->' '# agmsg Integration Rule' > "$p/.agent/rules/agmsg.md"
+
+  run _iso bash "$SK/uninstall.sh" --yes
+  [ "$status" -eq 0 ]
+  [ -f "$p/.agent/rules/agmsg.md" ]
+  _out_has "kept $p/.agent/rules/agmsg.md: the install at $sk2 also uses Antigravity"
+
+  run _iso bash "$sk2/uninstall.sh" --yes
+  [ "$status" -eq 0 ]
+  [ ! -e "$p/.agent/rules/agmsg.md" ]
+}
+
+_state() {
+  run node -e '
+    const m = require(process.argv[1]);
+    process.stdout.write(m.installState({}, process.argv[2]));
+  ' "$REPO_ROOT/bin/agmsg.js" "$FAKE_HOME/.agents/skills"
+  [ "$status" -eq 0 ]
 }
 
 @test "uninstall then a bare npx agmsg: what uninstall leaves is not an install, so it installs again" {
   _install
   run _iso bash "$SK/uninstall.sh" --yes
   [ "$status" -eq 0 ]
-  [ -d "$SK" ]
-  run node -e '
-    const m = require(process.argv[1]);
-    process.stdout.write(m.installState({}, process.argv[2]));
-  ' "$REPO_ROOT/bin/agmsg.js" "$FAKE_HOME/.agents/skills"
-  [ "$status" -eq 0 ]
+  [ -f "$SK/.install-op/lock.db" ]
+  _state
   [ "$output" = none ]
-  # Anything else in the directory still counts as an install.
+  # Anything else counts as an install: a file at the top, ...
   touch "$SK/SKILL.md"
-  run node -e '
-    const m = require(process.argv[1]);
-    process.stdout.write(m.installState({}, process.argv[2]));
-  ' "$REPO_ROOT/bin/agmsg.js" "$FAKE_HOME/.agents/skills"
+  _state
+  [ "$output" = present ]
+  mv "$SK/SKILL.md" "$FAKE_HOME/SKILL.md.aside"
+  # ... another file inside .install-op, ...
+  touch "$SK/.install-op/note.txt"
+  _state
+  [ "$output" = present ]
+  mv "$SK/.install-op/note.txt" "$FAKE_HOME/note.aside"
+  # ... or a link in place of the lock database.
+  mv "$SK/.install-op/lock.db" "$FAKE_HOME/lock.db"
+  ln -s "$FAKE_HOME/lock.db" "$SK/.install-op/lock.db"
+  _state
   [ "$output" = present ]
 }

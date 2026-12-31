@@ -177,10 +177,10 @@ _uninstall_projects_of_type() {
 # settings files, Codex's .codex/hooks.json), under every event, not a fixed
 # list: delivery.sh writes SessionStart, SessionEnd, Stop, PostToolUse and
 # UserPromptSubmit today, and a fixed list here is how the first three were
-# left behind pointing at deleted scripts. An entry is this install's when one
-# of its hook commands contains the install's own path ($2, with its trailing
-# slash, so a sibling install whose name only starts the same way is not
-# matched); every other entry and every other key stays. An event left with no
+# left behind pointing at deleted scripts. A hook command is this install's
+# when it contains the install's own path ($2, with its trailing slash, so a
+# sibling install whose name only starts the same way is not matched); every
+# other command, entry and key stays. An event left with no
 # entries is removed, and so is a "hooks" object left empty. A file left as
 # just {} is removed: it holds nothing, and agmsg created it when it was not
 # there before. Prints a line only for a file it changed.
@@ -201,18 +201,29 @@ _uninstall_strip_hooks_json() {
     [ -n "$event" ] || continue
     case "$event" in *[!A-Za-z0-9_]*) continue ;; esac
     json=$(printf '%s' "$updated" | sed "s/'/''/g")
+    # Filtered inside each entry, not entry by entry: an entry (one matcher
+    # with its "hooks" array) may also hold a person's own command or another
+    # install's. Only the commands that name this install go; the entry keeps
+    # its matcher, its other keys and the rest of its commands, and is dropped
+    # only when nothing is left in it.
+    local is_own="(coalesce(instr(json_extract(h.value, '\$.command'), '$own_sql'), 0) > 0
+             OR coalesce(instr(json_extract(h.value, '\$.commandWindows'), '$own_sql'), 0) > 0)"
     updated=$(sqlite3 :memory: "
-      WITH kept AS (
-        SELECT json_group_array(json(s.value)) AS arr, count(*) AS n
+      WITH ent AS (
+        SELECT s.key AS k, s.value AS v,
+          (SELECT count(*) FROM json_each(json_extract(s.value, '\$.hooks')) AS h WHERE $is_own) AS owned,
+          (SELECT count(*) FROM json_each(json_extract(s.value, '\$.hooks')) AS h) AS total,
+          (SELECT json_group_array(json(h.value)) FROM json_each(json_extract(s.value, '\$.hooks')) AS h
+            WHERE NOT $is_own) AS rest
         FROM json_each(json_extract('$json', '\$.hooks.$event')) AS s
-        WHERE NOT EXISTS (
-          SELECT 1 FROM json_each(json_extract(s.value, '\$.hooks')) AS h
-          WHERE instr(json_extract(h.value, '\$.command'), '$own_sql') > 0
-             OR instr(json_extract(h.value, '\$.commandWindows'), '$own_sql') > 0
-        )
+      ),
+      kept AS (
+        SELECT json_group_array(json(CASE WHEN owned = 0 THEN v ELSE json_set(v, '\$.hooks', json(rest)) END)) AS arr,
+          count(*) AS n
+        FROM (SELECT * FROM ent WHERE NOT (owned > 0 AND owned = total) ORDER BY k)
       )
       SELECT CASE
-        WHEN n = json_array_length(json_extract('$json', '\$.hooks.$event')) THEN '$json'
+        WHEN coalesce((SELECT sum(owned) FROM ent), 0) = 0 THEN '$json'
         WHEN n = 0 THEN json_remove('$json', '\$.hooks.$event')
         ELSE json_set('$json', '\$.hooks.$event', json(arr))
       END FROM kept;" 2>/dev/null) || { echo "$unread" >&2; return 0; }
@@ -423,8 +434,10 @@ _uninstall_one() {
       # Each is a file delivery.sh writes whole and deletes whole (rulefile_apply
       # and the per-type plugs start with rm -f), so it goes when it names this
       # install's own path. Antigravity's monitor-mode file names no path, only
-      # its marker line; it goes when this install registered Antigravity there.
-      local rule_type rule_rel rule_file
+      # its marker line; it goes when this install registered Antigravity there
+      # and no other install on this machine did (then it may be that one's, and
+      # it stays, with a line saying so).
+      local rule_type rule_rel rule_file other_ag
       for rule_type in gemini antigravity cursor opencode; do
         case "$rule_type" in
           gemini|antigravity) rule_rel=".agent/rules/agmsg.md" ;;
@@ -435,6 +448,23 @@ _uninstall_one() {
           [ -n "$project" ] || continue
           rule_file="$project/$rule_rel"
           [ -f "$rule_file" ] || continue
+          if [ "$rule_type" = antigravity ] && ! grep -qF "$SKILL_DIR_SLASH" "$rule_file" 2>/dev/null &&
+             grep -q '^<!-- agmsg:antigravity:monitor -->$' "$rule_file" 2>/dev/null; then
+            other_ag=""
+            local other_cfg
+            for other_cfg in "$AGENTS_DIR"/skills/*/teams/*/config.json; do
+              [ -f "$other_cfg" ] || continue
+              case "$other_cfg" in "$SKILL_DIR_SLASH"*) continue ;; esac
+              if _uninstall_projects_of_type "$other_cfg" antigravity | grep -qxF "$project"; then
+                other_ag="${other_cfg%%/teams/*}"
+                break
+              fi
+            done
+            if [ -n "$other_ag" ]; then
+              echo "  ~ kept $rule_file: the install at $other_ag also uses Antigravity in this project"
+              continue
+            fi
+          fi
           if grep -qF "$SKILL_DIR_SLASH" "$rule_file" 2>/dev/null ||
              { [ "$rule_type" = antigravity ] && grep -q '^<!-- agmsg:antigravity:monitor -->$' "$rule_file" 2>/dev/null; }; then
             _uninstall_checked_rm "$rule_file" || return 1

@@ -130,14 +130,15 @@ function checkInstall(dir, label) {
 // cannot be read still counts as an install.
 function uninstallLeftover(dir) {
   try {
+    // A real directory (not a link) holding only the named lock files
+    // (the database and its -journal / -wal / -shm companions).
+    const onlyLocks = (d, lockName) => fs.lstatSync(d).isDirectory() &&
+      fs.readdirSync(d).every((n) => (n === lockName || n.startsWith(lockName + '-')) &&
+        fs.lstatSync(path.join(d, n)).isFile());
     if (!fs.lstatSync(dir).isDirectory()) return false;
     for (const n of fs.readdirSync(dir)) {
-      if (n === '.install-op') continue;
-      if (n === 'run') {
-        if (!fs.lstatSync(path.join(dir, n)).isDirectory()) return false;
-        if (!fs.readdirSync(path.join(dir, n)).every((r) => r.startsWith('install-op.lock.db'))) return false;
-        continue;
-      }
+      if (n === '.install-op' && onlyLocks(path.join(dir, n), 'lock.db')) continue;
+      if (n === 'run' && onlyLocks(path.join(dir, n), 'install-op.lock.db')) continue;
       return false;
     }
     return true;
