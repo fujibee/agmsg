@@ -8,6 +8,8 @@ load test_helper
 
 setup() {
   setup_test_env
+  DOTS_TAR_GATE=""
+  DOTS_LOCK_TEST_PID=""
   export AGMSG_PLUGIN_DIRS=""
   LIB="$BATS_TEST_TMPDIR/library"
   mkdir -p "$LIB"
@@ -19,7 +21,13 @@ setup() {
   mkdir -p "$TMPDIR"
 }
 
-teardown() { teardown_test_env; }
+teardown() {
+  if [ -n "${DOTS_TAR_GATE:-}" ]; then
+    : > "$DOTS_TAR_GATE.go"
+    [ -z "${DOTS_LOCK_TEST_PID:-}" ] || wait "$DOTS_LOCK_TEST_PID" 2>/dev/null || true
+  fi
+  teardown_test_env
+}
 
 wake() { env SKILL_DIR="${SK:-$A}" bash "${SK:-$A}/scripts/dots-wake.sh" "$@"; }
 
@@ -1006,27 +1014,44 @@ _listed() { local g; for g in "$@"; do printf 'agmsg-state-%s-g%s-%08x.tgz\n' "$
 
 # mkdir(1) can report success for an existing directory when two callers race (uutils coreutils, the
 # default on newer Ubuntu). A stand-in that always reports success models that on any host; a slow tar
-# keeps the first check inside the lock long enough for a second to arrive.
+# holds the first snapshot inside the lock until the test releases it.
 _lying_mkdir_and_slow_tar() {
   LYING="$BATS_TEST_TMPDIR/lying-bin"
   mkdir -p "$LYING"
   local real_mkdir real_tar
   real_mkdir="$(command -v mkdir)"; real_tar="$(command -v tar)"
   printf '#!/bin/bash\nexec %q -p "$@"\n' "$real_mkdir" > "$LYING/mkdir"
-  printf '#!/bin/bash\nsleep 1\nexec %q "$@"\n' "$real_tar" > "$LYING/tar"
+  {
+    printf '#!/bin/bash\n'
+    cat <<'EOF'
+if [ -n "${DOTS_TAR_GATE:-}" ] && [ ! -e "$DOTS_TAR_GATE.reached" ]; then
+  : > "$DOTS_TAR_GATE.reached"
+  while [ ! -e "$DOTS_TAR_GATE.go" ]; do sleep 0.01; done
+fi
+EOF
+    printf 'exec %q "$@"\n' "$real_tar"
+  } > "$LYING/tar"
   chmod +x "$LYING/mkdir" "$LYING/tar"
 }
 
 @test "the lock: a mkdir that reports success for an existing directory does not let a second check in" {
+  # A fresh wake only prints the locator and returns before tar. Complete first
+  # start, then change state so this wake must snapshot while holding the lock.
+  _first_start
+  printf 'changed\n' > "$A/run/device-machine-name"
+  export DOTS_TAR_GATE="$BATS_TEST_TMPDIR/snapshot"
   _lying_mkdir_and_slow_tar
   PATH="$LYING:$PATH" wake > "$BATS_TEST_TMPDIR/first.out" 2>&1 &
-  local p1=$!
+  DOTS_LOCK_TEST_PID=$!
   local i
-  for i in $(seq 1 200); do [ -e "$A/run/dots-wake.lock/owner" ] && break; sleep 0.05; done
+  for i in $(seq 1 200); do [ -e "$DOTS_TAR_GATE.reached" ] && break; sleep 0.05; done
+  [ -e "$DOTS_TAR_GATE.reached" ]
   [ -e "$A/run/dots-wake.lock/owner" ]
   PATH="$LYING:$PATH" run wake
+  : > "$DOTS_TAR_GATE.go"
   grep -q 'another check is running' <<<"$output"
-  wait "$p1"
+  wait "$DOTS_LOCK_TEST_PID"
+  grep -q '^backup: upload ' "$BATS_TEST_TMPDIR/first.out"
   [ ! -e "$A/run/dots-wake.lock" ]
 }
 
