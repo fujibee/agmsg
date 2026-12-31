@@ -133,7 +133,7 @@ function uninstallLeftover(dir) {
     // A real directory (not a link) holding only the named lock files
     // (the database and its -journal / -wal / -shm companions).
     const onlyLocks = (d, lockName) => fs.lstatSync(d).isDirectory() &&
-      fs.readdirSync(d).every((n) => (n === lockName || n.startsWith(lockName + '-')) &&
+      fs.readdirSync(d).every((n) => ['', '-journal', '-wal', '-shm'].some((s) => n === lockName + s) &&
         fs.lstatSync(path.join(d, n)).isFile());
     if (!fs.lstatSync(dir).isDirectory()) return false;
     for (const n of fs.readdirSync(dir)) {

@@ -224,6 +224,15 @@ _state() {
   _state
   [ "$output" = present ]
   mv "$SK/.install-op/note.txt" "$FAKE_HOME/note.aside"
+  # ... a file whose name only starts like the lock's, ...
+  touch "$SK/.install-op/lock.db-backup"
+  _state
+  [ "$output" = present ]
+  mv "$SK/.install-op/lock.db-backup" "$FAKE_HOME/backup.aside"
+  # ... while the database's own companion files do not count.
+  touch "$SK/.install-op/lock.db-wal" "$SK/.install-op/lock.db-shm"
+  _state
+  [ "$output" = none ]
   # ... or a link in place of the lock database.
   mv "$SK/.install-op/lock.db" "$FAKE_HOME/lock.db"
   ln -s "$FAKE_HOME/lock.db" "$SK/.install-op/lock.db"
