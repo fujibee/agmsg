@@ -12,7 +12,7 @@ Ask Claude Code to help with some setup, and you'll sometimes get "open this pag
 
 Skydive is an agent from OpenAI that does that clicking for you. If Claude Code could ask Skydive directly, you wouldn't have to be the go-between.
 
-There are two ways to do it.
+Here are the two ways I use.
 
 | Method | How the task gets there | Good for |
 |---|---|---|
@@ -22,6 +22,8 @@ There are two ways to do it.
 Not sure? Start with the first one. There's nothing to install.
 
 The plugin in the second one is unofficial, experimental and Mac only. I looked through OpenAI's help page and launch post and haven't found an official way for other programs to send Skydive a task yet.
+
+There are other unofficial tools too. [skydive-cli](https://github.com/Wangnov/skydive-cli) does it from the command line, and [skydive-mcp](https://github.com/pratedz/skydive-mcp) and [skydive-tandem](https://github.com/junhyeongkim2/skydive-tandem) work as MCP servers. I haven't tried them, so see their pages for how they work.
 
 ## The tip that matters most: say when to stop
 
@@ -191,7 +193,7 @@ Any agent on agmsg can ask the same way. So far, though, I've only tested it fro
 
 ### Does it work on Windows?
 
-The first method should work the same with Skydive for Windows. The plugin is Mac only, and agents on a machine you've connected to over SSH can't use it.
+The first method should work the same with Skydive for Windows. The plugin is Mac only, and agents on a machine you've connected to over SSH can't use it. If you want an agent to ask Skydive directly on Windows, [skydive-cli](https://github.com/Wangnov/skydive-cli) says it supports it. I haven't tried it.
 
 ### What if no answer comes back?
 

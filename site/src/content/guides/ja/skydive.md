@@ -12,7 +12,7 @@ Claude Code に設定作業を頼むと、「この画面を開いて、ここ�
 
 Skydive は、その画面の操作をやってくれる OpenAI のエージェントです。Claude Code が Skydive に頼めれば、間に人が入らなくて済みます。
 
-方法は2つあります。
+ここでは、自分が使っている2つの方法を紹介します。
 
 | 方法 | どう頼むか | こんなときに |
 |---|---|---|
@@ -22,6 +22,8 @@ Skydive は、その画面の操作をやってくれる OpenAI のエージェ�
 迷ったら、まず1から始めてください。何も入れずに試せます。
 
 2のプラグインは非公式の実験版で、Mac でしか動きません。OpenAI のヘルプと発表ページを見たかぎり、ほかのプログラムから Skydive に頼むための公式の方法は、まだ見当たりませんでした。
+
+非公式のツールは、ほかにもあります。コマンドで頼む [skydive-cli](https://github.com/Wangnov/skydive-cli) や、MCP サーバーとして使う [skydive-mcp](https://github.com/pratedz/skydive-mcp)、[skydive-tandem](https://github.com/junhyeongkim2/skydive-tandem) などです。自分はまだ試していないので、くわしい使い方はそれぞれのページを見てください。
 
 ## 一番大事なコツ: 「どうなったら止まるか」を書く
 
@@ -191,7 +193,7 @@ agmsg に参加しているエージェントなら、頼み方は同じです�
 
 ### Windows でも使えますか？
 
-1の方法なら、Skydive の Windows 版でも同じようにできるはずです。2のプラグインは Mac 専用です。SSH でつないだ先のエージェントからも使えません。
+1の方法なら、Skydive の Windows 版でも同じようにできるはずです。2のプラグインは Mac 専用で、SSH でつないだ先のエージェントからも使えません。Windows でエージェントから直接頼みたいときは、説明に Windows 対応と書かれている [skydive-cli](https://github.com/Wangnov/skydive-cli) があります(自分は試していません)。
 
 ### 答えが戻ってこないときは？
 
