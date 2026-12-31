@@ -172,6 +172,46 @@ guidance_team() { # <own|default|unknown> <endpoint>
   [ ! -f "$T/run/remote-sync.t.refusal.json" ]
 }
 
+@test "fetch round: missing approval on another server keeps exit one and names handoff conditionally" {
+  guidance_team unknown https://self.example.test
+  export KEY_GUIDANCE_CASE=missing-device
+  round 10
+  [ "$rc" -eq 18 ]
+  [ "$(cat "$T/key-step-exit")" -eq 1 ]
+  [[ "$AGMSG_FETCH_REASON" == "This computer needs a newer key for this team. If the team keeps its own key, on a computer that has it, run:"* ]] || return 1
+  [[ "$AGMSG_FETCH_REASON" == *"handoff 't' --out <file>"*"unlock 't' --bundle <file> --confirm-digest <sha256>" ]] || return 1
+  [[ "$AGMSG_FETCH_REASON" != *"a newer team key is needed and could not be fetched"* ]] || return 1
+  [ "$(grep -c '^fetch ' "$CALLS")" -eq 1 ]
+  [ "$(grep -c '^escrow-sync ' "$CALLS")" -eq 1 ]
+}
+
+@test "fetch round: a cloud origin without approval keeps the existing exit-one reason" {
+  local endpoint
+  for endpoint in https://sync.agmsg.cloud https://custom.example.test; do
+    : > "$CALLS"
+    guidance_team unknown "$endpoint"
+    if [ "$endpoint" = https://custom.example.test ]; then
+      mkdir -p "$AGMSG_CLOUD_HOME"
+      printf '%s\n' '{"origin":"https://custom.example.test"}' > "$AGMSG_CLOUD_HOME/credentials.json"
+    fi
+    export KEY_GUIDANCE_CASE=missing-device
+    round 10
+    [ "$rc" -eq 18 ] || return 1
+    [ "$(cat "$T/key-step-exit")" -eq 1 ] || return 1
+    [ "$AGMSG_FETCH_REASON" = 'a newer team key is needed and could not be fetched: the key step failed (exit 1)' ] || return 1
+  done
+}
+
+@test "fetch round: another exit-one cause on another server keeps its existing reason" {
+  guidance_team unknown https://self.example.test
+  export KEY_GUIDANCE_CASE=other-error
+  round 10
+  [ "$rc" -eq 18 ]
+  [ "$(cat "$T/key-step-exit")" -eq 1 ]
+  [[ "$AGMSG_FETCH_REASON" == 'a newer team key is needed and could not be fetched: could not ask the server about the team key;'* ]] || return 1
+  [[ "$AGMSG_FETCH_REASON" != *handoff* ]] || return 1
+}
+
 @test "fetch round: an own key on another server names handoff there and unlock here" {
   guidance_team own https://keys.example/t/agsy_secret
   export KEY_GUIDANCE_CASE=own

@@ -152,8 +152,8 @@ agmsg_fetch_round() {
        AGMSG_FETCH_REASON="this computer first reads what it missed (about ${AGMSG_FETCH_BEHIND:-many} messages to go)" ;;
     14) AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
     18) if [ -n "$key_reason" ]; then
-          case "$key_rc" in
-            11|16) AGMSG_FETCH_REASON="$key_reason" ;;
+          case "$key_rc:$key_reason" in
+            11:*|16:*|1:"This computer needs a newer key for this team. If the team keeps its own key, on a computer that has it, run: bash <that-install>/scripts/key.sh handoff "*) AGMSG_FETCH_REASON="$key_reason" ;;
             *) AGMSG_FETCH_REASON="a newer team key is needed and could not be fetched: $key_reason" ;;
           esac
         fi ;;

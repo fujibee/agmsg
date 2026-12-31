@@ -2,6 +2,50 @@
 
 load test_helper
 
+missing_approval_key_step() {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'fetch\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq '.remote_binding={endpoint:"https://self.example.test",cipher_profile:"age-v1",team_mode:null}' "$cfg" > "$cfg.new"
+  mv "$cfg.new" "$cfg"
+  export KEY_GUIDANCE_CASE=missing-device KEY_REMOTE_SOURCE="$BATS_TEST_DIRNAME/../scripts/remote.sh"
+  export KEY_GUIDANCE_HELPER="$BATS_TEST_DIRNAME/helpers/fetch-key-guidance.sh"
+  export AGMSG_CLOUD_HOME="$BATS_TEST_TMPDIR/cloud" T="$TEST_SKILL_DIR" AGMSG_SYNC_CONNECTION_DIR="$TEST_SKILL_DIR"
+  cat > "$SCRIPTS/remote.sh" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  fetch) echo 'agmsg: a newer team key is needed' >&2; exit 18 ;;
+  escrow-sync) exec bash "$KEY_GUIDANCE_HELPER" "$2" ;;
+esac
+EOF
+}
+
+@test "send on another server without approval names the conditional handoff and keeps the message queued" {
+  missing_approval_key_step
+  run bash "$SCRIPTS/send.sh" testteam alice bob 'hand me the key'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'If the team keeps its own key,'*"handoff 'testteam' --out <file>"*"unlock 'testteam' --bundle <file>"* ]] || return 1
+  [[ "$output" != *'the key step failed (exit 1)'* ]] || return 1
+  [[ "$output" != *'a newer team key is needed and could not be fetched:'* ]] || return 1
+  [ "$(cat "$T/key-step-exit")" -eq 1 ]
+  [ "$(unread_count bob)" -eq 1 ]
+}
+
+@test "inbox on another server without approval names handoff with cached mail and without" {
+  bash "$SCRIPTS/send.sh" testteam alice bob 'cached while locked' >/dev/null
+  missing_approval_key_step
+  local pass
+  for pass in first empty; do
+    run bash "$SCRIPTS/inbox.sh" testteam bob
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *'If the team keeps its own key,'*"handoff 'testteam' --out <file>"*"unlock 'testteam' --bundle <file>"* ]] || return 1
+    [[ "$output" != *'the key step failed (exit 1)'* ]] || return 1
+    [[ "$output" != *'a newer team key is needed and could not be fetched:'* ]] || return 1
+    [ "$(cat "$T/key-step-exit")" -eq 1 ] || return 1
+    if [ "$pass" = first ]; then [[ "$output" == *'cached while locked'* ]] || return 1; fi
+  done
+}
+
 @test "inbox and send: a reached server waiting for a key shows its route, with cached mail and without" {
   mkdir -p "$TEST_SKILL_DIR/run"
   printf 'fetch\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.mode"
