@@ -2621,6 +2621,9 @@ if agmsg_state_name_reserved "$CMD_NAME"; then
   exit 1
 fi
 SKILL_DIR="$AGENTS_DIR/skills/$CMD_NAME"
+# Agents can only be running on the old skill when this name already held one.
+AGMSG_INSTALL_OVER_EXISTING=false
+[ ! -d "$SKILL_DIR/scripts" ] || AGMSG_INSTALL_OVER_EXISTING=true
 INSTALLED_VERSION="$(agmsg_source_version)"
 agmsg_install_duet_preflight "$SKILL_DIR" || exit 1
 mkdir -p "$SKILL_DIR" || exit 1
@@ -2855,7 +2858,7 @@ echo ""
 echo "  ✓ Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION)"
 echo ""
 echo "  Next steps:"
-agmsg_install_restart_guidance
+[ "$AGMSG_INSTALL_OVER_EXISTING" != true ] || agmsg_install_restart_guidance
 agmsg_install_daemon_hint "$SKILL_DIR"
 echo "    Run the command to join a team:"
 echo "       Claude Code:  /$CMD_NAME"
