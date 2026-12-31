@@ -3771,7 +3771,15 @@ _remote_cmd_escrow_sync() {
   endpoint="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')" || return 1
   # No device approval is not evidence that the team keeps its own key.
   # A fetch cannot check its newer key until a credential is available.
-  _remote_has_device "$endpoint" || { [ "$fetch" -eq 0 ] || return 1; return 0; }
+  _remote_has_device "$endpoint" || {
+    if [ "$fetch" -eq 1 ]; then
+      if ! _remote_is_agmsg_cloud "$endpoint"; then
+        _remote_key_wait_fetch_missing "$team" "$cfg" own
+      fi
+      return 1
+    fi
+    return 0
+  }
   _remote_validate_endpoint "$endpoint" || return 1
   [ "$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')" = "age-v1" ] || return 0
   remote_team_id="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" || return 1
