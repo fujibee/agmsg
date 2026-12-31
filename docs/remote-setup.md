@@ -195,6 +195,8 @@ asks for a [delivery mode](../README.md#delivery-modes).
 to the same one is what this step exists to prevent. The suggestions are
 generated against the live roster, so any of them is safe.
 
+A `roster_synced` record in the local journal means the roster push was accepted by the server; appearing in `GET /v1/members` is a separate layer that requires the server operator to provision the member.
+
 Nothing here is remote-specific — it is the ordinary first-run join, and after
 it the team behaves like any other local team.
 
