@@ -13,6 +13,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
+import { Duplex } from "node:stream";
 import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync,
   rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -2567,13 +2568,37 @@ function openTunnel(target, proxy, signal, callback) {
   });
 }
 
+// TLS to the target runs over a plain Duplex around the tunnel socket, not over the tunnel socket
+// itself. Node 22.24 / 24.24 fail a request with "socket hang up" when the socket it is assigned is
+// not still connecting and has bytes waiting in the OS buffer (their check for data on a reused
+// socket asks the handle to peek at the file descriptor); a tunnel socket is already connected, so
+// the first bytes of the target's handshake were enough. The TLS socket over a Duplex has Node's
+// JS stream wrapper as its handle, which has no descriptor to peek at, and is otherwise the same.
+function duplexAround(socket) {
+  let ended = false;
+  const bridge = new Duplex({
+    read() { socket.resume(); },
+    write(chunk, _encoding, callback) { socket.write(chunk, callback); },
+    final(callback) { if (socket.destroyed) callback(); else socket.end(callback); },
+    destroy(error, callback) { socket.destroy(); callback(error); },
+  });
+  socket.on("data", (chunk) => { if (!bridge.push(chunk)) socket.pause(); });
+  socket.on("end", () => { ended = true; bridge.push(null); });
+  socket.on("error", (error) => bridge.destroy(error));
+  // A socket that ended cleanly closes at once, while the reader may not have taken what the bridge
+  // still holds: only a close without an end cuts the bridge; after an end it finishes by itself
+  // once its last chunk is read, as a net.Socket does.
+  socket.on("close", () => { if (!ended) bridge.destroy(); });
+  return bridge;
+}
+
 class TunnelAgent extends https.Agent {
   constructor(proxy, signal) { super({ keepAlive: false }); this.proxy = proxy; this.signal = signal; }
   createConnection(options, callback) {
     const target = new URL(`https://${authorityOf(options.host, options.port)}/`);
     openTunnel(target, this.proxy, this.signal, (error, socket) => {
       if (error) { callback(error); return; }
-      const secure = tls.connect({ ...options, socket, servername: options.servername ?? (net.isIP(bareHost(options.host)) ? undefined : bareHost(options.host)) });
+      const secure = tls.connect({ ...options, socket: duplexAround(socket), servername: options.servername ?? (net.isIP(bareHost(options.host)) ? undefined : bareHost(options.host)) });
       secure.once("error", () => {});
       callback(null, secure);
     });
