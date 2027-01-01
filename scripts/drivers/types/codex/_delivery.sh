@@ -166,7 +166,13 @@ agmsg_codex_report_missing_bridge() {
   . "$SKILL_DIR/scripts/lib/role-session.sh"
   seat="$(agmsg_role_session_uuid "$team" "$name" 2>/dev/null || true)"
   if [ -n "$seat" ]; then
-    echo "Codex bridge: $team/$name not running (seat recorded: $seat)"
+    # Under agmsgd no bridge is meant to run, so "not running" would read as a fault.
+    # Only the setting is stated: whether agmsgd is up is the mode line's to say.
+    if [ "${AGMSG_STATUS_ON_AGMSGD:-}" = 1 ]; then
+      echo "Codex: $team/$name has a session recorded ($seat); this project uses agmsgd, so no bridge is needed"
+    else
+      echo "Codex bridge: $team/$name not running (seat recorded: $seat)"
+    fi
     return 0
   fi
 
