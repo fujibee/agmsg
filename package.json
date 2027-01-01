@@ -1,6 +1,6 @@
 {
   "name": "agmsg",
-  "version": "1.11.0-rc.19",
+  "version": "1.11.0-rc.20",
   "description": "agmsg lets Claude Code, Codex, Gemini and other coding agents work as one team. They message each other through a local SQLite file. The basics need no daemon and no network. The npm package is a thin bootstrapper that fetches and runs the canonical bash installer at https://github.com/fujibee/agmsg.",
   "bin": {
     "agmsg": "bin/agmsg.js"
