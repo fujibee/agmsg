@@ -193,6 +193,44 @@ SH
   [ -z "$(find "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys" -name '*.key')" ]
 }
 
+@test "key generate and rotate: a key making that fails says why, uses no other program and leaves no file" {
+  pq_age_keygen_first_on_path choice
+  local tool="$SCRIPTS/internal/age-tool.mjs" keys="$TEST_SKILL_DIR/run/remote-credentials/testteam/keys" before
+  cp "$tool" "$BATS_TEST_TMPDIR/age-tool.real"
+  # Writes half a file, then fails, as a full disk would.
+  cat > "$BATS_TEST_TMPDIR/age-tool.broken" <<'JS'
+import { writeFileSync } from "node:fs";
+writeFileSync(process.argv[process.argv.indexOf("-o") + 1], "# created: half");
+process.stderr.write("agmsg: the disk is full\n");
+process.exit(1);
+JS
+  cp "$BATS_TEST_TMPDIR/age-tool.broken" "$tool"
+  PATH="$PQ_BIN:$PATH" run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -ne 0 ]
+  case "$output" in *"the disk is full"*) ;; *) false ;; esac
+  [ ! -s "$PQ_LOG" ]
+  [ -z "$(find "$keys" -type f)" ]
+
+  cp "$BATS_TEST_TMPDIR/age-tool.real" "$tool"
+  bash "$SCRIPTS/key.sh" generate testteam
+  stub_current_age_snapshot
+  before="$(find "$keys" -type f | sort)"
+  cp "$BATS_TEST_TMPDIR/age-tool.broken" "$tool"
+  PATH="$PQ_BIN:$PATH" run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -ne 0 ]
+  case "$output" in *"the disk is full"*) ;; *) false ;; esac
+  [ ! -s "$PQ_LOG" ]
+  [ "$(find "$keys" -type f | sort)" = "$before" ]
+}
+
+@test "agmsg_age_new_identity: a file that is already there is not touched" {
+  local file="$BATS_TEST_TMPDIR/mine.key"
+  echo mine > "$file"
+  run bash -c 'SCRIPT_DIR="$1"; source "$1/lib/node.sh"; source "$1/lib/age.sh"; agmsg_age_new_identity "$2"' _ "$SCRIPTS" "$file"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$file")" = mine ]
+}
+
 @test "key generate: a caller that owns the guidance gets the facts without ours" {
   skip_if_no_age
   # A larger tool runs this with stdio inherited, so whatever it prints lands

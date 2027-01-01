@@ -23,17 +23,27 @@ agmsg_age_keygen() {
 # told otherwise. So a new key comes from the vendored age whenever node is there, whatever program is
 # on PATH; only without it the program is used, asked for the classic kind when it knows the choice.
 # The result is checked here: a key of another kind is removed and never reaches a team's configuration.
+# A failure is stated on stderr and leaves no file; a file that was there before is never touched.
 agmsg_age_new_identity() {
-  local file="$1" node recipient made=0
-  if [ "${AGMSG_AGE_IMPL:-}" != binary ] && node="$(agmsg_resolve_node 2>/dev/null)"; then
-    "$node" "${SCRIPT_DIR:?SCRIPT_DIR is not set}/internal/age-tool.mjs" keygen -o "$file" && made=1
+  local file="$1" node recipient rc=0
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    echo "refusing to overwrite $file" >&2
+    return 1
   fi
-  if [ "$made" -eq 0 ]; then
-    command -v age-keygen >/dev/null 2>&1 || return 1
+  if [ "${AGMSG_AGE_IMPL:-}" != binary ] && node="$(agmsg_resolve_node 2>/dev/null)"; then
+    "$node" "${SCRIPT_DIR:?SCRIPT_DIR is not set}/internal/age-tool.mjs" keygen -o "$file" || rc=$?
+  elif ! command -v age-keygen >/dev/null 2>&1; then
+    echo "node was not found, and it is needed to make an age key here" >&2
+    return 1
+  else
     case "$(command age-keygen --help 2>&1)" in
-      *-pq*) command age-keygen -pq=false -o "$file" || return 1 ;;
-      *) command age-keygen -o "$file" || return 1 ;;
+      *-pq*) command age-keygen -pq=false -o "$file" || rc=$? ;;
+      *) command age-keygen -o "$file" || rc=$? ;;
     esac
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$file"
+    return 1
   fi
   recipient="$(sed -n 's/^# public key: //p' "$file")"
   if [[ ! "$recipient" =~ ^age1[0-9a-z]{58}$ ]]; then
