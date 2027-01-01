@@ -137,6 +137,62 @@ EOF
   [ "$(age-keygen -y "$identity")" = "$recipient" ]
 }
 
+# age-keygen 1.4.0 makes a post-quantum key (age1pq1...) unless told otherwise; the teams' key format is
+# the classic one. The stand-in behaves like that program: $1 = "choice" knows -pq=false, "nochoice" does not.
+pq_age_keygen_first_on_path() {
+  PQ_BIN="$BATS_TEST_TMPDIR/pqbin"
+  mkdir -p "$PQ_BIN"
+  cat > "$PQ_BIN/age-keygen" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  *--help*) [ "$PQ_KIND" = nochoice ] || echo "    -pq=false   Generate a classic X25519 key pair" >&2; exit 2 ;;
+esac
+out="" classic=0 pub="age1pq1$(printf 'q%.0s' {1..1900})"
+while [ $# -gt 0 ]; do
+  case "$1" in -pq=false) classic=1 ;; -o) out="$2"; shift ;; esac
+  shift
+done
+echo "${out##*/} classic=$classic" >> "$PQ_LOG"
+[ "$classic" = 0 ] || pub="age1$(printf 'q%.0s' {1..58})"
+printf '# created: 2027-01-01T00:00:00Z\n# public key: %s\nAGE-SECRET-KEY-STANDIN\n' "$pub" > "$out"
+SH
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$PQ_BIN/age"
+  chmod +x "$PQ_BIN/age-keygen" "$PQ_BIN/age"
+  export PQ_KIND="$1" PQ_LOG="$BATS_TEST_TMPDIR/pq.log"
+  : > "$PQ_LOG"
+}
+
+@test "key generate and rotate: an age-keygen that makes post-quantum keys is not used for a new key" {
+  pq_age_keygen_first_on_path choice
+  PATH="$PQ_BIN:$PATH" run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq -r '.remote_key.current.recipient' "$cfg" | grep -Eqx 'age1[0-9a-z]{58}'
+  stub_current_age_snapshot
+  PATH="$PQ_BIN:$PATH" run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  # Two keys now, both of the classic kind.
+  [ "$(grep -Exh '# public key: age1[0-9a-z]{58}' "$TEST_SKILL_DIR"/run/remote-credentials/testteam/keys/*.key | sort -u | wc -l | tr -d ' ')" = 2 ]
+  [ ! -s "$PQ_LOG" ]
+}
+
+@test "key generate: the age-keygen program is asked for the classic kind when it has to make the key" {
+  pq_age_keygen_first_on_path choice
+  PATH="$PQ_BIN:$PATH" AGMSG_AGE_IMPL=binary run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  grep -q 'classic=1' "$PQ_LOG"
+  jq -r '.remote_key.current.recipient' "$TEST_SKILL_DIR/teams/testteam/config.json" | grep -Eqx 'age1[0-9a-z]{58}'
+}
+
+@test "key generate: a key of another kind is refused and nothing of it is kept" {
+  pq_age_keygen_first_on_path nochoice
+  PATH="$PQ_BIN:$PATH" AGMSG_AGE_IMPL=binary run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -ne 0 ]
+  case "$output" in *"not of the kind agmsg uses"*) ;; *) false ;; esac
+  [ "$(jq -r '.remote_key // "none"' "$TEST_SKILL_DIR/teams/testteam/config.json")" = none ]
+  [ -z "$(find "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys" -name '*.key')" ]
+}
+
 @test "key generate: a caller that owns the guidance gets the facts without ours" {
   skip_if_no_age
   # A larger tool runs this with stdio inherited, so whatever it prints lands

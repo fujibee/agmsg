@@ -17,3 +17,28 @@ agmsg_age_keygen() {
   }
   "$node" "${SCRIPT_DIR:?SCRIPT_DIR is not set}/internal/age-tool.mjs" keygen "$@"
 }
+
+# agmsg_age_new_identity <file> — make a NEW key. The teams' key format is the classic one (a public
+# key of age1 and 58 more characters), and age-keygen 1.4.0 and later make a post-quantum key unless
+# told otherwise. So a new key comes from the vendored age whenever node is there, whatever program is
+# on PATH; only without it the program is used, asked for the classic kind when it knows the choice.
+# The result is checked here: a key of another kind is removed and never reaches a team's configuration.
+agmsg_age_new_identity() {
+  local file="$1" node recipient made=0
+  if [ "${AGMSG_AGE_IMPL:-}" != binary ] && node="$(agmsg_resolve_node 2>/dev/null)"; then
+    "$node" "${SCRIPT_DIR:?SCRIPT_DIR is not set}/internal/age-tool.mjs" keygen -o "$file" && made=1
+  fi
+  if [ "$made" -eq 0 ]; then
+    command -v age-keygen >/dev/null 2>&1 || return 1
+    case "$(command age-keygen --help 2>&1)" in
+      *-pq*) command age-keygen -pq=false -o "$file" || return 1 ;;
+      *) command age-keygen -o "$file" || return 1 ;;
+    esac
+  fi
+  recipient="$(sed -n 's/^# public key: //p' "$file")"
+  if [[ ! "$recipient" =~ ^age1[0-9a-z]{58}$ ]]; then
+    rm -f "$file"
+    echo "the new key is not of the kind agmsg uses (its public key begins with ${recipient:0:8}), so it was not kept" >&2
+    return 1
+  fi
+}

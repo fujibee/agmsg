@@ -329,7 +329,7 @@ cmd_generate() {
   identity_file="$cred_dir/$key_id.key"
 
   keygen_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-keygen-err.XXXXXX")"
-  if ! agmsg_age_keygen -o "$identity_file" 2>"$keygen_err"; then
+  if ! agmsg_age_new_identity "$identity_file" 2>"$keygen_err"; then
     agmsg_lock_release
     echo "agmsg: age-keygen failed: $(cat "$keygen_err" 2>/dev/null)" >&2
     rm -f "$keygen_err"
@@ -780,7 +780,7 @@ EOF
   created_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   identity_file="$cred_dir/$key_id.key"
   keygen_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-keygen-err.XXXXXX")"
-  if ! agmsg_age_keygen -o "$identity_file" 2>"$keygen_err"; then
+  if ! agmsg_age_new_identity "$identity_file" 2>"$keygen_err"; then
     agmsg_lock_release
     echo "agmsg: age-keygen failed: $(cat "$keygen_err" 2>/dev/null)" >&2
     rm -f "$keygen_err"
