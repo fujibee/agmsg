@@ -32,7 +32,7 @@ agmsg_age_new_identity() {
   fi
   if [ "${AGMSG_AGE_IMPL:-}" != binary ] && node="$(agmsg_resolve_node 2>/dev/null)"; then
     "$node" "${SCRIPT_DIR:?SCRIPT_DIR is not set}/internal/age-tool.mjs" keygen -o "$file" || rc=$?
-  elif ! command -v age-keygen >/dev/null 2>&1; then
+  elif [ "${AGMSG_AGE_IMPL:-}" = js ] || ! command -v age-keygen >/dev/null 2>&1; then
     echo "node was not found, and it is needed to make an age key here" >&2
     return 1
   else

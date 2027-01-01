@@ -223,6 +223,17 @@ JS
   [ "$(find "$keys" -type f | sort)" = "$before" ]
 }
 
+@test "agmsg_age_new_identity: the vendored age asked for by name is never replaced by the program" {
+  pq_age_keygen_first_on_path choice
+  local file="$BATS_TEST_TMPDIR/forced.key"
+  PATH="$PQ_BIN:$PATH" AGMSG_AGE_IMPL=js run bash -c 'SCRIPT_DIR="$1"; source "$1/lib/age.sh"
+    agmsg_resolve_node() { return 1; }; agmsg_age_new_identity "$2"' _ "$SCRIPTS" "$file"
+  [ "$status" -eq 1 ]
+  case "$output" in *"node was not found"*) ;; *) false ;; esac
+  [ ! -e "$file" ]
+  [ ! -s "$PQ_LOG" ]
+}
+
 @test "agmsg_age_new_identity: a file that is already there is not touched" {
   local file="$BATS_TEST_TMPDIR/mine.key"
   echo mine > "$file"
