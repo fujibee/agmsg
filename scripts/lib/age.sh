@@ -30,7 +30,9 @@ agmsg_age_new_identity() {
     echo "refusing to overwrite $file" >&2
     return 1
   fi
-  if [ "${AGMSG_AGE_IMPL:-}" != binary ] && node="$(agmsg_resolve_node 2>/dev/null)"; then
+  # A node named by the caller counts as there: when it is wrong, that is said and not worked around.
+  if [ "${AGMSG_AGE_IMPL:-}" != binary ] && { [ -n "${AGMSG_NODE:-}${AGMSG_CODEX_NODE:-}" ] || agmsg_node_usable; }; then
+    node="$(agmsg_resolve_node)"
     "$node" "${SCRIPT_DIR:?SCRIPT_DIR is not set}/internal/age-tool.mjs" keygen -o "$file" || rc=$?
   elif [ "${AGMSG_AGE_IMPL:-}" = js ] || ! command -v age-keygen >/dev/null 2>&1; then
     echo "node was not found, and it is needed to make an age key here" >&2
