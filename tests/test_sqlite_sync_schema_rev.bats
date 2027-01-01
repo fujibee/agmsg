@@ -48,7 +48,8 @@ _driver_starts() {   # <op> [stdin]
   local sum known
   sum=$(awk '/^_sqlite_sync_schema_apply\(\) \{/,/^\}/; /^_sqlite_sync_read_dirty_schema\(\) \{/,/^\}/' \
     "$SCRIPTS/drivers/storage/sqlite-sync.sh" | cksum | tr -s ' ' | cut -d' ' -f1)
-  known='1 1130087284'
+  known='1 1130087284
+2 2425848066'
   # the newest line is the current revision, and no two revisions share a checksum
   [ "$(printf '%s\n' "$known" | tail -n 1)" = "$_SQLITE_SYNC_SCHEMA_REV $sum" ]
   [ "$(printf '%s\n' "$known" | cut -d' ' -f2 | sort | uniq -d)" = "" ]
@@ -58,7 +59,7 @@ _driver_starts() {   # <op> [stdin]
   [ "$(_db "SELECT COUNT(*) FROM storage_metadata WHERE key='sync_schema_rev';")" = 0 ]
   local first second
   first=$(_driver_starts read-ranges-apply "$EMPTY_PAGE")
-  [ "$(_db "SELECT value FROM storage_metadata WHERE key='sync_schema_rev';")" = 1 ]
+  [ "$(_db "SELECT value FROM storage_metadata WHERE key='sync_schema_rev';")" = 2 ]
   second=$(_driver_starts read-ranges-apply "$EMPTY_PAGE")
   [ "$second" -lt "$first" ] || { echo "first=$first second=$second" >&2; return 1; }
   # one read for the schema step, then the apply itself
@@ -67,20 +68,20 @@ _driver_starts() {   # <op> [stdin]
 
 @test "sync schema rev: a store migrated by another install under a running engine gets the full step on the next call" {
   _sqlite_sync_schema demo
-  [ "$(_db "SELECT value FROM storage_metadata WHERE key='sync_schema_rev';")" = 1 ]
+  [ "$(_db "SELECT value FROM storage_metadata WHERE key='sync_schema_rev';")" = 2 ]
   # an install of another revision rewrote the stamp and its tables between two calls
   _db "UPDATE storage_metadata SET value='0' WHERE key='sync_schema_rev'; DROP TABLE sync_read_dirty;"
   run bash "$SCRIPTS/internal/storage-sync-driver.sh" read-ranges-apply demo "$SERVER_ID" "$TEAM_ID" 1 <<< "$EMPTY_PAGE"
   [ "$status" -eq 0 ]
   # the step ran: the table is back and the stamp is current again
   [ "$(_db "SELECT COUNT(*) FROM sqlite_master WHERE name='sync_read_dirty';")" = 1 ]
-  [ "$(_db "SELECT value FROM storage_metadata WHERE key='sync_schema_rev';")" = 1 ]
+  [ "$(_db "SELECT value FROM storage_metadata WHERE key='sync_schema_rev';")" = 2 ]
   # a store an older build wrote, with no stamp at all, runs it too
   _db "DELETE FROM storage_metadata WHERE key='sync_schema_rev'; DROP TABLE sync_read_dirty;"
   run bash "$SCRIPTS/internal/storage-sync-driver.sh" read-ranges-apply demo "$SERVER_ID" "$TEAM_ID" 1 <<< "$EMPTY_PAGE"
   [ "$status" -eq 0 ]
   [ "$(_db "SELECT COUNT(*) FROM sqlite_master WHERE name='sync_read_dirty';")" = 1 ]
-  [ "$(_db "SELECT value FROM storage_metadata WHERE key='sync_schema_rev';")" = 1 ]
+  [ "$(_db "SELECT value FROM storage_metadata WHERE key='sync_schema_rev';")" = 2 ]
 }
 
 @test "sync schema rev: a stamp without a generation, or a failed read, never skips the step" {
@@ -109,4 +110,22 @@ _driver_starts() {   # <op> [stdin]
   after=$(jq -r .driver_generation <<< "$output")
   [ "$after" = "$before" ]
   [ "$(jq -r .transport_cursor <<< "$output")" = 5 ]
+}
+
+@test "sync schema rev: a failed step says what sqlite3 said, on one line, and stamps nothing" {
+  _sqlite_sync_schema demo
+  # a table where the step wants an index of that name: its statement fails, the rest of the step does not run
+  _db "DELETE FROM storage_metadata WHERE key='sync_schema_rev'; DROP INDEX sync_quarantine_seq_int; CREATE TABLE sync_quarantine_seq_int(x);"
+  _SQLITE_SYNC_SCHEMA_DB=; _SQLITE_SYNC_GENERATION=
+  run _sqlite_sync_schema demo
+  [ "$status" -eq 13 ] || { echo "status=$status output=$output" >&2; return 1; }
+  [ "$(printf '%s\n' "$output" | grep -c 'failed at')" -eq 1 ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  printf '%s\n' "$output" | grep -Eq '^agmsg: sqlite-sync: _sqlite_sync_schema_apply failed at sqlite-sync\.sh:[0-9]+: .*already a table named sync_quarantine_seq_int'
+  [ "$(printf '%s' "$output" | LC_ALL=C tr -d '[:print:]' | wc -c | tr -d ' ')" -eq 0 ]
+  [ "$(_db "SELECT COUNT(*) FROM storage_metadata WHERE key='sync_schema_rev';")" = 0 ]
+  # put back: the next call runs the step whole and stamps
+  _db "DROP TABLE sync_quarantine_seq_int;"
+  _sqlite_sync_schema demo
+  [ "$(_db "SELECT value FROM storage_metadata WHERE key='sync_schema_rev';")" = 2 ]
 }
