@@ -141,6 +141,39 @@ teardown() { teardown_test_env; }
   _agmsg_pid_alive $$
 }
 
+@test "pid_alive: a zombie pid is not alive (#2407)" {
+  skip_on_windows "POSIX kill path; Windows uses tasklist (#134)"
+  [ -r /proc/self/stat ] || skip "needs /proc"
+  command -v python3 >/dev/null || skip "needs python3 to hold a zombie"
+  # A killed agmsgd in a container without an init stays a zombie: kill -0
+  # still succeeds, but it has exited and must read as dead so it restarts.
+  local pidfile="$BATS_TEST_TMPDIR/zombie.pid" holder zombie i state=""
+  python3 -c '
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+with open(sys.argv[1], "w") as f:
+    f.write(str(pid))
+time.sleep(30)
+' "$pidfile" &
+  holder=$!
+  for i in $(seq 1 50); do [ -s "$pidfile" ] && break; sleep 0.1; done
+  zombie="$(cat "$pidfile")"
+  for i in $(seq 1 50); do
+    local line rest
+    IFS= read -r line < "/proc/$zombie/stat" || break
+    rest="${line##*) }"
+    state="${rest%% *}"
+    [ "$state" = Z ] && break
+    sleep 0.1
+  done
+  [ "$state" = Z ]
+  kill -0 "$zombie"  # the trap: signalable, yet exited
+  ! _agmsg_pid_alive_local "$zombie"
+  kill "$holder" 2>/dev/null || true
+}
+
 @test "pid_alive: a real dead pid is not alive (ESRCH end-to-end)" {
   skip_on_windows "POSIX kill path; Windows uses tasklist (#134)"
   ! _agmsg_pid_alive 2147483647
@@ -794,17 +827,24 @@ require_eperm_pid() {
   # (#466/#496). Routing them through a helper is only acceptable while the
   # common answer — alive — is still decided by the builtin, so the cheap check
   # has to come first and has to be able to return on its own.
-  local body fast slow
+  local body fast slow helper
   # The fast path lives in the _local helper now; _agmsg_pid_alive delegates to
   # it once the Windows branch declines. A function call is not a fork, so the
   # property this test exists for is unchanged -- but it has to be read where
   # the code is.
   body="$(declare -f _agmsg_pid_alive_local)"
-  fast="$(printf '%s\n' "$body" | grep -n 'kill -0 .*&& return 0;$' | grep -v '\$(' | head -1 | cut -d: -f1)"
+  fast="$(printf '%s\n' "$body" | grep -n '^ *if kill -0 .*2> */dev/null' | head -1 | cut -d: -f1)"
   slow="$(printf '%s\n' "$body" | grep -n 'kill -0 .*2>&1' | head -1 | cut -d: -f1)"
   [ -n "$fast" ]
   [ -n "$slow" ]
   [ "$fast" -lt "$slow" ]
+  # A signalable pid still needs the zombie check. Both that call and the
+  # live return must precede the first command substitution.
+  local prefix="${body%%'$('*}"
+  printf '%s\n' "$prefix" | grep -q '^ *_agmsg_pid_is_zombie '
+  printf '%s\n' "$prefix" | grep -q '^ *return 0;'
+  helper="$(declare -f _agmsg_pid_is_zombie)"
+  [[ "$helper" != *'$('* && "$helper" != *'`'* ]]
   # And the delegation is a plain call, not a subshell, so the fork-free claim
   # survives the split.
   printf '%s\n' "$(declare -f _agmsg_pid_alive)" | grep -q '^ *_agmsg_pid_alive_local "\$pid"$'

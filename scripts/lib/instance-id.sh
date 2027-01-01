@@ -132,6 +132,21 @@ _agmsg_pid_signal_presence() {   # <pid>
 #
 # The EPERM reading and the ps cross-check are the same as _agmsg_pid_alive's --
 # a pid we minted is still a pid a sandbox may refuse to let us signal (#505).
+# True iff <pid> is a zombie, by /proc state alone. Builtins only, no fork:
+# the fast path below is polled in fork-free loops (#466), so this must not
+# cost a subshell or a ps. No /proc (macOS, MSYS) or an unreadable/vanished
+# entry answers "not a zombie" -- unknown must never read as dead (#954);
+# the ps snapshot in the slow path still catches zombies there.
+_agmsg_pid_is_zombie() {
+  local line rest
+  [ -r "/proc/$1/stat" ] || return 1
+  IFS= read -r line < "/proc/$1/stat" 2>/dev/null || return 1
+  # comm in parens may itself contain spaces and parens; the state field
+  # is the first field after the LAST ") ".
+  rest="${line##*) }"
+  [ "${rest%% *}" = Z ]
+}
+
 _agmsg_pid_alive_local() {
   local pid="$1" err stat probe rc canary tstat _p _s _rest
   # The POSIX ceiling, explicitly, whatever the host. _agmsg_pid_valid widens to
@@ -143,8 +158,14 @@ _agmsg_pid_alive_local() {
   _agmsg_pid_valid "$pid" 2147483647 || return 1
   # Fast path, and the common answer: the builtin, no fork. Callers poll this in
   # loops whose whole point is to be fork-free (#466), so the alive case must
-  # not cost a subshell.
-  kill -0 "$pid" 2>/dev/null && return 0
+  # not cost a subshell. A zombie passes kill -0 -- it exists until reaped --
+  # but it has exited: in a container without an init nothing reaps it, so
+  # reading it as alive means a killed agmsgd is never restarted (#2407).
+  # The /proc state check is builtins-only, keeping the path fork-free.
+  if kill -0 "$pid" 2>/dev/null; then
+    _agmsg_pid_is_zombie "$pid" && return 1
+    return 0
+  fi
   # Only now pay for the error text. `export LC_ALL=C` (not a bare prefix, which
   # misses the builtin on bash 3.2) forces English for the match below.
   err="$(export LC_ALL=C; kill -0 "$pid" 2>&1)" && return 0
