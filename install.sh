@@ -1375,7 +1375,9 @@ $trash_root/${rel%/*}" ;; esac
     fi
     agmsg_install_op_require || return 1
     if [ "${#rels[@]}" -gt 0 ]; then
-      if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpf - ); then
+      # o: the backup belongs to whoever runs the update. Restoring the archived owners
+      # fails for every file when root may not change owners (some containers).
+      if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpof - ); then
         AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + ${#rels[@]}))
       else
         # tar failed: copy them one by one, as the loop below does

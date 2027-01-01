@@ -3995,6 +3995,29 @@ _backup_fns() {
   [ ! -e "$t/trash/b.sh" ]
 }
 
+# Root without the right to change owners (a container such as Muse's): an extract that
+# keeps the archive's owners fails for every file. This tar stands in for that: an extract
+# without o (take the runner's own owner) prints the error and fails, as the real one does.
+@test "agmsg_stage_overwrite_backups: extracts without restoring owners, so root without chown backs up quietly" {
+  local fns t="$BATS_TEST_TMPDIR/trees" bin="$BATS_TEST_TMPDIR/owner-bin" real
+  fns="$(_backup_fns)"
+  real="$(command -v tar)"
+  mkdir -p "$t/src/lib" "$t/dest/lib" "$t/trash" "$bin"
+  printf 'new a\n' > "$t/src/lib/a.sh"; printf 'old a\n' > "$t/dest/lib/a.sh"
+  printf 'new c\n' > "$t/src/c.sh"; printf 'old c\n' > "$t/dest/c.sh"
+  printf 'same\n' > "$t/src/b.sh"; printf 'same\n' > "$t/dest/b.sh"
+  printf '#!/bin/sh\ncase "$1" in\n  *x*o*|*o*x*) ;;\n  *x*) cat >/dev/null; echo "tar: lib/a.sh: Cannot change ownership to uid 501, gid 20: Operation not permitted" >&2; exit 2 ;;\nesac\nexec "%s" "$@"\n' "$real" > "$bin/tar"
+  chmod +x "$bin/tar"
+  run env PATH="$bin:$PATH" bash -c 'set -euo pipefail; agmsg_install_op_require() { return 0; }; . "$1"
+    AGMSG_TRASH_COUNT=0; agmsg_stage_overwrite_backups "$2/src" "$2/dest" "$2/trash" 2>"$2/stderr"; echo "count=$AGMSG_TRASH_COUNT"' _ "$fns" "$t"
+  [ "$status" -eq 0 ]
+  [ "$output" = "count=2" ]
+  [ ! -s "$t/stderr" ]
+  [ "$(cat "$t/trash/lib/a.sh")" = "old a" ]
+  [ "$(cat "$t/trash/c.sh")" = "old c" ]
+  [ ! -e "$t/trash/b.sh" ]
+}
+
 @test "uninstall: removes the Antigravity skill" {
   _restore_install --marker .gemini/config
   [ -d "$FAKE_HOME/.gemini/config/skills/agmsg" ]
