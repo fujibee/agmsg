@@ -827,17 +827,24 @@ require_eperm_pid() {
   # (#466/#496). Routing them through a helper is only acceptable while the
   # common answer — alive — is still decided by the builtin, so the cheap check
   # has to come first and has to be able to return on its own.
-  local body fast slow
+  local body fast slow helper
   # The fast path lives in the _local helper now; _agmsg_pid_alive delegates to
   # it once the Windows branch declines. A function call is not a fork, so the
   # property this test exists for is unchanged -- but it has to be read where
   # the code is.
   body="$(declare -f _agmsg_pid_alive_local)"
-  fast="$(printf '%s\n' "$body" | grep -n 'kill -0 .*&& return 0;$' | grep -v '\$(' | head -1 | cut -d: -f1)"
+  fast="$(printf '%s\n' "$body" | grep -n '^ *if kill -0 .*2> */dev/null' | head -1 | cut -d: -f1)"
   slow="$(printf '%s\n' "$body" | grep -n 'kill -0 .*2>&1' | head -1 | cut -d: -f1)"
   [ -n "$fast" ]
   [ -n "$slow" ]
   [ "$fast" -lt "$slow" ]
+  # A signalable pid still needs the zombie check. Both that call and the
+  # live return must precede the first command substitution.
+  local prefix="${body%%'$('*}"
+  printf '%s\n' "$prefix" | grep -q '^ *_agmsg_pid_is_zombie '
+  printf '%s\n' "$prefix" | grep -q '^ *return 0;'
+  helper="$(declare -f _agmsg_pid_is_zombie)"
+  [[ "$helper" != *'$('* && "$helper" != *'`'* ]]
   # And the delegation is a plain call, not a subshell, so the fork-free claim
   # survives the split.
   printf '%s\n' "$(declare -f _agmsg_pid_alive)" | grep -q '^ *_agmsg_pid_alive_local "\$pid"$'
