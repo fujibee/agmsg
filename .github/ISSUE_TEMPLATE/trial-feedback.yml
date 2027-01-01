@@ -1,0 +1,74 @@
+name: Trial feedback (試用の感想・不具合)
+description: Something stopped you, surprised you, or you liked it. 止まった所、分かりにくかった所、よかった所を教えてください。
+labels: ["user-feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for trying agmsg. Japanese or English are both fine.
+        ありがとうございます。日本語でも英語でもかまいません。
+
+        **Please do not paste private data.** That means no email addresses, account names, team names, keys, tokens, passwords, approval codes or links, recovery keys, or message contents. Replace them with `xxx`. Issues are public.
+        **個人的な情報は貼らないでください。** メールアドレス、アカウント名、チーム名、キー、トークン、パスワード、承認コードやリンク、リカバリーキー、メッセージの中身は `xxx` に置きかえてください。issue は誰でも読めます。
+  - type: textarea
+    id: stopped
+    attributes:
+      label: Where did it stop, or what happened? (どこで止まったか、何が起きたか)
+      description: What you did, what you expected, and what you saw instead. The exact message on screen helps most. (したこと、期待したこと、実際に出たもの。画面の文言がそのままあると一番助かります)
+    validations:
+      required: true
+  - type: dropdown
+    id: machine
+    attributes:
+      label: Machine (使ったマシン)
+      multiple: true
+      options:
+        - macOS
+        - Windows
+        - Linux
+        - Other (その他)
+    validations:
+      required: true
+  - type: checkboxes
+    id: agents
+    attributes:
+      label: Agents you used (使ったエージェント)
+      options:
+        - label: Claude Code (terminal)
+        - label: Claude desktop app
+        - label: Codex CLI (terminal)
+        - label: Codex app
+        - label: Gemini CLI
+        - label: Muse (always-on agent / 常駐エージェント)
+        - label: Dots (always-on agent / 常駐エージェント)
+        - label: Grok Bot (always-on agent / 常駐エージェント)
+        - label: Claude Duet (always-on agent / 常駐エージェント)
+        - label: Another always-on agent (ほかの常駐エージェント。下に書いてください)
+        - label: Other (その他。下に書いてください)
+  - type: dropdown
+    id: cloud
+    attributes:
+      label: agmsg cloud?
+      options:
+        - Yes, signed in to agmsg cloud (agmsg cloud にサインインしていた)
+        - No, local only (ローカルだけ)
+        - Not sure (分からない)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: agmsg version (バージョン)
+      description: Type `/agmsg version` in your agent and paste what it prints. If you also ran `agmsg-cloud version`, add its first line (`agmsg-cloud/x.y.z`) only; the second line shows your folder. Leave empty if you don't know. (エージェントで `/agmsg version` と打って、出た文字を貼ってください。`agmsg-cloud version` も実行した場合は、1行目の `agmsg-cloud/x.y.z` だけを足してください。2行目にはフォルダの場所が出ます。分からなければ空欄で)
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else (そのほか)
+      description: Screenshots are welcome, with private data hidden. (スクリーンショットも歓迎です。個人的な情報は隠してください)
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you send (送る前に)
+      options:
+        - label: I removed emails, account and team names, keys, tokens, codes and message contents. (メールアドレス、アカウント名とチーム名、キー、トークン、コード、メッセージの中身は消しました)
+          required: true
