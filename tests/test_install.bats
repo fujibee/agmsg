@@ -5283,6 +5283,39 @@ _in_pty() {
   fi
 }
 
+# Like _in_pty, with <answer> typed at the terminal (the command-name prompt reads it).
+# The input stays open a few seconds: script passes an early end of input on to the
+# terminal, where it would reach the prompt before the answer does.
+_in_pty_typing() {
+  local answer="$1"; shift
+  local clean=(env -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID -u CODEX_SANDBOX -u GEMINI_CLI -u GROK_SESSION_ID)
+  if [ "$(uname -s)" != Linux ]; then
+    { printf '%s\n' "$answer"; sleep 5; } | script -q /dev/null "${clean[@]}" "$@"
+  else
+    { printf '%s\n' "$answer"; sleep 5; } | script -qc "$(printf '%q ' "${clean[@]}" "$@")" /dev/null
+  fi
+}
+
+@test "install: at a terminal a first install asks no command name, installs as agmsg and says how to add a second one" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Command name" <<<"$output")" -eq 0 ]
+  [ -f "$SK/.agmsg" ]
+  [ "$(grep -c "Installed as agmsg. For a second install next to it, run again with --cmd <name>." <<<"$output")" -eq 1 ]
+}
+
+@test "install: at a terminal the command-name question stays when an install is already here" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run _in_pty_typing agmsgtwo env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Command name \[agmsg\]:" <<<"$output")" -eq 1 ]
+  [ -f "$FAKE_HOME/.agents/skills/agmsgtwo/.agmsg" ]
+  [ "$(grep -c "For a second install next to it" <<<"$output")" -eq 0 ]
+}
+
 @test "install: the GitHub star line is never printed when stdout is not a terminal (an agent's shell), fresh or update" {
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ "$status" -eq 0 ]

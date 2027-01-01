@@ -2606,12 +2606,24 @@ for line in sys.stdin:
 fi
 
 # --- Interactive mode ---
+# The name only matters next to an install that is already here, so a first
+# install asks nothing and takes the default; the closing lines say how to add
+# a second install under another name.
+AGMSG_INSTALL_NAME_DEFAULTED=false
 if [ "$INTERACTIVE" = true ]; then
-  printf "  Command name [agmsg]: "
-  read -r input
-  CMD_NAME="${input:-agmsg}"
-  echo ""
-
+  _agmsg_any_install=false
+  for _agmsg_d in "$AGENTS_DIR"/skills/*/; do
+    [ -f "${_agmsg_d%/}/.agmsg" ] && { _agmsg_any_install=true; break; }
+  done
+  if [ "$_agmsg_any_install" = true ]; then
+    printf "  Command name [agmsg]: "
+    read -r input
+    CMD_NAME="${input:-agmsg}"
+    echo ""
+  else
+    AGMSG_INSTALL_NAME_DEFAULTED=true
+  fi
+  unset _agmsg_any_install _agmsg_d
 fi
 
 # --- Apply defaults ---
@@ -2856,6 +2868,8 @@ if [ -n "$AGMSG_INSTALL_RESTORE_STOP" ]; then
 fi
 echo ""
 echo "  ✓ Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION)"
+[ "$AGMSG_INSTALL_NAME_DEFAULTED" != true ] \
+  || echo "    Installed as $CMD_NAME. For a second install next to it, run again with --cmd <name>."
 echo ""
 echo "  Next steps:"
 [ "$AGMSG_INSTALL_OVER_EXISTING" != true ] || agmsg_install_restart_guidance
