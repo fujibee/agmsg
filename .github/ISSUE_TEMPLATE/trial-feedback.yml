@@ -8,8 +8,8 @@ body:
         Thank you for trying agmsg. Japanese or English are both fine.
         ありがとうございます。日本語でも英語でもかまいません。
 
-        **Please do not paste private data.** That means no email addresses, keys, tokens, passwords, approval codes or links, recovery keys, or message contents. Replace them with `xxx`. Issues are public.
-        **個人的な情報は貼らないでください。** メールアドレス、キー、トークン、パスワード、承認コードやリンク、リカバリーキー、メッセージの中身は `xxx` に置きかえてください。issue は誰でも読めます。
+        **Please do not paste private data.** That means no email addresses, account names, team names, keys, tokens, passwords, approval codes or links, recovery keys, or message contents. Replace them with `xxx`. Issues are public.
+        **個人的な情報は貼らないでください。** メールアドレス、アカウント名、チーム名、キー、トークン、パスワード、承認コードやリンク、リカバリーキー、メッセージの中身は `xxx` に置きかえてください。issue は誰でも読めます。
   - type: textarea
     id: stopped
     attributes:
@@ -39,7 +39,11 @@ body:
         - label: Codex CLI (terminal)
         - label: Codex app
         - label: Gemini CLI
-        - label: An always-on agent, e.g. Muse (常駐エージェント。Muse など)
+        - label: Muse (always-on agent / 常駐エージェント)
+        - label: Dots (always-on agent / 常駐エージェント)
+        - label: Grok Bot (always-on agent / 常駐エージェント)
+        - label: Claude Duet (always-on agent / 常駐エージェント)
+        - label: Another always-on agent (ほかの常駐エージェント。下に書いてください)
         - label: Other (その他。下に書いてください)
   - type: dropdown
     id: cloud
@@ -55,7 +59,7 @@ body:
     id: version
     attributes:
       label: agmsg version (バージョン)
-      description: The output of `npx agmsg --version`, or of "/agmsg version" in your agent. Leave empty if you don't know. (分からなければ空欄で)
+      description: Type `/agmsg version` in your agent and paste what it prints. If you also ran `agmsg-cloud version`, add its first line (`agmsg-cloud/x.y.z`) only; the second line shows your folder. Leave empty if you don't know. (エージェントで `/agmsg version` と打って、出た文字を貼ってください。`agmsg-cloud version` も実行した場合は、1行目の `agmsg-cloud/x.y.z` だけを足してください。2行目にはフォルダの場所が出ます。分からなければ空欄で)
   - type: textarea
     id: more
     attributes:
@@ -66,5 +70,5 @@ body:
     attributes:
       label: Before you send (送る前に)
       options:
-        - label: I removed emails, keys, tokens, codes and message contents. (メールアドレス、キー、トークン、コード、メッセージの中身は消しました)
+        - label: I removed emails, account and team names, keys, tokens, codes and message contents. (メールアドレス、アカウント名とチーム名、キー、トークン、コード、メッセージの中身は消しました)
           required: true
