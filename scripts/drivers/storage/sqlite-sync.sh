@@ -22,9 +22,19 @@
 # Callers keep their own `return`. A function cannot return on behalf of the one
 # that called it, so this only reports; replacing a bare return with a call to
 # this would let execution fall through and change control flow.
+#
+# The set-up step keeps what sqlite3 said in _SQLITE_SYNC_ERR, and it is added to the line here (once,
+# control characters and anything past 300 characters dropped): without it a failed set-up reads as
+# "failed at line N" with no way to tell a lock from a bad statement.
+_SQLITE_SYNC_ERR=
 _sqlite_sync_why() {
-  printf 'agmsg: sqlite-sync: %s failed at %s:%s\n' \
-    "${FUNCNAME[1]:-?}" "${BASH_SOURCE[1]##*/}" "${BASH_LINENO[0]:-?}" >&2
+  local detail="${_SQLITE_SYNC_ERR:-}"
+  _SQLITE_SYNC_ERR=
+  detail="${detail//[[:cntrl:]]/ }"
+  detail="${detail:0:300}"
+  [ -z "$detail" ] || detail=": $detail"
+  printf 'agmsg: sqlite-sync: %s failed at %s:%s%s\n' \
+    "${FUNCNAME[1]:-?}" "${BASH_SOURCE[1]##*/}" "${BASH_LINENO[0]:-?}" "$detail" >&2
 }
 
 _sqlite_sync_uuid4() {
@@ -598,9 +608,9 @@ _sqlite_sync_read_dirty_schema() {
       ON CONFLICT(local_team) DO UPDATE SET n=n+1,n_low=n_low+1; END;
     -- Read back by the check below, in this same call, so an up-to-date store costs no extra process.
     SELECT count(*) FROM pragma_table_info('sync_read_mark') WHERE name='roster';
-  " 2>/dev/null)" || return $?
+  " 2>&1)" || { _SQLITE_SYNC_ERR="$_roster_cols"; return 1; }
   _roster_cols="${_roster_cols//$'\r'/}"
-  _roster_cols="${_roster_cols##*$'\n'}"
+  _roster_cols="${_roster_cols%%$'\n'*}"
   # A mark table made by the build that only had the idle skip has no roster column: add it, keeping
   # its rows (their algorithm tag no longer matches, so the next cycle works the answer out once).
   if [ "$_roster_cols" = 0 ]; then
@@ -620,7 +630,7 @@ _sqlite_sync_read_dirty_schema() {
 # step with one read; anything else (no stamp, another number, a failed read) runs it as before.
 # The stamp is written only after every statement of the step has succeeded, so a store never
 # carries the current number over an older schema.
-_SQLITE_SYNC_SCHEMA_REV=1
+_SQLITE_SYNC_SCHEMA_REV=2
 # Set by the step in this process, so later calls in the same driver process cost nothing, and the
 # generation it read is reused by _sqlite_sync_generation. Only inside a driver process, which is one
 # operation (_AGMSG_PARTITION_PROCESS_CACHE=1, set by storage-sync-driver.sh): any longer-lived shell
@@ -831,9 +841,9 @@ _sqlite_sync_schema_apply() {
     -- Read back by the checks below, in this same call, so an up-to-date store costs no extra process.
     SELECT (SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='remote_agent')
       || ' ' || (SELECT count(*) FROM pragma_table_info('sync_read_members') WHERE name='blocked_frontier');
-  " 2>/dev/null)" || { _sqlite_sync_why; return 13; }
+  " 2>&1)" || { _SQLITE_SYNC_ERR="$members_cols"; _sqlite_sync_why; return 13; }
   members_cols="${members_cols//$'\r'/}"
-  members_cols="${members_cols##*$'\n'}"
+  members_cols="${members_cols%%$'\n'*}"
   local blocked_cols="${members_cols#* }"
   members_cols="${members_cols%% *}"
   _sqlite_sync_read_dirty_schema "$db" || { _sqlite_sync_why; return 13; }
