@@ -538,9 +538,10 @@ _status_agmsgd_ready() {
   ! grep -qF -- "monitor mode" <<<"$output"
 }
 
-# Under agmsgd no bridge is meant to run, so a recorded seat is reported as
-# reached through agmsgd, not as a bridge that is "not running".
-@test "delivery status (codex): on agmsgd, a recorded seat says agmsgd delivers to it, with no bridge line" {
+# Under agmsgd no bridge is meant to run, so a recorded seat is not reported as
+# a bridge that is "not running". The line states the setting only: with agmsgd
+# turned off it must not claim delivery (the mode line says agmsgd is off).
+@test "delivery status (codex): on agmsgd, a recorded seat says no bridge is needed, with no bridge line and no delivery claim" {
   export SKILL_DIR="$TEST_SKILL_DIR"
   bash "$SCRIPTS/join.sh" team alice codex "$TEST_PROJECT" >/dev/null
   # shellcheck disable=SC1090
@@ -550,8 +551,16 @@ _status_agmsgd_ready() {
   printf 'codex\t%s\tagmsgd\n' "$(cd "$TEST_PROJECT" && pwd -P)" > "$TEST_SKILL_DIR/run/delivery-choice"
   run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
   grep -q '^mode: agmsgd' <<<"$output"
-  grep -qF -- "Codex: team/alice has a session recorded (seat-uuid-1); agmsgd delivers to it" <<<"$output"
+  grep -qF -- "Codex: team/alice has a session recorded (seat-uuid-1); this project uses agmsgd, so no bridge is needed" <<<"$output"
   [ "$(grep -c "Codex bridge" <<<"$output")" -eq 0 ]
+  [ "$(grep -c "delivers to it" <<<"$output")" -eq 0 ]
+
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='off';"
+  run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
+  grep -q '^mode: agmsgd (agmsgd is turned off' <<<"$output"
+  grep -qF -- "Codex: team/alice has a session recorded (seat-uuid-1); this project uses agmsgd, so no bridge is needed" <<<"$output"
+  [ "$(grep -c "Codex bridge" <<<"$output")" -eq 0 ]
+  [ "$(grep -ci "deliver" <<<"$(grep '^Codex:' <<<"$output")")" -eq 0 ]
 }
 
 # review, 2026-11-20 -- a terminal-poke-only type (e.g. antigravity) is
