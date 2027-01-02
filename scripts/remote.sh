@@ -6194,7 +6194,8 @@ cmd_connect_into() {
       case "$code" in
         404|410) ;;   # the server does not know this team: the binding is dead
         200) _ci_refuse has_binding "team '$team' is connected, and its server still answers for it. Disconnect it first (remote.sh disconnect $(agmsg_shq "$team"))." ;;
-        *) _ci_refuse has_binding "could not ask the server of team '$team's binding whether it still knows the team (answer: $code). A missing answer is not proof that it is gone; try again." ;;
+        *) echo "agmsg: if that server is gone for good, run: remote.sh disconnect $(agmsg_shq "$team"), then this same line again." >&2
+           _ci_refuse has_binding "could not ask the server of team '$team's earlier connection ($(_remote_endpoint_display "$b_end")) whether it still knows the team (answer: $code). A missing answer is not proof that it is gone; try again." ;;
       esac
     fi
     if _remote_engine_running_for "$team"; then
@@ -6246,6 +6247,10 @@ cmd_connect_into() {
   trap '' PIPE
   if [ "$rank" -lt 2 ]; then
     _ci_backup "$team" "$cfg" "$bdir" || { echo "agmsg: the backup failed; nothing of the team changed." >&2; rm -f "$rec"; _ci_say refused cut 1; }
+    local old_ep; old_ep="$(_remote_read_config_field "$bdir/config.json" '$.remote_binding.endpoint')"
+    if [ -n "$old_ep" ] && [ "$old_ep" != null ]; then
+      echo "agmsg: This team was connected to $(_remote_endpoint_display "$old_ep") before. That connection is put aside; a copy is kept in $bdir." >&2
+    fi
     _ci_mark backed_up
   fi
   if [ "$rank" -lt 3 ]; then
@@ -6273,6 +6278,10 @@ cmd_connect_into() {
     _ci_mark taken
   fi
   if [ "$rank" -lt 4 ]; then
+    # agmsgd is told to hold this team's sync from before the configuration changes until the key is in:
+    # nothing starts an engine, and nothing is sent, in the time between the binding and the key.
+    mkdir -p "$CONNECTION_ROOT/run/sync-supervisor" && : > "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" \
+      || { echo "agmsg: could not put the team's sync on hold; run the same line again." >&2; _ci_say resumable cut 3; }
     # the seats' lock files exist under both names before the config names the new id
     _ci_claim_links "$old_id" "$into" || { echo "agmsg: the seats' claim files could not be linked; run the same line again." >&2; _ci_say resumable cut 3; }
     # The new id and the binding are ONE write: the registration is adopted into a copy of the config
@@ -6315,6 +6324,12 @@ cmd_connect_into() {
       _ci_say resumable cut 3
     fi
     _ci_mark keyed
+  fi
+  # The key is in: the hold ends and the engine starts (agmsgd reads the team's id and binding again
+  # when it is asked to start; a standalone engine is started here).
+  rm -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold"
+  if [ "$sync_kind" != fetch ]; then
+    _remote_sync_engine_start "$team" || echo "agmsg: the sync engine did not start; the reason is above. Run: remote.sh sync start $(agmsg_shq "$team")" >&2
   fi
   rm -f "$rec"
   echo "Connected: team '$team' is now connected to the cloud team, with its members and its history kept here. Earlier messages stay on this computer." >&2
