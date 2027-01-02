@@ -83,6 +83,14 @@ make_cloud_team() {
     MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_ADOPT_NAME="${ADOPT:-ok}" "$@"
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" cloud
   [ "$status" -eq 0 ]
+  if [ "${SEED:-0}" -gt 0 ]; then
+    base="$(curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length')"
+    for i in $(seq 1 "$SEED"); do bash "$SCRIPTS/send.sh" cloud alice "${SEED_TO:-bob}" "cloud-old-$i" --force >/dev/null; done
+    for _ in $(seq 1 60); do
+      [ "$(curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length')" -ge $((base + SEED)) ] && break
+      sleep 1
+    done
+  fi
   stop_engine cloud
   CLOUD_KEY="$(jq -r '.remote_key.current.key_id' "$(cfg_of cloud)")"
   run bash "$SCRIPTS/remote.sh" disconnect cloud
@@ -351,7 +359,7 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
 
 @test "connect --into cut before the configuration is written: a seat that joins in between is still there after the second run" {
   skip_if_no_age
-  make_cloud_team MOCK_FAIL_AFTER="/v1/capabilities:2:500:1"
+  make_cloud_team MOCK_FAIL_AFTER="/v1/capabilities:3:500:1"
   make_local_team
   run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
   [ "$status" -eq 3 ]
@@ -405,7 +413,7 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
 
 @test "connect --into: a record is not followed onto a team made anew under the same name" {
   skip_if_no_age
-  make_cloud_team MOCK_FAIL_AFTER="/v1/capabilities:2:500:1"
+  make_cloud_team MOCK_FAIL_AFTER="/v1/capabilities:3:500:1"
   make_local_team
   run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
   [ "$status" -eq 3 ]
@@ -421,7 +429,7 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
 
 @test "connect --into: a seat's claim file made after the first links gets its new name before the rename" {
   skip_if_no_age
-  make_cloud_team MOCK_FAIL_AFTER="/v1/capabilities:2:500:1"
+  make_cloud_team MOCK_FAIL_AFTER="/v1/capabilities:3:500:1"
   make_local_team
   run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
   [ "$status" -eq 3 ]
@@ -553,27 +561,64 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
   stop_engine mine
 }
 
-@test "connect-into-read: only messages after the position and at or before the cutoff are marked read; local unread and later ones stay" {
+@test "connect --into: the cloud team's earlier messages come in read; a local unread one sent in the same second stays unread" {
+  skip_if_no_age
+  SEED=2 SEED_TO=bob make_cloud_team
   make_local_team
-  pos="$(bash "$SCRIPTS/internal/storage-sync-driver.sh" history-position mine)"
-  bash "$SCRIPTS/send.sh" mine carol bob "arrived-early" >/dev/null
-  sleep 1
-  cut="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  sleep 2
-  bash "$SCRIPTS/send.sh" mine carol bob "arrived-later" >/dev/null
-  run bash "$SCRIPTS/internal/connect-into-read.sh" mine "$pos" "$cut" bob carol
+  bash "$SCRIPTS/send.sh" mine carol bob "same-second-local" >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
   [ "$status" -eq 0 ]
-  has "$output" "marked=1 seen=1"
+  lacks "$output" "may show as unread"
   run bash "$SCRIPTS/inbox.sh" mine bob
-  has "$output" "arrived-later"
-  lacks "$output" "arrived-early"
+  lacks "$output" "cloud-old-1"
+  lacks "$output" "cloud-old-2"
+  has "$output" "same-second-local"
   has "$output" "old two"
+  stop_engine mine
 }
 
-@test "connect-into-read: refuses a bad position or cutoff" {
+@test "connect --into: a slow first page of history is waited for, and the earlier messages are still read" {
+  skip_if_no_age
+  SEED=2 SEED_TO=bob make_cloud_team MOCK_DELAY_AFTER="/v1/messages:0:3"
   make_local_team
-  run bash "$SCRIPTS/internal/connect-into-read.sh" mine x 2027-01-01T00:00:00Z bob
-  [ "$status" -eq 2 ]
-  run bash "$SCRIPTS/internal/connect-into-read.sh" mine 1 yesterday bob
-  [ "$status" -eq 2 ]
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/inbox.sh" mine bob
+  lacks "$output" "cloud-old-1"
+  stop_engine mine
+}
+
+@test "connect --into: when the pull does not reach the boundary in time the line still ends well and says so once" {
+  skip_if_no_age
+  SEED=2 SEED_TO=bob make_cloud_team MOCK_DELAY_AFTER="/v1/messages:0:8"
+  make_local_team
+  AGMSG_CONNECT_INTO_READ_WAIT=2 run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  has "$output" "earlier messages of the cloud team may show as unread"
+  [ "$(into_json | jq -r '.result')" = connected ]
+  stop_engine mine
+}
+
+@test "connect --into: a backup path that is not exactly the run's own folder and stamp is refused (spaces in the root are fine)" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/keys/bundle:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  cp "$TEST_SKILL_DIR/run/connect-into/mine.json" "$BATS_TEST_TMPDIR/good.json"
+  for bad in "$TEST_SKILL_DIR/run/connect-into/mine.backup.20270102T000000Zevil" "$TEST_SKILL_DIR/run/connect-into/mine.backup.2027/../x" "$TEST_SKILL_DIR/run/connect-into/mine.backup.20270102T000000Z/sub"; do
+    jq --arg b "$bad" '.backup = $b' "$BATS_TEST_TMPDIR/good.json" > "$TEST_SKILL_DIR/run/connect-into/mine.json"
+    run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+    [ "$status" -eq 1 ]
+  done
+  good_dir="$(jq -r '.backup' "$BATS_TEST_TMPDIR/good.json")"
+  ln -s "$good_dir" "$TEST_SKILL_DIR/run/connect-into/mine.backup.20270102T010101Z"
+  jq '.backup = "'"$TEST_SKILL_DIR"'/run/connect-into/mine.backup.20270102T010101Z"' "$BATS_TEST_TMPDIR/good.json" > "$TEST_SKILL_DIR/run/connect-into/mine.json"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  rm -f "$TEST_SKILL_DIR/run/connect-into/mine.backup.20270102T010101Z"
+  cp "$BATS_TEST_TMPDIR/good.json" "$TEST_SKILL_DIR/run/connect-into/mine.json"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  stop_engine mine
 }

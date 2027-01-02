@@ -6065,11 +6065,11 @@ _ci_say() {
 }
 _ci_refuse() { echo "agmsg: $2" >&2; echo "agmsg: nothing was changed." >&2; _ci_say refused "$1" 1; }
 
-# _ci_write_record <file> <stage> <old_id> <new_id> <pos> <backup> <endpoint> <device_origin> <sync>
+# _ci_write_record <file> <stage> <old_id> <new_id> <pos> <backup> <endpoint> <device_origin> <sync> <boundary>
 _ci_write_record() {
   local f="$1" doc
   mkdir -p "$(dirname "$f")" && chmod 700 "$(dirname "$f")" 2>/dev/null || true
-  doc="$(_remote_sql "SELECT json_object('format','agmsg-connect-into/1','stage','$(_agmsg_sqlesc "$2")','old_id','$(_agmsg_sqlesc "$3")','new_id','$(_agmsg_sqlesc "$4")','position','$(_agmsg_sqlesc "$5")','backup','$(_agmsg_sqlesc "$6")','endpoint','$(_agmsg_sqlesc "$7")','device_origin','$(_agmsg_sqlesc "$8")','sync','$(_agmsg_sqlesc "$9")');")" || return 1
+  doc="$(_remote_sql "SELECT json_object('format','agmsg-connect-into/1','stage','$(_agmsg_sqlesc "$2")','old_id','$(_agmsg_sqlesc "$3")','new_id','$(_agmsg_sqlesc "$4")','position','$(_agmsg_sqlesc "$5")','backup','$(_agmsg_sqlesc "$6")','endpoint','$(_agmsg_sqlesc "$7")','device_origin','$(_agmsg_sqlesc "$8")','sync','$(_agmsg_sqlesc "$9")','boundary','$(_agmsg_sqlesc "${10:-}")');")" || return 1
   ( umask 077; printf '%s\n' "$doc" > "$f.tmp.$$" ) && chmod 600 "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
 }
 _ci_rec_field() { _remote_read_config_field "$1" "\$.$2"; }
@@ -6251,7 +6251,7 @@ cmd_connect_into() {
 
   [ "$check" -eq 1 ] || _ci_guard_take "$team"
   # RESUME FIRST: a record of an unfinished run decides before any other check.
-  local stage="" old_id="" pos="" bdir="" resumed=0
+  local stage="" old_id="" pos="" bdir="" resumed=0 boundary=""
   if [ -e "$rec" ]; then
     if ! [ -f "$rec" ] || [ "$(_ci_rec_field "$rec" format)" != "agmsg-connect-into/1" ]; then
       _ci_refuse cut "the record of an unfinished connect ($rec) cannot be read; it was left as it is."
@@ -6276,11 +6276,15 @@ cmd_connect_into() {
       echo "agmsg: the unfinished connect of team '$team' has a record this version does not understand (stage '$stage'). Nothing was done; the record was left as it is." >&2
       _ci_say refused cut 1 ;;
     esac
-    case "$bdir" in "$CONNECTION_ROOT/run/connect-into/$team.backup."[0-9]*Z) ;; *)
+    # the backup folder is exactly "<run>/connect-into/<team>.backup.<UTC stamp>": the literal prefix, a stamp of
+    # fifteen digits/T and a Z, no separator, and not a link
+    local bprefix="$CONNECTION_ROOT/run/connect-into/$team.backup." bstamp
+    bstamp="${bdir#"$bprefix"}"
+    if [ "$bstamp" = "$bdir" ] || ! printf '%s' "$bstamp" | LC_ALL=C grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || [ -L "$bdir" ]; then
       echo "agmsg: the unfinished connect of team '$team' names a backup folder that is not one of its own. Nothing was done; the record was left as it is." >&2
-      _ci_say refused cut 1 ;;
-    esac
-    case "$bdir" in *..*|*/*/..|*[[:space:]]*) echo "agmsg: the backup folder named by the record is not valid. Nothing was done." >&2; _ci_say refused cut 1 ;; esac
+      _ci_say refused cut 1
+    fi
+    boundary="$(_ci_rec_field "$rec" boundary)"; case "$boundary" in null) boundary="" ;; esac
     resumed=1
     [ "$check" -eq 0 ] || { _CI_CHECK=1; _ci_say resumable cut 3; }
     echo "agmsg: finishing the unfinished connect of team '$team' (stage: $stage)." >&2
@@ -6338,6 +6342,16 @@ cmd_connect_into() {
       rm -f "$mf"
       _ci_refuse key_unavailable "the roster of the cloud team could not be read (answer: $mcode)."
     fi
+    # the cloud team's current sequence, read once: the earlier messages are those at or below it
+    local capf ccode
+    capf="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-caps.XXXXXX")"
+    ccode="$(_remote_http_get_json_retrying "$endpoint/v1/capabilities" "$into" "$capf" 2>/dev/null)" || ccode="000"
+    boundary=""
+    if [ "$ccode" = 200 ]; then
+      boundary="$(_remote_sql "SELECT CASE WHEN json_valid('$(LC_ALL=C sed "s/'/''/g" "$capf")') THEN COALESCE(json_extract('$(LC_ALL=C sed "s/'/''/g" "$capf")','\$.current_seq'),'') ELSE '' END;" 2>/dev/null || true)"
+      case "$boundary" in ''|*[!0-9]*) boundary="" ;; esac
+    fi
+    rm -f "$capf"
     local cesc mesc clash
     cesc="$(LC_ALL=C sed "s/'/''/g" "$cfg")"; mesc="$(LC_ALL=C sed "s/'/''/g" "$mf")"
     # the list must be a roster: an object with a members array; anything else is not "no clash"
@@ -6358,7 +6372,7 @@ cmd_connect_into() {
     old_id="$cur_id"
     pos="$(_remote_history_mark "$team")" || { _remote_history_cannot_start_from_now; exit 1; }
     bdir="$CONNECTION_ROOT/run/connect-into/$team.backup.$(date -u +%Y%m%dT%H%M%SZ)"
-    _ci_write_record "$rec" started "$old_id" "$into" "$pos" "$bdir" "$endpoint" "$device_origin" "$sync_kind" || { echo "agmsg: could not write the record of this connect; nothing was changed." >&2; exit 1; }
+    _ci_write_record "$rec" started "$old_id" "$into" "$pos" "$bdir" "$endpoint" "$device_origin" "$sync_kind" "$boundary" || { echo "agmsg: could not write the record of this connect; nothing was changed." >&2; exit 1; }
     stage=started
   fi
 
@@ -6381,7 +6395,7 @@ cmd_connect_into() {
     echo "agmsg: team '$team' is not the team this connect started with (its id or address is not the one recorded). Nothing was done and the record was left as it is." >&2
     _ci_say refused cut 1
   fi
-  _ci_mark() { _ci_write_record "$rec" "$1" "$old_id" "$into" "$pos" "$bdir" "$endpoint" "$device_origin" "$sync_kind" || { echo "agmsg: could not update the record of this connect ($rec)." >&2; _ci_say resumable cut 3; }; stage="$1"; }
+  _ci_mark() { _ci_write_record "$rec" "$1" "$old_id" "$into" "$pos" "$bdir" "$endpoint" "$device_origin" "$sync_kind" "$boundary" || { echo "agmsg: could not update the record of this connect ($rec)." >&2; _ci_say resumable cut 3; }; stage="$1"; }
   trap '' PIPE
   if [ "$rank" -lt 2 ]; then
     _ci_backup "$team" "$cfg" "$bdir" || { echo "agmsg: the backup failed; nothing of the team changed." >&2; rm -f "$rec"; _ci_say refused cut 1; }
@@ -6408,7 +6422,7 @@ cmd_connect_into() {
         else
           echo "agmsg: this server has no route to take the name, so it is not safe to go on. Nothing of team '$team' was changed." >&2
         fi
-        rm -f "$rec"; [ "$bdir" != "$CONNECTION_ROOT/run/connect-into/${bdir##*/}" ] || rm -rf "$CONNECTION_ROOT/run/connect-into/$team.backup.${bdir##*"$team.backup."}"
+        rm -f "$rec"; rm -rf "$CONNECTION_ROOT/run/connect-into/$team.backup.${bdir##*.backup.}"
         if [ "$acode" = 409 ]; then _ci_say refused name_taken 1; else _ci_say refused route_missing 1; fi ;;
       *) rm -f "$ab" "$ar" "$ah"; echo "agmsg: the server's answer was not clear (HTTP $acode). The request may have reached it; run the same line again." >&2; _ci_say resumable cut 3 ;;
     esac
@@ -6459,24 +6473,25 @@ cmd_connect_into() {
   if [ "$sync_kind" != fetch ]; then
     _remote_sync_engine_start "$team" || echo "agmsg: the sync engine did not start; the reason is above. Run: remote.sh sync start $(agmsg_shq "$team")" >&2
   fi
-  if [ "$sync_kind" != fetch ]; then
-    # The cloud team's earlier messages come in as READ for the local members (they are history, not news).
-    # The engine pulls them on its own time, so ask a few times until the number stops changing.
-    local stamp cutoff rd_out n stable=0 tries=0 mem_list
-    stamp="${bdir##*.backup.}"
-    cutoff="$(printf '%s' "$stamp" | sed 's/^\([0-9]\{4\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)T\([0-9]\{2\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)Z$/\1-\2-\3T\4:\5:\6Z/')"
-    mem_list="$(_ci_names "$cfg" | tr -d '[]"' | tr ',' ' ')"
-    if [ -n "$mem_list" ] && [ -n "$cutoff" ]; then
-      while [ "$tries" -lt 10 ] && [ "$stable" -lt 3 ]; do
-        tries=$((tries + 1))
-        # shellcheck disable=SC2086
-        rd_out="$(bash "$SCRIPT_DIR/internal/connect-into-read.sh" "$team" "$pos" "$cutoff" $mem_list 2>/dev/null)" || rd_out=""
-        n="${rd_out##*seen=}"
-        case "$n" in ''|*[!0-9]*) n=0 ;; esac
-        if [ "$n" = "0" ]; then stable=$((stable + 1)); else stable=0; fi
-        [ "$stable" -ge 3 ] || sleep 2
-      done
-    fi
+  # The cloud team's earlier messages come in as READ for the local members (they are history, not news): those
+  # pulled from this server and team at or below the boundary read when the connect began. The line waits for the
+  # pull cursor to reach the boundary (60 s at most), then marks; when that does not happen, it says so once.
+  local rd_out rd_marked=0 rd_seen=0 rd_reached=0 mem_list sid_now rid_now rd_wait="${AGMSG_CONNECT_INTO_READ_WAIT:-60}"
+  case "$rd_wait" in ''|*[!0-9]*) rd_wait=60 ;; esac
+  mem_list="$(_ci_names "$cfg" | tr -d '[]"' | tr ',' ' ')"
+  sid_now="$(_remote_read_config_field "$cfg" '$.remote_binding.server_instance_id')"
+  rid_now="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  if [ "$sync_kind" != fetch ] && [ -n "$boundary" ] && [ -n "$mem_list" ] && [ -n "$sid_now" ] && [ -n "$rid_now" ]; then
+    # shellcheck disable=SC2086
+    rd_out="$(bash "$SCRIPT_DIR/internal/connect-into-read.sh" "$team" "$sid_now" "$rid_now" "$boundary" "$rd_wait" $mem_list 2>/dev/null)" || rd_out=""
+    case "$rd_out" in marked=*" seen="*" reached="*)
+      rd_marked="${rd_out#marked=}"; rd_marked="${rd_marked%% *}"
+      rd_seen="${rd_out#*seen=}"; rd_seen="${rd_seen%% *}"
+      rd_reached="${rd_out##*reached=}" ;;
+    esac
+  fi
+  if [ "$boundary" != "" ] && [ "$boundary" != 0 ] && { [ "$rd_reached" != 1 ] || [ "$rd_marked" != "$rd_seen" ]; }; then
+    echo "agmsg: the $boundary earlier messages of the cloud team may show as unread here." >&2
   fi
   rm -f "$rec"
   echo "Connected: team '$team' is now connected to the cloud team, with its members and its history kept here. Earlier messages stay on this computer." >&2

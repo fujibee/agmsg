@@ -224,6 +224,12 @@ FAIL_AFTER = {}
 for _item in [x for x in os.environ.get("MOCK_FAIL_AFTER", "").split(",") if x]:
     _parts = _item.split(":")
     FAIL_AFTER[_parts[0]] = [int(_parts[1]), int(_parts[2]), 0, int(_parts[3]) if len(_parts) > 3 else 1 << 30]
+# MOCK_DELAY_AFTER="<path>:<n>:<seconds>[,...]": the first n requests to that path answer at once, every later one
+# waits that many seconds first (a slow first page of history).
+DELAY_AFTER = {}
+for _item in [x for x in os.environ.get("MOCK_DELAY_AFTER", "").split(",") if x]:
+    _parts = _item.split(":")
+    DELAY_AFTER[_parts[0]] = [int(_parts[1]), float(_parts[2]), 0]
 DEVICE_SECRET = "mocksecret0123456789abcdef0123456789abcdef"
 # Accounts credential, as the contract pins it: a device is approved with both
 # public keys; a signed single-use nonce buys a 15-minute opaque access token.
@@ -726,6 +732,11 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _limit_refusal(self):
+        da = DELAY_AFTER.get(self.path.split("?", 1)[0])
+        if da is not None:
+            da[2] += 1
+            if da[2] > da[0]:
+                time.sleep(da[1])
         fa = FAIL_AFTER.get(self.path.split("?", 1)[0])
         if fa is not None:
             fa[2] += 1
