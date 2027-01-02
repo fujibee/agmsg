@@ -173,3 +173,7 @@ export function leaderSocketDirIsLax(leaderSocketPath) {
     return false;
   }
 }
+
+
+// Missing, stale, malformed or expired holds preserve normal delivery.
+export { readHold as readGrokNoticeHold } from "../../internal/grok-notice-hold.mjs";

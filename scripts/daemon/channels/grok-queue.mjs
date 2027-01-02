@@ -24,7 +24,7 @@ import {
   storeHasMessageTables,
   readUnreadSnapshot,
 } from "./codex-queue-store.mjs";
-import { leaderSocketDirIsLax, listGrokRegistrations, readGrokPendingReason, readGrokWitness } from "./grok-queue-store.mjs";
+import { grokWitnessPath, readGrokNoticeHold, leaderSocketDirIsLax, listGrokRegistrations, readGrokPendingReason, readGrokWitness } from "./grok-queue-store.mjs";
 import { pokeNudgeText } from "./terminal-poke-types.mjs";
 import { probeLeaderListening, runGrokNudge } from "./grok-queue-io.mjs";
 
@@ -161,6 +161,7 @@ export function createGrokQueueChannel({
   log = (message) => logLine(installRoot, message),
   listSeats = listGrokRegistrations,
   readWitness = (team, agent) => readGrokWitness(installRoot, team, agent),
+  readHold = (team, agent, witness) => readGrokNoticeHold(grokWitnessPath(installRoot, team, agent), witness, now()),
   readPendingReason = (team, agent) => readGrokPendingReason(installRoot, team, agent),
   nudgeText = (cmdName) => pokeNudgeText(installRoot, "grok-build", cmdName),
   readDriver = readStorageDriver,
@@ -174,6 +175,7 @@ export function createGrokQueueChannel({
   cmdName = installRoot.split(/[\\/]/).filter(Boolean).pop() ?? "agmsg",
 }) {
   let stopped = false;
+  const holdCounts = new Map();
   const book = createSeatBook(now);
   let rosterReasons = new Map();
   let activePoll = null;
@@ -295,6 +297,17 @@ export function createGrokQueueChannel({
       saveSeat(book, { seat: key, state: "addressable", reason: permsWarning });
       return;
     }
+
+    const hold = readHold(team, agent, witnessResult.witness);
+    if (hold) {
+      const count = (holdCounts.get(key) ?? 0) + 1;
+      holdCounts.set(key, count);
+      saveSeat(book, { seat: key, state: "pending", reason: "tool_turn_hold" });
+      log(JSON.stringify({ event: "notice_deferred", channel: "grok_queue", seat: key,
+        reason: "tool_turn_hold", count, deadline: hold.deadline }));
+      return;
+    }
+    holdCounts.delete(key);
 
     if (lastNotifiedMarker.get(key) === ownMarker) {
       // Already successfully nudged for this exact unread set; the turn it

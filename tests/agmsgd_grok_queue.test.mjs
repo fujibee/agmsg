@@ -4,7 +4,7 @@ import { isolateTerminalEnv } from "./fixture-env.mjs";
 isolateTerminalEnv();
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -315,4 +315,37 @@ test('the nudge call receives the witness-recorded cwd, sessionId and leaderSock
   assert.equal(state.seenArgs.sessionId, 'sess-1');
   assert.equal(state.seenArgs.leaderSocket, '/tmp/fake.sock');
   await channel.stop();
+});
+
+test('tool hold defers unread transitions without advancing the accepted marker', async (t) => {
+  let held = true;
+  const f = channelFixture(t, { readHold: () => held ? { deadline: Date.now() + 1000 } : null });
+  await f.channel.pollOnce();
+  assert.equal(f.state.nudgeCalls, 0);
+  f.state.sequence += 1;
+  await f.channel.pollOnce();
+  assert.equal(f.state.nudgeCalls, 0);
+  held = false;
+  await f.channel.pollOnce();
+  assert.equal(f.state.nudgeCalls, 1);
+});
+
+test('real tool hold expires and a new destination cannot inherit it', async (t) => {
+  const { grokWitnessPath } = await import('../scripts/daemon/channels/grok-queue-store.mjs');
+  const { updateHold, GROK_NOTICE_HOLD_MS } = await import('../scripts/internal/grok-notice-hold.mjs');
+  const f = channelFixture(t);
+  const path = grokWitnessPath(f.state.options.installRoot, 'test', 'ga1');
+  f.state.witness.pid_start = '1';
+  writeFileSync(path, JSON.stringify(f.state.witness));
+  const now = f.state.options.now();
+  updateHold('begin', path, 'sess-1', '', now);
+  await f.channel.pollOnce();
+  assert.equal(f.state.nudgeCalls, 0);
+  f.state.hours = GROK_NOTICE_HOLD_MS / 3_600_000;
+  await f.channel.pollOnce();
+  assert.equal(f.state.nudgeCalls, 1);
+  f.state.sequence += 1;
+  f.state.witness.leader_socket = '/next.sock';
+  await f.channel.pollOnce();
+  assert.equal(f.state.nudgeCalls, 2);
 });
