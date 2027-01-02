@@ -4,6 +4,7 @@
 // helpers (message store path/open/snapshot, storage driver) are reused
 // directly from there rather than duplicated.
 
+import { NATIVE_NOTICE_SCHEMA } from "./notice-hold.mjs";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { roleSessionPath } from "./codex-queue-store.mjs";
@@ -38,6 +39,7 @@ export function ensureClaudeCodeChannelSchema(db) {
   db.exec("BEGIN IMMEDIATE;");
   try {
     db.exec(CLAUDE_CODE_CHANNEL_SCHEMA);
+    db.exec(NATIVE_NOTICE_SCHEMA);
     // A table created before the transcript position was recorded gains the column.
     const columns = db.prepare("PRAGMA table_info(beta_claude_queue)").all();
     if (!columns.some((column) => column.name === "transcript_pos")) {

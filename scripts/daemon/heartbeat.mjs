@@ -86,7 +86,8 @@ export function clearHeartbeat(db, root, gen) {
   });
 }
 
-export function queryDaemon(socketPath, type, timeoutMs = 2000) {
+export function queryDaemon(socketPath, request, timeoutMs = 2000) {
+  const message = typeof request === 'string' ? { type: request } : request;
   return new Promise(resolve => {
     const socket = createConnection(socketPath);
     let buffer = '', finished = false;
@@ -100,12 +101,12 @@ export function queryDaemon(socketPath, type, timeoutMs = 2000) {
     const timer = setTimeout(() => done(null), timeoutMs);
     socket.on('connect', () => {
       socket.write(JSON.stringify({ type: 'hello', protocol: PROTOCOL_VERSION, role: 'control' }) + '\n');
-      socket.write(JSON.stringify({ type }) + '\n');
+      socket.write(JSON.stringify(message) + '\n');
     });
     socket.on('data', chunk => {
       buffer += chunk.toString('utf8');
       for (const line of buffer.split('\n')) {
-        try { const message = JSON.parse(line); if (message?.type === type) done(message); } catch { /* incomplete frame */ }
+        try { const response = JSON.parse(line); if (response?.type === message.type) done(response); } catch { /* incomplete frame */ }
       }
     });
     socket.on('error', () => done(null));
@@ -151,6 +152,20 @@ export async function checkStartLiveness(root, {
 if (existsSync(process.argv[1] ?? '') && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   const root = process.argv[2];
   try {
+    const ackFlag = process.argv[3];
+    if (ackFlag === '--notice-ack' || ackFlag === '--codex-notice-ack') {
+      const [, , , , team, agent, nonce] = process.argv;
+      const { owner } = readLivenessRecord(root);
+      if (owner?.state === 'ready' && owner.socket) {
+        const notice = { team, agent, nonce };
+        if (ackFlag === '--codex-notice-ack' ||
+            !await queryDaemon(owner.socket, { type: 'notice_ack', ...notice }, 500)) {
+          // An older running daemon may only recognize the Codex request.
+          await queryDaemon(owner.socket, { type: 'codex_notice_ack', ...notice }, 500);
+        }
+      }
+      process.exit(0);
+    }
     const result = process.argv.includes('--start')
       ? await checkStartLiveness(root)
       : await observeLiveness(root, readLivenessRecord(root));

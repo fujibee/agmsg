@@ -349,3 +349,68 @@ STUB
   [ ! -e "$TEST_SKILL_DIR/run/entry-approval-link" ]
 }
 
+_setup_entry_notice_probe() {
+  TEST_NOTICE_ARGS="$BATS_TEST_TMPDIR/entry-notice.args"
+  TEST_NOTICE_NODE="$BATS_TEST_TMPDIR/entry-notice-node"
+  cat > "$TEST_NOTICE_NODE" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >> "$TEST_NOTICE_ARGS"
+SH
+  chmod +x "$TEST_NOTICE_NODE"
+  mkdir -p "$TEST_SKILL_DIR/run"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "CREATE TABLE IF NOT EXISTS meta (node_path TEXT); DELETE FROM meta; INSERT INTO meta VALUES ('$TEST_NOTICE_NODE');"
+  export TEST_NOTICE_ARGS
+}
+
+@test "entry forwards --notice-nonce to inbox for unread and empty inboxes, and skips ack on mark-read failure" {
+  _setup_entry_notice_probe
+  bash "$SCRIPTS/send.sh" testteam bob alice "notice mail" >/dev/null
+  entry testteam alice --notice-nonce entry-unread-1
+  [ "$status" -eq 0 ]
+  like "$output" "*notice mail*"
+  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+  [ "$(tail -1 "$TEST_NOTICE_ARGS")" = "entry-unread-1" ]
+
+  rm -f "$TEST_NOTICE_ARGS"
+  entry testteam alice --notice-nonce entry-empty-1
+  [ "$status" -eq 0 ]
+  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+  [ "$(tail -1 "$TEST_NOTICE_ARGS")" = "entry-empty-1" ]
+
+  rm -f "$TEST_NOTICE_ARGS"
+  bash "$SCRIPTS/send.sh" testteam bob alice "fail mail" >/dev/null
+  printf '\n%s\n' 'storage_mark_read_batch() { return 1; }' >> "$SCRIPTS/drivers/storage/sqlite.sh"
+  entry testteam alice --notice-nonce entry-fail-1
+  [ "$status" -eq 0 ]
+  like "$output" "*I could not record them as read here*"
+  [ ! -e "$TEST_NOTICE_ARGS" ]
+}
+
+@test "entry rejects missing/invalid --notice-nonce and unknown options with exit 2 without reading the inbox" {
+  _setup_entry_notice_probe
+  bash "$SCRIPTS/send.sh" testteam bob alice "do not read" >/dev/null
+
+  run bash "$SCRIPTS/entry.sh" testteam alice --notice-nonce
+  [ "$status" -eq 2 ]; unlike "$output" "*do not read*"; [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  run bash "$SCRIPTS/entry.sh" testteam alice --notice-nonce 'bad;nonce'
+  [ "$status" -eq 2 ]; unlike "$output" "*do not read*"; [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  run bash "$SCRIPTS/entry.sh" testteam alice --notice-nonce 'two words'
+  [ "$status" -eq 2 ]; unlike "$output" "*do not read*"; [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  run bash "$SCRIPTS/entry.sh" testteam alice --unknown-flag
+  [ "$status" -eq 2 ]; unlike "$output" "*do not read*"; [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  # Message stays unread.
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  like "$output" "*do not read*"
+}
+
+@test "claude-code and codex notice-ack templates and SKILL.md point at entry.sh --notice-nonce" {
+  grep -qF "scripts/entry.sh \$TEAM \$AGENT --notice-nonce '<nonce>'" "$BATS_TEST_DIRNAME/../scripts/drivers/types/claude-code/template.md"
+  grep -qF "scripts/entry.sh \$TEAM \$AGENT --notice-nonce '<nonce>'" "$BATS_TEST_DIRNAME/../scripts/drivers/types/codex/template.md"
+  grep -qF "scripts/entry.sh \$TEAM \$AGENT --notice-nonce '<nonce>'" "$BATS_TEST_DIRNAME/../SKILL.md"
+}
+
