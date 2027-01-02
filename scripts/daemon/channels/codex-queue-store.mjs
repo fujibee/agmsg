@@ -22,6 +22,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS beta_codex_queue_one_pending
   ON beta_codex_queue(seat) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS beta_codex_queue_latest
   ON beta_codex_queue(seat, id DESC);
+-- The writer reservation and the accepted inbox notice have different lifetimes.
+CREATE TABLE IF NOT EXISTS beta_codex_notice (
+  seat TEXT PRIMARY KEY,
+  queue_id INTEGER NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS beta_codex_seat (
   seat TEXT PRIMARY KEY,
   thread TEXT,
