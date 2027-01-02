@@ -286,11 +286,15 @@ export async function followRemoteTeamName(config, remoteTeamName, dependencies 
   }
 
   // Rule 2: a name that doesn't follow never becomes an alias, and is never
-  // recorded at all -- not even for display. There is nothing here that
-  // needs its own status text, its own id check, or its own row shape to
-  // get wrong: "my-team stays my-team" already says everything this case
-  // means, and it is what happens when this function simply returns.
-  if (!isFollowableAliasName(remoteTeamName)) return;
+  // recorded at all -- not even for display. Treated exactly like a revert
+  // to the local name: if an alias was previously recorded, it is now
+  // showing a name the server no longer offers, so it is removed rather
+  // than left running. The binding check above has already confirmed this
+  // is safe -- the row being cleared is this same team's own.
+  if (!isFollowableAliasName(remoteTeamName)) {
+    if (currentAliasLine !== undefined) await writeTeamAliasesFile(file, others, dependencies);
+    return;
+  }
 
   // Rule 4: a real folder always wins, including one that appears AFTER an
   // alias was written -- self-heal by dropping the alias row.

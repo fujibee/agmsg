@@ -82,8 +82,15 @@ test("a name with an embedded line break and tabs -- the exact shape that could 
   assert.equal(fs.writes.length, 0);
 });
 
-test("an unfollowable name leaves an existing, earlier-followable alias exactly as it is -- unfollowable is refused before it ever reaches a write", async () => {
+test("an unfollowable name removes an existing, earlier-followable alias -- treated like a revert, not left running on a name the server no longer offers", async () => {
   const fs = fakeFs({ existingLines: ["my-team\tid-1\tagmsg"] });
+  await followRemoteTeamName(config(), "red team", fs);
+  assert.equal(fs.writes.length, 1);
+  assert.equal(fs.writes[0].text, "");
+});
+
+test("an unfollowable name with no existing alias writes nothing at all", async () => {
+  const fs = fakeFs();
   await followRemoteTeamName(config(), "red team", fs);
   assert.equal(fs.writes.length, 0);
 });
