@@ -167,28 +167,42 @@ function teamDirPath(team) {
 const TEAM_ALIAS_SOURCE_TEAM = "my-team";
 const TEAM_ALIAS_UNFOLLOWABLE_KEY = "my-team-unfollowable";
 
-// Only a name with no whitespace, comma, or shell-special character is ever
-// followed (letters and digits of any language, dot, dash, underscore).
-// Deny-list, not an ASCII allow-list, so a name in any script still passes:
-// only the specific characters that would let this alias break another
-// parser downstream (argv splitting on whitespace, a comma-joined list, a
-// shell metacharacter) are rejected. Mirrors scripts/lib/team-alias.sh's own
-// rule 2, enforced here since this is the only writer.
+// A positive rule, not a deny-list against requireName's own (requireName
+// rejects every dot at all, which is a real name this feature must still be
+// able to follow): letters and digits of any language, dot, dash, and
+// underscore, 1-128 code points, NFC-normalized. Anything else -- whitespace,
+// a comma, a shell-special character, a control character, a slash -- is
+// simply not in the set, so none of it needs its own rejection rule. Mirrors
+// scripts/lib/team-alias.sh's own rule 2, enforced here since this is the
+// only writer.
 function isFollowableAliasName(name) {
-  if (/[\s,]/u.test(name)) return false;
-  if (/[;&|`$()<>'"\\*?[\]{}!#~^%=+@:/]/u.test(name)) return false;
-  return true;
+  if (typeof name !== "string" || name.startsWith("-") || name === "." || name === "..") return false;
+  const length = [...name].length;
+  return length >= 1 && length <= 128 &&
+    /^[\p{L}\p{N}._-]+$/u.test(name) && name === name.normalize("NFC");
 }
 
 function teamAliasLines(text) {
   return text.split("\n").filter((line) => line.length > 0);
 }
 
-async function localTeamId(team, dependencies) {
+// The fields that decide whether an alias write is still talking about the
+// SAME local team and the SAME server binding it was asked about -- read
+// fresh, right before the write, never reused from the snapshot `config`
+// was built from. A pull that takes a while can straddle a rename: "my-team"
+// renamed away and a fresh "my-team" created while the old one's answer was
+// still in flight would otherwise bind that answer's name to whatever the
+// folder holds by the time the write happens, not to the team the answer was
+// actually about.
+async function currentTeamBinding(team, dependencies) {
   const readFileCall = dependencies.readFileCall ?? readFile;
   try {
     const raw = JSON.parse(await readFileCall(teamConfigPath(team), "utf8"));
-    return typeof raw?.team_id === "string" && raw.team_id.length > 0 ? raw.team_id : null;
+    return {
+      team_id: typeof raw?.team_id === "string" ? raw.team_id : null,
+      remote_team_id: raw?.remote_binding?.remote_team_id ?? null,
+      server_instance_id: raw?.remote_binding?.server_instance_id ?? null,
+    };
   } catch {
     return null;
   }
@@ -222,15 +236,15 @@ async function writeTeamAliasesFile(file, lines, dependencies = {}) {
 export async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
   const readFileCall = dependencies.readFileCall ?? readFile;
   const statCall = dependencies.statCall ?? stat;
-  const teamIdCall = dependencies.teamIdCall ?? ((team) => localTeamId(team, dependencies));
+  const currentBindingCall = dependencies.currentBindingCall ?? ((team) => currentTeamBinding(team, dependencies));
   // Rule 1: only the default fresh team follows at all.
   if (config.local_team !== TEAM_ALIAS_SOURCE_TEAM) return;
+  // "Missing" only -- shape (rule 2, including the protocol's own general
+  // bounds) is judged below, by isFollowableAliasName, not by requireName:
+  // requireName also exists to keep a name out of a filesystem path, which
+  // is a stricter job than "safe to print and safe to split on" and wrongly
+  // excludes a dot this feature is meant to follow.
   if (typeof remoteTeamName !== "string") return;
-  try {
-    requireName(remoteTeamName, "team_name");
-  } catch {
-    return;
-  }
 
   let file;
   try {
@@ -258,15 +272,21 @@ export async function followRemoteTeamName(config, remoteTeamName, dependencies 
     return;
   }
 
-  // Rule 2: a name that doesn't follow never becomes a usable alias --
-  // recorded for display only (remote status reads this row), and any
-  // EXISTING alias from an earlier, followable round is left exactly as
-  // it is; this round just didn't produce a better one.
+  // Rule 2: a name that doesn't follow never becomes a usable alias. It is
+  // recorded for display only (remote status reads this row), and a good
+  // alias gone bad does NOT keep the old one active -- this server has
+  // stopped offering that name, so routing mail by it is exactly as stale
+  // as the rename-and-recreate race rule 3 exists to catch. The row's
+  // middle column is never left empty: an empty field next to another tab
+  // collapses under bash's `read` (tab is whitespace there, so two of them
+  // in a row act as one delimiter), which silently shifts every field after
+  // it. A "-" placeholder when no id is known keeps the column non-empty
+  // either way.
   if (!isFollowableAliasName(remoteTeamName)) {
-    const wanted = `${TEAM_ALIAS_UNFOLLOWABLE_KEY}\t\t${remoteTeamName}`;
-    if (currentUnfollowableLine !== wanted) {
-      const rest = currentAliasLine !== undefined ? [...others, currentAliasLine, wanted] : [...others, wanted];
-      await writeTeamAliasesFile(file, rest, dependencies);
+    const idColumn = config.team_id || "-";
+    const wanted = `${TEAM_ALIAS_UNFOLLOWABLE_KEY}\t${idColumn}\t${remoteTeamName}`;
+    if (currentUnfollowableLine !== wanted || currentAliasLine !== undefined) {
+      await writeTeamAliasesFile(file, [...others, wanted], dependencies);
     }
     return;
   }
@@ -292,13 +312,23 @@ export async function followRemoteTeamName(config, remoteTeamName, dependencies 
     return;
   }
 
-  // Rule 3: bind the alias to the team's own immutable id, not just the
-  // folder name, so a rename-away-and-recreate under the same folder name
-  // can never inherit a stale alias minted for whatever used to live
-  // there.
-  const teamId = await teamIdCall(config.local_team);
-  if (typeof teamId !== "string" || teamId.length === 0) return;
-  const wantedAliasLine = `${TEAM_ALIAS_SOURCE_TEAM}\t${teamId}\t${remoteTeamName}`;
+  // Rule 3: bind the alias to the team's own immutable id -- the one this
+  // whole `config` was snapshotted with, at the START of this cycle, never
+  // one re-read at write time -- and validate that snapshot is STILL
+  // current right before writing. A pull spans network time; a rename-away
+  // and a fresh my-team created in between would otherwise let this round's
+  // (old) answer get bound to whatever now lives in the folder. If the id,
+  // the remote team id, or the server instance id have moved since the
+  // snapshot was taken, this round's answer is stale for whatever is here
+  // now -- skip it rather than publish a wrong binding.
+  if (typeof config.team_id !== "string" || config.team_id.length === 0) return;
+  const fresh = await currentBindingCall(config.local_team);
+  if (!fresh || fresh.team_id !== config.team_id ||
+      fresh.remote_team_id !== config.remote_team_id ||
+      fresh.server_instance_id !== config.server_instance_id) {
+    return;
+  }
+  const wantedAliasLine = `${TEAM_ALIAS_SOURCE_TEAM}\t${config.team_id}\t${remoteTeamName}`;
   if (currentAliasLine === wantedAliasLine && !dropUnfollowable) return;
   await writeTeamAliasesFile(file, [...others, wantedAliasLine], dependencies);
 }
@@ -1603,7 +1633,14 @@ async function readConnectedBinding(team) {
   const bytes = await readBoundedAuthorityFile(
     teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
   const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  return connectedBinding(parseStrictJson(source), team);
+  const parsed = parseStrictJson(source);
+  const binding = connectedBinding(parsed, team);
+  // The LOCAL team's own immutable id (minted once by join.sh, never moved by
+  // a rename) rides along too -- not part of remote_binding, but every caller
+  // that needs to tell "this team" apart from "whatever is in this folder
+  // now" needs it from the same read as the rest of the snapshot.
+  binding.local_team_id = typeof parsed?.team_id === "string" ? parsed.team_id : null;
+  return binding;
 }
 
 function ageTrustPath(config) {
@@ -1702,6 +1739,11 @@ export async function loadConfig(team) {
   // same own/default-or-absent value remote.sh's connect already decided and wrote, and a
   // fresh read here means an old sync config file never needs a migration for it.
   value.team_mode = binding.team_mode;
+  // Snapshotted at cycle start, alongside server_instance_id/remote_team_id --
+  // the id this whole config object speaks for. followRemoteTeamName checks
+  // it again, fresh, right before writing: this alone only proves what the
+  // folder's id was when the cycle BEGAN, which is not enough on its own.
+  value.team_id = binding.local_team_id;
   return value;
 }
 
