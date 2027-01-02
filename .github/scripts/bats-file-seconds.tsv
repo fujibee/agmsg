@@ -227,6 +227,7 @@ test_sync_read_apply_one_pass.bats	46
 test_sync_read_ranges.bats	55
 test_sync_read_state_incremental.bats	429
 test_team.bats	101
+test_team_alias.bats	9
 test_team_guidance_usage.bats	1
 test_team_list.bats	23
 test_team_list_counts.bats	22

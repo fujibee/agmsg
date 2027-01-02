@@ -190,7 +190,7 @@ async function writeTeamAliasesFile(file, lines, dependencies = {}) {
   await renameCall(tmp, file);
 }
 
-async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
+export async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
   const readFileCall = dependencies.readFileCall ?? readFile;
   const statCall = dependencies.statCall ?? stat;
   // Rule 1: only the default fresh team follows at all.
