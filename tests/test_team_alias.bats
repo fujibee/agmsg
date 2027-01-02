@@ -37,32 +37,32 @@ write_alias() {   # <shown-name> [team-id]
   write_alias agmsg
   run bash "$SCRIPTS/send.sh" my-team alice bob "text form names the shown name"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Sent to bob in team my-team (called agmsg)"* ]]
-  run bash -c 'bash "$1/send.sh" my-team alice bob "json form stays real name only" --json 2>/dev/null' _ "$SCRIPTS"
+  grep -qF "Sent to bob in team my-team (called agmsg)" <<<"$output"
+  run bash "$SCRIPTS/send.sh" my-team alice bob "json form stays real name only" --json
   [ "$status" -eq 0 ]
-  [[ "$output" != *"agmsg"* ]]
+  ! grep -qF "called" <<<"$output"
 }
 
 @test "team.sh's 'Team:' header names the shown name too, text only, never in --json" {
   write_alias agmsg
   run bash "$SCRIPTS/team.sh" my-team
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Team: my-team (called agmsg)"* ]]
+  grep -qF "Team: my-team (called agmsg)" <<<"$output"
   run bash "$SCRIPTS/team.sh" my-team --json
   [ "$status" -eq 0 ]
-  [[ "$output" != *"agmsg"* ]]
+  ! grep -qF "agmsg" <<<"$output"
 }
 
 @test "whoami keeps teams= as the folder name always, and adds one note line when a second name is in effect" {
   run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
   [ "$status" -eq 0 ]
-  [[ "$output" == *"teams=my-team"* ]]
+  grep -qF "teams=my-team" <<<"$output"
   before="$output"
   write_alias agmsg
   run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
   [ "$status" -eq 0 ]
-  [[ "$output" == *"teams=my-team"* ]]
-  [[ "$output" != *"teams=agmsg"* ]]
+  grep -qF "teams=my-team" <<<"$output"
+  [ -z "$(grep -oF "teams=agmsg" <<<"$output")" ]
   [[ "$output" == *"team my-team is called agmsg; use either name"* ]]
 }
 
@@ -76,7 +76,7 @@ write_alias() {   # <shown-name> [team-id]
   write_alias agmsg "an-id-nobody-has"
   run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
   [ "$status" -eq 0 ]
-  [[ "$output" == *"teams=my-team"* ]]
+  grep -qF "teams=my-team" <<<"$output"
   [[ "$output" != *"is called agmsg"* ]]
 }
 
@@ -102,7 +102,7 @@ write_alias() {   # <shown-name> [team-id]
   cp "$SCRIPTS/../teams/my-team/config.json" "$SCRIPTS/../teams/agmsg/config.json"
   run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
   [ "$status" -eq 0 ]
-  [[ "$output" == *"teams=my-team"* ]]
+  grep -qF "teams=my-team" <<<"$output"
   [[ "$output" != *"is called agmsg"* ]]
 }
 
@@ -110,7 +110,7 @@ write_alias() {   # <shown-name> [team-id]
   write_alias agmsg
   run bash "$SCRIPTS/join.sh" agmsg erin claude-code "$BATS_TEST_TMPDIR/p5"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"joining that team, not creating a new one"* ]]
+  grep -qF "joining that team, not creating a new one" <<<"$output"
   [ ! -d "$SCRIPTS/../teams/agmsg" ]
   run bash "$SCRIPTS/team.sh" my-team
   [ "$status" -eq 0 ]
@@ -128,7 +128,7 @@ write_alias() {   # <shown-name> [team-id]
 
 @test "remote status --json carries no alias field at all when .aliases is absent" {
   run bash "$SCRIPTS/remote.sh" status my-team --json
-  [[ "$output" != *"shown_name_shadowed_by_local_folder"* ]]
+  [ -z "$(grep -oF "shown_name_shadowed_by_local_folder" <<<"$output")" ]
   [[ "$output" != *"shown_name_not_followable"* ]]
 }
 
@@ -141,6 +141,6 @@ write_alias() {   # <shown-name> [team-id]
     echo "shown=$_AGMSG_TEAM_ALIAS_RESULT"
   '
   [ "$status" -eq 0 ]
-  [[ "$output" == *"resolved=my-team"* ]]
+  grep -qF "resolved=my-team" <<<"$output"
   [[ "$output" == *"shown=my-team"* ]]
 }

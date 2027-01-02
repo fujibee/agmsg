@@ -100,15 +100,17 @@ source "$SCRIPT_DIR/lib/storage.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/team-alias.sh"
 agmsg_team_resolve_alias_to_dir "$TEAM"; TEAM="$_AGMSG_TEAM_ALIAS_RESULT"
-# Text only, never --json: the one place a human reads "Sent to ... in team
-# X" gets the shown name alongside the real one when they differ; a program
-# reading this line (there is none known to -- this was checked before
-# adding it) would see the real name first either way.
-agmsg_team_display_name "$TEAM"; _agmsg_team_shown="$_AGMSG_TEAM_ALIAS_RESULT"
-if [ "$_agmsg_team_shown" != "$TEAM" ]; then
-  _agmsg_team_said="$TEAM (called $_agmsg_team_shown)"
-else
-  _agmsg_team_said="$TEAM"
+# Text only, never --json -- not even on --json's own stderr, which is
+# still the people-facing channel under --json (see _O below) but this
+# command's --json contract is "every byte as before" there too: the one
+# place a human reads "Sent to ... in team X" gets the shown name alongside
+# the real one only outside --json.
+_agmsg_team_said="$TEAM"
+if [ "$JSON" -eq 0 ]; then
+  agmsg_team_display_name "$TEAM"; _agmsg_team_shown="$_AGMSG_TEAM_ALIAS_RESULT"
+  if [ "$_agmsg_team_shown" != "$TEAM" ]; then
+    _agmsg_team_said="$TEAM (called $_agmsg_team_shown)"
+  fi
 fi
 # storage-full-notice.sh is sourced lazily, only once a refusal record's own
 # path tests present with a bare [ -f ] -- see the call sites below.
