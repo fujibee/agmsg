@@ -1,0 +1,270 @@
+#!/usr/bin/env bats
+#
+# remote.sh connect --into <cloud-team-id>: a LOCAL team takes the id and the key of a team that already
+# exists on the server, keeps its members and its history (older messages are never sent), and the server's
+# one conditional route takes the name. The server is the fixture in helpers/mock_remote_server.py, which
+# seals the key bundle with the real age tool.
+
+load test_helper
+
+setup() {
+  setup_test_env
+  export AGMSG_AGENT_PID=""
+  MOCK_PYTHON3="$(command -v python3)"
+  MOCK_PID=""
+}
+
+teardown() {
+  local pidfile pid
+  for pidfile in "$TEST_SKILL_DIR"/run/remote-sync.*.pid; do
+    [ -f "$pidfile" ] || continue
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    kill_if_ours "$pid" "$SCRIPTS/internal/remote-sync.mjs"
+  done
+  [ -z "$MOCK_PID" ] || kill_if_ours "$MOCK_PID" "mock_remote_server.py" "$TEST_SKILL_DIR/"
+  teardown_test_env
+}
+
+pid_is_ours() {
+  local pid="$1" cmdline fragment; shift
+  # shellcheck disable=SC1091
+  . "$SCRIPTS/lib/compat.sh"
+  cmdline="$(compat_get_cmdline "$pid" 2>/dev/null || true)"
+  [ -n "$cmdline" ] || return 1
+  for fragment in "$@"; do
+    case "$cmdline" in *"$fragment"*) ;; *) return 1 ;; esac
+  done
+  return 0
+}
+kill_if_ours() {
+  local pid="$1"
+  pid_is_ours "$@" || return 0
+  kill "$pid" 2>/dev/null || true
+  wait_for_pid_exit "$pid" || { pid_is_ours "$@" && kill -KILL "$pid" 2>/dev/null || true; }
+}
+
+has() { case "$1" in *"$2"*) return 0 ;; esac; return 1; }
+lacks() { case "$1" in *"$2"*) return 1 ;; esac; return 0; }
+
+skip_if_no_age() {
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
+    agmsg_age_unavailable "age/age-keygen not installed"
+}
+
+FEATURES="device-approval,key-escrow,team-mode-header"
+
+start_mock() {
+  : > "$TEST_SKILL_DIR/server.port"
+  env "$@" "$MOCK_PYTHON3" "$BATS_TEST_DIRNAME/helpers/mock_remote_server.py" 0 "$TEST_SKILL_DIR/server.port" \
+    </dev/null > "$TEST_SKILL_DIR/server.port" 2>"$TEST_SKILL_DIR/server.log" 3>&- &
+  MOCK_PID=$!
+  wait_for_file_contains "$TEST_SKILL_DIR/server.port" '^[0-9][0-9]*$'
+  ENDPOINT="http://127.0.0.1:$(cat "$TEST_SKILL_DIR/server.port")"
+}
+
+stop_engine() {
+  local team="$1" pidfile pid
+  pidfile="$TEST_SKILL_DIR/run/remote-sync.$team.pid"
+  [ -f "$pidfile" ] || return 0
+  pid="$(cat "$pidfile")"
+  kill_if_ours "$pid" "$SCRIPTS/internal/remote-sync.mjs"
+  rm -f "$pidfile"
+}
+
+cfg_of() { printf '%s' "$TEST_SKILL_DIR/teams/$1/config.json"; }
+
+# make_cloud_team: the team "cloud" (member alice) is connected once, so the fixture holds its id, its
+# roster and its key; then it is removed from this computer, as if another computer had made it. Sets CLOUD_ID.
+make_cloud_team() {
+  bash "$SCRIPTS/join.sh" cloud alice claude-code /tmp/project-a
+  CLOUD_ID="$(jq -r '.team_id' "$(cfg_of cloud)")"
+  start_mock MOCK_FEATURES="$FEATURES" MOCK_PULL_TEAM_ID="$CLOUD_ID" MOCK_TEAM_CIPHER_PROFILE=age-v1 \
+    MOCK_ESCROW_DEVICE_REPLACE=1 MOCK_ADOPT_NAME="${ADOPT:-ok}" "$@"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" cloud
+  [ "$status" -eq 0 ]
+  stop_engine cloud
+  CLOUD_KEY="$(jq -r '.remote_key.current.key_id' "$(cfg_of cloud)")"
+  run bash "$SCRIPTS/remote.sh" disconnect cloud
+  rm -rf "$TEST_SKILL_DIR/teams/cloud" "$TEST_SKILL_DIR/run/remote-credentials/cloud" "$TEST_SKILL_DIR/db/remote-sync/cloud.json"
+}
+
+# make_local_team: the computer's own team "mine" with members bob and carol and three messages.
+make_local_team() {
+  bash "$SCRIPTS/join.sh" mine bob claude-code /tmp/project-b
+  bash "$SCRIPTS/join.sh" mine carol claude-code /tmp/project-c
+  bash "$SCRIPTS/send.sh" mine bob carol "old one"
+  bash "$SCRIPTS/send.sh" mine carol bob "old two"
+  bash "$SCRIPTS/send.sh" mine bob carol "old three"
+  OLD_ID="$(jq -r '.team_id' "$(cfg_of mine)")"
+}
+
+into_json() { printf '%s' "$output" | grep '^{' | tail -1; }
+
+@test "connect --into: --help names the option; a connect without it is unchanged" {
+  run bash "$SCRIPTS/remote.sh" connect --help
+  [ "$status" -eq 0 ]
+  has "$output" "--into <cloud-team-id>"
+  has "$output" "--encrypted-only"
+}
+
+@test "connect --into --check: says it would connect and changes nothing" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  before="$(cat "$(cfg_of mine)")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --check --json mine
+  [ "$status" -eq 0 ]
+  json="$(into_json)"
+  [ "$(printf '%s' "$json" | jq -r '.result')" = connected ]
+  [ "$(printf '%s' "$json" | jq -r '.check')" = true ]
+  [ "$(printf '%s' "$json" | jq -r '.history_kept')" = 3 ]
+  [ "$(printf '%s' "$json" | jq -c '.names | sort')" = '["bob","carol"]' ]
+  [ "$(cat "$(cfg_of mine)")" = "$before" ]
+  [ ! -e "$TEST_SKILL_DIR/run/connect-into" ]
+  [ "$(curl -sS "$ENDPOINT/_test/adopt-calls" | jq '.calls | length')" = 0 ]
+}
+
+@test "connect --into: the local team takes the id and the key, keeps its members and history, sends nothing old" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  json="$(into_json)"
+  [ "$(printf '%s' "$json" | jq -r '.result')" = connected ]
+  lacks "$output" "AGE-SECRET-KEY"
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$CLOUD_ID" ]
+  [ "$(jq -r '.remote_binding.remote_team_id' "$(cfg_of mine)")" = "$CLOUD_ID" ]
+  [ "$(jq -r '.remote_key.current.key_id' "$(cfg_of mine)")" = "$CLOUD_KEY" ]
+  [ -f "$TEST_SKILL_DIR/run/remote-credentials/mine/keys/$CLOUD_KEY.key" ]
+  [ "$(jq -r '.agents | keys | sort | join(",")' "$(cfg_of mine)")" = "bob,carol" ]
+  [ "$(bash "$SCRIPTS/history.sh" mine bob | grep -c 'old ')" = 3 ]
+  # the server route was asked once, with the local name
+  calls="$(curl -sS "$ENDPOINT/_test/adopt-calls")"
+  [ "$(printf '%s' "$calls" | jq '.calls | length')" = 1 ]
+  [ "$(printf '%s' "$calls" | jq -r '.calls[0].body.new_name')" = mine ]
+  [ "$(printf '%s' "$calls" | jq -r '.calls[0].body.expected_name')" = my-team ]
+  # the record is gone, the backup is there and says where it is
+  [ ! -e "$TEST_SKILL_DIR/run/connect-into/mine.json" ]
+  has "$output" "is kept in"
+  [ "$(ls -d "$TEST_SKILL_DIR"/run/connect-into/mine.backup.* | wc -l | tr -d ' ')" = 1 ]
+  run bash "$SCRIPTS/remote.sh" connect --into-status
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"resumable":[]}' ]
+  stop_engine mine
+}
+
+@test "connect --into: old messages never reach the server" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  stop_engine mine
+  bash "$SCRIPTS/send.sh" mine bob carol "new after"
+  bash "$SCRIPTS/remote-sync.sh" once --team mine >/dev/null 2>&1 || true
+  pushed="$(curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages[].envelope.blob | @base64d | fromjson | .body' 2>/dev/null || true)"
+  lacks "$pushed" "old one"
+  lacks "$pushed" "old two"
+  lacks "$pushed" "old three"
+}
+
+@test "connect --into: the server does not take the name (409): refused, nothing of the team changed" {
+  skip_if_no_age
+  ADOPT=not_fresh make_cloud_team
+  make_local_team
+  before="$(cat "$(cfg_of mine)")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  json="$(into_json)"
+  [ "$(printf '%s' "$json" | jq -r '.result')" = refused ]
+  [ "$(cat "$(cfg_of mine)")" = "$before" ]
+  [ ! -e "$TEST_SKILL_DIR/run/connect-into/mine.json" ]
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$OLD_ID" ]
+}
+
+@test "connect --into: a server without the route (404) is a refusal, nothing changed" {
+  skip_if_no_age
+  ADOPT=missing make_cloud_team
+  make_local_team
+  before="$(cat "$(cfg_of mine)")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(cat "$(cfg_of mine)")" = "$before" ]
+  [ ! -e "$TEST_SKILL_DIR/run/connect-into/mine.json" ]
+}
+
+@test "connect --into: another local team with that id is refused" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  bash "$SCRIPTS/join.sh" twin dave claude-code /tmp/project-d
+  jq --arg id "$CLOUD_ID" '.team_id = $id' "$(cfg_of twin)" > "$BATS_TEST_TMPDIR/twin.json"
+  cp "$BATS_TEST_TMPDIR/twin.json" "$(cfg_of twin)"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(into_json | jq -r '.reason')" = id_in_use ]
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$OLD_ID" ]
+}
+
+@test "connect --into: the same member name under two ids is a stop, nothing changed" {
+  skip_if_no_age
+  make_cloud_team
+  bash "$SCRIPTS/join.sh" mine alice claude-code /tmp/project-z
+  OLD_ID="$(jq -r '.team_id' "$(cfg_of mine)")"
+  before="$(cat "$(cfg_of mine)")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(into_json | jq -r '.reason')" = name_taken ]
+  [ "$(cat "$(cfg_of mine)")" = "$before" ]
+}
+
+@test "connect --into: a computer that is not approved is refused, and no approval is asked for" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  rm -f "$TEST_SKILL_DIR"/run/remote-credentials/device* 2>/dev/null || true
+  rm -rf "$TEST_SKILL_DIR/run/device" 2>/dev/null || true
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "http://127.0.0.1:9" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(into_json | jq -r '.reason')" = not_approved ]
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$OLD_ID" ]
+}
+
+@test "connect --into: an old key and a disconnected binding go aside, and no old key record is pushed" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  # the team was connected before to another server, then disconnected: old key, old binding, old key record
+  jq '.remote_binding = {endpoint:"http://127.0.0.1:9", server_instance_id:"old-server", remote_team_id:"old-id", connected_at:"2026-01-01T00:00:00Z", disconnected_at:"2026-01-02T00:00:00Z", cipher_profile:"age-v1", binding_revision:2}
+      | .remote_key = {current:{key_id:"oldkey1"}, epochs:[{key_id:"oldkey1"}]}' "$(cfg_of mine)" > "$BATS_TEST_TMPDIR/m.json"
+  cp "$BATS_TEST_TMPDIR/m.json" "$(cfg_of mine)"
+  mkdir -p "$TEST_SKILL_DIR/run/remote-credentials/mine/keys"
+  printf 'not a real key\n' > "$TEST_SKILL_DIR/run/remote-credentials/mine/keys/oldkey1.key"
+  printf '%s\n' '{"type":"key_rotated","id":"018f3f7e-9999-7000-8000-000000000001","epoch":"5","key_id":"oldkey1","fingerprint":"0000000000000000000000000000000000000000000000000000000000000000"}' >> "$TEST_SKILL_DIR/teams/mine/roster.jsonl"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_key.current.key_id' "$(cfg_of mine)")" = "$CLOUD_KEY" ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-credentials/mine/keys/oldkey1.key" ]
+  backup="$(ls -d "$TEST_SKILL_DIR"/run/connect-into/mine.backup.* | head -1)"
+  [ -f "$backup/keys/oldkey1.key" ]
+  [ "$(jq -r '.remote_binding.server_instance_id' "$backup/config.json")" = old-server ]
+  # the record of the old key is out of the journal (and in the backup), so it can neither be pushed nor activated
+  lacks "$(cat "$TEST_SKILL_DIR/teams/mine/roster.jsonl")" "key_rotated"
+  has "$(cat "$backup/roster-key-records.jsonl")" "oldkey1"
+  stop_engine mine
+}
+
+@test "connect --into: a binding whose server still answers for the team is refused" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  jq --arg ep "$ENDPOINT" --arg id "$OLD_ID" '.remote_binding = {endpoint:$ep, server_instance_id:"s", remote_team_id:$id, connected_at:"2026-01-01T00:00:00Z", cipher_profile:"age-v1", binding_revision:1}' "$(cfg_of mine)" > "$BATS_TEST_TMPDIR/m.json"
+  cp "$BATS_TEST_TMPDIR/m.json" "$(cfg_of mine)"
+  before="$(cat "$(cfg_of mine)")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(into_json | jq -r '.reason')" = has_binding ]
+  [ "$(cat "$(cfg_of mine)")" = "$before" ]
+}

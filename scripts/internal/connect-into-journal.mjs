@@ -1,61 +1,43 @@
 #!/usr/bin/env node
 
-// connect-into-journal.mjs <hold|release|count> <team-dir> <server-instance-id> <remote-team-id>
+// connect-into-journal.mjs aside <team-dir> <backup-file>
 //
 // `remote.sh connect --into` gives a local team the id of a team that already exists on the server. The
-// team's roster journal (roster.jsonl) may hold key_rotated records of an OLD key; the first push to the
-// new team would send them. They are kept out of that push by writing a roster_synced record for each,
-// bound to the NEW server and team id only (the same record the engine writes after a push).
+// team's roster journal (roster.jsonl) may hold key_rotated records of an OLD key. Left there, the first
+// push to the new team would send them (roster-sync.mjs: every roster record without a roster_synced record
+// for the new server and team is sent), and a record marked as synced for the new pair would instead be
+// activated as a key epoch of the new team (remote-sync.mjs: journalKeyRotations). So they are taken OUT of
+// the journal: each goes, as its own line, into <backup-file> (created 0600, appended to, never overwritten),
+// and the journal is rewritten without them (atomically, same mode). Every other line stays as it was.
 //
-//   hold     appends one such record per key_rotated record that has none yet; every record it writes
-//            carries "connect_into": true so the way back can find exactly those
-//   release  removes the records this command wrote for that server and team (undo only)
-//   count    prints how many key_rotated records are held back for that server and team
-//
-// Prints one line: the number of records written, removed or counted. Nothing else is touched.
+// Prints the number of records moved. Running it again moves nothing more.
 
-import { existsSync, readFileSync, writeFileSync, appendFileSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, appendFileSync, renameSync, statSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 
-const [, , mode, teamDir, serverId, remoteTeamId] = process.argv;
-if (!["hold", "release", "count"].includes(mode) || !teamDir || !serverId || !remoteTeamId) {
-  console.error("usage: connect-into-journal.mjs hold|release|count <team-dir> <server-instance-id> <remote-team-id>");
+const [, , mode, teamDir, backupFile] = process.argv;
+if (mode !== "aside" || !teamDir || !backupFile) {
+  console.error("usage: connect-into-journal.mjs aside <team-dir> <backup-file>");
   process.exit(2);
 }
 const path = join(teamDir, "roster.jsonl");
-const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter((l) => l.trim() !== "") : [];
-const records = lines.map((line) => {
-  try { return JSON.parse(line); } catch { return null; }
-});
-if (records.some((r) => r === null)) {
-  console.error("the roster journal has a line that is not JSON; nothing was changed");
-  process.exit(1);
-}
-const forPair = (r) => r.type === "roster_synced" && r.server_instance_id === serverId && r.remote_team_id === remoteTeamId;
-const held = new Set(records.filter(forPair).map((r) => r.mutation_id));
-
-if (mode === "count") {
-  console.log(String(records.filter((r) => r.type === "key_rotated" && held.has(r.id)).length));
-} else if (mode === "hold") {
-  const out = [];
-  for (const r of records) {
-    if (r.type === "key_rotated" && typeof r.id === "string" && !held.has(r.id)) {
-      out.push(JSON.stringify({
-        type: "roster_synced", mutation_id: r.id, server_seq: "0", wire_id: "connect-into",
-        server_instance_id: serverId, remote_team_id: remoteTeamId, connect_into: true,
-      }));
-      held.add(r.id);
-    }
+if (!existsSync(path)) { console.log("0"); process.exit(0); }
+const lines = readFileSync(path, "utf8").split("\n").filter((l) => l.trim() !== "");
+const kept = [];
+const moved = [];
+for (const line of lines) {
+  let record = null;
+  try { record = JSON.parse(line); } catch {
+    console.error("the roster journal has a line that is not JSON; nothing was changed");
+    process.exit(1);
   }
-  if (out.length > 0) appendFileSync(path, `${out.join("\n")}\n`);
-  console.log(String(out.length));
-} else {
-  const keep = lines.filter((line, i) => !(forPair(records[i]) && records[i].connect_into === true));
-  const removed = lines.length - keep.length;
-  if (removed > 0) {
-    const tmp = `${path}.tmp.${process.pid}`;
-    writeFileSync(tmp, keep.length ? `${keep.join("\n")}\n` : "");
-    renameSync(tmp, path);
-  }
-  console.log(String(removed));
+  (record && record.type === "key_rotated" ? moved : kept).push(line);
 }
+if (moved.length > 0) {
+  appendFileSync(backupFile, `${moved.join("\n")}\n`, { mode: 0o600 });
+  chmodSync(backupFile, 0o600);
+  const tmp = `${path}.tmp.${process.pid}`;
+  writeFileSync(tmp, kept.length ? `${kept.join("\n")}\n` : "", { mode: statSync(path).mode & 0o777 });
+  renameSync(tmp, path);
+}
+console.log(String(moved.length));

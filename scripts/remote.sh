@@ -6296,10 +6296,9 @@ cmd_connect_into() {
   if [ "$rank" -lt 5 ]; then
     bash "$SCRIPT_DIR/internal/migrate-team-store.sh" "$team" \
       || { echo "agmsg: the store move failed; run the same line again." >&2; _ci_say resumable cut 3; }
-    # Records of an OLD key in the roster journal are kept out of the first push to the new team.
-    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/connect-into-journal.mjs" hold "$TEAMS_DIR/$team" \
-      "$(_remote_read_config_field "$cfg" '$.remote_binding.server_instance_id')" "$into" >/dev/null \
-      || { echo "agmsg: the old key records could not be held back from the push; nothing was sent. Run the same line again." >&2; _ci_say resumable cut 3; }
+    # Records of an OLD key in the roster journal are taken out of it (into the backup) before anything is pushed.
+    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/connect-into-journal.mjs" aside "$TEAMS_DIR/$team" "$bdir/roster-key-records.jsonl" >/dev/null \
+      || { echo "agmsg: the old key records could not be taken out of the roster journal; nothing was sent. Run the same line again." >&2; _ci_say resumable cut 3; }
     if [ -n "$pos" ]; then
       _remote_history_start_after "$team" "$cfg" "$pos" \
         || { echo "agmsg: the push could not be set to start from now; nothing was sent. Run the same line again." >&2; _ci_say resumable cut 3; }

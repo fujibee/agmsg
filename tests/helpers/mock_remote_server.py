@@ -11,6 +11,7 @@ import hashlib
 import base64
 import json
 import os
+import re
 import socket
 import secrets
 import subprocess
@@ -84,7 +85,7 @@ DATA_PLANE_URL = os.environ.get("MOCK_DATA_PLANE_URL", "")
 # response for an unknown path) on everything else. Empty is the single-origin
 # fixture, answering every route, unchanged.
 ROLE = os.environ.get("MOCK_ROLE", "")
-API_ROLE_PREFIXES = ("/v1/health", "/v1/device/", "/approve", "/v1/token", "/v1/devices", "/v1/account/", "/_test/")
+API_ROLE_PREFIXES = ("/v1/health", "/v1/edge/", "/v1/device/", "/approve", "/v1/token", "/v1/devices", "/v1/account/", "/_test/")
 SYNC_ROLE_PREFIXES = ("/v1/health", "/v1/connect", "/v1/teams", "/v1/messages", "/v1/members",
                       "/v1/read-state", "/v1/roster-snapshot", "/v1/token", "/v1/keys",
                       "/v1/capabilities", "/_test/")
@@ -398,6 +399,7 @@ ROSTER_SNAPSHOT_GET_FAIL_NEXT = [0]
 
 
 PULL_SERVER_ID = CONNECT_SERVER_ID
+ADOPT_CALLS = []
 PULL_TEAM_ID = (
     os.environ.get("MOCK_PULL_TEAM_ID")
     or "018f3f7e-2222-7000-8000-000000000002"
@@ -758,6 +760,10 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self):
+        if self.path == "/_test/adopt-calls":
+            self._send_json(200, {"calls": ADOPT_CALLS})
+            return
+
         if not self.path.startswith("/_test/"):
             REQUEST_LOG.append("GET " + self.path.split("?", 1)[0])
         if self.path == "/_test/requests":
@@ -1491,6 +1497,24 @@ class Handler(BaseHTTPRequestHandler):
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        # agmsg cloud's one conditional route that takes the fresh first team under the computer's own name
+        # (connect --into). MOCK_ADOPT_NAME: unset = no such route (404), ok = takes it (and answers the same
+        # good answer again), not_fresh = 409. Every call is recorded for GET /_test/adopt-calls.
+        m_adopt = re.match(r"^/v1/edge/teams/([^/]+)/adopt-name$", self.path.split("?", 1)[0])
+        if m_adopt:
+            mode = os.environ.get("MOCK_ADOPT_NAME", "")
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = None
+            ADOPT_CALLS.append({"team_id": m_adopt.group(1), "body": body, "mode": mode})
+            if mode == "ok":
+                self._send_json(200, {"ok": True, "already": len([c for c in ADOPT_CALLS if c["team_id"] == m_adopt.group(1)]) > 1})
+            elif mode == "not_fresh":
+                self._send_json(409, {"error": {"code": "not_fresh", "message": "this team is not the fresh first team any more"}})
+            else:
+                self._send_json(404, {"error": {"code": "not_found", "message": "no such route"}})
+            return
         if self.path == "/_test/account-bundle-corrupt":
             ACCOUNT["bundle_corrupt"] = True
             self._send_json(200, {"ok": True})
