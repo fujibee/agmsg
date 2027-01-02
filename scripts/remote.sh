@@ -6270,6 +6270,17 @@ cmd_connect_into() {
     fi
     stage="$(_ci_rec_field "$rec" stage)"; old_id="$(_ci_rec_field "$rec" old_id)"
     pos="$(_ci_rec_field "$rec" position)"; bdir="$(_ci_rec_field "$rec" backup)"
+    # A record that does not say a known stage, or whose backup folder is not one this team's runs make, is not
+    # followed: nothing is done and the record stays as it is.
+    case "$stage" in started|backed_up|taken|prepared|bound|keyed) ;; *)
+      echo "agmsg: the unfinished connect of team '$team' has a record this version does not understand (stage '$stage'). Nothing was done; the record was left as it is." >&2
+      _ci_say refused cut 1 ;;
+    esac
+    case "$bdir" in "$CONNECTION_ROOT/run/connect-into/$team.backup."[0-9]*Z) ;; *)
+      echo "agmsg: the unfinished connect of team '$team' names a backup folder that is not one of its own. Nothing was done; the record was left as it is." >&2
+      _ci_say refused cut 1 ;;
+    esac
+    case "$bdir" in *..*|*/*/..|*[[:space:]]*) echo "agmsg: the backup folder named by the record is not valid. Nothing was done." >&2; _ci_say refused cut 1 ;; esac
     resumed=1
     [ "$check" -eq 0 ] || { _CI_CHECK=1; _ci_say resumable cut 3; }
     echo "agmsg: finishing the unfinished connect of team '$team' (stage: $stage)." >&2
@@ -6397,7 +6408,7 @@ cmd_connect_into() {
         else
           echo "agmsg: this server has no route to take the name, so it is not safe to go on. Nothing of team '$team' was changed." >&2
         fi
-        rm -f "$rec"; rm -rf "$bdir"
+        rm -f "$rec"; [ "$bdir" != "$CONNECTION_ROOT/run/connect-into/${bdir##*/}" ] || rm -rf "$CONNECTION_ROOT/run/connect-into/$team.backup.${bdir##*"$team.backup."}"
         if [ "$acode" = 409 ]; then _ci_say refused name_taken 1; else _ci_say refused route_missing 1; fi ;;
       *) rm -f "$ab" "$ar" "$ah"; echo "agmsg: the server's answer was not clear (HTTP $acode). The request may have reached it; run the same line again." >&2; _ci_say resumable cut 3 ;;
     esac

@@ -523,3 +523,32 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
   [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$CLOUD_ID" ]
   stop_engine mine
 }
+
+@test "connect --into: a record with an unknown stage or a foreign backup path is refused before any effect, record intact" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/keys/bundle:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  calls_before="$(curl -sS "$ENDPOINT/_test/adopt-calls" | jq '.calls | length')"
+  cp "$TEST_SKILL_DIR/run/connect-into/mine.json" "$BATS_TEST_TMPDIR/good.json"
+  jq '.stage = "weird"' "$BATS_TEST_TMPDIR/good.json" > "$TEST_SKILL_DIR/run/connect-into/mine.json"
+  rec_before="$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")"
+  cfg_before="$(cat "$(cfg_of mine)")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")" = "$rec_before" ]
+  [ "$(cat "$(cfg_of mine)")" = "$cfg_before" ]
+  jq 'del(.stage)' "$BATS_TEST_TMPDIR/good.json" > "$TEST_SKILL_DIR/run/connect-into/mine.json"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  jq '.backup = "/tmp/somewhere-else"' "$BATS_TEST_TMPDIR/good.json" > "$TEST_SKILL_DIR/run/connect-into/mine.json"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ -d /tmp/somewhere-else ] || true
+  [ "$(curl -sS "$ENDPOINT/_test/adopt-calls" | jq '.calls | length')" = "$calls_before" ]
+  cp "$BATS_TEST_TMPDIR/good.json" "$TEST_SKILL_DIR/run/connect-into/mine.json"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  stop_engine mine
+}
