@@ -127,16 +127,39 @@ if [ -z "$EXACT_MATCHES" ] && [ -z "$SUGGESTED_MATCHES" ]; then
   exit 0
 fi
 
+# Applies the shown-name alias (my-team only, rule 1; unchanged for every
+# other team) to each field of a comma-joined team list, in place. Pure
+# bash builtins -- no process, so this costs nothing over the plain string
+# it already had.
+_agmsg_whoami_apply_alias() {   # <comma-list> -> sets _AGMSG_WHOAMI_RESULT
+  local list="$1" part out=()
+  local IFS=','
+  for part in $list; do
+    agmsg_team_display_name "$part"
+    out+=("$_AGMSG_TEAM_ALIAS_RESULT")
+  done
+  local joined="" sep=""
+  for part in "${out[@]}"; do
+    joined="$joined$sep$part"
+    sep=","
+  done
+  _AGMSG_WHOAMI_RESULT="$joined"
+}
+
 if [ -z "$EXACT_MATCHES" ]; then
   # SUGGESTED_MATCHES is "team\tagent" per line; preserve that order.
   AGENT_NAMES=$(echo "$SUGGESTED_MATCHES" | cut -f2 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
   TEAM_NAMES=$(echo "$SUGGESTED_MATCHES" | cut -f1 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
+  _agmsg_whoami_apply_alias "$TEAM_NAMES"; TEAM_NAMES="$_AGMSG_WHOAMI_RESULT"
   echo "suggest=true agents=$AGENT_NAMES teams=$TEAM_NAMES type=$AGENT_TYPE project=$PROJECT_PATH available_teams=${ALL_TEAMS:-none}"
   exit 0
 fi
 
-# EXACT_MATCHES from identities.sh is "team\tagent" per line.
+# EXACT_MATCHES from identities.sh is "team\tagent" per line, the real
+# (never aliased) team directory -- apply the shown-name alias here, the
+# one place every exact-match output line is built.
 TEAM_NAMES=$(echo "$EXACT_MATCHES" | cut -f1 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
+_agmsg_whoami_apply_alias "$TEAM_NAMES"; TEAM_NAMES="$_AGMSG_WHOAMI_RESULT"
 AGENT_NAMES=$(echo "$EXACT_MATCHES" | cut -f2 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
 AGENT_COUNT=$(echo "$EXACT_MATCHES" | cut -f2 | sort -u | wc -l | tr -d ' ')
 
