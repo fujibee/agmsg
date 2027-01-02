@@ -46,7 +46,7 @@ agmsg_validate_agent_name "$AGENT_ID" || exit 1
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/team-alias.sh"
 _AGMSG_JOIN_REQUESTED_TEAM="$TEAM"
-TEAM="$(agmsg_team_resolve_alias_to_dir "$TEAM")"
+agmsg_team_resolve_alias_to_dir "$TEAM"; TEAM="$_AGMSG_TEAM_ALIAS_RESULT"
 if [ "$TEAM" != "$_AGMSG_JOIN_REQUESTED_TEAM" ]; then
   echo "agmsg: '$_AGMSG_JOIN_REQUESTED_TEAM' is this computer's name for the team '$TEAM' -- joining that team, not creating a new one." >&2
 fi

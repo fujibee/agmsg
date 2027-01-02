@@ -96,7 +96,7 @@ for config_file in "$TEAMS_DIR"/*/config.json; do
     # name (the cloud's name) lives only in the alias index, keyed by the
     # directory -- so the directory, not $TEAM_NAME, is the lookup key.
     team_dir="$(dirname "$config_file")"; team_dir="${team_dir##*/}"
-    TEAM_NAME="$(agmsg_team_display_name "$team_dir")"
+    agmsg_team_display_name "$team_dir"; TEAM_NAME="$_AGMSG_TEAM_ALIAS_RESULT"
     ALL_TEAMS="${ALL_TEAMS:+$ALL_TEAMS,}$TEAM_NAME"
   fi
 

@@ -50,7 +50,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib/validate.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/team-alias.sh"
-TEAM="$(agmsg_team_resolve_alias_to_dir "$TEAM")"
+agmsg_team_resolve_alias_to_dir "$TEAM"; TEAM="$_AGMSG_TEAM_ALIAS_RESULT"
 agmsg_validate_team_name "$TEAM" || exit 1
 
 CONFIG="$SCRIPT_DIR/../teams/$TEAM/config.json"

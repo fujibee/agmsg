@@ -165,7 +165,7 @@ for cfg in "\$TEAMS_DIR"/*/config.json; do
   # every call below keeps using \$team (the real one), so a connected
   # team's server-side rename changes nothing but this one display string
   # (no process: agmsg_team_display_name is pure bash builtins).
-  shown_team="\$(agmsg_team_display_name "\$team")"
+  agmsg_team_display_name "\$team"; shown_team="\$_AGMSG_TEAM_ALIAS_RESULT"
   # Keep helper diagnostics on stderr: warnings are neither member names nor counts.
   if ! members=\$(bash "\$SKILL_DIR/scripts/muse-hook.sh" members "\$team"); then
     failed="\$failed members:\$shown_team(\$members)"

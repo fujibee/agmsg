@@ -6034,9 +6034,12 @@ _remote_status_one() {
   if _remote_config_malformed "$cfg"; then
     return 2
   fi
-  local shadowed_shown
-  if shadowed_shown="$(agmsg_team_alias_shadowed "$team")"; then
-    echo "$team	the server calls this team '$shadowed_shown', but a local team of that name already exists here -- keeping the name shown as '$team' (a real folder always wins)"
+  # stderr only: a program reading this command's stdout by line, on the
+  # ordinary "<team>\t..." shape every other row here uses, could mistake
+  # this for another team row. --json carries the same fact as a field
+  # instead (set below, where the json emitter builds its object).
+  if agmsg_team_alias_shadowed "$team"; then
+    echo "agmsg: the server calls team '$team' '$_AGMSG_TEAM_ALIAS_RESULT', but a local team of that name already exists here -- keeping the name shown as '$team' (a real folder always wins)" >&2
   fi
   connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
   disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
@@ -6474,7 +6477,14 @@ _remote_status_json_one() {
   fi
   local credential_json
   credential_json="$(_remote_credential_info "$team")"
-  printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" READING_JSON="$reading_json" ESCROW_PENDING_JSON="$escrow_pending_json" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" python3 -c '
+  # Rule 2 (a real folder always wins) applied: set only when the server's
+  # name for this team is currently hidden by a same-named local folder --
+  # the field a program reads instead of the human line's stderr note.
+  local shadowed_shown_json=""
+  if agmsg_team_alias_shadowed "$team"; then
+    shadowed_shown_json="$_AGMSG_TEAM_ALIAS_RESULT"
+  fi
+  printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" READING_JSON="$reading_json" ESCROW_PENDING_JSON="$escrow_pending_json" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" SHADOWED_SHOWN="$shadowed_shown_json" python3 -c '
 import json, os, re, shlex, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -6526,8 +6536,12 @@ except Exception:
     fetch = None
 if not isinstance(fetch, dict):
     fetch = None
+shadowed_shown = os.environ.get("SHADOWED_SHOWN") or None
 status = {
     "local_team": team,
+    # Present only when rule 2 (a real folder always wins) is currently
+    # hiding a name the server has for this team.
+    "shown_name_shadowed_by_local_folder": shadowed_shown,
     # The stored path is not printed: scheme and host[:port] only, the form
     # _remote_endpoint_display gives every other message.
     "endpoint": shown_endpoint(binding.get("endpoint")),
@@ -6606,7 +6620,7 @@ cmd_status() {
   done
 
   if [ -n "$team" ]; then
-    team="$(agmsg_team_resolve_alias_to_dir "$team")"
+    agmsg_team_resolve_alias_to_dir "$team"; team="$_AGMSG_TEAM_ALIAS_RESULT"
     agmsg_validate_team_name "$team" || exit 1
     local rc=0
     if [ "$json" -eq 1 ]; then

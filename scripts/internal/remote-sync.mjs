@@ -176,9 +176,22 @@ const TEAM_ALIAS_SOURCE_TEAM = "my-team";
 // never throws, since a malformed courtesy field must never break a sync
 // cycle. Format matches scripts/lib/team-alias.sh: one line per local team,
 // "<local team>\t<shown name>".
+// This is the ONLY writer of teams/.aliases, on purpose -- scripts/lib/team-alias.sh
+// only ever reads it. One writer means a reader can never see a half-written
+// line: every update below goes to a fresh temp file, then one rename (atomic
+// on both POSIX and Windows when source and destination are the same volume,
+// which a sibling temp file in the same directory always is).
+async function writeTeamAliasesFile(file, lines, dependencies = {}) {
+  const writeFileCall = dependencies.writeFileCall ?? writeFile;
+  const renameCall = dependencies.renameCall ?? rename;
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+  const text = lines.length > 0 ? `${lines.join("\n")}\n` : "";
+  await writeFileCall(tmp, text, "utf8");
+  await renameCall(tmp, file);
+}
+
 async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
   const readFileCall = dependencies.readFileCall ?? readFile;
-  const writeFileCall = dependencies.writeFileCall ?? writeFile;
   const statCall = dependencies.statCall ?? stat;
   // Rule 1: only the default fresh team follows at all.
   if (config.local_team !== TEAM_ALIAS_SOURCE_TEAM) return;
@@ -216,15 +229,14 @@ async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
   }
   if (realFolderExists) {
     if (current !== undefined) {
-      const rest = lines.filter((line) => !line.startsWith(prefix));
-      await writeFileCall(file, rest.length > 0 ? `${rest.join("\n")}\n` : "", "utf8");
+      await writeTeamAliasesFile(file, lines.filter((line) => !line.startsWith(prefix)), dependencies);
     }
     return;
   }
   if (current === `${prefix}${remoteTeamName}`) return;
   const rest = lines.filter((line) => !line.startsWith(prefix));
   rest.push(`${prefix}${remoteTeamName}`);
-  await writeFileCall(file, `${rest.join("\n")}\n`, "utf8");
+  await writeTeamAliasesFile(file, rest, dependencies);
 }
 
 function replacementIdentityPath(team, keyId) {

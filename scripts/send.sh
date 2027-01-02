@@ -99,7 +99,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib/storage.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/team-alias.sh"
-TEAM="$(agmsg_team_resolve_alias_to_dir "$TEAM")"
+agmsg_team_resolve_alias_to_dir "$TEAM"; TEAM="$_AGMSG_TEAM_ALIAS_RESULT"
 # storage-full-notice.sh is sourced lazily, only once a refusal record's own
 # path tests present with a bare [ -f ] -- see the call sites below.
 # shellcheck disable=SC1091
