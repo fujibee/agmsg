@@ -30,6 +30,9 @@ case "$LIMIT" in ''|*[!0-9]*) LIMIT=20 ;; esac
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib/validate.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/team-alias.sh"
+TEAM="$(agmsg_team_resolve_alias_to_dir "$TEAM")"
 # Refuse unknown teams before storage resolution or self-naming side effects.
 agmsg_validate_team_name "$TEAM" || exit 1
 if [ ! -f "$SCRIPT_DIR/../teams/$TEAM/config.json" ]; then

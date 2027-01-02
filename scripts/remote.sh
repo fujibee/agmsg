@@ -58,6 +58,8 @@ _REMOTE_ENGINE_CALLER_HOLDS_LOCK=0
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/storage.sh"
 # shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/team-alias.sh"
+# shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/registry-lock.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/validate.sh"
@@ -6032,6 +6034,10 @@ _remote_status_one() {
   if _remote_config_malformed "$cfg"; then
     return 2
   fi
+  local shadowed_shown
+  if shadowed_shown="$(agmsg_team_alias_shadowed "$team")"; then
+    echo "$team	the server calls this team '$shadowed_shown', but a local team of that name already exists here -- keeping the name shown as '$team' (a real folder always wins)"
+  fi
   connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
   disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
   if [ -z "$connected_at" ] || [ "$connected_at" = "null" ]; then
@@ -6600,6 +6606,7 @@ cmd_status() {
   done
 
   if [ -n "$team" ]; then
+    team="$(agmsg_team_resolve_alias_to_dir "$team")"
     agmsg_validate_team_name "$team" || exit 1
     local rc=0
     if [ "$json" -eq 1 ]; then

@@ -151,6 +151,9 @@ if [ \$((fb_now - hb_at)) -gt 90 ] && [ \$((fb_now - fb_last)) -ge 60 ]; then
   done
 fi
 
+# shellcheck disable=SC1091
+source "\$SKILL_DIR/scripts/lib/team-alias.sh"
+
 total=0
 names=""
 wake_teams=""
@@ -158,20 +161,25 @@ failed=""
 for cfg in "\$TEAMS_DIR"/*/config.json; do
   [ -f "\$cfg" ] || continue
   team=\$(basename "\$(dirname "\$cfg")")
+  # The SHOWN name only, never the directory this hook actually reads from --
+  # every call below keeps using \$team (the real one), so a connected
+  # team's server-side rename changes nothing but this one display string
+  # (no process: agmsg_team_display_name is pure bash builtins).
+  shown_team="\$(agmsg_team_display_name "\$team")"
   # Keep helper diagnostics on stderr: warnings are neither member names nor counts.
   if ! members=\$(bash "\$SKILL_DIR/scripts/muse-hook.sh" members "\$team"); then
-    failed="\$failed members:\$team(\$members)"
+    failed="\$failed members:\$shown_team(\$members)"
     continue
   fi
   for member in \$members; do
     if ! n=\$(bash "\$SKILL_DIR/scripts/unread-count.sh" "\$team" "\$member"); then
-      failed="\$failed unread:\$member@\$team(\$n)"
+      failed="\$failed unread:\$member@\$shown_team(\$n)"
       continue
     fi
-    case "\$n" in ''|*[!0-9]*) failed="\$failed unread:\$member@\$team(bad count)"; continue ;; esac
+    case "\$n" in ''|*[!0-9]*) failed="\$failed unread:\$member@\$shown_team(bad count)"; continue ;; esac
     if [ "\$n" -gt 0 ]; then
       total=\$((total + n))
-      names="\$names \$member@\$team"
+      names="\$names \$member@\$shown_team"
       case " \$wake_teams " in *" \$team "*) ;; *) wake_teams="\$wake_teams \$team" ;; esac
     fi
   done

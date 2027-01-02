@@ -153,6 +153,19 @@ function teamAliasesPath() {
   return join(connectionRoot, "teams", ".aliases");
 }
 
+function teamDirPath(team) {
+  const connectionRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!connectionRoot) throw new Error("sync connection root is unavailable");
+  return join(connectionRoot, "teams", team);
+}
+
+// The only local team this ever follows (mirrors scripts/lib/team-alias.sh's
+// own constant). Any other local name was chosen on purpose -- a rename done
+// locally, or a pull that landed under a different name because a local
+// team of the server's name already existed -- and never changes here, not
+// even its shown name.
+const TEAM_ALIAS_SOURCE_TEAM = "my-team";
+
 // team_name rides on every ordinary pull and push response already (both wrap
 // the server's common() envelope) -- so following the server's name costs
 // nothing extra to READ. A WRITE only happens when the name actually
@@ -166,6 +179,9 @@ function teamAliasesPath() {
 async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
   const readFileCall = dependencies.readFileCall ?? readFile;
   const writeFileCall = dependencies.writeFileCall ?? writeFile;
+  const statCall = dependencies.statCall ?? stat;
+  // Rule 1: only the default fresh team follows at all.
+  if (config.local_team !== TEAM_ALIAS_SOURCE_TEAM) return;
   if (typeof remoteTeamName !== "string") return;
   try {
     requireName(remoteTeamName, "team_name");
@@ -187,6 +203,24 @@ async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
   }
   const prefix = `${config.local_team}\t`;
   const current = lines.find((line) => line.startsWith(prefix));
+  // Rule 2: a real folder always wins, including one that appears AFTER an
+  // alias was written -- self-heal by dropping the now-stale line rather
+  // than risk a later reader using it to route a message into the wrong
+  // team.
+  let realFolderExists = false;
+  try {
+    await statCall(teamDirPath(remoteTeamName));
+    realFolderExists = true;
+  } catch {
+    realFolderExists = false;
+  }
+  if (realFolderExists) {
+    if (current !== undefined) {
+      const rest = lines.filter((line) => !line.startsWith(prefix));
+      await writeFileCall(file, rest.length > 0 ? `${rest.join("\n")}\n` : "", "utf8");
+    }
+    return;
+  }
   if (current === `${prefix}${remoteTeamName}`) return;
   const rest = lines.filter((line) => !line.startsWith(prefix));
   rest.push(`${prefix}${remoteTeamName}`);
