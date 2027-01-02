@@ -6031,7 +6031,7 @@ _ci_rec_field() { _remote_read_config_field "$1" "\$.$2"; }
 
 # _ci_stage_rank <name>
 _ci_stage_rank() {
-  case "$1" in started) echo 1 ;; backed_up) echo 2 ;; id_changed) echo 3 ;; bound) echo 4 ;; stored) echo 5 ;; keyed) echo 6 ;; *) echo 0 ;; esac
+  case "$1" in started) echo 1 ;; backed_up) echo 2 ;; taken) echo 3 ;; bound) echo 4 ;; stored) echo 5 ;; keyed) echo 6 ;; *) echo 0 ;; esac
 }
 
 # Files whose NAME carries '<old id>__' in run/ get the same name with the new id, as a hard link:
@@ -6236,6 +6236,26 @@ cmd_connect_into() {
     _ci_claim_links "$old_id" "$into" || { echo "agmsg: the seats' claim files could not be linked; run the same line again." >&2; _ci_say resumable cut 3; }
     _ci_mark backed_up
   fi
+  if [ "$rank" -lt 3 ]; then
+    # The server's one conditional route: take the fresh first team for this computer under this name.
+    # Idempotent on the server (the same call again answers good), so a cut here is safe to repeat.
+    # A server without the route (404/405) is an older one: the name on the account stays as it is.
+    local ab ar ah acode
+    ab="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-adopt.XXXXXX")"; ar="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-adopt-r.XXXXXX")"; ah="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-adopt-h.XXXXXX")"
+    _remote_sql "SELECT json_object('expected_name','my-team','new_name','$(_agmsg_sqlesc "$team")');" > "$ab"
+    acode="$(_remote_http_post_json_retrying "$device_origin/v1/edge/teams/$into/adopt-name" "$ab" "$ar" "$ah" "$into")" || acode="000"
+    case "$acode" in
+      200) ;;
+      404|405) echo "agmsg: this server has no route to take the name; the name on the account stays as it is." >&2 ;;
+      409) _remote_say_server_message "$(cat "$ar" 2>/dev/null || true)" 400
+           rm -f "$ab" "$ar" "$ah"
+           echo "agmsg: the server did not take the name (it is not the fresh first team any more, or the name is in use). Nothing was connected; the local team is unchanged apart from the backup." >&2
+           _ci_undo_quiet "$team" "$cfg" "$rec" "$bdir"; _ci_say refused name_taken 1 ;;
+      *) rm -f "$ab" "$ar" "$ah"; echo "agmsg: the server's answer to taking the name was unclear (HTTP $acode); run the same line again." >&2; _ci_say resumable cut 3 ;;
+    esac
+    rm -f "$ab" "$ar" "$ah"
+    _ci_mark taken
+  fi
   if [ "$rank" -lt 4 ]; then
     # The new id and the binding are ONE write: the registration is adopted into a copy of the config
     # that already has the new id and no old key or binding, and that copy replaces config.json.
@@ -6277,6 +6297,16 @@ cmd_connect_into() {
   rm -f "$rec"
   echo "Connected: team '$team' is now connected to the cloud team, with its members and its history kept here. Earlier messages stay on this computer." >&2
   _ci_say connected "" 0
+}
+
+# Puts the backup back after a refusal that came before the id changed: nothing else to undo.
+_ci_undo_quiet() {   # <team> <cfg> <rec> <bdir>
+  local team="$1" cfg="$2" rec="$3" bdir="$4" kd f
+  kd="$CONNECTION_ROOT/run/remote-credentials/$team/keys"
+  mkdir -p "$kd"
+  for f in "$bdir/keys"/*.key; do [ -e "$f" ] && mv -f "$f" "$kd/"; done
+  [ ! -f "$bdir/keys/stored-sync-config.json" ] || { mkdir -p "$CONNECTION_ROOT/db/remote-sync"; mv -f "$bdir/keys/stored-sync-config.json" "$CONNECTION_ROOT/db/remote-sync/$team.json"; }
+  rm -f "$rec"
 }
 
 # --into-status [--json]: read-only list of unfinished connects (one JSON line), exit 0.
