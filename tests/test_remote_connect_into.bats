@@ -119,7 +119,7 @@ into_json() { printf '%s' "$output" | grep '^{' | tail -1; }
   [ "$(printf '%s' "$json" | jq -r '.result')" = connected ]
   [ "$(printf '%s' "$json" | jq -r '.check')" = true ]
   [ "$(printf '%s' "$json" | jq -r '.history_kept')" = 3 ]
-  [ "$(printf '%s' "$json" | jq -c '.names | sort')" = '["bob","carol"]' ]
+  [ "$(printf '%s' "$json" | jq -c '.names | sort')" = '["alice"]' ]
   [ "$(cat "$(cfg_of mine)")" = "$before" ]
   [ ! -e "$TEST_SKILL_DIR/run/connect-into" ]
   [ "$(curl -sS "$ENDPOINT/_test/adopt-calls" | jq '.calls | length')" = 0 ]
@@ -234,6 +234,7 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
   before="$(cat "$(cfg_of mine)")"
   run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
   [ "$status" -eq 1 ]
+  [ "$(into_json | jq -r '.reason')" = route_missing ]
   [ "$(cat "$(cfg_of mine)")" = "$before" ]
   [ ! -e "$TEST_SKILL_DIR/run/connect-into/mine.json" ]
 }

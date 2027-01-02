@@ -6017,6 +6017,21 @@ _ci_guard_take() {   # <team>
 _ci_guard_drop() { [ -z "$_CI_GUARD" ] || { rm -f "$_CI_GUARD/pid"; rmdir "$_CI_GUARD" 2>/dev/null; _CI_GUARD=""; }; }
 _ci_record() { printf '%s/%s.json' "$(_ci_dir)" "$1"; }
 
+# _ci_cloud_names -> a JSON array with the member names of the CLOUD team (read now; [] when it cannot be read)
+_CI_ENDPOINT=""
+_ci_cloud_names() {
+  local f code esc out="[]"
+  [ -n "$_CI_ENDPOINT" ] && [ -n "$_CI_CLOUD_ID" ] || { printf '[]'; return 0; }
+  f="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-names.XXXXXX")" || { printf '[]'; return 0; }
+  code="$(_remote_http_get_json_retrying "$_CI_ENDPOINT/v1/members" "$_CI_CLOUD_ID" "$f" 2>/dev/null)" || code="000"
+  if [ "$code" = 200 ]; then
+    esc="$(LC_ALL=C sed "s/'/''/g" "$f")"
+    out="$(_remote_sql "SELECT CASE WHEN json_valid('$esc') AND json_type('$esc','\$.members')='array' THEN (SELECT coalesce(json_group_array(json_extract(value,'\$.name')),'[]') FROM json_each(json_extract('$esc','\$.members'))) ELSE '[]' END;" 2>/dev/null)" || out="[]"
+  fi
+  rm -f "$f"
+  printf '%s' "${out:-[]}"
+}
+
 # _ci_names <cfg> -> a JSON array of the local member names
 _ci_names() {
   local esc; esc="$(LC_ALL=C sed "s/'/''/g" "$1")"
@@ -6028,8 +6043,7 @@ _ci_say() {
   local result="$1" reason="$2" code="${3:-0}" names="[]" kept="0" cfg
   _ci_guard_drop
   if [ "$_CI_JSON" -eq 1 ]; then
-    cfg="$(_remote_team_config "$_CI_TEAM")"
-    [ -f "$cfg" ] && names="$(_ci_names "$cfg")"
+    names="$(_ci_cloud_names)"
     kept="$(_remote_history_count "$_CI_TEAM" 2>/dev/null || true)"; case "$kept" in ''|*[!0-9]*) kept=0 ;; esac
     printf '{"result":"%s","reason":"%s","team":"%s","cloud_team_id":"%s","names":%s,"history_kept":%s,"check":%s}\n' \
       "$result" "$reason" "$(_agmsg_sqlesc "$_CI_TEAM")" "$_CI_CLOUD_ID" "$names" "$kept" "$( [ "$_CI_CHECK" -eq 1 ] && echo true || echo false )"
@@ -6210,6 +6224,7 @@ cmd_connect_into() {
     device_endpoint_arg="${device_endpoint_arg%/}"
   fi
   local device_origin="${device_endpoint_arg:-$endpoint}"
+  _CI_ENDPOINT="$endpoint"
 
   [ "$check" -eq 1 ] || _ci_guard_take "$team"
   # RESUME FIRST: a record of an unfinished run decides before any other check.
@@ -6345,7 +6360,7 @@ cmd_connect_into() {
           echo "agmsg: this server has no route to take the name, so it is not safe to go on. Nothing of team '$team' was changed." >&2
         fi
         rm -f "$rec"; rm -rf "$bdir"
-        _ci_say refused name_taken 1 ;;
+        if [ "$acode" = 409 ]; then _ci_say refused name_taken 1; else _ci_say refused route_missing 1; fi ;;
       *) rm -f "$ab" "$ar" "$ah"; echo "agmsg: the server's answer was not clear (HTTP $acode). The request may have reached it; run the same line again." >&2; _ci_say resumable cut 3 ;;
     esac
     rm -f "$ab" "$ar" "$ah"
