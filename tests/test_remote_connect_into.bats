@@ -552,3 +552,28 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
   [ "$status" -eq 0 ]
   stop_engine mine
 }
+
+@test "connect-into-read: only messages after the position and at or before the cutoff are marked read; local unread and later ones stay" {
+  make_local_team
+  pos="$(bash "$SCRIPTS/internal/storage-sync-driver.sh" history-position mine)"
+  bash "$SCRIPTS/send.sh" mine carol bob "arrived-early" >/dev/null
+  sleep 1
+  cut="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  sleep 2
+  bash "$SCRIPTS/send.sh" mine carol bob "arrived-later" >/dev/null
+  run bash "$SCRIPTS/internal/connect-into-read.sh" mine "$pos" "$cut" bob carol
+  [ "$status" -eq 0 ]
+  has "$output" "marked=1 seen=1"
+  run bash "$SCRIPTS/inbox.sh" mine bob
+  has "$output" "arrived-later"
+  lacks "$output" "arrived-early"
+  has "$output" "old two"
+}
+
+@test "connect-into-read: refuses a bad position or cutoff" {
+  make_local_team
+  run bash "$SCRIPTS/internal/connect-into-read.sh" mine x 2027-01-01T00:00:00Z bob
+  [ "$status" -eq 2 ]
+  run bash "$SCRIPTS/internal/connect-into-read.sh" mine 1 yesterday bob
+  [ "$status" -eq 2 ]
+}

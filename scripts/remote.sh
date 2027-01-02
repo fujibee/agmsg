@@ -6459,6 +6459,25 @@ cmd_connect_into() {
   if [ "$sync_kind" != fetch ]; then
     _remote_sync_engine_start "$team" || echo "agmsg: the sync engine did not start; the reason is above. Run: remote.sh sync start $(agmsg_shq "$team")" >&2
   fi
+  if [ "$sync_kind" != fetch ]; then
+    # The cloud team's earlier messages come in as READ for the local members (they are history, not news).
+    # The engine pulls them on its own time, so ask a few times until the number stops changing.
+    local stamp cutoff rd_out n stable=0 tries=0 mem_list
+    stamp="${bdir##*.backup.}"
+    cutoff="$(printf '%s' "$stamp" | sed 's/^\([0-9]\{4\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)T\([0-9]\{2\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)Z$/\1-\2-\3T\4:\5:\6Z/')"
+    mem_list="$(_ci_names "$cfg" | tr -d '[]"' | tr ',' ' ')"
+    if [ -n "$mem_list" ] && [ -n "$cutoff" ]; then
+      while [ "$tries" -lt 10 ] && [ "$stable" -lt 3 ]; do
+        tries=$((tries + 1))
+        # shellcheck disable=SC2086
+        rd_out="$(bash "$SCRIPT_DIR/internal/connect-into-read.sh" "$team" "$pos" "$cutoff" $mem_list 2>/dev/null)" || rd_out=""
+        n="${rd_out##*seen=}"
+        case "$n" in ''|*[!0-9]*) n=0 ;; esac
+        if [ "$n" = "0" ]; then stable=$((stable + 1)); else stable=0; fi
+        [ "$stable" -ge 3 ] || sleep 2
+      done
+    fi
+  fi
   rm -f "$rec"
   echo "Connected: team '$team' is now connected to the cloud team, with its members and its history kept here. Earlier messages stay on this computer." >&2
   echo "agmsg: a copy of the team's earlier settings (it may hold its old key) is kept in $bdir; it is never deleted by this command." >&2
