@@ -11,6 +11,7 @@ import hashlib
 import base64
 import json
 import os
+import re
 import socket
 import secrets
 import subprocess
@@ -84,7 +85,7 @@ DATA_PLANE_URL = os.environ.get("MOCK_DATA_PLANE_URL", "")
 # response for an unknown path) on everything else. Empty is the single-origin
 # fixture, answering every route, unchanged.
 ROLE = os.environ.get("MOCK_ROLE", "")
-API_ROLE_PREFIXES = ("/v1/health", "/v1/device/", "/approve", "/v1/token", "/v1/devices", "/v1/account/", "/_test/")
+API_ROLE_PREFIXES = ("/v1/health", "/v1/edge/", "/v1/device/", "/approve", "/v1/token", "/v1/devices", "/v1/account/", "/_test/")
 SYNC_ROLE_PREFIXES = ("/v1/health", "/v1/connect", "/v1/teams", "/v1/messages", "/v1/members",
                       "/v1/read-state", "/v1/roster-snapshot", "/v1/token", "/v1/keys",
                       "/v1/capabilities", "/_test/")
@@ -216,6 +217,19 @@ RATE_LIMIT_NO_WAIT = os.environ.get("MOCK_RATE_LIMIT_NO_WAIT") == "1"
 # to succeed before a later call is limited).
 RATE_LIMIT_SKIP = int(os.environ.get("MOCK_RATE_LIMIT_SKIP", "0") or 0)
 RATE_LIMIT_SEEN = {}
+# MOCK_FAIL_AFTER="<path>:<n>:<code>[:<k>][,...]": the first n requests to that path pass, the next k (every later one
+# when k is left out) answer <code> with an error body (a server that goes away in the middle of a run: a cut at a
+# chosen step).
+FAIL_AFTER = {}
+for _item in [x for x in os.environ.get("MOCK_FAIL_AFTER", "").split(",") if x]:
+    _parts = _item.split(":")
+    FAIL_AFTER[_parts[0]] = [int(_parts[1]), int(_parts[2]), 0, int(_parts[3]) if len(_parts) > 3 else 1 << 30]
+# MOCK_DELAY_AFTER="<path>:<n>:<seconds>[,...]": the first n requests to that path answer at once, every later one
+# waits that many seconds first (a slow first page of history).
+DELAY_AFTER = {}
+for _item in [x for x in os.environ.get("MOCK_DELAY_AFTER", "").split(",") if x]:
+    _parts = _item.split(":")
+    DELAY_AFTER[_parts[0]] = [int(_parts[1]), float(_parts[2]), 0]
 DEVICE_SECRET = "mocksecret0123456789abcdef0123456789abcdef"
 # Accounts credential, as the contract pins it: a device is approved with both
 # public keys; a signed single-use nonce buys a 15-minute opaque access token.
@@ -398,6 +412,7 @@ ROSTER_SNAPSHOT_GET_FAIL_NEXT = [0]
 
 
 PULL_SERVER_ID = CONNECT_SERVER_ID
+ADOPT_CALLS = []
 PULL_TEAM_ID = (
     os.environ.get("MOCK_PULL_TEAM_ID")
     or "018f3f7e-2222-7000-8000-000000000002"
@@ -717,6 +732,17 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _limit_refusal(self):
+        da = DELAY_AFTER.get(self.path.split("?", 1)[0])
+        if da is not None:
+            da[2] += 1
+            if da[2] > da[0]:
+                time.sleep(da[1])
+        fa = FAIL_AFTER.get(self.path.split("?", 1)[0])
+        if fa is not None:
+            fa[2] += 1
+            if fa[0] < fa[2] <= fa[0] + fa[3]:
+                self._send_json(fa[1], {"error": {"code": "mock_fail_after", "message": "the fixture stopped answering this route"}})
+                return True
         if self._rate_limited():
             return True
         if LIMIT_ROUTE and LIMIT_ROUTES.get(self.path) == LIMIT_ROUTE:
@@ -758,6 +784,10 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self):
+        if self.path == "/_test/adopt-calls":
+            self._send_json(200, {"calls": ADOPT_CALLS})
+            return
+
         if not self.path.startswith("/_test/"):
             REQUEST_LOG.append("GET " + self.path.split("?", 1)[0])
         if self.path == "/_test/requests":
@@ -1491,6 +1521,24 @@ class Handler(BaseHTTPRequestHandler):
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        # agmsg cloud's one conditional route that takes the fresh first team under the computer's own name
+        # (connect --into). MOCK_ADOPT_NAME: unset = no such route (404), ok = takes it (and answers the same
+        # good answer again), not_fresh = 409. Every call is recorded for GET /_test/adopt-calls.
+        m_adopt = re.match(r"^/v1/edge/teams/([^/]+)/adopt-name$", self.path.split("?", 1)[0])
+        if m_adopt:
+            mode = os.environ.get("MOCK_ADOPT_NAME", "")
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = None
+            ADOPT_CALLS.append({"team_id": m_adopt.group(1), "body": body, "mode": mode})
+            if mode == "ok":
+                self._send_json(200, {"ok": True, "already": len([c for c in ADOPT_CALLS if c["team_id"] == m_adopt.group(1)]) > 1})
+            elif mode == "not_fresh":
+                self._send_json(409, {"error": {"code": "not_fresh", "message": "this team is not the fresh first team any more"}})
+            else:
+                self._send_json(404, {"error": {"code": "not_found", "message": "no such route"}})
+            return
         if self.path == "/_test/account-bundle-corrupt":
             ACCOUNT["bundle_corrupt"] = True
             self._send_json(200, {"ok": True})

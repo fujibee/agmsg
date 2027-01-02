@@ -5942,7 +5942,7 @@ cmd_connect() {
   [ -z "${_REMOTE_AGMSGD_NOT_STARTED:-}" ] || engine_note=" It is not syncing yet: agmsgd could not be started (the reason is on stderr)."
   [ -z "$fetch_note" ] || engine_note="$fetch_note"
   echo "Connected: team '$team'$server_side ($connection_security).$engine_note"
-  if _remote_mode_is_agmsgd && [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" ]; then
+  if _remote_mode_is_agmsgd && [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" ] && [ ! -f "$CONNECTION_ROOT/run/connect-into/$team.json" ]; then
     echo "agmsgd is holding sync for '$team' (it was stopped on request); run: remote.sh sync start $team"
   fi
   agmsg_note_jq "$team"
@@ -5973,6 +5973,553 @@ cmd_connect() {
     echo "channel — the other machine's unlock refuses the bundle without it."
   fi
 }
+
+# --- connect --into ---------------------------------------------------------
+#
+# remote.sh connect --into <cloud-team-id> [--json] [--check] [--endpoint <url>] [--device-endpoint <url>]
+#                   [--sync fetch|engine] [--machine-name <name>] <local-team>
+#
+# Connects a LOCAL team into a team that already exists on the server: the local team takes that
+# team's id and key, keeps its members and its history (older messages are never sent), and the
+# team's members on the server and here meet through the ordinary roster sync. Without --into every
+# connect runs exactly as before; the dispatcher below is the only place that tells them apart.
+#
+# Order (each stage is written to a resume record, mode 600, before it is done; the same line again
+# finishes a cut run): check -> key fetched and opened into a private folder (proof, nothing kept)
+# -> cloud roster read, names compared -> record -> backup -> claim files -> config takes the new id
+# -> registration adopted -> store moved -> push starts after the position taken -> key installed
+# (the engine starts there) -> record removed.
+
+_CI_USAGE='remote.sh connect --into <cloud-team-id> [--json] [--check] --endpoint <url> [--device-endpoint <url>] [--sync fetch|engine] [--machine-name <name>] <local-team>'
+_CI_JSON=0
+_CI_TEAM=""
+_CI_CLOUD_ID=""
+_CI_CHECK=0
+
+_ci_dir() { printf '%s' "$CONNECTION_ROOT/run/connect-into"; }
+_CI_GUARD=""
+# One run per team at a time: a second one says so and changes nothing. A guard whose process is gone is taken over.
+_ci_guard_take() {   # <team>
+  local g pid
+  mkdir -p "$(_ci_dir)" && chmod 700 "$(_ci_dir)" 2>/dev/null || true
+  g="$(_ci_dir)/$1.guard"
+  # Taken and cleared while the team's own lock is held (the lock every writer of the team takes, which also
+  # works where a symbolic link does not): a plain file holding the pid, read again inside the lock.
+  agmsg_lock_acquire "$TEAMS_DIR/$1" || { echo "agmsg: could not take the team's lock; nothing was changed." >&2; _ci_say refused running 1; }
+  pid=""; [ ! -f "$g" ] || IFS= read -r pid < "$g" 2>/dev/null || true
+  case "$pid" in ''|*[!0-9]*) pid="" ;; esac
+  if [ -n "$pid" ] && [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then
+    agmsg_lock_release
+    echo "agmsg: another run of connect --into is at work on team '$1' (process $pid). Nothing was changed." >&2
+    _ci_say refused running 1
+  fi
+  printf '%s\n' "$$" > "$g.tmp.$$" && mv -f "$g.tmp.$$" "$g" || { rm -f "$g.tmp.$$"; agmsg_lock_release; echo "agmsg: could not write the guard of this run; nothing was changed." >&2; _ci_say refused running 1; }
+  agmsg_lock_release
+  _CI_GUARD="$g"; _CI_GUARD_TEAM="$1"
+}
+_CI_GUARD_TEAM=""
+_ci_guard_drop() {
+  local pid=""
+  [ -n "$_CI_GUARD" ] || return 0
+  if agmsg_lock_acquire "$TEAMS_DIR/$_CI_GUARD_TEAM"; then
+    [ ! -f "$_CI_GUARD" ] || IFS= read -r pid < "$_CI_GUARD" 2>/dev/null || true
+    [ "$pid" != "$$" ] || rm -f "$_CI_GUARD"
+    agmsg_lock_release
+  fi
+  _CI_GUARD=""
+}
+_ci_record() { printf '%s/%s.json' "$(_ci_dir)" "$1"; }
+
+# _ci_cloud_names -> a JSON array with the member names of the CLOUD team (read now; [] when it cannot be read)
+_CI_ENDPOINT=""
+_ci_cloud_names() {
+  local f code esc out="[]"
+  [ -n "$_CI_ENDPOINT" ] && [ -n "$_CI_CLOUD_ID" ] || { printf '[]'; return 0; }
+  f="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-names.XXXXXX")" || { printf '[]'; return 0; }
+  code="$(_remote_http_get_json_retrying "$_CI_ENDPOINT/v1/members" "$_CI_CLOUD_ID" "$f" 2>/dev/null)" || code="000"
+  if [ "$code" = 200 ]; then
+    esc="$(LC_ALL=C sed "s/'/''/g" "$f")"
+    out="$(_remote_sql "SELECT CASE WHEN json_valid('$esc') AND json_type('$esc','\$.members')='array' THEN (SELECT coalesce(json_group_array(json_extract(value,'\$.name')),'[]') FROM json_each(json_extract('$esc','\$.members'))) ELSE '[]' END;" 2>/dev/null)" || out="[]"
+  fi
+  rm -f "$f"
+  printf '%s' "${out:-[]}"
+}
+
+# _ci_names <cfg> -> a JSON array of the local member names
+_ci_names() {
+  local esc; esc="$(LC_ALL=C sed "s/'/''/g" "$1")"
+  _remote_sql "SELECT coalesce((SELECT json_group_array(key) FROM json_each(json_extract('$esc','\$.agents'))),'[]');" 2>/dev/null || printf '[]'
+}
+
+# _ci_say <result> <reason> [exit code]: the one JSON line on stdout (with --json), then the exit.
+_ci_say() {
+  local result="$1" reason="$2" code="${3:-0}" names="[]" kept="0" cfg
+  _ci_guard_drop
+  if [ "$_CI_JSON" -eq 1 ]; then
+    names="$(_ci_cloud_names)"
+    kept="$(_remote_history_count "$_CI_TEAM" 2>/dev/null || true)"; case "$kept" in ''|*[!0-9]*) kept=0 ;; esac
+    printf '{"result":"%s","reason":"%s","team":"%s","cloud_team_id":"%s","names":%s,"history_kept":%s,"check":%s}\n' \
+      "$result" "$reason" "$(_agmsg_sqlesc "$_CI_TEAM")" "$_CI_CLOUD_ID" "$names" "$kept" "$( [ "$_CI_CHECK" -eq 1 ] && echo true || echo false )"
+  fi
+  exit "$code"
+}
+_ci_refuse() { echo "agmsg: $2" >&2; echo "agmsg: nothing was changed." >&2; _ci_say refused "$1" 1; }
+
+# _ci_write_record <file> <stage> <old_id> <new_id> <pos> <backup> <endpoint> <device_origin> <sync> <boundary>
+_ci_write_record() {
+  local f="$1" doc
+  mkdir -p "$(dirname "$f")" && chmod 700 "$(dirname "$f")" 2>/dev/null || true
+  doc="$(_remote_sql "SELECT json_object('format','agmsg-connect-into/1','stage','$(_agmsg_sqlesc "$2")','old_id','$(_agmsg_sqlesc "$3")','new_id','$(_agmsg_sqlesc "$4")','position','$(_agmsg_sqlesc "$5")','backup','$(_agmsg_sqlesc "$6")','endpoint','$(_agmsg_sqlesc "$7")','device_origin','$(_agmsg_sqlesc "$8")','sync','$(_agmsg_sqlesc "$9")','boundary','$(_agmsg_sqlesc "${10:-}")');")" || return 1
+  ( umask 077; printf '%s\n' "$doc" > "$f.tmp.$$" ) && chmod 600 "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
+}
+_ci_rec_field() { _remote_read_config_field "$1" "\$.$2"; }
+
+# _ci_stage_rank <name>
+_ci_stage_rank() {
+  case "$1" in started) echo 1 ;; backed_up) echo 2 ;; taken) echo 3 ;; prepared) echo 4 ;; bound) echo 5 ;; keyed) echo 6 ;; *) echo 0 ;; esac
+}
+
+# Files whose NAME carries '<old id>__' in run/ get the same name with the new id, as a hard link:
+# a running seat keeps the old name for its whole life and still finds its claim.
+_ci_claim_links() {   # <old> <new>
+  local f base
+  [ -n "$1" ] || return 0   # a team that had no id has no claim files named for one
+  [ -d "$CONNECTION_ROOT/run" ] || return 0
+  for f in "$CONNECTION_ROOT/run"/*"$1"__*; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"
+    [ -e "$CONNECTION_ROOT/run/${base//$1/$2}" ] || ln "$f" "$CONNECTION_ROOT/run/${base//$1/$2}" 2>/dev/null \
+      || cp -p "$f" "$CONNECTION_ROOT/run/${base//$1/$2}" || return 1
+  done
+}
+
+# The old key, binding and stored sync settings go into the backup folder (mode 700). The config
+# itself is copied whole first, so the way back is one file.
+_ci_backup() {   # <team> <cfg> <backup_dir>: COPIES only; nothing of the team moves before the server route
+  local team="$1" cfg="$2" bdir="$3" kd f base sid rid
+  mkdir -p "$bdir/keys" && chmod 700 "$bdir" "$bdir/keys" || return 1
+  [ -f "$bdir/config.json" ] || { cp -p "$cfg" "$bdir/config.json" && chmod 600 "$bdir/config.json"; } || return 1
+  kd="$CONNECTION_ROOT/run/remote-credentials/$team/keys"
+  if [ -d "$kd" ]; then
+    for f in "$kd"/*.key; do
+      [ -e "$f" ] || continue
+      base="${f##*/}"; cp -p "$f" "$bdir/keys/$base" && chmod 600 "$bdir/keys/$base" || return 1
+    done
+  fi
+  f="$CONNECTION_ROOT/db/remote-sync/$team.json"
+  [ ! -f "$f" ] || { cp -p "$f" "$bdir/keys/stored-sync-config.json" && chmod 600 "$bdir/keys/stored-sync-config.json"; } || return 1
+  sid="$(_remote_read_config_field "$bdir/config.json" '$.remote_binding.server_instance_id')"
+  rid="$(_remote_read_config_field "$bdir/config.json" '$.remote_binding.remote_team_id')"
+  if [ -n "$sid" ] && [ "$sid" != null ] && [ -n "$rid" ] && [ "$rid" != null ]; then
+    f="$CONNECTION_ROOT/run/remote-trust/age-v1-$sid-$rid-v1.json"
+    [ ! -f "$f" ] || { cp -p "$f" "$bdir/keys/trust-$sid-$rid.json" && chmod 600 "$bdir/keys/trust-$sid-$rid.json"; } || return 1
+  fi
+  return 0
+}
+
+# After the new configuration is in place: the old key's files, stored sync settings and trust record
+# leave their places (the copies in the backup stay). Safe to repeat.
+_ci_put_aside() {   # <team> <bdir>
+  local team="$1" bdir="$2" f base sid rid
+  for f in "$bdir/keys"/*.key; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"; rm -f "$CONNECTION_ROOT/run/remote-credentials/$team/keys/$base"
+  done
+  [ ! -f "$bdir/keys/stored-sync-config.json" ] || rm -f "$CONNECTION_ROOT/db/remote-sync/$team.json"
+  for f in "$bdir/keys"/trust-*.json; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"; base="${base#trust-}"; base="${base%.json}"
+    sid="${base%%-*}"
+    rm -f "$CONNECTION_ROOT/run/remote-trust/age-v1-$base-v1.json"
+  done
+  return 0
+}
+
+_ci_set_id_and_clear() {   # <cfg> <team> <new_id>
+  local cfg="$1" team="$2" new="$3" esc updated
+  agmsg_lock_acquire "$TEAMS_DIR/$team" || return 1
+  esc="$(LC_ALL=C sed "s/'/''/g" "$cfg")"
+  updated="$(_remote_sql "SELECT json_set(json_remove('$esc','\$.remote_key','\$.remote_binding'),'\$.team_id','$(_agmsg_sqlesc "$new")');")" \
+    && [ -n "$updated" ] && agmsg_write_atomic "$cfg" "$updated"
+  local rc=$?
+  agmsg_lock_release
+  return "$rc"
+}
+
+# _ci_swap <team> <cfg> <into> <endpoint> <device_origin> <pos> <old_id>
+# The ONE write: the new id, the binding and (already out of it) the old key, in a single replacement of
+# config.json. It is built from the configuration AS IT IS at that moment (a seat that joined after a cut is
+# still there), the registration is adopted into that copy, and the push start for the new pair is stored
+# before the copy goes in. The copy replaces config.json only if the configuration did not change while it was
+# built; otherwise it is built again (up to four times). Already swapped: nothing to do.
+_ci_swap() {
+  local team="$1" cfg="$2" into="$3" endpoint="$4" device_origin="$5" pos="$6" old_id="$7" try=0 cand snap cesc cur
+  cand="$cfg.into.$$"; snap="$cfg.into-snap.$$"
+  while [ "$try" -lt 4 ]; do
+    try=$((try + 1))
+    if [ "$(_remote_read_config_field "$cfg" '$.team_id')" = "$into" ] \
+       && [ "$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')" = "$into" ]; then
+      rm -f "$cand" "$snap"; return 0
+    fi
+    cp -p "$cfg" "$snap" || { rm -f "$cand" "$snap"; echo "agmsg: the team's configuration could not be read; run the same line again." >&2; return 1; }
+    # the live team must be the one this run started with (its old id); anything else is a team made anew
+    cur="$(_remote_read_config_field "$snap" '$.team_id')"; case "$cur" in null) cur="" ;; esac
+    if [ "$cur" != "$old_id" ]; then
+      rm -f "$cand" "$snap"
+      echo "agmsg: team '$team' is not the team this connect started with (its id changed). Nothing more was done and the record was left as it is." >&2
+      return 2
+    fi
+    cesc="$(LC_ALL=C sed "s/'/''/g" "$snap")"
+    _remote_sql "SELECT json_set(json_remove('$cesc','\$.remote_key','\$.remote_binding'),'\$.team_id','$(_agmsg_sqlesc "$into")');" > "$cand" \
+      && [ -s "$cand" ] || { rm -f "$cand" "$snap"; echo "agmsg: could not prepare the new configuration; run the same line again." >&2; return 1; }
+    _REMOTE_CONNECT_TEAM_MODE=""
+    if _remote_server_lists_feature "$endpoint" team-mode-header; then _REMOTE_CONNECT_TEAM_MODE="default"; fi
+    if ! _remote_adopt_registration "$team" "$cand" "$endpoint" "$into" age-v1 "" "" refuse "$device_origin"; then
+      rm -f "$cand" "$snap"; echo "agmsg: the registration could not be adopted; run the same line again." >&2; return 1
+    fi
+    if [ -n "$pos" ]; then
+      _remote_history_start_after "$team" "$cand" "$pos" \
+        || { rm -f "$cand" "$snap"; echo "agmsg: the push could not be set to start from now; nothing was sent. Run the same line again." >&2; return 1; }
+    fi
+    agmsg_lock_acquire "$TEAMS_DIR/$team" || { rm -f "$cand" "$snap"; return 1; }
+    if cmp -s "$cfg" "$snap"; then
+      # the claim links again, inside the lock, just before the replacement: a seat that came after the first links gets one
+      _ci_claim_links "$old_id" "$into" || { agmsg_lock_release; rm -f "$cand" "$snap"; echo "agmsg: the seats' claim files could not be linked; run the same line again." >&2; return 1; }
+      local mv_rc=0; mv -f "$cand" "$cfg" || mv_rc=$?
+      agmsg_lock_release
+      rm -f "$snap"
+      [ "$mv_rc" -eq 0 ] || { echo "agmsg: the configuration could not be replaced; run the same line again." >&2; return 1; }
+      return 0
+    fi
+    agmsg_lock_release
+    rm -f "$cand"
+  done
+  rm -f "$cand" "$snap"
+  echo "agmsg: the team's configuration kept changing while it was being connected; run the same line again." >&2
+  return 1
+}
+
+cmd_connect_into() {
+  local into="" status_only=0 check=0 endpoint="" device_endpoint_arg="" sync_kind="" team="" positional=()
+  REMOTE_DEVICE_RESUME_ORG=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --into) into="${2:?--into requires a team id}"; shift 2 ;;
+      --into=*) into="${1#--into=}"; shift ;;
+      --into-status) status_only=1; shift ;;
+      --json) _CI_JSON=1; shift ;;
+      --check) check=1; shift ;;
+      --endpoint) endpoint="${2:?--endpoint requires a value}"; shift 2 ;;
+      --endpoint=*) endpoint="${1#--endpoint=}"; shift ;;
+      --device-endpoint) device_endpoint_arg="${2:?--device-endpoint requires a value}"; shift 2 ;;
+      --device-endpoint=*) device_endpoint_arg="${1#--device-endpoint=}"; shift ;;
+      --sync) sync_kind="${2:?--sync requires fetch or engine}"; shift 2 ;;
+      --sync=*) sync_kind="${1#--sync=}"; shift ;;
+      --machine-name) REMOTE_DEVICE_MACHINE_NAME="${2:?--machine-name requires a value}"; shift 2 ;;
+      --machine-name=*) REMOTE_DEVICE_MACHINE_NAME="${1#--machine-name=}"; shift ;;
+      --org) REMOTE_DEVICE_RESUME_ORG="${2:?--org requires a value}"; shift 2 ;;
+      --org=*) REMOTE_DEVICE_RESUME_ORG="${1#--org=}"; shift ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+  team="${positional[0]:-}"
+  _CI_TEAM="$team"; _CI_CLOUD_ID="$into"
+  if [ "$status_only" -eq 1 ]; then _ci_status; return; fi
+  [ -n "$team" ] || { echo "agmsg: connect --into requires a local team: $_CI_USAGE" >&2; exit 2; }
+  agmsg_validate_team_name "$team" || exit 2
+  local cfg rec
+  cfg="$(_remote_team_config "$team")"
+  rec="$(_ci_record "$team")"
+  [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 2; }
+
+  if [ "$status_only" -eq 1 ]; then _ci_status; return; fi
+  [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
+  case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 2 ;; esac
+  case "$into" in
+    ????????-????-????-????-????????????) ;;
+    *) echo "agmsg: --into needs the cloud team's id: $_CI_USAGE" >&2; exit 2 ;;
+  esac
+  : "${endpoint:?Usage: $_CI_USAGE}"
+  _remote_validate_endpoint "$endpoint" || exit 2
+  endpoint="${endpoint%/}"
+  if [ -n "$device_endpoint_arg" ]; then
+    _remote_validate_endpoint "$device_endpoint_arg" || exit 2
+    device_endpoint_arg="${device_endpoint_arg%/}"
+  fi
+  local device_origin="${device_endpoint_arg:-$endpoint}"
+  _CI_ENDPOINT="$endpoint"
+
+  [ "$check" -eq 1 ] || _ci_guard_take "$team"
+  # RESUME FIRST: a record of an unfinished run decides before any other check.
+  local stage="" old_id="" pos="" bdir="" resumed=0 boundary=""
+  if [ -e "$rec" ]; then
+    if ! [ -f "$rec" ] || [ "$(_ci_rec_field "$rec" format)" != "agmsg-connect-into/1" ]; then
+      _ci_refuse cut "the record of an unfinished connect ($rec) cannot be read; it was left as it is."
+    fi
+    if [ "$(_ci_rec_field "$rec" new_id)" != "$into" ]; then
+      echo "agmsg: an unfinished connect of team '$team' into another team ($(_ci_rec_field "$rec" new_id)) is recorded; run that one again (the id is in the JSON line)." >&2
+      _CI_CLOUD_ID="$(_ci_rec_field "$rec" new_id)"
+      _ci_say resumable cut 3
+    fi
+    # What the first run recorded is what this one uses: another address, control address or sync kind is a
+    # different connect and is refused with the record left as it is.
+    if [ "$(_ci_rec_field "$rec" endpoint)" != "$endpoint" ] || [ "$(_ci_rec_field "$rec" device_origin)" != "$device_origin" ] \
+       || [ "$(_ci_rec_field "$rec" sync)" != "$sync_kind" ]; then
+      echo "agmsg: the unfinished connect of team '$team' was started for $(_remote_endpoint_display "$(_ci_rec_field "$rec" endpoint)") (sync $(_ci_rec_field "$rec" sync)); run the same line as before, with the same address. The record was left as it is." >&2
+      _ci_say refused cut 1
+    fi
+    stage="$(_ci_rec_field "$rec" stage)"; old_id="$(_ci_rec_field "$rec" old_id)"
+    pos="$(_ci_rec_field "$rec" position)"; bdir="$(_ci_rec_field "$rec" backup)"
+    # A record that does not say a known stage, or whose backup folder is not one this team's runs make, is not
+    # followed: nothing is done and the record stays as it is.
+    case "$stage" in started|backed_up|taken|prepared|bound|keyed) ;; *)
+      echo "agmsg: the unfinished connect of team '$team' has a record this version does not understand (stage '$stage'). Nothing was done; the record was left as it is." >&2
+      _ci_say refused cut 1 ;;
+    esac
+    # the backup folder is exactly "<run>/connect-into/<team>.backup.<UTC stamp>": the literal prefix, a stamp of
+    # fifteen digits/T and a Z, no separator, and not a link
+    local bprefix="$CONNECTION_ROOT/run/connect-into/$team.backup." bstamp
+    bstamp="${bdir#"$bprefix"}"
+    if [ "$bstamp" = "$bdir" ] || ! printf '%s' "$bstamp" | LC_ALL=C grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || [ -L "$bdir" ]; then
+      echo "agmsg: the unfinished connect of team '$team' names a backup folder that is not one of its own. Nothing was done; the record was left as it is." >&2
+      _ci_say refused cut 1
+    fi
+    boundary="$(_ci_rec_field "$rec" boundary)"; case "$boundary" in null) boundary="" ;; esac
+    resumed=1
+    [ "$check" -eq 0 ] || { _CI_CHECK=1; _ci_say resumable cut 3; }
+    echo "agmsg: finishing the unfinished connect of team '$team' (stage: $stage)." >&2
+  fi
+
+  if [ "$resumed" -eq 0 ]; then
+    # --- checks: nothing below changes anything --------------------------------------------
+    local cur_id; cur_id="$(_remote_read_config_field "$cfg" '$.team_id')"
+    case "$cur_id" in null) cur_id="" ;; esac   # a team without an id is not given one here: the cloud id is its first
+    if [ "$cur_id" = "$into" ]; then
+      _ci_refuse id_in_use "team '$team' already has that id; connect it the ordinary way."
+    fi
+    local t d other_id
+    for d in "$TEAMS_DIR"/*/; do
+      t="${d%/}"; t="${t##*/}"; [ "$t" != "$team" ] || continue
+      [ -f "$d/config.json" ] || continue
+      other_id="$(_remote_read_config_field "$d/config.json" '$.team_id')"
+      [ "$other_id" != "$into" ] || _ci_refuse id_in_use "another local team ('$t') already has the id of that cloud team."
+    done
+    # an old binding: gone or disconnected is a candidate; a server that still answers for it is not
+    local b_end b_dis b_rid
+    b_end="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+    b_dis="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
+    b_rid="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+    if [ -n "$b_end" ] && [ "$b_end" != null ] && { [ -z "$b_dis" ] || [ "$b_dis" = null ]; }; then
+      local pr code
+      pr="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-probe.XXXXXX")"
+      code="$(_remote_http_get_json_retrying "${b_end%/}/v1/capabilities" "$b_rid" "$pr" 2>/dev/null)" || code="000"
+      rm -f "$pr"
+      case "$code" in
+        404|410) ;;   # the server does not know this team: the binding is dead
+        200) _ci_refuse has_binding "team '$team' is connected, and its server still answers for it. Disconnect it first (remote.sh disconnect $(agmsg_shq "$team"))." ;;
+        *) echo "agmsg: if that server is gone for good, run: remote.sh disconnect $(agmsg_shq "$team"), then this same line again." >&2
+           _ci_refuse has_binding "could not ask the server of team '$team's earlier connection ($(_remote_endpoint_display "$b_end")) whether it still knows the team (answer: $code). A missing answer is not proof that it is gone; try again." ;;
+      esac
+    fi
+    if _remote_engine_running_for "$team"; then
+      _ci_refuse running "the sync engine of team '$team' still runs; disconnect stops it."
+    fi
+    _remote_has_device "$endpoint" || _ci_refuse not_approved "this computer is not approved at that server; this command never asks for an approval. Approve it first."
+    # the key: fetched and opened into a private folder (proof), nothing is kept
+    local kdir
+    kdir="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-ci-key.XXXXXX")" || _ci_refuse key_unavailable "no private folder for the key could be made."
+    chmod 700 "$kdir" 2>/dev/null || true
+    if ! _REMOTE_ESCROW_NOT_FOUND_QUIET=1 _REMOTE_ESCROW_NO_KEY_QUIET=1 _remote_escrow_open_bundle "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$into" "$kdir/bundle"; then
+      rm -rf "$kdir"
+      _ci_refuse key_unavailable "the key of the cloud team could not be fetched and opened with this computer's approval."
+    fi
+    rm -rf "$kdir"
+    # the cloud roster: equal names with two ids are not decided yet
+    local mf mcode
+    mf="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-members.XXXXXX")"
+    mcode="$(_remote_http_get_json_retrying "$endpoint/v1/members" "$into" "$mf" 2>/dev/null)" || mcode="000"
+    if [ "$mcode" != 200 ]; then
+      rm -f "$mf"
+      _ci_refuse key_unavailable "the roster of the cloud team could not be read (answer: $mcode)."
+    fi
+    # the cloud team's current sequence, read once: the earlier messages are those at or below it
+    local capf ccode
+    capf="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-caps.XXXXXX")"
+    ccode="$(_remote_http_get_json_retrying "$endpoint/v1/capabilities" "$into" "$capf" 2>/dev/null)" || ccode="000"
+    boundary=""
+    if [ "$ccode" = 200 ]; then
+      boundary="$(_remote_sql "SELECT CASE WHEN json_valid('$(LC_ALL=C sed "s/'/''/g" "$capf")') THEN COALESCE(json_extract('$(LC_ALL=C sed "s/'/''/g" "$capf")','\$.current_seq'),'') ELSE '' END;" 2>/dev/null || true)"
+      case "$boundary" in ''|*[!0-9]*) boundary="" ;; esac
+    fi
+    rm -f "$capf"
+    local cesc mesc clash
+    cesc="$(LC_ALL=C sed "s/'/''/g" "$cfg")"; mesc="$(LC_ALL=C sed "s/'/''/g" "$mf")"
+    # the list must be a roster: an object with a members array; anything else is not "no clash"
+    if [ "$(_remote_sql "SELECT CASE WHEN json_valid('$mesc') AND json_type('$mesc','\$.members')='array' THEN 'ok' ELSE 'bad' END;" 2>/dev/null)" != ok ]; then
+      rm -f "$mf"; _ci_refuse key_unavailable "the roster of the cloud team could not be read (its answer has no list of members)."
+    fi
+    clash="$(_remote_sql "SELECT coalesce(group_concat(l.key,','),'') FROM json_each(json_extract('$cesc','\$.agents')) l
+      JOIN json_each(json_extract('$mesc','\$.members')) r ON json_extract(r.value,'\$.name') = l.key
+      WHERE json_extract(r.value,'\$.member_id') IS NOT json_extract(l.value,'\$.member_id');" 2>/dev/null)" || { rm -f "$mf"; _ci_refuse key_unavailable "the member names could not be compared; nothing was changed."; }
+    rm -f "$mf"
+    if [ -n "$clash" ]; then
+      _ci_refuse name_taken "the cloud team already has a member with the same name as one of this team's members, under another id ($clash)."
+    fi
+    if [ "$check" -eq 1 ]; then
+      echo "agmsg: --check: team '$team' can be connected into the cloud team; nothing was changed." >&2
+      _CI_CHECK=1; _ci_say connected check 0
+    fi
+    old_id="$cur_id"
+    pos="$(_remote_history_mark "$team")" || { _remote_history_cannot_start_from_now; exit 1; }
+    bdir="$CONNECTION_ROOT/run/connect-into/$team.backup.$(date -u +%Y%m%dT%H%M%SZ)"
+    _ci_write_record "$rec" started "$old_id" "$into" "$pos" "$bdir" "$endpoint" "$device_origin" "$sync_kind" "$boundary" || { echo "agmsg: could not write the record of this connect; nothing was changed." >&2; exit 1; }
+    stage=started
+  fi
+
+  # --- stages: each one is written to the record before the next begins -------------------
+  # Before the server route is asked nothing of the team changes: only the record, the backup (copies)
+  # and the private key folder exist. The route is the point of no return; after it only forward.
+  local rank swap_rc; rank="$(_ci_stage_rank "$stage")"
+  # a run that goes on from a record: the live team must be the old one (before "prepared"), either (at
+  # "prepared"), or exactly the finished destination, its address included (at "bound" and "keyed"), before any effect
+  local live_id live_rid live_ep id_ok=0 dest_ok=0
+  live_id="$(_remote_read_config_field "$cfg" '$.team_id')"; case "$live_id" in null) live_id="" ;; esac
+  live_rid="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  live_ep="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  [ "$live_id" = "$old_id" ] && id_ok=1
+  { [ "$live_id" = "$into" ] && [ "$live_rid" = "$into" ] && [ "${live_ep%/}" = "${endpoint%/}" ]; } && dest_ok=1
+  if [ "$rank" -ge 1 ] && [ "$rank" -lt 4 ] && [ "$id_ok" -ne 1 ]; then dest_ok=-1; fi
+  if [ "$rank" -eq 4 ] && [ "$id_ok" -ne 1 ] && [ "$dest_ok" -ne 1 ]; then dest_ok=-1; fi
+  if [ "$rank" -ge 5 ] && [ "$dest_ok" -ne 1 ]; then dest_ok=-1; fi
+  if [ "$dest_ok" -eq -1 ]; then
+    echo "agmsg: team '$team' is not the team this connect started with (its id or address is not the one recorded). Nothing was done and the record was left as it is." >&2
+    _ci_say refused cut 1
+  fi
+  _ci_mark() { _ci_write_record "$rec" "$1" "$old_id" "$into" "$pos" "$bdir" "$endpoint" "$device_origin" "$sync_kind" "$boundary" || { echo "agmsg: could not update the record of this connect ($rec)." >&2; _ci_say resumable cut 3; }; stage="$1"; }
+  trap '' PIPE
+  if [ "$rank" -lt 2 ]; then
+    _ci_backup "$team" "$cfg" "$bdir" || { echo "agmsg: the backup failed; nothing of the team changed." >&2; rm -f "$rec"; _ci_say refused cut 1; }
+    local old_ep; old_ep="$(_remote_read_config_field "$bdir/config.json" '$.remote_binding.endpoint')"
+    if [ -n "$old_ep" ] && [ "$old_ep" != null ]; then
+      echo "agmsg: This team was connected to $(_remote_endpoint_display "$old_ep") before. That connection is put aside; a copy is kept in $bdir." >&2
+    fi
+    _ci_mark backed_up
+  fi
+  if [ "$rank" -lt 3 ]; then
+    # The server's one conditional route: take the fresh first team for this computer under this name.
+    # Asked again after a cut it answers the same good answer (same computer, same id, same name).
+    local ab ar ah acode
+    ab="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-adopt.XXXXXX")"; ar="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-adopt-r.XXXXXX")"; ah="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-adopt-h.XXXXXX")"
+    _remote_sql "SELECT json_object('expected_name','my-team','new_name','$(_agmsg_sqlesc "$team")');" > "$ab"
+    acode="$(_remote_http_post_json_retrying "$device_origin/v1/edge/teams/$into/adopt-name" "$ab" "$ar" "$ah" "$into")" || acode="000"
+    case "$acode" in
+      200) ;;
+      404|405|409)
+        _remote_say_server_message "$(cat "$ar" 2>/dev/null || true)" 400
+        rm -f "$ab" "$ar" "$ah"
+        if [ "$acode" = 409 ]; then
+          echo "agmsg: the server did not take the name: that team is no longer the fresh first team (another computer took it), or the name is in use. Nothing of team '$team' was changed." >&2
+        else
+          echo "agmsg: this server has no route to take the name, so it is not safe to go on. Nothing of team '$team' was changed." >&2
+        fi
+        rm -f "$rec"; rm -rf "$CONNECTION_ROOT/run/connect-into/$team.backup.${bdir##*.backup.}"
+        if [ "$acode" = 409 ]; then _ci_say refused name_taken 1; else _ci_say refused route_missing 1; fi ;;
+      *) rm -f "$ab" "$ar" "$ah"; echo "agmsg: the server's answer was not clear (HTTP $acode). The request may have reached it; run the same line again." >&2; _ci_say resumable cut 3 ;;
+    esac
+    rm -f "$ab" "$ar" "$ah"
+    _ci_mark taken
+  fi
+  if [ "$rank" -lt 4 ]; then
+    # Everything the engine could trip over comes BEFORE the one configuration write, and the team's sync
+    # is on hold (agmsgd's own hold file) until the key is in. Only the key cannot come first: installing
+    # it needs the binding, which is in the configuration written below.
+    mkdir -p "$CONNECTION_ROOT/run/sync-supervisor" && : > "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" \
+      || { echo "agmsg: could not put the team's sync on hold; run the same line again." >&2; _ci_say resumable cut 3; }
+    agmsg_lock_acquire "$TEAMS_DIR/$team" || { echo "agmsg: could not take the team's lock; run the same line again." >&2; _ci_say resumable cut 3; }
+    local cl_rc=0; _ci_claim_links "$old_id" "$into" || cl_rc=$?
+    agmsg_lock_release
+    [ "$cl_rc" -eq 0 ] || { echo "agmsg: the seats' claim files could not be linked; run the same line again." >&2; _ci_say resumable cut 3; }
+    bash "$SCRIPT_DIR/internal/migrate-team-store.sh" "$team" \
+      || { echo "agmsg: the store move failed; run the same line again." >&2; _ci_say resumable cut 3; }
+    # Records of an OLD key in the roster journal are taken out of it (into the backup).
+    agmsg_lock_acquire "$TEAMS_DIR/$team" || { echo "agmsg: could not take the team's lock; run the same line again." >&2; _ci_say resumable cut 3; }
+    local jr_rc=0
+    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/connect-into-journal.mjs" aside "$TEAMS_DIR/$team" "$bdir/roster-key-records.jsonl" >/dev/null || jr_rc=$?
+    agmsg_lock_release
+    [ "$jr_rc" -eq 0 ] || { echo "agmsg: the old key records could not be taken out of the roster journal; nothing was sent. Run the same line again." >&2; _ci_say resumable cut 3; }
+    if [ "$sync_kind" = fetch ]; then
+      _remote_team_switch_mode "$team" fetch connected \
+        || { echo "agmsg: the sync mode could not be set; run the same line again." >&2; _ci_say resumable cut 3; }
+    fi
+    _ci_mark prepared
+  fi
+  if [ "$rank" -lt 5 ]; then
+    swap_rc=0; _ci_swap "$team" "$cfg" "$into" "$endpoint" "$device_origin" "$pos" "$old_id" || swap_rc=$?
+    [ "$swap_rc" -ne 2 ] || _ci_say refused cut 1
+    [ "$swap_rc" -eq 0 ] || _ci_say resumable cut 3
+    _ci_put_aside "$team" "$bdir"
+    _ci_mark bound
+  fi
+  if [ "$rank" -lt 6 ]; then
+    if ! _REMOTE_ESCROW_NO_KEY_QUIET=1 _remote_escrow_install_asking "$team" "$(_remote_endpoint_origin "$endpoint")" "$(_remote_endpoint_origin "$endpoint")" "$into" "$device_origin" 0; then
+      echo "agmsg: the team key could not be installed; nothing was sent. Run the same line again." >&2
+      _ci_say resumable cut 3
+    fi
+    _ci_mark keyed
+  fi
+  # The key is in: the hold ends and the engine starts (agmsgd reads the team's id and binding again
+  # when it is asked to start; a standalone engine is started here).
+  rm -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold"
+  if [ "$sync_kind" != fetch ]; then
+    _remote_sync_engine_start "$team" || echo "agmsg: the sync engine did not start; the reason is above. Run: remote.sh sync start $(agmsg_shq "$team")" >&2
+  fi
+  # The cloud team's earlier messages come in as READ for the local members (they are history, not news): those
+  # pulled from this server and team at or below the boundary read when the connect began. The line waits for the
+  # pull cursor to reach the boundary (60 s at most), then marks; when that does not happen, it says so once.
+  local rd_out rd_marked=0 rd_seen=0 rd_reached=0 mem_list sid_now rid_now rd_wait="${AGMSG_CONNECT_INTO_READ_WAIT:-60}"
+  case "$rd_wait" in ''|*[!0-9]*) rd_wait=60 ;; esac
+  mem_list="$(_ci_names "$cfg" | tr -d '[]"' | tr ',' ' ')"
+  sid_now="$(_remote_read_config_field "$cfg" '$.remote_binding.server_instance_id')"
+  rid_now="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  if [ "$sync_kind" != fetch ] && [ -n "$boundary" ] && [ -n "$mem_list" ] && [ -n "$sid_now" ] && [ -n "$rid_now" ]; then
+    # shellcheck disable=SC2086
+    rd_out="$(bash "$SCRIPT_DIR/internal/connect-into-read.sh" "$team" "$sid_now" "$rid_now" "$boundary" "$rd_wait" $mem_list 2>/dev/null)" || rd_out=""
+    case "$rd_out" in marked=*" seen="*" reached="*)
+      rd_marked="${rd_out#marked=}"; rd_marked="${rd_marked%% *}"
+      rd_seen="${rd_out#*seen=}"; rd_seen="${rd_seen%% *}"
+      rd_reached="${rd_out##*reached=}" ;;
+    esac
+  fi
+  if [ "$boundary" != "" ] && [ "$boundary" != 0 ] && { [ "$rd_reached" != 1 ] || [ "$rd_marked" != "$rd_seen" ]; }; then
+    echo "agmsg: the $boundary earlier messages of the cloud team may show as unread here." >&2
+  fi
+  rm -f "$rec"
+  echo "Connected: team '$team' is now connected to the cloud team, with its members and its history kept here. Earlier messages stay on this computer." >&2
+  echo "agmsg: a copy of the team's earlier settings (it may hold its old key) is kept in $bdir; it is never deleted by this command." >&2
+  _ci_say connected "" 0
+}
+
+# --into-status [--json]: read-only list of unfinished connects (one JSON line), exit 0.
+_ci_status() {
+  local f team stage id out="" first=1
+  for f in "$(_ci_dir)"/*.json; do
+    [ -f "$f" ] || continue
+    [ "$(_ci_rec_field "$f" format)" = "agmsg-connect-into/1" ] || continue
+    team="${f##*/}"; team="${team%.json}"; stage="$(_ci_rec_field "$f" stage)"; id="$(_ci_rec_field "$f" new_id)"
+    [ "$first" -eq 1 ] || out="$out,"; first=0
+    out="$out{\"team\":\"$(_agmsg_sqlesc "$team")\",\"cloud_team_id\":\"$id\",\"stage\":\"$stage\"}"
+  done
+  printf '{"resumable":[%s]}\n' "$out"
+  exit 0
+}
+
+# true when the team's own sync engine is running (pidfile check only)
+_remote_engine_running_for() {
+  local st
+  st="$(_remote_sync_engine_status "$1" --pidfile-only 2>/dev/null | cut -f1)" || return 1
+  [ "$st" = running ]
+}
+
 
 # --- status --------------------------------------------------------------
 
@@ -6046,6 +6593,9 @@ _remote_status_one() {
   key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
   binding_cipher="$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')"
 
+  if [ -f "$CONNECTION_ROOT/run/connect-into/$team.json" ]; then
+    echo "$team	not finished: connecting it into a cloud team was cut; run the same line again (remote.sh connect --into-status names it)"
+  fi
   IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team")
   # Read once: the start advice below and the credential rows both use it.
   local cred_doc
@@ -7281,6 +7831,10 @@ _remote_standalone_resume() {   # <previous mode>
     disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
     if [ -z "$connected_at" ] || [ "$connected_at" = "null" ]; then continue; fi
     if [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; then continue; fi
+    if [ -f "$CONNECTION_ROOT/run/connect-into/$team.json" ]; then
+      echo "  ~ $team: not finished (connecting it into a cloud team was cut); run the same connect --into line again"
+      continue
+    fi
     if [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" ]; then
       echo "  ~ $team: stopped on request; start it with: remote.sh sync start $team"
       continue
@@ -7399,7 +7953,15 @@ _remote_agmsgd_route() {
   return 1
 }
 
+# true (and says so) when a connect --into of this team is not finished: a sync start or restart must not take the hold away
+_ci_unfinished() {   # <team>
+  [ -f "$CONNECTION_ROOT/run/connect-into/$1.json" ] || return 1
+  echo "agmsg: team '$1' is not finished: connecting it into a cloud team was cut. Run the same line again (remote.sh connect --into-status names it). Nothing was started." >&2
+  return 0
+}
+
 cmd_sync_start() {
+  if [ -n "${1:-}" ] && agmsg_validate_team_name "$1" >/dev/null 2>&1 && _ci_unfinished "$1"; then return 1; fi
   [ -z "${1:-}" ] || agmsg_note_jq "$1"
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
@@ -7662,6 +8224,7 @@ cmd_sync_start() {
 # supervisor, not this command. A team with no engine running is simply
 # started, same as `sync start` would do.
 cmd_sync_restart() {
+  if [ -n "${1:-}" ] && agmsg_validate_team_name "$1" >/dev/null 2>&1 && _ci_unfinished "$1"; then return 1; fi
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
   fi
@@ -9776,7 +10339,7 @@ esac
 case "${1:-}" in
   # connect --help (first argument only): the usage line on stdout, exit 0, ahead of python3, the gates and
   # the backup wrapper, so a probe touches nothing and never counts as a connect.
-  connect) shift; if [ "${1:-}" = "--help" ]; then printf 'Usage: %s\n' "$_REMOTE_CONNECT_USAGE"; exit 0; fi; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
+  connect) shift; case " $* " in *" --into "*|*" --into="*|*" --into-status "*) agmsg_require_python3 "remote connect" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect_into "$@"; exit $? ;; esac; if [ "${1:-}" = "--help" ]; then printf 'Usage: %s\n' "$_REMOTE_CONNECT_USAGE"; printf 'Usage: %s\n' "$_CI_USAGE"; exit 0; fi; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
   pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_require_jq "remote pull" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;
   unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_unlock "$@" ;;
   escrow-publish) shift; cmd_escrow_publish "$@" ;;
