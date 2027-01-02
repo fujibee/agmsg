@@ -151,13 +151,25 @@ if [ \$((fb_now - hb_at)) -gt 90 ] && [ \$((fb_now - fb_last)) -ge 60 ]; then
   done
 fi
 
+# shellcheck disable=SC1091
+source "\$SKILL_DIR/scripts/lib/team-alias.sh"
+
 total=0
 names=""
+names_sentence=""
 wake_teams=""
 failed=""
 for cfg in "\$TEAMS_DIR"/*/config.json; do
   [ -f "\$cfg" ] || continue
   team=\$(basename "\$(dirname "\$cfg")")
+  # \$names (and every diagnostic below) stays the real folder name -- it is
+  # a machine-parsed wake-names list, ambiguous with a shown name that can
+  # itself contain another "@"; every underlying call keeps using \$team
+  # too, so a connected team's server-side rename moves nothing here.
+  # \$names_sentence is the ONLY place the shown name appears: the one
+  # free-text sentence an agent reads via wake(), never parsed by anything
+  # (no process either way: agmsg_team_display_name is pure bash builtins).
+  agmsg_team_display_name "\$team"; shown_team="\$_AGMSG_TEAM_ALIAS_RESULT"
   # Keep helper diagnostics on stderr: warnings are neither member names nor counts.
   if ! members=\$(bash "\$SKILL_DIR/scripts/muse-hook.sh" members "\$team"); then
     failed="\$failed members:\$team(\$members)"
@@ -172,6 +184,7 @@ for cfg in "\$TEAMS_DIR"/*/config.json; do
     if [ "\$n" -gt 0 ]; then
       total=\$((total + n))
       names="\$names \$member@\$team"
+      names_sentence="\$names_sentence \$member@\$shown_team"
       case " \$wake_teams " in *" \$team "*) ;; *) wake_teams="\$wake_teams \$team" ;; esac
     fi
   done
@@ -240,7 +253,7 @@ if [ -n "\${HATCH_HOOK_RUNTIME:-}" ]; then
     exit 1
   fi
   if [ "\$total" -gt 0 ]; then
-    wake "\$total unread agmsg message(s) for\$names\$reach"
+    wake "\$total unread agmsg message(s) for\$names_sentence\$reach"
   elif [ -n "\$failed" ]; then
     exit 1
   else
@@ -249,7 +262,7 @@ if [ -n "\${HATCH_HOOK_RUNTIME:-}" ]; then
 else
   json_escape() { printf '%s' "\$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'; }
   if [ "\$total" -gt 0 ]; then
-    printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s unread agmsg message(s) for%s%s"}\n' "\$total" "\$(json_escape "\$names")" "\$(json_escape "\$reach")"
+    printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s unread agmsg message(s) for%s%s"}\n' "\$total" "\$(json_escape "\$names_sentence")" "\$(json_escape "\$reach")"
   elif [ -n "\$failed" ]; then
     # Not a normal "nothing unread": no result line, a non-zero exit and the reason on stderr.
     exit 1

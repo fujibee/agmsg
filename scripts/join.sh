@@ -39,6 +39,18 @@ source "$SCRIPT_DIR/lib/validate.sh"
 agmsg_validate_team_name "$TEAM" || exit 1
 agmsg_validate_agent_name "$AGENT_ID" || exit 1
 
+# If the given name is a SHOWN name for the default fresh team (its real
+# folder is elsewhere, e.g. "my-team"), join that real team instead of
+# silently creating a second, empty one beside it under the shown name --
+# a message sent by its real name would otherwise go into the wrong team.
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/team-alias.sh"
+_AGMSG_JOIN_REQUESTED_TEAM="$TEAM"
+agmsg_team_resolve_alias_to_dir "$TEAM"; TEAM="$_AGMSG_TEAM_ALIAS_RESULT"
+if [ "$TEAM" != "$_AGMSG_JOIN_REQUESTED_TEAM" ]; then
+  echo "agmsg: '$_AGMSG_JOIN_REQUESTED_TEAM' is this computer's name for the team '$TEAM' -- joining that team, not creating a new one." >&2
+fi
+
 # Generic per-type join plug (scripts/drivers/types/<type>/_join.sh): lets a
 # type parse its own trailing arguments (they need not look like <project_path>
 # [--force] at all -- ext-tool's shape is `--tool <tool> [--force]`) and

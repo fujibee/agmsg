@@ -147,6 +147,176 @@ function teamConfigPath(team) {
   return join(connectionRoot, "teams", team, "config.json");
 }
 
+function teamAliasesPath() {
+  const connectionRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!connectionRoot) throw new Error("sync connection root is unavailable");
+  return join(connectionRoot, "teams", ".aliases");
+}
+
+function teamDirPath(team) {
+  const connectionRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!connectionRoot) throw new Error("sync connection root is unavailable");
+  return join(connectionRoot, "teams", team);
+}
+
+// The only local team this ever follows (mirrors scripts/lib/team-alias.sh's
+// own constant). Any other local name was chosen on purpose -- a rename done
+// locally, or a pull that landed under a different name because a local
+// team of the server's name already existed -- and never changes here, not
+// even its shown name.
+const TEAM_ALIAS_SOURCE_TEAM = "my-team";
+
+// A positive rule, not a deny-list against requireName's own (requireName
+// rejects every dot at all, which is a real name this feature must still be
+// able to follow): letters and digits of any language, dot, dash, and
+// underscore, 1-128 code points, NFC-normalized. Anything else -- whitespace,
+// a comma, a shell-special character, a control character, a slash -- is
+// simply not in the set, so none of it needs its own rejection rule. Mirrors
+// scripts/lib/team-alias.sh's own rule 2, enforced here since this is the
+// only writer.
+function isFollowableAliasName(name) {
+  if (typeof name !== "string" || name.startsWith("-") || name === "." || name === "..") return false;
+  const length = [...name].length;
+  return length >= 1 && length <= 128 &&
+    /^[\p{L}\p{N}._-]+$/u.test(name) && name === name.normalize("NFC");
+}
+
+function teamAliasLines(text) {
+  return text.split("\n").filter((line) => line.length > 0);
+}
+
+// The fields that decide whether an alias write is still talking about the
+// SAME local team and the SAME server binding it was asked about -- read
+// fresh, right before the write, never reused from the snapshot `config`
+// was built from. A pull that takes a while can straddle a rename: "my-team"
+// renamed away and a fresh "my-team" created while the old one's answer was
+// still in flight would otherwise bind that answer's name to whatever the
+// folder holds by the time the write happens, not to the team the answer was
+// actually about.
+async function currentTeamBinding(team, dependencies) {
+  const readFileCall = dependencies.readFileCall ?? readFile;
+  try {
+    const raw = JSON.parse(await readFileCall(teamConfigPath(team), "utf8"));
+    return {
+      team_id: typeof raw?.team_id === "string" ? raw.team_id : null,
+      remote_team_id: raw?.remote_binding?.remote_team_id ?? null,
+      server_instance_id: raw?.remote_binding?.server_instance_id ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// team_name rides on every ordinary pull and push response already (both wrap
+// the server's common() envelope) -- so following the server's name costs
+// nothing extra to READ. A WRITE only happens when something actually
+// changed from what's on file, which is the ordinary case's fast path: one
+// read, one or two string compares, no write. An absent or invalid
+// team_name (the field missing, or failing the same shape check
+// requireName() already enforces for every other name in this protocol)
+// changes nothing -- this never throws, since a malformed courtesy field
+// must never break a sync cycle. Format matches scripts/lib/team-alias.sh:
+//   "<local team>\t<team id>\t<shown name>"
+// A name that is missing, invalid, or fails the follow-shape check (rule 2)
+// writes nothing at all -- there is no separate row for "could not follow",
+// by design: "my-team stays my-team" is everything that case means.
+// This is the ONLY writer of teams/.aliases, on purpose -- scripts/lib/team-alias.sh
+// only ever reads it. One writer means a reader can never see a half-written
+// line: every update below goes to a fresh temp file, then one rename (atomic
+// on both POSIX and Windows when source and destination are the same volume,
+// which a sibling temp file in the same directory always is).
+async function writeTeamAliasesFile(file, lines, dependencies = {}) {
+  const writeFileCall = dependencies.writeFileCall ?? writeFile;
+  const renameCall = dependencies.renameCall ?? rename;
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+  const text = lines.length > 0 ? `${lines.join("\n")}\n` : "";
+  await writeFileCall(tmp, text, "utf8");
+  await renameCall(tmp, file);
+}
+
+export async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
+  const readFileCall = dependencies.readFileCall ?? readFile;
+  const statCall = dependencies.statCall ?? stat;
+  const currentBindingCall = dependencies.currentBindingCall ?? ((team) => currentTeamBinding(team, dependencies));
+  // Rule 1: only the default fresh team follows at all.
+  if (config.local_team !== TEAM_ALIAS_SOURCE_TEAM) return;
+  // "Missing" only -- shape (rule 2, including the protocol's own general
+  // bounds) is judged below, by isFollowableAliasName, not by requireName:
+  // requireName also exists to keep a name out of a filesystem path, which
+  // is a stricter job than "safe to print and safe to split on" and wrongly
+  // excludes a dot this feature is meant to follow.
+  if (typeof remoteTeamName !== "string") return;
+
+  // Rule 3, checked ONCE, before ANY change to the file -- including a
+  // removal. A pull spans network time; a rename-away and a fresh my-team
+  // created while this round's answer was still in flight must not let
+  // that (old) answer touch the file at all, not even to delete the NEW
+  // team's own alias row. So every branch below -- write, self-heal,
+  // revert -- is reached only once the snapshot `config` was built with is
+  // confirmed still current: same local team id, same remote team id, same
+  // server instance id.
+  if (typeof config.team_id !== "string" || config.team_id.length === 0) return;
+  const fresh = await currentBindingCall(config.local_team);
+  if (!fresh || fresh.team_id !== config.team_id ||
+      fresh.remote_team_id !== config.remote_team_id ||
+      fresh.server_instance_id !== config.server_instance_id) {
+    return;
+  }
+
+  let file;
+  try {
+    file = teamAliasesPath();
+  } catch {
+    return;
+  }
+  let lines = [];
+  try {
+    lines = teamAliasLines(await readFileCall(file, "utf8"));
+  } catch {
+    // Missing file (no alias ever recorded) is the ordinary case, not a fault.
+  }
+  const aliasPrefix = `${TEAM_ALIAS_SOURCE_TEAM}\t`;
+  const currentAliasLine = lines.find((line) => line.startsWith(aliasPrefix));
+  const others = lines.filter((line) => !line.startsWith(aliasPrefix));
+
+  // The server reverted to the local name: the row is now stale.
+  if (remoteTeamName === config.local_team) {
+    if (currentAliasLine !== undefined) await writeTeamAliasesFile(file, others, dependencies);
+    return;
+  }
+
+  // Rule 2: a name that doesn't follow never becomes an alias, and is never
+  // recorded at all -- not even for display. Treated exactly like a revert
+  // to the local name: if an alias was previously recorded, it is now
+  // showing a name the server no longer offers, so it is removed rather
+  // than left running. The binding check above has already confirmed this
+  // is safe -- the row being cleared is this same team's own.
+  if (!isFollowableAliasName(remoteTeamName)) {
+    if (currentAliasLine !== undefined) await writeTeamAliasesFile(file, others, dependencies);
+    return;
+  }
+
+  // Rule 4: a real folder always wins, including one that appears AFTER an
+  // alias was written -- self-heal by dropping the alias row.
+  let realFolderExists = false;
+  try {
+    await statCall(teamDirPath(remoteTeamName));
+    realFolderExists = true;
+  } catch {
+    realFolderExists = false;
+  }
+  if (realFolderExists) {
+    if (currentAliasLine !== undefined) await writeTeamAliasesFile(file, others, dependencies);
+    return;
+  }
+
+  // Rule 3's id is the one this round's `config` was snapshotted with
+  // (already proven current above) -- written as-is, never re-read here.
+  const wantedAliasLine = `${TEAM_ALIAS_SOURCE_TEAM}\t${config.team_id}\t${remoteTeamName}`;
+  if (currentAliasLine === wantedAliasLine) return;
+  await writeTeamAliasesFile(file, [...others, wantedAliasLine], dependencies);
+}
+
 function replacementIdentityPath(team, keyId) {
   const connectionRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (!connectionRoot) throw new Error("sync connection root is unavailable");
@@ -1447,7 +1617,14 @@ async function readConnectedBinding(team) {
   const bytes = await readBoundedAuthorityFile(
     teamConfigPath(team), MAX_CONNECTION_CONFIG_BYTES, false);
   const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  return connectedBinding(parseStrictJson(source), team);
+  const parsed = parseStrictJson(source);
+  const binding = connectedBinding(parsed, team);
+  // The LOCAL team's own immutable id (minted once by join.sh, never moved by
+  // a rename) rides along too -- not part of remote_binding, but every caller
+  // that needs to tell "this team" apart from "whatever is in this folder
+  // now" needs it from the same read as the rest of the snapshot.
+  binding.local_team_id = typeof parsed?.team_id === "string" ? parsed.team_id : null;
+  return binding;
 }
 
 function ageTrustPath(config) {
@@ -1546,6 +1723,11 @@ export async function loadConfig(team) {
   // same own/default-or-absent value remote.sh's connect already decided and wrote, and a
   // fresh read here means an old sync config file never needs a migration for it.
   value.team_mode = binding.team_mode;
+  // Snapshotted at cycle start, alongside server_instance_id/remote_team_id --
+  // the id this whole config object speaks for. followRemoteTeamName checks
+  // it again, fresh, right before writing: this alone only proves what the
+  // folder's id was when the cycle BEGAN, which is not enough on its own.
+  value.team_id = binding.local_team_id;
   return value;
 }
 
@@ -5433,6 +5615,7 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
       // Trap 1: the request param AND this validation must both use pullLimit —
       // fixing only one makes a legitimate full page throw "pull page is invalid".
       const page = await requestCall(config, `/v1/messages?after=${encodeURIComponent(cursor)}&limit=${pullLimit}`);
+      await followRemoteTeamName(config, page.team_name, dependencies).catch(() => {});
       sequence(page.next_after, "next_after");
       if (!Array.isArray(page.messages) || page.messages.length > pullLimit || typeof page.has_more !== "boolean") {
         throw new Error("pull page is invalid");
