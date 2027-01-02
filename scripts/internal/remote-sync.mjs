@@ -165,17 +165,46 @@ function teamDirPath(team) {
 // team of the server's name already existed -- and never changes here, not
 // even its shown name.
 const TEAM_ALIAS_SOURCE_TEAM = "my-team";
+const TEAM_ALIAS_UNFOLLOWABLE_KEY = "my-team-unfollowable";
+
+// Only a name with no whitespace, comma, or shell-special character is ever
+// followed (letters and digits of any language, dot, dash, underscore).
+// Deny-list, not an ASCII allow-list, so a name in any script still passes:
+// only the specific characters that would let this alias break another
+// parser downstream (argv splitting on whitespace, a comma-joined list, a
+// shell metacharacter) are rejected. Mirrors scripts/lib/team-alias.sh's own
+// rule 2, enforced here since this is the only writer.
+function isFollowableAliasName(name) {
+  if (/[\s,]/u.test(name)) return false;
+  if (/[;&|`$()<>'"\\*?[\]{}!#~^%=+@:/]/u.test(name)) return false;
+  return true;
+}
+
+function teamAliasLines(text) {
+  return text.split("\n").filter((line) => line.length > 0);
+}
+
+async function localTeamId(team, dependencies) {
+  const readFileCall = dependencies.readFileCall ?? readFile;
+  try {
+    const raw = JSON.parse(await readFileCall(teamConfigPath(team), "utf8"));
+    return typeof raw?.team_id === "string" && raw.team_id.length > 0 ? raw.team_id : null;
+  } catch {
+    return null;
+  }
+}
 
 // team_name rides on every ordinary pull and push response already (both wrap
 // the server's common() envelope) -- so following the server's name costs
-// nothing extra to READ. A WRITE only happens when the name actually
+// nothing extra to READ. A WRITE only happens when something actually
 // changed from what's on file, which is the ordinary case's fast path: one
-// read, one string compare, no write. An absent or invalid team_name (the
-// field missing, or failing the same shape check requireName() already
-// enforces for every other name in this protocol) changes nothing -- this
-// never throws, since a malformed courtesy field must never break a sync
-// cycle. Format matches scripts/lib/team-alias.sh: one line per local team,
-// "<local team>\t<shown name>".
+// read, one or two string compares, no write. An absent or invalid
+// team_name (the field missing, or failing the same shape check
+// requireName() already enforces for every other name in this protocol)
+// changes nothing -- this never throws, since a malformed courtesy field
+// must never break a sync cycle. Format matches scripts/lib/team-alias.sh:
+//   "<local team>\t<team id>\t<shown name>"
+//   "my-team-unfollowable\t\t<name that failed the shape check, display only>"
 // This is the ONLY writer of teams/.aliases, on purpose -- scripts/lib/team-alias.sh
 // only ever reads it. One writer means a reader can never see a half-written
 // line: every update below goes to a fresh temp file, then one rename (atomic
@@ -193,6 +222,7 @@ async function writeTeamAliasesFile(file, lines, dependencies = {}) {
 export async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
   const readFileCall = dependencies.readFileCall ?? readFile;
   const statCall = dependencies.statCall ?? stat;
+  const teamIdCall = dependencies.teamIdCall ?? ((team) => localTeamId(team, dependencies));
   // Rule 1: only the default fresh team follows at all.
   if (config.local_team !== TEAM_ALIAS_SOURCE_TEAM) return;
   if (typeof remoteTeamName !== "string") return;
@@ -201,7 +231,7 @@ export async function followRemoteTeamName(config, remoteTeamName, dependencies 
   } catch {
     return;
   }
-  if (remoteTeamName === config.local_team) return;
+
   let file;
   try {
     file = teamAliasesPath();
@@ -210,16 +240,44 @@ export async function followRemoteTeamName(config, remoteTeamName, dependencies 
   }
   let lines = [];
   try {
-    lines = (await readFileCall(file, "utf8")).split("\n").filter((line) => line.length > 0);
+    lines = teamAliasLines(await readFileCall(file, "utf8"));
   } catch {
     // Missing file (no alias ever recorded) is the ordinary case, not a fault.
   }
-  const prefix = `${config.local_team}\t`;
-  const current = lines.find((line) => line.startsWith(prefix));
-  // Rule 2: a real folder always wins, including one that appears AFTER an
-  // alias was written -- self-heal by dropping the now-stale line rather
-  // than risk a later reader using it to route a message into the wrong
-  // team.
+  const aliasPrefix = `${TEAM_ALIAS_SOURCE_TEAM}\t`;
+  const unfollowablePrefix = `${TEAM_ALIAS_UNFOLLOWABLE_KEY}\t`;
+  const currentAliasLine = lines.find((line) => line.startsWith(aliasPrefix));
+  const currentUnfollowableLine = lines.find((line) => line.startsWith(unfollowablePrefix));
+  const others = lines.filter((line) => !line.startsWith(aliasPrefix) && !line.startsWith(unfollowablePrefix));
+
+  // The server reverted to the local name: both rows are now stale.
+  if (remoteTeamName === config.local_team) {
+    if (currentAliasLine !== undefined || currentUnfollowableLine !== undefined) {
+      await writeTeamAliasesFile(file, others, dependencies);
+    }
+    return;
+  }
+
+  // Rule 2: a name that doesn't follow never becomes a usable alias --
+  // recorded for display only (remote status reads this row), and any
+  // EXISTING alias from an earlier, followable round is left exactly as
+  // it is; this round just didn't produce a better one.
+  if (!isFollowableAliasName(remoteTeamName)) {
+    const wanted = `${TEAM_ALIAS_UNFOLLOWABLE_KEY}\t\t${remoteTeamName}`;
+    if (currentUnfollowableLine !== wanted) {
+      const rest = currentAliasLine !== undefined ? [...others, currentAliasLine, wanted] : [...others, wanted];
+      await writeTeamAliasesFile(file, rest, dependencies);
+    }
+    return;
+  }
+
+  // From here the name is followable in shape; a stale "unfollowable" note
+  // from an earlier round no longer applies, whatever happens below.
+  const dropUnfollowable = currentUnfollowableLine !== undefined;
+
+  // Rule 4: a real folder always wins, including one that appears AFTER an
+  // alias was written -- self-heal by dropping the alias row (the
+  // unfollowable note, if any, is equally stale and drops with it).
   let realFolderExists = false;
   try {
     await statCall(teamDirPath(remoteTeamName));
@@ -228,15 +286,21 @@ export async function followRemoteTeamName(config, remoteTeamName, dependencies 
     realFolderExists = false;
   }
   if (realFolderExists) {
-    if (current !== undefined) {
-      await writeTeamAliasesFile(file, lines.filter((line) => !line.startsWith(prefix)), dependencies);
+    if (currentAliasLine !== undefined || dropUnfollowable) {
+      await writeTeamAliasesFile(file, others, dependencies);
     }
     return;
   }
-  if (current === `${prefix}${remoteTeamName}`) return;
-  const rest = lines.filter((line) => !line.startsWith(prefix));
-  rest.push(`${prefix}${remoteTeamName}`);
-  await writeTeamAliasesFile(file, rest, dependencies);
+
+  // Rule 3: bind the alias to the team's own immutable id, not just the
+  // folder name, so a rename-away-and-recreate under the same folder name
+  // can never inherit a stale alias minted for whatever used to live
+  // there.
+  const teamId = await teamIdCall(config.local_team);
+  if (typeof teamId !== "string" || teamId.length === 0) return;
+  const wantedAliasLine = `${TEAM_ALIAS_SOURCE_TEAM}\t${teamId}\t${remoteTeamName}`;
+  if (currentAliasLine === wantedAliasLine && !dropUnfollowable) return;
+  await writeTeamAliasesFile(file, [...others, wantedAliasLine], dependencies);
 }
 
 function replacementIdentityPath(team, keyId) {

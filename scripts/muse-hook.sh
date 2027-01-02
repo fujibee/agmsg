@@ -156,30 +156,35 @@ source "\$SKILL_DIR/scripts/lib/team-alias.sh"
 
 total=0
 names=""
+names_sentence=""
 wake_teams=""
 failed=""
 for cfg in "\$TEAMS_DIR"/*/config.json; do
   [ -f "\$cfg" ] || continue
   team=\$(basename "\$(dirname "\$cfg")")
-  # The SHOWN name only, never the directory this hook actually reads from --
-  # every call below keeps using \$team (the real one), so a connected
-  # team's server-side rename changes nothing but this one display string
-  # (no process: agmsg_team_display_name is pure bash builtins).
+  # \$names (and every diagnostic below) stays the real folder name -- it is
+  # a machine-parsed wake-names list, ambiguous with a shown name that can
+  # itself contain another "@"; every underlying call keeps using \$team
+  # too, so a connected team's server-side rename moves nothing here.
+  # \$names_sentence is the ONLY place the shown name appears: the one
+  # free-text sentence an agent reads via wake(), never parsed by anything
+  # (no process either way: agmsg_team_display_name is pure bash builtins).
   agmsg_team_display_name "\$team"; shown_team="\$_AGMSG_TEAM_ALIAS_RESULT"
   # Keep helper diagnostics on stderr: warnings are neither member names nor counts.
   if ! members=\$(bash "\$SKILL_DIR/scripts/muse-hook.sh" members "\$team"); then
-    failed="\$failed members:\$shown_team(\$members)"
+    failed="\$failed members:\$team(\$members)"
     continue
   fi
   for member in \$members; do
     if ! n=\$(bash "\$SKILL_DIR/scripts/unread-count.sh" "\$team" "\$member"); then
-      failed="\$failed unread:\$member@\$shown_team(\$n)"
+      failed="\$failed unread:\$member@\$team(\$n)"
       continue
     fi
-    case "\$n" in ''|*[!0-9]*) failed="\$failed unread:\$member@\$shown_team(bad count)"; continue ;; esac
+    case "\$n" in ''|*[!0-9]*) failed="\$failed unread:\$member@\$team(bad count)"; continue ;; esac
     if [ "\$n" -gt 0 ]; then
       total=\$((total + n))
-      names="\$names \$member@\$shown_team"
+      names="\$names \$member@\$team"
+      names_sentence="\$names_sentence \$member@\$shown_team"
       case " \$wake_teams " in *" \$team "*) ;; *) wake_teams="\$wake_teams \$team" ;; esac
     fi
   done
@@ -248,7 +253,7 @@ if [ -n "\${HATCH_HOOK_RUNTIME:-}" ]; then
     exit 1
   fi
   if [ "\$total" -gt 0 ]; then
-    wake "\$total unread agmsg message(s) for\$names\$reach"
+    wake "\$total unread agmsg message(s) for\$names_sentence\$reach"
   elif [ -n "\$failed" ]; then
     exit 1
   else
@@ -257,7 +262,7 @@ if [ -n "\${HATCH_HOOK_RUNTIME:-}" ]; then
 else
   json_escape() { printf '%s' "\$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'; }
   if [ "\$total" -gt 0 ]; then
-    printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s unread agmsg message(s) for%s%s"}\n' "\$total" "\$(json_escape "\$names")" "\$(json_escape "\$reach")"
+    printf 'HATCH_HOOK_RESULT:{"decision":"wake","reason":"%s unread agmsg message(s) for%s%s"}\n' "\$total" "\$(json_escape "\$names_sentence")" "\$(json_escape "\$reach")"
   elif [ -n "\$failed" ]; then
     # Not a normal "nothing unread": no result line, a non-zero exit and the reason on stderr.
     exit 1

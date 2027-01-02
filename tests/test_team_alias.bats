@@ -11,8 +11,15 @@ teardown() {
   teardown_test_env
 }
 
-write_alias() {   # <shown-name>
-  printf 'my-team\t%s\n' "$1" > "$SCRIPTS/../teams/.aliases"
+my_team_id() {
+  local content
+  content="$(<"$SCRIPTS/../teams/my-team/config.json")"
+  [[ "$content" =~ \"team_id\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]
+  printf '%s' "${BASH_REMATCH[1]}"
+}
+
+write_alias() {   # <shown-name> [team-id]
+  printf 'my-team\t%s\t%s\n' "${2:-$(my_team_id)}" "$1" > "$SCRIPTS/../teams/.aliases"
 }
 
 @test "send resolves the shown name to the real team and delivers" {
@@ -25,20 +32,37 @@ write_alias() {   # <shown-name>
   [[ "$output" == *"hello under the shown name"* ]]
 }
 
-@test "whoami shows the shown name for my-team, never for another local team" {
+@test "whoami keeps teams= as the folder name always, and adds one note line when a second name is in effect" {
   run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
   [ "$status" -eq 0 ]
   [[ "$output" == *"teams=my-team"* ]]
+  before="$output"
   write_alias agmsg
   run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
   [ "$status" -eq 0 ]
-  [[ "$output" == *"teams=agmsg"* ]]
-  [[ "$output" != *"teams=my-team"* ]]
+  [[ "$output" == *"teams=my-team"* ]]
+  [[ "$output" != *"teams=agmsg"* ]]
+  [[ "$output" == *"team my-team is called agmsg; use either name"* ]]
+}
+
+@test "whoami's machine line is byte-identical with no alias on file" {
+  run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
+  [ "$status" -eq 0 ]
+  local no_alias_output="$output"
+  [[ "$no_alias_output" != *$'\n'* ]]
+}
+
+@test "a stale alias -- recorded under an id the current my-team config.json no longer has -- is never shown" {
+  write_alias agmsg "an-id-nobody-has"
+  run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"teams=my-team"* ]]
+  [[ "$output" != *"is called agmsg"* ]]
 }
 
 @test "rule 1: a team other than my-team is never aliased, even with a matching line on file" {
   bash "$SCRIPTS/join.sh" renamed-team carol claude-code "$BATS_TEST_TMPDIR/p3" >/dev/null
-  printf 'renamed-team\tsomething-else\n' > "$SCRIPTS/../teams/.aliases"
+  printf 'renamed-team\tsome-id\tsomething-else\n' > "$SCRIPTS/../teams/.aliases"
   run bash "$SCRIPTS/history.sh" renamed-team
   [ "$status" -eq 0 ]
   run bash "$SCRIPTS/history.sh" something-else
@@ -46,10 +70,10 @@ write_alias() {   # <shown-name>
   [[ "$output" == *"team not found"* ]] || [[ "$output" == *"invalid team name"* ]]
 }
 
-@test "rule 2: a real folder under the shown name always wins over the alias, even appearing after" {
+@test "rule 4: a real folder under the shown name always wins over the alias, even appearing after" {
   write_alias agmsg
-  run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
-  [[ "$output" == *"teams=agmsg"* ]]
+  run bash "$SCRIPTS/send.sh" agmsg alice alice "noop"
+  [ "$status" -eq 0 ]
   # A genuinely separate real team named "agmsg" now comes into existence --
   # e.g. this computer joins a second, unrelated team of that name. Created
   # directly (not via join.sh) so join.sh's own redirect (tested separately
@@ -59,6 +83,7 @@ write_alias() {   # <shown-name>
   run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
   [ "$status" -eq 0 ]
   [[ "$output" == *"teams=my-team"* ]]
+  [[ "$output" != *"is called agmsg"* ]]
 }
 
 @test "join.sh given the shown name joins the real team instead of creating a second one" {
@@ -72,13 +97,19 @@ write_alias() {   # <shown-name>
   [[ "$output" == *"erin"* ]]
 }
 
-@test "remote status: no team-shaped line on stdout when rule 2 shadows the alias" {
+@test "remote status: no team-shaped line on stdout when rule 4 shadows the alias" {
   write_alias agmsg
   bash "$SCRIPTS/join.sh" agmsg frank claude-code "$BATS_TEST_TMPDIR/p6" >/dev/null
   run bash "$SCRIPTS/remote.sh" status my-team
   # Not connected, so this refuses either way -- the point is that nothing
   # printed to stdout starts with "my-team<TAB>", whatever the exit code.
   ! printf '%s\n' "$output" | grep -qP '^my-team\t'
+}
+
+@test "remote status --json carries no alias field at all when .aliases is absent" {
+  run bash "$SCRIPTS/remote.sh" status my-team --json
+  [[ "$output" != *"shown_name_shadowed_by_local_folder"* ]]
+  [[ "$output" != *"shown_name_not_followable"* ]]
 }
 
 @test "agmsg_team_resolve_alias_to_dir and agmsg_team_display_name spawn no process when .aliases is absent" {

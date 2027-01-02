@@ -91,12 +91,6 @@ for config_file in "$TEAMS_DIR"/*/config.json; do
     SELECT json_extract(json, '\$.name') FROM cfg;
   ")
   if [ -n "$TEAM_NAME" ] && [ "$TEAM_NAME" != "null" ]; then
-    # The directory is the team's local identity; its config.json's own
-    # `.name` is ordinarily the same string, but a connected team's SHOWN
-    # name (the cloud's name) lives only in the alias index, keyed by the
-    # directory -- so the directory, not $TEAM_NAME, is the lookup key.
-    team_dir="$(dirname "$config_file")"; team_dir="${team_dir##*/}"
-    agmsg_team_display_name "$team_dir"; TEAM_NAME="$_AGMSG_TEAM_ALIAS_RESULT"
     ALL_TEAMS="${ALL_TEAMS:+$ALL_TEAMS,}$TEAM_NAME"
   fi
 
@@ -127,39 +121,44 @@ if [ -z "$EXACT_MATCHES" ] && [ -z "$SUGGESTED_MATCHES" ]; then
   exit 0
 fi
 
-# Applies the shown-name alias (my-team only, rule 1; unchanged for every
-# other team) to each field of a comma-joined team list, in place. Pure
-# bash builtins -- no process, so this costs nothing over the plain string
-# it already had.
-_agmsg_whoami_apply_alias() {   # <comma-list> -> sets _AGMSG_WHOAMI_RESULT
-  local list="$1" part out=()
+# The machine-readable fields above and below always carry the real
+# directory name -- never the alias -- so every program parsing this
+# output (dispatch.sh, export.sh, reset.sh, this script's own identities
+# comparisons, and anything downstream that feeds a team name straight
+# back into another command) keeps the one stable token it already
+# assumed. When "my-team" is among the teams just printed AND it
+# currently has an effective second name, ONE extra line follows, for a
+# person or an agent reading this output directly -- never parsed by
+# anything else, so its wording is free to change. No alias on file at
+# all costs nothing beyond the checks already paid: no process, and the
+# machine line above is byte-identical to what this script printed before
+# this feature existed.
+_agmsg_whoami_print_alias_note() {   # <comma-list of real team names just printed>
+  local list="$1" part
   local IFS=','
   for part in $list; do
-    agmsg_team_display_name "$part"
-    out+=("$_AGMSG_TEAM_ALIAS_RESULT")
+    [ "$part" = "my-team" ] || continue
+    agmsg_team_display_name my-team
+    if [ "$_AGMSG_TEAM_ALIAS_RESULT" != my-team ]; then
+      echo "team my-team is called $_AGMSG_TEAM_ALIAS_RESULT; use either name"
+    fi
+    return 0
   done
-  local joined="" sep=""
-  for part in "${out[@]}"; do
-    joined="$joined$sep$part"
-    sep=","
-  done
-  _AGMSG_WHOAMI_RESULT="$joined"
+  return 0
 }
 
 if [ -z "$EXACT_MATCHES" ]; then
   # SUGGESTED_MATCHES is "team\tagent" per line; preserve that order.
   AGENT_NAMES=$(echo "$SUGGESTED_MATCHES" | cut -f2 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
   TEAM_NAMES=$(echo "$SUGGESTED_MATCHES" | cut -f1 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
-  _agmsg_whoami_apply_alias "$TEAM_NAMES"; TEAM_NAMES="$_AGMSG_WHOAMI_RESULT"
   echo "suggest=true agents=$AGENT_NAMES teams=$TEAM_NAMES type=$AGENT_TYPE project=$PROJECT_PATH available_teams=${ALL_TEAMS:-none}"
+  _agmsg_whoami_print_alias_note "$TEAM_NAMES"
   exit 0
 fi
 
 # EXACT_MATCHES from identities.sh is "team\tagent" per line, the real
-# (never aliased) team directory -- apply the shown-name alias here, the
-# one place every exact-match output line is built.
+# team directory -- used as-is, unaliased, in every machine field below.
 TEAM_NAMES=$(echo "$EXACT_MATCHES" | cut -f1 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
-_agmsg_whoami_apply_alias "$TEAM_NAMES"; TEAM_NAMES="$_AGMSG_WHOAMI_RESULT"
 AGENT_NAMES=$(echo "$EXACT_MATCHES" | cut -f2 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
 AGENT_COUNT=$(echo "$EXACT_MATCHES" | cut -f2 | sort -u | wc -l | tr -d ' ')
 
@@ -168,3 +167,4 @@ if [ "$AGENT_COUNT" -eq 1 ]; then
 else
   echo "multiple=true agents=$AGENT_NAMES teams=$TEAM_NAMES type=$AGENT_TYPE project=$PROJECT_PATH"
 fi
+_agmsg_whoami_print_alias_note "$TEAM_NAMES"
