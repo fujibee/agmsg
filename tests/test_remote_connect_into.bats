@@ -191,7 +191,7 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
   sleep 300 &
   holder=$!
   mkdir -p "$TEST_SKILL_DIR/run/connect-into"
-  ln -s "$holder" "$TEST_SKILL_DIR/run/connect-into/mine.guard"
+  printf '%s\n' "$holder" > "$TEST_SKILL_DIR/run/connect-into/mine.guard"
   run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
   kill "$holder" 2>/dev/null || true
   [ "$status" -eq 1 ]
@@ -444,5 +444,82 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
   [ "$status" -eq 0 ]
   lacks "$(cat "$TEST_SKILL_DIR/teams/mine/roster.jsonl")" "key_rotated"
   has "$(cat "$TEST_SKILL_DIR/teams/mine/roster.jsonl")" "frank"
+  stop_engine mine
+}
+
+@test "connect --into under agmsgd mode: the hold keeps the engine away in the gap, and the finish asks agmsgd to take the team" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/keys/bundle:2:500:1"
+  make_local_team
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  export AGMSG_TEST_DAEMON_HEALTH=ready
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  [ -f "$TEST_SKILL_DIR/run/sync-supervisor/mine.hold" ]
+  [ ! -e "$TEST_SKILL_DIR/run/sync-supervisor/mine.restart" ]
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.mine.pid" ]
+  run bash "$SCRIPTS/remote.sh" sync start mine
+  [ "$status" -ne 0 ]
+  [ -f "$TEST_SKILL_DIR/run/sync-supervisor/mine.hold" ]
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/sync-supervisor/mine.hold" ]
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.mine.pid" ]
+  [ "$(jq -r '.remote_key.current.key_id' "$(cfg_of mine)")" = "$CLOUD_KEY" ]
+}
+
+@test "connect --into: a record at the key step is not followed onto a team made anew under the same name; the hold stays" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/keys/bundle:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  jq '.stage = "keyed"' "$TEST_SKILL_DIR/run/connect-into/mine.json" > "$BATS_TEST_TMPDIR/rec.json"
+  cp "$BATS_TEST_TMPDIR/rec.json" "$TEST_SKILL_DIR/run/connect-into/mine.json"
+  rm -rf "$TEST_SKILL_DIR/teams/mine"
+  bash "$SCRIPTS/join.sh" mine erin claude-code /tmp/project-e
+  fresh_id="$(jq -r '.team_id' "$(cfg_of mine)")"
+  rec_before="$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$fresh_id" ]
+  [ "$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")" = "$rec_before" ]
+  [ -f "$TEST_SKILL_DIR/run/sync-supervisor/mine.hold" ]
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.mine.pid" ]
+}
+
+@test "connect --into: the same cloud id bound to another address is not the destination of a record" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/keys/bundle:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  jq '.remote_binding.endpoint = "http://127.0.0.1:9"' "$(cfg_of mine)" > "$BATS_TEST_TMPDIR/c.json"
+  cp "$BATS_TEST_TMPDIR/c.json" "$(cfg_of mine)"
+  rec_before="$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")" = "$rec_before" ]
+  [ -f "$TEST_SKILL_DIR/run/sync-supervisor/mine.hold" ]
+}
+
+@test "connect --into: two runs at once over a stale guard: one goes on, the other does not touch the team" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  mkdir -p "$TEST_SKILL_DIR/run/connect-into"
+  sleep 0 & dead=$!; wait "$dead" 2>/dev/null || true
+  printf '%s\n' "$dead" > "$TEST_SKILL_DIR/run/connect-into/mine.guard"
+  bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine > "$BATS_TEST_TMPDIR/a.out" 2>&1 &
+  pa=$!
+  bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine > "$BATS_TEST_TMPDIR/b.out" 2>&1 &
+  pb=$!
+  wait "$pa" || true
+  wait "$pb" || true
+  ok="$(grep -l '"result":"connected"' "$BATS_TEST_TMPDIR/a.out" "$BATS_TEST_TMPDIR/b.out" | wc -l | tr -d ' ')"
+  [ "$ok" = 1 ]
+  [ "$(curl -sS "$ENDPOINT/_test/adopt-calls" | jq '.calls | length')" = 1 ]
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$CLOUD_ID" ]
   stop_engine mine
 }

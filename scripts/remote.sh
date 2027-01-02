@@ -6000,28 +6000,34 @@ _ci_dir() { printf '%s' "$CONNECTION_ROOT/run/connect-into"; }
 _CI_GUARD=""
 # One run per team at a time: a second one says so and changes nothing. A guard whose process is gone is taken over.
 _ci_guard_take() {   # <team>
-  local g pid try=0
+  local g pid
   mkdir -p "$(_ci_dir)" && chmod 700 "$(_ci_dir)" 2>/dev/null || true
   g="$(_ci_dir)/$1.guard"
-  # Taking the guard is ONE step: a symbolic link named for the guard whose target is the pid. It exists with
-  # its pid or not at all, so a second run never meets a guard that is taken but not yet labelled.
-  while [ "$try" -lt 3 ]; do
-    try=$((try + 1))
-    if ln -s "$$" "$g" 2>/dev/null; then _CI_GUARD="$g"; return 0; fi
-    pid="$(readlink "$g" 2>/dev/null || true)"
-    case "$pid" in ''|*[!0-9]*) ;; *)
-      if kill -0 "$pid" 2>/dev/null; then
-        echo "agmsg: another run of connect --into is at work on team '$1' (process $pid). Nothing was changed." >&2
-        _ci_say refused running 1
-      fi ;;
-    esac
-    # a guard whose process is gone (or that is not a guard) is removed only while it still names that pid
-    if [ "$(readlink "$g" 2>/dev/null || true)" = "$pid" ]; then rm -f "$g"; fi
-  done
-  echo "agmsg: another run of connect --into is at work on team '$1'. Nothing was changed." >&2
-  _ci_say refused running 1
+  # Taken and cleared while the team's own lock is held (the lock every writer of the team takes, which also
+  # works where a symbolic link does not): a plain file holding the pid, read again inside the lock.
+  agmsg_lock_acquire "$TEAMS_DIR/$1" || { echo "agmsg: could not take the team's lock; nothing was changed." >&2; _ci_say refused running 1; }
+  pid=""; [ ! -f "$g" ] || IFS= read -r pid < "$g" 2>/dev/null || true
+  case "$pid" in ''|*[!0-9]*) pid="" ;; esac
+  if [ -n "$pid" ] && [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then
+    agmsg_lock_release
+    echo "agmsg: another run of connect --into is at work on team '$1' (process $pid). Nothing was changed." >&2
+    _ci_say refused running 1
+  fi
+  printf '%s\n' "$$" > "$g.tmp.$$" && mv -f "$g.tmp.$$" "$g" || { rm -f "$g.tmp.$$"; agmsg_lock_release; echo "agmsg: could not write the guard of this run; nothing was changed." >&2; _ci_say refused running 1; }
+  agmsg_lock_release
+  _CI_GUARD="$g"; _CI_GUARD_TEAM="$1"
 }
-_ci_guard_drop() { [ -z "$_CI_GUARD" ] || { [ "$(readlink "$_CI_GUARD" 2>/dev/null || true)" != "$$" ] || rm -f "$_CI_GUARD"; _CI_GUARD=""; }; }
+_CI_GUARD_TEAM=""
+_ci_guard_drop() {
+  local pid=""
+  [ -n "$_CI_GUARD" ] || return 0
+  if agmsg_lock_acquire "$TEAMS_DIR/$_CI_GUARD_TEAM"; then
+    [ ! -f "$_CI_GUARD" ] || IFS= read -r pid < "$_CI_GUARD" 2>/dev/null || true
+    [ "$pid" != "$$" ] || rm -f "$_CI_GUARD"
+    agmsg_lock_release
+  fi
+  _CI_GUARD=""
+}
 _ci_record() { printf '%s/%s.json' "$(_ci_dir)" "$1"; }
 
 # _ci_cloud_names -> a JSON array with the member names of the CLOUD team (read now; [] when it cannot be read)
@@ -6349,14 +6355,20 @@ cmd_connect_into() {
   # Before the server route is asked nothing of the team changes: only the record, the backup (copies)
   # and the private key folder exist. The route is the point of no return; after it only forward.
   local rank swap_rc; rank="$(_ci_stage_rank "$stage")"
-  # a run that goes on from a record: the live team must still be the old one, or exactly the finished destination
-  if [ "$rank" -ge 1 ] && [ "$rank" -lt 6 ]; then
-    local live_id live_rid; live_id="$(_remote_read_config_field "$cfg" '$.team_id')"; case "$live_id" in null) live_id="" ;; esac
-    live_rid="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
-    if [ "$live_id" != "$old_id" ] && { [ "$live_id" != "$into" ] || [ "$live_rid" != "$into" ]; }; then
-      echo "agmsg: team '$team' is not the team this connect started with (its id is not the one recorded). Nothing was done and the record was left as it is." >&2
-      _ci_say refused cut 1
-    fi
+  # a run that goes on from a record: the live team must be the old one (before "prepared"), either (at
+  # "prepared"), or exactly the finished destination, its address included (at "bound" and "keyed"), before any effect
+  local live_id live_rid live_ep id_ok=0 dest_ok=0
+  live_id="$(_remote_read_config_field "$cfg" '$.team_id')"; case "$live_id" in null) live_id="" ;; esac
+  live_rid="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+  live_ep="$(_remote_read_config_field "$cfg" '$.remote_binding.endpoint')"
+  [ "$live_id" = "$old_id" ] && id_ok=1
+  { [ "$live_id" = "$into" ] && [ "$live_rid" = "$into" ] && [ "${live_ep%/}" = "${endpoint%/}" ]; } && dest_ok=1
+  if [ "$rank" -ge 1 ] && [ "$rank" -lt 4 ] && [ "$id_ok" -ne 1 ]; then dest_ok=-1; fi
+  if [ "$rank" -eq 4 ] && [ "$id_ok" -ne 1 ] && [ "$dest_ok" -ne 1 ]; then dest_ok=-1; fi
+  if [ "$rank" -ge 5 ] && [ "$dest_ok" -ne 1 ]; then dest_ok=-1; fi
+  if [ "$dest_ok" -eq -1 ]; then
+    echo "agmsg: team '$team' is not the team this connect started with (its id or address is not the one recorded). Nothing was done and the record was left as it is." >&2
+    _ci_say refused cut 1
   fi
   _ci_mark() { _ci_write_record "$rec" "$1" "$old_id" "$into" "$pos" "$bdir" "$endpoint" "$device_origin" "$sync_kind" || { echo "agmsg: could not update the record of this connect ($rec)." >&2; _ci_say resumable cut 3; }; stage="$1"; }
   trap '' PIPE
