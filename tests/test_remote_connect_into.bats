@@ -155,19 +155,62 @@ into_json() { printf '%s' "$output" | grep '^{' | tail -1; }
   stop_engine mine
 }
 
-@test "connect --into: old messages never reach the server" {
+pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length'; }
+
+@test "connect --into: with the real engine running, old messages never reach the server, a new one does" {
   skip_if_no_age
   make_cloud_team
   make_local_team
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do bash "$SCRIPTS/send.sh" mine bob carol "older $i" >/dev/null; done
+  base="$(pushed_count)"
   run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
   [ "$status" -eq 0 ]
-  stop_engine mine
+  # the engine the command started keeps running; let it finish its first cycles, then send one new message
+  sleep 6
+  settled="$(pushed_count)"
   bash "$SCRIPTS/send.sh" mine bob carol "new after"
-  bash "$SCRIPTS/remote-sync.sh" once --team mine >/dev/null 2>&1 || true
-  pushed="$(curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages[].envelope.blob | @base64d | fromjson | .body' 2>/dev/null || true)"
-  lacks "$pushed" "old one"
-  lacks "$pushed" "old two"
-  lacks "$pushed" "old three"
+  n=0
+  until [ "$(pushed_count)" -gt "$settled" ]; do
+    n=$((n + 1)); [ "$n" -lt 60 ] || break
+    sleep 1
+  done
+  after="$(pushed_count)"
+  # fifteen old messages are here; none of them went: what the server got before the new one is at most the
+  # roster records, far fewer than the old messages, and the new message is exactly one more
+  [ "$((settled - base))" -lt 6 ]
+  [ "$((after - settled))" -eq 1 ]
+  stop_engine mine
+}
+
+@test "connect --into: a second run at the same time says so and changes nothing" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  before="$(cat "$(cfg_of mine)")"
+  sleep 300 &
+  holder=$!
+  mkdir -p "$TEST_SKILL_DIR/run/connect-into/mine.guard"
+  printf '%s\n' "$holder" > "$TEST_SKILL_DIR/run/connect-into/mine.guard/pid"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  kill "$holder" 2>/dev/null || true
+  [ "$status" -eq 1 ]
+  has "$output" "another run"
+  [ "$(cat "$(cfg_of mine)")" = "$before" ]
+  [ "$(curl -sS "$ENDPOINT/_test/adopt-calls" | jq '.calls | length')" = 0 ]
+}
+
+@test "connect --into: a record made for another address is refused and left as it is" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  mkdir -p "$TEST_SKILL_DIR/run/connect-into"
+  jq -n --arg id "$CLOUD_ID" --arg old "$OLD_ID" '{format:"agmsg-connect-into/1",stage:"backed_up",old_id:$old,new_id:$id,position:"0",backup:"/nonexistent",endpoint:"http://127.0.0.1:9",device_origin:"http://127.0.0.1:9",sync:"engine"}' > "$TEST_SKILL_DIR/run/connect-into/mine.json"
+  before="$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")" = "$before" ]
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$OLD_ID" ]
 }
 
 @test "connect --into: the server does not take the name (409): refused, nothing of the team changed" {
