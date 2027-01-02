@@ -6040,8 +6040,6 @@ _remote_status_one() {
   # instead (set below, where the json emitter builds its object).
   if agmsg_team_alias_shadowed "$team"; then
     echo "agmsg: the server calls team '$team' '$_AGMSG_TEAM_ALIAS_RESULT', but a local team of that name already exists here -- keeping the name shown as '$team' (a real folder always wins)" >&2
-  elif agmsg_team_alias_unfollowable "$team"; then
-    echo "agmsg: the server calls team '$team' '$_AGMSG_TEAM_ALIAS_RESULT', but that name cannot be used as a second name here (no whitespace, comma, or shell-special character) -- keeping the name shown as '$team'" >&2
   fi
   connected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.connected_at')"
   disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
@@ -6482,13 +6480,11 @@ _remote_status_json_one() {
   # Rule 2 (a real folder always wins) applied: set only when the server's
   # name for this team is currently hidden by a same-named local folder --
   # the field a program reads instead of the human line's stderr note.
-  local shadowed_shown_json="" unfollowable_shown_json=""
+  local shadowed_shown_json=""
   if agmsg_team_alias_shadowed "$team"; then
     shadowed_shown_json="$_AGMSG_TEAM_ALIAS_RESULT"
-  elif agmsg_team_alias_unfollowable "$team"; then
-    unfollowable_shown_json="$_AGMSG_TEAM_ALIAS_RESULT"
   fi
-  printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" READING_JSON="$reading_json" ESCROW_PENDING_JSON="$escrow_pending_json" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" SHADOWED_SHOWN="$shadowed_shown_json" UNFOLLOWABLE_SHOWN="$unfollowable_shown_json" python3 -c '
+  printf '%s' "$raw" | OLD_KEY_COUNT="$(_remote_quarantine_final_count "$team")" READING_JSON="$reading_json" ESCROW_PENDING_JSON="$escrow_pending_json" CREDENTIAL_JSON="$credential_json" ENGINE_RUNNER="$runner" VIEW_JSON="$view_json" REFUSAL_JSON="$refusal_raw" SKIPPED_JSON="$skipped_raw" FETCH_JSON="$fetch_raw" FETCH_MODE="$fetch_mode" FETCH_ERROR="$fetch_error" SHADOWED_SHOWN="$shadowed_shown_json" python3 -c '
 import json, os, re, shlex, sys
 team, engine_state, engine_pid_text = sys.argv[1:4]
 try:
@@ -6541,7 +6537,6 @@ except Exception:
 if not isinstance(fetch, dict):
     fetch = None
 shadowed_shown = os.environ.get("SHADOWED_SHOWN") or None
-unfollowable_shown = os.environ.get("UNFOLLOWABLE_SHOWN") or None
 status = {
     "local_team": team,
     # The stored path is not printed: scheme and host[:port] only, the form
@@ -6611,8 +6606,6 @@ if shadowed_shown is not None:
     # there is nothing to report -- so a reader on a never-aliased team
     # sees byte-identical output to before this feature existed.
     status["shown_name_shadowed_by_local_folder"] = shadowed_shown
-if unfollowable_shown is not None:
-    status["shown_name_not_followable"] = unfollowable_shown
 print(json.dumps(status, sort_keys=True))
 ' "$team" "$engine_state" "$engine_pid" "$SKILL_DIR/scripts/remote.sh"
 }

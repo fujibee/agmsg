@@ -165,7 +165,6 @@ function teamDirPath(team) {
 // team of the server's name already existed -- and never changes here, not
 // even its shown name.
 const TEAM_ALIAS_SOURCE_TEAM = "my-team";
-const TEAM_ALIAS_UNFOLLOWABLE_KEY = "my-team-unfollowable";
 
 // A positive rule, not a deny-list against requireName's own (requireName
 // rejects every dot at all, which is a real name this feature must still be
@@ -218,7 +217,9 @@ async function currentTeamBinding(team, dependencies) {
 // changes nothing -- this never throws, since a malformed courtesy field
 // must never break a sync cycle. Format matches scripts/lib/team-alias.sh:
 //   "<local team>\t<team id>\t<shown name>"
-//   "my-team-unfollowable\t\t<name that failed the shape check, display only>"
+// A name that is missing, invalid, or fails the follow-shape check (rule 2)
+// writes nothing at all -- there is no separate row for "could not follow",
+// by design: "my-team stays my-team" is everything that case means.
 // This is the ONLY writer of teams/.aliases, on purpose -- scripts/lib/team-alias.sh
 // only ever reads it. One writer means a reader can never see a half-written
 // line: every update below goes to a fresh temp file, then one rename (atomic
@@ -246,6 +247,22 @@ export async function followRemoteTeamName(config, remoteTeamName, dependencies 
   // excludes a dot this feature is meant to follow.
   if (typeof remoteTeamName !== "string") return;
 
+  // Rule 3, checked ONCE, before ANY change to the file -- including a
+  // removal. A pull spans network time; a rename-away and a fresh my-team
+  // created while this round's answer was still in flight must not let
+  // that (old) answer touch the file at all, not even to delete the NEW
+  // team's own alias row. So every branch below -- write, self-heal,
+  // revert -- is reached only once the snapshot `config` was built with is
+  // confirmed still current: same local team id, same remote team id, same
+  // server instance id.
+  if (typeof config.team_id !== "string" || config.team_id.length === 0) return;
+  const fresh = await currentBindingCall(config.local_team);
+  if (!fresh || fresh.team_id !== config.team_id ||
+      fresh.remote_team_id !== config.remote_team_id ||
+      fresh.server_instance_id !== config.server_instance_id) {
+    return;
+  }
+
   let file;
   try {
     file = teamAliasesPath();
@@ -259,45 +276,24 @@ export async function followRemoteTeamName(config, remoteTeamName, dependencies 
     // Missing file (no alias ever recorded) is the ordinary case, not a fault.
   }
   const aliasPrefix = `${TEAM_ALIAS_SOURCE_TEAM}\t`;
-  const unfollowablePrefix = `${TEAM_ALIAS_UNFOLLOWABLE_KEY}\t`;
   const currentAliasLine = lines.find((line) => line.startsWith(aliasPrefix));
-  const currentUnfollowableLine = lines.find((line) => line.startsWith(unfollowablePrefix));
-  const others = lines.filter((line) => !line.startsWith(aliasPrefix) && !line.startsWith(unfollowablePrefix));
+  const others = lines.filter((line) => !line.startsWith(aliasPrefix));
 
-  // The server reverted to the local name: both rows are now stale.
+  // The server reverted to the local name: the row is now stale.
   if (remoteTeamName === config.local_team) {
-    if (currentAliasLine !== undefined || currentUnfollowableLine !== undefined) {
-      await writeTeamAliasesFile(file, others, dependencies);
-    }
+    if (currentAliasLine !== undefined) await writeTeamAliasesFile(file, others, dependencies);
     return;
   }
 
-  // Rule 2: a name that doesn't follow never becomes a usable alias. It is
-  // recorded for display only (remote status reads this row), and a good
-  // alias gone bad does NOT keep the old one active -- this server has
-  // stopped offering that name, so routing mail by it is exactly as stale
-  // as the rename-and-recreate race rule 3 exists to catch. The row's
-  // middle column is never left empty: an empty field next to another tab
-  // collapses under bash's `read` (tab is whitespace there, so two of them
-  // in a row act as one delimiter), which silently shifts every field after
-  // it. A "-" placeholder when no id is known keeps the column non-empty
-  // either way.
-  if (!isFollowableAliasName(remoteTeamName)) {
-    const idColumn = config.team_id || "-";
-    const wanted = `${TEAM_ALIAS_UNFOLLOWABLE_KEY}\t${idColumn}\t${remoteTeamName}`;
-    if (currentUnfollowableLine !== wanted || currentAliasLine !== undefined) {
-      await writeTeamAliasesFile(file, [...others, wanted], dependencies);
-    }
-    return;
-  }
-
-  // From here the name is followable in shape; a stale "unfollowable" note
-  // from an earlier round no longer applies, whatever happens below.
-  const dropUnfollowable = currentUnfollowableLine !== undefined;
+  // Rule 2: a name that doesn't follow never becomes an alias, and is never
+  // recorded at all -- not even for display. There is nothing here that
+  // needs its own status text, its own id check, or its own row shape to
+  // get wrong: "my-team stays my-team" already says everything this case
+  // means, and it is what happens when this function simply returns.
+  if (!isFollowableAliasName(remoteTeamName)) return;
 
   // Rule 4: a real folder always wins, including one that appears AFTER an
-  // alias was written -- self-heal by dropping the alias row (the
-  // unfollowable note, if any, is equally stale and drops with it).
+  // alias was written -- self-heal by dropping the alias row.
   let realFolderExists = false;
   try {
     await statCall(teamDirPath(remoteTeamName));
@@ -306,30 +302,14 @@ export async function followRemoteTeamName(config, remoteTeamName, dependencies 
     realFolderExists = false;
   }
   if (realFolderExists) {
-    if (currentAliasLine !== undefined || dropUnfollowable) {
-      await writeTeamAliasesFile(file, others, dependencies);
-    }
+    if (currentAliasLine !== undefined) await writeTeamAliasesFile(file, others, dependencies);
     return;
   }
 
-  // Rule 3: bind the alias to the team's own immutable id -- the one this
-  // whole `config` was snapshotted with, at the START of this cycle, never
-  // one re-read at write time -- and validate that snapshot is STILL
-  // current right before writing. A pull spans network time; a rename-away
-  // and a fresh my-team created in between would otherwise let this round's
-  // (old) answer get bound to whatever now lives in the folder. If the id,
-  // the remote team id, or the server instance id have moved since the
-  // snapshot was taken, this round's answer is stale for whatever is here
-  // now -- skip it rather than publish a wrong binding.
-  if (typeof config.team_id !== "string" || config.team_id.length === 0) return;
-  const fresh = await currentBindingCall(config.local_team);
-  if (!fresh || fresh.team_id !== config.team_id ||
-      fresh.remote_team_id !== config.remote_team_id ||
-      fresh.server_instance_id !== config.server_instance_id) {
-    return;
-  }
+  // Rule 3's id is the one this round's `config` was snapshotted with
+  // (already proven current above) -- written as-is, never re-read here.
   const wantedAliasLine = `${TEAM_ALIAS_SOURCE_TEAM}\t${config.team_id}\t${remoteTeamName}`;
-  if (currentAliasLine === wantedAliasLine && !dropUnfollowable) return;
+  if (currentAliasLine === wantedAliasLine) return;
   await writeTeamAliasesFile(file, [...others, wantedAliasLine], dependencies);
 }
 

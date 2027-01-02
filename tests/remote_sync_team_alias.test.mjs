@@ -55,42 +55,37 @@ test("a missing team_name changes nothing", async () => {
   assert.equal(fs.writes.length, 0);
 });
 
-test("dots are followable (requireName's own ban on any dot does not apply here), but bare . and .. are refused as path-dangerous", async () => {
-  for (const [name, wantWrite] of [["agmsg.team", true], [".", false], ["..", false]]) {
+test("a dot inside a name is followable (requireName's own ban on any dot does not apply here); bare . and .. are refused as path-dangerous and write nothing", async () => {
+  const followable = fakeFs();
+  await followRemoteTeamName(config(), "agmsg.team", followable);
+  assert.equal(followable.writes.length, 1);
+  assert.equal(followable.writes[0].text, "my-team\tid-1\tagmsg.team\n");
+
+  for (const dotName of [".", ".."]) {
     const fs = fakeFs();
-    await followRemoteTeamName(config(), name, fs);
-    if (wantWrite) {
-      assert.equal(fs.writes.length, 1, name);
-      assert.equal(fs.writes[0].text, `my-team\tid-1\t${name}\n`, name);
-    } else {
-      // Refused, but still worth a display-only note rather than "changes nothing".
-      assert.equal(fs.writes.length, 1, name);
-      assert.equal(fs.writes[0].text, `my-team-unfollowable\tid-1\t${name}\n`, name);
-    }
+    await followRemoteTeamName(config(), dotName, fs);
+    assert.equal(fs.writes.length, 0, dotName);
   }
 });
 
-test("a name with whitespace, a comma, or a shell-special character is never written as a usable alias", async () => {
+test("a name with whitespace, a comma, or a shell-special character is never followed -- no row is written for it, at all", async () => {
   for (const unfollowable of ["red team", "red,team", "red;team", "red$team", "red@team", "-leading-dash"]) {
     const fs = fakeFs();
     await followRemoteTeamName(config(), unfollowable, fs);
-    assert.equal(fs.writes.length, 1, unfollowable);
-    assert.equal(fs.writes[0].text, `my-team-unfollowable\tid-1\t${unfollowable}\n`, unfollowable);
+    assert.equal(fs.writes.length, 0, unfollowable);
   }
 });
 
-test("an unfollowable name actively clears an existing, earlier-followable alias -- it is not left running on a name the server no longer offers", async () => {
-  const fs = fakeFs({ existingLines: ["my-team\tid-1\tagmsg"] });
-  await followRemoteTeamName(config(), "red team", fs);
-  assert.equal(fs.writes.length, 1);
-  assert.equal(fs.writes[0].text, "my-team-unfollowable\tid-1\tred team\n");
+test("a name with an embedded line break and tabs -- the exact shape that could forge a second TSV row -- is refused and adds no row", async () => {
+  const fs = fakeFs();
+  await followRemoteTeamName(config(), "agmsg\nmy-team-unfollowable\t\tforged", fs);
+  assert.equal(fs.writes.length, 0);
 });
 
-test("a followable name clears a stale unfollowable note from an earlier round", async () => {
-  const fs = fakeFs({ existingLines: ["my-team-unfollowable\tid-1\tred team"] });
-  await followRemoteTeamName(config(), "agmsg", fs);
-  assert.equal(fs.writes.length, 1);
-  assert.equal(fs.writes[0].text, "my-team\tid-1\tagmsg\n");
+test("an unfollowable name leaves an existing, earlier-followable alias exactly as it is -- unfollowable is refused before it ever reaches a write", async () => {
+  const fs = fakeFs({ existingLines: ["my-team\tid-1\tagmsg"] });
+  await followRemoteTeamName(config(), "red team", fs);
+  assert.equal(fs.writes.length, 0);
 });
 
 test("a real folder under the server's name already existing changes nothing", async () => {
@@ -173,8 +168,23 @@ test("a late answer is also refused when only the remote binding moved (reconnec
   assert.equal(fs.writes.length, 0);
 });
 
-test("the unfollowable row's id column is never left empty (adjacent tabs collapse under bash read)", async () => {
-  const fs = fakeFs({ binding: SNAPSHOT });
+test("a late REVERT answer from team A cannot remove team B's own alias row: the binding check runs once, before every mutation including a removal", async () => {
+  const fs = fakeFs({
+    existingLines: ["my-team\tB-id\tagmsg-b"],
+    binding: { team_id: "B-id", remote_team_id: "remote-B", server_instance_id: "server-1" },
+  });
+  // config() here is A's stale snapshot (team_id "id-1"); the server telling
+  // A to revert to its own local name must not touch the file at all once
+  // the folder has moved on to B.
+  await followRemoteTeamName(config(), "my-team", fs);
+  assert.equal(fs.writes.length, 0);
+});
+
+test("a late UNFOLLOWABLE answer from team A cannot remove team B's own alias row either", async () => {
+  const fs = fakeFs({
+    existingLines: ["my-team\tB-id\tagmsg-b"],
+    binding: { team_id: "B-id", remote_team_id: "remote-B", server_instance_id: "server-1" },
+  });
   await followRemoteTeamName(config(), "red team", fs);
-  assert.ok(!fs.writes[0].text.includes("\t\t"), fs.writes[0].text);
+  assert.equal(fs.writes.length, 0);
 });
