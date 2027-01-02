@@ -45,11 +45,10 @@ write_alias() {   # <shown-name> [team-id]
   [[ "$output" == *"team my-team is called agmsg; use either name"* ]]
 }
 
-@test "whoami's machine line is byte-identical with no alias on file" {
+@test "whoami's machine line is byte-identical with no alias on file -- a fixed expected output, not a self-comparison" {
   run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
   [ "$status" -eq 0 ]
-  local no_alias_output="$output"
-  [[ "$no_alias_output" != *$'\n'* ]]
+  [ "$output" = "agent=alice teams=my-team type=claude-code project=$BATS_TEST_TMPDIR/p" ]
 }
 
 @test "a stale alias -- recorded under an id the current my-team config.json no longer has -- is never shown" {
