@@ -62,6 +62,8 @@ TEAMS_DIR="$SCRIPT_DIR/../teams"
 source "$SCRIPT_DIR/lib/resolve-project.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/storage.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/team-alias.sh"
 PROJECT_PATH="$(agmsg_resolve_project "$PROJECT_PATH" "$AGENT_TYPE")"
 AGENT_TYPE_SQL=$(printf '%s' "$AGENT_TYPE" | LC_ALL=C sed "s/'/''/g")
 
@@ -89,6 +91,12 @@ for config_file in "$TEAMS_DIR"/*/config.json; do
     SELECT json_extract(json, '\$.name') FROM cfg;
   ")
   if [ -n "$TEAM_NAME" ] && [ "$TEAM_NAME" != "null" ]; then
+    # The directory is the team's local identity; its config.json's own
+    # `.name` is ordinarily the same string, but a connected team's SHOWN
+    # name (the cloud's name) lives only in the alias index, keyed by the
+    # directory -- so the directory, not $TEAM_NAME, is the lookup key.
+    team_dir="$(dirname "$config_file")"; team_dir="${team_dir##*/}"
+    TEAM_NAME="$(agmsg_team_display_name "$team_dir")"
     ALL_TEAMS="${ALL_TEAMS:+$ALL_TEAMS,}$TEAM_NAME"
   fi
 

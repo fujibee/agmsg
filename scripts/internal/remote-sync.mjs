@@ -147,6 +147,52 @@ function teamConfigPath(team) {
   return join(connectionRoot, "teams", team, "config.json");
 }
 
+function teamAliasesPath() {
+  const connectionRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
+  if (!connectionRoot) throw new Error("sync connection root is unavailable");
+  return join(connectionRoot, "teams", ".aliases");
+}
+
+// team_name rides on every ordinary pull and push response already (both wrap
+// the server's common() envelope) -- so following the server's name costs
+// nothing extra to READ. A WRITE only happens when the name actually
+// changed from what's on file, which is the ordinary case's fast path: one
+// read, one string compare, no write. An absent or invalid team_name (the
+// field missing, or failing the same shape check requireName() already
+// enforces for every other name in this protocol) changes nothing -- this
+// never throws, since a malformed courtesy field must never break a sync
+// cycle. Format matches scripts/lib/team-alias.sh: one line per local team,
+// "<local team>\t<shown name>".
+async function followRemoteTeamName(config, remoteTeamName, dependencies = {}) {
+  const readFileCall = dependencies.readFileCall ?? readFile;
+  const writeFileCall = dependencies.writeFileCall ?? writeFile;
+  if (typeof remoteTeamName !== "string") return;
+  try {
+    requireName(remoteTeamName, "team_name");
+  } catch {
+    return;
+  }
+  if (remoteTeamName === config.local_team) return;
+  let file;
+  try {
+    file = teamAliasesPath();
+  } catch {
+    return;
+  }
+  let lines = [];
+  try {
+    lines = (await readFileCall(file, "utf8")).split("\n").filter((line) => line.length > 0);
+  } catch {
+    // Missing file (no alias ever recorded) is the ordinary case, not a fault.
+  }
+  const prefix = `${config.local_team}\t`;
+  const current = lines.find((line) => line.startsWith(prefix));
+  if (current === `${prefix}${remoteTeamName}`) return;
+  const rest = lines.filter((line) => !line.startsWith(prefix));
+  rest.push(`${prefix}${remoteTeamName}`);
+  await writeFileCall(file, `${rest.join("\n")}\n`, "utf8");
+}
+
 function replacementIdentityPath(team, keyId) {
   const connectionRoot = process.env.AGMSG_SYNC_CONNECTION_DIR ?? process.env.SKILL_DIR;
   if (!connectionRoot) throw new Error("sync connection root is unavailable");
@@ -5433,6 +5479,7 @@ export async function cycle(config, { pushLimit, pullLimit, readStateLimit = pul
       // Trap 1: the request param AND this validation must both use pullLimit —
       // fixing only one makes a legitimate full page throw "pull page is invalid".
       const page = await requestCall(config, `/v1/messages?after=${encodeURIComponent(cursor)}&limit=${pullLimit}`);
+      await followRemoteTeamName(config, page.team_name, dependencies).catch(() => {});
       sequence(page.next_after, "next_after");
       if (!Array.isArray(page.messages) || page.messages.length > pullLimit || typeof page.has_more !== "boolean") {
         throw new Error("pull page is invalid");
