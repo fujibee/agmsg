@@ -6490,6 +6490,9 @@ _remote_status_one() {
   key_id="$(_remote_read_config_field "$cfg" '$.remote_key.current.key_id')"
   binding_cipher="$(_remote_read_config_field "$cfg" '$.remote_binding.cipher_profile')"
 
+  if [ -f "$CONNECTION_ROOT/run/connect-into/$team.json" ]; then
+    echo "$team	not finished: connecting it into a cloud team was cut; run the same line again (remote.sh connect --into-status names it)"
+  fi
   IFS=$'\t' read -r engine_state engine_pid < <(_remote_sync_engine_status "$team")
   # Read once: the start advice below and the credential rows both use it.
   local cred_doc

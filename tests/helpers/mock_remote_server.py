@@ -217,6 +217,13 @@ RATE_LIMIT_NO_WAIT = os.environ.get("MOCK_RATE_LIMIT_NO_WAIT") == "1"
 # to succeed before a later call is limited).
 RATE_LIMIT_SKIP = int(os.environ.get("MOCK_RATE_LIMIT_SKIP", "0") or 0)
 RATE_LIMIT_SEEN = {}
+# MOCK_FAIL_AFTER="<path>:<n>:<code>[:<k>][,...]": the first n requests to that path pass, the next k (every later one
+# when k is left out) answer <code> with an error body (a server that goes away in the middle of a run: a cut at a
+# chosen step).
+FAIL_AFTER = {}
+for _item in [x for x in os.environ.get("MOCK_FAIL_AFTER", "").split(",") if x]:
+    _parts = _item.split(":")
+    FAIL_AFTER[_parts[0]] = [int(_parts[1]), int(_parts[2]), 0, int(_parts[3]) if len(_parts) > 3 else 1 << 30]
 DEVICE_SECRET = "mocksecret0123456789abcdef0123456789abcdef"
 # Accounts credential, as the contract pins it: a device is approved with both
 # public keys; a signed single-use nonce buys a 15-minute opaque access token.
@@ -719,6 +726,12 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _limit_refusal(self):
+        fa = FAIL_AFTER.get(self.path.split("?", 1)[0])
+        if fa is not None:
+            fa[2] += 1
+            if fa[0] < fa[2] <= fa[0] + fa[3]:
+                self._send_json(fa[1], {"error": {"code": "mock_fail_after", "message": "the fixture stopped answering this route"}})
+                return True
         if self._rate_limited():
             return True
         if LIMIT_ROUTE and LIMIT_ROUTES.get(self.path) == LIMIT_ROUTE:

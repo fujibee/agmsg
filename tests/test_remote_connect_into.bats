@@ -311,3 +311,74 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
   [ "$(into_json | jq -r '.reason')" = has_binding ]
   [ "$(cat "$(cfg_of mine)")" = "$before" ]
 }
+
+# A cut is a run that stops part of the way. The fixture stops answering one route once (MOCK_FAIL_AFTER), the
+# plain line is run again, and it finishes.
+@test "connect --into cut at the key: the team is silent and says so, and the same line finishes it" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/keys/bundle:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  [ "$(into_json | jq -r '.result')" = resumable ]
+  # the configuration is swapped, the key is not in, the hold is on, no engine runs, nothing went out
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$CLOUD_ID" ]
+  [ "$(jq -r '.remote_key.current.key_id // empty' "$(cfg_of mine)")" = "" ]
+  [ -f "$TEST_SKILL_DIR/run/sync-supervisor/mine.hold" ]
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.mine.pid" ]
+  [ "$(curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length')" = 0 ]
+  # a seat sends, reads, and asks for the status in the gap: nothing starts, nothing goes out
+  run bash "$SCRIPTS/send.sh" mine bob carol "during the gap"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/inbox.sh" mine carol
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" status mine
+  has "$output" "not finished"
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.mine.pid" ]
+  [ "$(curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length')" = 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --into-status
+  has "$output" '"stage":"bound"'
+  # the same line again finishes it
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.remote_key.current.key_id' "$(cfg_of mine)")" = "$CLOUD_KEY" ]
+  [ ! -e "$TEST_SKILL_DIR/run/connect-into/mine.json" ]
+  [ ! -e "$TEST_SKILL_DIR/run/sync-supervisor/mine.hold" ]
+  [ "$(curl -sS "$ENDPOINT/_test/adopt-calls" | jq '.calls | length')" = 1 ]
+  stop_engine mine
+}
+
+@test "connect --into cut before the configuration is written: a seat that joins in between is still there after the second run" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/capabilities:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  # the route has taken the name, the local team is still its old self
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$OLD_ID" ]
+  bash "$SCRIPTS/join.sh" mine dave claude-code /tmp/project-d
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$CLOUD_ID" ]
+  [ "$(jq -r '.agents | keys | sort | join(",")' "$(cfg_of mine)")" = "bob,carol,dave" ]
+  # the route answered the same again, and the name was asked for twice with the same content
+  [ "$(curl -sS "$ENDPOINT/_test/adopt-calls" | jq '.calls | length')" = 1 ]
+  stop_engine mine
+}
+
+@test "connect --into cut right after the configuration was replaced: a second run redoes nothing" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/keys/bundle:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  # the record says the step before the replacement, as if the stop came between the rename and the record
+  jq '.stage = "prepared"' "$TEST_SKILL_DIR/run/connect-into/mine.json" > "$BATS_TEST_TMPDIR/rec.json"
+  cp "$BATS_TEST_TMPDIR/rec.json" "$TEST_SKILL_DIR/run/connect-into/mine.json"
+  binding_before="$(jq -c '.remote_binding' "$(cfg_of mine)")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.remote_binding | del(.binding_revision)' "$(cfg_of mine)")" = "$(printf '%s' "$binding_before" | jq -c 'del(.binding_revision)')" ]
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$CLOUD_ID" ]
+  stop_engine mine
+}
